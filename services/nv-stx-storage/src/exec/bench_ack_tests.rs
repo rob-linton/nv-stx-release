@@ -10,7 +10,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
-    single_node_gate,
+    single_node_gate, versioning_gate,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -244,4 +244,35 @@ fn the_meta_barrier_ignores_other_methods_and_garbage() {
     ] {
         assert_eq!(meta_bucket(method, b"\xff\xff\xff"), None, "{method}");
     }
+}
+
+/// Option (A)'s versioning rule (XO, 9 November 2026). DENY: the switch on with any bucket Enabled, Suspended or of an
+/// unknown state refuses the start, naming the key. ALLOW: the switch on with every bucket Unversioned (or none), and
+/// the switch off with versioned buckets, start.
+#[test]
+fn option_a_refuses_a_versioned_bucket_and_starts_on_unversioned_ones() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let un = (vec![1u8; 16], Versioning::Unversioned as i32);
+    for v in [
+        Versioning::Enabled as i32,
+        Versioning::Suspended as i32,
+        Versioning::Unspecified as i32,
+        9,
+    ] {
+        let states = [un.clone(), (vec![2u8; 16], v)];
+        let e = versioning_gate(true, &states).expect_err("refused");
+        assert!(
+            e.contains(crate::config::OBJECT_META_ONE_SYNC_KEY) && e.contains("1 bucket(s)"),
+            "{e}"
+        );
+        assert!(versioning_gate(false, &states).is_ok());
+    }
+    assert!(
+        versioning_gate(
+            true,
+            &[un.clone(), (vec![3u8; 16], Versioning::Unversioned as i32)]
+        )
+        .is_ok()
+    );
+    assert!(versioning_gate(true, &[]).is_ok());
 }

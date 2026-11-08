@@ -513,6 +513,36 @@ pub(crate) async fn build(
             "storage: MVCC broker lease not registered in time; metadata requests wait for the lease keeper"
         ),
     }
+    // option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer
+    // generation superseded and does not publish it, which is right only for an unversioned bucket; so the switch is
+    // refused while any bucket of the namespaces this node serves is versioned, and when that cannot be read (fail
+    // closed)
+    if cfg.object_meta_one_sync {
+        let key = crate::config::OBJECT_META_ONE_SYNC_KEY;
+        let mut states = Vec::new();
+        let namespaces = source
+            .pool_node()
+            .map(|n| source.assigned_namespaces(&n))
+            .unwrap_or_default();
+        for ns in &namespaces {
+            match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.bed_bucket_versioning(ns)).await {
+                Ok(Ok(v)) => states.extend(v),
+                Ok(Err(e)) => {
+                    return Err(HostRefused::Internal(format!(
+                        "{key}: the buckets' versioning could not be read ({})",
+                        e.code()
+                    )));
+                }
+                Err(_) => {
+                    return Err(HostRefused::Internal(format!(
+                        "{key}: the buckets' versioning was not read within {} s",
+                        PD_CONNECT_TIMEOUT.as_secs()
+                    )));
+                }
+            }
+        }
+        crate::exec::bench_ack::versioning_gate(true, &states).map_err(HostRefused::Config)?;
+    }
     let shared = SharedBedSource::new(source);
     let cluster = shared.source().cluster();
     // S6 B1 (q40 B): the bed's read leases, unless `NVSTX_BED_READ_LEASES=0` turns them off (the A/B's other arm). The

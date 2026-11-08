@@ -162,6 +162,34 @@ pub(crate) fn single_node_gate(one_sync: bool, holders: usize) -> Result<(), Str
     Ok(())
 }
 
+/// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
+/// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
+/// acknowledged PUT must stay readable as a noncurrent version). So `object_meta_one_sync` is refused (exit 78) while
+/// any bucket (`(bucket_id, BucketRecord.versioning)`) is anything but Unversioned. Off, any state passes. S4.6's
+/// PutBucketVersioning refuses the other direction while the switch is on.
+///
+/// # Errors
+/// The switch is on and a bucket is Enabled, Suspended or of an unknown state.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn versioning_gate(one_sync: bool, buckets: &[(Vec<u8>, i32)]) -> Result<(), String> {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    if !one_sync {
+        return Ok(());
+    }
+    let versioned = buckets
+        .iter()
+        .filter(|(_, v)| *v != Versioning::Unversioned as i32)
+        .count();
+    if versioned > 0 {
+        return Err(format!(
+            "`{}` is set but {versioned} bucket(s) of this node's namespaces are versioned (Enabled or Suspended): \
+             option (A)'s crash replay serves unversioned buckets only (versioning interplay follows S4.6)",
+            crate::config::OBJECT_META_ONE_SYNC_KEY
+        ));
+    }
+    Ok(())
+}
+
 /// One background publication's place in its key's order.
 #[derive(Debug)]
 pub(crate) struct Ticket {
