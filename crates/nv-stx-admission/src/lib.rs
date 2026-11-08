@@ -7,6 +7,8 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-21-admission-quotas.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
+pub mod ceiling;
 pub mod limits;
 
+pub use ceiling::{Ceiling, ChainScope, Constraint, effective_ceiling, remaining_admissible};
 pub use limits::{LimitValue, LimitValueError};
