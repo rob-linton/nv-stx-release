@@ -46,20 +46,53 @@ impl Scope {
     }
 }
 
-/// The baseline's limits.
+// SEAM-18 INV-TEL-26: every piece of baseline state that input can grow is bounded, and input over a bound is refused
+// and counted before any state changes, never silently dropped. The limits live here, in one place.
+
+/// Intervals a ring keeps, and how long an idle collector or counter series is kept: 60, so 60 s at 1 Hz [ARCH]
+/// (MVP §16 L1169).
+pub const RING_INTERVALS: u64 = 60;
+/// Encoded bytes a ring keeps: 4 MiB [PROPOSED] (SEAM-18 §3.21).
+pub const RING_BYTES: usize = 4 * 1024 * 1024;
+/// The highest `checkpoint_seq` accepted: `u64::MAX - 2^32`, leaving 2^32 intervals (about 136 years at 1 Hz) of
+/// headroom so interval arithmetic never reaches `u64::MAX`.
+pub const MAX_INTERVAL: u64 = u64::MAX - (1 << 32);
+/// Checkpoints that may wait for their interval to close.
+pub const MAX_PENDING: usize = 4096;
+/// Encoded bytes of the checkpoints waiting, in total: 64 MiB.
+pub const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
+/// Cumulative counter series (scope, producer, counter key) held, in total.
+pub const MAX_COUNTER_SERIES: usize = 65_536;
+/// Collectors expected in one scope.
+pub const MAX_COLLECTORS_PER_SCOPE: usize = 1024;
+/// Collectors expected across all scopes.
+pub const MAX_COLLECTORS: usize = 65_536;
+/// Scopes the baseline holds rings for.
+pub const MAX_SCOPES: usize = 1024;
+
+/// The baseline's limits. The defaults are the constants above.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaselineConfig {
     /// The interval length: one second [ARCH] (SEAM-18 §3.21).
     pub period: Duration,
     /// The collection deadline after an interval's end: 400 ms (SEAM-18 §3.21).
     pub close_after: Duration,
-    /// Intervals a ring keeps: 60, so 60 s at 1 Hz [ARCH] (MVP §16 L1169).
+    /// Intervals a ring keeps ([`RING_INTERVALS`]); also the idle time after which a collector or counter series is
+    /// dropped, and the most intervals one [`Baseline::close_due`] closes.
     pub ring_intervals: u64,
-    /// Encoded bytes a ring keeps: 4 MiB [PROPOSED] (SEAM-18 §3.21).
+    /// Encoded bytes a ring keeps ([`RING_BYTES`]).
     pub ring_bytes: usize,
-    /// Checkpoints that may wait for their interval to close.
+    /// Checkpoints that may wait ([`MAX_PENDING`]).
     pub max_pending: usize,
-    /// Scopes the baseline holds rings for.
+    /// Encoded bytes that may wait ([`MAX_PENDING_BYTES`]).
+    pub max_pending_bytes: usize,
+    /// Counter series held ([`MAX_COUNTER_SERIES`]).
+    pub max_counter_series: usize,
+    /// Collectors per scope ([`MAX_COLLECTORS_PER_SCOPE`]).
+    pub max_collectors_per_scope: usize,
+    /// Collectors in total ([`MAX_COLLECTORS`]).
+    pub max_collectors: usize,
+    /// Scopes ([`MAX_SCOPES`]).
     pub max_scopes: usize,
 }
 
@@ -68,10 +101,14 @@ impl Default for BaselineConfig {
         Self {
             period: Duration::from_secs(1),
             close_after: Duration::from_millis(400),
-            ring_intervals: 60,
-            ring_bytes: 4 * 1024 * 1024,
-            max_pending: 4096,
-            max_scopes: 1024,
+            ring_intervals: RING_INTERVALS,
+            ring_bytes: RING_BYTES,
+            max_pending: MAX_PENDING,
+            max_pending_bytes: MAX_PENDING_BYTES,
+            max_counter_series: MAX_COUNTER_SERIES,
+            max_collectors_per_scope: MAX_COLLECTORS_PER_SCOPE,
+            max_collectors: MAX_COLLECTORS,
+            max_scopes: MAX_SCOPES,
         }
     }
 }
@@ -87,8 +124,17 @@ pub enum Refused {
     },
     /// The checkpoint names an interval more than one ring window after the next one to close.
     OutOfWindow,
+    /// The checkpoint names an interval above [`MAX_INTERVAL`].
+    IntervalTooHigh,
     /// [`BaselineConfig::max_pending`] checkpoints are already waiting.
     Full,
+    /// Taking it would put more than [`BaselineConfig::max_pending_bytes`] bytes in the pending queue.
+    PendingBytes,
+    /// Taking it could hold more than [`BaselineConfig::max_counter_series`] counter series.
+    CounterSeries,
+    /// Taking it would expect more than [`BaselineConfig::max_collectors_per_scope`] collectors in a scope or
+    /// [`BaselineConfig::max_collectors`] in total.
+    Collectors,
 }
 
 /// What an accepted checkpoint did.
@@ -109,7 +155,7 @@ pub struct Counters {
     pub refused_not_nvtc: u64,
     /// Of those, inputs carrying an NVTB or NVTF magic.
     pub refused_fast_frames: u64,
-    /// Checkpoints refused as out of window or over the pending cap.
+    /// Checkpoints refused over a limit: interval range or window, pending count or bytes, collectors, series.
     pub refused_limits: u64,
     /// Sections ignored at intake.
     pub ignored_sections: u64,
@@ -191,11 +237,12 @@ impl Baseline {
     /// at every start (ruling R9), so every cursor of a previous process resets.
     #[must_use]
     pub fn new(key: &[u8], epoch: u64, cfg: BaselineConfig) -> Self {
+        let closer = interval::Closer::new(cfg.max_counter_series, cfg.ring_intervals);
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, key),
             epoch,
             cfg,
-            closer: interval::Closer::default(),
+            closer,
             rings: HashMap::new(),
             anchor: None,
             next_k: 0,
@@ -270,16 +317,21 @@ impl Baseline {
                 return Err(Refused::NotNvtc { fast_frame: fast });
             }
         };
+        // SEAM-18 INV-TEL-26: every bound is checked before any state changes; a refusal is counted, never silent
+        if frame.checkpoint_seq > MAX_INTERVAL {
+            return Err(self.refuse(Refused::IntervalTooHigh));
+        }
         let horizon = self.anchor.map_or(frame.checkpoint_seq, |_| {
             self.next_k.saturating_add(self.cfg.ring_intervals)
         });
         if frame.checkpoint_seq > horizon {
-            self.counters.refused_limits = self.counters.refused_limits.saturating_add(1);
-            return Err(Refused::OutOfWindow);
+            return Err(self.refuse(Refused::OutOfWindow));
         }
         if self.closer.pending() >= self.cfg.max_pending {
-            self.counters.refused_limits = self.counters.refused_limits.saturating_add(1);
-            return Err(Refused::Full);
+            return Err(self.refuse(Refused::Full));
+        }
+        if self.closer.pending_bytes().saturating_add(bytes.len()) > self.cfg.max_pending_bytes {
+            return Err(self.refuse(Refused::PendingBytes));
         }
         let mut scopes = Vec::with_capacity(frame.sections.len());
         let mut ignored = 0usize;
@@ -302,6 +354,22 @@ impl Baseline {
                 scopes.push(scope);
             }
         }
+        let mut new_collectors = 0usize;
+        for s in &scopes {
+            if !self.closer.is_expected(s, &frame.collector_id) {
+                if self.closer.collectors_in(s) >= self.cfg.max_collectors_per_scope {
+                    return Err(self.refuse(Refused::Collectors));
+                }
+                new_collectors = new_collectors.saturating_add(1);
+            }
+        }
+        if self.closer.collectors().saturating_add(new_collectors) > self.cfg.max_collectors {
+            return Err(self.refuse(Refused::Collectors));
+        }
+        let new_series = self.closer.new_series(&frame, &scopes);
+        if self.closer.reserved_series().saturating_add(new_series) > self.cfg.max_counter_series {
+            return Err(self.refuse(Refused::CounterSeries));
+        }
         if self.anchor.is_none() {
             self.anchor = Some((frame.checkpoint_seq, now));
             self.next_k = frame.checkpoint_seq;
@@ -312,11 +380,36 @@ impl Baseline {
             .ignored_sections
             .saturating_add(u64::try_from(ignored).unwrap_or(u64::MAX));
         let sections = frame.sections.len().saturating_sub(ignored);
-        self.closer.queue(frame, now, &scopes);
+        self.closer
+            .queue(frame, now, &scopes, bytes.len(), new_series);
         Ok(Ingested {
             sections,
             ignored_sections: ignored,
         })
+    }
+
+    /// Counts a limit refusal and returns it.
+    fn refuse(&mut self, r: Refused) -> Refused {
+        self.counters.refused_limits = self.counters.refused_limits.saturating_add(1);
+        r
+    }
+
+    /// Encoded bytes of the checkpoints waiting.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.closer.pending_bytes()
+    }
+
+    /// Counter series held.
+    #[must_use]
+    pub fn counter_series(&self) -> usize {
+        self.closer.series()
+    }
+
+    /// Collectors expected, over all scopes.
+    #[must_use]
+    pub fn collectors(&self) -> usize {
+        self.closer.collectors()
     }
 
     /// The collection deadline of interval `k` (at or after the anchor).
@@ -342,7 +435,8 @@ impl Baseline {
         };
         let period = self.cfg.period.as_nanos().max(1);
         let due = u64::try_from(elapsed.as_nanos() / period).unwrap_or(u64::MAX);
-        let last_due = k0.saturating_add(due);
+        // never u64::MAX: `next_k` must always be able to pass `last_due`, so the loop below ends
+        let last_due = k0.saturating_add(due).min(u64::MAX - 1);
         if last_due < self.next_k {
             return 0;
         }
@@ -359,6 +453,7 @@ impl Baseline {
             self.next_k = first;
         }
         let mut closed = 0u64;
+        // at most `window` iterations: `next_k` starts at or after `last_due - window + 1` and grows by one each time
         while self.next_k <= last_due {
             let k = self.next_k;
             let Some(deadline) = self.deadline(k) else {
@@ -378,7 +473,15 @@ impl Baseline {
             }
             self.counters.closed_intervals = self.counters.closed_intervals.saturating_add(1);
             closed = closed.saturating_add(1);
-            self.next_k = k.saturating_add(1);
+            let Some(next) = k.checked_add(1) else {
+                break;
+            };
+            self.next_k = next;
+        }
+        if closed > 0 {
+            // SEAM-18 INV-TEL-26: collectors and counter series idle for a ring window are dropped
+            self.closer
+                .prune(self.next_k.saturating_sub(1), self.cfg.ring_intervals);
         }
         closed
     }

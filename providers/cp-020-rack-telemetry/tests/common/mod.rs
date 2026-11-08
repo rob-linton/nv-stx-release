@@ -50,7 +50,7 @@ pub(crate) fn producer(collector: [u8; 16], scope: &Scope) -> [u8; 16] {
 }
 
 /// One counter block of interval `k` in producer epoch `boot_seq`: the cumulative value goes from
-/// `k * 1000 * boot_seq` to `(k + 1) * 1000 * boot_seq` over one second.
+/// `k * 1000 * boot_seq` to `(k + 1) * 1000 * boot_seq` over one second (k taken modulo 10^9).
 pub(crate) fn block(collector: [u8; 16], scope: &Scope, k: u64, boot_seq: u32) -> ProducerBlock {
     let scale = 1_000 * u64::from(boot_seq);
     ProducerBlock {
@@ -79,8 +79,9 @@ pub(crate) fn block(collector: [u8; 16], scope: &Scope, k: u64, boot_seq: u32) -
             kind: EntryKind::CounterPair,
             unit: Unit::Bytes,
             aux: 0,
-            v1: (k + 1) * scale,
-            v2: k * scale,
+            // the counter follows k modulo 10^9, so intervals near u64::MAX still build without overflow
+            v1: (k % 1_000_000_000 + 1) * scale,
+            v2: (k % 1_000_000_000) * scale,
         }],
     }
 }

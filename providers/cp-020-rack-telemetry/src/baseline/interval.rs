@@ -161,6 +161,24 @@ impl View {
 struct Pending {
     arrived: Instant,
     frame: NvtcFrame,
+    /// The checkpoint's encoded size, counted against the pending byte budget.
+    bytes: usize,
+    /// Counter series it may add, reserved against the series cap until it leaves the queue.
+    new_series: usize,
+}
+
+/// One applied counter point and the interval whose close last applied its series.
+#[derive(Clone, Copy, Debug)]
+struct Applied {
+    point: CounterPoint,
+    touched: u64,
+}
+
+/// One expected collector: the first interval it is expected for and the last interval it sent.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    first: u64,
+    last: u64,
 }
 
 /// The identity of one cumulative counter, per scope (SEAM-18 INV-TEL-09: scopes never share a series).
@@ -172,12 +190,24 @@ struct PointKey {
 }
 
 /// The interval closer: pending checkpoints, the cumulative state they built, and the collectors expected per scope.
-#[derive(Debug, Default)]
+///
+/// Every map here is bounded (SEAM-18 INV-TEL-26): the baseline checks the caps before it queues a checkpoint, a
+/// collector or counter series idle for `idle` intervals is pruned, and [`Closer::apply`] never grows `applied` past
+/// `max_series` even if pruning freed a key a queued checkpoint had counted on.
+#[derive(Debug)]
 pub struct Closer {
     inbox: Vec<Pending>,
-    applied: HashMap<PointKey, CounterPoint>,
-    /// Per scope, each collector and the first interval it is expected for.
-    expected: BTreeMap<Scope, BTreeMap<[u8; 16], u64>>,
+    applied: HashMap<PointKey, Applied>,
+    /// Per scope, each collector expected there. A scope stays once known (bounded by the scope cap).
+    expected: BTreeMap<Scope, BTreeMap<[u8; 16], Seen>>,
+    /// Collectors over all scopes.
+    collectors: usize,
+    /// Encoded bytes of the queued checkpoints.
+    pending_bytes: usize,
+    /// Series the queued checkpoints may add.
+    pending_series: usize,
+    max_series: usize,
+    idle: u64,
 }
 
 /// What one close produced.
@@ -190,10 +220,109 @@ pub struct Closed {
 }
 
 impl Closer {
+    /// An empty closer holding at most `max_series` counter series, pruning what is idle for `idle` intervals.
+    #[must_use]
+    pub fn new(max_series: usize, idle: u64) -> Self {
+        Self {
+            inbox: Vec::new(),
+            applied: HashMap::new(),
+            expected: BTreeMap::new(),
+            collectors: 0,
+            pending_bytes: 0,
+            pending_series: 0,
+            max_series,
+            idle: idle.max(1),
+        }
+    }
+
     /// Checkpoints waiting.
     #[must_use]
     pub fn pending(&self) -> usize {
         self.inbox.len()
+    }
+
+    /// Encoded bytes of the checkpoints waiting.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    /// Counter series held.
+    #[must_use]
+    pub fn series(&self) -> usize {
+        self.applied.len()
+    }
+
+    /// Series held plus those the queued checkpoints may add: the figure the series cap is checked against.
+    #[must_use]
+    pub fn reserved_series(&self) -> usize {
+        self.applied.len().saturating_add(self.pending_series)
+    }
+
+    /// Collectors expected, over all scopes.
+    #[must_use]
+    pub fn collectors(&self) -> usize {
+        self.collectors
+    }
+
+    /// Collectors expected in `scope`.
+    #[must_use]
+    pub fn collectors_in(&self, scope: &Scope) -> usize {
+        self.expected.get(scope).map_or(0, BTreeMap::len)
+    }
+
+    /// Whether `collector` is expected in `scope`.
+    #[must_use]
+    pub fn is_expected(&self, scope: &Scope, collector: &[u8; 16]) -> bool {
+        self.expected
+            .get(scope)
+            .is_some_and(|m| m.contains_key(collector))
+    }
+
+    /// The distinct counter series of `frame`'s sections in `scopes` that are not held yet.
+    #[must_use]
+    pub fn new_series(&self, frame: &NvtcFrame, scopes: &[Scope]) -> usize {
+        let mut fresh: std::collections::HashSet<PointKey> = std::collections::HashSet::new();
+        for s in &frame.sections {
+            let scope = Scope {
+                tenant: s.tenant_id,
+                namespace: s.namespace_id,
+            };
+            if !scopes.contains(&scope) {
+                continue;
+            }
+            for b in &s.blocks {
+                for e in &b.entries {
+                    if CounterPoint::from_entry(b, e).is_none() {
+                        continue;
+                    }
+                    let key = point_key(scope, &b.producer_id, e);
+                    if !self.applied.contains_key(&key) {
+                        fresh.insert(key);
+                    }
+                }
+            }
+        }
+        fresh.len()
+    }
+
+    /// Drops every collector and counter series not seen or applied since `k - idle` (after closing `k`).
+    pub fn prune(&mut self, k: u64, idle: u64) {
+        let idle = idle.max(1);
+        self.applied
+            .retain(|_, a| k.saturating_sub(a.touched) < idle);
+        let mut collectors = 0usize;
+        for m in self.expected.values_mut() {
+            m.retain(|_, seen| k.saturating_sub(seen.last) < idle);
+            collectors = collectors.saturating_add(m.len());
+        }
+        self.collectors = collectors;
+    }
+
+    /// Takes `p` out of the queue's byte and series accounting.
+    fn release(&mut self, p: &Pending) {
+        self.pending_bytes = self.pending_bytes.saturating_sub(p.bytes);
+        self.pending_series = self.pending_series.saturating_sub(p.new_series);
     }
 
     /// Whether `scope` is known (has an expected collector).
@@ -208,21 +337,42 @@ impl Closer {
         self.expected.len()
     }
 
-    /// Queues an accepted checkpoint and records its collector as expected in `scopes` from its interval on.
-    pub fn queue(&mut self, frame: NvtcFrame, arrived: Instant, scopes: &[Scope]) {
+    /// Queues an accepted checkpoint of `bytes` encoded bytes that may add `new_series` counter series, and records
+    /// its collector as expected in `scopes` from its interval on. The caller has checked every cap.
+    pub fn queue(
+        &mut self,
+        frame: NvtcFrame,
+        arrived: Instant,
+        scopes: &[Scope],
+        bytes: usize,
+        new_series: usize,
+    ) {
+        let k = frame.checkpoint_seq;
         for s in scopes {
-            let first = self
-                .expected
-                .entry(*s)
-                .or_default()
-                .entry(frame.collector_id)
-                .or_insert(frame.checkpoint_seq);
-            *first = (*first).min(frame.checkpoint_seq);
+            let m = self.expected.entry(*s).or_default();
+            match m.get_mut(&frame.collector_id) {
+                Some(seen) => {
+                    seen.first = seen.first.min(k);
+                    seen.last = seen.last.max(k);
+                }
+                None => {
+                    m.insert(frame.collector_id, Seen { first: k, last: k });
+                    self.collectors = self.collectors.saturating_add(1);
+                }
+            }
         }
-        self.inbox.push(Pending { arrived, frame });
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.pending_series = self.pending_series.saturating_add(new_series);
+        self.inbox.push(Pending {
+            arrived,
+            frame,
+            bytes,
+            new_series,
+        });
     }
 
-    fn apply(&mut self, frame: &NvtcFrame) {
+    /// Applies `frame`'s counters to cumulative state while closing interval `k`.
+    fn apply(&mut self, frame: &NvtcFrame, k: u64) {
         for s in frame.sections.iter() {
             let scope = Scope {
                 tenant: s.tenant_id,
@@ -237,16 +387,30 @@ impl Closer {
                         continue;
                     };
                     let key = point_key(scope, &b.producer_id, e);
-                    // a restarted producer (higher boot_seq) starts a new series; an older sample never overwrites
-                    let replace = self.applied.get(&key).is_none_or(|q| {
-                        if q.epoch == p.epoch {
+                    let held = self.applied.len();
+                    if let Some(a) = self.applied.get_mut(&key) {
+                        a.touched = a.touched.max(k);
+                        // a restarted producer (higher boot_seq) starts a new series; an older sample never
+                        // overwrites
+                        let q = a.point;
+                        let replace = if q.epoch == p.epoch {
                             p.sample_seq >= q.sample_seq
                         } else {
                             p.epoch.boot_seq >= q.epoch.boot_seq
+                        };
+                        if replace {
+                            a.point = p;
                         }
-                    });
-                    if replace {
-                        self.applied.insert(key, p);
+                    } else if held < self.max_series {
+                        // SEAM-18 INV-TEL-26: the hard bound holds even if pruning freed a series a queued
+                        // checkpoint counted as held
+                        self.applied.insert(
+                            key,
+                            Applied {
+                                point: p,
+                                touched: k,
+                            },
+                        );
                     }
                 }
             }
@@ -260,8 +424,10 @@ impl Closer {
         let mut late: Vec<Pending> = Vec::new();
         for p in inbox {
             if p.frame.checkpoint_seq == k && p.arrived <= deadline {
+                self.release(&p);
                 on_time.push(p);
             } else if p.frame.checkpoint_seq <= k {
+                self.release(&p);
                 late.push(p);
             } else {
                 self.inbox.push(p);
@@ -271,7 +437,7 @@ impl Closer {
         late.sort_by_key(|p| (p.frame.checkpoint_seq, p.arrived));
         let late_applied = u64::try_from(late.len()).unwrap_or(u64::MAX);
         for p in &late {
-            self.apply(&p.frame);
+            self.apply(&p.frame, k);
         }
         // one checkpoint per (collector, subset): the first to arrive
         on_time.sort_by_key(|p| (p.frame.collector_id, p.frame.subset_index, p.arrived));
@@ -280,9 +446,10 @@ impl Closer {
 
         let mut views = Vec::with_capacity(self.expected.len());
         for (scope, collectors) in &self.expected {
+            // a collector idle for `idle` intervals is no longer expected, so no longer listed missing
             let expected: BTreeSet<[u8; 16]> = collectors
                 .iter()
-                .filter(|(_, first)| **first <= k)
+                .filter(|(_, seen)| seen.first <= k && k.saturating_sub(seen.last) < self.idle)
                 .map(|(c, _)| *c)
                 .collect();
             if expected.is_empty() {
@@ -304,7 +471,7 @@ impl Closer {
                             let key = point_key(*scope, &b.producer_id, e);
                             // SEAM-18 INV-TEL-16: a reset or gap never shows as a current 1 s rate
                             let (bytes_per_s, completeness) =
-                                match rate(self.applied.get(&key), &cur) {
+                                match rate(self.applied.get(&key).map(|a| &a.point), &cur) {
                                     RateOutcome::Rate { bytes_per_s, .. } => {
                                         (Some(bytes_per_s), Completeness::Complete)
                                     }
@@ -338,7 +505,7 @@ impl Closer {
             ));
         }
         for p in &on_time {
-            self.apply(&p.frame);
+            self.apply(&p.frame, k);
         }
         Closed {
             views,
