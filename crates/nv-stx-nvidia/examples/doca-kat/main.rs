@@ -4,12 +4,15 @@
 //!                [--rounds N]
 //!
 //! Prints one JSON line per KAT outcome (`kat::Outcome`) and a final `{"kind":"summary",...}` line on stdout. The
-//! delegation gate (`kat::Delegation::admits`) runs before the shim is loaded: without a delegation naming `--device`
-//! nothing is opened (exit 3). The null backend (`nvstx_null0`) is the off-card positive control and is labelled
-//! `simulated: true`; on fsp01 the labels are "BF3 development", a runtime observation (SEAM-10 INV-FFI-28).
+//! delegation gate runs in two halves, and nothing is opened unless both pass (exit 3): `kat::Delegation::admits`
+//! before the shim is loaded (the record names `--device` and a `fn/<bdf>` function), then `binds` after discovery
+//! (the device's PCI address is that BDF). The null backend (`nvstx_null0`) is the off-card positive control:
+//! `simulated` comes from the runtime's engine support states (SEAM-10 INV-FFI-28), never from the device name.
 //! Exit 0 when every EC case encodes and recovers to its known answer and every accepted, non-negative LZ4 vector
-//! matches; exit 1 otherwise. A refused LZ4 form is recorded, not a failure (OD-FFI-15 is the question); a negative
-//! that decodes to the plaintext is a failure.
+//! matches; 1 on a failure or quarantined memory; 2 (NO DATA) when there is no failure but a task never completed
+//! within the poll bound. A refused LZ4 form is recorded, not a failure (OD-FFI-15 is the question); a negative that
+//! decodes to the plaintext is a failure. Each completion is matched to its task by correlation; one for an earlier,
+//! timed-out task is counted in `late_completions`, never credited to the next.
 
 mod kat;
 
@@ -34,6 +37,15 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// A gate refusal: one `{"kind":"not_available",...}` result line on stdout (the probe's output, beside the outcome
+/// lines) and exit 3; nothing was opened.
+fn not_available(device: &str, why: &str) -> Result<std::process::ExitCode, Box<dyn Error>> {
+    tracing::warn!(device, reason = %why, "doca-kat: NOT_AVAILABLE, no engine opened");
+    let line = serde_json::json!({"kind": "not_available", "device": device, "reason": why});
+    writeln!(std::io::stdout().lock(), "{line}")?;
+    Ok(std::process::ExitCode::from(3))
+}
+
 fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: doca-kat SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--ec FILE] [--lz4 FILE] [--rounds N]";
@@ -44,8 +56,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let delegation: kat::Delegation =
         serde_json::from_slice(&std::fs::read(opt(&args, "--delegation").ok_or(usage)?)?)?;
     if let Err(why) = delegation.admits(device) {
-        tracing::warn!(device, reason = %why, "doca-kat: NOT_AVAILABLE, no engine opened");
-        return Ok(std::process::ExitCode::from(3));
+        return not_available(device, &why);
     }
     let rounds: u32 = opt(&args, "--rounds").map_or(Ok(5000), str::parse)?;
     let ec = match opt(&args, "--ec") {
@@ -75,54 +86,58 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     )
     .map_err(|e| format!("ctx_create: {e:?}"))?;
     // discovery opens and closes the device itself, so it runs before `open_device`
-    let granularity = kat::ec_granularity(&ctx, device)?;
+    let seen = kat::observe(&ctx, device)?;
+    if let Err(why) = delegation.binds(&seen) {
+        return not_available(device, &why);
+    }
     let dev = ctx
         .open_device(device)
         .map_err(|e| format!("open_device {device}: {e:?}"))?;
 
     let mut all = Vec::new();
     let mut skipped = Vec::new();
+    let mut late = 0u32;
     if let Some((cases, skip)) = &ec {
-        all.extend(kat::run_ec(&dev, cases, granularity, rounds)?);
+        all.extend(kat::run_ec(
+            &dev,
+            cases,
+            seen.ec_granularity,
+            rounds,
+            &mut late,
+        )?);
         skipped.clone_from(skip);
     }
     if let Some(v) = &lz4 {
-        all.extend(kat::run_lz4(&dev, v, rounds)?);
+        all.extend(kat::run_lz4(&dev, v, rounds, &mut late)?);
     }
     let out = std::io::stdout();
     let mut out = out.lock();
     for o in &all {
         writeln!(out, "{}", serde_json::to_string(o)?)?;
     }
-    let negative = |o: &kat::Outcome| o.case.ends_with("/truncated-end-mark");
-    let ec_bad = all
-        .iter()
-        .filter(|o| o.kind != "lz4" && !(o.accepted && o.matches))
-        .count();
-    let lz4_bad = all
-        .iter()
-        .filter(|o| o.kind == "lz4" && o.accepted && (o.matches == negative(o)))
-        .count();
+    let score = kat::score(&all, ctx.quarantined_bytes());
     let accepted_forms: std::collections::BTreeSet<&str> = all
         .iter()
-        .filter(|o| o.kind == "lz4" && o.accepted && o.matches && !negative(o))
+        .filter(|o| o.kind == "lz4" && o.accepted && o.matches && !kat::is_negative(o))
         .filter_map(|o| o.case.split('/').next())
         .collect();
     let summary = serde_json::json!({
         "kind": "summary",
         "device": device,
-        "simulated": device.starts_with("nvstx_null"),
+        "pci_bdf": seen.pci_bdf,
+        "simulated": seen.simulated,
         "delegation_record": delegation.record,
         "ec_outcomes": all.iter().filter(|o| o.kind != "lz4").count(),
-        "ec_failed": ec_bad,
-        "ec_block_size_multiple": granularity,
+        "ec_failed": score.ec_failed,
+        "ec_block_size_multiple": seen.ec_granularity,
         "ec_skipped": skipped.iter().map(|(n, w)| format!("{n}: {w}")).collect::<Vec<_>>(),
         "lz4_outcomes": all.iter().filter(|o| o.kind == "lz4").count(),
-        "lz4_wrong_output": lz4_bad,
+        "lz4_wrong_output": score.lz4_wrong_output,
         "lz4_forms_accepted": accepted_forms,
+        "no_data": score.no_data,
+        "late_completions": late,
         "quarantined_bytes": ctx.quarantined_bytes(),
     });
     writeln!(out, "{summary}")?;
-    let ok = ec_bad == 0 && lz4_bad == 0 && ctx.quarantined_bytes() == 0;
-    Ok(std::process::ExitCode::from(if ok { 0 } else { 1 }))
+    Ok(std::process::ExitCode::from(score.exit))
 }

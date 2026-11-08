@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nv_stx_nvidia::{
-    AdmittedArtifact, ContextConfig, NativeContext, NodeMode, ShimLibrary, SignatureState,
+    AdmittedArtifact, Completion, ContextConfig, NativeContext, NodeMode, ShimLibrary, ShimStatus,
+    SignatureState, TaskId,
 };
 
 fn fixture(rel: &str) -> String {
@@ -57,9 +58,107 @@ fn doca_kat_delegation_gate() {
     let mut d = delegation("mlx5_1");
     d.resource = "blk/nvme1n1".to_owned();
     assert!(d.admits("mlx5_1").is_err());
+    // a subfunction is never a probe target (registry R3, the NVMe-oF SF)
+    let mut d = delegation("mlx5_2");
+    d.resource = "sf/0000:03:00.0/0".to_owned();
+    assert!(d.admits("mlx5_2").is_err());
+    let mut d = delegation("mlx5_1");
+    d.resource = "fn/".to_owned();
+    assert!(d.admits("mlx5_1").is_err());
     let mut d = delegation("mlx5_1");
     d.schema = "nv-stx.m0.probe-delegation.v1".to_owned();
     assert!(d.admits("mlx5_1").is_err());
+}
+
+fn seen(pci_bdf: &str, simulated: bool) -> kat::Observed {
+    kat::Observed {
+        pci_bdf: pci_bdf.to_owned(),
+        simulated,
+        ec_granularity: 64,
+    }
+}
+
+/// SEAM-26 INV-NVP-02 / F44, the second half after discovery. ALLOW: the device at the delegated BDF (either hex
+/// case), and the SIMULATED null device that reports no address. DENY: another function (the NVMe-oF SF's parent PF),
+/// and a real device that reports no address.
+#[test]
+fn doca_kat_delegation_binds_the_function() {
+    let d = delegation("mlx5_1");
+    assert_eq!(d.binds(&seen("0000:03:00.1", false)), Ok(()));
+    let mut upper = delegation("mlx5_1");
+    upper.resource = "fn/0000:03:0a.1".to_owned();
+    assert_eq!(upper.binds(&seen("0000:03:0A.1", false)), Ok(()));
+    assert!(d.binds(&seen("0000:03:00.0", false)).is_err());
+    assert!(d.binds(&seen("", false)).is_err());
+    assert_eq!(d.binds(&seen("", true)), Ok(()));
+    // a simulated device that does report an address still has to match it
+    assert!(d.binds(&seen("0000:03:00.0", true)).is_err());
+}
+
+fn done(correlation: u64) -> Completion {
+    Completion::Ok {
+        task: TaskId(correlation),
+        correlation,
+        bytes_out: 1,
+    }
+}
+
+/// A completion is credited only to the task with its correlation; one for an earlier, timed-out task is counted as
+/// late and dropped, never taken for the current task.
+#[test]
+fn doca_kat_completion_matched_by_correlation() {
+    let mut late = 0;
+    let late_fail = Completion::Failed {
+        task: TaskId(4),
+        correlation: 4,
+        status: ShimStatus::DataIntegrity,
+        quiesced: true,
+    };
+    let mut polled = vec![late_fail, done(5)];
+    assert_eq!(kat::pick(&mut polled, 5, &mut late), Some(done(5)));
+    assert_eq!((late, polled.len()), (1, 0));
+    let mut polled = vec![done(5)];
+    assert_eq!(kat::pick(&mut polled, 6, &mut late), None);
+    assert_eq!(late, 2);
+}
+
+/// An outcome: `flags` is (accepted, matches, no_data).
+fn out(kind: &'static str, case: &str, flags: (bool, bool, bool)) -> kat::Outcome {
+    kat::Outcome {
+        kind,
+        case: case.to_owned(),
+        accepted: flags.0,
+        matches: flags.1,
+        status: None,
+        quiesced: None,
+        no_data: flags.2,
+    }
+}
+
+const PASS: (bool, bool, bool) = (true, true, false);
+const REFUSED: (bool, bool, bool) = (false, false, false);
+const TIMED_OUT: (bool, bool, bool) = (false, false, true);
+
+/// A task that never completes is NO DATA (exit 2): not an EC failure, not an LZ4 refusal, not a pass. A real
+/// failure or quarantined memory still wins (exit 1).
+#[test]
+fn doca_kat_timeout_is_no_data() {
+    let good = [
+        out("ec-encode", "cauchy-4+2", PASS),
+        out("lz4", "block/text-4k/reference", PASS),
+        out("lz4", "frame-plain/t/truncated-end-mark", REFUSED),
+    ];
+    assert_eq!(kat::score(&good, 0).exit, 0);
+    let mut late = good.to_vec();
+    late.push(out("ec-recover", "cauchy-4+2", TIMED_OUT));
+    late.push(out("lz4", "frame-plain/t/reference", TIMED_OUT));
+    let s = kat::score(&late, 0);
+    assert_eq!((s.ec_failed, s.lz4_wrong_output), (0, 0));
+    assert_eq!((s.no_data, s.exit), (2, 2));
+    assert_eq!(kat::score(&late, 4096).exit, 1);
+    // a truncated frame that decodes is wrong output, whatever else timed out
+    late.push(out("lz4", "frame-plain/z/truncated-end-mark", PASS));
+    assert_eq!(kat::score(&late, 0).exit, 1);
 }
 
 /// The shim's matrix id 1 equals CP-012's independent Cauchy coefficients for every cauchy case, and the cases that
@@ -157,14 +256,18 @@ fn load_null() -> NativeContext {
 #[ignore = "needs NVSTX_SHIM_LIB; run by native/nvidia-shim/tools/qualify.sh"]
 fn doca_kat_null_backend_positive_control() {
     let c = load_null();
-    let g = kat::ec_granularity(&c, "nvstx_null0").expect("discover");
+    let seen = kat::observe(&c, "nvstx_null0").expect("discover");
+    assert!(seen.simulated, "the null backend reports SIMULATED engines");
+    assert_eq!(delegation("nvstx_null0").binds(&seen), Ok(()));
     let dev: Arc<_> = c.open_device("nvstx_null0").expect("device");
     let (cases, _) = kat::ec_cases(&ec_text()).expect("parse");
-    let ec = kat::run_ec(&dev, &cases, g, 1000).expect("run ec");
+    let mut late = 0;
+    let ec = kat::run_ec(&dev, &cases, seen.ec_granularity, 1000, &mut late).expect("run ec");
     assert_eq!(ec.len(), 2 * cases.len());
     assert!(ec.iter().all(|o| o.accepted && o.matches), "{ec:?}");
     let v = kat::lz4_vectors(&lz4_text()).expect("parse");
-    let lz = kat::run_lz4(&dev, &v, 1000).expect("run lz4");
+    let lz = kat::run_lz4(&dev, &v, 1000, &mut late).expect("run lz4");
+    assert_eq!(late, 0);
     assert_eq!(lz.len(), v.len());
     for (o, x) in lz.iter().zip(&v) {
         if x.form == "block" {

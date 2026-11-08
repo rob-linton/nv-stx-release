@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use nv_stx_nvidia::{
     Access, Codec, Completion, Device, EC_MATRIX_CAUCHY_GF256, Engine, EngineConfig, EngineKind,
-    NativeContext, NativeError, Op, OwnedBuffer, OwnerTag, Region, RegistrableMemory,
+    NativeContext, NativeError, Op, OwnedBuffer, OwnerTag, Region, RegistrableMemory, Support,
 };
 use serde::Deserialize;
 
@@ -48,8 +48,9 @@ pub(crate) const DELEGATION_SCHEMA: &str = "nv-stx.m0.probe-delegation.v0";
 
 impl Delegation {
     /// SEAM-26 INV-NVP-02 (F44): engine open, registration and task submission only on the delegated function.
-    /// Refuses a wrong schema, another device, an empty record or approval, and a resource that is not a function or
-    /// subfunction selector.
+    /// Refuses a wrong schema, another device, an empty record or approval, and a resource that is not a function
+    /// selector: a subfunction (the NVMe-oF SF, registry R3) is never a probe target (WP-M0-04 design note, R3 row).
+    /// Runs before the shim is loaded; `binds` completes the check once discovery has run.
     pub(crate) fn admits(&self, device: &str) -> Result<(), String> {
         if self.schema != DELEGATION_SCHEMA {
             return Err(format!(
@@ -66,14 +67,69 @@ impl Delegation {
         if self.record.trim().is_empty() || self.approved_by.trim().is_empty() {
             return Err("delegation without a registry record or an approval".to_owned());
         }
-        if !(self.resource.starts_with("fn/") || self.resource.starts_with("sf/")) {
+        if self.bdf().is_empty() {
             return Err(format!(
-                "delegated resource {:?} is not a fn/ or sf/ selector",
+                "delegated resource {:?} is not a fn/<bdf> selector",
                 self.resource
             ));
         }
         Ok(())
     }
+
+    /// The BDF of the delegated `fn/<bdf>` resource; empty for any other selector.
+    fn bdf(&self) -> &str {
+        self.resource.strip_prefix("fn/").unwrap_or_default()
+    }
+
+    /// SEAM-26 INV-NVP-02 (F44): the device discovery found under `--device` is the delegated function: its PCI address
+    /// equals the record's BDF (ASCII case-insensitive). A device that reports no address is refused, except a
+    /// SIMULATED one (the null backend, whose engines the runtime reports `Simulated`; a DOCA device never does).
+    pub(crate) fn binds(&self, seen: &Observed) -> Result<(), String> {
+        if seen.pci_bdf.is_empty() {
+            return if seen.simulated {
+                Ok(())
+            } else {
+                Err("the device reports no PCI address: it cannot be bound".to_owned())
+            };
+        }
+        if !seen.pci_bdf.eq_ignore_ascii_case(self.bdf()) {
+            return Err(format!(
+                "the device is at {:?}, the delegation names {:?}: no engine is opened",
+                seen.pci_bdf, self.resource
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What discovery reports for the probed device (a capability read: no engine is opened).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Observed {
+    pub(crate) pci_bdf: String,
+    /// Some engine reports `Support::Simulated` and none `Present` (the null backend leaves AES-GCM
+    /// `NotImplemented`; SEAM-10 INV-FFI-28: a runtime observation, not the device name).
+    pub(crate) simulated: bool,
+    /// The EC engine's `block_size_multiple`; 0 when the device reports no EC engine (`Engine::open` then refuses).
+    pub(crate) ec_granularity: u32,
+}
+
+/// Discovery of `device` alone. Runs before `open_device`: discovery opens and closes the device itself.
+pub(crate) fn observe(ctx: &NativeContext, device: &str) -> Result<Observed, String> {
+    let seen = ctx.discover(&[device]).map_err(e("discover"))?;
+    let d = seen
+        .iter()
+        .find(|d| d.name == device)
+        .ok_or_else(|| format!("discovery does not report {device:?}"))?;
+    Ok(Observed {
+        pci_bdf: d.pci_bdf.clone(),
+        simulated: d.engines.iter().any(|x| x.support == Support::Simulated)
+            && !d.engines.iter().any(|x| x.support == Support::Present),
+        ec_granularity: d
+            .engines
+            .iter()
+            .find(|x| x.engine_kind == EngineKind::Ec as u32)
+            .map_or(0, |x| x.block_size_multiple),
+    })
 }
 
 /// `key = value` blocks: a block starts at its first key (`case` or `vector`) and runs to the next blank line.
@@ -288,6 +344,8 @@ pub(crate) struct Outcome {
     pub(crate) status: Option<String>,
     /// For a failed completion: whether the memory was quiesced (false = quarantined).
     pub(crate) quiesced: Option<bool>,
+    /// No completion for this task within the poll bound: NO DATA, never a refusal or a pass.
+    pub(crate) no_data: bool,
 }
 
 fn buf(len: usize) -> Result<Arc<dyn RegistrableMemory>, String> {
@@ -300,12 +358,37 @@ fn e(op: &str) -> impl Fn(NativeError) -> String + '_ {
     move |x| format!("{op}: {x:?}")
 }
 
-/// Polls for the one task in flight (bounded: the shim never times out a task, so the deadline lives here).
-fn wait(eng: &mut Engine, rounds: u32) -> Result<Option<Completion>, String> {
+fn correlation(c: &Completion) -> u64 {
+    match c {
+        Completion::Ok { correlation, .. } | Completion::Failed { correlation, .. } => *correlation,
+    }
+}
+
+/// Takes the completion for `want` out of `polled` and drops the rest, counting them in `late`: a completion for
+/// another correlation belongs to an earlier task that timed out (its outcome is already NO DATA), never to this one.
+pub(crate) fn pick(polled: &mut Vec<Completion>, want: u64, late: &mut u32) -> Option<Completion> {
+    let mut found = None;
+    for c in polled.drain(..) {
+        if found.is_none() && correlation(&c) == want {
+            found = Some(c);
+        } else {
+            *late += 1;
+        }
+    }
+    found
+}
+
+/// Polls for the task submitted with `want` (bounded: the shim never times out a task, so the deadline lives here).
+fn wait(
+    eng: &mut Engine,
+    want: u64,
+    rounds: u32,
+    late: &mut u32,
+) -> Result<Option<Completion>, String> {
     let mut out = Vec::new();
     for _ in 0..rounds {
         eng.poll(&mut out, 8).map_err(e("poll"))?;
-        if let Some(c) = out.pop() {
+        if let Some(c) = pick(&mut out, want, late) {
             return Ok(Some(c));
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -327,6 +410,7 @@ fn outcome(
         matches,
         status,
         quiesced,
+        no_data: false,
     };
     Ok(match c {
         Some(Completion::Ok { bytes_out, .. }) if bytes_out == expect => {
@@ -341,12 +425,15 @@ fn outcome(
         Some(Completion::Failed {
             status, quiesced, ..
         }) => o(false, false, Some(format!("{status:?}")), Some(quiesced)),
-        None => o(
-            false,
-            false,
-            Some("no completion within the poll bound (NO DATA; memory stays pinned)".to_owned()),
-            None,
-        ),
+        None => Outcome {
+            no_data: true,
+            ..o(
+                false,
+                false,
+                Some("no completion in the poll bound (NO DATA; stays pinned)".to_owned()),
+                None,
+            )
+        },
     })
 }
 
@@ -362,19 +449,8 @@ fn refused(kind: &'static str, case: &str, x: NativeError) -> Outcome {
         matches: false,
         status: Some(status),
         quiesced: None,
+        no_data: false,
     }
-}
-
-/// The EC engine's `block_size_multiple` on `device`, from discovery (a capability read, no engine opened); 0 when the
-/// device reports no EC engine, and `Engine::open` then refuses.
-pub(crate) fn ec_granularity(ctx: &NativeContext, device: &str) -> Result<u32, String> {
-    let seen = ctx.discover(&[device]).map_err(e("discover"))?;
-    Ok(seen
-        .iter()
-        .filter(|d| d.name == device)
-        .flat_map(|d| &d.engines)
-        .find(|x| x.engine_kind == EngineKind::Ec as u32)
-        .map_or(0, |x| x.block_size_multiple))
 }
 
 /// EC encode and recover for every usable case. `granularity` is the engine's `block_size_multiple`: a fragment
@@ -385,6 +461,7 @@ pub(crate) fn run_ec(
     cases: &[EcCase],
     granularity: u32,
     rounds: u32,
+    late: &mut u32,
 ) -> Result<Vec<Outcome>, String> {
     let mut eng =
         Engine::open(dev, EngineKind::Ec, EngineConfig::default()).map_err(e("engine_open ec"))?;
@@ -428,7 +505,7 @@ pub(crate) fn run_ec(
         let enc = match sub {
             Err(x) => refused("ec-encode", &c.name, x),
             Ok(_) => {
-                let done = wait(&mut eng, rounds)?;
+                let done = wait(&mut eng, 2 * n as u64, rounds, late)?;
                 outcome("ec-encode", &c.name, done, (m * bs) as u64, || {
                     let mut got = vec![0u8; bs];
                     for (i, p) in c.parity.iter().enumerate() {
@@ -476,7 +553,7 @@ pub(crate) fn run_ec(
         res.push(match sub {
             Err(x) => refused("ec-recover", &c.name, x),
             Ok(_) => {
-                let done = wait(&mut eng, rounds)?;
+                let done = wait(&mut eng, 2 * n as u64 + 1, rounds, late)?;
                 outcome("ec-recover", &c.name, done, (er * bs) as u64, || {
                     let mut got = vec![0u8; bs];
                     for (i, d) in c.data.iter().take(er).enumerate() {
@@ -499,6 +576,7 @@ pub(crate) fn run_lz4(
     dev: &Arc<Device>,
     vectors: &[Lz4Vector],
     rounds: u32,
+    late: &mut u32,
 ) -> Result<Vec<Outcome>, String> {
     let mut eng = Engine::open(dev, EngineKind::Decompress, EngineConfig::default())
         .map_err(e("engine_open decompress"))?;
@@ -523,7 +601,7 @@ pub(crate) fn run_lz4(
         res.push(match sub {
             Err(x) => refused("lz4", &v.name, x),
             Ok(_) => {
-                let done = wait(&mut eng, rounds)?;
+                let done = wait(&mut eng, n as u64, rounds, late)?;
                 outcome("lz4", &v.name, done, pl as u64, || {
                     let mut got = vec![0u8; pl];
                     r.read(sl as u64, &mut got).map_err(e("read"))?;
@@ -533,4 +611,46 @@ pub(crate) fn run_lz4(
         });
     }
     Ok(res)
+}
+
+/// The run's verdict over every outcome.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Score {
+    /// EC tasks that completed but were refused, failed or gave a wrong answer.
+    pub(crate) ec_failed: usize,
+    /// Accepted LZ4 tasks whose output is wrong: a positive that does not match, or a negative that decodes.
+    pub(crate) lz4_wrong_output: usize,
+    /// Tasks with no completion within the poll bound.
+    pub(crate) no_data: usize,
+    /// 0 pass, 1 a failure or quarantined memory, 2 NO DATA (no failure, but a task never completed).
+    pub(crate) exit: u8,
+}
+
+pub(crate) fn is_negative(o: &Outcome) -> bool {
+    o.case.ends_with("/truncated-end-mark")
+}
+
+pub(crate) fn score(all: &[Outcome], quarantined_bytes: u64) -> Score {
+    let ec_failed = all
+        .iter()
+        .filter(|o| o.kind != "lz4" && !o.no_data && !(o.accepted && o.matches))
+        .count();
+    let lz4_wrong_output = all
+        .iter()
+        .filter(|o| o.kind == "lz4" && o.accepted && (o.matches == is_negative(o)))
+        .count();
+    let no_data = all.iter().filter(|o| o.no_data).count();
+    let exit = if ec_failed > 0 || lz4_wrong_output > 0 || quarantined_bytes > 0 {
+        1
+    } else if no_data > 0 {
+        2
+    } else {
+        0
+    };
+    Score {
+        ec_failed,
+        lz4_wrong_output,
+        no_data,
+        exit,
+    }
 }
