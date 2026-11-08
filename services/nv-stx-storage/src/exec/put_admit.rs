@@ -26,8 +26,36 @@ pub(crate) fn zero_plugin_gate() -> Arc<dyn HookDispatcher> {
     Arc::new(nv_stx_extension::zero_plugin::ZeroPluginHost)
 }
 
-/// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code.
+/// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code. With
+/// `package` (a provider answers the gate), the call is recorded as the Dispatch's `ext.hook` span (WP-D1-07 task 6,
+/// span table of SEAM-18 §3.14): hook, package digest, binding generation, mode and outcome. Without one (the
+/// zero-plugin host) no hook runs and nothing is recorded (SEAM-16 INV-EXT-38).
 pub(crate) fn run(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    let Some(package) = package else {
+        return gate_answer(gate, ctx, t);
+    };
+    let timer = super::spans::Timer::start();
+    let answer = gate_answer(gate, ctx, t);
+    let outcome = match &answer {
+        Ok(()) => "continue",
+        Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
+    };
+    timer.end_hook(super::spans::HookSpan {
+        hook: "put.admit",
+        package,
+        mode: "sync",
+        outcome,
+    });
+    answer
+}
+
+/// The gate's answer for `t`, as [`run`] returns it.
+fn gate_answer(
     gate: &dyn HookDispatcher,
     ctx: &RequestContext,
     t: &px::PutTarget,

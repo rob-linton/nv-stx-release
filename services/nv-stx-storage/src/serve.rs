@@ -536,7 +536,10 @@ async fn start_and_serve(
             #[cfg(feature = "dev-gate")]
             let host = match &cfg.dev_gate {
                 Some(g) => {
-                    let host = host.with_gate(Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())));
+                    let host = host.with_gate(
+                        Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                        g.release_digest,
+                    );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,
