@@ -141,7 +141,7 @@ impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
     /// Every registered bit (bits 0-21 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_001F_FFFF);
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_003F_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -311,21 +311,25 @@ mod tests {
             || b == 17
             || b == 18
             || b == 19
-            || b == 20
+            || b == 21
             || b == 64));
         assert_eq!(
-            FeatureSet::from_bits(1 << 21 | 1 << 127)
+            FeatureSet::from_bits(1 << 30 | 1 << 127)
                 .unregistered()
                 .bits()
                 .collect::<Vec<_>>(),
-            [21, 127]
+            [30, 127]
         );
         assert!(FeatureSet::REGISTERED.unregistered().is_empty());
         assert_eq!(FeatureSet::from_bits(5).to_bits(), 5);
-        assert_eq!(Feature::from_bit(21), None);
+        assert_eq!(Feature::from_bit(30), None);
         assert_eq!(
             Feature::from_bit(20).map(Feature::name),
             Some("exec.early-windows")
+        );
+        assert_eq!(
+            Feature::from_bit(21).map(Feature::name),
+            Some("meta.list-versions")
         );
         assert_eq!(
             Feature::from_bit(19).map(Feature::name),

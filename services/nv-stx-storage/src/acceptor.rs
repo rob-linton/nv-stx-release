@@ -862,7 +862,7 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         .with(Feature::EXEC_RESERVE_INLINE);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
-        // S4.6 slice 3b: bit 20 too, since this META host's CP-019 serves ListObjects' versions mode
+        // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
         supported = supported
             .with(Feature::META_POLICY_STATE)
             .with(Feature::META_LIST_VERSIONS);
@@ -2937,7 +2937,7 @@ mod tests {
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert_eq!(o.role, ServiceRole::Storage);
-        // PRESERVE (Q8): with a META host, bits 15 and 20 (the versions-mode ListObjects the host answers) are
+        // PRESERVE (Q8): with a META host, bits 15 and 21 (the versions-mode ListObjects the host answers) are
         // supported and still never required; nothing else changes
         let m = local_hello(true).expect("offer");
         assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
@@ -2946,7 +2946,7 @@ mod tests {
             m.offer.supported(),
             s.with(Feature::META_POLICY_STATE)
                 .with(Feature::META_LIST_VERSIONS),
-            "bits 15 and 20 are the only difference"
+            "bits 15 and 21 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
     }

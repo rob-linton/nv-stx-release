@@ -283,7 +283,7 @@ pub(crate) struct Script {
     /// With [`Script::responder`]: the EVENT bodies sent on a request's stream, each with a credit of the acceptor's
     /// machine, before the responder's RESPONSE (an EXEC GET's `Accepted`, windows and `StreamEnd`).
     pub(crate) events: Option<EventsFor>,
-    /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 20 `meta.list-versions`, as a META host
+    /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
     /// does; off, it is an older storage that would answer a versions request with a head page.
     pub(crate) list_versions: bool,
 }

@@ -919,7 +919,7 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256)
         .with(Feature::META_POLICY_STATE)
-        // S4.6 slice 3b: a versions-mode ListObjects is sent only on a session that negotiated bit 20
+        // S4.6 slice 3b: a versions-mode ListObjects is sent only on a session that negotiated bit 21
         .with(Feature::META_LIST_VERSIONS)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
         .with(Feature::EXEC_COMPLETE_CONTINUATION)

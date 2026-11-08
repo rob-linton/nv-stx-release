@@ -267,7 +267,7 @@ fn script(s: &StorageId, d: &Arc<Double>) -> Script {
     let d = Arc::clone(d);
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
-    // S4.6 slice 3b: a storage before slice 3b offers no bit 20
+    // S4.6 slice 3b: a storage before slice 3b offers no bit 21
     sc.list_versions = !d.no_list_versions;
     sc.responder = Some(Arc::new(
         move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
@@ -7833,7 +7833,7 @@ fn get_bucket_versioning_reads_the_state_and_list_versions_lists_a_versioned_buc
             .contains("<Status>"),
         "PRESERVE Unversioned renders no Status"
     );
-    // DENY (review H2, version skew): a storage that does not offer bit 20 `meta.list-versions` would answer a head
+    // DENY (review H2, version skew): a storage that does not offer bit 21 `meta.list-versions` would answer a head
     // page, which renders hidden versions as null and latest; a versioned bucket's ListObjectVersions is then 501
     // NotImplemented, as before slice 3b, and no ListObjects is sent
     for v in [Versioning::Enabled, Versioning::Suspended] {
@@ -7846,7 +7846,7 @@ fn get_bucket_versioning_reads_the_state_and_list_versions_lists_a_versioned_buc
             &x,
             501,
             "NotImplemented",
-            "ListObjectVersions over a storage without bit 20",
+            "ListObjectVersions over a storage without bit 21",
         );
         assert_eq!(d.calls(double::LIST_OBJECTS), 0, "{v:?}: nothing sent");
     }
