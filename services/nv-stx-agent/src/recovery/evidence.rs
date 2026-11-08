@@ -23,9 +23,9 @@ use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{err, id};
 use nv_stx_identity::floors::{FloorError, IdentityFloors};
 use nv_stx_mgmt_api::recovery::{
-    EvidenceSection, FloorsEvidence, IdentityEvidence, JournalEvidence, PendingOperation,
-    PendingOperationsEvidence, ProviderEvidence, ProvidersEvidence, RecoveryEvidence,
-    RoleAdmissionFloor, StateShareEvidence,
+    CorruptOperation, EvidenceSection, FloorsEvidence, IdentityEvidence, JournalEvidence,
+    PendingOperation, PendingOperationsEvidence, ProviderEvidence, ProvidersEvidence,
+    RecoveryEvidence, RoleAdmissionFloor, StateShareEvidence,
 };
 
 use super::login::{Reply, now_ms, standing_session, tier_name};
@@ -129,11 +129,11 @@ fn wire_name(v: impl serde::Serialize) -> Option<String> {
         .and_then(|j| j.as_str().map(str::to_owned))
 }
 
-fn pending_operations(host: &ClaimHost) -> EvidenceSection<PendingOperationsEvidence> {
+pub(crate) fn pending_operations(host: &ClaimHost) -> EvidenceSection<PendingOperationsEvidence> {
     let Some(packages) = host.packages.as_ref() else {
         return EvidenceSection::unavailable(err::ERR_DEPENDENCY_UNAVAILABLE);
     };
-    let Ok(records) = packages.pending_operations() else {
+    let Ok((records, corrupt)) = packages.pending_operations() else {
         tracing::warn!("recovery evidence: the operations store is unreadable");
         return EvidenceSection::unavailable(err::ERR_DEPENDENCY_UNAVAILABLE);
     };
@@ -148,8 +148,20 @@ fn pending_operations(host: &ClaimHost) -> EvidenceSection<PendingOperationsEvid
             state,
         });
     }
+    // SEAM-19 INV-DEP-44: a corrupt operation is listed by id with its marker (never its payload), so the evidence
+    // never hides it behind `available: true`
+    let corrupt_count = corrupt.len().to_string();
+    let corrupt_operations = corrupt
+        .into_iter()
+        .map(|id| CorruptOperation {
+            id: id.to_text(),
+            corrupt: true,
+        })
+        .collect();
     EvidenceSection::Available(PendingOperationsEvidence {
         operations,
+        corrupt_operations,
+        corrupt_count,
         // SEAM-17 INV-MGT-34: the core upgrade path is not wired into the agent, so its state is planned, never "none"
         core_upgrade: EvidenceSection::unavailable(err::ERR_FEATURE_PLANNED),
     })

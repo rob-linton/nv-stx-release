@@ -1467,6 +1467,55 @@ fn a_corrupt_operation_is_an_error_never_an_older_rev() {
     assert_eq!((op_records_of(&h, &a_id), op_records_of(&h, &b_id)), (2, 2));
 }
 
+/// WP-D1-18 slice 2 (XO-raised HIGH): `GET /v1/recovery/evidence` never hides a corrupt operation behind
+/// `available: true`. On the bed of `a_corrupt_operation_is_an_error_never_an_older_rev` (A corrupt, B valid), the
+/// pending-operations section is available and lists A in `corrupt_operations` by id with `corrupt: true` and
+/// `corrupt_count` "1", with nothing of A's record (no kind, state or target); A is not among the pending operations
+/// and the valid B is.
+#[test]
+fn recovery_evidence_lists_a_corrupt_operation_by_id_only() {
+    use nv_stx_mgmt_api::recovery::EvidenceSection;
+    let d = tmp("evidence-corrupt");
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let epoch = nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap();
+    let mint = |b: u8| {
+        ops::mint(
+            &PackageUploadId::from_bytes([b; 16]).unwrap(),
+            initiator,
+            None,
+            epoch,
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    let (a, b) = (mint(0x31), mint(0x32));
+    {
+        let h = host(&d.0, card_facts());
+        let _ = tokens(&h);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        let (ty, _, payload) = ops::entry(&a).unwrap();
+        journal.append_batch(&[(ty, 1, payload.clone())]).unwrap();
+        journal.append_batch(&[ops::entry(&b).unwrap()]).unwrap();
+        // A's rev 2: undecodable (payload_version 2), but key 1 still names A
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let (a_id, b_id) = (a.operation_id.to_text(), b.operation_id.to_text());
+    let EvidenceSection::Available(p) = crate::recovery::evidence::pending_operations(&h) else {
+        panic!("the pending operations section is not available");
+    };
+    assert_eq!(p.corrupt_count, "1");
+    assert_eq!(p.corrupt_operations.len(), 1);
+    assert_eq!(p.corrupt_operations[0].id, a_id);
+    assert!(p.corrupt_operations[0].corrupt);
+    assert!(p.operations.iter().all(|o| o.id != a_id));
+    assert!(p.operations.iter().any(|o| o.id == b_id));
+    // by id only: the serialized corrupt entry is exactly {id, corrupt}
+    let v = serde_json::to_value(&p.corrupt_operations[0]).unwrap();
+    assert_eq!(v, serde_json::json!({ "id": a_id, "corrupt": true }));
+}
+
 /// Every `0x0040` record in the journal, decodable or not.
 fn op_record_count(h: &Arc<ClaimHost>) -> usize {
     use nv_stx_mgmt_api::operation as op;

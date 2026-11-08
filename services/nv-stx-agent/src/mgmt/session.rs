@@ -450,7 +450,22 @@ async fn route<S: AsyncRead + Unpin>(
         Err(code) if code == auz::AUZ_DEPENDENCY_UNAVAILABLE => {
             return Answer::Refused(Refusal::problem(code));
         }
-        Err(code) => return Answer::Unauthenticated(code),
+        Err(code) => {
+            // SEAM-14 INV-AUZ-13: a Recovery row exists only for the recovery session, so any credential that fails here
+            // on one is the wrong credential, 401 with its problem body, never an empty answer (an nvx1a_ whose
+            // principal holds no account would otherwise render AUZ_PRINCIPAL_INACTIVE, registered 403, as nothing).
+            // Route-local until the general refusal rule after #1499 lands, which makes it redundant; remove it then.
+            let path = head
+                .target
+                .split_once('?')
+                .map_or(head.target.as_str(), |(p, _)| p);
+            if route::resolve(&head.method, path)
+                .is_some_and(|(row, _)| matches!(row.class, RouteClass::Recovery { .. }))
+            {
+                return Answer::Unauthenticated(auz::AUZ_TOKEN_INVALID);
+            }
+            return Answer::Unauthenticated(code);
+        }
     };
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {

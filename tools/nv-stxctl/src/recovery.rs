@@ -628,6 +628,12 @@ fn evidence_lines(e: &RecoveryEvidence) -> Vec<String> {
                     .iter()
                     .map(|o| format!("operation {} {} {}", o.kind, o.id, o.state)),
             );
+            l.extend(
+                p.corrupt_operations
+                    .iter()
+                    .map(|o| format!("operation {} corrupt", o.id)),
+            );
+            l.push(format!("corrupt_operations {}", p.corrupt_count));
             l.push(match &p.core_upgrade {
                 EvidenceSection::Available(o) => format!("core_upgrade {} {}", o.id, o.state),
                 s => unavailable_line("core_upgrade", s).unwrap_or_default(),
@@ -1602,7 +1608,7 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
-        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","collected_at":"2026-11-09T01:02:03.004Z","session":{"session_id":"ss_0123456789abcdefghjkmnpqrs","key_id":"sha256:abab","expires_at":"2026-11-09T01:10:00.000Z"},"journal":{"available":true,"value":{"writable":true,"audit_tier":"normal","last_seq":"42","live_records":"40","state_share":{"used_bytes":"1024","budget_bytes":"4194304"}}},"identity":{"available":true,"value":{"node_id":"nd_0123456789abcdefghjkmnpqrs","mode":"production","development_epoch":"1"}},"floors":{"available":false,"reason":"ID_FLOOR_ROLLBACK"},"providers":{"available":true,"value":{"providers":[{"name":"nv-stx-provider@cp-023","release":null,"state":"not_installed"}]}},"pending_operations":{"available":true,"value":{"operations":[{"kind":"upload_complete","id":"op_0123456789abcdefghjkmnpqrs","state":"running"}],"core_upgrade":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}},"last_admission":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}"#;
+        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","collected_at":"2026-11-09T01:02:03.004Z","session":{"session_id":"ss_0123456789abcdefghjkmnpqrs","key_id":"sha256:abab","expires_at":"2026-11-09T01:10:00.000Z"},"journal":{"available":true,"value":{"writable":true,"audit_tier":"normal","last_seq":"42","live_records":"40","state_share":{"used_bytes":"1024","budget_bytes":"4194304"}}},"identity":{"available":true,"value":{"node_id":"nd_0123456789abcdefghjkmnpqrs","mode":"production","development_epoch":"1"}},"floors":{"available":false,"reason":"ID_FLOOR_ROLLBACK"},"providers":{"available":true,"value":{"providers":[{"name":"nv-stx-provider@cp-023","release":null,"state":"not_installed"}]}},"pending_operations":{"available":true,"value":{"operations":[{"kind":"upload_complete","id":"op_0123456789abcdefghjkmnpqrs","state":"running"}],"corrupt_operations":[{"id":"op_1123456789abcdefghjkmnpqrs","corrupt":true}],"corrupt_count":"1","core_upgrade":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}},"last_admission":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}"#;
         let token = "nvx1v_ZXZpZGVuY2VzZXNzaW9udG9rZW4";
         let mine: &OwnerCheck = &remote::process_owns;
         for output in [Output::Table, Output::Json] {
@@ -1646,6 +1652,8 @@ mod tests {
                         "floors unavailable ID_FLOOR_ROLLBACK\n",
                         "provider nv-stx-provider@cp-023 not_installed release none\n",
                         "operation upload_complete op_0123456789abcdefghjkmnpqrs running\n",
+                        "operation op_1123456789abcdefghjkmnpqrs corrupt\n",
+                        "corrupt_operations 1\n",
                         "core_upgrade unavailable ERR_FEATURE_PLANNED\n",
                         "last_admission unavailable ERR_FEATURE_PLANNED\n",
                     ] {

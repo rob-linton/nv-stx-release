@@ -1031,8 +1031,23 @@ pub struct ProviderEvidence {
 pub struct PendingOperationsEvidence {
     /// The non-terminal operations of the operations store, newest first.
     pub operations: Vec<PendingOperation>,
+    /// The operations marked corrupt (their records do not decode), by id only: never a payload. Listed so evidence
+    /// never hides a broken operation behind `available: true`.
+    pub corrupt_operations: Vec<CorruptOperation>,
+    /// The number of entries in `corrupt_operations`, as a decimal string.
+    pub corrupt_count: String,
     /// The core upgrade in progress, from its own source.
     pub core_upgrade: EvidenceSection<PendingOperation>,
+}
+
+/// One operation marked corrupt in [`PendingOperationsEvidence`]: its id and the marker, nothing of its record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorruptOperation {
+    /// The `op_` id.
+    pub id: String,
+    /// Always `true`.
+    pub corrupt: bool,
 }
 
 /// One pending operation in [`PendingOperationsEvidence`].

@@ -942,12 +942,22 @@
                           { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
                         ]
                       },
+                      "corrupt_count": { "pattern": "^(0|[1-9][0-9]*)$", "type": "string" },
+                      "corrupt_operations": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": { "corrupt": { "enum": [true], "type": "boolean" }, "id": { "type": "string" } },
+                          "required": ["id", "corrupt"],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
                       "operations": {
                         "items": { "$ref": "#/components/schemas/RecoveryPendingOperation" },
                         "type": "array"
                       }
                     },
-                    "required": ["operations", "core_upgrade"],
+                    "required": ["operations", "corrupt_operations", "corrupt_count", "core_upgrade"],
                     "type": "object"
                   }
                 },

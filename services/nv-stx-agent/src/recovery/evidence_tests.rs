@@ -324,8 +324,15 @@ fn recovery_evidence_needs_this_nodes_recovery_session() {
     }
     let r = mgmt(&h, &get(RECOVERY_EVIDENCE_PATH, Some(&tok)));
     assert_refused("the recovery token on agent.mgmt", &r, "AUZ_TOKEN_INVALID");
-    // (an nvx1a_ whose principal holds no account on agent.mgmt is #1499's case and the follow-up general refusal
-    // rule's, not this slice's)
+    // DENY (XO-raised HIGH): an nvx1a_ whose principal holds no account, on agent.mgmt, gets the 401 problem, never an
+    // empty answer (route-local until the general refusal rule after #1499)
+    let r = mgmt(&h, &get(RECOVERY_EVIDENCE_PATH, Some(&node_token)));
+    assert_refused(
+        "a node token without an account on agent.mgmt",
+        &r,
+        "AUZ_TOKEN_INVALID",
+    );
+    assert!(r.1.contains("www-authenticate: Bearer"), "{}", r.1);
     let admin = claimed_token(&h);
     let r = mgmt(&h, &get(RECOVERY_EVIDENCE_PATH, Some(&admin)));
     assert_refused("a node session on agent.mgmt", &r, "MGT_AUTHORITY_MISMATCH");

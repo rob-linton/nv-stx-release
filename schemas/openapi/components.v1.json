@@ -975,9 +975,22 @@
                   "value": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["operations", "core_upgrade"],
+                    "required": ["operations", "corrupt_operations", "corrupt_count", "core_upgrade"],
                     "properties": {
                       "operations": { "type": "array", "items": { "$ref": "#/components/schemas/RecoveryPendingOperation" } },
+                      "corrupt_operations": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["id", "corrupt"],
+                          "properties": {
+                            "id": { "type": "string" },
+                            "corrupt": { "type": "boolean", "enum": [true] }
+                          }
+                        }
+                      },
+                      "corrupt_count": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
                       "core_upgrade": {
                         "oneOf": [
                           {
