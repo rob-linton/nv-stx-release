@@ -10,7 +10,7 @@
 //! the build-directory lock before it runs test binaries, so the nested build does not wait on the outer one; the build
 //! is bounded by [`BUILD_TIMEOUT`] and a timeout or failure PANICS (never a skip).
 //!
-//! The operator path to the pin: `serve` writes its `console.api` leaf as DER to `<state-dir>/console-tls.der`, and
+//! The operator path to the pin: `serve` writes its TLS anchor as DER to `<state-dir>/console-tls.der`, and
 //! `nv-stx-console pin` prints its SHA-256; the tests hash that file themselves and check `pin` against it.
 #![allow(
     clippy::unwrap_used,
@@ -373,7 +373,7 @@ impl RealConsole {
         format!("https://{NAME}:{}", self.port)
     }
 
-    /// The anchor the operator pins: SHA-256 of `console-tls.der` (the self-signed leaf is its own anchor).
+    /// The anchor the operator pins: SHA-256 of `console-tls.der` (the console's TLS anchor, which signs its leaf).
     fn anchor_sha256(&self) -> [u8; 32] {
         sha256(&self.cert_der)
     }
