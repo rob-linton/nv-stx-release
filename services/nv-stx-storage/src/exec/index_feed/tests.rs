@@ -1078,3 +1078,223 @@ fn s42h_a_deleted_or_marked_heads_entries_are_removed_and_a_siblings_stay() {
     assert_eq!(block_on(ct_only.run_once(&mem)), IndexRun::default());
     assert_eq!(*mem.rows.lock().unwrap(), rows);
 }
+
+/// The in-memory store's side of the start-time pass (what CP-019's `bed_rewrite_index_definitions` does on TiKV):
+/// every IndexDefinition row of `ns`, at most `max` (more is `MD_BOUND_EXCEEDED`, nothing written), rewritten at its
+/// revision + 1 where `rule` answers a new body.
+impl StartRewrite for Mem {
+    fn rewrite_definitions(
+        &self,
+        ns: &nv_stx_types::NamespaceScope,
+        max: usize,
+        rule: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+    ) -> impl core::future::Future<Output = Result<usize, NvStxError>> + Send {
+        let mut rows = self.rows.lock().unwrap();
+        let keys: Vec<Vec<u8>> = rows
+            .keys()
+            .filter(|k| {
+                let h = read_header(k).unwrap().0;
+                h.record_family == nv_stx_metadata::authority::FAMILY_INDEX_DEFINITION
+                    && h.tenant == Some(*ns.tenant.as_bytes())
+                    && h.namespace == Some(*ns.namespace.as_bytes())
+            })
+            .cloned()
+            .collect();
+        let out = if keys.len() > max {
+            Err(NvStxError::builder(nv_stx_errors::md::MD_BOUND_EXCEEDED).build())
+        } else {
+            let mut n = 0usize;
+            for k in keys {
+                let (rev, body) = rows.get(&k).cloned().unwrap();
+                let d =
+                    IndexDefinition::decode_body(&body, IndexDefinition::SCHEMA_VERSION).unwrap();
+                if let Some(next) = rule(&d) {
+                    let mut b = Vec::new();
+                    next.encode_body(&mut b).unwrap();
+                    rows.insert(k, (rev + 1, b));
+                    n += 1;
+                }
+            }
+            Ok(n)
+        };
+        drop(rows);
+        async move { out }
+    }
+}
+
+/// A store whose every call fails (the metadata store unreachable).
+struct Unreachable(std::sync::atomic::AtomicUsize);
+
+impl StartRewrite for Unreachable {
+    fn rewrite_definitions(
+        &self,
+        _ns: &nv_stx_types::NamespaceScope,
+        _max: usize,
+        _rule: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+    ) -> impl core::future::Future<Output = Result<usize, NvStxError>> + Send {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build()) }
+    }
+}
+
+const NONE: IndexFields = IndexFields {
+    content_type: false,
+    size: false,
+};
+
+/// S4.2 (h) review M1 option (b): both switches off between two runs with them on. No consumer runs while they are
+/// off and no PUT writes an `object.committed` event, so only the start-time pass can keep a `Ready` definition from
+/// answering without the objects published then. Both on → Ready; restart with both off: the start pass moves both
+/// definitions back to `Building` (generation + 1, position cleared, watermark kept); k2 and k3 published with no
+/// event and no consumer; a second start with them off rewrites nothing (an unpositioned `Building` definition is left
+/// as it is, reviewer LOW 3); restart with both on: the start pass reads nothing, the first drain picks the `Building`
+/// definitions up, the backfill indexes k2 and k3, and only then are they `Ready`.
+#[test]
+fn s42h_m1b_a_start_with_the_switches_off_moves_ready_definitions_back_for_the_next_backfill() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = *c.scope();
+    // both on: k1, Building, backfilled, Ready
+    put_with_event(&mem, &c, 1, b"k1", 0x21, b"text/plain", 5);
+    assert_eq!(
+        block_on(demote_switched_off_at_start(&mem, &[ns], BOTH)).unwrap(),
+        0
+    );
+    let on = IndexFeed::new(BOTH);
+    on.committed(&c, bucket(), P);
+    block_on(on.run_once(&mem));
+    assert_eq!(block_on(on.backfill_once(&mem)).readied, 2);
+    let ready: Vec<_> = [FIELD_CONTENT_TYPE, FIELD_SIZE]
+        .map(|f| definition_of(&mem, &c, f).unwrap())
+        .to_vec();
+    assert!(ready.iter().all(|d| d.state == IndexState::Ready as u32));
+
+    // restart with both switches off: the start pass, then k2 and k3 published with no event and no consumer
+    assert_eq!(
+        block_on(demote_switched_off_at_start(&mem, &[ns], NONE)).unwrap(),
+        2
+    );
+    for (d, f) in ready.iter().zip([FIELD_CONTENT_TYPE, FIELD_SIZE]) {
+        let moved = definition_of(&mem, &c, f).unwrap();
+        assert_eq!(
+            moved.index_state().unwrap(),
+            IndexState::Building,
+            "field {f}: never Ready past objects published without its events"
+        );
+        assert_eq!(moved.definition_generation, d.definition_generation + 1);
+        assert!(moved.backfill_after.is_empty());
+        assert_eq!(moved.watermark, d.watermark, "kept, behind");
+    }
+    version_sized(&mem, &c, b"k2", 0x22, b"image/png", 6);
+    head(&mem, &c, b"k2", 0x22, EntryKind::Object);
+    version_sized(&mem, &c, b"k3", 0x23, b"text/csv", 7);
+    head(&mem, &c, b"k3", 0x23, EntryKind::Object);
+    // a second start with them off: an unpositioned Building definition is not rewritten
+    let rows = mem.rows.lock().unwrap().clone();
+    assert_eq!(
+        block_on(demote_switched_off_at_start(&mem, &[ns], NONE)).unwrap(),
+        0
+    );
+    assert_eq!(*mem.rows.lock().unwrap(), rows, "nothing rewritten");
+
+    // restart with both on: Building until the backfill has walked every head, then Ready with k2 and k3 found
+    assert_eq!(
+        block_on(demote_switched_off_at_start(&mem, &[ns], BOTH)).unwrap(),
+        0
+    );
+    let again = IndexFeed::new(BOTH);
+    again.committed(&c, bucket(), P);
+    block_on(again.run_once(&mem));
+    for f in [FIELD_CONTENT_TYPE, FIELD_SIZE] {
+        assert_eq!(
+            definition_of(&mem, &c, f).unwrap().index_state().unwrap(),
+            IndexState::Building
+        );
+    }
+    let run = block_on(again.backfill_once(&mem));
+    assert_eq!((run.readied, run.failed), (2, 0));
+    for f in [FIELD_CONTENT_TYPE, FIELD_SIZE] {
+        assert_eq!(
+            definition_of(&mem, &c, f).unwrap().index_state().unwrap(),
+            IndexState::Ready
+        );
+    }
+    assert_eq!(
+        size_hits(&mem, &c),
+        vec![
+            (b"k1".to_vec(), 5),
+            (b"k2".to_vec(), 6),
+            (b"k3".to_vec(), 7)
+        ],
+        "the objects published while off are found"
+    );
+    for (ct, k, g) in [("image/png", b"k2", 0x22), ("text/csv", b"k3", 0x23)] {
+        assert!(
+            mem.get::<IndexEntry>(&scope(&c), &entry_key(ct, k, g))
+                .is_some()
+        );
+    }
+}
+
+/// S4.2 (h) review M1 option (b): only a switched-off field moves (the size switch alone off leaves the `Ready`
+/// content-type definition as it is), a `Building` definition with a stored position is moved back too (its position
+/// cleared), and a `Failed` one is left alone. DENY: an unreachable store fails the pass (the node refuses to start).
+/// ALLOW: with both switches on the pass makes no call at all.
+#[test]
+fn s42h_m1b_the_start_pass_moves_only_switched_off_fields_and_fails_closed() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = *c.scope();
+    let w = building_at(b"").watermark;
+    let ready_ct =
+        IndexDefinition::builtin_content_type(*bucket().as_bytes(), IndexState::Ready, w.clone());
+    store_definition(&mem, &c, &ready_ct);
+    let positioned = IndexDefinition {
+        backfill_after: b"o001".to_vec(),
+        ..IndexDefinition::builtin_size(*bucket().as_bytes(), IndexState::Building, w.clone())
+    };
+    store_definition(&mem, &c, &positioned);
+    assert_eq!(
+        block_on(demote_switched_off_at_start(
+            &mem,
+            &[ns],
+            IndexFields::CONTENT_TYPE
+        ))
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        definition_of(&mem, &c, FIELD_CONTENT_TYPE).unwrap(),
+        ready_ct
+    );
+    let size = definition_of(&mem, &c, FIELD_SIZE).unwrap();
+    assert_eq!(size.index_state().unwrap(), IndexState::Building);
+    assert!(size.backfill_after.is_empty(), "the position is cleared");
+    assert_eq!(
+        size.definition_generation,
+        positioned.definition_generation + 1
+    );
+    // a Failed definition is left as it is (search refuses it already)
+    let failed = IndexDefinition {
+        failure_reason: "x".into(),
+        ..IndexDefinition::builtin_size(*bucket().as_bytes(), IndexState::Failed, w)
+    };
+    store_definition(&mem, &c, &failed);
+    assert_eq!(
+        block_on(demote_switched_off_at_start(&mem, &[ns], NONE)).unwrap(),
+        1
+    );
+    assert_eq!(definition_of(&mem, &c, FIELD_SIZE).unwrap(), failed);
+
+    // DENY: the store unreachable fails the pass; ALLOW: both on, no call
+    let down = Unreachable(std::sync::atomic::AtomicUsize::new(0));
+    let e = block_on(demote_switched_off_at_start(&down, &[ns], NONE)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_QUORUM_UNAVAILABLE);
+    assert_eq!(
+        block_on(demote_switched_off_at_start(&down, &[ns], BOTH)).unwrap(),
+        0
+    );
+    assert_eq!(
+        down.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "both on: no call"
+    );
+}

@@ -76,6 +76,60 @@ use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, Te
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
+/// The most IndexDefinition rewrites one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`];
+/// inside SEAM-03's 256 mutations, INV-MD-08).
+#[cfg(feature = "bed-config-source")]
+pub const START_REWRITE_BATCH: usize = 128;
+
+/// One transaction's part of [`TikvAuthority::bed_rewrite_index_definitions`]: each key of `chunk` read locked, judged
+/// again by `rewrite` on that value, and written at its stored revision + 1; returns how many it wrote.
+#[cfg(feature = "bed-config-source")]
+async fn rewrite_chunk(
+    txn: &mut Transaction,
+    scope: &NamespaceScope,
+    chunk: &[Vec<u8>],
+    rewrite: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+) -> Result<usize, MdError> {
+    let mut n = 0usize;
+    for k in chunk {
+        // SEAM-03 INV-MD-16: read locked, judged again as it now is, then written
+        let Some(bytes) = txn
+            .get_for_update(k.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+        else {
+            continue;
+        };
+        let stored = decode_record::<IndexDefinition>(k, &bytes)?;
+        let Some(next) = rewrite(&stored.record) else {
+            continue;
+        };
+        // §3.6.11 R9: the rewritten body names the key it is stored under
+        let bucket = <[u8; 16]>::try_from(next.bucket_id.as_slice())
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok())
+            .ok_or_else(malformed)?;
+        let own = nv_stx_metadata::authority::NamespaceKey::encode_in(
+            &IndexDefinitionKey {
+                bucket,
+                field_id: next.field_id,
+            },
+            scope,
+        )?;
+        if own != *k {
+            return Err(malformed());
+        }
+        let revision = next_revision(Some(stored.revision), Expect::Revision(stored.revision))?;
+        // SEAM-03 INV-MD-05: owner-stamped to the scope and read back through this broker's reader before it is written
+        let value = crate::record_value::encode_owned_at(scope, k, &next, revision)?;
+        txn.put(k.clone(), value)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        n = n.saturating_add(1);
+    }
+    Ok(n)
+}
+
 /// What a buffered write expects to find at commit time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expect {
@@ -1243,6 +1297,84 @@ impl TikvAuthority {
             a.started(txn.start_timestamp().version());
         }
         Ok((txn, active))
+    }
+
+    /// BED ONLY (S4.2 (h) review M1 option (b), XO GO 9 November 2026): rewrites every IndexDefinition `0x51` of
+    /// `scope` for which `rewrite` answers a new body, and returns how many it rewrote. A storage node runs it once at
+    /// its start, before it serves, for the built-in index fields whose switch is off there, so a definition never stays
+    /// `Ready` across a period in which that node publishes without the field's events.
+    ///
+    /// The rows are read at one snapshot over the namespace's own `0x51` range (INV-MD-07), at most `max` of them:
+    /// more is `MD_BOUND_EXCEEDED`, with nothing written (never a partial pass). The rewrites then commit in pessimistic
+    /// transactions of at most [`START_REWRITE_BATCH`] keys (INV-MD-08). Each key is read locked, its value passes
+    /// [`decode_record`] (the §3.5 owner check, INV-MD-05), and `rewrite` is asked again on that locked value, so a
+    /// definition that changed since the snapshot is judged as it now is. Each write keeps the key (R9: the new body
+    /// must name it), is owner-stamped to `scope` through `record_value::encode_owned_at` and takes the stored
+    /// revision plus one. Like the seeds, it carries no publication marker: a lost commit answer fails the start, and
+    /// the next start runs the pass again (the rewrite of an already rewritten definition is `None`).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; `MD_VALUE_MALFORMED` for a row that does not decode or a
+    /// rewritten body that names another key or breaks a body rule; the broker lease's refusal; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_rewrite_index_definitions(
+        &self,
+        scope: &NamespaceScope,
+        max: usize,
+        rewrite: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+    ) -> Result<usize, MdError> {
+        let start = nv_stx_metadata::key::KeyBuf::namespace(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+            nv_stx_metadata::authority::FAMILY_INDEX_DEFINITION,
+        )
+        .and_then(nv_stx_metadata::key::KeyBuf::finish)
+        .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let end = nv_stx_metadata::key::strinc(&start)
+            .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let rows = {
+            let (_, mut snap) = self.snapshot_at(None).await?;
+            let limit = u32::try_from(max.saturating_add(1)).unwrap_or(u32::MAX);
+            PolicySnapshot::scan(&mut snap, start, end, limit).await?
+        };
+        // SEAM-03 INV-MD-08: a bounded pass; past the bound nothing is written
+        if rows.len() > max {
+            return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+        }
+        let mut due = Vec::new();
+        for (k, v) in rows {
+            // SEAM-03 INV-MD-05: every row passes the owner check before it is judged
+            let d = decode_record::<IndexDefinition>(&k, &v)?;
+            if rewrite(&d.record).is_some() {
+                due.push(k);
+            }
+        }
+        let mut rewritten = 0usize;
+        for chunk in due.chunks(START_REWRITE_BATCH) {
+            let active = self.gc_enter()?;
+            let mut txn = self
+                .client
+                .begin_with_options(
+                    TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn),
+                )
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            if let Some(a) = &active {
+                a.started(txn.start_timestamp().version());
+            }
+            let queued = rewrite_chunk(&mut txn, scope, chunk, rewrite).await;
+            match queued {
+                Ok(n) => {
+                    txn.commit().await.map_err(|e| map_client_error(&e, None))?;
+                    rewritten = rewritten.saturating_add(n);
+                }
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(rewritten)
     }
 
     /// One tick of `coordinator` over this authority's client.
