@@ -244,10 +244,13 @@ mod bed_config_source_feature_is_bed_only {
                 own.1
             );
         }
-        // DENY: no other entry (default and generic included) names it, except `dev-gate` (WP-D1-07 slice 2), itself a
-        // bed feature built on it; and no other entry names `dev-gate` either, so neither reaches a release set
+        // DENY: no other entry (default and generic included) names it, except `dev-gate` (WP-D1-07 slice 2) and the
+        // bench ceiling `bench-ack-before-publish`, each itself a bed feature built on it; and no other entry names
+        // either of those, so none of the three reaches a release set (the bench one: `bench_ack_feature_is_never_in_a_
+        // release_set` below)
+        const BUILT_ON_IT: [&str; 2] = ["dev-gate", "bench-ack-before-publish"];
         for (k, v) in &f {
-            if k != "bed-config-source" && k != "dev-gate" {
+            if k != "bed-config-source" && !BUILT_ON_IT.contains(&k.as_str()) {
                 assert!(!v.contains("bed-config-source"), "{k} = {v}");
                 assert!(!v.contains("\"dev-gate\""), "{k} = {v}");
             }
@@ -271,6 +274,65 @@ mod bed_config_source_feature_is_bed_only {
             f.iter()
                 .any(|(k, v)| k == "default" && v.contains("provider-cp-015"))
         );
+    }
+
+    /// The feature names one `[features]` value lists (`"a", "dep:b", "c?/d"` → `a`, `dep:b`, `c?/d`).
+    fn members(value: &str) -> Vec<String> {
+        value
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every feature `root` enables in this manifest, transitively (itself included).
+    fn closure(f: &[(String, String)], root: &str) -> std::collections::BTreeSet<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![root.to_owned()];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x.clone()) {
+                continue;
+            }
+            if let Some((_, v)) = f.iter().find(|(k, _)| *k == x) {
+                stack.extend(members(v));
+            }
+        }
+        seen
+    }
+
+    /// The bench ceiling's hard gate, manifest half (XO GO 8 November 2026): `bench-ack-before-publish` is in the
+    /// closure of neither feature set `xtask dist` builds (`default` for bluefield, `generic` for generic-host,
+    /// `xtask::dist::profile_features`), and no other entry names it. The dist half reads xtask's own selection
+    /// (`xtask::dist` `the_bench_ceiling_is_in_no_dist_build_and_refused_in_every_artifact`).
+    #[test]
+    fn bench_ack_feature_is_never_in_a_release_set() {
+        const BENCH: &str = "bench-ack-before-publish";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == BENCH)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        // it is a bed build: it carries bed-config-source (so its code sits behind the bed's own gates too)
+        assert!(own.1.contains("\"bed-config-source\""), "{}", own.1);
+        // DENY: neither release set reaches it, and no other entry names it
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(BENCH), "{set} reaches {BENCH}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != BENCH {
+                assert!(!members(v).iter().any(|m| m == BENCH), "{k} = {v}");
+            }
+        }
+        // PRESERVE pair (the closure is not vacuous): the bench feature's own closure reaches the bed build and CP-019,
+        // and `generic`'s reaches CP-019
+        let own = closure(&f, BENCH);
+        assert!(
+            own.contains("bed-config-source") && own.contains("provider-cp-019"),
+            "{own:?}"
+        );
+        assert!(closure(&f, "generic").contains("provider-cp-019"));
     }
 }
 

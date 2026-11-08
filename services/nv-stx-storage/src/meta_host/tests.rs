@@ -747,3 +747,80 @@ fn deny_a_hello_instance_naming_the_assigned_node_never_stands_in_for_the_decisi
     assert_eq!(code(&r), Some(auz::AUZ_SERVICE_NOT_ASSIGNED.get()));
     assert!(r.body.is_none());
 }
+
+/// BENCH CEILING ONLY: the META host's read barrier, through `MetaServe::serve_meta` over the real adapter.
+#[cfg(feature = "bench-ack-before-publish")]
+mod bench {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use crate::acceptor::MetaFailure;
+    use crate::exec::bench_ack::{BenchAck, meta_bucket};
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method;
+
+    fn lb() -> ServiceInstanceRef {
+        ServiceInstanceRef {
+            node: NodeId::from_bytes(ASSIGNED).unwrap(),
+            role: ServiceRole::Lb,
+        }
+    }
+
+    /// DENY: a ResolveRead (a GET or HEAD) of a bucket with a background publication is not served until it finishes,
+    /// and a budget that runs out first is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a method
+    /// that reads no object of the bucket (LookupCredential) is served at once meanwhile, and the ResolveRead is
+    /// served (by the adapter, whatever it answers) once the publication finished.
+    #[test]
+    fn a_resolve_read_waits_for_the_buckets_background_publication() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let ack = Arc::new(BenchAck::default());
+        h.set_bench(Arc::clone(&ack));
+        let body = resolve_absent();
+        let b = meta_bucket(method::RESOLVE_READ, &body).expect("a ResolveRead names its bucket");
+        assert_eq!(b, BucketId::from_bytes([0x42; 16]).unwrap());
+        let t = ack.admit(b, b"no/such/key").unwrap();
+        // DENY: the budget runs out behind the barrier
+        match h.serve_meta(
+            &lb(),
+            method::RESOLVE_READ,
+            &body,
+            Duration::from_millis(50),
+        ) {
+            Err(MetaFailure::Failed(e)) => assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE),
+            other => panic!("served behind the barrier (ok: {})", other.is_ok()),
+        }
+        // PRESERVE: another method is not held
+        assert!(
+            h.serve_meta(
+                &lb(),
+                method::LOOKUP_CREDENTIAL,
+                &lookup(7),
+                Duration::from_secs(5)
+            )
+            .is_ok()
+        );
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let call = s.spawn(|| {
+                let r = h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                r
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !done.load(std::sync::atomic::Ordering::SeqCst),
+                "the ResolveRead went ahead of the publication"
+            );
+            ack.finish(&t);
+            // served by the adapter now: an absent key is its authoritative absence (as in the refusal-class test)
+            match call.join().unwrap() {
+                Err(MetaFailure::Failed(e)) => {
+                    assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+                }
+                other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+            }
+        });
+    }
+}

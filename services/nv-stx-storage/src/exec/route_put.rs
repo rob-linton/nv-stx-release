@@ -289,6 +289,47 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     }
 }
 
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
+/// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
+/// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
+#[cfg(feature = "bench-ack-before-publish")]
+pub(crate) struct MdBackground {
+    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) reclaim: Arc<Reclaimer>,
+    pub(crate) cap: [u8; 16],
+    pub(crate) sealer: Arc<AuditSealer>,
+    pub(crate) feed: Option<Arc<CommittedFeed>>,
+}
+
+#[cfg(feature = "bench-ack-before-publish")]
+impl MdBackground {
+    fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
+        MdPublisher(
+            self.meta.authority(),
+            Some((&*self.reclaim, self.cap)),
+            None,
+            Some(&*self.sealer),
+            self.feed.as_deref(),
+        )
+    }
+}
+
+#[cfg(feature = "bench-ack-before-publish")]
+impl Publish for MdBackground {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        self.port().publish(req).await
+    }
+
+    async fn reconcile(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        self.port().reconcile(ctx, put, commit_id).await
+    }
+}
+
 /// What one PUT needs from the session and the node.
 pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The nvrpc/1 session the Dispatch arrived on.
@@ -322,6 +363,10 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
     /// body as records).
     pub(crate) limits: EngineLimits,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
+    /// answered before its publication ([`bench_permit`]).
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) bench: Option<super::bench_ack::BenchPut>,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -393,6 +438,8 @@ where
         publisher: a.publisher,
         rt: a.rt,
         meters: a.meters,
+        #[cfg(feature = "bench-ack-before-publish")]
+        bench: a.bench.as_ref(),
     };
     let out = serve_put(&mut put, &drive, io);
     release_stream(
@@ -456,6 +503,87 @@ struct Drive<'a, S, G, Pb> {
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
     meters: &'a PutMeters,
+    #[cfg(feature = "bench-ack-before-publish")]
+    bench: Option<&'a super::bench_ack::BenchPut>,
+}
+
+/// BENCH CEILING ONLY: what the bench path did with a permit.
+#[cfg(feature = "bench-ack-before-publish")]
+enum BenchStep {
+    /// Not eligible (or no room): the normal path serves it.
+    Normal,
+    /// The permit arrived after the outcome resolved: nothing to send.
+    Ignored,
+    /// The PUT's answer.
+    Done(Result<px::Completed, PutFailure>),
+}
+
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
+/// eligible PUT takes its key's next place, starts its background publication (which holds the staging lease live),
+/// runs steps 1-4 ([`PutExec::permit_early`]) and is answered before its publication commits. Any other PUT first
+/// waits for the key's earlier answered publications, then takes the normal path.
+#[cfg(feature = "bench-ack-before-publish")]
+fn bench_permit<St, S, G, Pb, E>(
+    put: &mut PutExec<'_, St, E>,
+    a: &Drive<'_, S, G, Pb>,
+    bench: &super::bench_ack::BenchPut,
+    p: &px::FinalValidationPermit,
+    audit: px::AuditEvidence,
+) -> BenchStep
+where
+    St: EncodedStore,
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    Pb: Publish,
+    E: IdEntropy + Send,
+{
+    use super::bench_ack::READ_BARRIER;
+    use super::put::Early;
+    let (_, bucket) = put.read_scope();
+    let slot = if put.early_eligible() {
+        bench.start(bucket, put.key_bytes(), put.staging_lease())
+    } else {
+        None
+    };
+    let Some(slot) = slot else {
+        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key)
+        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
+            return BenchStep::Normal;
+        }
+        return BenchStep::Done(Err(failure(
+            RpcStatus::AuthorityUnavailable,
+            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+        )));
+    };
+    match a.rt.block_on(put.permit_early(
+        a.session,
+        a.reads,
+        a.lb_admission,
+        p,
+        audit,
+        committed_at_ns(),
+        Instant::now(),
+    )) {
+        Early::Acked(c, job) => {
+            if let Err(job) = slot.send(job) {
+                // the thread is gone (a panic): publish here, before the answer, which then stays truthful
+                tracing::error!(
+                    "BENCH CEILING: the background publication thread is gone; publishing inline"
+                );
+                if let Err(e) = super::bench_ack::publish_job(&*bench.publisher, a.rt, &job) {
+                    return BenchStep::Done(Err(PutFailure {
+                        status: super::put::engine_status(&e),
+                        error: e,
+                    }));
+                }
+            }
+            BenchStep::Done(Ok(*c))
+        }
+        // dropping the slot ends its thread with nothing published
+        Early::Answer(PutAnswer::Completed(c)) => BenchStep::Done(Ok(*c)),
+        Early::Answer(PutAnswer::Refused(r)) => BenchStep::Done(Err(r.into())),
+        Early::Answer(PutAnswer::Ignored) => BenchStep::Ignored,
+    }
 }
 
 /// The accepted PUT's events, from `Accepted` to `Completed` or a failure (module doc).
@@ -545,6 +673,20 @@ where
                     persisted: Vec::new(),
                 };
                 let permit_at = Instant::now();
+                // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
+                #[cfg(feature = "bench-ack-before-publish")]
+                if let Some(bench) = a.bench {
+                    match bench_permit(put, a, bench, &p, audit.clone()) {
+                        BenchStep::Normal => {}
+                        BenchStep::Ignored => continue,
+                        BenchStep::Done(r) => {
+                            if r.is_ok() {
+                                a.meters.publish.record(body_bytes, permit_at.elapsed());
+                            }
+                            return r;
+                        }
+                    }
+                }
                 match a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
