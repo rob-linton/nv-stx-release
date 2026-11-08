@@ -20,7 +20,34 @@ const OP: &str = "op_01h00000000000000000000000";
 const ND: &str = "nd_01h00000000000000000000000";
 const NODE: &str = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"bf-1\"\n[management]\nbind = [\"10.9.1.2:7443\"]\ninterface = \"oob_net0\"\n";
 
+/// CP-023's service account lines (§3.2 account rule: `nvstx-cp023`).
+const CP023_PW: &str = "nvstx-cp023:x:989:989:nv-stx cp-023:/nonexistent:/usr/sbin/nologin";
+const CP023_GR: &str = "nvstx-cp023:x:989:";
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Writes `/etc/passwd` and `/etc/group` (0644) beneath the bed's root.
+fn accounts(dir: &Path, passwd_extra: &str, group_extra: &str) {
+    std::fs::write(
+        dir.join("etc/passwd"),
+        format!(
+            "{}{}\n{passwd_extra}",
+            crate::tests::BASE_PASSWD,
+            crate::tests::AGENT_PW
+        ),
+    )
+    .unwrap();
+    let mut group = crate::tests::BASE_GROUP.to_owned();
+    for g in crate::tests::AGENT_GR {
+        group.push_str(g);
+        group.push('\n');
+    }
+    group.push_str(group_extra);
+    std::fs::write(dir.join("etc/group"), group).unwrap();
+    for f in ["etc/passwd", "etc/group"] {
+        mode(&dir.join(f), 0o644);
+    }
+}
 
 struct Bed {
     dir: PathBuf,
@@ -68,6 +95,7 @@ fn bed_with(hosted: Option<&str>) -> Bed {
     }
     std::fs::write(dir.join("etc/nv-stx/node.toml"), node).unwrap();
     mode(&dir.join("etc/nv-stx/node.toml"), 0o644);
+    accounts(&dir, &format!("{CP023_PW}\n"), &format!("{CP023_GR}\n"));
     let state = lay_out(&dir, &CARD_STATE);
     for (rel, m) in [
         ("run/nv-stx/helper", 0o755),
@@ -147,18 +175,25 @@ fn put(b: &Bed, v: &serde_json::Value) {
     );
 }
 
-/// Records each call and whether the queue held only `*.json.tmp` entries at that moment.
+/// Records each call, whether the queue held only `*.json.tmp` entries at that moment, and the service drop-in's text
+/// as it stood when `start` was called (`None`: absent).
 #[derive(Default)]
 struct Rec {
     calls: Vec<Call>,
     queue: PathBuf,
+    service_dropin: PathBuf,
     drained_when_called: Vec<bool>,
+    service_dropin_at_start: Vec<Option<String>>,
     status: i32,
 }
 
 impl Systemctl for Rec {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         self.calls.push(call);
+        if call == Call::StartSocket {
+            self.service_dropin_at_start
+                .push(std::fs::read_to_string(&self.service_dropin).ok());
+        }
         let drained = std::fs::read_dir(&self.queue).unwrap().all(|e| {
             e.unwrap()
                 .file_name()
@@ -181,6 +216,7 @@ impl EpochSource for Epoch {
 fn rec(b: &Bed) -> Rec {
     Rec {
         queue: queue_dir(b),
+        service_dropin: dropin(b, CP023_SERVICE),
         ..Rec::default()
     }
 }
@@ -259,11 +295,14 @@ fn ct_dep_40_allow_start_reloads_then_starts_with_drop_ins_the_helper_derived() 
     // the request was unlinked before the first systemctl call
     assert_eq!(r.drained_when_called, [true, true]);
     let uid = b.host.agent.clone().unwrap().uid;
+    let want = format!(
+        "[Service]\nUser=nvstx-cp023\nGroup=nvstx-cp023\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n"
+    );
+    // ruling (a): when start was called, the drop-in with User= and Group= was already in place
+    assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
     assert_eq!(
         std::fs::read_to_string(dropin(&b, CP023_SERVICE)).unwrap(),
-        format!(
-            "[Service]\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n"
-        )
+        want
     );
     assert_eq!(
         std::fs::read_to_string(dropin(&b, "nv-stx-provider@cp-023.socket")).unwrap(),
@@ -297,11 +336,177 @@ fn ct_dep_40_stop_only_stops_and_writes_no_drop_in() {
     );
     let mut r = rec(&b);
     assert_eq!(run(&b, &mut r), Ok(Done::Executed));
-    assert_eq!(r.calls, [Call::StopSocket]);
-    assert_eq!(r.drained_when_called, [true]);
+    assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
+    assert_eq!(
+        Call::StopSocket.argv(),
+        [
+            "/usr/bin/systemctl",
+            "stop",
+            "nv-stx-provider@cp-023.socket"
+        ]
+    );
+    assert_eq!(
+        Call::StopService.argv(),
+        [
+            "/usr/bin/systemctl",
+            "stop",
+            "nv-stx-provider@cp-023.service"
+        ]
+    );
+    assert_eq!(r.drained_when_called, [true, true]);
     assert!(!dropin(&b, CP023_SERVICE).exists());
     assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
     assert_eq!(result(&b)["outcome"], "executed");
+}
+
+/// Ruling (b): Stop needs only the exact unit and a valid request. It works with cp-023 not hosted, a release that is
+/// not the admitted one, no admitted release at all, and an epoch source that refuses; it leaves existing drop-ins
+/// alone.
+#[test]
+fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins() {
+    for hosted in [None, Some("[]")] {
+        let b = bed_with(hosted);
+        std::fs::remove_file(b.state.join("installations/cp-023/active")).unwrap();
+        put(
+            &b,
+            &request(
+                "nv-stx-provider@cp-023.socket",
+                "stop",
+                &format!("sha256:{}", "ab".repeat(32)),
+                9,
+            ),
+        );
+        let mut r = rec(&b);
+        assert_eq!(
+            drain_queue(&b.host, &mut r, &mut JournalEpoch),
+            Ok(Done::Executed)
+        );
+        assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
+        assert!(!dropin(&b, CP023_SERVICE).exists());
+        assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
+        assert_eq!(result(&b)["outcome"], "executed");
+    }
+    // after a Start, a Stop leaves both drop-ins byte for byte
+    let b = bed();
+    put(&b, &start());
+    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
+    let before: Vec<Vec<u8>> = [CP023_SERVICE, "nv-stx-provider@cp-023.socket"]
+        .iter()
+        .map(|u| std::fs::read(dropin(&b, u)).unwrap())
+        .collect();
+    let mut v = request("nv-stx-provider@cp-023.socket", "stop", &admitted(), 3);
+    v["request_id"] = serde_json::json!("op_01h00000000000000000000002");
+    put_bytes(
+        &b,
+        "op_01h00000000000000000000002.json",
+        &serde_json::to_vec(&v).unwrap(),
+        0o600,
+    );
+    let mut r = rec(&b);
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut JournalEpoch),
+        Ok(Done::Executed)
+    );
+    assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
+    let after: Vec<Vec<u8>> = [CP023_SERVICE, "nv-stx-provider@cp-023.socket"]
+        .iter()
+        .map(|u| std::fs::read(dropin(&b, u)).unwrap())
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn ct_dep_40_stop_of_another_unit_is_refused() {
+    for unit in [
+        "nv-stx-provider@cp-020.socket",
+        "nv-stx-provider@cp-023.service",
+        "nv-stx-agent.service",
+    ] {
+        let b = bed();
+        put(&b, &request(unit, "stop", &admitted(), 3));
+        denied(&b, "is not nv-stx-provider@cp-023.socket");
+        assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
+    }
+}
+
+/// Ruling (a): Start needs CP-023's service account from the compiled table in `/etc/passwd` and `/etc/group`, with
+/// a uid and gids other than 0; otherwise it is refused with no systemctl call and no drop-in.
+#[test]
+fn ct_dep_40_start_without_a_usable_service_account_is_refused() {
+    let base_gr = format!("{CP023_GR}\n");
+    let base_pw = format!("{CP023_PW}\n");
+    let cases = [
+        (String::new(), base_gr.clone(), "service_user_missing"),
+        (base_pw.clone(), String::new(), "service_group_missing"),
+        (
+            CP023_PW.replace(":989:989:", ":0:989:") + "\n",
+            base_gr.clone(),
+            "service_user_uid_zero",
+        ),
+        (
+            base_pw.clone(),
+            CP023_GR.replace(":989:", ":0:") + "\n",
+            "service_group_gid_zero",
+        ),
+        (
+            CP023_PW.replace(":989:989:", ":989:0:") + "\n",
+            base_gr.clone(),
+            "service_group_gid_zero",
+        ),
+        (
+            format!("{base_pw}{base_pw}"),
+            base_gr.clone(),
+            "account_duplicate",
+        ),
+    ];
+    for (pw, gr, cause) in cases {
+        let b = bed();
+        accounts(&b.dir, &pw, &gr);
+        put(&b, &start());
+        denied(&b, cause);
+        assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
+    }
+    // an untrusted /etc/passwd is not read
+    let b = bed();
+    mode(&b.dir.join("etc/passwd"), 0o666);
+    put(&b, &start());
+    denied(&b, "/etc/passwd is not trusted");
+    // PRESERVE: the bed's own accounts pass
+    let b = bed();
+    let (uid, _) = own();
+    assert_eq!(
+        service_account(&b.host.root, uid, "cp-023"),
+        Ok(("nvstx-cp023", "nvstx-cp023"))
+    );
+}
+
+#[test]
+fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
+    let b = bed();
+    let (uid, _) = own();
+    // even with an account named as %i would format it
+    accounts(
+        &b.dir,
+        "nvstx-cp020:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
+        "nvstx-cp020:x:988:\n",
+    );
+    for instance in ["cp-020", "cp-0230", "CP-023", "cp-023 ", ""] {
+        let e = service_account(&b.host.root, uid, instance).unwrap_err();
+        assert!(
+            e.detail
+                .contains("no service account in the compiled table"),
+            "{instance:?}: {}",
+            e.detail
+        );
+    }
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-023"),
+        Some(("nvstx-cp023", "nvstx-cp023"))
+    );
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
+        None
+    );
 }
 
 #[test]
@@ -357,18 +562,7 @@ fn ct_dep_40_a_release_other_than_the_admitted_one_is_refused() {
         ),
     );
     denied(&b, "is not the admitted release");
-    // Stop needs the same proof
-    let b = bed();
-    put(
-        &b,
-        &request(
-            "nv-stx-provider@cp-023.socket",
-            "stop",
-            &format!("sha256:{}", "ab".repeat(32)),
-            3,
-        ),
-    );
-    denied(&b, "is not the admitted release");
+    // Stop does not need it (ruling (b)): ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins
 }
 
 #[test]
