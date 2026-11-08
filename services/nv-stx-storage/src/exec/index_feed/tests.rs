@@ -465,3 +465,155 @@ fn s42d_the_backfill_indexes_objects_without_events_then_marks_the_definition_re
     // the job ended: a second backfill reads and writes nothing
     assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
 }
+
+/// Stores `d` as the bucket's built-in definition (a state an earlier process committed).
+fn store_definition(mem: &Mem, c: &RequestContext, d: &IndexDefinition) {
+    let dk = IndexDefinitionKey {
+        bucket: bucket(),
+        field_id: FIELD_CONTENT_TYPE,
+    };
+    let mut body = Vec::new();
+    d.encode_body(&mut body).unwrap();
+    mem.rows
+        .lock()
+        .unwrap()
+        .insert(dk.encode(&scope(c)).unwrap(), (1, body));
+}
+
+/// A `Building` built-in definition with a watermark (the consumer's), at backfill position `after`.
+fn building_at(after: &[u8]) -> IndexDefinition {
+    IndexDefinition {
+        backfill_after: after.to_vec(),
+        ..IndexDefinition::builtin_content_type(
+            *bucket().as_bytes(),
+            IndexState::Building,
+            Some(IndexWatermark {
+                snapshot_ts: 3,
+                frontier: vec![0; usize::from(PARTITIONS)],
+            }),
+        )
+    }
+}
+
+/// `n` objects `o000`.. published before the index (heads and text/plain versions, no events).
+fn objects_without_events(mem: &Mem, c: &RequestContext, n: u8) -> Vec<Vec<u8>> {
+    (0..n)
+        .map(|i| {
+            let k = format!("o{i:03}").into_bytes();
+            version(mem, c, &k, i + 1, b"text/plain");
+            head(mem, c, &k, i + 1, EntryKind::Object);
+            k
+        })
+        .collect()
+}
+
+/// (d-3) An interrupted backfill resumes from its stored position: one page commits its entries with its last object
+/// key in the definition; the process then dies (its in-memory queue is gone). A fresh IndexFeed, after one PUT into
+/// the namespace, picks the `Building` definition up and continues after the stored key: the first page's objects are
+/// not read again (their entries, removed here, do not come back), the rest are indexed and the definition goes
+/// `Ready` with the position cleared.
+#[test]
+fn s42d_an_interrupted_backfill_resumes_from_its_stored_position_in_a_fresh_feed() {
+    let (mem, c) = (Mem::default(), ctx());
+    let objects = objects_without_events(&mem, &c, 150);
+    store_definition(&mem, &c, &building_at(b""));
+    // the first process: one backfill page, then it dies
+    let first = block_on(backfill_page(&mem, &scope(&c), bucket())).unwrap();
+    assert!(matches!(first, Backfilled::More { indexed: 100 }));
+    let d = definition(&mem, &c).unwrap();
+    assert_eq!(d.state, IndexState::Building as u32);
+    assert_eq!(
+        d.backfill_after, objects[99],
+        "the page's last key is stored"
+    );
+    assert_eq!(entry_rows(&mem).len(), 100);
+    // drop the first page's entries: a re-read of those objects would put them back
+    mem.rows
+        .lock()
+        .unwrap()
+        .retain(|k, _| read_header(k).unwrap().0.record_family != FAMILY_INDEX_ENTRY);
+    // a fresh process: one PUT notes the namespace (no event names the bucket)
+    let f = IndexFeed::default();
+    f.committed(&c, bucket(), P);
+    block_on(f.run_once(&mem));
+    let run = block_on(f.backfill_once(&mem));
+    assert_eq!((run.backfilled, run.readied, run.failed), (50, 1, 0));
+    let mut want: Vec<_> = objects[100..]
+        .iter()
+        .zip(101u8..)
+        .map(|(k, g)| entry_key("text/plain", k, g).encode(&scope(&c)).unwrap())
+        .collect();
+    want.sort();
+    assert_eq!(
+        entry_rows(&mem),
+        want,
+        "only the objects after the stored key"
+    );
+    let ready = definition(&mem, &c).unwrap();
+    assert_eq!(ready.state, IndexState::Ready as u32);
+    assert!(ready.backfill_after.is_empty(), "Ready clears the position");
+}
+
+/// (d-3) A `Building` definition of a bucket no outbox page names (no event at all) is queued by the namespace's first
+/// drain in this process and backfilled to `Ready`.
+#[test]
+fn s42d_a_building_definition_no_page_names_is_backfilled_after_the_first_drain() {
+    let (mem, c) = (Mem::default(), ctx());
+    let objects = objects_without_events(&mem, &c, 3);
+    store_definition(&mem, &c, &building_at(b""));
+    let f = IndexFeed::default();
+    // nothing queued before a drain of the namespace
+    assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
+    f.committed(&c, bucket(), P);
+    let drained = block_on(f.run_once(&mem));
+    assert_eq!(
+        (drained.pages, drained.failed),
+        (0, 0),
+        "no page names the bucket"
+    );
+    let run = block_on(f.backfill_once(&mem));
+    assert_eq!((run.backfilled, run.readied, run.failed), (3, 1, 0));
+    assert_eq!(entry_rows(&mem).len(), objects.len());
+    assert_eq!(
+        definition(&mem, &c).unwrap().index_state().unwrap(),
+        IndexState::Ready
+    );
+}
+
+/// (d-3) Ready clears the stored position: a backfill whose stored key is already the bucket's last finds an empty
+/// last page, indexes nothing and flips the definition `Ready` with `backfill_after` empty (a Ready body carrying it
+/// would not even encode). A definition no longer `Building` is left as it is.
+#[test]
+fn s42d_ready_clears_the_stored_backfill_position() {
+    let (mem, c) = (Mem::default(), ctx());
+    let objects = objects_without_events(&mem, &c, 2);
+    store_definition(&mem, &c, &building_at(&objects[1]));
+    let done = block_on(backfill_page(&mem, &scope(&c), bucket())).unwrap();
+    assert!(matches!(
+        done,
+        Backfilled::Done {
+            indexed: 0,
+            readied: true
+        }
+    ));
+    assert!(entry_rows(&mem).is_empty());
+    let ready = definition(&mem, &c).unwrap();
+    assert_eq!(ready.state, IndexState::Ready as u32);
+    assert!(ready.backfill_after.is_empty());
+    assert_eq!(ready.definition_generation, 2);
+    // the record refuses a resume outside Building
+    let mut stale = ready.clone();
+    stale.backfill_after = objects[1].clone();
+    assert!(stale.encode_body(&mut Vec::new()).is_err());
+    // a Ready definition is not backfilled again
+    let _ = mem.counts();
+    let again = block_on(backfill_page(&mem, &scope(&c), bucket())).unwrap();
+    assert!(matches!(
+        again,
+        Backfilled::Done {
+            indexed: 0,
+            readied: false
+        }
+    ));
+    assert_eq!(mem.counts().1, 0, "no commit");
+}
