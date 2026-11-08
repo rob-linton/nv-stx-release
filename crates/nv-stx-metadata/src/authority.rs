@@ -1655,35 +1655,8 @@ impl LeadKeyed for ObjectHead {
     }
 }
 
-impl ScanKey for VersionReleaseRowKey {
-    const FAMILY: u8 = FAMILY_PROCESSING_STATE;
-    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
-        // §3.6.7: the version release row is the ProcessingState row of the all-zero binding at stage 0
-        if r.id_or_zero()?.is_some() || r.u64()? != 0 {
-            return Err(MdCodecError::KeyMalformed("not a version release row").into());
-        }
-        let bucket = BucketId::from_bytes(r.id()?)
-            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
-        let key = ObjectKey::from_wire_bytes(&r.esc()?)
-            .map_err(|_| MdCodecError::KeyMalformed("object key is not an ObjectKey"))?;
-        let generation = InternalGenerationId::from_bytes(r.id()?)
-            .map_err(|_| MdCodecError::KeyMalformed("generation is not an InternalGenerationId"))?;
-        Ok(Self {
-            bucket,
-            key,
-            generation,
-        })
-    }
-}
-
-/// The version release rows lead with the zero-when-absent binding (§3.4.2): their lead is that all-zero binding,
-/// so a scan of it reads the namespace's release rows and never a bound plugin's ProcessingState rows.
-impl LeadKeyed for VersionReleaseRow {
-    type Lead = ();
-    fn lead_id((): &()) -> Option<[u8; 16]> {
-        None
-    }
-}
+// The version release row (0x81) is not a ScanKey: D37 K1 groups it under its object's 0xE7 prefix, so a namespace's
+// release rows are no longer one 0x81 range; a reader reaches one through its object's head.
 
 /// A PluginBinding `0x80` key (§3.6.11 R22, R23): `(scope_id, binding_id, inv_u64(generation))`. A binding key names a
 /// bucket, a binding and a generation ≥ 1. The bucket's binding-set head row is the same family at the all-zero binding
