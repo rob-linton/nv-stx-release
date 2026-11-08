@@ -1,0 +1,239 @@
+//! State-store families and key encoding (SEAM-22 §3.12, `schemas/records/kms/families.v1.toml`): `family u8 ‖
+//! fields`, IDs 16 bytes, integers big-endian, so byte order is iteration order and one namespace is one contiguous
+//! prefix range (`family ‖ tenant ‖ namespace`).
+//!
+//! Only the families `decide_lease`'s [`StateView`](crate::policy::StateView) reads are implemented (WP-D3-14
+//! task 2). Families `0x18`, `0x19` and `0x23` and the Meta names are this slice's choices where SEAM-22 leaves the
+//! layout open; they are listed for the docs PR.
+
+use nv_stx_kms_proto::keyref::KeyDomain;
+use nv_stx_locks::UnixMillis;
+use nv_stx_types::id::{
+    AdmissionId, BucketEncryptionProfileId, InstanceId, KeyId, LeaseId, NodeId,
+};
+use nv_stx_types::scope::NamespaceScope;
+
+/// A state-store family (SEAM-22 §3.12; codes are append-only).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Family {
+    /// `01`: the `AuthorityRecord` (0x2201).
+    Authority = 0x01,
+    /// `10 ‖ tenant ‖ namespace`: `NamespaceKeyDomainRecord` (0x2210).
+    Domain = 0x10,
+    /// `12 ‖ tenant ‖ namespace ‖ security_domain (zero when namespace-wide) ‖ purpose u16`: the key policy (0x2212).
+    Policy = 0x12,
+    /// `13 ‖ tenant ‖ namespace ‖ key_id`: `KeyLineageRecord` (0x2213).
+    Lineage = 0x13,
+    /// `14 ‖ tenant ‖ namespace ‖ key_id ‖ version u64`: `KeyVersionRecord` (0x2214).
+    Version = 0x14,
+    /// `18 ‖ tenant ‖ namespace ‖ bep_id`: the BEP projection pool batches and unwraps check (0x2218; chosen here).
+    BucketProfile = 0x18,
+    /// `19 ‖ tenant ‖ namespace ‖ node_id ‖ instance_id`: an instance assigned to the namespace, from the agent
+    /// descriptor (0x2219; chosen here).
+    Assignment = 0x19,
+    /// `20 ‖ tenant ‖ namespace ‖ lease_id`: `LeaseRecord` (0x2220).
+    Lease = 0x20,
+    /// `23 ‖ remove_at (ordered i64) ‖ tenant ‖ namespace ‖ lease_id`: empty index, so removal of expired lease
+    /// records is a prefix range scan, never a scan of every lease (chosen here).
+    LeaseExpiry = 0x23,
+    /// `30 ‖ revocation_seq u64`: `RevocationRecord` (0x2230).
+    Revocation = 0x30,
+    /// `31 ‖ admission_id`: `{reason, feed_generation}` (0x2231); `31` alone: the verifier-feed watermark (0x2232;
+    /// chosen here).
+    AdmissionFloor = 0x31,
+    /// `7F ‖ name`: plaintext store metadata (format version, `min_software`, last applied stamp).
+    Meta = 0x7F,
+}
+
+impl Family {
+    /// Every implemented family, in code order.
+    pub const ALL: [Family; 12] = [
+        Family::Authority,
+        Family::Domain,
+        Family::Policy,
+        Family::Lineage,
+        Family::Version,
+        Family::BucketProfile,
+        Family::Assignment,
+        Family::Lease,
+        Family::LeaseExpiry,
+        Family::Revocation,
+        Family::AdmissionFloor,
+        Family::Meta,
+    ];
+
+    /// The key's first byte.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Whether values are sealed with `kms-store-gcm-v1` under the SEK. Meta stays plaintext so a sealed member can
+    /// run the format guard before unseal; the expiry index holds empty values.
+    pub const fn sealed(self) -> bool {
+        !matches!(self, Family::Meta | Family::LeaseExpiry)
+    }
+
+    /// The redb table that holds this family's keys.
+    pub(crate) const fn table_name(self) -> &'static str {
+        match self {
+            Family::Authority => "kms.f01",
+            Family::Domain => "kms.f10",
+            Family::Policy => "kms.f12",
+            Family::Lineage => "kms.f13",
+            Family::Version => "kms.f14",
+            Family::BucketProfile => "kms.f18",
+            Family::Assignment => "kms.f19",
+            Family::Lease => "kms.f20",
+            Family::LeaseExpiry => "kms.f23",
+            Family::Revocation => "kms.f30",
+            Family::AdmissionFloor => "kms.f31",
+            Family::Meta => "kms.f7f",
+        }
+    }
+}
+
+/// Meta name of the store format version (a bare big-endian u16, readable by every format).
+pub const META_STORE_FORMAT: &str = "store_format";
+/// Meta name of the `StoreMetaRecord` (0x227F): `min_software` and the last applied stamp.
+pub const META_STORE: &str = "store";
+
+fn key(f: Family, cap: usize) -> Vec<u8> {
+    let mut k = Vec::with_capacity(cap);
+    k.push(f.code());
+    k
+}
+
+fn push_scope(k: &mut Vec<u8>, scope: &NamespaceScope) {
+    k.extend_from_slice(scope.tenant.as_bytes());
+    k.extend_from_slice(scope.namespace.as_bytes());
+}
+
+/// `01`.
+pub fn authority_key() -> Vec<u8> {
+    key(Family::Authority, 1)
+}
+
+/// `10 ‖ tenant ‖ namespace`.
+pub fn domain_key(scope: &NamespaceScope) -> Vec<u8> {
+    let mut k = key(Family::Domain, 33);
+    push_scope(&mut k, scope);
+    k
+}
+
+/// `12 ‖ tenant ‖ namespace ‖ security_domain (zero when namespace-wide) ‖ purpose u16`.
+pub fn policy_key(domain: &KeyDomain) -> Vec<u8> {
+    let mut k = key(Family::Policy, 51);
+    push_scope(&mut k, domain.scope());
+    k.extend_from_slice(
+        domain
+            .security_domain()
+            .as_ref()
+            .map_or(&[0u8; 16], |sd| sd.as_bytes()),
+    );
+    k.extend_from_slice(&domain.purpose().code().to_be_bytes());
+    k
+}
+
+/// `13 ‖ tenant ‖ namespace`: every lineage of a namespace.
+pub fn lineage_prefix(scope: &NamespaceScope) -> Vec<u8> {
+    let mut k = key(Family::Lineage, 49);
+    push_scope(&mut k, scope);
+    k
+}
+
+/// `13 ‖ tenant ‖ namespace ‖ key_id`.
+pub fn lineage_key(scope: &NamespaceScope, key_id: &KeyId) -> Vec<u8> {
+    let mut k = lineage_prefix(scope);
+    k.extend_from_slice(key_id.as_bytes());
+    k
+}
+
+/// `14 ‖ tenant ‖ namespace ‖ key_id ‖ version u64`.
+pub fn version_key(scope: &NamespaceScope, key_id: &KeyId, version: u64) -> Vec<u8> {
+    let mut k = key(Family::Version, 57);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(key_id.as_bytes());
+    k.extend_from_slice(&version.to_be_bytes());
+    k
+}
+
+/// `18 ‖ tenant ‖ namespace ‖ bep_id`.
+pub fn bep_key(scope: &NamespaceScope, bep: &BucketEncryptionProfileId) -> Vec<u8> {
+    let mut k = key(Family::BucketProfile, 49);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(bep.as_bytes());
+    k
+}
+
+/// `19 ‖ tenant ‖ namespace`: every assignment of a namespace.
+pub fn assignment_prefix(scope: &NamespaceScope) -> Vec<u8> {
+    let mut k = key(Family::Assignment, 65);
+    push_scope(&mut k, scope);
+    k
+}
+
+/// `19 ‖ tenant ‖ namespace ‖ node_id ‖ instance_id`.
+pub fn assignment_key(scope: &NamespaceScope, node: &NodeId, instance: &InstanceId) -> Vec<u8> {
+    let mut k = assignment_prefix(scope);
+    k.extend_from_slice(node.as_bytes());
+    k.extend_from_slice(instance.as_bytes());
+    k
+}
+
+/// `20 ‖ tenant ‖ namespace ‖ lease_id`.
+pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
+    let mut k = key(Family::Lease, 49);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(lease_id.as_bytes());
+    k
+}
+
+/// An `i64` as 8 bytes whose unsigned order is the numeric order (sign bit flipped).
+pub fn ordered_i64(t: i64) -> [u8; 8] {
+    (u64::from_be_bytes(t.to_be_bytes()) ^ (1 << 63)).to_be_bytes()
+}
+
+/// The inverse of [`ordered_i64`].
+pub fn i64_from_ordered(b: [u8; 8]) -> i64 {
+    i64::from_be_bytes((u64::from_be_bytes(b) ^ (1 << 63)).to_be_bytes())
+}
+
+/// `23 ‖ remove_at ‖ tenant ‖ namespace ‖ lease_id` (57 bytes).
+pub fn lease_expiry_key(
+    remove_at: UnixMillis,
+    scope: &NamespaceScope,
+    lease_id: &LeaseId,
+) -> Vec<u8> {
+    let mut k = key(Family::LeaseExpiry, 57);
+    k.extend_from_slice(&ordered_i64(remove_at.as_millis()));
+    push_scope(&mut k, scope);
+    k.extend_from_slice(lease_id.as_bytes());
+    k
+}
+
+/// `30 ‖ revocation_seq u64`.
+pub fn revocation_key(seq: u64) -> Vec<u8> {
+    let mut k = key(Family::Revocation, 9);
+    k.extend_from_slice(&seq.to_be_bytes());
+    k
+}
+
+/// `31 ‖ admission_id`.
+pub fn admission_floor_key(admission: &AdmissionId) -> Vec<u8> {
+    let mut k = key(Family::AdmissionFloor, 17);
+    k.extend_from_slice(admission.as_bytes());
+    k
+}
+
+/// `31`: the verifier-feed watermark (no admission ID; a real admission key is always 17 bytes).
+pub fn admission_feed_key() -> Vec<u8> {
+    key(Family::AdmissionFloor, 1)
+}
+
+/// `7F ‖ name`.
+pub fn meta_key(name: &str) -> Vec<u8> {
+    let mut k = key(Family::Meta, 1 + name.len());
+    k.extend_from_slice(name.as_bytes());
+    k
+}

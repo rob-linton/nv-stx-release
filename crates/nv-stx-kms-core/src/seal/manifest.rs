@@ -341,7 +341,7 @@ pub struct ReleaseFloor {
     pub security_version: u32,
 }
 
-fn artifact_name_ok(name: &str) -> bool {
+pub(crate) fn artifact_name_ok(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
