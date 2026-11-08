@@ -24,27 +24,39 @@ const P: u16 = 9;
 /// The delivery port's double: answers from a script (then `Delivered`), and keeps what it was handed.
 #[derive(Default)]
 struct Script {
-    answers: Mutex<VecDeque<Delivery>>,
+    answers: Mutex<VecDeque<(Delivery, &'static str)>>,
     seen: Mutex<Vec<CommittedEvent>>,
+    /// The package the port names (`None`: the port records no span).
+    package: Option<[u8; 32]>,
 }
 
 struct Port(Arc<Script>);
 
 impl Deliver for Port {
-    fn deliver(&self, ev: &CommittedEvent) -> Delivery {
+    fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
         self.0.seen.lock().unwrap().push(ev.clone());
         self.0
             .answers
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(Delivery::Delivered)
+            .unwrap_or((Delivery::Delivered, ACK))
+    }
+
+    fn package(&self) -> Option<[u8; 32]> {
+        self.0.package
     }
 }
 
+const RETRY: (Delivery, &str) = (Delivery::Retry, "EXT_PROVIDER_UNAVAILABLE");
+const TAKEN: (Delivery, &str) = (Delivery::Delivered, ACK);
+
 fn feed() -> (CommittedFeed, Arc<Script>) {
     let s = Arc::new(Script::default());
-    (CommittedFeed::new(Box::new(Port(s.clone()))), s)
+    (
+        CommittedFeed::new(Box::new(Port(s.clone())), Arc::default()),
+        s,
+    )
 }
 
 /// An outbox event of `class` at `order` of partition `p` carrying `data`, as `emit_all` writes it.
@@ -121,10 +133,7 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
     );
     let (f, s) = feed();
     // the first pass: k1 is taken, k2 is not (no provider, a timeout): the cursor stops after k1
-    s.answers
-        .lock()
-        .unwrap()
-        .extend([Delivery::Delivered, Delivery::Retry]);
+    s.answers.lock().unwrap().extend([TAKEN, RETRY]);
     f.committed(&c, bucket(), P);
     let run = block_on(f.run_once(&mem));
     assert_eq!((run.delivered, run.retried, run.failed), (1, 1, 0));
@@ -207,4 +216,78 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_a_refused_one_queu
     f.publish_failed(&c, bucket(), &conflict());
     assert_eq!(block_on(f.run_once(&mem)), FeedRun::default());
     assert_eq!(mem.counts(), (0, 0, 0));
+}
+
+/// WP-D1-07 task 6 (SEAM-18 §3.14): each delivery through a provider is one `ext.hook` root line in the span spool,
+/// naming hook `object.committed`, the package's release digest, a null binding generation, mode `async`, the outcome
+/// and the commit as its correlation; a retried event writes a line per attempt, and nothing from the event's key,
+/// bucket or metadata reaches a line. A port that names no package (no provider) writes none.
+#[test]
+fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_writes_none() {
+    let mount = std::env::temp_dir().join(format!("nvstx-feed-spans-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount);
+    let file = crate::pools::spool::spool_dir(&mount).join(spans::SPAN_FILE);
+    let (mem, c) = (Mem::default(), ctx());
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"secret-key", 0x31, 4).encode().unwrap(),
+    );
+    let s = Arc::new(Script {
+        package: Some([0xd7; 32]),
+        ..Script::default()
+    });
+    s.answers.lock().unwrap().extend([RETRY, TAKEN]);
+    let sink = Arc::new(ExecSpans::default());
+    sink.attach(&mount);
+    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink);
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).retried, 1);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        !text.contains("secret-key") && !text.contains(&hex_str(b"secret-key")),
+        "{text}"
+    );
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (v, (outcome, status)) in lines
+        .iter()
+        .zip([("EXT_PROVIDER_UNAVAILABLE", "FAILED"), ("ack", "OK")])
+    {
+        assert_eq!(v["op"], "ext.hook");
+        assert_eq!(v["status"], status);
+        assert_eq!(v["correlation"], "31".repeat(16));
+        assert_eq!(v["ext"]["hook"], "object.committed");
+        assert_eq!(v["ext"]["package_digest"], "d7".repeat(32));
+        assert!(v["ext"]["binding_generation"].is_null());
+        assert_eq!(v["ext"]["mode"], "async");
+        assert_eq!(v["ext"]["outcome"], outcome);
+        assert!(v.get("request_id").is_none() && v.get("parent_span_id").is_none());
+    }
+    assert_ne!(lines[0]["span_id"], lines[1]["span_id"]);
+    // a port with no provider: the event is delivered, and nothing is written
+    emitted(
+        &mem,
+        P,
+        2,
+        EventClass::ObjectCommitted,
+        committed(b"k", 0x32, 1).encode().unwrap(),
+    );
+    let sink = Arc::new(ExecSpans::default());
+    sink.attach(&mount);
+    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink);
+    bare.committed(&c, bucket(), P);
+    assert_eq!(block_on(bare.run_once(&mem)).delivered, 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    let _ = std::fs::remove_dir_all(&mount);
+}
+
+fn hex_str(b: &[u8]) -> String {
+    String::from_utf8(hex(b)).unwrap()
 }
