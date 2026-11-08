@@ -458,6 +458,9 @@ pub(crate) struct ExecHost {
     /// WP-D2-03 task 3: the `put.inspect` gate every whole PutObject runs on its first window at W2
     /// ([`ExecHost::with_put_inspect`]). `None` (every build and bed without `[dev_gate] put_inspect = true`): no hook runs.
     put_inspect: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the `multipart.part-ready` gate every UploadPart runs before its part commit
+    /// ([`ExecHost::with_part_ready`]). `None` (every build and bed without `[dev_gate] part_ready = true`): no hook runs.
+    part_ready: Option<super::pre_publish::PrePublishGate>,
 }
 
 impl ExecHost {
@@ -533,6 +536,7 @@ impl ExecHost {
             pre_publish: None,
             get_admit: None,
             put_inspect: None,
+            part_ready: None,
         }
     }
 
@@ -599,6 +603,23 @@ impl ExecHost {
              isolation or performance evidence)"
         );
         self.put_inspect = Some(super::pre_publish::PrePublishGate { gate, package });
+        self
+    }
+
+    /// WP-D2-03 task 3 (bed `dev-gate` builds only): `gate` answers `multipart.part-ready` (SEAM-16 §3.9 0x0004) on
+    /// every UploadPart once its records are durable and before its part commit, a sync gate under the `deny` policy,
+    /// shown no part bytes (M1). `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_part_ready(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: multipart.part-ready runs through the development gate (nv-stx-plugin dev --serve; local \
+             development, never isolation evidence)"
+        );
+        self.part_ready = Some(super::pre_publish::PrePublishGate { gate, package });
         self
     }
 
@@ -2211,6 +2232,7 @@ impl SessionExec {
             early_windows,
             pre_publish: self.host.pre_publish.clone(),
             put_inspect: self.host.put_inspect.clone(),
+            part_ready: self.host.part_ready.clone(),
         };
         match route_put(args, io) {
             Ok(c) => {

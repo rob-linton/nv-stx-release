@@ -86,3 +86,14 @@ message InspectRequest {
   bytes window_sha256 = 9;                    // SHA-256 of window, 32 bytes
   bytes window = 10;                          // the window's bytes
 }
+
+// Minor 4 (WP-D2-03 task 3): DISPATCH body of multipart.part-ready (method 0x0004), answered by a GateReply. One
+// UploadPart after its records are durable and before its part commit; no part bytes. A body with a field this message
+// does not define, or a part number outside 1..=10000, is refused.
+message PartRequest {
+  bytes bucket = 1;                           // the bucket's canonical ID text
+  bytes key = 2;
+  bytes upload_id = 3;                        // the upload's canonical ID text
+  uint32 part_number = 4;                     // 1..=10000
+  uint64 size = 5;                            // the part's length in bytes
+}

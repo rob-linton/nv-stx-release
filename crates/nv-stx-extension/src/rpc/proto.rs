@@ -192,6 +192,26 @@ pub struct InspectInput {
     pub user_metadata: BTreeMap<String, String>,
 }
 
+/// What a `multipart.part-ready` gate sees of one UploadPart (WP-D2-03 task 3; M1: no part bytes).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PartInput {
+    /// Bucket name.
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    /// Object key.
+    #[prost(string, tag = "2")]
+    pub key: String,
+    /// The upload's ID text.
+    #[prost(string, tag = "3")]
+    pub upload_id: String,
+    /// The part number, 1..=10000.
+    #[prost(uint32, tag = "4")]
+    pub part_number: u32,
+    /// The part's length in bytes.
+    #[prost(uint64, tag = "5")]
+    pub size: u64,
+}
+
 /// `INVOKE_EVENT` body for `put.inspect`: one window's place in the stream (SEAM-16 §3.11 stream envelope). Its bytes
 /// follow on the same stream in `DATA` frames, the last with `END_STREAM`.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -214,7 +234,7 @@ pub struct StreamWindow {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookInput {
     /// The input.
-    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3, 4, 5")]
     pub input: Option<hook_input::Input>,
 }
 
@@ -235,6 +255,9 @@ pub mod hook_input {
         /// `put.inspect` gates; the window follows in `INVOKE_EVENT` and `DATA` frames.
         #[prost(message, tag = "4")]
         Inspect(super::InspectInput),
+        /// `multipart.part-ready` gates.
+        #[prost(message, tag = "5")]
+        Part(super::PartInput),
     }
 }
 

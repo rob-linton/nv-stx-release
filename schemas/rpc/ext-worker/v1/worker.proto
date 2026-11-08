@@ -117,12 +117,25 @@ message StreamWindow {
   map<string, Extension> extensions = 100;
 }
 
+// INVOKE input of `multipart.part-ready` (SEAM-16 §3.9 0x0004, WP-D2-03 task 3; M1: a sync gate declaring no byte
+// access): one UploadPart after its records are durable and before its part commit, so a veto or a failure refuses
+// the part with nothing committed. Per-part results never establish whole-object coverage (INV-IO-24). The answer is a
+// `Decision` or a `WorkerError`.
+message PartInput {
+  string bucket = 1;
+  string key = 2;
+  string upload_id = 3;                       // the upload's canonical ID text
+  uint32 part_number = 4;                     // 1..=10000
+  uint64 size = 5;                            // the part's length in bytes
+}
+
 message HookInput {
   oneof input {
     MetadataInput metadata = 1;
     CommittedInput committed = 2;
     CandidateInput candidate = 3;
     InspectInput inspect = 4;
+    PartInput part = 5;
   }
 }
 

@@ -128,6 +128,10 @@ struct DevGateValues {
     /// Absent or `false`: no put.inspect gate runs, as before.
     #[serde(default)]
     put_inspect: bool,
+    /// WP-D2-03 task 3: also run `multipart.part-ready` through the gate on every UploadPart, before its commit.
+    /// Absent or `false`: no part-ready gate runs, as before.
+    #[serde(default)]
+    part_ready: bool,
 }
 
 /// The key path of the development gate's table.
@@ -480,6 +484,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 3: `[dev_gate] put_inspect = true`, the gate also answers `put.inspect` on a PUT's first window.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_put_inspect: bool,
+    /// WP-D2-03 task 3: `[dev_gate] part_ready = true`, the gate also answers `multipart.part-ready` on every part.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_part_ready: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -871,6 +878,8 @@ fn parse_inner(
         dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
         #[cfg(feature = "dev-gate")]
         dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_part_ready: v.dev_gate.as_ref().is_some_and(|g| g.part_ready),
         generation: eff.generation,
     })
 }

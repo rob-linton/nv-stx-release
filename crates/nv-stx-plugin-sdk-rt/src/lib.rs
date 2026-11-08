@@ -49,7 +49,12 @@ pub enum Handler {
     Candidate(WireCandidateFn),
     /// A streaming window gate (`put.inspect`, WP-D2-03 task 3), served one window per invocation.
     Inspect(WireInspectFn),
+    /// A synchronous part gate (`multipart.part-ready`, WP-D2-03 task 3), one UploadPart per invocation.
+    Part(WirePartFn),
 }
+
+/// A `multipart.part-ready` gate on the wire: one UploadPart in, a decision out (WP-D2-03 task 3; M1: no part bytes).
+pub type WirePartFn = fn(&proto::PartInput) -> proto::Decision;
 
 /// One registered hook, emitted by `#[hook("…")]`.
 #[derive(Clone, Copy, Debug)]

@@ -29,7 +29,7 @@ pub mod context;
 pub mod decision;
 pub mod prepublish;
 
-pub use context::{CandidateContext, CommittedEvent, MetadataContext, WindowContext};
+pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
 pub use nv_stx_plugin_sdk_macros::hook;
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use prepublish::PrePublish;
@@ -50,6 +50,10 @@ pub type CandidateFn = fn(&CandidateContext) -> Result<PrePublish, Reason>;
 /// The signature of a `put.inspect` gate: one window of the PUT's body in, a decision out (WP-D2-03 task 3). A
 /// `Decision::Continue` says nothing about bytes the gate was not shown.
 pub type InspectFn = fn(&WindowContext<'_>) -> Decision;
+
+/// The signature of a `multipart.part-ready` gate: one UploadPart in, a decision out (WP-D2-03 task 3). A
+/// `Decision::Continue` covers this part only, never the assembled object.
+pub type PartFn = fn(&PartContext) -> Decision;
 
 /// Runs a worker with the given hooks; `plugin!` calls it from `main`.
 pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
@@ -72,14 +76,20 @@ macro_rules! plugin {
 pub mod __private {
     use crate::{
         CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, InspectFn, MetadataContext,
-        WindowContext,
+        PartContext, PartFn, WindowContext,
     };
     pub use nv_stx_plugin_sdk_rt::Handler;
     pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
     pub use nv_stx_plugin_sdk_rt::proto::{
         CandidateInput, CommittedInput, Decision as WireDecision, InspectInput, MetadataInput,
-        StreamWindow, WorkerError,
+        PartInput, StreamWindow, WorkerError,
     };
+
+    /// Runs the typed `multipart.part-ready` gate `f` on one part and returns the wire decision. The parameter type
+    /// pins the handler signature, as for [`dispatch`].
+    pub fn dispatch_part(input: &PartInput, f: PartFn) -> WireDecision {
+        f(&PartContext::from_input(input)).to_proto()
+    }
 
     /// Runs the typed `put.inspect` gate `f` on one window and returns the wire decision. The parameter type pins
     /// the handler signature, as for [`dispatch`].
@@ -126,6 +136,7 @@ pub mod prelude {
     pub use crate::decision::{Decision, Reason};
     pub use crate::hook;
     pub use crate::{
-        CandidateContext, CommittedEvent, HookEntry, MetadataContext, PrePublish, WindowContext,
+        CandidateContext, CommittedEvent, HookEntry, MetadataContext, PartContext, PrePublish,
+        WindowContext,
     };
 }

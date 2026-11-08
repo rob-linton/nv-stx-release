@@ -2060,6 +2060,7 @@ mod bed_rerun {
                     early_windows: script.early,
                     pre_publish,
                     put_inspect: None,
+                    part_ready: None,
                 },
                 script,
                 Seq(0xC1),
@@ -3908,5 +3909,167 @@ mod put_inspect_w2 {
         let publisher = Pub::new(Then::Commit);
         completed(run(&fx, &mut put, &permit_abc(), &publisher));
         assert_eq!(publisher.count(), 1);
+    }
+}
+
+// =====================================================================================================================
+// WP-D2-03 task 3: multipart.part-ready on a staged part before its commit (SEAM-16 §3.9 0x0004, M1: no part bytes)
+// =====================================================================================================================
+
+#[cfg(feature = "bed-config-source")]
+mod part_ready_gate {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nv_stx_errors::ext;
+    use nv_stx_extension_api::dispatch::{
+        CandidateView, HookDispatcher, MetadataView, PartView, PrePublishOutcome,
+    };
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+    use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+    use nv_stx_types::context::RequestContext;
+
+    use super::*;
+    use crate::exec::pre_publish::PrePublishGate;
+
+    /// What the gate saw of one part: hook code, upload ID text, part number, size.
+    type Seen = (u16, Vec<u8>, u16, u64);
+
+    /// A part-ready gate that answers with one result and records each part it was shown; `part_gate: false` leaves
+    /// the trait's default (a dispatcher that does not implement the hook).
+    struct PartGate(Result<GateOutcome, ExtError>, Mutex<Vec<Seen>>, bool);
+
+    impl HookDispatcher for PartGate {
+        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+            Ok(PlanRef::Empty)
+        }
+        fn metadata_gate(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: MetadataView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            panic!("a part never asks put.admit here")
+        }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: CandidateView<'_>,
+            _: Duration,
+        ) -> Result<PrePublishOutcome, ExtError> {
+            panic!("a part never asks object.pre-publish")
+        }
+        fn part_gate(
+            &self,
+            ctx: &RequestContext,
+            hook: HookId,
+            p: PartView<'_>,
+            deadline: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            if !self.2 {
+                return Err(ExtError::ProviderUnavailable);
+            }
+            let _ = (ctx, deadline);
+            self.1
+                .lock()
+                .unwrap()
+                .push((hook.code(), p.upload_id.to_vec(), p.part_number, p.size));
+            self.0.clone()
+        }
+    }
+
+    /// Part 2 of `UPLOAD` ("abc") with `gate` bound: the answer, the part commits seen and the PUT's state.
+    fn part_through(gate: Arc<PartGate>) -> (PutAnswer, usize, PutState) {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open_part(&mut fx, &store);
+        put.set_part_ready(Some(PrePublishGate {
+            gate,
+            package: [0x5A; 32],
+        }));
+        send(&fx, &mut put, b"abc");
+        let pb = PartPub::new(Ok(2));
+        let a = run_part(&fx, &mut put, &part_permit(2), &pb);
+        let commits = pb.parts.borrow().len();
+        (a, commits, put.state())
+    }
+
+    /// ALLOW: the gate is shown the staged part once (its upload, number and length) before the part commit, and a
+    /// `continue` lets the part commit.
+    #[test]
+    fn a_continue_lets_the_part_commit() {
+        let gate = Arc::new(PartGate(
+            Ok(GateOutcome::Continue),
+            Mutex::new(Vec::new()),
+            true,
+        ));
+        let (a, commits, state) = part_through(gate.clone());
+        completed(a);
+        assert_eq!((commits, state), (1, PutState::Committed));
+        let seen = gate.1.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one part-ready call per part");
+        let (hook, upload, number, size) = &seen[0];
+        assert_eq!((*hook, *number, *size), (0x0004, 2, 3));
+        assert!(!upload.is_empty());
+    }
+
+    /// DENY and every failure, the trait default included: the part is refused under SEAM-16 §6.1's code with no part
+    /// commit (policy `deny`, INV-EXT-18).
+    #[test]
+    fn a_veto_a_failure_or_a_dispatcher_without_the_hook_refuses_the_part_uncommitted() {
+        let cases = [
+            (
+                Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("part too small"),
+                }),
+                true,
+                ext::EXT_HOOK_DENIED,
+            ),
+            (Err(ExtError::HookTimeout), true, ext::EXT_HOOK_TIMEOUT),
+            (
+                Err(ExtError::ProviderMissing),
+                true,
+                ext::EXT_PROVIDER_MISSING,
+            ),
+            (
+                Ok(GateOutcome::Continue),
+                false,
+                ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+        ];
+        for (answer, implemented, want) in cases {
+            let gate = Arc::new(PartGate(
+                answer.clone(),
+                Mutex::new(Vec::new()),
+                implemented,
+            ));
+            let (a, commits, state) = part_through(gate);
+            refused(a, PutCheck::PartReady, RpcStatus::Failed, want);
+            assert_eq!((commits, state), (0, PutState::Abandoned), "{answer:?}");
+        }
+    }
+
+    /// PRESERVE: a whole PUT never asks multipart.part-ready, even with the gate bound.
+    #[test]
+    fn a_whole_put_never_asks_the_part_gate() {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        let gate = Arc::new(PartGate(
+            Err(ExtError::ProviderUnavailable),
+            Mutex::new(Vec::new()),
+            true,
+        ));
+        put.set_part_ready(Some(PrePublishGate {
+            gate: gate.clone(),
+            package: [0x5A; 32],
+        }));
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        completed(run(&fx, &mut put, &permit_abc(), &publisher));
+        assert!(gate.1.lock().unwrap().is_empty());
     }
 }

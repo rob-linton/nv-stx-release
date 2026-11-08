@@ -11,7 +11,7 @@
 
 use prost::Message as _;
 
-use crate::dispatch::{CandidateView, MetadataView, PrePublishOutcome, WindowView};
+use crate::dispatch::{CandidateView, MetadataView, PartView, PrePublishOutcome, WindowView};
 use crate::errors::ExtError;
 use crate::hooks::{BoundedReason, GateOutcome};
 
@@ -20,8 +20,53 @@ pub const FAMILY: &str = "nv-stx.dev-gate.v1";
 /// Its major version.
 pub const MAJOR: u32 = 1;
 /// Its minor version (1: the `object.committed` method; 2: the `object.pre-publish` method; 3: the `put.inspect`
-/// method, one bounded window, [`InspectRequest`]).
-pub const MINOR: u32 = 3;
+/// method, one bounded window, [`InspectRequest`]; 4: the `multipart.part-ready` method, [`PartRequest`], no bytes).
+pub const MINOR: u32 = 4;
+
+/// The `multipart.part-ready` `DISPATCH` body (minor 4, WP-D2-03 task 3), answered by a [`GateReply`]: one UploadPart's
+/// identity and length, no part bytes (bulk bytes never ride `nvpv/1` outside §3.19.5's one `put.inspect` exception).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PartRequest {
+    /// The bucket's canonical ID text.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// The object key.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// The upload's canonical ID text.
+    #[prost(bytes = "vec", tag = "3")]
+    pub upload_id: Vec<u8>,
+    /// The part number, 1..=10000.
+    #[prost(uint32, tag = "4")]
+    pub part_number: u32,
+    /// The part's length in bytes.
+    #[prost(uint64, tag = "5")]
+    pub size: u64,
+}
+
+/// Encodes the `multipart.part-ready` request body of `input`.
+pub fn encode_part(input: PartView<'_>) -> Vec<u8> {
+    PartRequest {
+        bucket: input.bucket.to_vec(),
+        key: input.key.to_vec(),
+        upload_id: input.upload_id.to_vec(),
+        part_number: u32::from(input.part_number),
+        size: input.size,
+    }
+    .encode_to_vec()
+}
+
+/// Decodes a `multipart.part-ready` request body: a body that does not decode, carries a field the method does not
+/// define, or names a part number outside 1..=10000 is refused (`ProviderUnavailable`).
+pub fn decode_part(body: &[u8]) -> Result<PartRequest, ExtError> {
+    fields_at_most(body, 5)?;
+    let r = PartRequest::decode(body).map_err(|_| ExtError::ProviderUnavailable)?;
+    if (1..=10_000).contains(&r.part_number) {
+        Ok(r)
+    } else {
+        Err(ExtError::ProviderUnavailable)
+    }
+}
 
 /// `PrePublishReply.outcome`: publish, with the worker's proposal.
 pub const PREPUBLISH_PUBLISH: u32 = 1;
@@ -706,6 +751,40 @@ mod tests {
         assert!(decode_committed(&own).is_ok());
         assert_eq!(
             decode_candidate(&own[..own.len() - 1]),
+            Err(ExtError::ProviderUnavailable)
+        );
+    }
+
+    /// ALLOW: a part request round-trips; DENY: a part number outside 1..=10000 and a body carrying a window field
+    /// are refused, never read as a part.
+    #[test]
+    fn a_part_request_round_trips_and_a_bad_number_or_a_window_is_refused() {
+        let view = |part_number| PartView {
+            bucket: b"bk_x",
+            key: b"k/1",
+            upload_id: b"up_1",
+            part_number,
+            size: 5 << 20,
+        };
+        let r = decode_part(&encode_part(view(7))).unwrap();
+        assert_eq!(
+            (r.upload_id.as_slice(), r.part_number, r.size),
+            (&b"up_1"[..], 7, 5 << 20)
+        );
+        for n in [0u16, 10_001] {
+            assert_eq!(
+                decode_part(&encode_part(view(n))),
+                Err(ExtError::ProviderUnavailable)
+            );
+        }
+        let inspect = InspectRequest {
+            len: 3,
+            window_sha256: vec![0; 32],
+            window: b"abc".to_vec(),
+            ..InspectRequest::default()
+        };
+        assert_eq!(
+            decode_part(&inspect.encode_to_vec()),
             Err(ExtError::ProviderUnavailable)
         );
     }

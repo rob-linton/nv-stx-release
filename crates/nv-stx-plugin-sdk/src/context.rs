@@ -226,6 +226,73 @@ impl<'a> WindowContext<'a> {
     }
 }
 
+/// What a `multipart.part-ready` gate sees of one UploadPart (SEAM-16 §3.9 0x0004, WP-D2-03 task 3): the upload's
+/// bucket, key and ID, the part number and its length. It runs after the part's bytes are durable and before the part
+/// is committed, so a veto refuses the part. M1 declares no byte access: the gate holds no handle to part bytes, and
+/// its answer on one part never covers the assembled object (SEAM-05 INV-IO-24).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartContext {
+    bucket: String,
+    key: String,
+    upload_id: String,
+    part_number: u32,
+    size: u64,
+}
+
+impl PartContext {
+    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly).
+    pub fn new(
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        size: u64,
+    ) -> PartContext {
+        PartContext {
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
+            upload_id: upload_id.to_owned(),
+            part_number,
+            size,
+        }
+    }
+
+    pub(crate) fn from_input(input: &proto::PartInput) -> PartContext {
+        PartContext::new(
+            &input.bucket,
+            &input.key,
+            &input.upload_id,
+            input.part_number,
+            input.size,
+        )
+    }
+
+    /// The bucket, as storage names it (its canonical ID text in M1).
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// The object key the upload targets.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The multipart upload's ID text.
+    pub fn upload_id(&self) -> &str {
+        &self.upload_id
+    }
+
+    /// The part number, 1..=10000.
+    pub fn part_number(&self) -> u32 {
+        self.part_number
+    }
+
+    /// The part's length in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
 /// What an `object.committed` observer sees of a committed PutObject (SEAM-16 §3.9 0x0008): the object's bucket,
 /// key and length, and the request's content type and user metadata. It runs after the PUT is acknowledged, so its
 /// answer never changes that PUT (INV-EXT-24), and it holds no handle to object bytes.

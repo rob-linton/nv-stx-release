@@ -173,6 +173,8 @@ pub(crate) enum PutCheck {
     ReservedMetadata,
     /// `put.inspect` (W2, the first window) denied or failed.
     PutInspect,
+    /// `multipart.part-ready` (a staged part, before its commit) denied or failed.
+    PartReady,
 }
 
 /// SEAM-16 §3.10 (merge rule): the `x-nvstx-plugin-<binding>-*` metadata names only a binding's gate may write.
@@ -451,6 +453,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// WP-D2-03 task 3: the bed's `put.inspect` gate, run at W2 on a whole PUT's first window (never a part's).
     #[cfg(feature = "bed-config-source")]
     put_inspect: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its part commit (never a PUT's).
+    #[cfg(feature = "bed-config-source")]
+    part_ready: Option<super::pre_publish::PrePublishGate>,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -632,6 +637,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             pre_publish: None,
             #[cfg(feature = "bed-config-source")]
             put_inspect: None,
+            #[cfg(feature = "bed-config-source")]
+            part_ready: None,
         })
     }
 
@@ -645,6 +652,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_put_inspect(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
         self.put_inspect = gate;
+    }
+
+    /// WP-D2-03 task 3: runs `gate` as this UploadPart's `multipart.part-ready` before its part commit (SEAM-16 §3.9
+    /// 0x0004).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_part_ready(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
+        self.part_ready = gate;
     }
 
     /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
@@ -1366,6 +1380,21 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             return PutAnswer::Refused(self.abandon(r));
         };
         if let Some(part) = self.part.clone() {
+            // WP-D2-03 task 3 (SEAM-16 §3.9 0x0004, INV-EXT-17): the staged part goes to the bed's part-ready gate before
+            // its part commit opens; a veto or a failure refuses the part with nothing committed (INV-EXT-18)
+            #[cfg(feature = "bed-config-source")]
+            if let Some(g) = self.part_ready.as_ref()
+                && let Err((status, c)) = super::part_ready::run(
+                    g,
+                    &self.ctx,
+                    &self.req,
+                    part.upload_id,
+                    part.part_number,
+                )
+            {
+                let r = refusal(PutCheck::PartReady, status, code(c), false);
+                return PutAnswer::Refused(self.abandon(r));
+            }
             let staged = PublishRequest {
                 ctx: &self.ctx,
                 put: &self.req,

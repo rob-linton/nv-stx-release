@@ -289,6 +289,25 @@ impl LocalDevWorker {
             .inspect(hook, context, input, window, bytes, deadline)
     }
 
+    /// Runs one `multipart.part-ready` gate on one UploadPart within `deadline` (WP-D2-03 task 3; M1: no part bytes).
+    /// The answer maps as a metadata gate's.
+    pub fn part_ready(
+        &mut self,
+        hook: HookId,
+        input: proto::PartInput,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+        };
+        self.session.part_ready(hook, context, input, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline`. `Ok` is the worker's `Ack`; an `Err` (a typed
     /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24).
     pub fn notify(
@@ -407,6 +426,7 @@ pub fn serve_dev_gate(
             "object.committed" => serve_committed(worker, hook, body),
             "object.pre-publish" => serve_pre_publish(worker, hook, body),
             "put.inspect" => serve_inspect(worker, hook, body),
+            "multipart.part-ready" => serve_part(worker, hook, body),
             _ => serve_gate(worker, hook, body),
         };
         answered.map_err(|f| match f {
@@ -569,6 +589,34 @@ fn serve_inspect(
     };
     let outcome = worker
         .inspect(hook, input, window, &req.window, SERVE_INVOKE_DEADLINE)
+        .map_err(|e| {
+            if e == ExtError::HookError {
+                Served::BadRequest
+            } else {
+                worker_failed(&e)
+            }
+        })?;
+    dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
+}
+
+/// One served `multipart.part-ready` gate (family minor 4, WP-D2-03 task 3): the part's identity goes to the worker
+/// and its decision is the reply. A body that does not decode (a field the method does not define included), a part
+/// number outside 1..=10000 or text that is not UTF-8 is `EXT_PROVIDER_UNAVAILABLE`; a missed deadline or a dead
+/// worker is its typed status, as for a metadata gate.
+#[cfg(feature = "local-launch")]
+fn serve_part(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_part(body).map_err(|_| Served::BadRequest)?;
+    let input = proto::PartInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        upload_id: utf8(req.upload_id)?,
+        part_number: req.part_number,
+        size: req.size,
+    };
+    let outcome = worker
+        .part_ready(hook, input, SERVE_INVOKE_DEADLINE)
         .map_err(|e| {
             if e == ExtError::HookError {
                 Served::BadRequest

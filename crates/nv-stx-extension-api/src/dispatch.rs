@@ -107,6 +107,37 @@ pub trait HookDispatcher: Send + Sync {
     ) -> Result<GateOutcome, ExtError> {
         Err(ExtError::ProviderUnavailable)
     }
+
+    /// Runs the `multipart.part-ready` gate `hook` on one UploadPart (WP-D2-03 task 3; M1: a sync gate shown no part
+    /// bytes), after the part's records are durable and before its part commit, within `deadline`. `Continue` covers
+    /// this part only, never the assembled object (SEAM-05 INV-IO-24), and is never a grant (INV-EXT-16); every `Err`
+    /// is a gate failure the caller refuses the part on (INV-EXT-18). The default fails closed: only a dispatcher that
+    /// implements it can be bound to `multipart.part-ready`.
+    fn part_gate(
+        &self,
+        _ctx: &RequestContext,
+        _hook: HookId,
+        _input: PartView<'_>,
+        _deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        Err(ExtError::ProviderUnavailable)
+    }
+}
+
+/// What a `multipart.part-ready` gate is shown (SEAM-16 §3.9 0x0004): the upload's identity and one part's number and
+/// length.
+#[derive(Clone, Copy, Debug)]
+pub struct PartView<'a> {
+    /// The bucket: its canonical ID text until the bucket name is carried to the part path.
+    pub bucket: &'a [u8],
+    /// The object key the upload targets.
+    pub key: &'a [u8],
+    /// The upload's canonical ID text.
+    pub upload_id: &'a [u8],
+    /// The part number, 1..=10000.
+    pub part_number: u16,
+    /// The part's length in bytes.
+    pub size: u64,
 }
 
 /// What a `put.inspect` gate is shown (SEAM-16 §3.9 0x0002, §3.11 stream envelope): the PUT's identity, declared

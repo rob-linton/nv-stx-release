@@ -606,6 +606,15 @@ async fn start_and_serve(
                     } else {
                         host
                     };
+                    // WP-D2-03 task 3: multipart.part-ready on every UploadPart, on its own session, when asked
+                    let host = if cfg.dev_gate_part_ready {
+                        host.with_part_ready(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use nv_stx_errors::ReconcileRef;
 use nv_stx_extension_api::dispatch::{
-    CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,
+    CandidateView, HookDispatcher, MetadataView, PartView, PrePublishOutcome, WindowView,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -142,6 +142,21 @@ impl HookDispatcher for DevGate {
             deadline,
         )
     }
+
+    fn part_gate(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: PartView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.part(
+            u128::from_be_bytes(*ctx.request_id().as_bytes()),
+            hook,
+            input,
+            deadline,
+        )
+    }
 }
 
 impl DevGate {
@@ -216,6 +231,20 @@ impl DevGate {
     ) -> Result<GateOutcome, ExtError> {
         let body = dev_gate::encode_inspect(input)?;
         let reply = self.call(operation_id, hook, &body, deadline)?;
+        dev_gate::decode_reply(&reply)
+    }
+
+    /// Runs one `multipart.part-ready` gate (family minor 4) on one UploadPart, keyed by the request's operation ID
+    /// ([`HookDispatcher::part_gate`] passes it). No part bytes are sent. The answer is a metadata gate's. Public for a
+    /// caller with no kernel-minted `RequestContext`: a test or a bed tool.
+    pub fn part(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        input: PartView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let reply = self.call(operation_id, hook, &dev_gate::encode_part(input), deadline)?;
         dev_gate::decode_reply(&reply)
     }
 

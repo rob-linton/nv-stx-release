@@ -261,6 +261,19 @@ impl<T: Transport> BrokerSession<T> {
         )
     }
 
+    /// Runs one `multipart.part-ready` gate on one UploadPart with `deadline` (WP-D2-03 task 3; M1: no part bytes).
+    /// The answer maps as a metadata gate's.
+    pub fn part_ready(
+        &mut self,
+        hook: HookId,
+        context: proto::InvocationContext,
+        input: proto::PartInput,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let input = proto::hook_input::Input::Part(input);
+        self.exchange(hook, context, input, None, deadline, gate_outcome)
+    }
+
     /// Delivers one `object.committed` event with `deadline` (WP-D1-07 task 5). `Ok` is the worker's `Ack`; a typed
     /// author error, a decision or an empty result is `EXT_HOOK_ERROR`, and a timeout or crash fails as for a gate.
     /// SEAM-16 INV-EXT-24: the caller delivers after the PUT is acknowledged, so no outcome here can alter it.

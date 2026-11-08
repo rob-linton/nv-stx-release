@@ -227,6 +227,9 @@ impl<T: Transport> WorkerSession<'_, T> {
                 Some((w, bytes)) => proto::hook_result::Result::Decision(f(i, w, bytes)),
                 None => refuse("no window"),
             },
+            (Some(Handler::Part(f)), proto::hook_input::Input::Part(p)) => {
+                proto::hook_result::Result::Decision(f(p))
+            }
             // A hook this worker did not register, or an input of the other kind: a typed error, which the broker
             // never treats as success.
             (None, _) => refuse("no handler registered for this hook"),
