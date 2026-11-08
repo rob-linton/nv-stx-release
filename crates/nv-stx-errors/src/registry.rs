@@ -488,10 +488,10 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),
                 "S3_",
                 0x07,
-                // ordinals 1-30 and 32-42 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
+                // ordinals 1-30 and 32-43 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
                 // completion codes, pilot; 40, S3_LOCATION_CONSTRAINT_INVALID, bucket ops; 41, S3_POLICY_MALFORMED,
-                // WP-D0-17 PR-2; 42, S3_COPY_SOURCE_RANGE_INVALID, S4.6)
-                41,
+                // WP-D0-17 PR-2; 42, S3_COPY_SOURCE_RANGE_INVALID, S4.6; 43, S3_TAG_INVALID, S4.6)
+                42,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/id/codes.v1.json"),

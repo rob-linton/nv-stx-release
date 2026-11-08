@@ -76,9 +76,10 @@ use nv_stx_kernel::resources::buffers::{
     VerifyError,
 };
 use nv_stx_metadata::authority::{
-    ManifestPageKey, MetadataAuthority, MetadataScope, ObjectSelector, ReadSnapshot,
+    ManifestPageKey, MetadataAuthority, MetadataScope, ObjectSelector, ObjectTagsKey, ReadSnapshot,
     RecordDirectoryKey, ScopePurpose, VersionReleaseRowKey,
 };
+use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::publication::{PublicVersionKind, VersionReleaseRow};
 use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
 use nv_stx_types::context::RequestContext;
@@ -782,6 +783,9 @@ pub struct GetHead {
     /// ObjectVersion `user_metadata` (field 12), `(name, value)` in stored order (may be empty): SEAM-08
     /// `HeadConfirm.user_metadata`, which the lb renders as `x-amz-meta-*`.
     pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The number of tags in the version's ObjectTags `0x15` row, 0 for none (S4.6): SEAM-08 `HeadConfirm.tag_count`,
+    /// which the lb renders as `x-amz-tagging-count`.
+    pub tag_count: u32,
     /// `committed_at_ns` in milliseconds; 0 when the record holds none usable (the lb refuses to render that, as C2
     /// `ResolveRead` refuses to answer it).
     pub last_modified_ms: u64,
@@ -1310,6 +1314,18 @@ impl<M: SnapshotSource> GetEngine<M> {
         if state != ReleaseState::Released {
             return Err(GetError::NotReleased(Some(state)));
         }
+        // S4.6: the version's tag count, from its ObjectTags 0x15 row in the same snapshot (absent: none)
+        let tag_count = snap
+            .get::<ObjectTags>(&ObjectTagsKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation,
+            })
+            .await
+            .map_err(md)?
+            .map_or(0, |t| {
+                u32::try_from(t.record.tags.len()).unwrap_or(u32::MAX)
+            });
         let length = view.logical_length.ok_or(GetError::Internal)?;
         let range = served_range(req.range, length)?;
         let whole = range.start() == 0 && range.end_exclusive() == length;
@@ -1321,6 +1337,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             etag: view.etag.clone().ok_or(GetError::Internal)?,
             content_type: view.content_type.clone().unwrap_or_default(),
             user_metadata: core::mem::take(&mut view.user_metadata),
+            tag_count,
             // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
             last_modified_ms: view
                 .committed_at_ns

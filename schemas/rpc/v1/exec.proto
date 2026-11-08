@@ -229,6 +229,15 @@ message PutTarget {
   repeated UserMetadataEntry user_metadata = 6; // x-amz-meta-* as CP-021 parsed them (prefix stripped, lower case),
                                               // strictly ascending by name; empty = none; each name 1..=2,048 bytes,
                                               // names plus values at most 2,048 bytes (SEAM-03 user_metadata_rule)
+  repeated Tag tags = 7;                      // S4.6 (pilot): x-amz-tagging as CP-021 parsed it, strictly ascending by
+                                              // key; empty = none; at most 10; key 1..=128 and value 0..=256 Unicode
+                                              // characters of UTF-8 (SEAM-03 ObjectTags 0x15 tag_set_rule)
+}
+
+// S4.6 (pilot): one S3 tag; the wire shape of SEAM-03's ObjectTags Tag and md-lb-adapter Tag.
+message Tag {
+  bytes key = 1;
+  bytes value = 2;
 }
 
 // One x-amz-meta-* pair; the wire shape of SEAM-03's MetadataEntry and md-lb-adapter UserMetadataEntry.
@@ -414,6 +423,8 @@ message HeadConfirm {
   ByteRange served = 8;                       // B3: the bytes the worker serves; absent = the whole object
   repeated UserMetadataEntry user_metadata = 9; // the version's stored x-amz-meta-*, as LbReadPlan.user_metadata:
                                               // names 1..=2048 B, strictly ascending; names + values <= 2048 B
+  uint32 tag_count = 10;                      // S4.6 (pilot): the version's stored tag count (ObjectTags 0x15), 0..=10;
+                                              // the lb renders x-amz-tagging-count when > 0
 }
 
 message PayloadChannelToken {

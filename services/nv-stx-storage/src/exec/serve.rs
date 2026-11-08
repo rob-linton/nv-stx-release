@@ -1141,6 +1141,9 @@ impl SessionExec {
                         value: value.clone(),
                     })
                     .collect(),
+                // S4.6: the version's stored tag count (ObjectTags 0x15), from the same snapshot; the lb renders
+                // x-amz-tagging-count when above 0
+                tag_count: head.tag_count,
                 served: (!whole).then(|| px::ByteRange {
                     start: meta.range.start(),
                     end_exclusive: meta.range.end_exclusive(),

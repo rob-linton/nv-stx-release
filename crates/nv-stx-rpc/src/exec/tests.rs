@@ -542,6 +542,70 @@ fn put_target_generation() {
 /// 1,025-byte content type and 2,049 bytes of metadata are `Length`, an empty name `Length`, and unsorted or repeated
 /// names `Malformed`, each `PROTOCOL_VIOLATION`.
 #[test]
+fn put_target_tags_both_halves() {
+    // S4.6, PutTarget 7. ALLOW: no tags, two ascending tags, ten tags, a 128-character key and a 256-character value
+    // of four-byte characters. DENY: eleven tags (Length), a 129-character key or 257-character value (Length), an
+    // empty key (Length), a repeated or descending key (Malformed), a non-UTF-8 value (Malformed); each is
+    // PROTOCOL_VIOLATION before any authority read.
+    fn put_tags(tags: &[(Vec<u8>, Vec<u8>)]) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => {
+                p.tags = tags
+                    .iter()
+                    .map(|(k, v)| Tag {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect();
+            }
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    let t = |k: &str, v: &str| (k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    let ten: Vec<_> = (0..10).map(|i| t(&format!("k{i}"), "v")).collect();
+    let eleven: Vec<_> = (0..11).map(|i| t(&format!("k{i:02}"), "")).collect();
+    let wide = |c: char, n: usize| c.to_string().repeat(n);
+    for (what, tags) in [
+        ("none", vec![]),
+        ("two ascending", vec![t("env", "prod"), t("team", "")]),
+        ("ten", ten),
+        (
+            "at the character bounds",
+            vec![t(&wide('\u{10000}', 128), &wide('\u{10FFFF}', 256))],
+        ),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&put_tags(&tags), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{what}"
+        );
+    }
+    let len = ExecError::Length {
+        field: "target.tags",
+    };
+    let bad = ExecError::Malformed {
+        field: "target.tags",
+    };
+    for (what, tags, want) in [
+        ("eleven", eleven, len),
+        ("129-character key", vec![t(&wide('k', 129), "")], len),
+        ("257-character value", vec![t("k", &wide('v', 257))], len),
+        ("empty key", vec![t("", "v")], len),
+        ("repeated key", vec![t("a", "1"), t("a", "2")], bad),
+        ("descending keys", vec![t("b", ""), t("a", "")], bad),
+        ("non-UTF-8 value", vec![(b"k".to_vec(), vec![0xFF])], bad),
+    ] {
+        let r = validate_envelope(&put_tags(&tags), negotiated()).expect_err(what);
+        assert_eq!(r, want, "{what}");
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+}
+
+#[test]
 fn put_target_metadata_bounds() {
     use prost::Message as _;
     fn put_with(content_type: Vec<u8>, md: &[(&[u8], &[u8])]) -> Envelope {
@@ -1771,6 +1835,24 @@ fn accepted_both_halves() {
 /// `HeadConfirm.user_metadata` (field 9), the stored `x-amz-meta-*` the lb renders: ALLOW ascending names within
 /// SEAM-03 R3 (2,048 bytes of names plus values, exactly at the bound too); DENY an empty name, a repeated or
 /// descending name, and one byte over the bound, each before the lb renders anything.
+#[test]
+fn head_confirm_tag_count_both_halves() {
+    // S4.6, HeadConfirm 10: ALLOW 0 and 10; DENY 11, before the lb renders x-amz-tagging-count
+    let s = scope();
+    let with = |n: u32| {
+        let mut a = accepted(TargetKind::Read);
+        a.head.as_mut().expect("h").tag_count = n;
+        validate_accepted(&a, TargetKind::Read, &s)
+    };
+    assert!(with(0).is_ok() && with(10).is_ok());
+    assert_eq!(
+        with(11).expect_err("eleven"),
+        ExecError::Length {
+            field: "head.tag_count"
+        }
+    );
+}
+
 #[test]
 fn head_confirm_user_metadata_both_halves() {
     let s = scope();

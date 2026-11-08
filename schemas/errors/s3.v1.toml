@@ -580,3 +580,16 @@ message        = "The x-amz-copy-source-range is not of the form bytes=first-las
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED] SEAM-07 §3.23 ordinal 42 (S4.6, lane nv-stx8; the §3.23 row is owed in the daily docs PR): an UploadPartCopy x-amz-copy-source-range of another form than bytes=first-last with first <= last, or one reaching past the source's end; 400 InvalidArgument by the kind's default, as AWS answers (MinIO answers the same, but 416 InvalidRange for a first byte past the end)"
+
+[[code]]
+name           = "S3_TAG_INVALID"
+ordinal        = 43
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.tag_invalid"
+message        = "The tag set is not valid: more than 10 tags, a key or value too long, a repeated key, or a malformed x-amz-tagging header."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 43 (S4.6, lane nv-stx8; the §3.23 row is owed in the daily docs PR): an x-amz-tagging tag set outside S3's bounds (at most 10 tags; key 1..=128 and value 0..=256 Unicode characters; no repeated key) or not URL-query encoded; 400 InvalidArgument by the kind's default until §3.23's catalogue lists InvalidTag, which AWS and MinIO answer (the catalogue row and the s3 override are owed in the daily docs PR)"

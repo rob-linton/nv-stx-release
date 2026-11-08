@@ -40,6 +40,7 @@ fn get(range: Option<ContentRange>, body: &[u8]) -> S3Response {
             version_id: None,
             range,
             user_metadata: &[],
+            tag_count: 0,
             body: body.to_vec(),
         },
         &rid(),
@@ -123,6 +124,7 @@ fn streamed(range: Option<ContentRange>, content_length: u64) -> S3Response {
             version_id: Some(b"1abc"),
             range,
             user_metadata: &[],
+            tag_count: 0,
             content_length,
         },
         &rid(),
@@ -176,6 +178,7 @@ fn head_object_is_200_with_the_object_length_and_no_body() {
             last_modified_ms: 1_000,
             version_id: Some(b"1abc"),
             user_metadata: &[],
+            tag_count: 0,
             content_length: 104_857_600,
         },
         &rid(),
@@ -218,6 +221,7 @@ fn stored_user_metadata_is_rendered_on_get_and_head() {
             version_id: None,
             range: None,
             user_metadata: &stored,
+            tag_count: 3,
             body: b"abc".to_vec(),
         },
         &rid(),
@@ -230,6 +234,7 @@ fn stored_user_metadata_is_rendered_on_get_and_head() {
             version_id: None,
             range: None,
             user_metadata: &stored,
+            tag_count: 3,
             content_length: 3,
         },
         &rid(),
@@ -241,6 +246,7 @@ fn stored_user_metadata_is_rendered_on_get_and_head() {
             last_modified_ms: 0,
             version_id: None,
             user_metadata: &stored,
+            tag_count: 3,
             content_length: 3,
         },
         &rid(),
@@ -250,6 +256,8 @@ fn stored_user_metadata_is_rendered_on_get_and_head() {
         assert_eq!(r.meta_headers, want);
         assert_eq!(header(r, "Content-Type"), ["image/jpeg"]);
         assert!(!format!("{r:?}").contains("x100v"), "Debug shows a count");
+        // S4.6: a tagged version's count on GET, the streamed GET's head and HEAD
+        assert_eq!(header(r, "x-amz-tagging-count"), ["3"]);
     }
     let bad: [(&[u8], &[u8]); 2] = [(b"ok", b"v"), (b"evil", b"a\r\nSet-Cookie: x")];
     let r = a.render_success(
@@ -259,6 +267,7 @@ fn stored_user_metadata_is_rendered_on_get_and_head() {
             last_modified_ms: 0,
             version_id: None,
             user_metadata: &bad,
+            tag_count: 0,
             content_length: 0,
         },
         &rid(),
@@ -270,4 +279,40 @@ fn stored_user_metadata_is_rendered_on_get_and_head() {
             (b"x-amz-missing-meta".to_vec(), b"1".to_vec()),
         ]
     );
+    // PRESERVE (S4.6): an untagged version sends no x-amz-tagging-count
+    assert!(header(&r, "x-amz-tagging-count").is_empty());
+}
+
+/// S4.6: GetObjectTagging renders the stored set in its `TagSet`, text escaped, with the version ID when versioned;
+/// an untagged version renders an empty `TagSet`.
+#[test]
+fn get_object_tagging_renders_the_stored_set() {
+    let a = adapter();
+    let tags: [(&[u8], &[u8]); 2] = [(b"env", b"prod"), (b"note", b"a<b&c")];
+    let r = a.render_success(
+        SuccessOutcome::GetObjectTagging {
+            version_id: Some(b"1abc"),
+            tags: &tags,
+        },
+        &rid(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(header(&r, "x-amz-version-id"), ["1abc"]);
+    let body = String::from_utf8(r.body.clone()).unwrap();
+    assert!(
+        body.ends_with(
+            "<TagSet><Tag><Key>env</Key><Value>prod</Value></Tag><Tag><Key>note</Key><Value>a&lt;b&amp;c</Value></Tag>\
+             </TagSet></Tagging>"
+        ),
+        "{body}"
+    );
+    let empty = a.render_success(
+        SuccessOutcome::GetObjectTagging {
+            version_id: None,
+            tags: &[],
+        },
+        &rid(),
+    );
+    let body = String::from_utf8(empty.body).unwrap();
+    assert!(body.ends_with("<TagSet></TagSet></Tagging>"), "{body}");
 }

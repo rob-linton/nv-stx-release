@@ -41,8 +41,10 @@ pub const MAX_RESOLVE_READ: usize = 4_096;
 pub const MAX_LOOKUP_CREDENTIAL: usize = 512;
 /// `ReadPolicyStateRequest` carriage bound.
 pub const MAX_READ_POLICY_STATE: usize = 2_048;
-/// `LbReadPlan` carriage bound.
-pub const MAX_LB_READ_PLAN: usize = 16_384;
+/// `LbReadPlan` carriage bound: 32,768 since S4.6 (pilot), whose field 16 tag set (up to 15,460 wire bytes) takes the
+/// largest valid plan to 29,332 bytes (CT-MD-65's count); it was 16,384 for the 13,872-byte plan before. The SEAM-08
+/// §3.20 row is owed in the daily docs PR.
+pub const MAX_LB_READ_PLAN: usize = 32_768;
 /// `CredentialAnswer` carriage bound.
 pub const MAX_CREDENTIAL_ANSWER: usize = 16_384; // the largest valid answer is 9,683 bytes (64 + 64 IDs; SEAM-08 0.15)
 /// `PolicyStateAnswer` carriage bound (it carries SEAM-03 0.16's bucket-policy document, at most 20,480 bytes).

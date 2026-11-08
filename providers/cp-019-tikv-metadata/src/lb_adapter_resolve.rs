@@ -19,15 +19,16 @@ use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
-    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectVersionKey, PolicyStripeKey,
-    RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
+    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
+    PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
     CandidateHolder, LayoutTag, LbReadPlan, LbVerifiedContext, PageSummary, ReadPlanToken,
-    UserMetadataEntry, release_state_from_code,
+    TagEntry, UserMetadataEntry, release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
+use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PolicyStripe, PublicVersionKind, VersionReleaseRow,
 };
@@ -90,6 +91,13 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
             }
             .encode_in(scope),
             VersionReleaseRowKey {
+                bucket,
+                key: key.clone(),
+                generation,
+            }
+            .encode_in(scope),
+            // S4.6: the version's tag set, in the same round as the version (absent for an untagged version)
+            ObjectTagsKey {
                 bucket,
                 key: key.clone(),
                 generation,
@@ -341,32 +349,41 @@ where
             .and_then(NonZeroU64::new)
             .ok_or_else(|| error(err::ERR_INTERNAL))?;
         let version_seq = VersionSeq::new(version.version_seq).ok_or_else(malformed)?;
-        let common =
-            |kind, plan, logical_length, etag, pages, content_type, user_metadata, confidence| {
-                LbReadPlan {
-                    plan,
-                    generation,
-                    version_seq,
-                    kind,
-                    logical_length,
-                    etag,
-                    release_state,
-                    pages,
-                    placement_generation: version.placement_generation,
-                    ttl_ms: PLAN_TTL_MS,
-                    confidence,
-                    public_version,
-                    last_modified_ms,
-                    content_type,
-                    user_metadata,
-                }
-            };
+        let common = |kind,
+                      plan,
+                      logical_length,
+                      etag,
+                      pages,
+                      content_type,
+                      user_metadata,
+                      tags,
+                      confidence| {
+            LbReadPlan {
+                plan,
+                generation,
+                version_seq,
+                kind,
+                logical_length,
+                etag,
+                release_state,
+                pages,
+                placement_generation: version.placement_generation,
+                ttl_ms: PLAN_TTL_MS,
+                confidence,
+                public_version,
+                last_modified_ms,
+                content_type,
+                user_metadata,
+                tags,
+            }
+        };
         match EntryKind::try_from(version.kind) {
             // (v) a delete marker: no token, no pages (D-open-1); the LB never dispatches a read for it
             Ok(EntryKind::DeleteMarker) => Ok(common(
                 VersionKind::DeleteMarker,
                 ReadPlanToken(Vec::new()),
                 0,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -391,6 +408,29 @@ where
                         .await?
                 };
                 let plan = self.seal_plan(scope, req, generation, page_count, now)?;
+                // S4.6: the version's ObjectTags 0x15 row at the same timestamp; absent is no tags. The body's own key
+                // must be the one it is read under (read_record's self-key check), so another version's set never
+                // answers
+                let tags = read_record::<ObjectTags, _>(
+                    snap,
+                    ObjectTagsKey {
+                        bucket: req.bucket,
+                        key: key.clone(),
+                        generation,
+                    }
+                    .encode_in(scope)?,
+                )
+                .await?
+                .map(|t| {
+                    t.tags
+                        .into_iter()
+                        .map(|t| TagEntry {
+                            key: t.key,
+                            value: t.value,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
                 Ok(common(
                     VersionKind::Object,
                     plan,
@@ -406,6 +446,7 @@ where
                             value: m.value.clone(),
                         })
                         .collect(),
+                    tags,
                     confidence,
                 ))
             }

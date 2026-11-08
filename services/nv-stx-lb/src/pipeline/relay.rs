@@ -463,6 +463,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 last_modified_ms: plan.last_modified_ms.get(),
                 version_id: version.as_deref().map(str::as_bytes),
                 user_metadata: &meta,
+                // LbReadPlan 16 (S4.6): x-amz-tagging-count of a tagged version
+                tag_count: tag_count(&plan),
                 content_length: plan.logical_length,
             },
             &r.header.request_id,
@@ -471,7 +473,8 @@ impl<C: MonotonicClock> Pipeline<C> {
 
     /// Answers one authorized GetObjectTagging (S4.6, pilot) from the current version's resolution, like a HEAD: no
     /// capability, no EXEC and no bytes. The version must exist and be released (a miss or a current delete marker is
-    /// `404 NoSuchKey`), and its tag set is empty, since no version stores tags yet.
+    /// `404 NoSuchKey`); its tag set is the plan's field 16, read from the version's ObjectTags row in the plan's
+    /// snapshot (empty for an untagged version).
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
@@ -487,9 +490,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-05 INV-IO-29: the answer discloses only what the resolved, released version's plan holds (its version)
         let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
         let version = plan.public_version.map(|v| v.to_string());
+        let tags = pairs(plan.tags.iter().map(|t| (&t.key, &t.value)));
         Ok(self.adapter.render_success(
             SuccessOutcome::GetObjectTagging {
                 version_id: version.as_deref().map(str::as_bytes),
+                tags: &tags,
             },
             &r.header.request_id,
         ))
@@ -776,6 +781,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                             total: hc.length,
                         }),
                         user_metadata: &meta,
+                        // HeadConfirm 10 (S4.6): the version's stored tag count, from the same snapshot
+                        tag_count: hc.tag_count,
                         content_length: len,
                     },
                     request_id,
@@ -903,6 +910,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // `None` for no Range header: the whole object, 200
                     range: requested.map(|_| ContentRange { first, last, total }),
                     user_metadata: &meta,
+                    tag_count: tag_count(&plan),
                     content_length: len,
                 },
                 &r.header.request_id,
@@ -1009,7 +1017,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // the client's Content-Type and x-amz-meta-*, as CP-021 parsed and bounded them (PutTarget fields 5 and 6)
         let metadata = match &normalized.args {
-            OperationArgs::PutObject(p) => PutMetadata::from_args(p),
+            // S4.6: and the x-amz-tagging set (PutTarget field 7); normalize already refused a set outside the rule
+            OperationArgs::PutObject(p) => {
+                PutMetadata::from_args(p).with_tags(nv_stx_cp_021_s3::tagging::put_tagging(r.p)?)
+            }
             _ => PutMetadata::default(),
         };
         let begun = exec
@@ -1405,10 +1416,16 @@ pub(super) fn empty_object(
             version_id: version.as_deref().map(str::as_bytes),
             range: None,
             user_metadata: &meta,
+            tag_count: tag_count(plan),
             body: Vec::new(),
         },
         request_id,
     )))
+}
+
+/// `LbReadPlan` field 16's tag count (S4.6), at most 10 by the plan's shape check: what `x-amz-tagging-count` renders.
+fn tag_count(plan: &LbReadPlan) -> u32 {
+    u32::try_from(plan.tags.len()).unwrap_or(u32::MAX)
 }
 
 /// Stored `(name, value)` pairs as the borrowed slices [`SuccessOutcome`]'s `user_metadata` takes.

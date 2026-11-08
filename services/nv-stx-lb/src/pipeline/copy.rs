@@ -174,8 +174,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await
             .map_err(at(Stage::Relay))?;
         // the COPY metadata directive (SEAM-07 §3.16, the only one served) gives the destination the source version's
-        // Content-Type and user metadata, read from the same pinned plan as its bytes
-        let metadata = PutMetadata::from_stored(&plan.content_type, &plan.user_metadata);
+        // Content-Type and user metadata, read from the same pinned plan as its bytes; S4.6: and, under the default COPY
+        // tagging directive (the only one served), the source version's tag set
+        let metadata =
+            PutMetadata::from_stored(&plan.content_type, &plan.user_metadata, &plan.tags);
         let committed = self
             .copy_write(&exec, &c, &dst, (dst_bucket, dst_key), &bytes, metadata)
             .await

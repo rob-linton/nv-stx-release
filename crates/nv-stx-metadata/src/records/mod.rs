@@ -12,6 +12,8 @@ pub mod policy_state;
 pub mod credential;
 // The multipart pilot bodies: MultipartUpload 0x30 and MultipartPart 0x31 (SEAM-03 §3.6.4).
 pub mod multipart;
+// The ObjectTags 0x15 body: one version's S3 tag set (S4.6, WP-D3-06; pilot schema 0x0320).
+pub mod object_tags;
 // The NamespaceFence 0x0F body, SEAM-06 §3.17 `namespace-fence.v1` (WP-D0-13 task 5).
 pub mod namespace_fence;
 // The outbox bodies: OutboxEvent 0x70 and OutboxPartitionHead 0x71 (SEAM-03 §3.6.6, §3.6.11; WP-D0-11 (e)).

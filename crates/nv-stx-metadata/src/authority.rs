@@ -34,6 +34,7 @@ use crate::records::audit_batch::{
 use crate::records::credential;
 use crate::records::multipart;
 use crate::records::namespace_fence;
+use crate::records::object_tags;
 use crate::records::outbox;
 use crate::records::policy_state;
 use crate::records::publication::{
@@ -1150,6 +1151,80 @@ multipart_record!(
     FAMILY_MULTIPART_PART
 );
 
+/// The ObjectTags family tag (§3.4.1).
+pub const FAMILY_OBJECT_TAGS: u8 = 0x15;
+
+/// ObjectTags `0x15` key (§3.4.1): `(bucket_id, key:esc, generation)`, one row per tagged version, next to its
+/// ObjectVersion `0x11` row under the same tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectTagsKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+}
+
+impl ReadSetKey for ObjectTagsKey {
+    const FAMILY: u8 = FAMILY_OBJECT_TAGS;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(ObjectTagsKey);
+
+impl Record for object_tags::ObjectTags {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_TAGS;
+    const SCHEMA_ID: u16 = object_tags::OBJECT_TAGS_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = object_tags::OBJECT_TAGS_SCHEMA_VERSION;
+    type Key = ObjectTagsKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, object_tags::OBJECT_TAGS_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<ObjectTagsKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the version it is stored under (R9's rule), never another version's
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl object_tags::ObjectTags {
+    fn own_key(&self) -> Result<ObjectTagsKey, MdError> {
+        let id16 = |v: &[u8]| -> Result<[u8; 16], MdCodecError> {
+            v.try_into()
+                .map_err(|_| MdCodecError::ValueMalformed("an id is not 16 bytes"))
+        };
+        Ok(ObjectTagsKey {
+            bucket: BucketId::from_bytes(id16(&self.bucket)?)
+                .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
+            key: ObjectKey::from_wire_bytes(&self.key)
+                .map_err(|_| MdCodecError::ValueMalformed("key is not an ObjectKey"))?,
+            generation: InternalGenerationId::from_bytes(id16(&self.generation)?)
+                .map_err(|_| MdCodecError::ValueMalformed("generation is not an id"))?,
+        })
+    }
+
+    /// The tag set as `(key, value)` pairs, in stored (ascending) order.
+    #[must_use]
+    pub fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.tags
+            .iter()
+            .map(|t| (t.key.clone(), t.value.clone()))
+            .collect()
+    }
+}
+
 /// The outbox family tags (§3.4.4; §3.6.6).
 pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;
 pub const FAMILY_OUTBOX_PARTITION_HEAD: u8 = 0x71;
@@ -2219,6 +2294,7 @@ snapshot_record!(
     VersionReleaseRow,
     ManifestPageBody,
     RecordDirectoryEntry,
+    object_tags::ObjectTags,
 );
 
 /// §3.7b: the key bytes of `k` under `scope`, for a read snapshot. Every implementor of [`ReadSnapshot::get`] builds its

@@ -241,4 +241,11 @@ message LbReadPlan {
   uint64 last_modified_ms = 13;                // 0.22: the version's commit time, ms since the Unix epoch, >= 1 (both kinds)
   bytes content_type = 14;                     // 0.22: 0..=1,024 bytes as stored (R3); empty: absent
   repeated UserMetadataEntry user_metadata = 15; // 0.22: as stored, in the stored order; names plus values <= 2,048 bytes (R3)
+  repeated Tag tags = 16;                      // S4.6 (pilot): the ObjectTags 0x15 set as stored; empty: none; else 1..=10, keys ascending; none for a delete marker
+}
+
+// S4.6 (pilot): one S3 tag; key 1..=128 and value 0..=256 Unicode characters of UTF-8.
+message Tag {
+  bytes key = 1;
+  bytes value = 2;
 }

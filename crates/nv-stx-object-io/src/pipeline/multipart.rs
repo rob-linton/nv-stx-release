@@ -1057,6 +1057,11 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         txn.put_if_revision(&set.version_key, &set.version, None)?;
         txn.put_if_revision(&set.order_key, &set.order, None)?;
         txn.put_if_revision(&set.release_key, &set.release, None)?;
+        // S4.6: an upload stores no tags yet (CreateMultipartUpload refuses x-amz-tagging), so this is None; written
+        // here so a later upload tag set commits with its version as a PUT's does
+        if let Some((k, v)) = &set.tags {
+            txn.put_if_revision(k, v, None)?;
+        }
         let page = set.page.as_ref().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         txn.put_if_revision(&set.page_key, page, None)?;
         // SEAM-05 INV-IO-04: every page of the manifest is written in the one commit (at most 21 pages); a fresh

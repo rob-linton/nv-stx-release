@@ -389,6 +389,9 @@ fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
                 },
             ]
         },
+        // S4.6: an untagged version, so the golden bytes are unchanged (field 16 costs zero bytes when empty); the
+        // tagged round trip is ct_md_65_lb_read_plan_size's worst case
+        tags: vec![],
     }
 }
 

@@ -157,9 +157,20 @@ impl ExecSlot {
 pub(crate) struct PutMetadata {
     content_type: Vec<u8>,
     user_metadata: Vec<px::UserMetadataEntry>,
+    /// S4.6, `PutTarget` field 7: the tag set, ascending by key; empty for none (zero wire bytes).
+    tags: Vec<px::Tag>,
 }
 
 impl PutMetadata {
+    /// S4.6: the PutObject's `x-amz-tagging` set, as CP-021's `tagging::put_tagging` parsed, bounded and sorted it.
+    pub(crate) fn with_tags(mut self, tags: Vec<(Vec<u8>, Vec<u8>)>) -> PutMetadata {
+        self.tags = tags
+            .into_iter()
+            .map(|(key, value)| px::Tag { key, value })
+            .collect();
+        self
+    }
+
     /// From CP-021's parse (SEAM-07 `PutArgs`). CP-021 has already bounded both and refused over-bound metadata
     /// (`S3_METADATA_TOO_LARGE`) and a repeated name before any dispatch; the entries are sorted by name bytes here, so
     /// the wire has one encoding and storage stores them in a deterministic order.
@@ -180,16 +191,19 @@ impl PutMetadata {
                 .map(|c| c.as_bytes().to_vec())
                 .unwrap_or_default(),
             user_metadata,
+            tags: Vec::new(),
         }
     }
 
     /// A version's stored metadata, as its read plan answered it (`LbReadPlan` fields 14 and 15): what a CopyObject
     /// under the `COPY` metadata directive gives its destination (S3: the source's `Content-Type` and user metadata).
     /// The entries were stored under SEAM-03 R3, the same bound `PutTarget` 5/6 carries; they are sorted by name here,
-    /// as [`PutMetadata::from_args`] sorts, so the wire keeps one encoding.
+    /// as [`PutMetadata::from_args`] sorts, so the wire keeps one encoding. S4.6: the source's tag set (field 16) too,
+    /// as S3's default `COPY` tagging directive carries it; it is stored ascending, so it is sent in that order.
     pub(crate) fn from_stored(
         content_type: &[u8],
         entries: &[nv_stx_metadata::lb_adapter::UserMetadataEntry],
+        tags: &[nv_stx_metadata::lb_adapter::TagEntry],
     ) -> PutMetadata {
         let mut user_metadata: Vec<px::UserMetadataEntry> = entries
             .iter()
@@ -202,6 +216,13 @@ impl PutMetadata {
         PutMetadata {
             content_type: content_type.to_vec(),
             user_metadata,
+            tags: tags
+                .iter()
+                .map(|t| px::Tag {
+                    key: t.key.clone(),
+                    value: t.value.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -1024,6 +1045,7 @@ impl ExecClient {
             generation: generation.to_vec(),
             content_type: metadata.content_type,
             user_metadata: metadata.user_metadata,
+            tags: metadata.tags,
         });
         self.begin_stream(
             h,
@@ -2999,6 +3021,18 @@ mod copy_metadata_tests {
         let m = PutMetadata::from_stored(
             b"image/jpeg",
             &[entry("color", "blue sky"), entry("camera", "x100v")],
+            &[nv_stx_metadata::lb_adapter::TagEntry {
+                key: b"env".to_vec(),
+                value: b"prod".to_vec(),
+            }],
+        );
+        // S4.6: the source's tag set reaches PutTarget 7 unchanged
+        assert_eq!(
+            m.tags,
+            [px::Tag {
+                key: b"env".to_vec(),
+                value: b"prod".to_vec()
+            }]
         );
         assert_eq!(m.content_type, b"image/jpeg");
         let pairs: Vec<_> = m
@@ -3013,7 +3047,9 @@ mod copy_metadata_tests {
                 (&b"color"[..], &b"blue sky"[..])
             ]
         );
-        let none = PutMetadata::from_stored(b"", &[]);
-        assert!(none.content_type.is_empty() && none.user_metadata.is_empty());
+        let none = PutMetadata::from_stored(b"", &[], &[]);
+        assert!(
+            none.content_type.is_empty() && none.user_metadata.is_empty() && none.tags.is_empty()
+        );
     }
 }

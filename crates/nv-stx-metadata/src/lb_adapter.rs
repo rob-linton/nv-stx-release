@@ -1124,6 +1124,26 @@ pub struct LbReadPlan {
     pub content_type: Vec<u8>,
     /// As stored, in the stored order: every name 1..=2,048 bytes, names plus values ≤ 2,048 bytes.
     pub user_metadata: Vec<UserMetadataEntry>,
+    /// The version's ObjectTags `0x15` set (S4.6, field 16), as stored: empty for none, else 1..=10 tags ascending by key
+    /// ([`crate::records::object_tags::tag_set_rule`]).
+    pub tags: Vec<TagEntry>,
+}
+
+/// One S3 tag of an `LbReadPlan` (field 16). Customer data: `Debug` shows only the two lengths.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TagEntry {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+impl core::fmt::Debug for TagEntry {
+    // SEAM-03 INV-MD-34: a tag is customer data and is never rendered; only its lengths
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TagEntry")
+            .field("key_len", &self.key.len())
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 impl core::fmt::Debug for LbReadPlan {
@@ -1146,6 +1166,7 @@ impl core::fmt::Debug for LbReadPlan {
             .field("last_modified_ms", &self.last_modified_ms)
             .field("content_type_len", &self.content_type.len())
             .field("user_metadata", &self.user_metadata)
+            .field("tags", &self.tags)
             .finish()
     }
 }
@@ -1202,6 +1223,9 @@ impl LbReadPlan {
                 if !self.user_metadata.is_empty() {
                     return Err(ShapeReject::shape(OP, "a delete marker with user metadata"));
                 }
+                if !self.tags.is_empty() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with tags"));
+                }
             }
         }
         // SEAM-02 INV-DM-42: one encoding per value; the null version is the absent field, never an explicit Null
@@ -1217,6 +1241,15 @@ impl LbReadPlan {
                 .map(|e| (e.name.as_slice(), e.value.as_slice())),
         )
         .map_err(|why| ShapeReject::shape(OP, why))?;
+        // SEAM-07 INV-S3-11: a tag set is empty or within S3's bounds, as the ObjectTags body stores it
+        if !self.tags.is_empty() {
+            crate::records::object_tags::tag_set_rule(
+                self.tags
+                    .iter()
+                    .map(|t| (t.key.as_slice(), t.value.as_slice())),
+            )
+            .map_err(|why| ShapeReject::shape(OP, why))?;
+        }
         self.pages.iter().try_for_each(PageSummary::check_shape)
     }
 }

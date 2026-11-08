@@ -1288,6 +1288,13 @@ pub(crate) fn admit(
                             .iter()
                             .map(|e| (e.name.clone(), e.value.clone()))
                             .collect(),
+                        // S4.6, PutTarget 7, re-checked by validate_envelope's tag rule; the ObjectTags body checks it
+                        // once more at encode
+                        tags: t
+                            .tags
+                            .iter()
+                            .map(|e| (e.key.clone(), e.value.clone()))
+                            .collect(),
                     },
                     _ => PutMetadata::default(),
                 };

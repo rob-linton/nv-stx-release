@@ -463,7 +463,41 @@ fn put_metadata(p: &px::PutTarget) -> Result<()> {
         MAX_PUT_CONTENT_TYPE,
         "target.content_type",
     )?;
-    user_metadata(&p.user_metadata, "target.user_metadata")
+    user_metadata(&p.user_metadata, "target.user_metadata")?;
+    tags(&p.tags)
+}
+
+/// S4.6: the most tags one version holds (S3's bound).
+pub const MAX_TAGS: usize = 10;
+/// S4.6: the longest tag key and value, in Unicode characters (S3's bounds).
+pub const MAX_TAG_KEY_CHARS: usize = 128;
+/// See [`MAX_TAG_KEY_CHARS`].
+pub const MAX_TAG_VALUE_CHARS: usize = 256;
+
+/// A PUT's carried tag set is what the ObjectTags `0x15` body will accept: empty, or at most 10 tags whose keys are
+/// UTF-8 of 1..=128 characters in strictly ascending byte order (one encoding, no duplicate) and whose values are UTF-8
+/// of at most 256 characters. The same rule as SEAM-03's `tag_set_rule`, restated here because nv-stx-rpc (L1) has no
+/// nv-stx-metadata edge; the lb refuses a bad `x-amz-tagging` first, and this is the structural re-check.
+fn tags(tags: &[px::Tag]) -> Result<()> {
+    const FIELD: &str = "target.tags";
+    if tags.len() > MAX_TAGS {
+        return Err(ExecError::Length { field: FIELD });
+    }
+    let mut last: Option<&[u8]> = None;
+    for t in tags {
+        let (Ok(k), Ok(v)) = (core::str::from_utf8(&t.key), core::str::from_utf8(&t.value)) else {
+            return Err(ExecError::Malformed { field: FIELD });
+        };
+        let kc = k.chars().count();
+        if kc == 0 || kc > MAX_TAG_KEY_CHARS || v.chars().count() > MAX_TAG_VALUE_CHARS {
+            return Err(ExecError::Length { field: FIELD });
+        }
+        if last.is_some_and(|l| l >= t.key.as_slice()) {
+            return Err(ExecError::Malformed { field: FIELD });
+        }
+        last = Some(&t.key);
+    }
+    Ok(())
 }
 
 /// The one user-metadata rule of both directions (a PUT's `PutTarget.user_metadata`, a GET's
@@ -1452,6 +1486,12 @@ pub fn validate_accepted(
             )?;
             // the lb renders these entries as x-amz-meta-*: the stored rule (SEAM-03 R3) holds on the way back too
             user_metadata(&h.user_metadata, "head.user_metadata")?;
+            // S4.6: a version holds at most 10 tags
+            if usize::try_from(h.tag_count).map_or(true, |n| n > MAX_TAGS) {
+                return Err(ExecError::Length {
+                    field: "head.tag_count",
+                });
+            }
             if let Some(s) = h.served
                 && (s.start > s.end_exclusive || s.end_exclusive > h.length)
             {

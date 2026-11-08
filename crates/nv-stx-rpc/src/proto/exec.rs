@@ -446,6 +446,32 @@ pub struct PutTarget {
     /// `x-amz-meta-*` as CP-021 parsed them, strictly ascending by name; empty when none (zero wire bytes).
     #[prost(message, repeated, tag = "6")]
     pub user_metadata: Vec<UserMetadataEntry>,
+    /// S4.6: `x-amz-tagging` as CP-021 parsed it, strictly ascending by key; empty when none (zero wire bytes). At most
+    /// [`crate::exec::MAX_TAGS`] tags.
+    #[prost(message, repeated, tag = "7")]
+    pub tags: Vec<Tag>,
+}
+
+/// One S3 tag (S4.6). `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct Tag {
+    /// The tag key, UTF-8.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// The tag value, UTF-8.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+impl core::fmt::Debug for Tag {
+    // Rule (SEAM-07 INV-S3-39): a tag is customer data, so a log shows its lengths only
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Tag")
+            .field("key_len", &self.key.len())
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 /// One `x-amz-meta-*` pair: the name without its prefix, in lower case, and the value. `Debug` shows lengths only.
@@ -876,6 +902,10 @@ pub struct HeadConfirm {
     /// bytes in strictly ascending order, names plus values at most 2,048 bytes (`exec::MAX_PUT_USER_METADATA`).
     #[prost(message, repeated, tag = "9")]
     pub user_metadata: Vec<UserMetadataEntry>,
+    /// S4.6: the version's stored tag count (ObjectTags `0x15`), 0..=[`crate::exec::MAX_TAGS`]; rendered as
+    /// `x-amz-tagging-count` when above 0.
+    #[prost(uint32, tag = "10")]
+    pub tag_count: u32,
 }
 
 /// The local payload-channel token.
