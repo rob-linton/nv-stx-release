@@ -71,7 +71,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
-use super::index_feed::{INDEX_TICK, IndexFeed};
+use super::index_feed::{INDEX_TICK, IndexFeed, IndexFields};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -435,8 +435,8 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
-    /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
-    /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
+    /// S4.2 slice (d), (h): the built-in indexes' outbox consumer ([`ExecHost::with_builtin_indexes`]). `None` (the
+    /// default, `namespace_profiles.content_type_index` and `size_index` off): it writes no event and no entry.
     index: Option<Arc<IndexFeed>>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
     /// ([`ExecHost::with_bench`]); `None` in every other start.
@@ -524,15 +524,20 @@ impl ExecHost {
         }
     }
 
-    /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
-    /// `object.committed` event with its version, and a background thread writes the built-in content-type index's
-    /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
-    pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
-        if enabled {
-            let index = Arc::new(IndexFeed::default());
+    /// S4.2 slice (d), (h): with any built-in index of `fields` enabled, every PutObject and CompleteMultipartUpload
+    /// from here writes its `object.committed` event with its version, and a background thread writes the enabled
+    /// built-in indexes' IndexEntry rows and watermarks from it (content type, size), after the commit (the XO's async
+    /// ruling: never in the publication).
+    pub(crate) fn with_builtin_indexes(mut self, fields: IndexFields) -> Self {
+        if fields.any() {
+            let index = Arc::new(IndexFeed::new(fields));
             spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
             self.index = Some(index);
-            tracing::info!("exec: the content_type index consumer runs");
+            tracing::info!(
+                content_type = fields.content_type,
+                size = fields.size,
+                "exec: the built-in index consumer runs"
+            );
         }
         self
     }
@@ -1075,8 +1080,8 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
     }
 }
 
-/// S4.2 slice (d): the content-type index consumer's thread, one pass every [`INDEX_TICK`] for the life of the process.
-/// It blocks this thread only, never a request.
+/// S4.2 slice (d), (h): the built-in index consumer's thread, one pass every [`INDEX_TICK`] for the life of the
+/// process. It blocks this thread only, never a request.
 fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
     let spawned = std::thread::Builder::new()
         .name("md-index-ct".into())

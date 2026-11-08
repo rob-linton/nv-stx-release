@@ -193,6 +193,11 @@ struct NamespaceProfiles {
     /// changes.
     #[serde(default)]
     content_type_index: bool,
+    /// S4.2 (h) (`namespace_profiles.size_index`): the same consumer also writes the built-in size index (the
+    /// version's logical length) for every namespace (every PUT and Complete then also writes its `object.committed`
+    /// event). Absent or false: off.
+    #[serde(default)]
+    size_index: bool,
 }
 
 /// The key path of the B4 inline threshold.
@@ -450,6 +455,10 @@ pub(crate) struct StorageConfig {
     /// every path as it was.
     #[cfg(feature = "bed-config-source")]
     pub(crate) content_type_index: bool,
+    /// S4.2 (h): the built-in size index is written too (`namespace_profiles.size_index`); false (the default) keeps
+    /// every path as it was.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) size_index: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
@@ -838,6 +847,8 @@ fn parse_inner(
         inline_max,
         #[cfg(feature = "bed-config-source")]
         content_type_index: v.namespace_profiles.content_type_index,
+        #[cfg(feature = "bed-config-source")]
+        size_index: v.namespace_profiles.size_index,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
         #[cfg(feature = "bench-ack-before-publish")]

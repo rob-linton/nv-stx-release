@@ -563,7 +563,10 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
-            .with_content_type_index(cfg.content_type_index);
+            .with_builtin_indexes(crate::exec::index_feed::IndexFields {
+                content_type: cfg.content_type_index,
+                size: cfg.size_index,
+            });
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());

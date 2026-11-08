@@ -47,6 +47,12 @@
 //! An entry is a candidate only when its object's head names the entry's generation as current and listable; every
 //! rule above (the per-hit recheck, `next`, the count, the facets, the budget, now over examined entries) applies
 //! unchanged, and the page carries the index watermark.
+//!
+//! **Size-range search** (S4.2 (h)): with a `size_range` (inclusive, at least one bound) the scan runs over the
+//! built-in `size` index's entries of sizes `min..=max`, in (size, key) order, so `next` resumes after (size, key); the
+//! key prefix filters each entry (an entry outside it is examined, never a candidate). The indexed-search rules apply
+//! unchanged. One index per query: `content_type` with `size_range` is `ERR_FEATURE_DISABLED` from the request alone,
+//! before any read.
 
 use core::num::NonZeroU64;
 use core::str::FromStr as _;
@@ -72,7 +78,7 @@ use nv_stx_metadata::broker::{
 use nv_stx_metadata::lb_adapter::MembershipFact;
 use nv_stx_metadata::list::{self, HeadScan, IndexScan, Page, PageBuilder, Step};
 use nv_stx_metadata::records::index::{
-    FIELD_CONTENT_TYPE, IndexDefinition, IndexEntry, IndexState,
+    FIELD_CONTENT_TYPE, FIELD_SIZE, IndexDefinition, IndexEntry, IndexState,
 };
 use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
 use nv_stx_metadata::token::{self as md_token, ContinuationPayload, Expected, ResumeFlags};
@@ -110,6 +116,15 @@ struct Admitted {
 
 /// The one facet field v1 serves (SEAM-03 §3.11 field 1).
 const FACET_CONTENT_TYPE: &str = "content_type";
+
+/// The index filter of one search: one per query (S4.2 (d), (h)).
+#[derive(Clone, Copy)]
+enum IndexQuery<'a> {
+    /// The built-in `content_type` index, one value.
+    ContentType(&'a str),
+    /// The built-in `size` index, sizes `min..=max`.
+    Size { min: u64, max: u64 },
+}
 
 /// The most distinct facet values one scan tracks: past it a new value is not counted and the facet is not exact
 /// (bounds the scan's memory at about 10 MiB of 1 KiB values).
@@ -248,6 +263,16 @@ where
         if s.facets.iter().any(|f| f != FACET_CONTENT_TYPE) {
             return Err(error(err::ERR_FEATURE_DISABLED));
         }
+        // SEAM-03 INV-MD-34: one index per query (S4.2 (h)); both index filters at once are refused the same way
+        let query = match (&s.content_type, &s.size_range) {
+            (Some(_), Some(_)) => return Err(error(err::ERR_FEATURE_DISABLED)),
+            (Some(ct), None) => Some(IndexQuery::ContentType(ct)),
+            (None, Some(r)) => {
+                let (min, max) = r.bounds();
+                Some(IndexQuery::Size { min, max })
+            }
+            (None, None) => None,
+        };
         // SEAM-14 OD-AUZ-05: a cursor's expiry is on trusted time, never the local wall clock
         let now = self
             .ports
@@ -265,9 +290,14 @@ where
         .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
         let binding = Binding {
             principal_hash: sha256(req.principal.as_bytes()),
-            // S4.2 (d): a cursor of a prefix-only search never opens an indexed one, or the reverse
-            query_fingerprint: sha256(&match &s.content_type {
-                Some(ct) => list::index_search_fingerprint_input(&s.key_prefix, ct),
+            // S4.2 (d), (h): a cursor of one search kind (or one filter value) never opens another
+            query_fingerprint: sha256(&match &query {
+                Some(IndexQuery::ContentType(ct)) => {
+                    list::index_search_fingerprint_input(&s.key_prefix, ct)
+                }
+                Some(IndexQuery::Size { min, max }) => {
+                    list::size_search_fingerprint_input(&s.key_prefix, *min, *max)
+                }
                 None => list::search_fingerprint_input(&s.key_prefix),
             }),
         };
@@ -281,9 +311,9 @@ where
                     tracing::error!(code = ?e.code(), "md.broker: search refused on malformed stored state");
                 }
             })?;
-        if let Some(ct) = &s.content_type {
+        if let Some(q) = query {
             return self
-                .indexed_search(&mut snap, &scope, &admitted, s, ct, now, &binding)
+                .indexed_search(&mut snap, &scope, &admitted, s, q, now, &binding)
                 .await
                 .inspect_err(|e| {
                     if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH {
@@ -354,14 +384,14 @@ where
         })
     }
 
-    /// S4.2 (d): the search with a `content_type` filter, answered through the bucket's built-in `content_type`
-    /// index in the admitted snapshot. The definition must be `Ready` (absent, `Building`, `Failed` or `Dropping`:
-    /// `MD_INDEX_NOT_READY`, never a false-complete page; INV-MD-28). The entries of the value are scanned in key order
-    /// (narrowed by the prefix); each entry is a candidate only when its object's head names its generation as the
-    /// current, listable version (an entry of an overwritten or deleted version is skipped, so a hit is never stale at
-    /// the snapshot), and a hit only when the caller may `s3:GetObject` it (INV-MD-29, as the prefix search). `next`,
-    /// the count, the facets and the budget follow the prefix search (module docs, [`index_page`]); the page carries the
-    /// definition's watermark.
+    /// S4.2 (d), (h): the search with an index filter, answered through the bucket's built-in index of that field in
+    /// the admitted snapshot: `content_type` (one value, in key order, narrowed by the prefix) or `size` (an inclusive
+    /// range, in (size, key) order, the prefix a per-entry filter). The definition must be `Ready` (absent,
+    /// `Building`, `Failed` or `Dropping`: `MD_INDEX_NOT_READY`, never a false-complete page; INV-MD-28). Each entry is
+    /// a candidate only when its object's head names its generation as the current, listable version (an entry of an
+    /// overwritten or deleted version is skipped, so a hit is never stale at the snapshot), and a hit only when the
+    /// caller may `s3:GetObject` it (INV-MD-29, as the prefix search). `next`, the count, the facets and the budget
+    /// follow the prefix search (module docs, [`index_page`]); the page carries the definition's watermark.
     #[allow(clippy::too_many_arguments)]
     async fn indexed_search<Q: PolicySnapshot>(
         &self,
@@ -369,13 +399,16 @@ where
         scope: &NamespaceScope,
         admitted: &Admitted,
         s: &SearchKeyPrefix,
-        content_type: &str,
+        query: IndexQuery<'_>,
         now: u64,
         binding: &Binding,
     ) -> Result<SearchPage, NvStxError> {
         let dk = IndexDefinitionKey {
             bucket: admitted.bucket,
-            field_id: FIELD_CONTENT_TYPE,
+            field_id: match query {
+                IndexQuery::ContentType(_) => FIELD_CONTENT_TYPE,
+                IndexQuery::Size { .. } => FIELD_SIZE,
+            },
         }
         .encode_in(scope)?;
         let def = match snap.get(dk.clone()).await? {
@@ -390,8 +423,13 @@ where
             // a Ready definition always carries its watermark (the body rules): a store fault
             return Err(error(md::MD_VALUE_MALFORMED));
         };
-        // SEAM-03 INV-MD-07: every bound extends the admitted bucket's entry header for this value
-        let scan = IndexScan::content_type(scope, &admitted.bucket, content_type)?;
+        // SEAM-03 INV-MD-07: every bound extends the admitted bucket's entry header for this field (and value)
+        let scan = match query {
+            IndexQuery::ContentType(ct) => IndexScan::content_type(scope, &admitted.bucket, ct)?,
+            IndexQuery::Size { min, max } => {
+                IndexScan::size_range(scope, &admitted.bucket, min, max)?
+            }
+        };
         let range = scan.range(&s.key_prefix)?;
         let start = match &s.cursor {
             Some(t) => {
@@ -948,22 +986,33 @@ async fn index_page<Q: PolicySnapshot>(
             // SEAM-03 INV-MD-05: every scanned value passes the §3.5 owner check
             crate::authority::decode_record::<IndexEntry>(k, v)?;
             let (key, generation) = scan.entry_of(k)?;
-            head_keys.push(
-                ObjectHeadKey {
-                    bucket: limits.bucket,
-                    key: ObjectKey::from_wire_bytes(&key).map_err(|_| malformed())?,
-                }
-                .encode_in(limits.scope)?,
-            );
-            entries.push((k, key, generation));
+            // a size range is not narrowed by the prefix: an entry outside it is examined, never a candidate
+            let in_prefix = key.starts_with(&s.key_prefix);
+            if in_prefix {
+                head_keys.push(
+                    ObjectHeadKey {
+                        bucket: limits.bucket,
+                        key: ObjectKey::from_wire_bytes(&key).map_err(|_| malformed())?,
+                    }
+                    .encode_in(limits.scope)?,
+                );
+            }
+            entries.push((k, key, generation, in_prefix));
         }
-        let heads =
+        let mut heads =
             read_records::<ObjectHead, _>(snap, head_keys, nv_stx_metadata::value::MAX_VALUE_LEN)
-                .await?;
+                .await?
+                .into_iter();
         let mut last = None;
         let mut versions = Vec::new();
         let mut stop = None;
-        for ((k, key, generation), head) in entries.into_iter().zip(heads) {
+        for (k, key, generation, in_prefix) in entries {
+            // one head was read per in-prefix entry, in order
+            let head = if in_prefix {
+                heads.next().ok_or_else(internal)?
+            } else {
+                None
+            };
             examined = examined.saturating_add(1);
             last = Some(k);
             // an entry of an overwritten or deleted version is not a candidate (never a stale hit)

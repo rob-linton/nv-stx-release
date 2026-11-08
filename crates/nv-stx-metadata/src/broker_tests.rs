@@ -28,6 +28,7 @@ fn search(prefix: &[u8], page: u16, cursor: Option<Vec<u8>>) -> BrokerRequest {
             content_type: None,
             want_count: false,
             facets: vec![],
+            size_range: None,
         }),
     }
 }
@@ -82,6 +83,76 @@ fn want_count_and_facets_round_trip_and_their_bounds_hold() {
         w.search.as_mut().unwrap().facets = bad.iter().map(|s| (*s).to_owned()).collect();
         assert!(decode_request(&w.encode_to_vec()).is_err(), "{bad:?}");
     }
+}
+
+/// S4.2 (h): a size range round-trips with either bound or both (min == max included, 0 and u64::MAX explicit);
+/// neither bound and min > max are refused on encode as on decode; a page answering it must carry a watermark.
+#[test]
+fn a_size_range_round_trips_and_its_bounds_hold() {
+    let sized = |min, max| {
+        let mut r = search(b"", 10, None);
+        let BrokerOp::Search(s) = &mut r.op;
+        s.size_range = Some(SizeRange { min, max });
+        r
+    };
+    for (min, max) in [
+        (Some(0), None),
+        (None, Some(u64::MAX)),
+        (Some(5), Some(5)),
+        (Some(1), Some(64 << 20)),
+    ] {
+        let r = sized(min, max);
+        assert_eq!(
+            decode_request(&encode_request(&r).unwrap()).unwrap(),
+            r,
+            "{min:?}..={max:?}"
+        );
+    }
+    assert_eq!(
+        SizeRange {
+            min: None,
+            max: Some(9)
+        }
+        .bounds(),
+        (0, 9)
+    );
+    assert_eq!(
+        SizeRange {
+            min: Some(3),
+            max: None
+        }
+        .bounds(),
+        (3, u64::MAX)
+    );
+    // DENY: no bound, min above max
+    for (min, max) in [(None, None), (Some(8), Some(7))] {
+        let r = sized(min, max);
+        assert!(encode_request(&r).is_err(), "{min:?}..={max:?}");
+        let mut w =
+            pb::BrokerRequest::decode(encode_request(&search(b"", 10, None)).unwrap().as_slice())
+                .unwrap();
+        w.search.as_mut().unwrap().size_range = Some(pb::SizeRange { min, max });
+        assert!(
+            decode_request(&w.encode_to_vec()).is_err(),
+            "{min:?}..={max:?}"
+        );
+    }
+    // a page answering a size search carries a watermark; a plain page does not fit it
+    let r = sized(Some(1), None);
+    let BrokerOp::Search(s) = &r.op;
+    let plain = encode_answer(&BrokerAnswer::Page(SearchPage::default())).unwrap();
+    assert!(decode_answer_for(&plain, s).is_err());
+    let indexed = BrokerAnswer::Page(SearchPage {
+        watermark: Some(Watermark {
+            snapshot_ts: 1,
+            frontier: vec![0],
+        }),
+        ..SearchPage::default()
+    });
+    assert_eq!(
+        decode_answer_for(&encode_answer(&indexed).unwrap(), s).unwrap(),
+        indexed
+    );
 }
 
 #[test]
