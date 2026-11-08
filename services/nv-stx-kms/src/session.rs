@@ -316,7 +316,12 @@ impl Session<'_> {
             tracing::error!(error = %e, "HELLO refused: no transport report");
             KeyStatus::TransportProfileMismatch
         })?;
-        let applied = self.auth.leases.lock().map_or(0, |l| l.len());
+        // SEAM-22 INV-KMS-05: a poisoned lease log has no trustworthy applied index, so HELLO is refused rather than
+        // stamped with a guessed one
+        let applied = self.auth.leases.lock().map(|l| l.len()).map_err(|_| {
+            tracing::error!("HELLO refused: the lease log lock is poisoned");
+            KeyStatus::KeyUnavailable
+        })?;
         let stamp = AuthorityStamp::new(
             state.term,
             u64::try_from(applied).unwrap_or(u64::MAX),

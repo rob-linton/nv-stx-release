@@ -739,6 +739,39 @@ fn production_hello_is_a_session_error() {
     }
 }
 
+/// A poisoned lease log never stamps HELLO_ACK with a guessed applied index: the development HELLO that
+/// `admitted_peer_gets_a_lease_grant_from_the_persisted_state` admits is refused with KEY_UNAVAILABLE.
+#[test]
+fn poisoned_lease_lock_refuses_hello() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = bed("poison", &["active"], vec![own]);
+    let f = &b.fixture;
+    let leases = &b.svc.authority.leases;
+    let poisoned = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _held = leases.lock().unwrap();
+            panic!("poison the lease log lock");
+        })
+        .join()
+    });
+    assert!(poisoned.is_err() && leases.is_poisoned());
+    let (served, got) = one_session(&b, || {
+        let mut tls = connect(&b);
+        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        recv(&mut tls).1
+    });
+    assert_eq!(
+        served,
+        Served::Session(Ended::SessionError(Some(KeyStatus::KeyUnavailable)))
+    );
+    match got {
+        Message::SessionError(e) => {
+            assert_eq!(e.status, u32::from(KeyStatus::KeyUnavailable.code()));
+        }
+        other => panic!("expected SESSION_ERROR, got {other:?}"),
+    }
+}
+
 /// The key file must be private to this process: a group-readable key is refused, the 0600 one loads.
 #[test]
 fn key_file_must_be_private() {
