@@ -80,6 +80,11 @@ use crate::{TLS_CERT_FILE, init, prepare};
 
 /// The injected heartbeat of the session tests: milliseconds, so R-C7 runs in well under a second.
 const HB_MS: u64 = 60;
+
+/// The heartbeat of session tests that read the views while the card is silent: the console closes a card silent for
+/// 3 heartbeats, and at `HB_MS` (180 ms) a slow view request on a loaded builder saw the session already closed
+/// ("channel never connected" with the view `disconnected`). R-C7 itself is tested at `HB_MS`.
+const VIEW_HB_MS: u64 = 2_000;
 const BINDING: [u8; 16] = [0x33; 16];
 const OTHER_BINDING: [u8; 16] = [0x34; 16];
 
@@ -383,8 +388,8 @@ async fn views(
 }
 
 /// Polls (every 20 ms) for the item view's channel state to be `state`, for at most 30 s. The deadline only bounds a
-/// real failure: the condition returns as soon as it holds. A fixed 3 s turned a loaded builder into a red train
-/// union ("channel never connected" in #1436's first run, passing on rerun).
+/// real failure: the condition returns as soon as it holds. A session test that waits here while its card is silent
+/// sets `VIEW_HB_MS`, or the console may close the card before the first view answers.
 async fn await_state(
     http: &tokio_rustls::TlsConnector,
     addr: SocketAddr,
@@ -471,6 +476,7 @@ fn rt() -> tokio::runtime::Runtime {
 fn channel_allow_and_paired_authn_denies() {
     rt().block_on(async {
         let b = bed("chan-allow").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let g = 3;
         let card = Card::new(&b.console, 0x41, g);
         let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
@@ -486,7 +492,7 @@ fn channel_allow_and_paired_authn_denies() {
         assert_eq!(ack.console_role, ConsoleRole::Pdk);
         assert_eq!(ack.binding_generation.get(), g);
         assert_eq!(ack.credential_status, CredentialStatus::Ok);
-        assert_eq!(ack.heartbeat_ms.get(), HB_MS);
+        assert_eq!(ack.heartbeat_ms.get(), VIEW_HB_MS);
         assert!(ack.features_required.is_empty());
         assert_ne!(ack.renew_nonce, [0u8; 32]);
         // PING -> PONG with the same 8 bytes
@@ -497,7 +503,8 @@ fn channel_allow_and_paired_authn_denies() {
             (FrameType::Pong, &b"card-png"[..])
         );
         // and the console pings within a heartbeat or two
-        let (fh, body) = tokio::time::timeout(Duration::from_secs(2), s.next())
+        let ping_within = Duration::from_millis(2 * VIEW_HB_MS + 1_000);
+        let (fh, body) = tokio::time::timeout(ping_within, s.next())
             .await
             .unwrap()
             .unwrap();
@@ -606,6 +613,7 @@ fn channel_allow_and_paired_authn_denies() {
 fn channel_a_second_session_supersedes_the_first_with_goaway() {
     rt().block_on(async {
         let b = bed("chan-supersede").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let card = Card::new(&b.console, 0x51, 1);
         let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
         let (_, s1, _) = open(&c, b.addr, &card.node, 1).await.unwrap();
