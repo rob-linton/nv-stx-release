@@ -1,0 +1,13 @@
+{
+  "payload": "nv-stx production signing check v1",
+  "signatures": {
+    "nvstx-prod-root-2026-11": "BvU0v8XQ4PQHfwrgztkX3GqkwlW1/GxowolMWHk49JP5giBsy6qjDLE1QWJ3WB3+nLxuA6NnB3k7TQM/hnC0AA==",
+    "nvstx-prod-publisher-2026-11": "qOKEbmw3r5YVvuo9HGFkijkf96JpWVKLXiRWcX/5FgCeUB+Ke9JoOY8mLB0pMyAQPnfpor1kQXzNW0KqTXcLDQ==",
+    "nvstx-prod-builder-2026-11": "T0aeSWhoRdbf50i+67K2i6Nmj04s8MmuU9lNAui+9SyasJ41Xrzw2hjQcZaQjJMZhGgBsv6D/IzC14hco+OIDA=="
+  },
+  "unlisted": {
+    "public_key": "oirBv6XSek6IfmxzJfCNjXGsngLLY3fzToqLfT0JBCs=",
+    "signature": "ba3gvGsZnlVMG7NEou2Ty91KyghRVUXe5GfRz2krTXcCimXweJXFm9fbck/lCxpGZ8Ap4JFYFwMk+H3g0AnjAg==",
+    "note": "a throwaway Ed25519 key generated in memory on the signing host and never stored; its signature must verify under no listed key"
+  }
+}

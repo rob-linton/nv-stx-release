@@ -1,0 +1,76 @@
+{
+  "schema": "nv-stx.trust-policy.v1",
+  "policy_class": "production",
+  "generation": 1,
+  "roots": [
+    {
+      "key_id": "nvstx-prod-root-2026-11",
+      "alg": "ed25519",
+      "public_key": "9L5MBWHxIFB5V09UQVqNcb1QuFnKzwQpN7OJg3touqA=",
+      "fingerprint": "sha256:3772780e859b7c98c073a662d1afa172d1748758c9f1bdc668bb78e87fa6eac3"
+    }
+  ],
+  "publishers": [
+    {
+      "publisher_id": "nv-stx",
+      "keys": [
+        {
+          "key_id": "nvstx-prod-publisher-2026-11",
+          "alg": "ed25519",
+          "public_key": "tDXpkY2agxjdjSvYUvEkyPn7mlV9xUGrTPeX9K+NDHs=",
+          "fingerprint": "sha256:83c26a9193ae9a26175a4237a8f0ba31119a08b16802129d2642b5461c9d8568"
+        }
+      ],
+      "allowed_kinds": [
+        "core",
+        "data-service",
+        "kms-service",
+        "management-service",
+        "provider",
+        "plugin",
+        "native-dependency",
+        "third-party-runtime",
+        "profile"
+      ],
+      "allowed_classes": [
+        "core",
+        "data-service",
+        "kms-service",
+        "management-service",
+        "product-service-provider",
+        "data-path-provider",
+        "processing-worker",
+        "auth-provider",
+        "integration-adapter",
+        "third-party-runtime",
+        "profile"
+      ]
+    }
+  ],
+  "builders": [
+    {
+      "builder_id": "nv-stx-production-fleet-signer",
+      "keys": [
+        {
+          "key_id": "nvstx-prod-builder-2026-11",
+          "alg": "ed25519",
+          "public_key": "YnkgjRDmu3t6Q3MFEzqWiXtDknkudxocMcjFCqSx44o=",
+          "fingerprint": "sha256:834dbd1d675983b00e2ec21c975f486fa41fa89df11fa11fae52dd762ee96f5c"
+        }
+      ],
+      "allowed_source_repos": [
+        "github.com/rob-linton/nv-stx"
+      ]
+    }
+  ],
+  "freshness": {
+    "sequence": 1,
+    "issued_at_s": 1794097392,
+    "expires_at_s": 1796689392,
+    "revoked_digests": [],
+    "revoked_keys": [],
+    "min_security_version": {}
+  },
+  "freshness_max_age_s": 2592000,
+  "anti_rollback": {}
+}

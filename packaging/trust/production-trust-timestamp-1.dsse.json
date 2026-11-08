@@ -1,0 +1,10 @@
+{
+  "payloadType": "application/vnd.nv-stx.trust-timestamp.v1+json",
+  "payload": "eyJleHBpcmVzX2F0X3MiOjE3OTY2ODkzOTIsImlzc3VlZF9hdF9zIjoxNzk0MDk3MzkyLCJtaW5fc2VjdXJpdHlfdmVyc2lvbiI6e30sInJldm9rZWRfZGlnZXN0cyI6W10sInJldm9rZWRfa2V5cyI6W10sInNjaGVtYSI6Im52LXN0eC50cnVzdC10aW1lc3RhbXAudjEiLCJzZXF1ZW5jZSI6MX0=",
+  "signatures": [
+    {
+      "keyid": "nvstx-prod-root-2026-11",
+      "sig": "xWGZYvOO6/mWRw0ODg7XCkYsGlrxLYopJtmyVVrl4xie07ZEAKMhdedmD7ZPXfipGYu2QYV2dMDUzswYnjrKBg=="
+    }
+  ]
+}
