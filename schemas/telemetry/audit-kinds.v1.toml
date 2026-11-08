@@ -503,3 +503,16 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# WP-D3-29 task 5 (nv-stx3's rulings D329g-R7, 8 November 2026; the code #1416 reserved; code first): an administrator
+# created, renamed or deleted a device group (`/v1/system/device-groups`, action 29), written in the console store's
+# batch with the group, before the answer. Target the group (system scope, `console_device_group`, its `gp`); details the
+# change as a closed code (1 created, 2 renamed, 3 deleted), never the group's name.
+[[kind]]
+code           = 0x000B0012
+name           = "con.device_group.changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConDeviceGroupChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.24 (device_group), §11 (S/device-groups)"

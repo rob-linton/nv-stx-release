@@ -557,6 +557,8 @@ def validate_member(name, m):
         appr = m.get("approval_groups", b"")
         need(len(appr) >= 1 and grp(appr), "details.approval_groups")
         need(grp(m.get("effective_groups", b"")), "details.effective_groups")
+    elif name == "con_device_group_changed":
+        need(m.get("change", 0) in (1, 2, 3), "details.change")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -696,6 +698,10 @@ K_CON_REVOKED, K_CON_ADMIN_REMOVED = 0x000B0005, 0x000B0006
 K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
 BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
 GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
+# WP-D3-29 task 5 (nv-stx3's ruling D329g-R7; the code #1416 reserved): con.device_group.changed, action 29, the group
+# as the target and the change as a closed code (1 created, 2 renamed, 3 deleted)
+K_DEVICE_GROUP_CHANGED, DEVICE_GROUPS_CHANGE = 0x000B0012, 29
+DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
 SYSTEM_SCOPE = {"kind": 1}
 CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
 C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
@@ -1010,6 +1016,14 @@ def goldens():
                   request_id=b"", claim_class=3, outcome=outcome,
                   target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "enrollment_grant", "resource_id": GRANT})
         g[name] = ev
+    # ... and on its device groups (action 29): a rename, the group as the target, never its name
+    ev = base(59, K_DEVICE_GROUP_CHANGED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DEVICE_GROUPS_CHANGE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_device_group",
+                      "resource_id": DEVICE_GROUP},
+              details={"con_device_group_changed": {"change": 2}})
+    g["kind-con-device-group-changed"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1136,6 +1150,9 @@ def refusals(g):
            lambda e: e["source"]["live"].update(node_id=NODE))
     mutate("refuse-j1-source-console-id", "kind-mgt-session-created", "Invalid(source)",
            lambda e: e["source"]["live"].update(console_id=CON_CONSOLE))
+    for n, change in (("zero", 0), ("four", 4)):
+        mutate(f"refuse-device-group-change-{n}", "kind-con-device-group-changed", "Invalid(details.change)",
+               lambda e, change=change: e["details"]["con_device_group_changed"].update(change=change))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",

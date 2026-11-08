@@ -298,6 +298,7 @@ message AuditDetails {
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
+    ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
@@ -432,6 +433,12 @@ message ConDelegationUpdated {
   bytes approval_groups = 5;                    // 1-8 B, the console's approval set, one byte per SEAM-23 §3.5.3 code,
                                                 // strictly ascending
   bytes effective_groups = 6;                   // 0-8 B, approval ∩ the key-12 ceiling, strictly ascending (key 11)
+}
+
+// con.device_group.changed: an administrator created, renamed or deleted a device group (SEAM-23 §3.24; nv-stx3's
+// ruling D329g-R7). The group is the envelope's target; never its name.
+message ConDeviceGroupChanged {
+  uint32 change = 1;                            // 1-3: 1 created, 2 renamed, 3 deleted
 }
 
 // --- SEAM-18 members ---

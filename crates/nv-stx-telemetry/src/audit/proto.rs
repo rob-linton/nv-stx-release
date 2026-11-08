@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720914, 786433, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -600,6 +600,9 @@ pub mod audit_details {
         /// 0x000B0004 `con.delegation.updated` (SEAM-23; WP-D1-01 C3).
         #[prost(message, tag = "720900")]
         ConDelegationUpdated(super::ConDelegationUpdated),
+        /// 0x000B0012 `con.device_group.changed` (SEAM-23; WP-D3-29 task 5).
+        #[prost(message, tag = "720914")]
+        ConDeviceGroupChanged(super::ConDeviceGroupChanged),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -882,6 +885,15 @@ pub struct ConDelegationUpdated {
     /// At most 8 bytes, approval ∩ the key-12 ceiling, strictly ascending (key 11).
     #[prost(bytes = "vec", tag = "6")]
     pub effective_groups: Vec<u8>,
+}
+
+/// `ConDeviceGroupChanged` (SEAM-23 §3.24; nv-stx3's ruling D329g-R7): the group is the envelope's target, never its
+/// name here.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDeviceGroupChanged {
+    /// 1-3: 1 created, 2 renamed, 3 deleted.
+    #[prost(uint32, tag = "1")]
+    pub change: u32,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

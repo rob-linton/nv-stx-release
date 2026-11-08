@@ -441,6 +441,10 @@ impl Flat {
                     f.b(&format!("{p}approval_groups"), &x.approval_groups);
                     f.b(&format!("{p}effective_groups"), &x.effective_groups);
                 }
+                Some(Details::ConDeviceGroupChanged(x)) => {
+                    let p = f.m("details.con_device_group_changed");
+                    f.u(&format!("{p}change"), u64::from(x.change));
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

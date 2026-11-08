@@ -9,10 +9,12 @@
 //!   was verified: a refused sign-in, and a card's redeem (the card is not authenticated to the console there).
 //! - **Target.** A console session (system scope, `console_session`, its `CredentialId`); an enrollment grant (system
 //!   scope, or the redeeming card's node when one is known, `enrollment_grant`, its ID); a registered card (its node's
-//!   scope, `registered_device`, the binding ID the console learned, empty when it never learned one).
+//!   scope, `registered_device`, the binding ID the console learned, empty when it never learned one); a device group
+//!   (system scope, `console_device_group`, its ID).
 //! - **Action.** SEAM-17 audit codes: 8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 13
 //!   `system.console_bindings.revoke`, 14 `system.console_bindings.delete`, 15 `console.enrollment_grants.create`, 16
-//!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`.
+//!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`, 29 (a device group's create, rename
+//!   or delete).
 //! - **Event ID.** `AuditEventId` 0x00A3 from the OS CSPRNG through the kind's generate path (nv-stx's SEAM-01 grant
 //!   of 8 November 2026), one per record, never derived from another ID.
 //!
@@ -82,6 +84,8 @@ pub(crate) enum What {
         node: [u8; 16],
         binding: Option<[u8; 16]>,
     },
+    /// A device group (its `DeviceGroupId`).
+    DeviceGroup([u8; 16]),
     /// The console itself (a refused sign-in names no account).
     Console,
 }
@@ -151,6 +155,11 @@ pub(crate) fn event(
             scope: Some(node_scope(node)),
             resource_kind: "registered_device".into(),
             resource_id: binding.map(|b| b.to_vec()).unwrap_or_default(),
+        },
+        What::DeviceGroup(gp) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "console_device_group".into(),
+            resource_id: gp.to_vec(),
         },
         What::Console => proto::AuditTarget {
             scope: Some(system()),
