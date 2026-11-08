@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
     REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_ENROLLMENT_GRANT, REC_OS_ACTION,
-    REC_REGISTERED_DEVICE,
+    REC_PACKAGE_CACHE, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -467,6 +467,7 @@ pub(crate) enum Rec {
     CoreBootstrap(CoreBootstrap),
     Grant(EnrollmentGrant),
     Audit(AuditRecord),
+    Cache(CacheEntry),
 }
 
 impl Rec {
@@ -482,6 +483,7 @@ impl Rec {
             Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
             Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
+            Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -501,9 +503,62 @@ impl Rec {
                 .map(Self::CoreBootstrap),
             REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
+            REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
             _ => None,
         }
     }
+}
+
+/// One SEAM-19 §3.15 step of a console precheck (SEAM-23 §3.16.3, nv-stx3's C-PRE-3): `pass`, `fail` with its code,
+/// or `not_evaluated` (a target-dependent step the card decides; never shown as passed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheStep {
+    pub(crate) step: u8,
+    /// `pass` | `fail` | `not_evaluated`.
+    pub(crate) result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<String>,
+}
+
+/// §3.16.4's `precheck` fields and the per-step results.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CorePrecheck {
+    pub(crate) signature_status: String,
+    pub(crate) provenance_status: String,
+    pub(crate) development_only: bool,
+    pub(crate) trust_generation: u64,
+    pub(crate) verified_at_unix_ms: u64,
+    pub(crate) steps: Vec<CacheStep>,
+}
+
+/// A package-cache entry (SEAM-23 §3.16.4; `0xC00D`). `last_used_at_unix_ms` equals `imported_at_unix_ms` until a
+/// transfer reads the entry (no eviction yet, OD-CON-17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheEntry {
+    /// `sha256:<hex>`, the `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// Lowercase hex SHA-256 of the cached byte stream.
+    pub(crate) stream_sha256: String,
+    pub(crate) size: u64,
+    /// SEAM-19 `artifact_kind`.
+    pub(crate) kind: String,
+    pub(crate) package_id: String,
+    pub(crate) release_id: String,
+    pub(crate) version: String,
+    pub(crate) precheck: CorePrecheck,
+    /// `global_admitted` | `development` (PDK role only).
+    pub(crate) visibility: String,
+    /// The deployment jobs that pin it (`dj_…`); none until jobs exist.
+    pub(crate) pinned_by: Vec<String>,
+    /// `upload`.
+    pub(crate) source: String,
+    /// The administrator who uploaded it, `pr_…`.
+    pub(crate) uploaded_by: String,
+    pub(crate) imported_at_unix_ms: u64,
+    pub(crate) last_used_at_unix_ms: u64,
 }
 
 /// The enrollment and session state the journal replays to.
@@ -519,6 +574,7 @@ pub(crate) struct Enrollment {
     pub(crate) core_bootstraps: Vec<CoreBootstrap>,
     pub(crate) grants: Vec<EnrollmentGrant>,
     pub(crate) audit: Vec<AuditRecord>,
+    pub(crate) cache: Vec<CacheEntry>,
 }
 
 impl Enrollment {
@@ -598,6 +654,13 @@ impl Enrollment {
                 }
             }
             Rec::Audit(x) => self.audit.push(x),
+            Rec::Cache(x) => {
+                if let Some(slot) = self.cache.iter_mut().find(|y| y.artifact == x.artifact) {
+                    *slot = x;
+                } else {
+                    self.cache.push(x);
+                }
+            }
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

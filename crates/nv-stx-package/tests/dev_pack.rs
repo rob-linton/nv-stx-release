@@ -7,8 +7,9 @@ use nv_stx_package::assemble::{
     AssembleError, DEV_PUBLISHER, DevPackOptions, DistInputs, dev_package_from_dist,
 };
 use nv_stx_package::{
-    AdmissionMode, ArtifactDigest, ArtifactWriter, InstallAuthority, PlatformFacts,
-    VerificationPolicy, WriterFile, sha256, verify_slice,
+    AdmissionMode, ArtifactDigest, ArtifactWriter, DepCode, DiscardSink, InstallAuthority,
+    PlatformFacts, PrecheckPolicy, SignatureStatus, StepResult, VerificationPolicy, VerifyError,
+    WriterFile, sha256, verify_slice, verify_target_independent,
 };
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
@@ -82,6 +83,16 @@ fn pack(
     rec: &Value,
     o: &DevPackOptions,
 ) -> Result<(Vec<u8>, ArtifactDigest, bool), AssembleError> {
+    pack_with(bin, rec, o, &[])
+}
+
+/// [`pack`] with `extra` files after the packer's own.
+fn pack_with(
+    bin: &[u8],
+    rec: &Value,
+    o: &DevPackOptions,
+    extra: &[(&str, &[u8])],
+) -> Result<(Vec<u8>, ArtifactDigest, bool), AssembleError> {
     let rec = serde_json::to_vec(rec).unwrap();
     let (sbom, inv) = (
         b"{\"bomFormat\":\"CycloneDX\"}".to_vec(),
@@ -103,6 +114,11 @@ fn pack(
             mode: *mode,
             source: b,
         })
+        .chain(extra.iter().map(|(path, b)| WriterFile {
+            path: (*path).to_owned(),
+            mode: nv_stx_package::manifest::FileMode::ReadOnly,
+            source: b,
+        }))
         .collect();
     let w = ArtifactWriter::new(p.manifest, files).unwrap();
     let mut out = Vec::new();
@@ -362,4 +378,112 @@ fn build_record_is_parsed_as_strict_ijson() {
             "{bad}"
         );
     }
+}
+
+fn precheck(d: ArtifactDigest, mode: AdmissionMode, max_bytes: usize) -> PrecheckPolicy<'static> {
+    PrecheckPolicy {
+        mode,
+        trust: None,
+        now_unix_s: None,
+        expected_digest: Some(d),
+        max_bytes: u64::try_from(max_bytes).unwrap(),
+    }
+}
+
+fn development() -> AdmissionMode {
+    AdmissionMode::Development {
+        epoch: NonZeroU64::new(2).unwrap(),
+    }
+}
+
+fn code(e: VerifyError) -> DepCode {
+    match e {
+        VerifyError::Rejected(r) => r.code,
+        other => panic!("not a rejection: {other:?}"),
+    }
+}
+
+/// SEAM-23 §3.16.3 (nv-stx3's C-PRE-1/2; nv-stx-59's condition 4): the console precheck runs the target-independent
+/// steps and records 5-8 `NotEvaluated`, so an artifact a card on the wrong platform refuses at step 5 passes the
+/// precheck, while `verify_stream` (here through `verify_slice`) still refuses it with today's code. The read is bounded
+/// (condition 3), and production without a trust policy refuses an unsigned artifact as a card does.
+#[test]
+fn the_precheck_leaves_steps_5_to_8_to_the_card_and_verify_stream_still_refuses() {
+    let bin = elf();
+    let (nvx, digest, _) = pack(&bin, &record(&bin, "release", &[], false), &opts()).unwrap();
+    // the card: an x86_64 node refuses the aarch64 artifact at step 5, as before
+    let x86 = PlatformFacts {
+        triple: "x86_64-unknown-linux-gnu".into(),
+        ..fsp01()
+    };
+    let card = verify_slice(&nvx, &dev(&x86, digest)).unwrap_err();
+    assert_eq!(code(card), DepCode::TargetMismatch);
+    // the console: no target facts, so the same artifact passes with 5-8 not evaluated (never a pass)
+    let pc = verify_target_independent(
+        nvx.as_slice(),
+        &precheck(digest, development(), nvx.len()),
+        &mut DiscardSink,
+    )
+    .unwrap();
+    assert_eq!(pc.artifact_digest, digest);
+    assert_eq!(pc.signature_status, SignatureStatus::NotRequiredDevelopment);
+    let want: Vec<(u8, StepResult)> = (2..=14)
+        .map(|n| {
+            if (5..=8).contains(&n) {
+                (n, StepResult::NotEvaluated)
+            } else {
+                (n, StepResult::Pass)
+            }
+        })
+        .collect();
+    assert_eq!(pc.steps, want);
+    // bounded: one byte under the artifact's size is refused, never read past
+    let short = verify_target_independent(
+        nvx.as_slice(),
+        &precheck(digest, development(), nvx.len() - 1),
+        &mut DiscardSink,
+    )
+    .unwrap_err();
+    assert_eq!(code(short), DepCode::ArtifactLayoutInvalid);
+    // production with no trust policy: an unsigned artifact is refused (the console's CON_UNSIGNED_REJECTED basis)
+    let prod = verify_target_independent(
+        nvx.as_slice(),
+        &precheck(digest, AdmissionMode::Production, nvx.len()),
+        &mut DiscardSink,
+    )
+    .unwrap_err();
+    assert_eq!(code(prod), DepCode::SignatureRequired);
+}
+
+/// nv-stx6's condition 4: when a step-8 refusal (the staging budget) and a later one (step 9, a source file) both
+/// apply, `verify_stream` still answers the step-8 code; the precheck, which skips step 8, answers step 9's.
+#[test]
+fn a_step_8_refusal_still_wins_over_a_later_step() {
+    let bin = elf();
+    let (nvx, digest, _) = pack_with(
+        &bin,
+        &record(&bin, "release", &[], false),
+        &opts(),
+        &[("src/lib.rs", b"fn main() {}\n")],
+    )
+    .unwrap();
+    let pf = fsp01();
+    let mut p = dev(&pf, digest);
+    p.staging_budget_bytes = 0;
+    assert_eq!(
+        code(verify_slice(&nvx, &p).unwrap_err()),
+        DepCode::PresetUnfit
+    );
+    // with the budget, the card reaches step 9
+    assert_eq!(
+        code(verify_slice(&nvx, &dev(&pf, digest)).unwrap_err()),
+        DepCode::SourceArtifactRejected
+    );
+    let pc = verify_target_independent(
+        nvx.as_slice(),
+        &precheck(digest, development(), nvx.len()),
+        &mut DiscardSink,
+    )
+    .unwrap_err();
+    assert_eq!(code(pc), DepCode::SourceArtifactRejected);
 }

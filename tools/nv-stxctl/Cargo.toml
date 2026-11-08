@@ -32,6 +32,10 @@ aws-lc-rs = { workspace = true }
 toml = { workspace = true }
 serde = { workspace = true }
 
+[dev-dependencies]
+# WP-D1-14 slice 7: the console e2e packs a real `.nvx` (the dev packer's path) to upload
+nv-stx-package = { workspace = true }
+
 [lints]
 workspace = true
 
