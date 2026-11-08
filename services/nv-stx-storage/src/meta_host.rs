@@ -85,13 +85,13 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     rt: tokio::runtime::Handle,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: an active bench start's background publications, whose read barrier the
     /// `ResolveRead` and listing calls wait on ([`MetaHost::set_bench`]); unset in every other start.
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     bench: std::sync::OnceLock<Arc<crate::exec::bench_ack::BenchAck>>,
 }
 
 /// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
 /// `MD_AUTHORITY_UNAVAILABLE` when the bucket's background publications did not end within `bound`.
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 async fn bench_barrier(
     bench: Option<&crate::exec::bench_ack::BenchAck>,
     method: u16,
@@ -121,14 +121,14 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
         Self {
             adapter: LbAdapter::new(ports),
             rt,
-            #[cfg(feature = "bench-ack-before-publish")]
+            #[cfg(feature = "bed-config-source")]
             bench: std::sync::OnceLock::new(),
         }
     }
 
     /// BENCH CEILING ONLY: puts an active bench start's read barrier in front of the `ResolveRead` and listing calls
     /// (set once, at start, before READY).
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_bench(&self, bench: Arc<crate::exec::bench_ack::BenchAck>) {
         let _ = self.bench.set(bench);
     }
@@ -164,7 +164,7 @@ where
         // session thread itself panics: no reactor there)
         let served = self.rt.block_on(async {
             // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first
-            #[cfg(feature = "bench-ack-before-publish")]
+            #[cfg(feature = "bed-config-source")]
             if let Err(e) = bench_barrier(self.bench.get().map(|b| &**b), method, body, bound).await
             {
                 return Ok(Err(e));
@@ -190,7 +190,7 @@ where
         let bound = budget.min(MAX_META_CALL);
         rt.spawn(async move {
             // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first (on this task)
-            #[cfg(feature = "bench-ack-before-publish")]
+            #[cfg(feature = "bed-config-source")]
             if let Err(e) =
                 bench_barrier(self.bench.get().map(|b| &**b), method, &body, bound).await
             {
@@ -390,6 +390,10 @@ pub(crate) async fn build(
     )?;
     let source = BedConfigSource::load(path, &domain)
         .map_err(|e| HostRefused::Config(format!("{BED_SOURCE_KEY}: {} ({e})", e.rule())))?;
+    // option (A)'s single-node rule (XO, 9 November 2026): its read barrier is per process, so the switch is refused
+    // (78) on a bed source that names more than one storage node
+    crate::exec::bench_ack::single_node_gate(cfg.object_meta_one_sync, source.holder_count())
+        .map_err(HostRefused::Config)?;
     // the private meta-plane key passes storage's own owner and mode rule (`read_identity_file`, private) before
     // CP-019's TiKV client re-opens it by path
     drop(

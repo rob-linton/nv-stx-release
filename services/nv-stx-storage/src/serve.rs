@@ -448,14 +448,15 @@ async fn start_and_serve(
             .as_deref(),
     )
     .map_err(StartError::Config)?;
-    // BENCH ARM (A) ONLY: the OBJECT_META record before the early answer; the key without an active ceiling refuses
-    #[cfg(feature = "bench-object-meta")]
-    let bench = crate::exec::bench_ack::object_meta_gate(
-        bench,
-        cfg.bench_object_meta,
-        cfg.bench_object_meta_one_sync,
-    )
-    .map_err(StartError::Config)?;
+    #[cfg(all(
+        feature = "bed-config-source",
+        not(feature = "bench-ack-before-publish")
+    ))]
+    let bench: Option<Arc<crate::exec::bench_ack::BenchAck>> = None;
+    // option (A) 1-sync (data path): the OBJECT_META in the data record before the early answer; its single-node rule
+    // is checked where the bed source is loaded (`meta_host::build`)
+    #[cfg(feature = "bed-config-source")]
+    let bench = crate::exec::bench_ack::object_meta_gate(bench, cfg.object_meta_one_sync);
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;
@@ -500,7 +501,7 @@ async fn start_and_serve(
             }
         })?;
     // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
         b.host.set_bench(Arc::clone(ack));
     }
@@ -562,7 +563,7 @@ async fn start_and_serve(
             .with_inline_max(cfg.inline_max)
             .with_content_type_index(cfg.content_type_index);
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
-            #[cfg(feature = "bench-ack-before-publish")]
+            #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());
             // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`, and (task 5
             // slice 2) object.committed from the outbox, at least once. Two DevGates, so two sessions, each served on

@@ -440,7 +440,7 @@ pub(crate) struct ExecHost {
     index: Option<Arc<IndexFeed>>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
     /// ([`ExecHost::with_bench`]); `None` in every other start.
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     bench: Option<Arc<super::bench_ack::BenchAck>>,
 }
 
@@ -504,7 +504,7 @@ impl ExecHost {
             gate_package: None,
             committed: None,
             index: None,
-            #[cfg(feature = "bench-ack-before-publish")]
+            #[cfg(feature = "bed-config-source")]
             bench: None,
         }
     }
@@ -555,7 +555,7 @@ impl ExecHost {
 
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: `bench` is the start's `bench_ack::gate` outcome; `Some` answers eligible PUTs
     /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
         self.bench = bench;
         self
@@ -568,7 +568,7 @@ impl ExecHost {
     ///
     /// # Errors
     /// A scan, read or replay failure (the data path is then never served).
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     fn bench_replay(
         &self,
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
@@ -750,7 +750,7 @@ impl DataSink for ExecHost {
         };
         // BENCH ARM (A) ONLY: the crash replay of answered PUTs whose publication never committed, before the data
         // path serves anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed)
-        #[cfg(feature = "bench-object-meta")]
+        #[cfg(feature = "bed-config-source")]
         if self.bench.as_ref().is_some_and(|b| b.object_meta()) {
             // both run on their own thread: this one is inside the runtime, where `block_on` panics
             let replayed = std::thread::scope(|s| {
@@ -1717,7 +1717,7 @@ impl SessionExec {
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
             // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
-            #[cfg(feature = "bench-ack-before-publish")]
+            #[cfg(feature = "bed-config-source")]
             bench: self
                 .host
                 .bench
@@ -2650,7 +2650,7 @@ impl SessionExec {
             .and_then(|b| BucketId::from_bytes(b).ok());
         // BENCH CEILING ONLY: a GET, DELETE or Complete waits for the bucket's background publications before its view
         // (and the snapshot it reads at) is taken; refused as unavailable (retryable) when they do not end in time
-        #[cfg(feature = "bench-ack-before-publish")]
+        #[cfg(feature = "bed-config-source")]
         if let Some(ack) = self.host.bench.as_deref()
             && !super::bench_ack::read_barrier(ack, target, bucket)
         {

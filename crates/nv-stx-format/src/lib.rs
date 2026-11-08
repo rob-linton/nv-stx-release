@@ -18,8 +18,8 @@ pub mod desc;
 pub mod error;
 pub mod locator;
 pub mod manifest;
-/// BENCH ARM ONLY: option (A)'s `OBJECT_META` TLV (cargo feature `bench-object-meta`, never in a dist build).
-#[cfg(feature = "bench-object-meta")]
+/// Option (A)'s `OBJECT_META` TLV (cargo feature `object-meta`, enabled by storage's data path `bed-config-source`).
+#[cfg(feature = "object-meta")]
 pub mod object_meta;
 pub mod record;
 pub mod segment;

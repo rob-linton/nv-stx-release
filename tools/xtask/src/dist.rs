@@ -1739,47 +1739,48 @@ mod tests {
         assert!(f.ok(), "{f:?}");
     }
 
-    /// Option (A)'s bench arm (XO, 8 November 2026): `bench-object-meta` is declared on storage, object-io, the
-    /// format crate and CP-014; no dist build of storage reaches it from its roots, and the artifact audit refuses it
-    /// by name (DENY), while the same build without it passes (the PRESERVE half above).
+    /// Option (A) left the bench flag (XO, 9 November 2026): storage's data path (`bed-config-source`, the bed build
+    /// dist makes) enables the OBJECT_META codec, its CP-014 scan, object-io's commit lane and the kernel's recovery
+    /// mint, and that build passes the artifact audit (PRESERVE). The old bench names are declared nowhere, and the
+    /// ceiling (`bench-ack-before-publish`) stays refused (the test above).
     #[test]
-    fn the_object_meta_arm_is_in_no_dist_build_and_refused_in_every_artifact() {
-        const ARM: &str = "bench-object-meta";
+    fn option_a_is_on_the_data_path_and_its_bench_names_are_gone() {
         let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
         for p in [
             "nv-stx-storage",
             "nv-stx-object-io",
             "nv-stx-format",
             "nv-stx-cp-014-xfs-store",
+            "nv-stx-kernel",
         ] {
             let pkg = ws.pkgs.get(p).expect("a workspace package");
-            assert!(pkg.features.contains_key(ARM), "harness: {p} declares it");
+            for old in ["bench-object-meta", "bench-recovery-mint"] {
+                assert!(!pkg.features.contains_key(old), "{p} still declares {old}");
+            }
         }
         let pkg = ws.pkgs.get("nv-stx-storage").expect("storage");
-        let builds = build_matrix(pkg);
-        assert!(!builds.is_empty(), "harness: dist builds storage");
-        for b in &builds {
-            let mut roots: Vec<&str> = b.features.iter().map(String::as_str).collect();
-            if !b.no_default_features {
-                roots.push("default");
-            }
-            for root in roots {
-                assert!(
-                    !crate::layers::feature_closure(pkg, root).contains(ARM),
-                    "`{root}` reaches {ARM}"
-                );
-            }
+        let c = crate::layers::feature_closure(pkg, "bed-config-source");
+        for need in [
+            "nv-stx-kernel/recovery-mint",
+            "nv-stx-object-io/object-meta",
+            "nv-stx-format/object-meta",
+            "nv-stx-cp-014-xfs-store?/object-meta",
+        ] {
+            assert!(
+                c.contains(need),
+                "bed-config-source does not reach {need}: {c:?}"
+            );
         }
-        assert!(forbidden_feature(ARM));
+        assert!(!c.contains("bench-ack-before-publish"), "{c:?}");
         let mut f = Findings::default();
         audit_graph(
             "nv-stx-storage",
             "card",
-            &[n("nv-stx-storage", &["generic", "bed-config-source", ARM])],
+            &[n("nv-stx-storage", &["generic", "bed-config-source"])],
             &layers(),
             &mut f,
         );
-        assert!(f.has(&format!("nv-stx-storage/{ARM}")), "{f:?}");
+        assert!(f.ok(), "{f:?}");
     }
 
     #[test]

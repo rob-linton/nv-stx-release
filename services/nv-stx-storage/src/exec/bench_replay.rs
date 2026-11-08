@@ -1,4 +1,4 @@
-//! BENCH ARM (A) ONLY (cargo feature `bench-object-meta`; `PLANS/architecture/proposals/small-put-parity-replay.md`):
+//! Option (A) (data path, config key `object_meta_one_sync`; `PLANS/architecture/proposals/small-put-parity-replay.md`):
 //! the crash replay. An answered 1-sync PUT is durable in its data record (its OBJECT_META rides the record's own
 //! `fdatasync`) before its TiKV publication runs in the background (`super::bench_ack`); a crash between the two leaves
 //! an acknowledged object with no metadata rows. At start, before the exec data path serves anything
@@ -15,7 +15,7 @@
 //!
 //! A meta of another namespace's bucket is refused (the kernel's concealed `ScopeMismatch`), logged and never
 //! published. Any other failure fails the start of the data path closed (R4): no Dispatch is served. Limits (§6): the
-//! 2-sync form is not replayed (an unpublished one fails closed), the whole pool is rescanned every start, and the
+//! removed bench 2-sync form is not replayed (an unpublished one, left by a bench build, fails closed), the whole pool is rescanned every start, and the
 //! comparison assumes one writer clock (this single node).
 
 use std::collections::HashMap;

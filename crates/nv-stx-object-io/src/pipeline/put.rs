@@ -365,7 +365,7 @@ pub struct PutSession<'s, St: EncodedStore> {
     failed: bool,
     /// BENCH ARM (A) 1-sync ONLY ([`PutSession::defer_single_record`]): the body's one record is gathered, never
     /// written here; [`PutSession::finish_deferred`] hands it to the caller, which writes it after the verdict.
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "object-meta")]
     defer: bool,
 }
 
@@ -511,7 +511,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             staging_lease,
             inline: None,
             failed: false,
-            #[cfg(feature = "bench-object-meta")]
+            #[cfg(feature = "object-meta")]
             defer: false,
         })
     }
@@ -583,9 +583,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 
     /// Whether the body's record is held for the caller (BENCH ARM (A) 1-sync only; always `false` otherwise).
     fn holds_record(&self) -> bool {
-        #[cfg(feature = "bench-object-meta")]
+        #[cfg(feature = "object-meta")]
         return self.defer;
-        #[cfg(not(feature = "bench-object-meta"))]
+        #[cfg(not(feature = "object-meta"))]
         false
     }
 
@@ -674,11 +674,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     }
 }
 
-/// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): what writes a PUT's
+/// Option (A) (cargo feature `object-meta`; small-put-parity.md option (A) = F2): what writes a PUT's
 /// OBJECT_META record after its verdict, on the shared lane class its data records took (same store, scope,
 /// PROFILE_CONTEXT, security domain and staging lease; CP-014's small-record fan-out may pick another lane of it). The record's durability is the commit mark: a PUT whose verdict never passed
 /// has none, so recovery never replays it (INV-IO-02).
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 pub struct CommitLane<'s, St: EncodedStore> {
     store: &'s St,
     scope: StoreScope,
@@ -687,14 +687,14 @@ pub struct CommitLane<'s, St: EncodedStore> {
     staging_lease: StagingLeaseId,
 }
 
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 impl<St: EncodedStore> core::fmt::Debug for CommitLane<'_, St> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CommitLane").finish_non_exhaustive()
     }
 }
 
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// [`Self::finish`], keeping the [`CommitLane`] of a body written as records on the shared lane (`None` for an
     /// inline body or a stream-lane PUT, which keep the synchronous publication).
@@ -777,13 +777,13 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 }
 
 /// BENCH ARM (A) 1-sync ONLY: a PUT's one record, held past its verdict ([`PutSession::finish_deferred`]).
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 pub struct DeferredRecord<'s, St: EncodedStore> {
     lane: CommitLane<'s, St>,
     payload: Vec<u8>,
 }
 
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 impl<St: EncodedStore> core::fmt::Debug for DeferredRecord<'_, St> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DeferredRecord")
@@ -792,7 +792,7 @@ impl<St: EncodedStore> core::fmt::Debug for DeferredRecord<'_, St> {
     }
 }
 
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 impl<St: EncodedStore> DeferredRecord<'_, St> {
     /// Writes the record, with `meta` (an encoded `ObjectMetaV1` whose carrier is this record) as its critical,
     /// IN_AAD OBJECT_META TLV when `Some` (the early path: the commit mark rides the data's own `fdatasync`), or as a
@@ -846,7 +846,7 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
     }
 }
 
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 impl PutReady {
     /// BENCH ARM (A) 1-sync ONLY: adds the held record's receipt once [`DeferredRecord::write`] returned it.
     ///
@@ -897,7 +897,7 @@ impl PutReady {
     }
 }
 
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 impl<St: EncodedStore> CommitLane<'_, St> {
     /// Writes one empty data record carrying `meta` (an encoded `nv_stx_format::object_meta::ObjectMetaV1`) as its
     /// critical, IN_AAD `OBJECT_META` TLV, and returns its receipt once its `fdatasync` returned (INV-PF-11).

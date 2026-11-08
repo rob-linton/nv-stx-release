@@ -1474,7 +1474,7 @@ fn ct_io_03_g3_holds() {
 /// BENCH ARM (A): the head-age guard on the locked head. Every case here is committed at the same time `T`
 /// (`Case::req`): over no head it holds; over a current version committed at `T`, an older answer (`T`) and an equal one
 /// are refused as G3 and write nothing, so the newer version stays current; a later answer (`T + 1`) replaces it.
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 #[test]
 fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
     const T: i64 = 1_762_000_000_000_000_000;

@@ -848,26 +848,26 @@ pub fn reclaim_segment(
 
 /// (WP-D0-13 task 6) One record a segment scan found: its identity from the decoded prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "bench-object-meta"), derive(Copy))]
+#[cfg_attr(not(feature = "object-meta"), derive(Copy))]
 pub struct ScannedSpan {
     pub record_id: [u8; 16],
     pub staging_lease_id: [u8; 16],
-    /// BENCH ARM ONLY: the record's OBJECT_META TLV value, if it carries one (its commit mark).
-    #[cfg(feature = "bench-object-meta")]
+    /// Option (A):the record's OBJECT_META TLV value, if it carries one (its commit mark).
+    #[cfg(feature = "object-meta")]
     pub object_meta: Option<Vec<u8>>,
-    /// BENCH ARM ONLY: the record's locator, from the segment header and the decoded prefix (what replay's manifest
+    /// Option (A):the record's locator, from the segment header and the decoded prefix (what replay's manifest
     /// names for a 1-sync carrier).
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "object-meta")]
     pub locator: RecordLocatorV1,
-    /// BENCH ARM ONLY: what a receipt of an OBJECT_META carrier repeats from its verified prefix and trailer; `Some`
+    /// Option (A):what a receipt of an OBJECT_META carrier repeats from its verified prefix and trailer; `Some`
     /// exactly when `object_meta` is.
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "object-meta")]
     pub carrier: Option<CarrierFacts>,
 }
 
-/// BENCH ARM ONLY: the facts of a record carrying an OBJECT_META that its receipt repeats, read back from its
+/// Option (A):the facts of a record carrying an OBJECT_META that its receipt repeats, read back from its
 /// CRC-verified prefix and its verified trailer (crash replay rebuilds the receipt from them).
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarrierFacts {
     pub logical_length: u64,
@@ -978,12 +978,12 @@ pub fn scan_segment(
             clean = false;
             break;
         };
-        #[cfg(feature = "bench-object-meta")]
+        #[cfg(feature = "object-meta")]
         let Some(span_u32) = span.and_then(|s| u32::try_from(s).ok()) else {
             clean = false;
             break;
         };
-        #[cfg(feature = "bench-object-meta")]
+        #[cfg(feature = "object-meta")]
         let (object_meta, carrier) = match h
             .tlvs
             .iter()
@@ -1015,11 +1015,11 @@ pub fn scan_segment(
         records.push(ScannedSpan {
             record_id: h.record_id,
             staging_lease_id: h.staging_lease_id,
-            #[cfg(feature = "bench-object-meta")]
+            #[cfg(feature = "object-meta")]
             object_meta,
-            #[cfg(feature = "bench-object-meta")]
+            #[cfg(feature = "object-meta")]
             carrier,
-            #[cfg(feature = "bench-object-meta")]
+            #[cfg(feature = "object-meta")]
             locator: RecordLocatorV1 {
                 span_len: span_u32,
                 offset: off,
@@ -1477,7 +1477,7 @@ mod tests {
                 payload: &payload,
             }];
             other.append(&mut first, &Raw, &mut out).unwrap();
-            #[cfg(feature = "bench-object-meta")]
+            #[cfg(feature = "object-meta")]
             let receipted = out.first().map(|r| r.locator).unwrap();
             let before = other.synced_len();
             other.close();
@@ -1499,12 +1499,12 @@ mod tests {
                 vec![ScannedSpan {
                     record_id: id(0x7B),
                     staging_lease_id: id(0x79),
-                    #[cfg(feature = "bench-object-meta")]
+                    #[cfg(feature = "object-meta")]
                     object_meta: None,
                     // the scan's locator is the one the append receipted
-                    #[cfg(feature = "bench-object-meta")]
+                    #[cfg(feature = "object-meta")]
                     locator: receipted,
-                    #[cfg(feature = "bench-object-meta")]
+                    #[cfg(feature = "object-meta")]
                     carrier: None,
                 }]
             );

@@ -304,7 +304,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             },
         )
     }
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     async fn marker(
         &self,
         ctx: &RequestContext,
@@ -323,7 +323,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
 /// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
 /// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 pub(crate) struct MdBackground {
     pub(crate) meta: crate::meta_host::SharedAuthority,
     pub(crate) reclaim: Arc<Reclaimer>,
@@ -335,7 +335,7 @@ pub(crate) struct MdBackground {
     pub(crate) index: Option<Arc<IndexFeed>>,
 }
 
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 impl MdBackground {
     fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
         MdPublisher(
@@ -349,7 +349,7 @@ impl MdBackground {
     }
 }
 
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 impl Publish for MdBackground {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
@@ -363,7 +363,7 @@ impl Publish for MdBackground {
     ) -> Result<Reconciled, NvStxError> {
         self.port().reconcile(ctx, put, commit_id).await
     }
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     async fn marker(
         &self,
         ctx: &RequestContext,
@@ -409,7 +409,7 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) limits: EngineLimits,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
     /// answered before its publication ([`bench_permit`]).
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     pub(crate) bench: Option<super::bench_ack::BenchPut>,
 }
 
@@ -474,7 +474,7 @@ where
     )?;
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
     // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
         put.defer_for_bench();
     }
@@ -488,7 +488,7 @@ where
         publisher: a.publisher,
         rt: a.rt,
         meters: a.meters,
-        #[cfg(feature = "bench-ack-before-publish")]
+        #[cfg(feature = "bed-config-source")]
         bench: a.bench.as_ref(),
     };
     let out = serve_put(&mut put, &drive, io);
@@ -553,12 +553,12 @@ struct Drive<'a, S, G, Pb> {
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
     meters: &'a PutMeters,
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     bench: Option<&'a super::bench_ack::BenchPut>,
 }
 
 /// BENCH CEILING ONLY: what the bench path did with a permit.
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 enum BenchStep {
     /// Not eligible (or no room): the normal path serves it.
     Normal,
@@ -572,7 +572,7 @@ enum BenchStep {
 /// eligible PUT takes its key's next place, starts its background publication (which holds the staging lease live),
 /// runs steps 1-4 ([`PutExec::permit_early`]) and is answered before its publication commits. Any other PUT first
 /// waits for the key's earlier answered publications, then takes the normal path.
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 fn bench_permit<St, S, G, Pb, E>(
     put: &mut PutExec<'_, St, E>,
     a: &Drive<'_, S, G, Pb>,
@@ -591,7 +591,7 @@ where
     use super::put::Early;
     let (_, bucket) = put.read_scope();
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     put.set_object_meta(bench.ack.object_meta());
     let eligible = put.early_eligible();
     let slot = if eligible {
@@ -732,7 +732,7 @@ where
                 };
                 let permit_at = Instant::now();
                 // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
-                #[cfg(feature = "bench-ack-before-publish")]
+                #[cfg(feature = "bed-config-source")]
                 if let Some(bench) = a.bench {
                     match bench_permit(put, a, bench, &p, audit.clone()) {
                         BenchStep::Normal => {}

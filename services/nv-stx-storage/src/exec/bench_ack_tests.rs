@@ -9,9 +9,11 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MARKER, MARKER_ENV, MAX_PENDING, READ_BARRIER, Ticket, gate, meta_bucket,
-    read_barrier,
+    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
+    single_node_gate,
 };
+#[cfg(feature = "bench-ack-before-publish")]
+use super::bench_ack::{MARKER, MARKER_ENV, gate};
 
 fn bucket(b: u8) -> BucketId {
     BucketId::from_bytes([b; 16]).unwrap()
@@ -22,6 +24,7 @@ const STILL: Duration = Duration::from_millis(200);
 
 /// DENY: the config key without the marker, or with another value, refuses the start with a message naming the key and
 /// the marker. PRESERVE: the key with the marker starts it; no key is no ceiling, whatever the environment says.
+#[cfg(feature = "bench-ack-before-publish")]
 #[test]
 fn the_key_without_the_marker_refuses_the_start() {
     for marker in [
@@ -41,6 +44,39 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(true, Some(MARKER)).unwrap().is_some());
     assert!(gate(false, None).unwrap().is_none());
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
+}
+
+/// Option (A)'s single-node rule (XO, 9 November 2026), DENY: the switch on with more than one storage node in the bed
+/// source refuses the start, naming the key.
+#[test]
+fn option_a_on_a_multi_node_bed_is_refused() {
+    for holders in [2, 3, 16] {
+        let e = single_node_gate(true, holders).expect_err("refused");
+        assert!(
+            e.contains(crate::config::OBJECT_META_ONE_SYNC_KEY) && e.contains("holders[]"),
+            "{e}"
+        );
+    }
+}
+
+/// ALLOW: the switch on with one storage node (or none named) passes the gate, and `object_meta_gate` then sets the
+/// 1-sync form with no ceiling and no marker.
+#[test]
+fn option_a_on_a_single_node_bed_starts() {
+    for holders in [0, 1] {
+        assert!(single_node_gate(true, holders).is_ok());
+    }
+    let ack = object_meta_gate(None, true).expect("on");
+    assert!(ack.object_meta() && ack.one_sync());
+}
+
+/// ALLOW: the switch off passes on a multi-node bed, and `object_meta_gate` leaves no early answer.
+#[test]
+fn option_a_off_on_a_multi_node_bed_starts() {
+    for holders in [2, 16] {
+        assert!(single_node_gate(false, holders).is_ok());
+    }
+    assert!(object_meta_gate(None, false).is_none());
 }
 
 /// The read barrier waits for the bucket's pending publication and ends when it finishes; another bucket never waits;

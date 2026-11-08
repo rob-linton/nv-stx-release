@@ -40,7 +40,7 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # (tests/bed_log.rs).
 # WP-D0-15 task 5 (SEAM-11 §3.20): it also names CP-013, whose `local-dev` proposal the kernel placement guard
 # validates before the data path uses a pool's allocation (in `default` too; named for the same reason as CP-014)
-bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber"]
+bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
@@ -53,12 +53,6 @@ dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
 # the config sets `bench_ack_before_publish = true` AND the environment carries
 # NV_STX_BENCH_MARKER=ceiling-not-crash-safe; the key without the marker refuses the start (exit 78).
 bench-ack-before-publish = ["bed-config-source"]
-# BENCH ARM ONLY (XO 8 November 2026; small-put-parity proposal option (A) = F2): on top of the ceiling, an
-# early-answered PUT first writes one OBJECT_META record (its object metadata and the commit mark) into the data
-# segment after its verdict, durable before the answer, so the blocks hold what the index is rebuilt from. Gated
-# like the ceiling: in no default or generic set, refused by name in every dist graph, and on only with the config
-# keys `bench_ack_before_publish` and `bench_object_meta` and the bench marker (the key without them: exit 78).
-bench-object-meta = ["bench-ack-before-publish", "nv-stx-kernel/bench-recovery-mint", "nv-stx-object-io/bench-object-meta", "nv-stx-format/bench-object-meta", "nv-stx-cp-014-xfs-store?/bench-object-meta"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

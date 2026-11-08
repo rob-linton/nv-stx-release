@@ -880,7 +880,7 @@ impl XfsStore {
         Ok(out)
     }
 
-    /// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): every committed
+    /// Option (A) (cargo feature `object-meta`; small-put-parity.md option (A) = F2): every committed
     /// object of the scope's allocation, read from the blocks alone: the OBJECT_META of each record that carries one,
     /// segment by segment in file order, each with the receipt of the record that carries it (the whole object in the
     /// 1-sync form), rebuilt from the record's verified prefix and trailer exactly as the write issued it, except
@@ -890,7 +890,7 @@ impl XfsStore {
     /// # Errors
     /// [`Self::scan_blocking`]'s, and unlike it a segment that cannot be read is an error (a recovery that skipped it
     /// would lose its commits); `PF_FORMAT_UNSUPPORTED` for a malformed OBJECT_META.
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "object-meta")]
     pub fn scan_object_meta_blocking(
         &self,
         scope: &StoreScope,

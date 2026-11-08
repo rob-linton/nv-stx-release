@@ -1642,6 +1642,12 @@ impl BedConfigSource {
         self.pool_node
     }
 
+    /// How many storage nodes the bed names as record holders (`holders[]`, each node listed once): the nodes a read
+    /// may be sent to. Storage's option (A) refuses to start when it is more than one (its read barrier is per process).
+    pub fn holder_count(&self) -> usize {
+        self.holders.len()
+    }
+
     /// The namespaces `node` holds a ServiceAssignment for (`assignments[]`, OD-MD-29 stand-in), in file order: the
     /// bed's expansion of a `pool` service scope (D9-4 pilot). Empty for a node the file does not assign.
     // SEAM-03 INV-MD-61 OD-MD-29: the same rows `is_assigned` answers from, never a wider set

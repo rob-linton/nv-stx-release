@@ -956,34 +956,35 @@ fn the_bench_build_takes_the_bench_ceiling_key() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
-/// BENCH ARM (A), config half: every build without `bench-object-meta` refuses `bench_object_meta` as an unknown key
-/// (exit 78), true or false. PRESERVE pair: the same values without the key load.
-#[cfg(not(feature = "bench-object-meta"))]
+/// Option (A) left the bench flag (XO, 9 November 2026): the removed bench keys (`bench_object_meta`, its 2-sync form,
+/// and `bench_object_meta_one_sync`) are unknown keys in every build (exit 78), true or false; and a build without the
+/// data path refuses `object_meta_one_sync` the same way. PRESERVE pair: the same values without them load.
 #[test]
-fn the_object_meta_key_is_an_unknown_key_without_the_feature() {
+fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
+    let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
+    if cfg!(not(feature = "bed-config-source")) {
+        keys.push("object_meta_one_sync");
+    }
     for on in [true, false] {
-        for key in ["bench_object_meta", "bench_object_meta_one_sync"] {
+        for key in &keys {
             let mut v = values("no-ometa");
-            v[key] = json!(on);
-            assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+            v[*key] = json!(on);
+            assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{key}");
         }
     }
     assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
 }
 
-/// BENCH ARM (A): a `bench-object-meta` build takes the key (the active ceiling it needs is checked at start,
-/// `exec::bench_ack::object_meta_gate`); absent is off.
-#[cfg(feature = "bench-object-meta")]
+/// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker; absent is off.
+#[cfg(feature = "bed-config-source")]
 #[test]
-fn the_bench_arm_build_takes_the_object_meta_key() {
+fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     let mut v = values("ometa");
-    v[BENCH_OBJECT_META_KEY] = json!(true);
-    v[BENCH_OBJECT_META_ONE_SYNC_KEY] = json!(true);
-    let c = parse_t(&file(v, ROLE)).expect("valid");
-    assert!(c.bench_object_meta && c.bench_object_meta_one_sync);
+    v[OBJECT_META_ONE_SYNC_KEY] = json!(true);
+    assert!(parse_t(&file(v, ROLE)).expect("valid").object_meta_one_sync);
     assert!(
         !parse_t(&file(values("ometa-absent"), ROLE))
             .expect("valid")
-            .bench_object_meta
+            .object_meta_one_sync
     );
 }

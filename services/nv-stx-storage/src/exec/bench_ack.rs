@@ -1,13 +1,14 @@
-//! BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO, 8 November 2026; `PLANS/architecture/proposals/small-put-parity.md` §4
-//! item 1): a measurement of how fast a small PUT is answered when TiKV's publication is off the answer path. It is
-//! never a product behaviour, and three gates keep it out of every product build:
-//! 1. it is compiled only with the cargo feature `bench-ack-before-publish`, which neither `default` nor `generic`
-//!    reaches (`main.rs` `bench_ack_feature_is_never_in_a_release_set`) and which `xtask dist` refuses in every artifact
-//!    graph (`nv_stx_build::graph::forbidden_feature`);
-//! 2. compiled in, it is active only when the config sets [`crate::config::BENCH_ACK_KEY`] AND the environment carries
-//!    [`MARKER_ENV`]`=`[`MARKER`]; the key without the marker refuses the start ([`gate`]), and an active start logs one
-//!    WARN line;
-//! 3. a build without the feature refuses the key as an unknown key (exit 78).
+//! Early answers with background publication, used by two switches (`PLANS/architecture/proposals/small-put-parity.md`):
+//! - Option (A) 1-sync (data path, every `bed-config-source` build; XO, 9 November 2026): the config key
+//!   [`crate::config::OBJECT_META_ONE_SYNC_KEY`] ([`object_meta_gate`]). An eligible PUT's data record carries its
+//!   OBJECT_META (metadata + commit mark) and is answered after that record's one fdatasync; a crash before its
+//!   publication commits is replayed at the next start before anything is served (`super::bench_replay`). Single
+//!   storage node only ([`single_node_gate`]).
+//! - BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO, 8 November 2026; §4 item 1): the answer before publication with no
+//!   OBJECT_META. Compiled only with the cargo feature `bench-ack-before-publish`, which neither `default` nor
+//!   `generic` reaches (`main.rs` `bench_ack_feature_is_never_in_a_release_set`) and which `xtask dist` refuses in every
+//!   artifact graph; active only when the config sets `bench_ack_before_publish` AND the environment carries
+//!   `NV_STX_BENCH_MARKER=ceiling-not-crash-safe` (`gate`); a build without the feature refuses the key (exit 78).
 //!
 //! What it does once active: an eligible whole PutObject (`PutExec::early_eligible`: unconditional, written as records,
 //! one publication, no transform) is answered as soon as its records are durable and its permit passed every check that
@@ -46,9 +47,11 @@ use nv_stx_types::id::{
 use super::put::{Publish, Reconciled};
 use super::reclaim::Reclaimer;
 
-/// The environment variable the start requires beside the config key.
+/// The environment variable the ceiling's start requires beside its config key.
+#[cfg(feature = "bench-ack-before-publish")]
 pub(crate) const MARKER_ENV: &str = "NV_STX_BENCH_MARKER";
 /// Its one accepted value: whoever starts the process states that it is not crash-safe.
+#[cfg(feature = "bench-ack-before-publish")]
 pub(crate) const MARKER: &str = "ceiling-not-crash-safe";
 /// The longest a read waits for the bucket's background publications before it is refused as unavailable.
 pub(crate) const READ_BARRIER: Duration = Duration::from_secs(5);
@@ -60,6 +63,7 @@ pub(crate) const MAX_PENDING: usize = 256;
 ///
 /// # Errors
 /// The config asks for the ceiling without the marker (or with another value): the start is refused (exit 78).
+#[cfg(feature = "bench-ack-before-publish")]
 pub(crate) fn gate(
     configured: bool,
     marker: Option<&str>,
@@ -105,55 +109,57 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
-    /// BENCH ARM (A) ONLY ([`object_meta_gate`]): 0 off; 1 the 2-sync form (an early-answered PUT writes a separate
-    /// OBJECT_META record after its data); 2 the 1-sync form (an eligible one-record PUT holds its record and writes it
-    /// with its OBJECT_META after the verdict, one fdatasync).
-    #[cfg(feature = "bench-object-meta")]
+    /// Option (A) ([`object_meta_gate`]): 0 off; 2 the 1-sync form (an eligible one-record PUT holds its record and
+    /// writes it with its OBJECT_META after the verdict, one fdatasync). 1 (the removed bench 2-sync form) is never set.
+    #[cfg(feature = "bed-config-source")]
     object_meta: std::sync::atomic::AtomicU8,
-    /// BENCH ARM (A) ONLY: the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
+    /// Option (A): the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     replayed: std::sync::atomic::AtomicBool,
 }
 
-/// BENCH ARM (A) ONLY (small-put-parity.md option (A) = F2): the start's second gate. `object_meta` (the config key
-/// [`crate::config::BENCH_OBJECT_META_KEY`]) needs an active ceiling (`ack`, from [`gate`], so the marker too), and
-/// `one_sync` ([`crate::config::BENCH_OBJECT_META_ONE_SYNC_KEY`]) needs `object_meta`; with them, one WARN line naming
-/// the form.
-///
-/// # Errors
-/// A key without what it needs: the start is refused (exit 78).
-#[cfg(feature = "bench-object-meta")]
+/// Option (A) 1-sync (small-put-parity.md option (A) = F2; XO, 9 November 2026): the start's gate of the config key
+/// [`crate::config::OBJECT_META_ONE_SYNC_KEY`]. Off: `ack` as given (the ceiling's, or `None`). On: the ceiling's
+/// `BenchAck` if it is active, else a new one, set to the 1-sync form, with one WARN line. No marker: (A) is crash-safe
+/// (its answer waits for the fdatasync of the record that carries the OBJECT_META, and the start replays it).
+#[cfg(feature = "bed-config-source")]
 pub(crate) fn object_meta_gate(
     ack: Option<Arc<BenchAck>>,
-    object_meta: bool,
     one_sync: bool,
-) -> Result<Option<Arc<BenchAck>>, String> {
-    if one_sync && !object_meta {
+) -> Option<Arc<BenchAck>> {
+    if !one_sync {
+        return ack;
+    }
+    let ack = ack.unwrap_or_default();
+    ack.object_meta.store(2, Ordering::Relaxed);
+    tracing::warn!(
+        form = "1-sync",
+        "OPTION (A): each eligible PUT's data record carries its OBJECT_META (metadata + commit mark) and is answered \
+         after its fdatasync; the index is published in the background and replayed at start; single storage node only"
+    );
+    Some(ack)
+}
+
+/// Option (A)'s single-node rule (XO, 9 November 2026). The read barrier that hides an answered PUT's background
+/// publication ([`BenchAck::wait_bucket`], [`BenchAck::meta_barrier`]) lives in this process only: a GET or LIST that
+/// another storage node serves does not wait for it, so with more than one storage node a client could miss an
+/// acknowledged PUT until its publication commits. So `object_meta_one_sync` is refused (exit 78) whenever the bed
+/// source names more than one storage node: `holders` is the count of its `holders[]` rows, the storage nodes whose
+/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`). Off, any count passes.
+///
+/// # Errors
+/// The switch is on and `holders` > 1.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn single_node_gate(one_sync: bool, holders: usize) -> Result<(), String> {
+    if one_sync && holders > 1 {
         return Err(format!(
-            "`{}` is set without `{}`: refusing the start",
-            crate::config::BENCH_OBJECT_META_ONE_SYNC_KEY,
-            crate::config::BENCH_OBJECT_META_KEY
+            "`{}` is set but the bed source names {holders} storage nodes (holders[]): option (A)'s read barrier is \
+             per process, so it is refused on more than one storage node",
+            crate::config::OBJECT_META_ONE_SYNC_KEY
         ));
     }
-    match (ack, object_meta) {
-        (ack, false) => Ok(ack),
-        (None, true) => Err(format!(
-            "`{}` is set without `{}` and {MARKER_ENV}={MARKER}: refusing the start",
-            crate::config::BENCH_OBJECT_META_KEY,
-            crate::config::BENCH_ACK_KEY
-        )),
-        (Some(ack), true) => {
-            ack.object_meta
-                .store(if one_sync { 2 } else { 1 }, Ordering::Relaxed);
-            tracing::warn!(
-                form = if one_sync { "1-sync" } else { "2-sync" },
-                "BENCH ARM (A): each early-answered PUT makes its OBJECT_META (metadata + commit mark) durable \
-                 before its answer; the index is published in the background; recovery replay is not built"
-            );
-            Ok(Some(ack))
-        }
-    }
+    Ok(())
 }
 
 /// One background publication's place in its key's order.
@@ -264,28 +270,28 @@ impl BenchAck {
         );
     }
 
-    /// BENCH ARM (A) ONLY: whether the start passed [`object_meta_gate`] with the key set.
-    #[cfg(feature = "bench-object-meta")]
+    /// Option (A): whether the start passed [`object_meta_gate`] with the key set.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn object_meta(&self) -> bool {
         self.object_meta.load(Ordering::Relaxed) != 0
     }
 
-    /// BENCH ARM (A) ONLY: the crash replay finished; META reads are served from now on.
-    #[cfg(feature = "bench-object-meta")]
+    /// Option (A): the crash replay finished; META reads are served from now on.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn mark_replayed(&self) {
         self.replayed.store(true, Ordering::Release);
         self.cleared.notify_waiters();
     }
 
-    /// BENCH ARM (A) ONLY: whether a META read must still wait for the crash replay (the arm is on and it has not
+    /// Option (A): whether a META read must still wait for the crash replay (the arm is on and it has not
     /// finished).
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn replay_pending(&self) -> bool {
         self.object_meta() && !self.replayed.load(Ordering::Acquire)
     }
 
-    /// BENCH ARM (A) ONLY: whether the start chose the 1-sync form.
-    #[cfg(feature = "bench-object-meta")]
+    /// Option (A): whether the start chose the 1-sync form.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn one_sync(&self) -> bool {
         self.object_meta.load(Ordering::Relaxed) == 2
     }
@@ -345,8 +351,8 @@ impl BenchAck {
     /// and a body that does not decode (the adapter refuses it), do not wait.
     pub(crate) async fn meta_barrier(&self, method: u16, body: &[u8], bound: Duration) -> bool {
         match meta_bucket(method, body) {
-            // BENCH ARM (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
-            #[cfg(feature = "bench-object-meta")]
+            // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
+            #[cfg(feature = "bed-config-source")]
             Some(_) if self.replay_pending() => false,
             Some(b) => self.wait_bucket_async(b, bound.min(READ_BARRIER)).await,
             None => true,
@@ -425,11 +431,11 @@ pub(crate) trait BgPublish: Send + Sync {
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError>;
 
-    /// BENCH ARM (A) ONLY: [`Publish::marker`], run to its end on `rt`.
+    /// Option (A): [`Publish::marker`], run to its end on `rt`.
     ///
     /// # Errors
     /// The marker read's.
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     fn marker_on(
         &self,
         rt: &tokio::runtime::Handle,
@@ -458,7 +464,7 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         rt.block_on(self.reconcile(ctx, put, commit_id))
     }
 
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     fn marker_on(
         &self,
         rt: &tokio::runtime::Handle,
@@ -470,11 +476,11 @@ impl<P: Publish + Send + Sync> BgPublish for P {
     }
 }
 
-/// BENCH ARM (A) ONLY: how many times [`publish_settled`] publishes before it gives the PUT to the next start's replay.
-#[cfg(feature = "bench-object-meta")]
+/// Option (A): how many times [`publish_settled`] publishes before it gives the PUT to the next start's replay.
+#[cfg(feature = "bed-config-source")]
 pub(crate) const SETTLE_ATTEMPTS: u32 = 3;
 
-/// BENCH ARM (A) ONLY: publishes `job` until its own commit is settled, never withdrawing it, and only over an older
+/// Option (A): publishes `job` until its own commit is settled, never withdrawing it, and only over an older
 /// head (the head-age guard, `PutCondition::HeadOlderThan(committed_at_ns)`: a newer current version means this answer
 /// was superseded, which is `Ok`). An answered PUT's durable
 /// OBJECT_META is its authority, so a failed or ambiguous commit is not abandoned (as [`publish_job`]'s reconcile
@@ -486,7 +492,7 @@ pub(crate) const SETTLE_ATTEMPTS: u32 = 3;
 /// The last publication error while the marker stays absent (the next start's replay publishes it); the marker
 /// read's; `IO_INTEGRITY_FAILURE` for an `Abandoned` marker (withdrawn elsewhere: the commit can never land) or an
 /// outcome that is not this job's.
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "bed-config-source")]
 pub(crate) fn publish_settled(
     publisher: &dyn BgPublish,
     rt: &tokio::runtime::Handle,
@@ -516,7 +522,7 @@ pub(crate) fn publish_settled(
             // a newer version of the key is current: this answer was superseded, and nothing was written
             Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
                 tracing::debug!(
-                    "BENCH ARM (A): a late publication found a newer version current; superseded"
+                    "OPTION (A): a late publication found a newer version current; superseded"
                 );
                 return Ok(());
             }
@@ -668,15 +674,15 @@ impl BenchPut {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
-                // BENCH ARM (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
+                // option (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
                 // withdrawn (an unsettled one is left to the next start's replay)
-                #[cfg(feature = "bench-object-meta")]
+                #[cfg(feature = "bed-config-source")]
                 let published = if pending.ack.object_meta() {
                     publish_settled(&*publisher, &rt, &job)
                 } else {
                     publish_job(&*publisher, &rt, &job)
                 };
-                #[cfg(not(feature = "bench-object-meta"))]
+                #[cfg(not(feature = "bed-config-source"))]
                 let published = publish_job(&*publisher, &rt, &job);
                 match published {
                     Ok(()) => {
