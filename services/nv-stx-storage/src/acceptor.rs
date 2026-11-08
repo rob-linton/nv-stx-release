@@ -1250,11 +1250,22 @@ impl Conn {
     /// Waits for one frame, running the session timer (hello deadline, liveness) every slice. In Ready, a set stop
     /// flag is reported; before Ready it closes the session with no frame (plan §3 step 8).
     fn recv(&mut self, stop: &AtomicBool) -> Recv {
-        self.recv_or_wake(stop, None)
+        // inside a Dispatch (its window and event waits) the thread still holds its REQUEST: no placement release
+        self.recv_inner(stop, None, false)
     }
 
-    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call).
+    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call). The Ready
+    /// loop's wait for the next frame: the thread holds no request while it waits, so its placement unit is released.
     fn recv_or_wake(&mut self, stop: &AtomicBool, wake: Option<BorrowedFd<'_>>) -> Recv {
+        self.recv_inner(stop, wake, true)
+    }
+
+    fn recv_inner(
+        &mut self,
+        stop: &AtomicBool,
+        wake: Option<BorrowedFd<'_>>,
+        idle_wait: bool,
+    ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
                 return if self.session.phase() == Phase::Ready {
@@ -1278,8 +1289,8 @@ impl Conn {
                 if self.exec(timer) {
                     return Recv::Closed;
                 }
-                // nothing waiting: this thread is about to wait, so it holds no load
-                if !waiting {
+                // nothing waiting in the Ready loop: this thread is about to wait, so it holds no load
+                if idle_wait && !waiting {
                     placement_release();
                 }
                 match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
