@@ -43,6 +43,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{
     SekKeys, SekKeysError, UnsealError, UnsealedStore, open_store, open_store_keys, unseal_sek,
 };
+use crate::hierarchy::derive_probe;
 use crate::hierarchy::{
     ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_wrap,
 };
@@ -52,7 +53,7 @@ use crate::seal::manifest::{
 };
 use crate::seal::shamir::{self, ShamirParams, Share};
 use crate::secret_memory::{ArenaError, SecretArena};
-use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
+use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner, ausk_seal_context};
 use crate::state::records::{
     AuthorityRecord, NamespaceKeyDomainRecord, OfficerPolicy, RevocationClass, TrustDomain,
 };
@@ -589,6 +590,83 @@ fn sek_lives_only_in_its_arena_slot_and_is_wiped_on_drop() {
     );
     drop(arena);
     drop(g);
+}
+
+/// IN-FLIGHT NO-COPY (SEAM-22 INV-KMS-31; #1479 review M1, XO HIGH): while a store seal, store opens, an AuSK
+/// unwrap and an AuSK wrap run under the SEK, the derivation probe (fired after each PRK exists and before its
+/// HKDF-Expand, at both sites: `store_key` and `derive_kwp_key`) scans this process: the SEK is in memory exactly
+/// once, at its arena slot. Falsified by hand with the old `hkdf::Salt::extract` restored at both sites: each of the
+/// 8 probes (6 `store_key`, 2 `derive_kwp_key`) found two copies, the second outside the arena on the heap (the
+/// `Prk`'s box), while the after-the-fact scan of `sek_lives_only_in_its_arena_slot_and_is_wiped_on_drop` stayed
+/// green (the box is zeroized when the `Prk` drops).
+#[test]
+fn sek_is_not_copied_while_a_derivation_is_in_flight() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let g = genesis("inflight");
+    let (opened, keys) = g.open_keys().unwrap();
+    // the SEK's complement, never the SEK itself
+    let inv: Vec<u8> =
+        with_current_sek(keys.as_ref(), |_, k| k.iter().map(|b| !b).collect()).unwrap();
+    let (start, end) = keys.arena().range();
+    let [slot] = keys.slot_indices()[..] else {
+        panic!("one SEK generation")
+    };
+    let at = start + slot * KEY_LEN;
+
+    type Seen = Vec<(&'static str, Vec<usize>, u64)>;
+    let seen: Rc<RefCell<Seen>> = Rc::default();
+    let record = Rc::clone(&seen);
+    let probe_inv = inv.clone();
+    let previous = derive_probe::set(Some(Box::new(move |site| {
+        let s = scan(&probe_inv, &[]);
+        record
+            .borrow_mut()
+            .push((site, s.hits.into_iter().collect(), s.scanned));
+    })));
+    assert!(previous.is_none(), "HARNESS: no probe was installed");
+
+    // store seal (entry 3) and store opens
+    round_trip(&g, &opened.store);
+    // store open of the AuSK record and its kms-kwp-ctx-v1 unwrap under the SEK (the store file is released first;
+    // `keys` keeps the SEK)
+    drop(opened);
+    let arena = SecretArena::new(rustix::param::page_size(), AUSK_SLOT_LEN).unwrap();
+    let signer =
+        Store::unseal_ausk(g.dir.path(), &g.opts, &[g.pinned()], keys.as_ref(), &arena).unwrap();
+    // kms-kwp-ctx-v1 wrap of the AuSK under the SEK (what `put_ausk` stores)
+    let ctx = ausk_seal_context(Id16(*g.authority.as_bytes()), g.ausk_key_id);
+    with_current_sek(keys.as_ref(), |_, sek| signer.seal(sek, &ctx))
+        .unwrap()
+        .unwrap();
+    drop(derive_probe::set(None));
+
+    let seen = seen.take();
+    for site in ["store_key", "derive_kwp_key"] {
+        assert!(
+            seen.iter().any(|(s, ..)| *s == site),
+            "HARNESS: the probe fired at {site}: {:?}",
+            seen.iter().map(|(s, ..)| *s).collect::<Vec<_>>()
+        );
+    }
+    for (site, hits, scanned) in &seen {
+        let outside: Vec<String> = hits
+            .iter()
+            .filter(|&&h| !(start..end).contains(&h))
+            .map(|h| format!("{h:#x}"))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{site}: SEK copies outside the arena {start:#x}-{end:#x} during the derivation: {outside:?}"
+        );
+        assert_eq!(hits, &vec![at], "{site}: exactly one copy, in the slot");
+        assert!(
+            *scanned > 1 << 20,
+            "HARNESS: {site}: scanned only {scanned} bytes"
+        );
+    }
+    drop((signer, arena, keys, g));
 }
 
 /// The SekSource contract on `SekKeys`: a held generation is lent once, an unknown one is not lent.
