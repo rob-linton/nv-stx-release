@@ -308,8 +308,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
 fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), String> {
     let digest = measure(&cfg.executable)?;
     let uid = provider_uid(&cfg.uid)?;
-    let stream = UnixStream::connect(&cfg.socket)
-        .map_err(|e| format!("{}: connect failed: {}", cfg.socket.display(), e.kind()))?;
+    // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
+    let stream = HostSession::dial(&cfg.socket).map_err(|e| format!("{e:?}"))?;
     let watch = stream
         .try_clone()
         .map_err(|e| format!("socket clone failed: {}", e.kind()))?;

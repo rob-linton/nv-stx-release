@@ -45,7 +45,9 @@ pub struct ProviderExpectation {
     pub admitted_digest: [u8; 32],
     /// The families the host will use; the session accepts the intersection with the provider's offer.
     pub families: Vec<FamilyRef>,
-    /// The provider process's uid, checked on the connected socket when set (`SO_PEERCRED`).
+    /// The provider process's uid, when set checked against the kernel-verified credentials (`SCM_CREDENTIALS`) on
+    /// the provider's `HELLO`. Never `SO_PEERCRED`: under socket activation that names the process that called
+    /// `listen()` (systemd), not the provider that accepted and serves.
     pub peer_uid: Option<u32>,
 }
 
@@ -311,6 +313,70 @@ pub struct HostSession {
     next_stream: u64,
     next_request: u64,
     closed: bool,
+    /// The serving provider's pid from its `HELLO` credentials, when the expectation named an account.
+    peer_pid: Option<u32>,
+}
+
+/// Room for one `SCM_CREDENTIALS` message, the only ancillary data a `HELLO` may carry.
+const CRED_SPACE: usize = rustix::cmsg_space!(ScmCredentials(1));
+
+/// Checks the credentials received with the `HELLO`'s first byte against the expected account: exactly one
+/// `SCM_CREDENTIALS` message, nothing truncated, its uid the expected one and its pid non-zero. Returns the pid.
+fn check_credentials(creds: &[(u32, u32)], truncated: bool, uid: u32) -> Result<u32, String> {
+    // SEAM-16 INV-EXT-80: the provider's account is proved by the kernel-checked credentials of its own HELLO,
+    // never by SO_PEERCRED (the listener's creator under socket activation); anything else is refused
+    if truncated {
+        return Err("the HELLO carried ancillary data beyond one SCM_CREDENTIALS".into());
+    }
+    match creds {
+        [] => Err("the HELLO carried no SCM_CREDENTIALS".into()),
+        [(pid, got)] if *got != uid => Err(format!(
+            "provider runs as uid {got} (pid {pid}), expected {uid}"
+        )),
+        [(0, _)] => Err("the HELLO credentials name pid 0".into()),
+        [(pid, _)] => Ok(*pid),
+        _ => Err("the HELLO carried more than one SCM_CREDENTIALS".into()),
+    }
+}
+
+/// Peeks the first byte of the provider's first frame with its ancillary data, within `within`, and returns the
+/// `(pid, uid)` of each `SCM_CREDENTIALS` message and whether anything was truncated. Nothing is consumed: the frame
+/// is then read as usual. The stream has `SO_PASSCRED` set since before the provider could write, so the kernel
+/// stamped every message with its sender's real credentials (never pid 0 for a sender visible in this namespace).
+fn peek_credentials(
+    stream: &UnixStream,
+    within: Duration,
+) -> Result<(Vec<(u32, u32)>, bool), ChannelError> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
+    stream
+        .set_read_timeout(Some(within.max(Duration::from_millis(1))))
+        .map_err(|e| unavailable(format!("no HELLO: {e}")))?;
+    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); CRED_SPACE];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut byte = [0u8; 1];
+    let got = rustix::net::recvmsg(
+        stream,
+        &mut [io::IoSliceMut::new(&mut byte)],
+        &mut control,
+        RecvFlags::PEEK | RecvFlags::CMSG_CLOEXEC,
+    )
+    .map_err(|e| unavailable(format!("no HELLO: {e}")))?;
+    if got.bytes == 0 {
+        return Err(unavailable("the provider closed before HELLO"));
+    }
+    let truncated = got.flags.contains(ReturnFlags::CTRUNC);
+    let mut creds = Vec::new();
+    let mut other = false;
+    for m in control.drain() {
+        match m {
+            RecvAncillaryMessage::ScmCredentials(c) => {
+                creds.push((c.pid.as_raw_nonzero().get().unsigned_abs(), c.uid.as_raw()));
+            }
+            // any other message (descriptors the provider passed are closed on drop) is refused
+            _ => other = true,
+        }
+    }
+    Ok((creds, truncated || other))
 }
 
 /// Reads from the stream against one absolute deadline. A socket read timeout applies to each `read` call, and a
@@ -382,36 +448,69 @@ impl HostSession {
         timeouts: Timeouts,
     ) -> Result<HostSession, ChannelError> {
         no_admitted_release(expect)?;
-        // SEAM-16 INV-EXT-39: a selected provider that is absent or failed is an explicit error, never a fallback
-        let stream = UnixStream::connect(path).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => {
-                ChannelError::Missing(format!("{}: no provider socket", path.display()))
-            }
-            _ => unavailable(format!("{}: connect failed: {e}", path.display())),
-        })?;
-        Self::handshake(stream, expect, timeouts)
+        Self::handshake(Self::dial(path)?, expect, timeouts)
     }
 
-    /// Runs the handshake on an already connected stream (a test socket pair, or an inherited descriptor).
+    /// Connects to the provider's socket with `SO_PASSCRED` set before `connect`, for a caller that keeps a clone of
+    /// the stream (a liveness watch) and then runs [`HostSession::handshake`] on it.
+    pub fn dial(path: &Path) -> Result<UnixStream, ChannelError> {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let failed = |e: io::Error| unavailable(format!("{}: connect failed: {e}", path.display()));
+        let sock = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(|e| failed(e.into()))?;
+        // SEAM-16 INV-EXT-80: SO_PASSCRED before connect, so the kernel stamps everything the provider sends with its
+        // sender's real credentials from the first byte on, whatever the provider attaches itself
+        rustix::net::sockopt::set_socket_passcred(&sock, true).map_err(|e| failed(e.into()))?;
+        let addr = SocketAddrUnix::new(path).map_err(|e| failed(e.into()))?;
+        // SEAM-16 INV-EXT-39: a selected provider that is absent or failed is an explicit error, never a fallback
+        rustix::net::connect(&sock, &addr).map_err(|e| {
+            let e = io::Error::from(e);
+            match e.kind() {
+                io::ErrorKind::NotFound => {
+                    ChannelError::Missing(format!("{}: no provider socket", path.display()))
+                }
+                _ => failed(e),
+            }
+        })?;
+        Ok(UnixStream::from(sock))
+    }
+
+    /// Runs the handshake on an already connected stream (a test socket pair, or an inherited descriptor). When the
+    /// expectation names an account, the stream must have had `SO_PASSCRED` set before the provider could write
+    /// ([`HostSession::connect`] does this); a stream without it is refused.
     pub fn handshake(
         mut stream: UnixStream,
         expect: &ProviderExpectation,
         timeouts: Timeouts,
     ) -> Result<HostSession, ChannelError> {
         no_admitted_release(expect)?;
+        let mut peer_pid = None;
         if let Some(uid) = expect.peer_uid {
-            let cred = rustix::net::sockopt::socket_peercred(&stream)
-                .map_err(|e| unavailable(format!("peer credentials: {e}")))?;
-            if cred.uid.as_raw() != uid {
-                send_session_error(
-                    &mut stream,
-                    "permission_denied",
-                    "unexpected provider account",
-                );
-                return Err(unavailable(format!(
-                    "provider runs as uid {}, expected {uid}",
-                    cred.uid.as_raw()
-                )));
+            // without SO_PASSCRED from the start a message may carry no credentials, which the kernel reports as pid
+            // 0; such a stream is never read for credentials
+            let passcred = rustix::net::sockopt::socket_passcred(&stream)
+                .map_err(|e| unavailable(format!("SO_PASSCRED: {e}")))?;
+            if !passcred {
+                return Err(unavailable(
+                    "the stream was connected without SO_PASSCRED; the provider's account cannot be checked",
+                ));
+            }
+            let (creds, truncated) = peek_credentials(&stream, timeouts.hello)?;
+            match check_credentials(&creds, truncated, uid) {
+                Ok(pid) => peer_pid = Some(pid),
+                Err(why) => {
+                    send_session_error(
+                        &mut stream,
+                        "permission_denied",
+                        "unexpected provider account",
+                    );
+                    return Err(unavailable(why));
+                }
             }
         }
         let (h, body) =
@@ -462,7 +561,14 @@ impl HostSession {
             next_stream: 1,
             next_request: 1,
             closed: false,
+            peer_pid,
         })
+    }
+
+    /// The serving provider's pid, from the kernel-checked credentials of its `HELLO`; `None` when the expectation
+    /// named no account.
+    pub fn peer_pid(&self) -> Option<u32> {
+        self.peer_pid
     }
 
     /// Checks a `HELLO` against the expectation; returns, per offered family, whether it is accepted.
@@ -887,5 +993,41 @@ mod tests {
         assert_eq!(s, "ok?[31m?red?txt");
         assert_eq!(sanitize(&"x".repeat(1000), 256).chars().count(), 256);
         assert_eq!(sanitize("plain text", 256), "plain text");
+    }
+
+    /// The HELLO's credentials decide the provider's account (SEAM-16 §3.19.5 admission step 1). ALLOW: exactly one
+    /// SCM_CREDENTIALS with the expected uid gives its pid. DENY: none, two, a truncated or foreign control message,
+    /// another uid, pid 0.
+    #[test]
+    fn the_hello_credentials_must_name_the_expected_account() {
+        assert_eq!(check_credentials(&[(4242, 1000)], false, 1000), Ok(4242));
+        let refused = |creds: &[(u32, u32)], truncated: bool| {
+            check_credentials(creds, truncated, 1000).unwrap_err()
+        };
+        assert!(refused(&[], false).contains("no SCM_CREDENTIALS"));
+        assert!(refused(&[(4242, 1000), (4242, 1000)], false).contains("more than one"));
+        assert!(refused(&[(4242, 1000)], true).contains("ancillary"));
+        assert!(refused(&[(4242, 1001)], false).contains("uid 1001"));
+        assert!(refused(&[(0, 1000)], false).contains("pid 0"));
+    }
+
+    /// DENY: a stream connected without SO_PASSCRED is never read for credentials when an account is expected; it is
+    /// refused before any byte is read or written (the ALLOW half, a connected session, is the CT-EXT-87 tests').
+    #[test]
+    fn an_account_check_needs_so_passcred_from_the_start() {
+        let (host, mut provider) = UnixStream::pair().unwrap();
+        let expect = ProviderExpectation {
+            admitted_digest: [7; 32],
+            families: Vec::new(),
+            peer_uid: Some(0),
+        };
+        let e = HostSession::handshake(host, &expect, Timeouts::default()).unwrap_err();
+        assert!(
+            matches!(&e, ChannelError::Unavailable(d) if d.contains("SO_PASSCRED")),
+            "{e:?}"
+        );
+        // nothing was read or written: the provider end sees end of file only
+        let mut b = [0u8; 1];
+        assert_eq!(provider.read(&mut b).unwrap(), 0);
     }
 }
