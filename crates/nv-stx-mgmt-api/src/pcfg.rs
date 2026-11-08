@@ -49,6 +49,8 @@
 //! `exclusiveMinimum`, `exclusiveMaximum`, every `x-nv-stx-*` extension and every unknown keyword. Each is a later
 //! widening of this subset towards SEAM-17 §3.16.3, never a silent acceptance.
 
+pub mod exact;
+
 use serde_json::{Map, Value};
 
 /// The largest packed descriptor (SEAM-17 §3.16.8 "Descriptor (all scopes) size").

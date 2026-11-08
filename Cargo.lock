@@ -2637,6 +2637,7 @@ dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-types",
+ "num-bigint",
  "serde",
  "serde_json",
 ]
