@@ -27,6 +27,9 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
+//!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
+//!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -110,6 +113,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console grants create|revoke …` ([`grant_writes`]).
+    Grants(grant_writes::GrantsCommand),
 }
 
 impl ConsoleCommand {
@@ -210,19 +215,27 @@ pub(crate) fn parse_argv_with(
 ) -> Result<ConsoleRemote, String> {
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
-    let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
+    let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
     let mut if_match = None;
+    // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
+    let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if a == "--fingerprint" {
+            let v = it.next().filter(|v| !v.is_empty());
+            fingerprints.push(*v.ok_or("--fingerprint needs a value")?);
+            continue;
+        }
         let slot = match a {
             "--endpoint" => &mut endpoint,
             "--pin" => &mut pin,
             "--token-file" => &mut token_file,
             "--output" => &mut output_flag,
             "--user-code" => &mut code_flag,
-            "--fingerprint" => &mut fingerprint,
             "--actions" => &mut actions_flag,
+            "--ttl" => &mut ttl,
+            "--out" => &mut out_file,
             "--reason" => &mut reason,
             "--if-match" => &mut if_match,
             "--ca-file" => {
@@ -257,11 +270,25 @@ pub(crate) fn parse_argv_with(
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
+        ["console", "grants", rest @ ..] => {
+            let flags = grant_writes::GrantFlags {
+                fingerprints: std::mem::take(&mut fingerprints),
+                actions: actions_flag.take(),
+                ttl: ttl.take(),
+                out: out_file.take(),
+                reason: reason.take(),
+            };
+            ConsoleCommand::Grants(grant_writes::parse(rest, flags)?)
+        }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
         ["console", "authorizations", "approve", code] => {
-            let fp = fingerprint.ok_or("authorizations approve needs --fingerprint nvfp1:…")?;
+            let fp = match fingerprints.as_slice() {
+                [fp] => *fp,
+                [] => return Err("authorizations approve needs --fingerprint nvfp1:…".to_owned()),
+                _ => return Err("--fingerprint given twice".to_owned()),
+            };
             // the canonical display form, so the console compares like with like
             let fingerprint = NodeFingerprint::parse_display(fp)
                 .map_err(|_| "--fingerprint is not a card fingerprint (nvfp1:…)".to_owned())?
@@ -305,7 +332,10 @@ pub(crate) fn parse_argv_with(
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
     }
     let deny = matches!(command, ConsoleCommand::AuthorizationsDeny { .. });
-    if !approve && (fingerprint.is_some() || actions_flag.is_some()) {
+    if ttl.is_some() || out_file.is_some() {
+        return Err("--ttl and --out belong to `console grants create` only".to_owned());
+    }
+    if !approve && (!fingerprints.is_empty() || actions_flag.is_some()) {
         return Err(
             "--fingerprint and --actions belong to `console authorizations approve` only"
                 .to_owned(),
@@ -505,6 +535,9 @@ pub(crate) fn run(
             Some(Decision::Deny { reason }),
         ),
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::Grants(g) => {
+            return grant_writes::run(c, g, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -592,6 +625,7 @@ pub(crate) fn run(
     }
 }
 
+mod grant_writes;
 mod groups;
 
 #[cfg(test)]
