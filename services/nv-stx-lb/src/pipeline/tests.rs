@@ -7302,6 +7302,80 @@ fn a_cuobject_put_body_is_read_in_windows_and_a_hex_payload_hash_must_match() {
     }
 }
 
+/// RDMA R4 (XO, 8 November 2026): on the vport_rdma rx of about 2.1x the credited bytes in the 64 MiB c8 and 1 GiB
+/// N-RDMA PUT windows, the lb's pull reads each body byte exactly once: a 1 GiB body, and eight 64 MiB bodies pulled
+/// concurrently, each read as contiguous, non-overlapping windows that sum to the body length, every byte landing in
+/// the sink once.
+#[test]
+fn a_cuobject_put_pulls_each_body_byte_once_at_1gib_and_64mib_c8() {
+    // a region of 1 GiB (0x40000000), so the descriptor holds the largest body
+    const TOKEN: &str =
+        "00007f0000001000:40000000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    let region = nv_stx_transport::cuobject::Descriptor::parse(TOKEN.as_bytes()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let check = |rd: &ReadRecorder, buf: &[u8], declared: u64| {
+        let reads = rd.0.lock().unwrap().clone();
+        let mut next = 0u64;
+        for (off, len) in &reads {
+            assert_eq!(*off, next, "contiguous and never re-read");
+            next += u64::from(*len);
+        }
+        assert_eq!(next, declared, "the reads sum to the body length");
+        assert_eq!(buf.len() as u64, declared, "every byte landed once");
+    };
+    async fn pull(
+        rd: &ReadRecorder,
+        region: &nv_stx_transport::cuobject::Descriptor,
+        buf: &mut Vec<u8>,
+        declared: u64,
+    ) -> bool {
+        Pipeline::<super::BoottimeClock>::pull_direct(
+            rd,
+            region,
+            declared,
+            None,
+            None,
+            super::relay::Sink::Buf(buf, usize::MAX),
+        )
+        .await
+        .is_ok()
+    }
+    // 1 GiB, c1
+    let gib = 1u64 << 30;
+    let rd = ReadRecorder(std::sync::Mutex::new(Vec::new()));
+    let mut buf = Vec::new();
+    assert!(rt.block_on(pull(&rd, &region, &mut buf, gib)));
+    check(&rd, &buf, gib);
+    drop(buf);
+    // 64 MiB, c8: eight bodies in flight together
+    let mib64 = 64u64 << 20;
+    let rds: Vec<ReadRecorder> = (0..8)
+        .map(|_| ReadRecorder(std::sync::Mutex::new(Vec::new())))
+        .collect();
+    let mut bufs: Vec<Vec<u8>> = (0..8).map(|_| Vec::new()).collect();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut bufs[..] else {
+        unreachable!()
+    };
+    let got = rt.block_on(async {
+        tokio::join!(
+            pull(&rds[0], &region, b0, mib64),
+            pull(&rds[1], &region, b1, mib64),
+            pull(&rds[2], &region, b2, mib64),
+            pull(&rds[3], &region, b3, mib64),
+            pull(&rds[4], &region, b4, mib64),
+            pull(&rds[5], &region, b5, mib64),
+            pull(&rds[6], &region, b6, mib64),
+            pull(&rds[7], &region, b7, mib64),
+        )
+    });
+    assert_eq!(got, (true, true, true, true, true, true, true, true));
+    for (rd, buf) in rds.iter().zip(&bufs) {
+        check(rd, buf, mib64);
+    }
+}
+
 /// WP RDMA R1, development-only cuObject GET admission (SEAM-07 OD-S3-24/29; XO ruling, 7 November 2026), on the
 /// owner's GET:
 /// - DENY: with no provider, a signed token is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before; with a provider,

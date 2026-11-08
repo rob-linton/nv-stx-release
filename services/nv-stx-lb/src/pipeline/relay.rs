@@ -1123,6 +1123,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut md5 = Md5::new();
         let mut sha = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         let window = u64::try_from(INLINE_WINDOW).map_err(|_| code(err::ERR_INTERNAL))?;
+        // RDMA R4 instrument (XO, 8 November 2026): the request's reads and the bytes they returned, against the body
+        // length, so an on-card window can set the lb's own count beside the SF's vport_rdma counter
+        let span = tracing::debug_span!(
+            "lb.cuobject_pull",
+            f.declared = declared,
+            f.rdma_reads = tracing::field::Empty,
+            f.rdma_bytes = tracing::field::Empty
+        );
+        let (mut reads, mut pulled) = (0u64, 0u64);
         let mut off = 0u64;
         while off < declared {
             let n = u32::try_from(declared.saturating_sub(off).min(window))
@@ -1131,6 +1140,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 tracing::warn!(error = ?e, "a cuObject PUT's RDMA read failed; the PUT is refused");
                 code(err::ERR_TRANSPORT_LOST)
             })?;
+            reads = reads.saturating_add(1);
+            pulled = pulled.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
             if u64::try_from(bytes.len()).ok() != Some(u64::from(n)) {
                 return Err(code(err::ERR_TRANSPORT_LOST));
             }
@@ -1138,6 +1149,15 @@ impl<C: MonotonicClock> Pipeline<C> {
             sha.update(&bytes);
             sink.take(&bytes).await?;
             off = off.saturating_add(u64::from(n));
+        }
+        span.record("f.rdma_reads", reads);
+        span.record("f.rdma_bytes", pulled);
+        if pulled == declared {
+            tracing::debug!(parent: &span, f.declared = declared, f.rdma_reads = reads, f.rdma_bytes = pulled,
+                "a cuObject PUT's body pulled");
+        } else {
+            tracing::warn!(parent: &span, f.declared = declared, f.rdma_reads = reads, f.rdma_bytes = pulled,
+                "a cuObject PUT pulled a byte count other than its body length");
         }
         let md5: [u8; 16] = md5.finalize().into();
         let sha: [u8; 32] = sha
