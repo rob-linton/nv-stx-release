@@ -1314,8 +1314,8 @@ impl SessionExec {
                 let crc32c = get
                     .wire_crc32c(0, view_len)
                     .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(lease.view()));
-                // SEAM-09 :345 ownership handoff (XO ruling 8 Nov): the verified slot becomes the lb's before it is
-                // posted; storage holds no lease of it and cannot write it until the lb grants it again
+                // SEAM-09 INV-TR-05: :345 ownership handoff (XO ruling 8 Nov): the verified slot becomes the lb's
+                // before it is posted; storage holds no lease of it and cannot write it until the lb grants it again
                 let index = lease.hand_off();
                 if nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&slot_ref)
                     .is_none_or(|r| r.slot != index)

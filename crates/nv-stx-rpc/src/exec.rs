@@ -205,12 +205,13 @@ pub const RELAY_SLOT_REF_LEN: usize = 12;
 /// served lengths, in bytes, a `LocalRelay` GET is relayed for. Outside the band the relay loses to the inline path, so
 /// the worker serves inline and says so in `Accepted.served_inline`. #40 (arm64, R-E against main): 1 MiB +8.1 % c32,
 /// +1.5 % c1; 8 MiB +6.0 % c32, +1.2 % c1; 256 KiB neutral; 64 KiB and 64 MiB lose. Lengths between the measured sizes
-/// stay inline.
+/// stay inline. R-E read-into-slot (XO order, 8 November 2026) widens the top to 64 MiB in the same change, on a
+/// no-loss ABAB at 64 MiB and 1 MiB c32 (x86 and arm64, MinIO beside).
 pub const RELAY_BAND: core::ops::RangeInclusive<u64> = RELAY_BAND_MIN..=RELAY_BAND_MAX;
 /// The band's smallest served length: 1 MiB (#40).
 pub const RELAY_BAND_MIN: u64 = 1024 * 1024;
-/// The band's largest served length: 8 MiB (#40).
-pub const RELAY_BAND_MAX: u64 = 8 * 1024 * 1024;
+/// The band's largest served length: 64 MiB (R-E read-into-slot; 8 MiB before it, #40).
+pub const RELAY_BAND_MAX: u64 = 64 * 1024 * 1024;
 
 /// `ReserveCredits.op_class` codes (SEAM-08 0.5).
 pub const KNOWN_OP_CLASSES: core::ops::RangeInclusive<u32> = 1..=3;
