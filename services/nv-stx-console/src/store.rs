@@ -584,6 +584,67 @@ impl ConsoleStore {
             .map(|a| (a.login.clone(), a.generation)))
     }
 
+    /// One administrator change under the store lock (WP-D1-01 T3): `f` reads every administrator and returns the
+    /// record to write with its audit record, or `None` for no change. Both are one durable batch (`fdatasync` before
+    /// return), so a failed audit fails the change, and `f`'s checks (the last `console.admin`, a taken login) see the
+    /// same state the write applies to: two concurrent changes can never both pass a check the second would fail.
+    ///
+    /// # Errors
+    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write or may or may not be durable.
+    pub(crate) fn change_admin<E>(
+        &self,
+        f: impl FnOnce(&[Admin]) -> Result<Option<(Admin, AuditRecord)>, E>,
+    ) -> Result<Option<Admin>, TxnError<E>> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let Some((admin, audit)) = f(&s.admins).map_err(TxnError::Refused)? else {
+            return Ok(None);
+        };
+        if s.broken {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        let audit = Rec::Audit(audit);
+        let (audit_type, audit_payload) = audit
+            .encode()
+            .ok_or(TxnError::Store(StoreError::Unavailable))?;
+        let admin_payload =
+            encode_admin(&admin).map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut bytes = Vec::new();
+        for (i, (flags, record_type, payload)) in [
+            (FLAG_BATCH_START, REC_ADMIN, admin_payload),
+            (FLAG_BATCH_END, audit_type, audit_payload),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = Frame {
+                flags,
+                seq: s.next_seq.saturating_add(i as u64),
+                record_type,
+                payload_version: PAYLOAD_V1,
+                payload,
+            }
+            .encode()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+            bytes.extend_from_slice(&frame);
+        }
+        // a failed write may or may not be durable: the next open's replay decides, and nothing more is appended
+        if s.file
+            .write_all(&bytes)
+            .and_then(|()| s.file.sync_data())
+            .is_err()
+        {
+            s.broken = true;
+            return Err(TxnError::Store(StoreError::OutcomeUnknown));
+        }
+        s.next_seq = s.next_seq.saturating_add(2);
+        apply_admin(&mut s.admins, admin.clone());
+        s.enrollment.apply(audit);
+        Ok(Some(admin))
+    }
+
     /// The active administrator `principal`'s current role (`None`: no such administrator), read at every request so a
     /// role change applies to the next one.
     ///

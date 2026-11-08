@@ -1468,6 +1468,8 @@ pub(crate) async fn end_management(
                 device_authorization: None,
                 node_id: Some(next.node_id.clone()),
                 outcome: format!("credential_generation<={}", next.revoked_credential_floor),
+                target_principal: None,
+                action: None,
             });
             Ok((vec![Rec::Device(next.clone()), audit], (next, true)))
         })
