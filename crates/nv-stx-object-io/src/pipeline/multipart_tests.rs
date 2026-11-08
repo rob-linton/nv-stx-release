@@ -341,12 +341,49 @@ fn part_allow_commits_generation_one_with_its_staged_manifest() {
         record: case.receipts[0].record_id,
     };
     assert!(read::<RecordDirectoryEntry>(&md, &ctx, &rec).is_some());
-    // the part, its page, one directory entry and the marker under the stream's commit; no head or version
-    assert_eq!(rows(&md), before + 4);
+    // the part, its page, one directory entry, its RecordOwner (D37 K2) and the marker under the stream's commit; no
+    // head or version
+    assert_eq!(rows(&md), before + 5);
     let s = md.0.lock().unwrap();
     let m = s.markers.last().unwrap();
     assert_eq!(m.commit_id, vec![0x31; 16]);
     assert_eq!(m.generation, vec![0x21; 16]);
+}
+
+/// D37 K2 ALLOW: a part of [`MAX_INLINE_RECORDS`] records commits every RecordDirectory entry with exactly one
+/// RecordOwner naming its record, the upload's object, the part's generation and the receipt's staging lease, all in
+/// the part's one transaction.
+#[test]
+fn every_part_directory_entry_commits_with_its_owner() {
+    use crate::pipeline::engine::MAX_INLINE_RECORDS;
+    use crate::pipeline::publication::tests::{
+        assert_every_entry_has_its_owner, owners_per_commit,
+    };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let mut case = Case::new(0x21, 0x31, &[5; MAX_INLINE_RECORDS as usize]);
+    for r in &mut case.receipts {
+        r.staging_lease_id = nv_stx_types::id::StagingLeaseId::from_bytes([0x4E; 16]).unwrap();
+    }
+    let commits = md.0.lock().unwrap().applied.len();
+    let staged = case.req(&ctx);
+    let o = block_on(commit_part(
+        &md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: 1,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(o.part_generation, 1);
+    assert_every_entry_has_its_owner(&md, &ctx, &case.put, &case.receipts);
+    // the part's own commit wrote all 16 owners with their entries (SEAM-05 INV-IO-04: at most 16)
+    assert_eq!(owners_per_commit(&md, &ctx)[commits..], [(16, 16)]);
 }
 
 /// SEAM-05 §3.17 Part replacement: a retried part number commits g+1 under its new manifest; another number is g1.
@@ -456,91 +493,6 @@ fn part_deny_number_out_of_range() {
         );
     }
     assert_eq!(md.0.lock().unwrap().begins, begins);
-}
-
-/// D37 K2 DENY: a part whose records have no intent proof, or a proof for another generation or missing a record, is
-/// refused `ERR_INTERNAL` before any transaction: no begin, no part, page or directory row. ALLOW: the same part with
-/// its intents written into the authority commits, its directory entry beside its intent.
-#[test]
-fn part_deny_records_without_their_intents() {
-    use crate::pipeline::publication::tests::intents_for;
-    let ctx = context();
-    let md = Mem::default();
-    seed_bucket(&md, &ctx, Versioning::Unversioned);
-    create(&md, &ctx, KEY).unwrap();
-    let case = Case::new(0x21, 0x31, &[5, 6]);
-    let mut other_gen = case.put.clone();
-    other_gen.generation = InternalGenerationId::from_bytes([0x22; 16]).unwrap();
-    let wrong_gen = intents_for(&Mem::default(), &ctx, &other_gen, &case.receipts, 0x71).unwrap();
-    let one_record =
-        intents_for(&Mem::default(), &ctx, &case.put, &case.receipts[..1], 0x72).unwrap();
-    let dir = |r: nv_stx_types::id::RecordId| RecordDirectoryKey {
-        bucket: bucket_ctx().bucket,
-        key: key(KEY),
-        record: r,
-    };
-    for (name, proof) in [
-        ("none", None),
-        ("another generation", Some(&wrong_gen)),
-        ("a record missing", Some(&one_record)),
-    ] {
-        let begins = md.0.lock().unwrap().begins;
-        let before = rows(&md);
-        let mut staged = case.req(&ctx);
-        staged.intents = proof;
-        let e = block_on(commit_part(
-            &md,
-            &PartCommitRequest {
-                staged: &staged,
-                upload_id: upload_id(),
-                part_number: 1,
-                checksum_alg: 0,
-                checksum: None,
-            },
-        ))
-        .unwrap_err();
-        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
-        assert_eq!(
-            md.0.lock().unwrap().begins,
-            begins,
-            "{name}: no transaction"
-        );
-        assert_eq!(rows(&md), before, "{name}: nothing written");
-        assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
-        assert!(read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, case.manifest, 0)).is_none());
-        for r in &case.receipts {
-            assert!(read::<RecordDirectoryEntry>(&md, &ctx, &dir(r.record_id)).is_none());
-        }
-    }
-
-    let case = Case::new(0x21, 0x31, &[5, 6]);
-    case.intents_in(&md, &ctx);
-    let staged = case.req(&ctx);
-    let o = block_on(commit_part(
-        &md,
-        &PartCommitRequest {
-            staged: &staged,
-            upload_id: upload_id(),
-            part_number: 1,
-            checksum_alg: 0,
-            checksum: None,
-        },
-    ))
-    .unwrap();
-    assert_eq!(o.part_generation, 1);
-    for r in &case.receipts {
-        assert!(read::<RecordDirectoryEntry>(&md, &ctx, &dir(r.record_id)).is_some());
-        assert!(
-            read::<nv_stx_metadata::records::record_directory::RecordOwner>(
-                &md,
-                &ctx,
-                &nv_stx_metadata::authority::RecordOwnerKey {
-                    record: r.record_id
-                },
-            )
-            .is_some()
-        );
-    }
 }
 
 // ---------------------------------------------------------------- CompleteMultipartUpload (S2)

@@ -218,8 +218,8 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
 
 /// A scanned record's directory entry, found through its RecordOwner `0x2B` intent (D37 key layout K-2): the intent
 /// names the object group the grouped `0x22` entry sits in. No intent: no entry was ever written for the record (every
-/// transaction that writes an entry requires its confirmed intent, and nothing deletes an intent while an entry
-/// exists), so `None`, the orphan path. With `lock`, both reads are `get_for_update` (SEAM-05 INV-IO-33).
+/// transaction that writes an entry writes its intent with it, and nothing deletes an intent while an entry exists),
+/// so `None`, the orphan path. With `lock`, both reads are `get_for_update` (SEAM-05 INV-IO-33).
 async fn owned_entry<T: GuardedTxn>(
     txn: &mut T,
     record: RecordId,

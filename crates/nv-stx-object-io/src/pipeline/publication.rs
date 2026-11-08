@@ -50,8 +50,8 @@ use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFact
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey,
-    OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey, RecordDirectoryKey, ScopePurpose,
-    StripeScope, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey, RecordDirectoryKey, RecordOwnerKey,
+    ScopePurpose, StripeScope, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -60,8 +60,8 @@ use nv_stx_metadata::records::publication::{
     ReleaseStateCode, Representation, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
-    ReprTag,
+    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordOwner,
+    RecordRepresentation, ReprTag,
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
 use nv_stx_types::generation::NamespaceEpoch;
@@ -138,9 +138,6 @@ pub struct PublishRequest<'a> {
     /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
     /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
     pub gate: Option<&'a dyn PublishGate>,
-    /// D37 K2: the proof that every record of [`PublishRequest::receipts`] has its committed RecordOwner intent
-    /// ([`super::intent::write_intents`]); required when there are receipts (`ERR_INTERNAL` before any transaction).
-    pub intents: Option<&'a super::intent::IntentsWritten>,
 }
 
 /// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
@@ -239,6 +236,9 @@ pub struct PublicationSet {
     pub page: Option<ManifestPageBody>,
     /// RecordDirectory `0x22`, one per record (none for an inline version).
     pub directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    /// D37 K2: RecordOwner `0x2B`, one per directory entry, written in the same transaction (none for an inline
+    /// version).
+    pub owners: Vec<(RecordOwnerKey, RecordOwner)>,
     /// The marker the commit writes.
     pub marker: PublicationMarker,
 }
@@ -475,37 +475,6 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     Ok(bucket)
 }
 
-/// D37 K2: a candidate with records writes their RecordDirectory entries only with the proof that every record's
-/// RecordOwner intent is committed ([`super::intent`]: no `0x22` entry without its `0x2B` intent). An inline body
-/// writes no entry and needs none.
-///
-/// # Errors
-/// `ERR_INTERNAL` when records have no proof, or one for another object, generation or record set.
-pub(crate) fn require_intents(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
-    if req.receipts.is_empty() {
-        return Ok(());
-    }
-    let covered = req.intents.is_some_and(|w| {
-        w.cover(
-            req.put.bucket,
-            &req.put.key,
-            req.put.generation,
-            req.receipts.iter().map(|r| r.record_id),
-        )
-    });
-    if covered {
-        Ok(())
-    } else {
-        tracing::error!(
-            records = req.receipts.len(),
-            proof = req.intents.is_some(),
-            origin = ORIGIN,
-            "io.publish: records without their committed RecordOwner intents; nothing is written"
-        );
-        Err(refuse(err::ERR_INTERNAL))
-    }
-}
-
 /// Builds the record set of one publication over `current`, the head read for update (pure).
 ///
 /// # Errors
@@ -633,6 +602,10 @@ pub(crate) struct StagedManifest {
     pub(crate) page: ManifestPageBody,
     /// RecordDirectory `0x22`, one per record.
     pub(crate) directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    /// D37 K2: each record's RecordOwner `0x2B` intent, which every transaction that writes `directory` writes with
+    /// it, expected absent: no `0x22` entry ever commits without its `0x2B` (the segment sweep finds the entry through
+    /// it). At most [`MAX_INLINE_RECORDS`] each, as `directory` (SEAM-05 INV-IO-04).
+    pub(crate) owners: Vec<(RecordOwnerKey, RecordOwner)>,
 }
 
 /// Builds the [`StagedManifest`] of `req` (pure). The caller has run [`precheck`] on `req`.
@@ -641,6 +614,23 @@ pub(crate) struct StagedManifest {
 /// `ERR_INTERNAL`: an overflowing length, or a page or locator that cannot be encoded.
 pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest, NvStxError> {
     leaf_manifest(req, req.manifest_id, req.receipts)
+}
+
+/// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
+/// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
+fn owner_row(req: &PublishRequest<'_>, r: &DurabilityReceipt) -> (RecordOwnerKey, RecordOwner) {
+    (
+        RecordOwnerKey {
+            record: r.record_id,
+        },
+        RecordOwner {
+            record_id: r.record_id.as_bytes().to_vec(),
+            bucket_id: req.put.bucket.as_bytes().to_vec(),
+            key: req.put.key.as_bytes().to_vec(),
+            generation: req.put.generation.as_bytes().to_vec(),
+            staging_lease: r.staging_lease_id.as_bytes().to_vec(),
+        },
+    )
 }
 
 /// The one root leaf page of `receipts` under `manifest_id`, covering `[0, their total length)`, and their
@@ -708,10 +698,12 @@ fn leaf_manifest(
             ))
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
+    let owners = receipts.iter().map(|r| owner_row(req, r)).collect();
     Ok(StagedManifest {
         root: manifest_root,
         page,
         directory,
+        owners,
     })
 }
 
@@ -805,6 +797,7 @@ fn assembly_manifest(
         root,
         page,
         directory: Vec::new(),
+        owners: Vec::new(),
     })
 }
 
@@ -881,6 +874,12 @@ async fn stage_chunks<Md: MetadataAuthority>(
                 wrote = txn.put_if_revision(k, v, None);
             }
         }
+        // D37 K2: the chunk's RecordOwner intents commit with its directory entries
+        for (k, v) in &c.manifest.owners {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
         if let (Ok(()), Some(ev)) = (&wrote, staged.take()) {
             // the partition head is locked last (SEAM-03 §3.12, OD-MD-06)
             wrote = txn.emit(ev).await.map(|_| ());
@@ -912,17 +911,18 @@ pub(crate) fn version_rows(
     let generation = f.generation.as_bytes().to_vec();
     let commit_id = f.commit_id.as_bytes().to_vec();
     // SEAM-03 INV-MD-38: B4, an inline version carries its bytes and its whole-object digest, and no manifest
-    let (manifest_root, page, directory, inline_payload) = match body {
+    let (manifest_root, page, directory, owners, inline_payload) = match body {
         VersionBody::Staged(StagedManifest {
             root,
             page,
             directory,
-        }) => (Some(root), Some(page), directory, Vec::new()),
+            owners,
+        }) => (Some(root), Some(page), directory, owners, Vec::new()),
         VersionBody::Inline(bytes) => {
             if f.payload_sha256.len() != 32 || u64::try_from(bytes.len()).ok() != Some(len) {
                 return Err(refuse(err::ERR_INTERNAL));
             }
-            (None, None, Vec::new(), bytes.to_vec())
+            (None, None, Vec::new(), Vec::new(), bytes.to_vec())
         }
     };
     let payload_inline = !inline_payload.is_empty();
@@ -1025,6 +1025,7 @@ pub(crate) fn version_rows(
         },
         page,
         directory,
+        owners,
         marker: PublicationMarker {
             commit_id,
             outcome: MarkerOutcome::Committed as i32,
@@ -1256,6 +1257,11 @@ async fn attempt<T: GuardedTxn + Send>(
     for (k, v) in &set.directory {
         txn.put_if_revision(k, v, None)?;
     }
+    // D37 K2: each entry's RecordOwner intent in the same transaction, expected absent (a present one is a reused
+    // record ID: the publication conflicts and nothing commits)
+    for (k, v) in &set.owners {
+        txn.put_if_revision(k, v, None)?;
+    }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
     // WP-D0-13 task 6: the generation this commit takes the head from, read above (no extra read), for CP-017
     let superseded = current
@@ -1483,7 +1489,6 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
         return Err(refuse(err::ERR_INTERNAL));
     }
     let bucket = precheck(req)?.bucket;
-    require_intents(req)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
     let deadline = req.ctx.deadline();

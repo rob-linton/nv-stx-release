@@ -32,10 +32,9 @@ use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
 // the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
+use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::export::StageSource;
-use nv_stx_object_io::pipeline::intent::{self, IntentArgs, IntentsWritten};
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::reclaim::LiveLeases;
@@ -54,7 +53,7 @@ use super::bed_authority::ExecReads;
 use super::committed_feed::CommittedFeed;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
-use super::put::{IntentRunner, Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
 
@@ -179,32 +178,7 @@ pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) Option<&'a CommittedFeed>,
 );
 
-impl<Md: MetadataAuthority + Sync> IntentRunner for MdPublisher<'_, Md> {
-    fn write_intents_on(
-        &self,
-        rt: &tokio::runtime::Handle,
-        scope: &MetadataScope,
-        args: &IntentArgs,
-    ) -> Result<Option<IntentsWritten>, NvStxError> {
-        rt.block_on(intent::write_intents(self.0, scope, args))
-            .map(Some)
-    }
-}
-
-impl<Md: MetadataAuthority + Sync> Publish for MdPublisher<'_, Md> {
-    async fn write_intents(
-        &self,
-        scope: &MetadataScope,
-        args: &IntentArgs,
-    ) -> Result<Option<IntentsWritten>, NvStxError> {
-        // D37 K2: the records' RecordOwner intents, the proof publication requires
-        intent::write_intents(self.0, scope, args).await.map(Some)
-    }
-
-    fn intent_runner(&self) -> Option<&(dyn IntentRunner + Sync)> {
-        Some(self)
-    }
-
+impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         let fp = self.2.and_then(|f| f.at(&req.put.key));
         if let Some(p @ W6::BeforeCommit) = fp {
@@ -519,105 +493,75 @@ where
     // D36: from every window durable (the first other event in hand) to the lb's permit received
     let mut permit_wait = Some(super::spans::Timer::start());
     let mut next = Some(first);
-    // D37 K2: the records' RecordOwner intents commit on their own thread from `StreamEnd` (every record durable)
-    // while the lb's permit is on its way; the permit joins it before publication (`PutExec::intent_job`). A PUT that
-    // ends earlier joins it at the scope's end, bounded by the request's deadline
-    std::thread::scope(|sc| -> Result<px::Completed, PutFailure> {
-        let mut intents: Option<std::thread::ScopedJoinHandle<'_, _>> = None;
-        loop {
-            let ev = match next.take() {
-                Some(ev) => ev,
-                None => {
-                    let Ok(ev) = io.recv_event() else {
-                        put.session_lost();
-                        return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
-                    };
-                    ev
-                }
-            };
-            match ev.event {
-                Some(Event::WindowPosted(w)) => {
-                    // a window after the body's end: `PutExec::window` refuses it as out of order (the in-line path of
-                    // before D9-4h, kept for that refusal)
-                    if !window_ok(&w) {
-                        put.session_lost();
-                        return Err(failure(
-                            RpcStatus::PayloadInvalid,
-                            dm::DM_MALFORMED_ENCODING,
-                        ));
-                    }
-                    let t = super::spans::Timer::start();
-                    let wrote =
-                        a.rt.block_on(put.window(a.session, &w, &w.window, Instant::now()));
-                    t.end("cp014.write", wrote.is_ok());
-                    wrote?;
-                    if !release_and_regrant(io, w.seq) {
-                        put.session_lost();
-                        return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
-                    }
-                }
-                Some(Event::StreamEnd(e)) => {
-                    put.stream_end(a.session, &e, Instant::now())?;
-                    // an intent_job refusal is left for the publication, which asks again and abandons with it
-                    // (a port with no thread-safe runner writes them in the publication instead)
-                    if intents.is_none()
-                        && let Some(runner) = a.publisher.intent_runner()
-                        && let Ok(Some((scope, args))) = put.intent_job()
-                    {
-                        let rt = a.rt;
-                        intents = Some(sc.spawn(move || {
-                            let t = super::spans::Timer::start();
-                            (t, runner.write_intents_on(rt, &scope, &args))
-                        }));
-                    }
-                }
-                Some(Event::FinalValidationPermit(p)) => {
-                    if let Some(t) = permit_wait.take() {
-                        t.end("exec.permit_wait", true);
-                    }
-                    if let Some(h) = intents.take() {
-                        let r = match h.join() {
-                            Ok((t, r)) => {
-                                t.end("exec.intents", r.is_ok());
-                                r
-                            }
-                            Err(_) => Err(NvStxError::builder(err::ERR_INTERNAL).build()),
-                        };
-                        put.intents_written(r);
-                    }
-                    let audit = px::AuditEvidence {
-                        required: false,
-                        persisted: Vec::new(),
-                    };
-                    let permit_at = Instant::now();
-                    match a.rt.block_on(put.permit_over_reads(
-                        a.session,
-                        a.reads,
-                        a.lb_admission,
-                        &p,
-                        audit,
-                        committed_at_ns(),
-                        a.publisher,
-                        Instant::now(),
-                    )) {
-                        PutAnswer::Completed(c) => {
-                            a.meters.publish.record(body_bytes, permit_at.elapsed());
-                            return Ok(*c);
-                        }
-                        PutAnswer::Refused(r) => return Err(r.into()),
-                        PutAnswer::Ignored => {}
-                    }
-                }
-                _ => {
+    loop {
+        let ev = match next.take() {
+            Some(ev) => ev,
+            None => {
+                let Ok(ev) = io.recv_event() else {
+                    put.session_lost();
+                    return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
+                };
+                ev
+            }
+        };
+        match ev.event {
+            Some(Event::WindowPosted(w)) => {
+                // a window after the body's end: `PutExec::window` refuses it as out of order (the in-line path of
+                // before D9-4h, kept for that refusal)
+                if !window_ok(&w) {
                     put.session_lost();
                     return Err(failure(
-                        RpcStatus::ProtocolViolation,
-                        err::ERR_MALFORMED_MESSAGE,
+                        RpcStatus::PayloadInvalid,
+                        dm::DM_MALFORMED_ENCODING,
                     ));
                 }
+                let t = super::spans::Timer::start();
+                let wrote =
+                    a.rt.block_on(put.window(a.session, &w, &w.window, Instant::now()));
+                t.end("cp014.write", wrote.is_ok());
+                wrote?;
+                if !release_and_regrant(io, w.seq) {
+                    put.session_lost();
+                    return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
+                }
+            }
+            Some(Event::StreamEnd(e)) => put.stream_end(a.session, &e, Instant::now())?,
+            Some(Event::FinalValidationPermit(p)) => {
+                if let Some(t) = permit_wait.take() {
+                    t.end("exec.permit_wait", true);
+                }
+                let audit = px::AuditEvidence {
+                    required: false,
+                    persisted: Vec::new(),
+                };
+                let permit_at = Instant::now();
+                match a.rt.block_on(put.permit_over_reads(
+                    a.session,
+                    a.reads,
+                    a.lb_admission,
+                    &p,
+                    audit,
+                    committed_at_ns(),
+                    a.publisher,
+                    Instant::now(),
+                )) {
+                    PutAnswer::Completed(c) => {
+                        a.meters.publish.record(body_bytes, permit_at.elapsed());
+                        return Ok(*c);
+                    }
+                    PutAnswer::Refused(r) => return Err(r.into()),
+                    PutAnswer::Ignored => {}
+                }
+            }
+            _ => {
+                put.session_lost();
+                return Err(failure(
+                    RpcStatus::ProtocolViolation,
+                    err::ERR_MALFORMED_MESSAGE,
+                ));
             }
         }
-    })
+    }
 }
 
 /// D9-4h: the windows the ingest thread may hold queued behind the one it is writing, about one 4 MiB record (70 of

@@ -69,11 +69,10 @@ fn maintenance(ctx: &RequestContext) -> MetadataScope {
     )
 }
 
-/// Publishes a 5-byte case of generation `g`, its record's RecordOwner intent written into `md` first, as storage does
-/// (D37 K2: the sweep finds the record's directory entry through it).
+/// Publishes a 5-byte case of generation `g` through the real `publish`, which writes its record's RecordOwner intent
+/// in the publication transaction, beside its directory entry (D37 K2: the sweep finds the entry through it).
 fn put(md: &Mem, ctx: &RequestContext, g: u8) -> crate::pipeline::publication::PublishOutcome {
     let case = Case::new(g, g.wrapping_add(0x40), &[5]);
-    case.intents_in(md, ctx);
     block_on(publish(md, &case.req(ctx))).unwrap()
 }
 

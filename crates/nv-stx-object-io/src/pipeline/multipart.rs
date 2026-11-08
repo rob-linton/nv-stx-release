@@ -463,8 +463,6 @@ pub async fn commit_part<Md: MetadataAuthority>(
     // SEAM-05 INV-IO-19: the part is committed only for the verdict matched to this commit and length (G12), with the
     // publication's namespace, security-domain and record checks
     let bucket = precheck(staged)?.bucket;
-    // D37 K2: the part's directory entries are written only over its records' committed intents
-    super::publication::require_intents(staged)?;
     // B4: a part is always written as records (its page is referenced by the assembly); never an inline body
     if staged.inline.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
@@ -480,6 +478,7 @@ pub async fn commit_part<Md: MetadataAuthority>(
         root: _,
         page,
         directory,
+        owners,
     } = staged_manifest(staged)?;
     let upload_key = MultipartUploadKey {
         bucket,
@@ -575,6 +574,10 @@ pub async fn commit_part<Md: MetadataAuthority>(
         // the staged manifest: fresh IDs, so every row is expected absent
         txn.put_if_revision(&page_key, &page, None)?;
         for (k, v) in &directory {
+            txn.put_if_revision(k, v, None)?;
+        }
+        // D37 K2: each entry's RecordOwner intent commits with it, expected absent
+        for (k, v) in &owners {
             txn.put_if_revision(k, v, None)?;
         }
         part_generation = generation;
@@ -1066,6 +1069,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 root,
                 page,
                 directory: Vec::new(),
+                owners: Vec::new(),
             }),
             head_sequence(current.as_ref())?,
         )?;
