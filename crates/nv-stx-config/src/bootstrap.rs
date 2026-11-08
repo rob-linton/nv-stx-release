@@ -64,7 +64,16 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
         "resources",
         &["preset", "state_budget_bytes", "staging_budget_bytes"],
     ),
-    ("development", &["dedicated_card"]),
+    // WP-D3-17 B1: the three `verifier_*` keys name the development verifier (dev trust domain only; all or none)
+    (
+        "development",
+        &[
+            "dedicated_card",
+            "verifier_endpoint",
+            "verifier_member_id",
+            "verifier_member_public_key",
+        ],
+    ),
     ("time", &["servo_owner"]),
     // interim (S1.18, nv-stx-59's ruling Q2): replaced by the system installation record
     ("providers", &["hosted"]),
@@ -167,6 +176,25 @@ impl fmt::Display for PresetRef {
 pub struct Development {
     /// The operator declares the card dedicated to development (required before `development enable`, §3.21).
     pub dedicated_card: bool,
+    /// The development verifier the agent asks for its card's device admission while the node is in `Development`
+    /// (WP-D3-17 B1): `verifier_endpoint`, `verifier_member_id` and `verifier_member_public_key`, all three or none.
+    /// Inert in every other mode; absent, the agent never contacts a verifier.
+    pub verifier: Option<DevVerifier>,
+}
+
+/// `[development] verifier_*` (WP-D3-17 B1): where the development verifier's `verifier.api` listens and the member
+/// key its device decisions must verify under. The values are the ones `nv-stx-verifier serve --run-file` publishes
+/// (`listen`, `member_id`, `member_public_key`). The verifier's TLS identity is checked against the card's own
+/// development root, never against this table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevVerifier {
+    /// `verifier_endpoint`: an `address:port` literal, never unspecified, never port 0.
+    pub endpoint: SocketAddr,
+    /// `verifier_member_id`: the admission-signer member ID (32 lowercase hex digits, not all zero).
+    pub member_id: [u8; 16],
+    /// `verifier_member_public_key`: its ES256 key, an uncompressed SEC 1 P-256 point (130 lowercase hex digits,
+    /// starting `04`).
+    pub member_public_key: [u8; 65],
 }
 
 /// `[time]`.
@@ -334,6 +362,7 @@ impl NodeBootstrap {
                     None => false,
                     Some(v) => boolean(v)?,
                 },
+                verifier: dev_verifier(t)?,
             },
         };
 
@@ -434,6 +463,17 @@ impl NodeBootstrap {
             "development.dedicated_card",
             ConfigValue::Bool(self.development.dedicated_card),
         );
+        if let Some(v) = &self.development.verifier {
+            put("development.verifier_endpoint", s(&v.endpoint.to_string()));
+            put(
+                "development.verifier_member_id",
+                s(&lower_hex(&v.member_id)),
+            );
+            put(
+                "development.verifier_member_public_key",
+                s(&lower_hex(&v.member_public_key)),
+            );
+        }
         put("time.servo_owner", s(&self.time.servo_owner));
         if !self.providers.hosted.is_empty() {
             put(
@@ -471,6 +511,102 @@ fn hosted((v, path): (&Value, String)) -> Result<Vec<String>, BootstrapError> {
         out.push(s.clone());
     }
     Ok(out)
+}
+
+/// `[development] verifier_*`: all three keys or none (WP-D3-17 B1).
+fn dev_verifier(t: &Table) -> Result<Option<DevVerifier>, BootstrapError> {
+    let endpoint = opt(t, "development", "verifier_endpoint")?;
+    let member_id = opt(t, "development", "verifier_member_id")?;
+    let member_key = opt(t, "development", "verifier_member_public_key")?;
+    match (endpoint, member_id, member_key) {
+        (None, None, None) => Ok(None),
+        (Some(e), Some(i), Some(k)) => Ok(Some(DevVerifier {
+            endpoint: verifier_endpoint(e)?,
+            member_id: fixed_hex::<16>(i, "must be 32 lowercase hex digits, not all zero")?,
+            member_public_key: {
+                let (_, path) = k.clone();
+                let point = fixed_hex::<65>(
+                    k,
+                    "must be an uncompressed P-256 point: 130 lowercase hex digits starting 04",
+                )?;
+                if point[0] != 0x04 {
+                    return Err(invalid(
+                        &path,
+                        "must be an uncompressed P-256 point: 130 lowercase hex digits starting 04",
+                    ));
+                }
+                point
+            },
+        })),
+        // a partial verifier is refused, never half-configured: the first present key names the refusal
+        (e, i, k) => {
+            let path = e
+                .or(i)
+                .or(k)
+                .map_or_else(|| "development".to_owned(), |(_, p)| p);
+            Err(invalid(
+                &path,
+                "needs verifier_endpoint, verifier_member_id and verifier_member_public_key together",
+            ))
+        }
+    }
+}
+
+/// `development.verifier_endpoint`: an `address:port` literal, never unspecified, never port 0.
+fn verifier_endpoint(v: (&Value, String)) -> Result<SocketAddr, BootstrapError> {
+    let (s, path) = string(v)?;
+    // a literal only: a host name is never resolved, so the agent dials exactly what the operator wrote
+    let a: SocketAddr = s
+        .parse()
+        .map_err(|_| invalid(&path, "must be an address:port literal"))?;
+    // SEAM-12 INV-NET-01: an explicit configured address, never a wildcard
+    if a.ip().is_unspecified() {
+        return Err(invalid(&path, "must not name a wildcard address"));
+    }
+    if a.port() == 0 {
+        return Err(invalid(&path, "must name a port other than 0"));
+    }
+    Ok(a)
+}
+
+/// Exactly `N` bytes as `2 N` lowercase hex digits, not all zero.
+fn fixed_hex<const N: usize>(
+    v: (&Value, String),
+    reason: &'static str,
+) -> Result<[u8; N], BootstrapError> {
+    let (s, path) = string(v)?;
+    // lowercase only, so a value has one spelling
+    if s.len() != N.saturating_mul(2)
+        || !s
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(invalid(&path, reason));
+    }
+    let mut out = [0u8; N];
+    for (i, o) in out.iter_mut().enumerate() {
+        let at = i.saturating_mul(2);
+        *o = s
+            .get(at..at.saturating_add(2))
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .ok_or_else(|| invalid(&path, reason))?;
+    }
+    if out.iter().all(|x| *x == 0) {
+        return Err(invalid(&path, reason));
+    }
+    Ok(out)
+}
+
+/// Lowercase hex, the form `fixed_hex` reads.
+fn lower_hex(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    b.iter().fold(
+        String::with_capacity(b.len().saturating_mul(2)),
+        |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        },
+    )
 }
 
 /// 1-based (line, column) of a byte offset; an offset past the text or inside a character clamps to the end.

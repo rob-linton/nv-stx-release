@@ -330,6 +330,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             topology_tags,
             resources,
             providers,
+            dev_verifier,
         },
         platform,
     ) = match preflight(&a) {
@@ -657,6 +658,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // S1.6 S6-R27: agent.admin.local's trust reprovision replaces the same store's policy
     let admin_packages = claim_host.packages.clone();
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
+    // WP-D3-17 B1: the card's development device decision, only when node.toml names a development verifier; the task
+    // contacts it only while the node is in Development with a usable root, and wakes on nothing else
+    let _device_admission = start_device_admission(dev_verifier, devmode.clone(), &node, now);
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
     // change, which is the safe side (the socket's directory must be closed to group writes; a bed's umask may not be)
@@ -712,6 +716,46 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             }
         }
     }
+}
+
+/// The device admission's runner (WP-D3-17 B1), when node.toml names a development verifier and the development
+/// state machine is open. `now` is the start's wall clock in seconds. A card whose `MK` certificate or floors cannot be
+/// read gets none (logged): it then holds no decision, the safe side.
+fn start_device_admission(
+    verifier: Option<nv_stx_config::bootstrap::DevVerifier>,
+    devmode: Option<std::sync::Arc<crate::devmode::DevMode>>,
+    node: &mgmt::identity::NodeIdentity,
+    now: u64,
+) -> Option<std::sync::Arc<crate::device_admission::DeviceAdmission>> {
+    let (verifier, dev) = (verifier?, devmode?);
+    let mk_certificate = node.certified.cert.get(1).cloned();
+    let key_epoch = nv_stx_identity::floors::FloorStore::load(&node.floors)
+        .ok()
+        .map(|f| f.key_epoch.get());
+    let (Some(mk_certificate), Some(key_epoch)) = (mk_certificate, key_epoch) else {
+        tracing::warn!(
+            "device admission: the MK certificate or the identity floors are unavailable; no device decision is \
+             requested"
+        );
+        return None;
+    };
+    tracing::info!(
+        f.verifier_endpoint = %verifier.endpoint,
+        "device admission: a development verifier is configured; it is asked only in development mode"
+    );
+    let admission = std::sync::Arc::new(crate::device_admission::DeviceAdmission::new(
+        dev,
+        crate::device_admission::Card {
+            node: node.node_id,
+            key_epoch,
+            mk_certificate,
+            keys: node.keys.clone(),
+        },
+        verifier,
+        crate::device_admission::agent_clock(now.saturating_mul(1000)),
+    ));
+    tokio::spawn(std::sync::Arc::clone(&admission).run());
+    Some(admission)
 }
 
 /// A stop event (or the end of the signal stream) ends the service.
@@ -784,6 +828,7 @@ pub(crate) fn preflight(
     // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
     let (_node, platform) = facts::admit(&bom, &snapshot)?;
     let dedicated_card = loaded.config.development.dedicated_card;
+    let dev_verifier = loaded.config.development.verifier;
     let m = loaded.config.management;
     Ok((
         Binds {
@@ -794,6 +839,7 @@ pub(crate) fn preflight(
             topology_tags: loaded.config.topology,
             resources: loaded.config.resources,
             providers: loaded.config.providers,
+            dev_verifier,
         },
         platform,
     ))
@@ -815,6 +861,8 @@ pub(crate) struct Binds {
     pub(crate) resources: nv_stx_config::bootstrap::Resources,
     /// node.toml's interim `[providers]` (S1.18 slice 1): which provider processes the agent supervises.
     pub(crate) providers: nv_stx_config::bootstrap::Providers,
+    /// node.toml's `[development] verifier_*` (WP-D3-17 B1): the development verifier, if configured.
+    pub(crate) dev_verifier: Option<nv_stx_config::bootstrap::DevVerifier>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

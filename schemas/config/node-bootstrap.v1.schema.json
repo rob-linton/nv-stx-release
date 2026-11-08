@@ -57,8 +57,17 @@
     "development": {
       "type": "object",
       "additionalProperties": false,
+      "description": "verifier_* (WP-D3-17 B1): the development verifier the agent asks for its card's device admission while the node is in Development, all three keys or none; inert in every other mode. The values are the ones nv-stx-verifier serve --run-file publishes (listen, member_id, member_public_key). The parser also refuses an unspecified address and port 0.",
       "properties": {
-        "dedicated_card": { "type": "boolean", "default": false }
+        "dedicated_card": { "type": "boolean", "default": false },
+        "verifier_endpoint": { "type": "string", "description": "address:port literal of the development verifier's verifier.api" },
+        "verifier_member_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "verifier_member_public_key": { "type": "string", "pattern": "^04[0-9a-f]{128}$" }
+      },
+      "dependentRequired": {
+        "verifier_endpoint": ["verifier_member_id", "verifier_member_public_key"],
+        "verifier_member_id": ["verifier_endpoint", "verifier_member_public_key"],
+        "verifier_member_public_key": ["verifier_endpoint", "verifier_member_id"]
       }
     },
     "time": {

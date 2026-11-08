@@ -309,6 +309,9 @@ pub(crate) struct DevMode {
     /// it is created or reloaded, held in memory only (a restart in `Development` issues a new one), dropped with the
     /// root. Taken after `root` when both are held.
     agent: Mutex<Option<Arc<AgentIdentity>>>,
+    /// Bumped whenever the root slot changes (held, faulted, destroyed), so a holder of something bound to the root
+    /// (the device admission, WP-D3-17 B1) wakes without a timer.
+    root_changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -377,6 +380,7 @@ impl DevMode {
             dev_identity,
             root: Mutex::new(RootSlot::Absent),
             agent: Mutex::new(None),
+            root_changes: tokio::sync::watch::channel(0).0,
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -427,6 +431,18 @@ impl DevMode {
         let identity = self.issue_agent_identity(&root, how);
         *self.root_slot() = RootSlot::Ready(Arc::new(root));
         *self.agent_slot() = identity;
+        self.root_changed();
+    }
+
+    /// Wakes every [`DevMode::root_changes`] subscriber; sent with or without one.
+    fn root_changed(&self) {
+        self.root_changes.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// A receiver that changes whenever the development root is held, faulted or destroyed. The mode itself is read
+    /// through [`DevMode::dev_root`], never from the value.
+    pub(crate) fn root_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.root_changes.subscribe()
     }
 
     fn agent_slot(&self) -> MutexGuard<'_, Option<Arc<AgentIdentity>>> {
@@ -479,6 +495,7 @@ impl DevMode {
         );
         *self.root_slot() = RootSlot::Faulted(fault);
         *self.agent_slot() = None;
+        self.root_changed();
     }
 
     /// An agent starting in `Development` reloads the root of the current entry from its store.
@@ -543,6 +560,7 @@ impl DevMode {
         *self.root_slot() = RootSlot::Absent;
         // the agent identity goes with the root that issued it
         *self.agent_slot() = None;
+        self.root_changed();
         match DevRoot::destroy(&self.dev_identity) {
             Ok(removed) => {
                 tracing::info!(

@@ -194,6 +194,136 @@ fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
     assert!(!e.to_string().contains("cp-099"), "{e}");
 }
 
+const MEMBER_ID: &str = "0123456789abcdef0123456789abcdef";
+
+fn member_key() -> String {
+    format!("04{}", "ab".repeat(64))
+}
+
+/// `[development]` with the three verifier keys, each replaceable.
+fn verifier(endpoint: Option<&str>, id: Option<&str>, key: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    if let Some(e) = endpoint {
+        lines.push(format!("verifier_endpoint = \"{e}\""));
+    }
+    if let Some(i) = id {
+        lines.push(format!("verifier_member_id = \"{i}\""));
+    }
+    if let Some(k) = key {
+        lines.push(format!("verifier_member_public_key = \"{k}\""));
+    }
+    with("development", &lines.join("\n"))
+}
+
+/// WP-D3-17 B1: `[development] verifier_*`. ALLOW: all three keys parse to the typed endpoint, member ID and point and
+/// reach the L3 layer; absent keys configure no verifier. DENY: a partial set (each key alone and each pair), a host
+/// name, a wildcard, port 0, a member ID or key of the wrong length, uppercase or non-hex digits, an all-zero ID and a
+/// point that is not uncompressed are each refused with the key's path.
+#[test]
+fn ct_dep_33_the_development_verifier_is_three_keys_or_none() {
+    let key = member_key();
+    let b = NodeBootstrap::parse(&verifier(
+        Some("10.9.1.9:7470"),
+        Some(MEMBER_ID),
+        Some(&key),
+    ))
+    .unwrap();
+    let v = b.development.verifier.as_ref().unwrap();
+    assert_eq!(v.endpoint, "10.9.1.9:7470".parse::<SocketAddr>().unwrap());
+    assert_eq!(v.member_id[0], 0x01);
+    assert_eq!(v.member_id[15], 0xef);
+    assert_eq!(v.member_public_key[0], 0x04);
+    assert!(v.member_public_key[1..].iter().all(|b| *b == 0xab));
+    let values = b.layer_values();
+    let get = |k: &str| values.get(&nv_stx_config::layering::KeyPath::new(k).unwrap());
+    assert_eq!(
+        get("development.verifier_member_public_key"),
+        Some(&nv_stx_config::layering::ConfigValue::String(key.clone()))
+    );
+    assert_eq!(
+        get("development.verifier_member_id"),
+        Some(&nv_stx_config::layering::ConfigValue::String(
+            MEMBER_ID.to_owned()
+        ))
+    );
+    assert!(get("development.verifier_endpoint").is_some());
+    // absent: no verifier, no layer value
+    let none = NodeBootstrap::parse(&with("development", "dedicated_card = true")).unwrap();
+    assert_eq!(none.development.verifier, None);
+    assert!(
+        !none
+            .layer_values()
+            .keys()
+            .any(|k| k.to_string().starts_with("development.verifier"))
+    );
+    // DENY: partial sets
+    for (text, path) in [
+        (
+            verifier(Some("10.9.1.9:7470"), None, None),
+            "development.verifier_endpoint",
+        ),
+        (
+            verifier(None, Some(MEMBER_ID), None),
+            "development.verifier_member_id",
+        ),
+        (
+            verifier(None, None, Some(&key)),
+            "development.verifier_member_public_key",
+        ),
+        (
+            verifier(Some("10.9.1.9:7470"), Some(MEMBER_ID), None),
+            "development.verifier_endpoint",
+        ),
+        (
+            verifier(None, Some(MEMBER_ID), Some(&key)),
+            "development.verifier_member_id",
+        ),
+    ] {
+        assert_eq!(invalid(&text), path, "{text}");
+    }
+    // DENY: endpoints
+    for bad in [
+        "verifier.example:7470",
+        "0.0.0.0:7470",
+        "[::]:7470",
+        "10.9.1.9:0",
+        "10.9.1.9",
+    ] {
+        assert_eq!(
+            invalid(&verifier(Some(bad), Some(MEMBER_ID), Some(&key))),
+            "development.verifier_endpoint",
+            "{bad}"
+        );
+    }
+    // DENY: member IDs
+    let upper = MEMBER_ID.to_uppercase();
+    let zero = "0".repeat(32);
+    for bad in [
+        &MEMBER_ID[..30],
+        "0123456789abcdef0123456789abcdeg",
+        &upper,
+        &zero,
+    ] {
+        assert_eq!(
+            invalid(&verifier(Some("10.9.1.9:7470"), Some(bad), Some(&key))),
+            "development.verifier_member_id",
+            "{bad}"
+        );
+    }
+    // DENY: member keys (compressed, short, long, uppercase)
+    let compressed = format!("02{}", "ab".repeat(64));
+    let short = format!("04{}", "ab".repeat(32));
+    let long = format!("{key}00");
+    let upper_key = key.to_uppercase();
+    for bad in [&compressed, &short, &long, &upper_key] {
+        assert_eq!(
+            invalid(&verifier(Some("10.9.1.9:7470"), Some(MEMBER_ID), Some(bad))),
+            "development.verifier_member_public_key",
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn ct_dep_33_mode_and_epoch_are_never_keys() {
     // SEAM-19 INV-DEP-14: no configuration key can set the mode or the epoch

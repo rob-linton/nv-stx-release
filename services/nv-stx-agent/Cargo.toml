@@ -95,6 +95,10 @@ nv-stx-cp-023-admin = { workspace = true }
 # Tests only: the helper's core-update tests build their core .deb inputs with the producer's `deb` writer, as
 # nv-stx-package's core_deb tests do. Never a normal dependency
 nv-stx-build = { workspace = true }
+# Tests only (WP-D3-17 B1): the device admission's in-process verifier double signs its decisions with the decision
+# codec's test signer `sign_decision` (`bed-files`, SEAM-13 INV-ID-02: no product build signs a decision outside
+# `AdmissionSigner`). The agent's normal edge stays feature-free, so no agent artifact links it
+nv-stx-identity = { workspace = true, features = ["bed-files"] }
 
 [lints]
 workspace = true

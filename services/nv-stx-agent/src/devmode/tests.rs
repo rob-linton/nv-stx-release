@@ -158,6 +158,12 @@ pub(crate) fn dev_identity(dir: &Path) -> PathBuf {
 
 /// The card under `dir` (`journal/`, `keys/`): activated with its first floors at the first call, reopened after.
 pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
+    dev_card_at(dir, dedicated_card, 1_793_491_200_000)
+}
+
+/// [`dev_card`] whose state machine starts its clock at `wall_origin_ms` (the root's validity starts there), for
+/// tests whose TLS peers check that root's certificates at the system clock.
+pub(crate) fn dev_card_at(dir: &Path, dedicated_card: bool, wall_origin_ms: u64) -> DevCard {
     fs::create_dir_all(dir).unwrap();
     let keys_dir = dir.join("keys");
     let fresh = !keys_dir.exists();
@@ -185,7 +191,7 @@ pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
             dynj,
             NODE,
             dedicated_card,
-            1_793_491_200_000,
+            wall_origin_ms,
             dev_identity(dir),
         )
         .unwrap(),
