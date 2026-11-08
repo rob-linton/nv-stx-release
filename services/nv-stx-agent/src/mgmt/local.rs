@@ -130,6 +130,9 @@ pub(crate) struct ClaimHost {
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
     pub(crate) console: Option<Arc<super::console::ConsoleHost>>,
+    /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
+    /// attached, and the route answers 503.
+    pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -244,6 +247,7 @@ impl ClaimHost {
                 provider: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
+                broker: None,
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
@@ -344,6 +348,15 @@ impl ClaimHost {
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The host with its CP-019 broker client (S4.2 c, `POST /v1/search`).
+    pub(crate) fn with_broker(
+        mut self,
+        broker: Option<Arc<dyn super::search::BrokerClient>>,
+    ) -> Self {
+        self.broker = broker;
+        self
     }
 
     /// The host with its development-mode state machine (S1.8 task 2).

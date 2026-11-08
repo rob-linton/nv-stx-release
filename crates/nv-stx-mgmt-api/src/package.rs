@@ -259,6 +259,22 @@ impl UploadClient<'_> {
             ],
         )
     }
+
+    /// The head of `POST /v1/search` with a JSON body of `len` bytes (S4.2 c); the body follows it.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn search_head(&self, len: usize) -> Result<String, RequestError> {
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::search::SEARCH_PATH,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
 }
 
 /// `UPLOADS_PATH/{upload_id}`, for the canonical SEAM-02 text of a `PackageUploadId` only (nothing else reaches a

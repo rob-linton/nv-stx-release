@@ -654,9 +654,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 29 = S5c's GET /v1/system/config beside S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's
-    // topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 29, "the routes this host serves: {ops:?}");
+    // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
+    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 30, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -3369,4 +3369,180 @@ fn ct_err_13_the_audit_read_is_503_after_an_unknown_outcome_until_a_restart() {
         created, 4,
         "the claim's session, the first login, the landed login and this one: {body}"
     );
+}
+
+/// `POST /v1/search` as `bearer` with `body`.
+fn search_request(bearer: Option<&str>, body: &str) -> Vec<u8> {
+    let auth = bearer.map_or_else(String::new, |t| format!("authorization: Bearer {t}\r\n"));
+    format!(
+        "POST {} HTTP/1.1\r\nhost: node\r\n{auth}content-length: {}\r\n\r\n{body}",
+        nv_stx_mgmt_api::search::SEARCH_PATH,
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn search_body() -> String {
+    let t = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16])
+        .unwrap()
+        .to_text();
+    format!(
+        r#"{{"tenant_id":"{t}","namespace_id":"{n}","bucket":"photos","key_prefix":"a/","page_size":2}}"#
+    )
+}
+
+/// A host whose broker double records each request and answers `answer`.
+fn search_host(
+    dir: &std::path::Path,
+    answer: nv_stx_metadata::broker::BrokerAnswer,
+) -> (
+    Arc<ClaimHost>,
+    Arc<Mutex<Vec<nv_stx_metadata::broker::BrokerRequest>>>,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let broker = crate::mgmt::search::fn_broker(move |b| {
+        log.lock()
+            .unwrap()
+            .push(nv_stx_metadata::broker::decode_request(b).unwrap());
+        Ok(nv_stx_metadata::broker::encode_answer(&answer).unwrap())
+    });
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(dir, *node(61).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(61), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_broker(Some(broker)),
+    );
+    (h, seen)
+}
+
+#[test]
+fn search_forwards_the_session_principal_and_renders_the_page() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchHit, SearchPage};
+    let d = tmp("search-allow");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            hits: vec![SearchHit {
+                key: b"a/1".to_vec(),
+                logical_length: 4000,
+                etag: b"\"e1\"".to_vec(),
+                last_modified_ms: 1_762_000_000_123,
+            }],
+            next: Some(vec![0xab, 0x01]),
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (_, _, me) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {token}"))),
+    );
+    // ALLOW: an unrestricted session; its principal, never a body field, goes to the broker
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"hits":[{"key":"a/1","size_bytes":"4000","etag":"\"e1\"","last_modified_ms":1762000000123}],"next_cursor":"ab01"}"#
+    );
+    let seen = seen.lock().unwrap();
+    let [r] = seen.as_slice() else {
+        panic!("one broker call: {seen:?}")
+    };
+    assert_eq!(
+        r.principal.to_text(),
+        json(&me)["principal_id"].as_str().unwrap()
+    );
+    assert_eq!(r.scope.namespace.as_bytes(), &[0x22; 16]);
+    let BrokerOp::Search(s) = &r.op;
+    assert_eq!(
+        (s.key_prefix.as_slice(), s.page_size.get()),
+        (b"a/".as_slice(), 2)
+    );
+    assert_eq!(s.bucket.as_str(), "photos");
+}
+
+#[test]
+fn search_refuses_before_the_broker_and_passes_its_concealed_404_through() {
+    use nv_stx_metadata::broker::BrokerAnswer;
+    let d = tmp("search-deny");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    // DENY: no session 401; the restricted claim session 403; a malformed body 400; none reaches the broker
+    let (status, _, _) = ask(&h, &search_request(None, &search_body()));
+    assert_eq!(status, 401);
+    let (status, _, body) = ask(&h, &search_request(Some(&restricted), &search_body()));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    for bad in [
+        search_body().replace(r#""page_size":2"#, r#""page_size":0"#),
+        search_body().replace(r#""page_size":2"#, r#""page_size":1001"#),
+        search_body().replace(r#""page_size":2"#, r#""cursor":"ABC""#),
+        search_body().replace(r#""bucket":"photos""#, r#""bucket":"Not_A_Bucket""#),
+        search_body().replace('{', r#"{"principal":"x","#),
+        r#"{"bucket":"photos"}"#.to_owned(),
+    ] {
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &bad));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no broker call before the checks"
+    );
+    // the broker's concealed refusal is the same 404 an unknown route gets
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    let (unknown, _, unknown_body) = ask(
+        &h,
+        &with_auth("GET", "/v1/no-such-route", Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!((status, unknown), (404, 404), "{body}");
+    let strip = |b: &str| {
+        let mut v = json(b);
+        v.as_object_mut().unwrap().remove("request_id");
+        v.as_object_mut().unwrap().remove("instance");
+        v
+    };
+    assert_eq!(strip(&body), strip(&unknown_body));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn search_without_a_reachable_broker_is_503() {
+    let d = tmp("search-none");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(62).as_bytes()).unwrap(),
+    ));
+    let bare = ClaimHost::open(j, node(62), 1_762_400_000_000).unwrap().0;
+    // no broker attached
+    let h = Arc::new(bare);
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+    // a broker socket nobody serves
+    let d2 = tmp("search-gone");
+    let (h2, _) = search_host(
+        &d2.0,
+        nv_stx_metadata::broker::BrokerAnswer::Refused(nv_stx_errors::err::ERR_INTERNAL),
+    );
+    let h2 = Arc::new(Arc::try_unwrap(h2).ok().unwrap().with_broker(Some(Arc::new(
+        crate::mgmt::search::UnixBrokerClient::under(&d2.0),
+    ))));
+    claim(&h2, "admin");
+    let token = login(&h2, "admin");
+    let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
 }

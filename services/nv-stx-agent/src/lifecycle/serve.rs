@@ -630,7 +630,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the listener runs until the service returns; the runtime's shutdown drops it and every connection
     // one host for both sockets: the claim's account and sessions are the ones login, me and logout see
-    let claim_host = std::sync::Arc::new(claim_host);
+    // S4.2 c: POST /v1/search reaches the CP-019 broker at <runtime_dir>/mdbroker/broker.sock (SEAM-12 0x0026); a
+    // storage that does not serve it answers 503 per request, never at start
+    let claim_host = std::sync::Arc::new(claim_host.with_broker(Some(std::sync::Arc::new(
+        mgmt::search::UnixBrokerClient::under(&runtime_dir),
+    ))));
     let _server = tokio::spawn(mgmt::listener::serve(
         listeners,
         std::sync::Arc::clone(&tls),
