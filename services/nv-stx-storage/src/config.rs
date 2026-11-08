@@ -84,6 +84,10 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
+    /// WP-D1-07 task 3, interim: the buckets bound to the gate (S3 bucket names). Absent: every bucket. Listed: only
+    /// these run `put.admit` and get `object.committed`; every other bucket takes the empty plan (INV-EXT-38).
+    #[serde(default)]
+    buckets: Option<Vec<String>>,
 }
 
 /// The key path of the development gate's table.
@@ -129,6 +133,19 @@ fn dev_gate(
         release_digest,
         provider_uid: v.provider_uid,
     }))
+}
+
+/// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.
+#[cfg(feature = "dev-gate")]
+fn dev_gate_buckets(
+    v: Option<&DevGateValues>,
+) -> Result<Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>, StorageConfigError> {
+    let Some(names) = v.and_then(|v| v.buckets.as_deref()) else {
+        return Ok(None);
+    };
+    crate::exec::gate_buckets::GateBuckets::parse(names)
+        .map(|g| Some(std::sync::Arc::new(g)))
+        .map_err(|rule| field(DEV_GATE_KEY, rule))
 }
 
 /// The key path of the per-namespace whole-object GET digest switch.
@@ -308,6 +325,9 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the development gate; `None` binds every bucket.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_buckets: Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -670,6 +690,8 @@ fn parse_inner(
         inline_max,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         generation: eff.generation,
     })
 }

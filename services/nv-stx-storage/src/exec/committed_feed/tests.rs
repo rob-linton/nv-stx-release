@@ -291,3 +291,66 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
 fn hex_str(b: &[u8]) -> String {
     String::from_utf8(hex(b)).unwrap()
 }
+
+/// WP-D1-07 task 3, interim (CT-EXT-43 functional half, the delivery side): with a bucket list, an unlisted bucket's
+/// event is consumed with no provider call and no span (the empty plan, INV-EXT-38); a listed bucket's is delivered and
+/// recorded as before.
+#[test]
+fn only_a_listed_bucket_s_events_reach_the_provider() {
+    let mount = std::env::temp_dir().join(format!("nvstx-feed-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount);
+    let file = crate::pools::spool::spool_dir(&mount).join(spans::SPAN_FILE);
+    let (mem, c) = (Mem::default(), ctx());
+    // the double holds no bucket record, so the event names its bucket by the ID in hex (a valid bucket name)
+    let name = hex_str(bucket().as_bytes());
+    for (order, k) in [(1, b"k1"), (2, b"k2")] {
+        emitted(
+            &mem,
+            P,
+            order,
+            EventClass::ObjectCommitted,
+            committed(k, 0x40 + u8::try_from(order).unwrap(), 1)
+                .encode()
+                .unwrap(),
+        );
+    }
+    let sink = Arc::new(ExecSpans::default());
+    sink.attach(&mount);
+    let feed_for = |names: &[&str]| {
+        let port = Arc::new(Script {
+            package: Some([0xd7; 32]),
+            ..Script::default()
+        });
+        let only = GateBuckets::parse(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())
+            .unwrap();
+        let f = CommittedFeed::new(Box::new(Port(port.clone())), sink.clone())
+            .with_buckets(Some(Arc::new(only)));
+        (f, port)
+    };
+    // unlisted: k1 is consumed, the provider is never called, nothing is written
+    let (f, port) = feed_for(&["other-bucket"]);
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 2);
+    assert!(port.seen.lock().unwrap().is_empty());
+    assert_eq!(acked(&mem, &c), 2);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .is_empty()
+    );
+    // listed: the next event reaches the provider, with its span
+    emitted(
+        &mem,
+        P,
+        3,
+        EventClass::ObjectCommitted,
+        committed(b"k3", 0x43, 1).encode().unwrap(),
+    );
+    let (f, port) = feed_for(&[name.as_str()]);
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
+    assert_eq!(keys(&port), vec![b"k3".to_vec()]);
+    assert_eq!(port.seen.lock().unwrap()[0].bucket, name.as_bytes());
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+    let _ = std::fs::remove_dir_all(&mount);
+}

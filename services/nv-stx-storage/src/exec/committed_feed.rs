@@ -46,6 +46,7 @@ use nv_stx_types::id::{
 };
 
 use super::entropy::OsEntropy;
+use super::gate_buckets::GateBuckets;
 use super::spans::{self, ExecSpans};
 
 /// How often the feed thread looks for queued partitions.
@@ -123,6 +124,8 @@ pub(crate) struct CommittedFeed {
     spaces: Mutex<HashMap<NsKey, Space>>,
     /// The storage span spool, shared with the exec host: one `ext.hook` root line per delivery (WP-D1-07 task 6).
     spans: Arc<ExecSpans>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the observer; `None` binds every bucket.
+    only: Option<Arc<GateBuckets>>,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -137,13 +140,25 @@ impl CommittedFeed {
             deliver,
             spaces: Mutex::new(HashMap::new()),
             spans,
+            only: None,
         }
+    }
+
+    /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
+    /// provider call and no span (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is gone
+    /// (its name is then unknown). `None` delivers every bucket's events.
+    pub(crate) fn with_buckets(mut self, only: Option<Arc<GateBuckets>>) -> Self {
+        self.only = only;
+        self
     }
 
     /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
     /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
     /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
     fn deliver_one(&self, ev: &CommittedEvent) -> Delivery {
+        if self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
+            return Delivery::Delivered;
+        }
         let Some(package) = self.deliver.package() else {
             return self.deliver.deliver(ev).0;
         };

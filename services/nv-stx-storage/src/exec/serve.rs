@@ -261,6 +261,8 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
+    gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
 }
 
 impl ExecHost {
@@ -321,6 +323,7 @@ impl ExecHost {
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
             committed: None,
+            gate_buckets: None,
         }
     }
 
@@ -332,27 +335,49 @@ impl ExecHost {
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
     ) -> Self {
-        let feed = Arc::new(CommittedFeed::new(deliver, self.spans.clone()));
+        let feed = Arc::new(
+            CommittedFeed::new(deliver, self.spans.clone()).with_buckets(self.gate_buckets.clone()),
+        );
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
     }
 
     /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host;
-    /// `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span (task 6).
+    /// `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span (task 6). `buckets` (task 3,
+    /// interim) limits it, and a later [`ExecHost::with_committed`], to the listed buckets; `None` binds every bucket.
     #[cfg(feature = "dev-gate")]
     pub(crate) fn with_gate(
         mut self,
         gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
         package: [u8; 32],
+        buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
     ) -> Self {
         tracing::warn!(
+            only_listed_buckets = buckets.is_some(),
             "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
              isolation evidence)"
         );
         self.gate = gate;
         self.gate_package = Some(package);
+        self.gate_buckets = buckets;
         self
+    }
+
+    /// WP-D1-07 task 3, interim: whether `ctx`'s bucket is bound to the gate. Every bucket is when no list is
+    /// configured, and so is one the list cannot be checked for (fail closed, SEAM-16 INV-EXT-18).
+    fn gate_bound(&self, ctx: &RequestContext) -> bool {
+        let Some(list) = self.gate_buckets.as_deref() else {
+            return true;
+        };
+        let (Some(b), Ok(scope)) = (
+            ctx.bucket(),
+            MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+        ) else {
+            return true;
+        };
+        self.rt
+            .block_on(list.bound(self.meta.authority(), &scope, b.bucket))
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -1940,13 +1965,16 @@ impl SessionExec {
                 self.get(&admitted, scope, t, held, window, &served, io)
             }
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
-                // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted
-                if let Err((status, c)) = super::put_admit::run(
-                    &*self.host.gate,
-                    self.host.gate_package,
-                    &admitted.ctx,
-                    t,
-                ) {
+                // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. A bucket the
+                // bed's list does not bind takes the empty plan: no provider call, no span (INV-EXT-38; task 3 interim)
+                if self.host.gate_bound(&admitted.ctx)
+                    && let Err((status, c)) = super::put_admit::run(
+                        &*self.host.gate,
+                        self.host.gate_package,
+                        &admitted.ctx,
+                        t,
+                    )
+                {
                     tracing::info!(code = %c, "exec: PUT refused by put.admit");
                     return code(status, c);
                 }
