@@ -6,6 +6,11 @@
 //!   family, key, struct code and schema version (`StoreValueContext`), so the store file holds no plaintext record
 //!   and a value moved to another key does not open. Meta (`0x7F`) stays plaintext for the pre-unseal format guard;
 //!   the lease-expiry index holds empty values.
+//! - **Meta authentication**: every write of `Meta/store` also writes a SEK-sealed copy (`Meta/store_sealed`) in the
+//!   same transaction, and the store opens only when the copy opens and equals the plaintext record
+//!   ([`StoreError::MetaUnauthenticated`]), so a raised `applied` stamp or a lowered `min_software` written into the
+//!   file is refused. SEAM-22 §3.12 names an AuSK signature over Meta; that signature is still owed, and the sealed
+//!   copy is the interim the XO ordered (pilot review M1).
 //! - **Format guard** (SEAM-22 INV-KMS-29): [`Store::open`] refuses an unknown or older store format, a binary below
 //!   the stored `min_software`, and a store older than the stamp committed peer state says this member persisted.
 //!   Each refusal is the verdict [`StoreError::Quarantine`]; nothing is moved or repaired.
@@ -48,9 +53,10 @@ use crate::policy::{
 use crate::seal::manifest::ReleaseFloor;
 use crate::state::codec::Record;
 use crate::state::families::{
-    Family, META_STORE, META_STORE_FORMAT, admission_feed_key, admission_floor_key, assignment_key,
-    assignment_prefix, authority_key, bep_key, domain_key, i64_from_ordered, lease_expiry_key,
-    lease_key, lineage_key, lineage_prefix, meta_key, policy_key, revocation_key, version_key,
+    Family, META_STORE, META_STORE_FORMAT, META_STORE_SEALED, admission_feed_key,
+    admission_floor_key, assignment_key, assignment_prefix, authority_key, bep_key, domain_key,
+    i64_from_ordered, lease_expiry_key, lease_key, lineage_key, lineage_prefix, meta_key,
+    policy_key, revocation_key, version_key,
 };
 use crate::state::records::{
     AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
@@ -167,12 +173,26 @@ impl FormatRefusal {
     }
 }
 
+/// Why the SEK-sealed copy of `Meta/store` does not authenticate the plaintext record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaSealFault {
+    /// No sealed copy beside the plaintext record.
+    Missing,
+    /// The sealed copy does not open under the SEK and its context.
+    Unopenable,
+    /// The sealed copy opens but differs from the plaintext record.
+    Mismatch,
+}
+
 /// Errors of the state store. They carry no key material and no record plaintext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoreError {
     /// Verdict: refuse and quarantine this member's store (SEAM-22 INV-KMS-29).
     Quarantine(FormatRefusal),
+    /// The plaintext `Meta/store` is not authenticated by its SEK-sealed copy (`KMS_STATE_CORRUPT`; quarantine): the
+    /// file was written outside the store, for example a raised `applied` stamp or a lowered `min_software`.
+    MetaUnauthenticated(MetaSealFault),
     /// A value does not authenticate under the SEK and its context (`KMS_STATE_CORRUPT`; quarantine).
     Corrupt {
         /// The family.
@@ -215,7 +235,9 @@ impl StoreError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             StoreError::Quarantine(r) => Some(r.code()),
-            StoreError::Corrupt { .. } => Some("KMS_STATE_CORRUPT"),
+            StoreError::Corrupt { .. } | StoreError::MetaUnauthenticated(_) => {
+                Some("KMS_STATE_CORRUPT")
+            }
             StoreError::IllegalTransition { .. } => Some("KMS_STATE_CONFLICT"),
             StoreError::StaleEntry => Some("KMS_ROLLBACK_DETECTED"),
             _ => None,
@@ -340,8 +362,9 @@ impl Store {
     /// guard.
     ///
     /// # Errors
-    /// [`StoreError::Quarantine`] when the guard refuses; `Io` when redb fails; `Invalid` for a lease cap outside
-    /// `1..=MAX_LIVE_LEASES`.
+    /// [`StoreError::Quarantine`] when the guard refuses; [`StoreError::MetaUnauthenticated`] when `Meta/store` is
+    /// not exactly its SEK-sealed copy (missing, unopenable or different); `Io` when redb fails; `Invalid` for a lease
+    /// cap outside `1..=MAX_LIVE_LEASES`.
     pub fn open(
         dir: &Path,
         opts: &OpenOptions,
@@ -412,7 +435,64 @@ impl Store {
         {
             return Err(StoreError::Quarantine(FormatRefusal::StoreBehindPeers));
         }
+        // SEAM-22 INV-KMS-29: the checks above read plaintext a file writer could raise or lower; with the SEK at
+        // hand the record must equal its sealed copy, or the store is refused. (Interim for the §3.12 AuSK signature,
+        // which is still owed.)
+        let t = rtx.open_table(table(Family::Meta)).map_err(io)?;
+        self.authenticated_meta(&t)?;
         Ok(())
+    }
+
+    /// Writes `Meta/store` and its SEK-sealed copy into the open Meta table (one transaction, so they never diverge).
+    fn put_meta(
+        &self,
+        meta: &mut Table<'_, &'static [u8], &'static [u8]>,
+        rec: &StoreMetaRecord,
+    ) -> Result<(), StoreError> {
+        self.put_in(meta, &meta_key(META_STORE), rec)?;
+        let key = meta_key(META_STORE_SEALED);
+        let plain = Zeroizing::new(rec.to_record_bytes().map_err(StoreError::Record)?);
+        let (generation, sek) = self.keys.current();
+        let sealed = store_seal(
+            sek,
+            generation,
+            &self.context::<StoreMetaRecord>(&key),
+            &plain,
+            &self.rng,
+        )
+        .map_err(|_| StoreError::Crypto)?;
+        meta.insert(key.as_slice(), sealed.as_slice()).map_err(io)?;
+        Ok(())
+    }
+
+    /// Reads `Meta/store`, authenticated by its sealed copy: the copy must exist, open under the SEK and its context
+    /// (bound to the sealed key, family `0x7F` and struct 0x227F), and hold exactly the plaintext record's bytes.
+    fn authenticated_meta(
+        &self,
+        meta: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    ) -> Result<StoreMetaRecord, StoreError> {
+        let plain = meta
+            .get(meta_key(META_STORE).as_slice())
+            .map_err(io)?
+            .map(|v| v.value().to_vec())
+            .ok_or(StoreError::Quarantine(FormatRefusal::MetaInvalid))?;
+        let key = meta_key(META_STORE_SEALED);
+        let sealed = meta
+            .get(key.as_slice())
+            .map_err(io)?
+            .map(|v| v.value().to_vec())
+            .ok_or(StoreError::MetaUnauthenticated(MetaSealFault::Missing))?;
+        let opened = store_open(
+            |g| self.keys.by_generation(g),
+            &self.context::<StoreMetaRecord>(&key),
+            &sealed,
+        )
+        .map_err(|_| StoreError::MetaUnauthenticated(MetaSealFault::Unopenable))?;
+        if opened.as_slice() != plain.as_slice() {
+            return Err(StoreError::MetaUnauthenticated(MetaSealFault::Mismatch));
+        }
+        StoreMetaRecord::from_record_bytes(&plain)
+            .map_err(|_| StoreError::Quarantine(FormatRefusal::MetaInvalid))
     }
 
     /// A new store: every family table, `store_format` and `Meta/store`.
@@ -431,7 +511,7 @@ impl Store {
                 min_software: opts.software.clone(),
                 applied: None,
             };
-            self.put_in(&mut meta, &meta_key(META_STORE), &rec)?;
+            self.put_meta(&mut meta, &rec)?;
         }
         txn.commit().map_err(io)
     }
@@ -522,16 +602,13 @@ impl Store {
         txn.set_durability(Durability::Immediate).map_err(io)?;
         {
             let mut meta = Self::open_table(&txn, Family::Meta)?;
-            let key = meta_key(META_STORE);
-            let mut rec: StoreMetaRecord = self
-                .get_in(&meta, &key)?
-                .ok_or(StoreError::Quarantine(FormatRefusal::MetaInvalid))?;
+            let mut rec = self.authenticated_meta(&meta)?;
             // SEAM-22 INV-KMS-06: entries apply in log order; an older entry never rewrites newer state.
             if rec.applied.is_some_and(|a| e.stamp < a) {
                 return Err(StoreError::StaleEntry);
             }
             rec.applied = Some(e.stamp);
-            self.put_in(&mut meta, &key, &rec)?;
+            self.put_meta(&mut meta, &rec)?;
         }
         let out = f(&txn)?;
         txn.commit().map_err(io)?;
@@ -588,10 +665,7 @@ impl Store {
                 self.put_in(&mut t, &authority_key(), rec)?;
             }
             let mut meta = Self::open_table(txn, Family::Meta)?;
-            let key = meta_key(META_STORE);
-            let mut m: StoreMetaRecord = self
-                .get_in(&meta, &key)?
-                .ok_or(StoreError::Quarantine(FormatRefusal::MetaInvalid))?;
+            let mut m = self.authenticated_meta(&meta)?;
             // SEAM-22 INV-KMS-29: the floor only rises, and only for this artifact.
             if rec.min_software.artifact_name != m.min_software.artifact_name
                 || rec.min_software.security_version < m.min_software.security_version
@@ -599,7 +673,7 @@ impl Store {
                 return Err(StoreError::Invalid("min_software"));
             }
             m.min_software = rec.min_software.clone();
-            self.put_in(&mut meta, &key, &m)
+            self.put_meta(&mut meta, &m)
         })
     }
 
@@ -1081,6 +1155,8 @@ impl Store {
             rtx: self.db.begin_read().map_err(io)?,
             ctx,
             fault: RefCell::new(None),
+            #[cfg(test)]
+            inject: None,
         })
     }
 
@@ -1126,10 +1202,12 @@ impl Store {
             n = n.saturating_add(1);
         }
         let meta = rtx.open_table(table(Family::Meta)).map_err(io)?;
+        self.authenticated_meta(&meta)?;
         for item in meta.iter().map_err(io)? {
             let (k, _) = item.map_err(io)?;
             let known = k.value() == meta_key(META_STORE_FORMAT).as_slice()
-                || k.value() == meta_key(META_STORE).as_slice();
+                || k.value() == meta_key(META_STORE).as_slice()
+                || k.value() == meta_key(META_STORE_SEALED).as_slice();
             if !known {
                 return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
                     family: Family::Meta.code(),
@@ -1169,14 +1247,18 @@ fn seq_from_key(k: &[u8]) -> Result<u64, StoreError> {
 
 /// A read snapshot of the store at one entry's log position: [`StateView`] over persisted state.
 ///
-/// Reads are deny-biased: a read that fails (I/O, a value that does not open) answers as "absent", "floored" or
-/// "stale", so it can only refuse, and is kept in [`StoreView::fault`]. The apply path discards a decision made over a
-/// faulted view and quarantines the member (`KMS_STATE_CORRUPT`).
+/// A read that fails (I/O, a value that does not open) is kept in [`StoreView::fault`] and makes
+/// [`StateView::read_fault`] true, so `decide_lease` refuses the entry (`KMS_STATE_CORRUPT`) whatever the read
+/// answered; the member is then quarantined. The stand-in answers ("absent", "floored", "stale") lean towards refusal
+/// where one exists, but no stand-in is relied on: "absent" is what lets an Acquire pass its duplicate check.
 pub struct StoreView<'s> {
     store: &'s Store,
     rtx: ReadTransaction,
     ctx: ViewContext,
     fault: RefCell<Option<StoreError>>,
+    /// Test-only fault hook: every read of this family fails as an I/O error.
+    #[cfg(test)]
+    inject: Option<Family>,
 }
 
 impl fmt::Debug for StoreView<'_> {
@@ -1206,8 +1288,29 @@ impl StoreView<'_> {
         }
     }
 
+    /// Test-only: every later read of `family` through this view fails as an injected I/O error.
+    #[cfg(test)]
+    pub(crate) fn inject_read_fault(&mut self, family: Family) {
+        self.inject = Some(family);
+    }
+
+    /// Every read of the view opens its family's table here.
+    fn read_table(
+        &self,
+        f: Family,
+    ) -> Result<redb::ReadOnlyTable<&'static [u8], &'static [u8]>, StoreError> {
+        #[cfg(test)]
+        if self.inject == Some(f) {
+            return Err(StoreError::Io(format!(
+                "injected read fault, family {:#04x}",
+                f.code()
+            )));
+        }
+        self.rtx.open_table(table(f)).map_err(io)
+    }
+
     fn get<R: Record>(&self, key: &[u8]) -> Result<Option<R>, StoreError> {
-        let t = self.rtx.open_table(table(R::FAMILY)).map_err(io)?;
+        let t = self.read_table(R::FAMILY)?;
         self.store.get_in(&t, key)
     }
 
@@ -1264,7 +1367,7 @@ impl StoreView<'_> {
     }
 
     fn last_revocation_seq(&self) -> Result<u64, StoreError> {
-        let t = self.rtx.open_table(table(Family::Revocation)).map_err(io)?;
+        let t = self.read_table(Family::Revocation)?;
         match t.last().map_err(io)? {
             None => Ok(0),
             Some((k, _)) => seq_from_key(k.value()),
@@ -1274,7 +1377,7 @@ impl StoreView<'_> {
     fn current_version_of(&self, domain: &KeyDomain) -> Result<Option<VersionView>, StoreError> {
         let scope = domain.scope();
         let prefix = lineage_prefix(scope);
-        let t = self.rtx.open_table(table(Family::Lineage)).map_err(io)?;
+        let t = self.read_table(Family::Lineage)?;
         for item in t.range(prefix.as_slice()..).map_err(io)? {
             let (k, v) = item.map_err(io)?;
             if !k.value().starts_with(&prefix) {
@@ -1296,7 +1399,7 @@ impl StoreView<'_> {
 
     fn lb_purposes(&self, scope: &NamespaceScope) -> Result<Vec<KeyPurpose>, StoreError> {
         let prefix = assignment_prefix(scope);
-        let t = self.rtx.open_table(table(Family::Assignment)).map_err(io)?;
+        let t = self.read_table(Family::Assignment)?;
         let mut out = BTreeSet::new();
         for item in t.range(prefix.as_slice()..).map_err(io)? {
             let (k, v) = item.map_err(io)?;
@@ -1330,7 +1433,9 @@ impl StateView for StoreView<'_> {
     }
 
     fn revocation_seq(&self) -> RevocationSeq {
-        RevocationSeq(self.note(self.last_revocation_seq(), u64::MAX))
+        // Stand-in 0 on a fault: every revocation counts as later than the issue (u64::MAX would exempt the lease from
+        // all of them). decide_lease refuses a faulted view anyway (read_fault).
+        RevocationSeq(self.note(self.last_revocation_seq(), 0))
     }
 
     fn audit_tier(&self) -> AuditReserveTier {
@@ -1338,15 +1443,11 @@ impl StateView for StoreView<'_> {
     }
 
     fn admission_floored(&self, admission: AdmissionId) -> bool {
-        let r = self
-            .rtx
-            .open_table(table(Family::AdmissionFloor))
-            .map_err(io)
-            .and_then(|t| {
-                t.get(admission_floor_key(&admission).as_slice())
-                    .map(|v| v.is_some())
-                    .map_err(io)
-            });
+        let r = self.read_table(Family::AdmissionFloor).and_then(|t| {
+            t.get(admission_floor_key(&admission).as_slice())
+                .map(|v| v.is_some())
+                .map_err(io)
+        });
         self.note(r, true)
     }
 
@@ -1425,5 +1526,10 @@ impl StateView for StoreView<'_> {
             suite_code: b.suite_code,
             suite_version: b.suite_version,
         })
+    }
+
+    fn read_fault(&self) -> bool {
+        // SEAM-22 INV-KMS-05: any failed read of this view refuses the entry it decides (`decide_lease`).
+        self.fault.borrow().is_some()
     }
 }

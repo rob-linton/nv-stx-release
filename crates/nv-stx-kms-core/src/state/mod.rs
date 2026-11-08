@@ -11,6 +11,6 @@ pub mod store;
 mod tests;
 
 pub use store::{
-    EntryContext, FormatRefusal, LineageCreate, OpenOptions, SekSource, Store, StoreError,
-    StoreView, VersionCreate, ViewContext,
+    EntryContext, FormatRefusal, LineageCreate, MetaSealFault, OpenOptions, SekSource, Store,
+    StoreError, StoreView, VersionCreate, ViewContext,
 };
