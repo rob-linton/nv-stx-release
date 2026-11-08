@@ -2716,8 +2716,11 @@ dependencies = [
 name = "nv-stx-pdk-mcp"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-config",
+ "nv-stx-identity",
  "nv-stx-mgmt-api",
+ "rustls",
  "serde_json",
 ]
 

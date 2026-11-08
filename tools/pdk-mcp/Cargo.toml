@@ -13,6 +13,14 @@ nv-stx-config = { workspace = true }
 # already in the graph through nv-stx-mgmt-api; no new third-party crate
 serde_json = { workspace = true }
 
+[dev-dependencies]
+# WP-D1-15 parity e2e (tests/parity_e2e.rs) only: the test's own pinned console-tls-v1 client, the independent oracle
+# the CLI and MCP answers are compared against, as nv-stxctl's console_e2e does. Dev edges only (check-layers walks
+# normal edges); all three are already in the graph through nv-stxctl and the console
+nv-stx-identity = { workspace = true }
+rustls = { workspace = true }
+aws-lc-rs = { workspace = true }
+
 [lints]
 workspace = true
 
