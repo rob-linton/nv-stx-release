@@ -160,6 +160,8 @@ pub(crate) struct Double {
     pub(crate) policy_document: Option<Vec<u8>>,
     /// (S4.6 slice 2) The versioning state every answered bucket carries instead of the golden answer's Unversioned.
     pub(crate) versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
+    /// (S4.6 slice 3a) The version selector of each `ResolveRead` a plan-serving double answered, in order.
+    pub(crate) resolved_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -438,6 +440,7 @@ impl Double {
             list_requests: Mutex::new(Vec::new()),
             policy_document: None,
             versioning: None,
+            resolved_versions: Mutex::new(Vec::new()),
         }
     }
 
@@ -534,6 +537,8 @@ impl Double {
             LIST_PARTS => parts_page(body),
             // the nth ResolveRead (0-based) of a plan-serving double refused (a guard that moved since the decision)
             RESOLVE_READ if self.serves_plan => {
+                let asked = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
+                self.resolved_versions.lock().unwrap().push(asked.version);
                 let n = self
                     .seen
                     .lock()

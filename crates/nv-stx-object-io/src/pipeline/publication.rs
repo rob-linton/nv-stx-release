@@ -1136,7 +1136,11 @@ pub(crate) fn version_rows(
 fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     match cond {
         PutCondition::None => true,
-        PutCondition::IfNoneMatchAny => head.is_none_or(|h| h.record.current.is_empty()),
+        // S4.6 slice 3a (2a's M1): a key whose current version is a delete marker has no object, as S3 answers it, so
+        // `If-None-Match: *` writes there; only a current object version makes it fail
+        PutCondition::IfNoneMatchAny => head.is_none_or(|h| {
+            h.record.current.is_empty() || h.record.current_kind == EntryKind::DeleteMarker as i32
+        }),
         PutCondition::IfMatch(etag) => head.is_some_and(|h| {
             !h.record.current.is_empty()
                 && h.record.current_kind == EntryKind::Object as i32

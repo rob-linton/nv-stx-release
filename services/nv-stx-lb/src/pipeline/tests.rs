@@ -7579,6 +7579,131 @@ fn a_delete_marker_is_named_on_its_delete_and_its_get_and_head_are_404_marked() 
     assert_eq!(x.response.header("x-amz-delete-marker"), None);
 }
 
+/// S4.6 slice 3a: a GET or HEAD naming a version (`?versionId=`) is decided as `s3:GetObjectVersion` and reads exactly
+/// that version: the lb's ResolveRead carries the request's selector (CP-019 looks it up under this exact key,
+/// `version_reads_resolve_under_the_exact_key_only`).
+/// ALLOW: the owner's HEAD of a versioned ID and of `null` is served from the resolved plan, `null` named in
+/// `x-amz-version-id`; the GET-only key's HEAD of the current version is still served.
+/// DENY: the GET-only key (restricted to `s3:GetObject`) and a member who does not own the bucket are 403 at authorization
+/// with no ResolveRead; a malformed, empty or repeated `versionId` is 400 `InvalidArgument`; a version CP-019 does not
+/// find is 404 `NoSuchVersion`; a named delete marker is 404 `NoSuchVersion` marked `x-amz-delete-marker: true` (S3's
+/// 405 awaits its §3.23 code).
+#[test]
+fn a_named_version_is_read_as_get_object_version_and_only_that_version() {
+    use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let head = |akid: &str, secret: &str, q: &str| {
+        signed_query_at("HEAD", NAME, "/own/k", q, &[], akid, secret, 0)
+    };
+    let id_q = format!("versionId={v}");
+    let selectors =
+        |d: &Double| -> Vec<PublicVersionSelector> { d.resolved_versions.lock().unwrap().clone() };
+    // ALLOW: a versioned ID and `null`
+    let (x, d) = one(
+        "p-ver-id",
+        world().serving_plan(),
+        head(OWNER_KEY, SECRET, &id_q),
+    );
+    assert_head_served(&x, "the owner's HEAD of a named version");
+    assert_eq!(x.op, Some(S3OperationId::HeadObject));
+    assert_eq!(selectors(&d), vec![PublicVersionSelector::Id(t)]);
+    let (x, d) = one(
+        "p-ver-null",
+        world().serving_plan(),
+        head(OWNER_KEY, SECRET, "versionId=null"),
+    );
+    assert_head_served(&x, "the owner's HEAD of the null version");
+    assert_eq!(selectors(&d), vec![PublicVersionSelector::Null]);
+    // DENY: a key restricted to s3:GetObject, and a member who does not own the bucket
+    for (akid, secret, what) in [
+        (GET_ONLY_KEY, SECRET, "the GET-only key"),
+        (
+            OTHER_KEY,
+            OTHER_SECRET,
+            "a member who does not own the bucket",
+        ),
+    ] {
+        let (x, d) = one(
+            "p-ver-deny",
+            world().serving_plan(),
+            head(akid, secret, &id_q),
+        );
+        assert_eq!(
+            (x.response.status, x.stage, x.code),
+            (403, Stage::Authz, auz::AUZ_DENIED.into()),
+            "{what}"
+        );
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{what}: no read");
+    }
+    // PRESERVE: the GET-only key still reads the current version
+    let (x, _) = one(
+        "p-ver-getonly",
+        world().serving_plan(),
+        head(GET_ONLY_KEY, SECRET, ""),
+    );
+    assert_head_served(&x, "the GET-only key's HEAD of the current version");
+    // DENY: a malformed, an empty and a repeated versionId, before any read
+    for q in [
+        "versionId=1abc",
+        "versionId=",
+        "versionId=NULL",
+        "versionId=null&versionId=null",
+    ] {
+        let (x, d) = one(
+            "p-ver-bad",
+            world().serving_plan(),
+            head(OWNER_KEY, SECRET, q),
+        );
+        assert_eq!(x.response.status, 400, "{q}");
+        assert_eq!(x.code, dm::DM_INVALID_ID, "{q}");
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{q}: no read");
+    }
+    // DENY: a version CP-019 does not find, and a named delete marker
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(0, err::ERR_CONCEALED_NOT_FOUND)];
+    let (x, _) = one("p-ver-miss", d, head(OWNER_KEY, SECRET, &id_q));
+    // a HEAD's refusal carries the status alone (no body to name the code), so the code is read from the answer
+    assert_eq!(
+        (x.response.status, x.code),
+        (404, err::ERR_CONCEALED_NOT_FOUND.into()),
+        "a version CP-019 does not find"
+    );
+    // the GET's body names it: NoSuchVersion, never NoSuchKey (the request named a version)
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(0, err::ERR_CONCEALED_NOT_FOUND)];
+    let a = exec_answers(
+        "p-ver-miss-get",
+        d,
+        None,
+        vec![signed_query_at(
+            "GET",
+            NAME,
+            "/own/k",
+            &id_q,
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )],
+    );
+    assert_refused(
+        &a[0],
+        404,
+        "NoSuchVersion",
+        "the GET of a version CP-019 does not find",
+    );
+    assert_eq!(x.response.header("x-amz-delete-marker"), None);
+    let (x, _) = one(
+        "p-ver-marker",
+        world().serving_delete_marker(),
+        head(OWNER_KEY, SECRET, &id_q),
+    );
+    assert_eq!(x.response.status, 404, "a named delete marker");
+    assert_eq!(x.response.header("x-amz-delete-marker"), Some("true"));
+}
+
 /// S4.6 slice 2 (XO Q6): GetBucketVersioning renders the bucket's real state from the policy answer (field 7), and
 /// ListObjectVersions on a bucket that is not Unversioned is 501 until the provider lists versions (slice 3), never a
 /// listing of heads that hides noncurrent versions and markers.

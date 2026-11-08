@@ -878,6 +878,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 evidence: ev,
                 grant: verified.grant,
                 restriction: verified.restriction.as_ref(),
+                version_selected: false,
             };
             let decided = match authz::read_namespace_policy_state(&self.meta, &header, ev).await {
                 Ok(answer) => authz::decide_namespace(&parts, &answer),
@@ -1044,6 +1045,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             evidence: ev,
             grant: verified.grant,
             restriction: verified.restriction.as_ref(),
+            // S4.6 slice 3a: the same test the error target uses (`ErrorTarget::for_request`), so a version read is
+            // decided, and refused, as one
+            version_selected: p.version_selected(),
         };
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
         // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
