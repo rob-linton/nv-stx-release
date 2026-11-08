@@ -869,6 +869,25 @@ fn decode<R: Record>(
     Ok(v)
 }
 
+/// The rows of one [`GuardedTxn::scan`] read under `scope`, each released only after [`decode`] (the §3.5 owner check
+/// and R9) and its key's parse under the scope: one row stamped for another namespace fails the whole read closed
+/// (`MD_OWNERSHIP_MISMATCH`), never skipped and never returned.
+fn scan_rows<R: Record>(
+    scope: &MetadataScope,
+    pairs: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+) -> Result<ScanRows<R>, MdError>
+where
+    R::Key: ScanKey,
+{
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        // SEAM-03 INV-MD-05: every row passes the §3.5 owner check (and R9) before it is released
+        let row = decode::<R>(scope, &k, &v)?;
+        out.push((R::Key::decode_under(scope, &k)?, row));
+    }
+    Ok(out)
+}
+
 /// Decodes the stored `bytes` of `key` as an `R` with every §3.5 check (the owner stamp against the key, family,
 /// schema, external flag, header rules, body). The scope-free part of [`decode`], shared with the LB adapter's
 /// `ReadPolicyState` reads (SEAM-03 0.17, OD-MD-30), whose bodies name no key of their own.
@@ -2153,15 +2172,13 @@ impl GuardedTxn for TikvTxn<'_> {
             .scan(b.start..b.end, limit)
             .await
             .map_err(|e| map_client_error(&e, None))?;
-        let mut out = Vec::new();
-        for p in pairs {
-            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
-            let k = Vec::<u8>::from(k);
-            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check (and R9) before it is released
-            let row = decode::<R>(&self.scope, &k, &v)?;
-            out.push((R::Key::decode_under(&self.scope, &k)?, row));
-        }
-        Ok(out)
+        scan_rows::<R>(
+            &self.scope,
+            pairs.map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            }),
+        )
     }
 
     async fn outbox_after(

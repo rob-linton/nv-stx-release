@@ -379,6 +379,41 @@ fn namespace_isolation_both_halves() {
     assert_eq!(code(&version), md::MD_VALUE_MALFORMED);
 }
 
+/// §3.7 `scan`'s owner-check path (tenancy, the pilot review's MED-2): a row stamped for B (or another tenant's C)
+/// planted inside A's scanned range fails A's whole scan closed with `MD_OWNERSHIP_MISMATCH` and is never returned
+/// (DENY); the same range holding only A's own rows answers them (ALLOW), and a key outside A's header is refused.
+#[test]
+fn scan_rows_fail_closed_on_a_foreign_stamped_row() {
+    let (a, b, c) = (scope(1, 2), scope(1, 3), scope(4, 2));
+    let at = |s: &MetadataScope, k: &[u8]| {
+        ObjectHeadKey {
+            bucket: BucketId::from_bytes([0x30; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(k).unwrap(),
+        }
+        .encode(s)
+        .unwrap()
+    };
+    let (k1, k2, k3) = (at(&a, b"s/1"), at(&a, b"s/2"), at(&a, b"s/3"));
+    let own = |k: &[u8]| (k.to_vec(), stored(&a, k, &marker_head(1), 1));
+    // ALLOW: A's own rows come back in order, keys parsed
+    let got = scan_rows::<ObjectHead>(&a, vec![own(&k1), own(&k2), own(&k3)]).unwrap();
+    let keys: Vec<Vec<u8>> = got.iter().map(|(k, _)| k.key.as_bytes().to_vec()).collect();
+    assert_eq!(
+        keys,
+        vec![b"s/1".to_vec(), b"s/2".to_vec(), b"s/3".to_vec()]
+    );
+    for other in [&b, &c] {
+        // DENY: the middle row holds the bytes another namespace's writer produced (stamped for it), at A's key
+        let foreign = stored(other, &at(other, b"s/2"), &marker_head(1), 1);
+        let r = scan_rows::<ObjectHead>(&a, vec![own(&k1), (k2.clone(), foreign), own(&k3)]);
+        assert_eq!(code(&r.unwrap_err()), md::MD_OWNERSHIP_MISMATCH);
+    }
+    // DENY: a row under B's own key (outside A's header) is refused too, never parsed as A's
+    let kb = at(&b, b"s/2");
+    let r = scan_rows::<ObjectHead>(&a, vec![(kb.clone(), stored(&b, &kb, &marker_head(1), 1))]);
+    assert!(r.is_err());
+}
+
 #[test]
 fn head_revision_rule_r8_both_halves() {
     let a = scope(1, 2);
