@@ -9,6 +9,8 @@
 #
 #   python3 -I tools/fixture-ref/md_registry.py --write   regenerate all three outputs
 #   python3 -I tools/fixture-ref/md_registry.py --check   fail if any committed output differs from the document
+#   python3 -I tools/fixture-ref/md_registry.py --check-lead [--doc PATH]   the order-free check the tests run: the
+#       document may lead (extra rows, a new Version), the committed registry may not disagree with it
 #
 # Irregular rows get a named shape (reviewed by hand, listed in SHAPE below); every other tuple is normalised from
 # the table cell: parenthetical SEAM type notes dropped, bare ID names become id128, `inv_u64(x)` becomes x:inv_u64.
@@ -79,7 +81,7 @@ def components(cell):
     return comps
 
 
-def rows():
+def rows(exact=True):
     text = open(DOC, encoding="utf-8").read()
     out = []
     for sec, dom, col, _ in DOMAINS:
@@ -106,8 +108,10 @@ def rows():
     have = {(r["domain"], r["tag"]) for r in out}
     out += [r for r in PENDING if (r["domain"], r["tag"]) not in have]
     # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); 134 with namespace 0x1A ReadLease (#1140);
-    # 135 with the pending ObjectGroup 0xE7 (D37 K-6)
-    assert len(out) == 135, f"expected 135 families, found {len(out)}"
+    # 135 with the pending ObjectGroup 0xE7 (D37 K-6). --check-lead lets the document lead: more rows there than in the
+    # code is not an error.
+    if exact:
+        assert len(out) == 135, f"expected 135 families, found {len(out)}"
     return out
 
 
@@ -318,7 +322,67 @@ def render_fixture(meta, key):
     return "\n".join(lines) + "\n"
 
 
+FAMILY_LINE = re.compile(r'^  \{ domain = "([a-z]+)", tag = 0x([0-9A-F]{2}), ')
+SCHEMA_ITEM = re.compile(r"\{ id = 0x[0-9A-F]{4}[^}]*\}")
+
+
+def family_lines(text):
+    """`(domain, tag) -> line` for the TOML's family rows, and the other lines (the header without its version
+    stamp, the reserved block)."""
+    rows_, rest = {}, []
+    for line in text.split("\n"):
+        m = FAMILY_LINE.match(line)
+        if m:
+            rows_[(m.group(1), int(m.group(2), 16))] = line
+        elif not line.startswith("# x-nv-stx-seam-version: "):
+            rest.append(line)
+    return rows_, rest
+
+
+def split_schemas(line):
+    head, _, tail = line.partition(", schemas = ")
+    return head, SCHEMA_ITEM.findall(tail)
+
+
+def check_lead(fams):
+    """The order-free check (the document may lead the code; the daily docs PR lands seam text before or after the
+    code). Red only when the committed registry disagrees with a row the document has, or has a row the document
+    lacks: a family row must equal the render apart from its schemas, whose entries must all be in the document's
+    list; a family fixture of a committed row must equal the render, every negative and positive fixture too; no
+    other fixture may exist. Ignored: the Version stamp, document families with no committed row, document schemas
+    with no committed entry. `tests/ct_md_registry.rs` checks the Rust table against the TOML."""
+    want_rows, want_rest = family_lines(render_toml(fams))
+    have_rows, have_rest = family_lines(open(TOML, encoding="utf-8").read())
+    bad = []
+    if have_rest != want_rest:
+        bad.append("key-layout.v1.toml: header or reserved block")
+    for k, line in have_rows.items():
+        if k not in want_rows:
+            bad.append(f"key-layout.v1.toml: {k[0]} 0x{k[1]:02X} is not in the document")
+            continue
+        (h1, s1), (h2, s2) = split_schemas(line), split_schemas(want_rows[k])
+        if h1 != h2 or any(s not in s2 for s in s1):
+            bad.append(f"key-layout.v1.toml: {k[0]} 0x{k[1]:02X} differs from the document")
+    owner = {f"{f['domain']}-{f['tag']:02x}-{f['name']}.hex": (f["domain"], f["tag"]) for f in fams}
+    want = {}
+    for name, (meta, key) in fixtures(fams).items():
+        if name in owner and owner[name] not in have_rows:
+            continue  # a document family with no code yet
+        want[name] = render_fixture(meta, key)
+    have = set(os.listdir(FIX)) if os.path.isdir(FIX) else set()
+    for name, text in want.items():
+        if name not in have or open(os.path.join(FIX, name), encoding="utf-8").read() != text:
+            bad.append(f"fixture {name} differs from the document")
+    bad += [f"fixture {n} is not rendered from the document" for n in sorted(have - set(want))]
+    for b in bad:
+        print("DIFFERS:", b)
+    print("check-lead:", "FAIL" if bad else f"ok ({len(have_rows)} families and {len(want)} fixtures agree with the document)")
+    return 1 if bad else 0
+
+
 def main(mode):
+    if mode == "--check-lead":
+        return check_lead(rows(exact=False))
     fams = rows()
     want = {TOML: render_toml(fams), RUST: render_rust(fams)}
     for name, (meta, key) in fixtures(fams).items():
@@ -340,4 +404,10 @@ def main(mode):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "--check"))
+    args = sys.argv[1:]
+    if "--doc" in args:
+        # a document other than the seam's (the check-lead tests' mutated copies)
+        i = args.index("--doc")
+        DOC = os.path.abspath(args[i + 1])
+        del args[i:i + 2]
+    sys.exit(main(args[0] if args else "--check"))

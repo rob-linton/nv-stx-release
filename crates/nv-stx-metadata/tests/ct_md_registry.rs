@@ -91,22 +91,87 @@ fn code_table_equals_toml_registry() {
     );
 }
 
-/// The committed table, TOML and fixtures are exactly what the generator renders from the seam document today
-/// (`md_registry.py --check`): a document row the code lacks, or a hand edit of a generated file, fails here.
-#[test]
-fn the_generated_registry_matches_the_seam_document() {
-    let out = std::process::Command::new("python3")
-        .arg("-I")
+/// `md_registry.py --check-lead` against `doc` (the seam document when `None`): `(passed, output)`.
+fn check_lead(doc: Option<&std::path::Path>) -> (bool, String) {
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-I")
         .arg(root().join("tools/fixture-ref/md_registry.py"))
-        .arg("--check")
-        .output()
-        .expect("python3 runs");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && stdout.contains("check: ok"),
-        "md_registry.py --check: {stdout}{}",
+        .arg("--check-lead");
+    if let Some(d) = doc {
+        cmd.arg("--doc").arg(d);
+    }
+    let out = cmd.output().expect("python3 runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    (
+        out.status.success() && text.contains("check-lead: ok"),
+        text,
+    )
+}
+
+/// The seam document with `edit` applied, in a file of its own.
+fn doc_with(name: &str, edit: impl Fn(String) -> String) -> PathBuf {
+    let doc =
+        std::fs::read_to_string(root().join("PLANS/architecture/seams/SEAM-03-metadata-store.md"))
+            .unwrap();
+    let p = std::env::temp_dir().join(format!("ct-md-registry-{}-{name}.md", std::process::id()));
+    std::fs::write(&p, edit(doc)).unwrap();
+    p
+}
+
+/// The committed TOML and fixtures agree with every row the seam document has (`md_registry.py --check-lead`), and
+/// the check is order-free: the document may lead the code, never disagree with it.
+#[test]
+fn the_generated_registry_agrees_with_the_seam_document() {
+    let (ok, out) = check_lead(None);
+    assert!(ok, "md_registry.py --check-lead: {out}");
+    // ALLOW: a docs PR that lands first, with a new §3.4.4 family and a new Version, stays green
+    let lead = doc_with("lead", |d| {
+        let mut out = String::new();
+        let (mut version, mut row) = (false, false);
+        for line in d.lines() {
+            if !version && line.starts_with("| Version | ") {
+                out.push_str("| Version | 9.99 (a docs PR ahead of the code) |\n");
+                version = true;
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+            if !row && line.starts_with("| `0x10` | ObjectHead |") {
+                out.push_str("| `0xE9` | LeadTest | `bucket_id`, `key:esc` | MD | a row with no code yet |\n");
+                row = true;
+            }
+        }
+        assert!(version && row, "the document's anchors moved");
+        out
+    });
+    let (ok, out) = check_lead(Some(&lead));
+    assert!(ok, "a document ahead of the code: {out}");
+    // DENY: the document and the committed registry disagree on an existing row
+    let renamed = doc_with("renamed", |d| {
+        assert!(d.contains("| `0x10` | ObjectHead |"));
+        d.replacen("| `0x10` | ObjectHead |", "| `0x10` | ObjectHeadX |", 1)
+    });
+    let (ok, out) = check_lead(Some(&renamed));
+    assert!(!ok && out.contains("namespace 0x10 differs"), "{out}");
+    // DENY: the committed registry has a row the document lacks
+    let dropped = doc_with("dropped", |d| {
+        d.lines()
+            .filter(|l| !l.starts_with("| `0x1A` | ReadLease |"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    });
+    let (ok, out) = check_lead(Some(&dropped));
+    assert!(
+        !ok && out.contains("namespace 0x1A is not in the document"),
+        "{out}"
+    );
+    for p in [lead, renamed, dropped] {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 #[test]
