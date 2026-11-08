@@ -1693,11 +1693,14 @@ fn thread_cpu_ns() -> u64 {
         .expect("harness: schedstat")
 }
 
-/// One receive under a 200 ms timeout that gets nothing, and the calling thread's CPU time it took.
+/// The test's poll window: long against a loaded builder's scheduling delays, so its CPU-time bounds hold.
+const TEST_WINDOW: Duration = Duration::from_millis(200);
+
+/// One receive under a timeout of four test windows that gets nothing, and the calling thread's CPU time it took.
 async fn idle_receive(sock: &mut Sock) -> Duration {
     let cpu = thread_cpu_ns();
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), sock.recv())
+        tokio::time::timeout(TEST_WINDOW * 4, sock.recv())
             .await
             .is_err(),
         "nothing was sent"
@@ -1706,18 +1709,19 @@ async fn idle_receive(sock: &mut Sock) -> Duration {
 }
 
 #[test]
-fn a_receive_spins_only_within_the_window_after_a_dispatch_and_loses_nothing() {
+fn a_receive_spins_only_while_a_dispatch_waits_and_loses_nothing() {
     // The x86 64 KiB GET c1 attribution (XO, 8 November 2026; (b2)): after a Dispatch, a receive spins for storage's
-    // answer instead of parking its worker, while at most POLL_MAX_WAITING sessions of the process wait. ALLOW: an
-    // answer that comes inside the window is taken by the spin (the window is still open after it), every answer
-    // arrives in order, and the session leaves the waiting count. DENY: no window before a Dispatch; the spin ends
-    // with the window (a receive with no answer spends about POLL_WINDOW on the CPU, then parks); with more sessions
-    // waiting than POLL_MAX_WAITING it never spins; a dropped session leaves the count
+    // answer instead of parking its worker, while at most POLL_MAX_WAITING sessions of the process wait. ALLOW: every
+    // answer arrives, in order, and closes the window (the session task then yields to the request it woke) and
+    // leaves the waiting count. DENY: no window before a Dispatch; with no answer the spin ends with the window (a
+    // receive spends about one window on the CPU, then parks); an idle receive parks; with more sessions waiting
+    // than POLL_MAX_WAITING it never spins, and a spin stops when the count rises; a dropped session leaves the count
     let (lb, st) = pair("pollwin");
     rt().block_on(async move {
         let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("sock");
         let waiting = Arc::new(AtomicUsize::new(0));
         sock.waiting = Arc::clone(&waiting);
+        sock.poll_window = TEST_WINDOW;
         assert!(!sock.polling(), "no window before a Dispatch");
         sock.send(Zeroizing::new(b"not a dispatch".to_vec()))
             .await
@@ -1731,7 +1735,7 @@ fn a_receive_spins_only_within_the_window_after_a_dispatch_and_loses_nothing() {
             assert_eq!(waiting.load(Ordering::Relaxed), 1, "this session waits");
             st.send(&i.to_be_bytes()).expect("storage answers");
             assert_eq!(packet(sock.recv().await), i.to_be_bytes());
-            assert!(sock.polling(), "the spin took the answer inside the window");
+            assert!(!sock.polling(), "the answer closed the window");
             assert_eq!(
                 waiting.load(Ordering::Relaxed),
                 0,
@@ -1741,17 +1745,14 @@ fn a_receive_spins_only_within_the_window_after_a_dispatch_and_loses_nothing() {
         // the window bounds the spin: nothing comes, the receive spins out the window and then parks
         sock.arm_poll();
         let spent = idle_receive(&mut sock).await;
-        assert!(!sock.polling(), "the window closed when the spin ended");
+        assert!(!sock.polling(), "the window passed");
         assert!(
-            spent >= POLL_WINDOW / 4 && spent < Duration::from_millis(50),
-            "a spin of about one window, then a park: {spent:?} on CPU in 200 ms"
+            spent >= TEST_WINDOW / 4 && spent < TEST_WINDOW * 2,
+            "a spin of about one window, then a park: {spent:?} on CPU in four windows"
         );
         // an idle session parks at once
         let spent = idle_receive(&mut sock).await;
-        assert!(
-            spent < Duration::from_millis(50),
-            "an idle receive parks: {spent:?}"
-        );
+        assert!(spent < TEST_WINDOW / 4, "an idle receive parks: {spent:?}");
         // and a later packet still arrives through the readiness wait, leaving the count
         st.send(b"later").expect("storage sends");
         assert_eq!(packet(sock.recv().await), b"later");
@@ -1762,10 +1763,28 @@ fn a_receive_spins_only_within_the_window_after_a_dispatch_and_loses_nothing() {
         assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING + 1);
         let spent = idle_receive(&mut sock).await;
         assert!(
-            spent < POLL_WINDOW / 2,
+            spent < TEST_WINDOW / 4,
             "over the bound a receive parks without spinning: {spent:?}"
         );
+        st.send(b"over").expect("storage sends");
+        assert_eq!(packet(sock.recv().await), b"over");
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
+        // a spin stops as soon as more sessions wait: two more join 10 ms into it
+        waiting.store(0, Ordering::Relaxed);
+        sock.arm_poll();
+        let joins = Arc::clone(&waiting);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            joins.fetch_add(POLL_MAX_WAITING, Ordering::Relaxed);
+        });
+        let spent = idle_receive(&mut sock).await;
+        late.join().expect("harness: the joining thread");
+        assert!(
+            spent < TEST_WINDOW / 2,
+            "the spin stopped when the count rose: {spent:?}"
+        );
         // a session dropped while it waits leaves the count
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING + 1);
         drop(sock);
         assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
     });
