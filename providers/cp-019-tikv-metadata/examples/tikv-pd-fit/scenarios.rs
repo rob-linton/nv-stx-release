@@ -53,6 +53,10 @@
 //! - S26 (D37 cut 5b, the first lock at the start timestamp): a publication whose first lock meets a head written after
 //!   its start timestamp locks the newer head (revision 1, after the lock batch's retry), never the stale view, and
 //!   commits at revision 2. S17-S19 count one timestamp fewer per publication.
+//! - S33 (S4.2 (h) review M1 option (b); bed + test-doubles builds): storage's start-time rewrite of switched-off index
+//!   definitions moves 300 `Ready` rows back to `Building` across three transactions (ALLOW), rewrites nothing on a
+//!   second call, refuses a foreign-stamped row with nothing rewritten (DENY), and never answers `Ok` for a partial
+//!   pass while another transaction holds a lock in its second batch.
 //! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
 //!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
@@ -2736,6 +2740,12 @@ pub(crate) async fn run(
     ));
     #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
     out.push(("s13_exec_reads", s13_exec_reads(auth, raw).await));
+    // S33 (S4.2 (h) M1 option (b)): storage's start-time rewrite of switched-off index definitions
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+    out.push((
+        "s33_bed_rewrite_index_definitions",
+        s33_bed_rewrite_index_definitions(auth, raw).await,
+    ));
     #[cfg(feature = "test-doubles")]
     out.push((
         "s23_fenced_read_with_locks",
@@ -3168,6 +3178,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s11_resolve_read",
             "s12_bed_seed_bucket_policy_state",
             "s13_exec_reads",
+            "s33_bed_rewrite_index_definitions",
             "s23_fenced_read_with_locks",
             "s27_async_commit",
             "s24_mvcc_safe_point",
@@ -5029,6 +5040,356 @@ async fn s13_exec_reads(auth: &TikvAuthority, raw: &TransactionClient) -> Result
         .map_err(|x| format!("G: {:?}", x.code()))?;
     if got.namespace.is_some() {
         return Err("G answered a view with no stand-in".into());
+    }
+    Ok(())
+}
+
+// --- S33 (S4.2 (h) review M1 option (b)): the start-time rewrite of switched-off index definitions on real TiKV ----
+
+/// S33's seeded definitions per namespace: 150 buckets × the two built-in fields, more than two of the writer's
+/// 128-key transactions.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+const S33_BUCKETS: usize = 150;
+/// The stored revision and `definition_generation` S33 seeds (so "+ 1" is checked against a value other than 1).
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+const S33_REVISION: u64 = 3;
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+const S33_GENERATION: u64 = 5;
+
+/// S33's rule, storage's start rule for both switches off: a `Ready` built-in definition goes back to `Building`
+/// (position cleared, `definition_generation` + 1, watermark kept); anything else is left as it is.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+fn s33_rule(
+    d: &nv_stx_metadata::records::index::IndexDefinition,
+) -> Option<nv_stx_metadata::records::index::IndexDefinition> {
+    use nv_stx_metadata::records::index::{IndexDefinition, IndexState};
+    (d.state == IndexState::Ready as u32).then(|| IndexDefinition {
+        state: IndexState::Building as u32,
+        backfill_after: Vec::new(),
+        definition_generation: d.definition_generation + 1,
+        ..d.clone()
+    })
+}
+
+/// The watermark S33 seeds (and expects back unchanged).
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+fn s33_watermark() -> nv_stx_metadata::records::index::IndexWatermark {
+    nv_stx_metadata::records::index::IndexWatermark {
+        snapshot_ts: 7,
+        frontier: (0..nv_stx_metadata::authority::OUTBOX_PARTITIONS)
+            .map(u64::from)
+            .collect(),
+    }
+}
+
+/// Seeds `S33_BUCKETS` × 2 `Ready` built-in definitions in `ns`, each at revision `S33_REVISION` and generation
+/// `S33_GENERATION`, raw in one optimistic transaction (as CP-019 stores them); returns their keys in key order.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s33_seed(
+    raw: &TransactionClient,
+    ns: &NamespaceScope,
+    tag: u8,
+) -> Result<Vec<Vec<u8>>, String> {
+    use nv_stx_metadata::authority::IndexDefinitionKey;
+    use nv_stx_metadata::records::index::{
+        FIELD_CONTENT_TYPE, FIELD_SIZE, IndexDefinition, IndexState,
+    };
+    let mut rows = Vec::new();
+    for _ in 0..S33_BUCKETS {
+        let bucket = ids(BucketId::from_bytes(run_bytes(tag)?), "bucket")?;
+        for field_id in [FIELD_CONTENT_TYPE, FIELD_SIZE] {
+            let d = IndexDefinition {
+                definition_generation: S33_GENERATION,
+                ..IndexDefinition::builtin(
+                    field_id,
+                    *bucket.as_bytes(),
+                    IndexState::Ready,
+                    Some(s33_watermark()),
+                )
+                .ok_or("a built-in field")?
+            };
+            let k = IndexDefinitionKey { bucket, field_id }
+                .encode_in(ns)
+                .map_err(|e| format!("key: {:?}", e.code()))?;
+            let v = nv_stx_cp_019_tikv_metadata::record_value::encode_owned_at(
+                ns,
+                &k,
+                &d,
+                S33_REVISION,
+            )
+            .map_err(|e| format!("value: {:?}", e.code()))?;
+            rows.push((k, v));
+        }
+    }
+    raw_put_all(raw, rows.clone()).await?;
+    let mut keys: Vec<Vec<u8>> = rows.into_iter().map(|(k, _)| k).collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// Every `(key, value)` of `rows` put raw in one optimistic transaction.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn raw_put_all(raw: &TransactionClient, rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), String> {
+    let mut t = raw
+        .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+        .await
+        .map_err(|e| format!("raw begin: {e}"))?;
+    for (k, v) in rows {
+        if let Err(e) = t.put(k, v).await {
+            let _ = t.rollback().await;
+            return Err(format!("raw put: {e}"));
+        }
+    }
+    t.commit()
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("raw commit: {e}"))
+}
+
+/// The stored `(revision, body)` of each of `keys`, read raw at one fresh timestamp and decoded through
+/// nv-stx-metadata's own value codec (its owner check included), independent of the writer under test.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s33_read(
+    raw: &TransactionClient,
+    keys: &[Vec<u8>],
+) -> Result<Vec<(u64, nv_stx_metadata::records::index::IndexDefinition)>, String> {
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        let bytes = snap
+            .get(k.clone())
+            .await
+            .map_err(|e| format!("raw get: {e}"))?
+            .ok_or("a seeded definition is gone")?;
+        let (kh, _) = validate_key(k).map_err(|e| format!("key: {e}"))?;
+        let v = nv_stx_metadata::value::decode_value(&kh, &bytes, &[])
+            .map_err(|e| format!("value: {e}"))?;
+        let d = <nv_stx_metadata::records::index::IndexDefinition as Record>::decode_body(
+            &v.body,
+            v.header.schema_version,
+        )
+        .map_err(|e| format!("body: {:?}", e.code()))?;
+        out.push((v.header.record_revision, d));
+    }
+    Ok(out)
+}
+
+/// Whether `(revision, d)` is S33's seeded definition moved back exactly once: `Building`, no position, generation
+/// and revision each one past the seed, the watermark unchanged.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+fn s33_demoted(revision: u64, d: &nv_stx_metadata::records::index::IndexDefinition) -> bool {
+    use nv_stx_metadata::records::index::IndexState;
+    d.state == IndexState::Building as u32
+        && d.backfill_after.is_empty()
+        && d.definition_generation == S33_GENERATION + 1
+        && revision == S33_REVISION + 1
+        && d.watermark.as_ref() == Some(&s33_watermark())
+}
+
+/// Whether `(revision, d)` is still S33's seed, untouched.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+fn s33_untouched(revision: u64, d: &nv_stx_metadata::records::index::IndexDefinition) -> bool {
+    use nv_stx_metadata::records::index::IndexState;
+    d.state == IndexState::Ready as u32
+        && d.definition_generation == S33_GENERATION
+        && revision == S33_REVISION
+}
+
+/// S33 (S4.2 (h) review M1 option (b); XO, 9 November 2026): `TikvAuthority::bed_rewrite_index_definitions`, storage's
+/// start-time pass, on real TiKV. Each case has its own namespace.
+/// - (A) ALLOW, multi-transaction: 300 `Ready` definitions (150 buckets × 2 fields; three 128-key transactions) are all
+///   moved back to `Building`, position cleared, generation + 1, watermark unchanged, stored revision exactly + 1;
+///   the call answers 300.
+/// - (D) a second call over the demoted set answers 0 and changes no revision.
+/// - (B) DENY, owner check: one row under the namespace's key stamped as another namespace's makes the call refuse
+///   `MD_OWNERSHIP_MISMATCH`, and nothing is rewritten (neither that row nor the namespace's own `Ready` rows).
+/// - (C) a concurrent writer: another pessimistic transaction holds the lock of a key in the second 128-key batch while
+///   the call runs (released after `HOLD`). The call must answer `Err`, or `Ok` only with all 300 moved back; `Ok`
+///   with a partial set fails the scenario. Which of the two it did, and how many rows were moved back by then, is
+///   printed (`tikv-pd-fit: s33 (C) ...`). A second call after the release completes the set.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s33_bed_rewrite_index_definitions(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    const MAX: usize = 8_192;
+    const HOLD: Duration = Duration::from_secs(8);
+    let total = S33_BUCKETS * 2;
+
+    // (A) more than two batches, all moved back exactly once
+    let na = ns_scope(1, 0x33)?;
+    let keys = s33_seed(raw, &na, 0x33).await?;
+    let n = auth
+        .bed_rewrite_index_definitions(&na, MAX, &s33_rule)
+        .await
+        .map_err(|e| format!("(A) call: {:?}", e.code()))?;
+    if n != total {
+        return Err(format!("(A) answered {n} rewrites for {total} seeded"));
+    }
+    let after = s33_read(raw, &keys).await?;
+    let bad = after.iter().filter(|(r, d)| !s33_demoted(*r, d)).count();
+    if bad != 0 {
+        return Err(format!("(A) {bad} of {total} not moved back exactly once"));
+    }
+
+    // (D) idempotent: nothing left to rewrite, no revision moves
+    let again = auth
+        .bed_rewrite_index_definitions(&na, MAX, &s33_rule)
+        .await
+        .map_err(|e| format!("(D) call: {:?}", e.code()))?;
+    if again != 0 {
+        return Err(format!("(D) the second call answered {again}"));
+    }
+    if s33_read(raw, &keys).await? != after {
+        return Err("(D) the second call changed a stored definition".into());
+    }
+
+    // (B) a foreign-stamped row: refused, nothing rewritten
+    let nb = ns_scope(1, 0x34)?;
+    let foreign = ns_scope(1, 0x35)?;
+    let own = s33_seed(raw, &nb, 0x34).await?;
+    let fk = nv_stx_metadata::authority::IndexDefinitionKey {
+        bucket: ids(BucketId::from_bytes(run_bytes(0x34)?), "bucket")?,
+        field_id: nv_stx_metadata::records::index::FIELD_SIZE,
+    };
+    let fkey = fk
+        .encode_in(&nb)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+    let forged = {
+        use nv_stx_metadata::records::index::{IndexDefinition, IndexState};
+        let d = IndexDefinition::builtin_size(
+            *fk.bucket.as_bytes(),
+            IndexState::Ready,
+            Some(s33_watermark()),
+        );
+        let mut body = Vec::new();
+        d.encode_body(&mut body)
+            .map_err(|e| format!("body: {:?}", e.code()))?;
+        let header = ValueHeader {
+            domain: <IndexDefinition as Record>::DOMAIN,
+            family: <IndexDefinition as Record>::FAMILY,
+            protection: ValueProtection::None,
+            schema_id: <IndexDefinition as Record>::SCHEMA_ID,
+            schema_version: <IndexDefinition as Record>::SCHEMA_VERSION,
+            flags: 0,
+            owner_tenant: *foreign.tenant.as_bytes(),
+            owner_namespace: *foreign.namespace.as_bytes(),
+            record_revision: S33_REVISION,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        };
+        // as S6: a correctly stamped value of the foreign namespace (encoded at that namespace's own key, which the
+        // codec requires), planted at this namespace's key
+        let at_foreign = fk
+            .encode_in(&foreign)
+            .map_err(|e| format!("key: {:?}", e.code()))?;
+        let (kh, _) = validate_key(&at_foreign).map_err(|e| format!("key: {e}"))?;
+        encode_value(&kh, &header, &body).map_err(|e| format!("encode value: {e}"))?
+    };
+    raw_write(raw, fkey.clone(), Some(forged.clone())).await?;
+    let deny = auth
+        .bed_rewrite_index_definitions(&nb, MAX, &s33_rule)
+        .await;
+    let stored_forged = {
+        let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+        let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        snap.get(fkey.clone())
+            .await
+            .map_err(|e| format!("raw get: {e}"))?
+    };
+    let own_after = s33_read(raw, &own).await?;
+    // the plant is removed whatever the DENY showed
+    raw_write(raw, fkey, None).await?;
+    match deny {
+        Err(e) if e.code() == md::MD_OWNERSHIP_MISMATCH => {}
+        other => {
+            return Err(format!(
+                "(B) a foreign-stamped row answered {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    if stored_forged.as_deref() != Some(forged.as_slice()) {
+        return Err("(B) the foreign-stamped row was rewritten".into());
+    }
+    let touched = own_after
+        .iter()
+        .filter(|(r, d)| !s33_untouched(*r, d))
+        .count();
+    if touched != 0 {
+        return Err(format!(
+            "(B) {touched} of the namespace's own rows were rewritten"
+        ));
+    }
+
+    // (C) a lock held on a key of the second batch while the call runs
+    let nc = ns_scope(1, 0x36)?;
+    let keys = s33_seed(raw, &nc, 0x36).await?;
+    let held = keys
+        .get(nv_stx_cp_019_tikv_metadata::authority::START_REWRITE_BATCH + 72)
+        .cloned()
+        .ok_or("(C) fewer keys than two batches")?;
+    let mut holder = raw
+        .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+        .await
+        .map_err(|e| format!("(C) holder begin: {e}"))?;
+    holder
+        .get_for_update(held)
+        .await
+        .map_err(|e| format!("(C) holder lock: {e}"))?;
+    let t0 = Instant::now();
+    let (call, took) = {
+        let call = async {
+            let r = auth
+                .bed_rewrite_index_definitions(&nc, MAX, &s33_rule)
+                .await;
+            (r, t0.elapsed())
+        };
+        let release = async {
+            tokio::time::sleep(HOLD).await;
+            let _ = holder.rollback().await;
+        };
+        let ((r, took), ()) = tokio::join!(call, release);
+        (r, took)
+    };
+    let mid = s33_read(raw, &keys).await?;
+    let moved = mid.iter().filter(|(r, d)| s33_demoted(*r, d)).count();
+    let left = mid.iter().filter(|(r, d)| s33_untouched(*r, d)).count();
+    let behaviour = match &call {
+        Ok(n) => format!("Ok({n}) after {} ms", took.as_millis()),
+        Err(e) => format!("Err({:?}) after {} ms", e.code(), took.as_millis()),
+    };
+    eprintln!(
+        "tikv-pd-fit: s33 (C) lock held {} s on key {} of {total}: the call answered {behaviour}; {moved} moved back, {left} untouched",
+        HOLD.as_secs(),
+        nv_stx_cp_019_tikv_metadata::authority::START_REWRITE_BATCH + 72
+    );
+    if moved + left != total {
+        return Err(format!(
+            "(C) {} rows neither moved back exactly once nor untouched",
+            total - moved - left
+        ));
+    }
+    match call {
+        Ok(n) if n == total && moved == total => {}
+        Ok(n) => {
+            return Err(format!(
+                "(C) Ok({n}) with {moved} of {total} moved back: a partial pass answered Ok"
+            ));
+        }
+        Err(_) => {}
+    }
+    // after the release the next start completes the set
+    auth.bed_rewrite_index_definitions(&nc, MAX, &s33_rule)
+        .await
+        .map_err(|e| format!("(C) the call after the release: {:?}", e.code()))?;
+    let done = s33_read(raw, &keys).await?;
+    let bad = done.iter().filter(|(r, d)| !s33_demoted(*r, d)).count();
+    if bad != 0 {
+        return Err(format!(
+            "(C) after the release {bad} of {total} not moved back exactly once"
+        ));
     }
     Ok(())
 }
