@@ -44,7 +44,13 @@
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
+//! - `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26; WP-D1-14):
+//!   `PUT /v1/system/trust`. Per SEAM-17 §3.24.1 it sends the key given (checked by the §3.14 validator), else one the
+//!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
+//!   failure after the request was built (a non-2xx answer, a lost answer at 12, no connection at 13) ends with one
+//!   stderr line naming the key and the replay command; a success prints nothing more, so stdout stays the body.
 
+mod idem;
 mod upload;
 
 use std::io::{self, Read, Write};
@@ -97,7 +103,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
-     trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
+     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]   (generated when absent)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
      operations show <op_id>\n          \
@@ -242,12 +248,13 @@ pub(crate) enum Command {
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
-    /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
+    /// `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26): `PUT
     /// /v1/system/trust` of the file's exact bytes under `If-Match: "<generation>"`.
     TrustUpdate {
         file: PathBuf,
         if_match: u64,
-        key: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes (WP-D1-14).
+        key: Option<String>,
     },
     /// `operations list` (S6-R17): `GET /v1/operations`.
     OperationsList,
@@ -790,10 +797,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let command = match (words.as_slice(), resume) {
         (["trust", "update"], None) => {
-            let (Some(file), Some(g), Some(key)) = update else {
-                return Err(
-                    "trust update needs --file, --if-match and --idempotency-key".to_owned(),
-                );
+            // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
+            let (Some(file), Some(g), key) = update else {
+                return Err("trust update needs --file and --if-match".to_owned());
             };
             // S6-R26: the If-Match generation is a decimal u64; the key passes the SEAM-20 §3.14 validator
             let if_match = g
@@ -801,14 +807,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .ok()
                 .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))?;
-            nv_stx_mgmt_api::package::idempotency(key).map_err(|_| {
-                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
-                    .to_owned()
-            })?;
+            let key = key
+                .map(|k| {
+                    nv_stx_mgmt_api::package::idempotency(k)
+                        .map(str::to_owned)
+                        .map_err(|_| {
+                            "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                                .to_owned()
+                        })
+                })
+                .transpose()?;
             Command::TrustUpdate {
                 file: PathBuf::from(file),
                 if_match,
-                key: key.to_owned(),
+                key,
             }
         }
         (["health", "show"], None) => Command::HealthShow,
@@ -1270,6 +1282,8 @@ pub(crate) fn run_with(
     };
     // S6-R26: the body sent after the head; the policy file's exact bytes for `trust update`, else nothing
     let mut payload = Vec::new();
+    // WP-D1-14: the line a failed `trust update` ends with, naming its key and the replay
+    let mut replay = None;
     let (built, mutation) = match &command {
         Command::TrustUpdate {
             file,
@@ -1283,8 +1297,17 @@ pub(crate) fn run_with(
                     return EXIT_USAGE;
                 }
             };
+            // per SEAM-17 §3.24.1: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(replay_line(&key, *if_match));
             (
-                client.trust_update_head(*if_match, key, payload.len()),
+                client.trust_update_head(*if_match, &key, payload.len()),
                 true,
             )
         }
@@ -1360,14 +1383,30 @@ pub(crate) fn run_with(
                 0
             } else {
                 let _ = writeln!(err, "HTTP {status}");
+                if let Some(line) = &replay {
+                    let _ = writeln!(err, "{line}");
+                }
                 problem_exit(&body)
             }
         }
         Err(f) => {
             report_failure(r, &f, err);
+            // SEAM-20 INV-ERR-14: a lost answer to a mutation names the key that replays it, never a new one
+            if let Some(line) = &replay {
+                let _ = writeln!(err, "{line}");
+            }
             transport_exit(&f, mutation)
         }
     }
+}
+
+/// The stderr line a failed `trust update` ends with (WP-D1-14): per SEAM-20 §3.26, how to reconcile, by replaying the
+/// same file and generation under the same `key`. A fixed form: the file's path and bytes are never echoed.
+pub(crate) fn replay_line(key: &str, if_match: u64) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match} \
+         --idempotency-key {key})"
+    )
 }
 
 #[cfg(test)]
