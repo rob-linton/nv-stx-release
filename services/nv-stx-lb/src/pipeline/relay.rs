@@ -379,6 +379,19 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
+    /// B3: an unresolved GET the worker refused before any client byte renders as a resolved GET's refusal would (a
+    /// miss and a current delete marker are the one concealed NoSuchKey, IO_NOT_FOUND; 412; 416; 403 unreleased).
+    fn unresolved_refusal(&self, r: &Relay<'_, '_>, e: ExecFail) -> S3Error {
+        // SEAM-14 INV-AUZ-29: the worker found the decision's policy or a guard moved since it was read; the cached
+        // answer for this credential and bucket is dropped, and the request refused
+        if e.code == auz::AUZ_STALE_GENERATION || e.code == dm::DM_STALE_GENERATION {
+            self.policy_cache
+                .evict(&r.ev.credential, &r.decided.bucket.bucket);
+        }
+        let c = unresolved_get_code(e.code);
+        exec_err(ExecFail { code: c, ..e })
+    }
+
     /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
     fn resolve_request(r: &Relay<'_, '_>, scope: NamespaceScope, key_bytes: &[u8]) -> ResolveRead {
         ResolveRead {
@@ -707,11 +720,21 @@ impl<C: MonotonicClock> Pipeline<C> {
                 _ => None,
             },
         };
-        // WP RDMA R1: a cuObject GET (a signed `x-amz-rdma-token`, admitted by CP-021) keeps the resolved path below,
-        // which checks the client's region against the resolved length before any transfer and writes the body there;
-        // the unresolved read would serve it inline over the connection, a transport the client did not ask for
-        let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
-        if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
+        // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): CP-021 admitted the token only signed and only with a
+        // provider (`with_cuobject_get`); the descriptor is parsed before any read, and a malformed one, or one with no
+        // provider, never reaches a transfer. A cuObject GET's body goes into the client's region, never inline
+        let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p).filter(|_| get) {
+            None => None,
+            Some(t) => {
+                let Some(w) = self.direct.clone() else {
+                    return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
+                };
+                let d = nv_stx_transport::cuobject::Descriptor::parse(t)
+                    .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
+                Some((w, d))
+            }
+        };
+        if let (true, Some(if_match)) = (get, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
@@ -746,48 +769,43 @@ impl<C: MonotonicClock> Pipeline<C> {
             let adapter = &self.adapter;
             let request_id = &r.header.request_id;
             let close = r.close;
+            if let Some((writer, region)) = direct {
+                // WP RDMA R1, resolved once: the worker's HeadConfirm names the bytes it serves, and they must fit the
+                // client's region, else 416 before any byte is written (the SEAM-07 §3.20 "Ranges" row); nothing of the
+                // head goes into the region, it reaches the client with `x-amz-rdma-reply` once every byte is written
+                let mut misfit = false;
+                // this request's own copy for the check, dropped with it (the sink takes the descriptor)
+                let bounds = region.clone();
+                let fits = |len: u64| bounds.holds(0, len);
+                let mut render = |hc: &px::HeadConfirm| -> Option<Vec<u8>> {
+                    let (head, len) = confirmed_head(adapter, hc, requested, request_id)?;
+                    if !fits(len) {
+                        misfit = true;
+                        return None;
+                    }
+                    rendered = Some((head, len));
+                    Some(Vec::new())
+                };
+                let mut sink = super::direct::DirectSink::new(writer, region);
+                let mut out = GetOut::pending(&mut sink);
+                let result = exec
+                    .get_unresolved(&eh, parts, target, &mut render, &mut out)
+                    .await;
+                drop(out);
+                return match (result, rendered) {
+                    (Ok(()), Some((head, len))) if sink.written() == len => {
+                        direct_reply(head, len, close, body).await
+                    }
+                    (Ok(()), _) => Err(code(err::ERR_INTERNAL)),
+                    (Err(_), _) if misfit => Err(code(dm::DM_RANGE_INVALID)),
+                    // nothing is on the connection: the worker's refusal renders as on the inline path below
+                    (Err(e), _) => Err(self.unresolved_refusal(&r, e)),
+                };
+            }
             // the head the worker confirms is the one rendered: its generation, length, ETag, type, time, version
             // and the bytes it serves (SEAM-08 HeadConfirm 3-8), so headers and body come from one snapshot
             let mut render = |hc: &px::HeadConfirm| -> Option<Vec<u8>> {
-                let (first, end) = hc
-                    .served
-                    .map_or((0, hc.length), |s| (s.start, s.end_exclusive));
-                let len = end.checked_sub(first)?;
-                // a commit time ResolveRead would refuse to answer (ERR_INTERNAL) is never rendered either
-                if hc.last_modified_ms == 0 {
-                    return None;
-                }
-                let version = if hc.public_version.is_empty() {
-                    None
-                } else {
-                    let g = <[u8; 16]>::try_from(hc.public_version.as_slice())
-                        .ok()
-                        .and_then(|b| InternalGenerationId::from_bytes(b).ok())?;
-                    Some(PublicVersionId::Versioned(VersionToken::of(g)).to_string())
-                };
-                // HeadConfirm 9: the version's stored user metadata, from the same snapshot as the bytes
-                let meta = pairs(hc.user_metadata.iter().map(|e| (&e.name, &e.value)));
-                let head = adapter.render_success(
-                    SuccessOutcome::GetObjectHead {
-                        etag: &hc.etag,
-                        content_type: hc.content_type.as_bytes(),
-                        last_modified_ms: hc.last_modified_ms,
-                        version_id: version.as_deref().map(str::as_bytes),
-                        // `None` for no Range header: the whole object, 200
-                        range: requested.map(|_| ContentRange {
-                            first,
-                            last: end.saturating_sub(1),
-                            total: hc.length,
-                        }),
-                        user_metadata: &meta,
-                        content_length: len,
-                    },
-                    request_id,
-                );
-                // CP-021 refused the head (SEAM-07 INV-S3-19): nothing reaches the client, the stream is refused
-                if !(200..300).contains(&head.status) {
-                    return None;
-                }
+                let (head, len) = confirmed_head(adapter, hc, requested, request_id)?;
                 let framed = super::render::frame(&head, true, close);
                 rendered = Some((head, len));
                 Some(framed)
@@ -809,16 +827,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 (Ok(()), None) => Err(code(err::ERR_INTERNAL)),
                 // nothing on the connection yet: the worker's refusal renders as a resolved GET's would (a miss and a
                 // current delete marker are the one concealed NoSuchKey, IO_NOT_FOUND; 412; 416; 403 unreleased)
-                (Err(e), _) if !started => {
-                    // SEAM-14 INV-AUZ-29: the worker found the decision's policy or a guard moved since it was read;
-                    // the cached answer for this credential and bucket is dropped, and the request refused
-                    if e.code == auz::AUZ_STALE_GENERATION || e.code == dm::DM_STALE_GENERATION {
-                        self.policy_cache
-                            .evict(&r.ev.credential, &r.decided.bucket.bucket);
-                    }
-                    let c = unresolved_get_code(e.code);
-                    Err(exec_err(ExecFail { code: c, ..e }))
-                }
+                (Err(e), _) if !started => Err(self.unresolved_refusal(&r, e)),
                 (Err(e), rendered) => {
                     tracing::warn!(
                         err.code = e.code.name(),
@@ -836,21 +845,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
         }
         if get {
-            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
-            // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): CP-021 admitted the token only signed and only with a
-            // provider (`with_cuobject_get`); the descriptor is parsed before any read, and a malformed one, or one
-            // with no provider, never reaches a transfer
-            let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p) {
-                None => None,
-                Some(t) => {
-                    let Some(w) = self.direct.clone() else {
-                        return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
-                    };
-                    let d = nv_stx_transport::cuobject::Descriptor::parse(t)
-                        .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
-                    Some((w, d))
-                }
-            };
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists (an If-Match list the
+            // worker cannot check; a cuObject GET's region is checked below, as on the unresolved path)
             let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
@@ -1348,7 +1344,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
         std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
         nv_stx_transport::cuobject::Descriptor,
     ),
-    mut rendered: S3Response,
+    rendered: S3Response,
     close: bool,
     body: &mut W,
 ) -> Result<Relayed, S3Error> {
@@ -1369,6 +1365,63 @@ async fn direct_get<W: AsyncWrite + Unpin>(
     if sink.written() != read.len {
         return Err(code(err::ERR_INTERNAL));
     }
+    direct_reply(rendered, sink.written(), close, body).await
+}
+
+/// B3: the success head of an unresolved GET, rendered from the worker's `HeadConfirm` (its generation, length, ETag,
+/// type, time, version, user metadata and the bytes it serves, SEAM-08 HeadConfirm 3-9), so headers and body come from
+/// one snapshot; with the length of the bytes served. `None` refuses the stream: a commit time `ResolveRead` would
+/// refuse to answer, a malformed version or served range, or a head CP-021 refuses (SEAM-07 INV-S3-19).
+fn confirmed_head(
+    adapter: &nv_stx_cp_021_s3::adapter::Cp021Adapter,
+    hc: &px::HeadConfirm,
+    requested: Option<RangeSpec>,
+    request_id: &nv_stx_types::id::RequestId,
+) -> Option<(S3Response, u64)> {
+    let (first, end) = hc
+        .served
+        .map_or((0, hc.length), |s| (s.start, s.end_exclusive));
+    let len = end.checked_sub(first)?;
+    if hc.last_modified_ms == 0 {
+        return None;
+    }
+    let version = if hc.public_version.is_empty() {
+        None
+    } else {
+        let g = <[u8; 16]>::try_from(hc.public_version.as_slice())
+            .ok()
+            .and_then(|b| InternalGenerationId::from_bytes(b).ok())?;
+        Some(PublicVersionId::Versioned(VersionToken::of(g)).to_string())
+    };
+    let meta = pairs(hc.user_metadata.iter().map(|e| (&e.name, &e.value)));
+    let head = adapter.render_success(
+        SuccessOutcome::GetObjectHead {
+            etag: &hc.etag,
+            content_type: hc.content_type.as_bytes(),
+            last_modified_ms: hc.last_modified_ms,
+            version_id: version.as_deref().map(str::as_bytes),
+            // `None` for no Range header: the whole object, 200
+            range: requested.map(|_| ContentRange {
+                first,
+                last: end.saturating_sub(1),
+                total: hc.length,
+            }),
+            user_metadata: &meta,
+            content_length: len,
+        },
+        request_id,
+    );
+    (200..300).contains(&head.status).then_some((head, len))
+}
+
+/// WP RDMA R1: every one of the `written` bytes is in the client's region; the rendered head reaches the client now,
+/// with `Content-Length: 0` and `x-amz-rdma-reply` naming them.
+async fn direct_reply<W: AsyncWrite + Unpin>(
+    mut rendered: S3Response,
+    written: u64,
+    close: bool,
+    body: &mut W,
+) -> Result<Relayed, S3Error> {
     for (name, value) in &mut rendered.headers {
         if name.eq_ignore_ascii_case("Content-Length") {
             *value = "0".to_owned();
@@ -1376,7 +1429,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
     }
     rendered
         .headers
-        .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
+        .push(("x-amz-rdma-reply", super::direct::reply(written)));
     let framed = super::render::frame(&rendered, true, close);
     body.write_all(&framed)
         .await

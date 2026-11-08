@@ -7571,8 +7571,9 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     // cuObject GET was served inline over the connection, a transport its client did not ask for (SEAM-07 §3.20)
     const TOKEN: &str =
         "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
-    // ALLOW: the signed cuObject GET resolves (one C2 ResolveRead), its bytes go into the client's region through the
-    // provider, and the reply is the head with `x-amz-rdma-reply` and no body on the connection
+    // ALLOW: the signed cuObject GET is resolved once, by the worker (no C2 ResolveRead: resolve-once, R1), its bytes go
+    // into the client's region through the provider, and the reply is the head with `x-amz-rdma-reply` and no body on
+    // the connection
     let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
     let (a, d, written) = one_served_get(
         "rdma-served",
@@ -7607,7 +7608,30 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
             .any(|x| x == SERVED_BYTES),
         "no object byte on the connection"
     );
-    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 1);
+    assert_eq!(
+        d.calls(crate::pipeline::double::RESOLVE_READ),
+        0,
+        "resolved once, by the worker"
+    );
+    // DENY: a region smaller than the bytes the worker serves (4 of 5) is 416 before any byte is written, and nothing
+    // of the object reaches the connection either
+    const SMALL: &str =
+        "00007f0000001000:00000004:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let (a, d, written) = one_served_get(
+        "rdma-small",
+        w.clone(),
+        signed("GET", "/own/k", &[("x-amz-rdma-token", SMALL)]),
+    );
+    assert_eq!(a.response.status, 416, "{:?}", a.code.name());
+    assert!(w.0.lock().unwrap().is_empty(), "no RDMA write");
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|x| x == SERVED_BYTES),
+        "no object byte on the connection"
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
     // PRESERVE: a GET with no token takes the unresolved read (no ResolveRead), no RDMA write, its body inline
     let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
     let (a, d, written) = one_served_get("rdma-plain", w.clone(), get_own());
