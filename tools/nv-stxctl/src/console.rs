@@ -13,12 +13,6 @@
 //!   ends the console's management of the card (a card is never unclaimed or reset by either, INV-CON-10, -11); a
 //!   repeat answers the same device with nothing written. An unknown card is the concealed 404 (5); a lost answer is
 //!   12.
-//! - `console devices desired-state show <node_id>` and `console devices desired-state set <node_id> --file <json>
-//!   --if-match <revision>` (slice 6; SEAM-23 §3.15.2, §3.23): `GET` and `PUT
-//!   /v1/system/registered-devices/{node_id}/desired-state`. `set` sends the file's exact bytes (at most 1 MiB; the
-//!   console checks the document) under `If-Match: "r<revision>"`, the revision `show` printed; a stale revision is the
-//!   console's 412 and nothing is written. Desired state executes nothing on the card (OD-CON-10); a lost answer to a
-//!   `set` is 12.
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
 //!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
 //!   one pending authorization a card displays.
@@ -87,10 +81,6 @@ const DEFAULT_ACTIONS: [&str; 7] = [
 ];
 /// The approve `reason` when `--reason` is absent.
 const DEFAULT_REASON: &str = "approved with nv-stxctl";
-/// The desired-state suffix of a registered device (SEAM-23 §3.15.2).
-const DESIRED_STATE_SUFFIX: &str = "/desired-state";
-/// The largest desired-state document `set` sends.
-const MAX_DESIRED_BYTES: u64 = 1 << 20;
 /// The revoke `reason` when `--reason` is absent.
 const DEFAULT_REVOKE_REASON: &str = "revoked with nv-stxctl";
 /// The deny `reason` when `--reason` is absent.
@@ -116,17 +106,6 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console devices remove <node_id>`: `DELETE …/{node_id}`.
     DevicesRemove(String),
-    /// `console devices desired-state show <node_id>`: `GET …/{node_id}/desired-state`.
-    DesiredShow(String),
-    /// `console devices desired-state set <node_id> --file <json> --if-match <revision>`: `PUT …/desired-state`.
-    DesiredSet {
-        /// The card's `nd_…` ID.
-        node_id: String,
-        /// The desired-state document, sent as its exact bytes.
-        file: PathBuf,
-        /// The revision the caller read (`If-Match: "r<revision>"`).
-        if_match: u64,
-    },
     /// `console authorizations list [--user-code <code>]`.
     AuthorizationsList {
         /// The user code a card displays; `None` lists every pending authorization.
@@ -173,7 +152,6 @@ impl ConsoleCommand {
                 | Self::AuthorizationsDeny { .. }
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
-                | Self::DesiredSet { .. }
                 | Self::PackagesUpload { .. }
         )
     }
@@ -275,8 +253,6 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
-    // slice 6: `desired-state set`'s own options
-    let (mut file, mut if_match) = (None, None);
     // slice 7: `packages upload`'s own option
     let mut resume = None;
     let mut it = argv.iter();
@@ -291,8 +267,6 @@ pub(crate) fn parse_argv_with(
             "--fingerprint" => &mut fingerprint,
             "--actions" => &mut actions_flag,
             "--reason" => &mut reason,
-            "--file" => &mut file,
-            "--if-match" => &mut if_match,
             "--resume" => &mut resume,
             "--ca-file" => {
                 return Err(
@@ -333,26 +307,6 @@ pub(crate) fn parse_argv_with(
             }
         }
         ["console", "devices", "remove", id] => ConsoleCommand::DevicesRemove(node_id(id)?),
-        ["console", "devices", "desired-state", "show", id] => {
-            ConsoleCommand::DesiredShow(node_id(id)?)
-        }
-        ["console", "devices", "desired-state", "set", id] => {
-            let (Some(f), Some(g)) = (file, if_match) else {
-                return Err(
-                    "desired-state set needs --file <json> and --if-match <revision>".to_owned(),
-                );
-            };
-            ConsoleCommand::DesiredSet {
-                node_id: node_id(id)?,
-                file: PathBuf::from(f),
-                // the revision `show` printed: a decimal u64, so it can never reshape the header
-                if_match: g
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
-                    .ok_or_else(|| format!("--if-match {g} is not a decimal revision"))?,
-            }
-        }
         ["console", "packages", "upload", f] => ConsoleCommand::PackagesUpload {
             file: PathBuf::from(f),
             resume: resume.map(str::to_owned),
@@ -391,9 +345,7 @@ pub(crate) fn parse_argv_with(
         _ => {
             return Err(
                 "console authority serves `console devices list|show|remove <node_id>`, `console devices revoke \
-                 <node_id> [--reason <text>]`, `console devices desired-state show <node_id>`, `console devices \
-                 desired-state set <node_id> --file <json> --if-match <revision>`, `console packages upload <file.nvx> \
-                 [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
+                 <node_id> [--reason <text>]`, `console packages upload <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`; node verbs need node authority"
@@ -416,13 +368,6 @@ pub(crate) fn parse_argv_with(
         );
     }
     let revoke = matches!(command, ConsoleCommand::DevicesRevoke { .. });
-    if !matches!(command, ConsoleCommand::DesiredSet { .. })
-        && (file.is_some() || if_match.is_some())
-    {
-        return Err(
-            "--file and --if-match belong to `console devices desired-state set` only".to_owned(),
-        );
-    }
     if resume.is_some() && !matches!(command, ConsoleCommand::PackagesUpload { .. }) {
         return Err("--resume belongs to `console packages upload` only".to_owned());
     }
@@ -468,18 +413,14 @@ fn head_for(
     host: &str,
     token: Option<&str>,
     json_len: Option<usize>,
-    if_match: Option<u64>,
 ) -> Option<String> {
     let head = get_request(path, host, token, USER_AGENT).ok()?;
     let rest = head.strip_prefix("GET ")?;
     let rest = rest.strip_suffix("Connection: close\r\n\r\n")?;
-    let pre = if_match.map_or_else(String::new, |r| format!("If-Match: \"r{r}\"\r\n"));
     let body = json_len.map_or_else(String::new, |len| {
         format!("Content-Type: application/json\r\nContent-Length: {len}\r\n")
     });
-    Some(format!(
-        "{method} {rest}{pre}{body}Connection: close\r\n\r\n"
-    ))
+    Some(format!("{method} {rest}{body}Connection: close\r\n\r\n"))
 }
 
 /// One request to the console over a new connection verified by the pinned anchor (SEAM-23 INV-CON-13): the console is
@@ -660,53 +601,17 @@ pub(crate) fn run(
             serde_json::json!({ "reason": reason })
                 .to_string()
                 .into_bytes(),
-            None,
         )),
         ConsoleCommand::DevicesRemove(node_id) => Some((
             "DELETE",
             format!("{REGISTERED_DEVICES_PATH}/{node_id}"),
             Vec::new(),
-            None,
         )),
-        ConsoleCommand::DesiredSet {
-            node_id,
-            file,
-            if_match,
-        } => {
-            // the file's exact bytes, read before any connection
-            let shown = file.display();
-            let doc = match std::fs::metadata(file) {
-                Ok(m) if m.is_file() && m.len() <= MAX_DESIRED_BYTES => std::fs::read(file),
-                Ok(_) => {
-                    let _ = writeln!(err, "nv-stxctl: {shown} is not a file of at most 1 MiB");
-                    return EXIT_USAGE;
-                }
-                Err(e) => Err(e),
-            };
-            let doc = match doc {
-                Ok(d) if !d.is_empty() => d,
-                Ok(_) => {
-                    let _ = writeln!(err, "nv-stxctl: {shown} is empty");
-                    return EXIT_USAGE;
-                }
-                Err(e) => {
-                    let _ = writeln!(err, "nv-stxctl: cannot read {shown}: {e}");
-                    return EXIT_USAGE;
-                }
-            };
-            Some((
-                "PUT",
-                format!("{REGISTERED_DEVICES_PATH}/{node_id}{DESIRED_STATE_SUFFIX}"),
-                doc,
-                Some(*if_match),
-            ))
-        }
         _ => None,
     };
-    if let Some((method, path, payload, if_match)) = mutation {
+    if let Some((method, path, payload)) = mutation {
         let json_len = (!payload.is_empty()).then_some(payload.len());
-        let Some(head) = head_for(method, &path, &host, token.as_deref(), json_len, if_match)
-        else {
+        let Some(head) = head_for(method, &path, &host, token.as_deref(), json_len) else {
             let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
             return EXIT_USAGE;
         };
@@ -719,15 +624,10 @@ pub(crate) fn run(
     let (target, approve) = match &c.command {
         ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
         ConsoleCommand::DevicesShow(id) => (format!("{REGISTERED_DEVICES_PATH}/{id}"), None),
-        ConsoleCommand::DesiredShow(id) => (
-            format!("{REGISTERED_DEVICES_PATH}/{id}{DESIRED_STATE_SUFFIX}"),
-            None,
-        ),
         ConsoleCommand::PackagesCache => (PACKAGE_CACHE_PATH.to_owned(), None),
         // answered above
         ConsoleCommand::DevicesRevoke { .. }
         | ConsoleCommand::DevicesRemove(_)
-        | ConsoleCommand::DesiredSet { .. }
         | ConsoleCommand::PackagesUpload { .. } => {
             return EXIT_INTERNAL;
         }
@@ -832,14 +732,7 @@ pub(crate) fn run(
             )
         }
     };
-    let Some(head) = head_for(
-        "POST",
-        &path,
-        &host,
-        token.as_deref(),
-        Some(payload.len()),
-        None,
-    ) else {
+    let Some(head) = head_for("POST", &path, &host, token.as_deref(), Some(payload.len())) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
         return EXIT_USAGE;
     };
