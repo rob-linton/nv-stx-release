@@ -2106,6 +2106,10 @@ impl StateView for DevView {
     fn bep(&self, _scope: &NamespaceScope, _bep: BucketEncryptionProfileId) -> Option<BepView> {
         None
     }
+    fn read_fault(&self) -> bool {
+        // Every answer comes from memory loaded before the decision; no read here can fail.
+        false
+    }
 }
 
 // ---- the run-scoped test PKI
@@ -2388,7 +2392,7 @@ enum LeaseAnswer {
 }
 
 /// The tool-private index of each refusing row.
-const DENY_ROWS: [DenyRow; 13] = [
+const DENY_ROWS: [DenyRow; 14] = [
     DenyRow::Proposal,
     DenyRow::Renewal,
     DenyRow::Transport,
@@ -2402,6 +2406,7 @@ const DENY_ROWS: [DenyRow; 13] = [
     DenyRow::Ttl,
     DenyRow::AuditReserve,
     DenyRow::PoolBatch,
+    DenyRow::StateFault,
 ];
 
 impl LeaseAnswer {

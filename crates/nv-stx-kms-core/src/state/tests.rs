@@ -41,7 +41,10 @@ use crate::policy::{
 };
 use crate::seal::manifest::ReleaseFloor;
 use crate::state::codec::{Record, RecordError};
-use crate::state::families::{META_STORE_FORMAT, i64_from_ordered, meta_key, ordered_i64};
+use crate::state::families::{
+    Family, META_STORE, META_STORE_FORMAT, META_STORE_SEALED, i64_from_ordered, meta_key,
+    ordered_i64,
+};
 use crate::state::records::{
     AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
     KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
@@ -50,8 +53,8 @@ use crate::state::records::{
     WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
-    EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, OpenOptions, STORE_FILE,
-    SekSource, Store, StoreError, VersionCreate, ViewContext,
+    EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, MetaSealFault,
+    OpenOptions, STORE_FILE, SekSource, Store, StoreError, VersionCreate, ViewContext,
 };
 
 // ---- fixtures -----------------------------------------------------------------------------------------------
@@ -1349,4 +1352,169 @@ fn expired_leases_are_not_returned_by_the_view() {
             }
         )
     );
+}
+
+// ---- fail-closed reads (pilot review M2) --------------------------------------------------------------------
+
+const STATE_FAULT: LeaseDecision = LeaseDecision::Denied(
+    KeyStatus::Unavailable,
+    DenyDetail {
+        row: DenyRow::StateFault,
+        code: Some("KMS_STATE_CORRUPT"),
+    },
+);
+
+#[test]
+fn decide_lease_refuses_over_a_faulted_store_view() {
+    let dir = TempDir::new("fault");
+    let store = open(&dir, &opts(5)).unwrap();
+    populate(&store);
+    let held = lease_rec(0x22, T0, 600_000);
+    store.record_lease(&entry(9, T0), &held).unwrap();
+
+    // ALLOW: without a fault a new lease ID is granted, and the held one fails the duplicate check.
+    let view = store.view(view_ctx(entry(10, T0))).unwrap();
+    assert!(matches!(
+        decide_lease(&view, &proposal(0x23, T0)),
+        LeaseDecision::Granted { .. }
+    ));
+    assert_eq!(
+        decide_lease(&view, &proposal(0x22, T0)),
+        LeaseDecision::Denied(
+            KeyStatus::ProtocolViolation,
+            DenyDetail {
+                row: DenyRow::Proposal,
+                code: None
+            }
+        )
+    );
+    assert!(!view.read_fault());
+    drop(view);
+
+    // DENY: the lease family faults. The held lease reads as absent, so the duplicate check alone would pass the
+    // Acquire; the fault refuses it, and a new lease ID too.
+    let mut view = store.view(view_ctx(entry(10, T0))).unwrap();
+    view.inject_read_fault(Family::Lease);
+    assert_eq!(decide_lease(&view, &proposal(0x22, T0)), STATE_FAULT);
+    assert!(view.read_fault());
+    assert!(matches!(view.fault(), Some(StoreError::Io(_))));
+    assert_eq!(view.lease(&scope(), held.lease_id), None, "the stand-in");
+    assert_eq!(decide_lease(&view, &proposal(0x23, T0)), STATE_FAULT);
+    drop(view);
+
+    // DENY: the revocation family faults (read only for the grant's revocation_seq_at_issue). Its stand-in is 0, never
+    // u64::MAX, and the entry is refused.
+    let mut view = store.view(view_ctx(entry(10, T0))).unwrap();
+    view.inject_read_fault(Family::Revocation);
+    assert_eq!(decide_lease(&view, &proposal(0x23, T0)), STATE_FAULT);
+    assert_eq!(view.revocation_seq(), RevocationSeq(0));
+    drop(view);
+
+    // DENY: a fault on any other family read by the rows (here the key version) is refused the same way.
+    let mut view = store.view(view_ctx(entry(10, T0))).unwrap();
+    view.inject_read_fault(Family::Version);
+    assert_eq!(decide_lease(&view, &proposal(0x23, T0)), STATE_FAULT);
+    drop(view);
+
+    // ALLOW again: the same request over a fresh view without a fault.
+    let view = store.view(view_ctx(entry(10, T0))).unwrap();
+    assert!(matches!(
+        decide_lease(&view, &proposal(0x23, T0)),
+        LeaseDecision::Granted { .. }
+    ));
+    assert!(view.fault().is_none());
+}
+
+// ---- authenticated Meta (pilot review M1) -------------------------------------------------------------------
+
+/// Reads one raw value from a table of a closed store.
+fn raw_get(dir: &TempDir, table_name: &str, key: &[u8]) -> Option<Vec<u8>> {
+    let db = redb::Database::create(dir.path().join(STORE_FILE)).unwrap();
+    let rtx = redb::ReadableDatabase::begin_read(&db).unwrap();
+    let def: redb::TableDefinition<'_, &[u8], &[u8]> = redb::TableDefinition::new(table_name);
+    let t = rtx.open_table(def).unwrap();
+    redb::ReadableTable::get(&t, key)
+        .unwrap()
+        .map(|v| v.value().to_vec())
+}
+
+#[test]
+fn tampered_plaintext_meta_is_refused_at_open() {
+    let dir = TempDir::new("meta");
+    {
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+    }
+    let meta_store = meta_key(META_STORE);
+    let meta_sealed = meta_key(META_STORE_SEALED);
+    let original = raw_get(&dir, "kms.f7f", &meta_store).unwrap();
+    let sealed = raw_get(&dir, "kms.f7f", &meta_sealed).unwrap();
+    let rec = StoreMetaRecord::from_record_bytes(&original).unwrap();
+    assert_eq!(rec.applied, Some(stamp(8)));
+    assert_eq!(rec.min_software, software(5));
+    assert_ne!(sealed, original, "the copy is sealed, not plaintext");
+
+    // ALLOW: an untouched store opens, with peers' floor at its stamp, and its records verify.
+    let mut at_floor = opts(5);
+    at_floor.persisted_floor = Some(stamp(8));
+    let store = open(&dir, &at_floor).unwrap();
+    assert!(store.verify_records().is_ok());
+    drop(store);
+
+    let refused = StoreError::MetaUnauthenticated(MetaSealFault::Mismatch);
+
+    // DENY: a raised applied stamp (to pass a peer floor the store does not meet).
+    let mut raised = rec.clone();
+    raised.applied = Some(stamp(1000));
+    raw_put(
+        &dir,
+        "kms.f7f",
+        &meta_store,
+        Some(&raised.to_record_bytes().unwrap()),
+    );
+    let mut ahead = opts(5);
+    ahead.persisted_floor = Some(stamp(1000));
+    let err = open(&dir, &ahead).unwrap_err();
+    assert_eq!(err, refused);
+    assert_eq!(err.code(), Some("KMS_STATE_CORRUPT"));
+    assert_eq!(open(&dir, &opts(5)).unwrap_err(), refused);
+
+    // DENY: a lowered min_software (to let an older binary open the store), for that binary and for the current one.
+    let mut lowered = rec.clone();
+    lowered.min_software = software(1);
+    raw_put(
+        &dir,
+        "kms.f7f",
+        &meta_store,
+        Some(&lowered.to_record_bytes().unwrap()),
+    );
+    assert_eq!(open(&dir, &opts(3)).unwrap_err(), refused);
+    assert_eq!(open(&dir, &opts(5)).unwrap_err(), refused);
+
+    // DENY: the sealed copy missing, or not opening under the SEK and its context.
+    raw_put(&dir, "kms.f7f", &meta_store, Some(&original));
+    raw_put(&dir, "kms.f7f", &meta_sealed, None);
+    assert_eq!(
+        open(&dir, &opts(5)).unwrap_err(),
+        StoreError::MetaUnauthenticated(MetaSealFault::Missing)
+    );
+    let mut flipped = sealed.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    raw_put(&dir, "kms.f7f", &meta_sealed, Some(&flipped));
+    assert_eq!(
+        open(&dir, &opts(5)).unwrap_err(),
+        StoreError::MetaUnauthenticated(MetaSealFault::Unopenable)
+    );
+
+    // ALLOW again once both values are the store's own; a write keeps them in step.
+    raw_put(&dir, "kms.f7f", &meta_sealed, Some(&sealed));
+    let store = open(&dir, &at_floor).unwrap();
+    store
+        .record_lease(&entry(9, T0), &lease_rec(0x22, T0, 600_000))
+        .unwrap();
+    drop(store);
+    let mut later = opts(5);
+    later.persisted_floor = Some(stamp(9));
+    drop(open(&dir, &later).unwrap());
 }

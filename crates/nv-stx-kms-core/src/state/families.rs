@@ -69,7 +69,8 @@ impl Family {
     }
 
     /// Whether values are sealed with `kms-store-gcm-v1` under the SEK. Meta stays plaintext so a sealed member can
-    /// run the format guard before unseal; the expiry index holds empty values.
+    /// run the format guard before unseal (its record is authenticated by a sealed copy, [`META_STORE_SEALED`]); the
+    /// expiry index holds empty values.
     pub const fn sealed(self) -> bool {
         !matches!(self, Family::Meta | Family::LeaseExpiry)
     }
@@ -97,6 +98,11 @@ impl Family {
 pub const META_STORE_FORMAT: &str = "store_format";
 /// Meta name of the `StoreMetaRecord` (0x227F): `min_software` and the last applied stamp.
 pub const META_STORE: &str = "store";
+/// Meta name of the SEK-sealed copy of the `StoreMetaRecord` (`kms-store-gcm-v1`, context bound to this key, family
+/// `0x7F` and struct 0x227F; chosen here). Written with every [`META_STORE`] write, in the same transaction; the store
+/// opens only when the two agree. It stands in for the AuSK signature SEAM-22 §3.12 names for Meta, which is still
+/// owed.
+pub const META_STORE_SEALED: &str = "store_sealed";
 
 fn key(f: Family, cap: usize) -> Vec<u8> {
     let mut k = Vec::with_capacity(cap);
