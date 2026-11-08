@@ -499,6 +499,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.topology.get" => node_topology(&params, &session, host),
         // node.toml's effective [resources] (SEAM-19 §3.10), self only, for node.admin only
         "system.nodes.resource_policy.get" => node_resource_policy(&params, &session, host),
+        // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
+        "system.audit.list" => {
+            system_audit(rq.target.split_once('?').map(|(_, q)| q), &session, host)
+        }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
@@ -649,6 +653,33 @@ fn node_resource_policy(params: &[(&str, &str)], v: &VerifiedSession, host: &Cla
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
     json_200(&resource_policy_view(own, resources))
+}
+
+/// `GET /v1/system/audit` (S6m; SEAM-17 §3.12 Evidence row, SEAM-18 §3.10): one page of this node's audit events,
+/// oldest first. Guard order: the session (checked by the caller, 401), then node.admin (the restricted claim session
+/// 403), then the query, then the journal; an unreadable journal is 503, never an empty list (SEAM-17 INV-MGT-04).
+fn system_audit(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // SEAM-14 INV-AUZ-13: the node's audit is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let principal = *v.principal_id.as_bytes();
+    let q = match super::audit_read::parse_query(query, &principal, host.node.as_bytes()) {
+        Ok(q) => q,
+        Err(super::audit_read::QueryError::Field(f)) => {
+            return Answer::Refused(Refusal::field(f));
+        }
+        // SEAM-17 INV-MGT-09: every bad cursor is the one refusal
+        Err(super::audit_read::QueryError::Cursor) => {
+            return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_INVALID_CURSOR));
+        }
+    };
+    let Ok(records) = host.store.audit_records() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&super::audit_read::list_view(
+        &records, q, &principal, &host.node,
+    ))
 }
 
 /// The view v1 of node.toml's effective `[resources]`: the preset in its `<name>@<revision>` Display form and the

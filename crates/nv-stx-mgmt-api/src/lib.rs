@@ -10,6 +10,8 @@
     clippy::arithmetic_side_effects
 )]
 
+/// The node's audit events (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10): `GET /v1/system/audit`.
+pub mod audit;
 pub mod auth;
 pub mod console;
 #[cfg(feature = "dev")]

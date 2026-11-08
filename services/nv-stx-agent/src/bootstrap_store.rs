@@ -85,6 +85,14 @@ pub(crate) trait Journal: Send {
     fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
         self.append_batch(records)
     }
+    /// The `0x0100` frames compaction moved to `audit-` files, in seq order (SEAM-19 §3.20 layout): the agent's
+    /// [`Store`] reads them from disk; a test double without compaction has none.
+    ///
+    /// # Errors
+    /// An `audit-` file that cannot be read or does not scan.
+    fn audit_archive(&self) -> Result<Vec<Frame>, PersistError> {
+        Ok(Vec::new())
+    }
 }
 
 impl Journal for Store {
@@ -109,6 +117,9 @@ impl Journal for Store {
     }
     fn read_only(&self) -> bool {
         Store::read_only(self).is_some()
+    }
+    fn audit_archive(&self) -> Result<Vec<Frame>, PersistError> {
+        self.audit_frames().collect()
     }
 }
 
@@ -324,6 +335,27 @@ impl JournalBootstrapStore {
         let (_, _, bytes) = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
             .map_err(|_| StoreError::Unavailable)?;
         self.append_audit_bytes(&bytes)
+    }
+
+    /// Every `0x0100` record the host journal holds, as `(seq, payload)` in ascending seq with no seq twice: the
+    /// compacted `audit-` files first, then the live log (a record in both is taken once, from the `audit-` file).
+    /// Read under the journal's lock, so the page is one consistent reading (`GET /v1/system/audit`, SEAM-18 §3.10).
+    ///
+    /// # Errors
+    /// `Unavailable` for a damaged or read-only handle, or an `audit-` file that does not scan: never an empty list.
+    pub(crate) fn audit_records(&self) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
+        self.with(|_, j| {
+            let archived = j.audit_archive().map_err(|_| StoreError::Unavailable)?;
+            let mut by_seq = std::collections::BTreeMap::new();
+            for f in archived
+                .into_iter()
+                .chain(j.frames().iter().cloned())
+                .filter(|f| f.record_type == AUDIT_RECORD)
+            {
+                by_seq.entry(f.seq).or_insert(f.payload);
+            }
+            Ok(by_seq.into_iter().collect())
+        })
     }
 
     /// Appends one audit-only J1 event, its exact SEAM-18 bytes, through [`Journal::append_audit_event`].
