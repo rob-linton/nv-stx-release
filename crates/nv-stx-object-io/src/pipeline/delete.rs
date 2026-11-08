@@ -427,7 +427,8 @@ async fn delete_named<T: GuardedTxn + Send>(
 
 /// The newest live version of the key older than `below` (its order position), probing order positions downward in
 /// batches of [`SUCCESSOR_BATCH`] point reads (one round trip each; `GuardedTxn::scan` is deferred, SEAM-03 §3.7a).
-/// Every version write rewrites the head, which this transaction holds locked, so no position can gain a row under it.
+/// Every version write rewrites the head, which this transaction holds locked, so no position can gain a row under it;
+/// a row removed since this transaction's snapshot is caught by reading each candidate's version locked (latest).
 async fn successor<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
@@ -452,7 +453,11 @@ async fn successor<T: GuardedTxn + Send>(
                 key: req.key.clone(),
                 generation: generation_of(&row.record.generation)?,
             };
-            if let Some(v) = txn.get::<ObjectVersion>(&key).await?
+            // review H1: a locking read, so it answers the latest committed row, as the head's does. A plain read answers
+            // this transaction's start snapshot, where a version a concurrent DELETE removed since is still present;
+            // the head would then name a version that no longer exists. Locked, a removed version reads absent and is
+            // skipped, and a DELETE of the candidate that has not committed yet waits on (or conflicts with) this one
+            if let Some(v) = txn.get_for_update::<ObjectVersion>(&key).await?
                 && is_live(&v.record, null_version)
             {
                 return Ok(Some(v.record));
