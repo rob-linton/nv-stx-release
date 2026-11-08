@@ -1193,7 +1193,7 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     };
     json_200(&NodeConfigView {
         node_id: host.node.to_text(),
-        authority_scope: AuthorityScopeWire::Node,
+        authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
         // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
         generation: NO_DESIRED_GENERATION,
         desired: NoDesiredDocument::NONE,
