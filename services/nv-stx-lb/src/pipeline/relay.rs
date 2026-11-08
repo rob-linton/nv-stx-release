@@ -709,7 +709,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             return match exec.delete(&eh, parts, target).await {
                 Ok(None) => Ok(deleted()),
                 // S4.6 slice 2: the provider made a delete marker current; the exec machine checked its version is
-                // SEAM-02 text, so it is rendered, never raw bytes of another form
+                // text of the SEAM-02 form, so it is rendered, never raw bytes of another form
                 Ok(Some(version_id)) => Ok(Relayed::Response(self.adapter.render_success(
                     SuccessOutcome::DeleteMarker {
                         version_id: &version_id,

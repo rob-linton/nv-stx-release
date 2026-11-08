@@ -1510,7 +1510,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     ) -> px::CommittedOutcome {
         px::CommittedOutcome {
             internal_generation: generation.as_bytes().to_vec(),
-            // SEAM-02 text form: `null`, or (S4.6 slice 2, an Enabled bucket's PUT) the version's own ID, the
+            // in the SEAM-02 text form: `null`, or (S4.6 slice 2, an Enabled bucket's PUT) the version's own ID, the
             // generation's canonical digits
             public_version_id: public_version_text(generation, versioned),
             etag: etag.to_vec(),
