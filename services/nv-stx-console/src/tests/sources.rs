@@ -768,7 +768,7 @@ fn a_failed_batch_writes_neither_the_source_nor_its_audit() {
 
 /// Slice 1b (#1423 review LOW-1): every directory on the walk must be the console's and not group- or
 /// other-writable, and the file must have one link. A directory owned by another uid needs root to make, so
-/// the ownership half is the same `st_uid == geteuid()` comparison the file check proves.
+/// the ownership half is proven on the pure predicate (`api::sources::tests`, `walked_dir_ok`).
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_writable_parent_or_a_second_link_refuses_the_credential() {

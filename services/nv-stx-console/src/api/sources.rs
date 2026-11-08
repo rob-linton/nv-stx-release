@@ -154,8 +154,16 @@ pub(crate) fn credential_name_ok(n: &str) -> bool {
         })
 }
 
-/// R3: whether `<state_dir>/sources/credentials/<name>` is a regular file owned by this process's effective uid with
-/// mode 0600. `sources` and `credentials` are each opened beneath their parent's fd with `O_DIRECTORY|O_NOFOLLOW`, so a
+/// Slice 1b (#1423 review LOW-1): a directory on the credential walk is the console's own and writable by no one
+/// else, so no other local account can rename one credential file onto another source's name.
+#[cfg(target_os = "linux")]
+fn walked_dir_ok(st_uid: u32, st_mode: u32, uid: u32) -> bool {
+    st_uid == uid && st_mode & 0o022 == 0
+}
+
+/// R3: whether `<state_dir>/sources/credentials/<name>` is a regular file with one link, owned by this process's
+/// effective uid with mode 0600, beneath state, sources and credentials directories that each pass `walked_dir_ok`.
+/// `sources` and `credentials` are each opened beneath their parent's fd with `O_DIRECTORY|O_NOFOLLOW`, so a
 /// symlink anywhere below the state directory refuses, and the file with `O_PATH|O_NOFOLLOW`, so its contents are never
 /// read and a symlink is seen as one (`fstat` on that fd).
 #[cfg(target_os = "linux")]
@@ -165,10 +173,8 @@ fn credential_file_ok(state_dir: &Path, name: &str) -> bool {
         return false;
     }
     let uid = rustix::process::geteuid().as_raw();
-    // slice 1b (#1423 review LOW-1): every directory on the walk is the console's own and writable by no one else, so
-    // no other local account can rename one credential file onto another source's name
     let owned_dir = |fd: &rustix::fd::OwnedFd| {
-        fstat(fd).is_ok_and(|st| st.st_uid == uid && st.st_mode & 0o022 == 0)
+        fstat(fd).is_ok_and(|st| walked_dir_ok(st.st_uid, st.st_mode, uid))
     };
     let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let Ok(state) = open(
@@ -602,6 +608,29 @@ pub(crate) async fn delete(
 #[cfg(test)]
 mod tests {
     use super::{base_url_host, credential_name_ok, dns_name_ok};
+
+    /// The ownership half of the walk rule, which a test cannot stage without root (a directory owned by another
+    /// uid): DENY another owner, at any mode, and group or other write; ALLOW the console's own 0700 and 0750.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walked_directory_must_be_the_consoles_and_writable_by_no_one_else() {
+        use super::walked_dir_ok;
+        const DIR: u32 = 0o040_000;
+        let uid = 1000;
+        for (owner, mode) in [
+            (uid + 1, 0o700),
+            (uid + 1, 0o755),
+            (0, 0o700),
+            (uid, 0o720),
+            (uid, 0o702),
+            (uid, 0o777),
+        ] {
+            assert!(!walked_dir_ok(owner, DIR | mode, uid), "{owner} {mode:o}");
+        }
+        for mode in [0o700, 0o750, 0o755, 0o500] {
+            assert!(walked_dir_ok(uid, DIR | mode, uid), "{mode:o}");
+        }
+    }
 
     #[test]
     fn base_urls_and_hosts_follow_r2() {
