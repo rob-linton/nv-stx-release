@@ -69,6 +69,7 @@ use nv_stx_metadata::authority::{
     RecordDirectoryKey, RecordKey, TestScopeParts, TxnOptions, Versioned, WriterLockKey,
 };
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
     PublicationMarker,
@@ -2154,6 +2155,103 @@ pub(crate) fn connect_and_run(
     })
 }
 
+/// Every key of the namespace `(tenant, namespace)`, read raw at one fresh timestamp (at most 10,000).
+async fn namespace_keys(
+    raw: &TransactionClient,
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut lo = vec![0x01, 0x30];
+    lo.extend_from_slice(&tenant);
+    lo.extend_from_slice(&namespace);
+    let hi = nv_stx_metadata::key::strinc(&lo).map_err(|e| e.to_string())?;
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    Ok(snap
+        .scan_keys(lo..hi, 10_000)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Vec::<u8>::from)
+        .collect())
+}
+
+/// S29 (D37 K1, plan §5; real TiKV, the raw-key oracle of the grouped layout). Objects `s29/o` and `s29/o/x` (one key a
+/// prefix of the other) are published and resolve. Read raw, each object's version and object marker lie in its own
+/// group `G = ns ‖ 0xE7 ‖ bucket ‖ esc(key)` (`G ‖ 0x11 ‖ generation`, `G ‖ 0x16 ‖ commit_id`), the head stays in
+/// `0x10` (LIST's index), and neither the ungrouped version key nor the ungrouped marker exists (DENY: no second copy,
+/// no legacy layout). The two groups do not interleave: every key under `s29/o`'s `G` belongs to that object (the esc
+/// terminator), and each group holds exactly its one version. The stored marker is read back (reconcile's read).
+async fn s29_grouped_publication(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    // scope(1, 2): tenant [1; 16], namespace [2; 16]
+    let (t, n, b) = ([1u8; 16], [2u8; 16], *bucket.as_bytes());
+    let objects = [
+        ("s29/o", generation(0x29)?, run_bytes(0xC9)?),
+        ("s29/o/x", generation(0x2A)?, run_bytes(0xCA)?),
+    ];
+    for (k, g, c) in &objects {
+        step_ok(publish(auth, s, bucket, k, g, c, None).await, "publish")?;
+        same(resolve(auth, s, bucket, k).await?, g, "resolve")?;
+    }
+    let keys = namespace_keys(raw, t, n).await?;
+    let has = |k: &[u8]| keys.iter().any(|x| x.as_slice() == k);
+    let fail = |e: nv_stx_metadata::error::MdCodecError| e.to_string();
+    for (k, g, c) in &objects {
+        let mut group = KeyBuf::object_group(&t, &n, &b, k.as_bytes(), 0x11)
+            .map_err(fail)?
+            .finish()
+            .map_err(fail)?;
+        group.pop(); // G: the logical family byte comes next
+        let grouped = |family: u8, tail: &[u8]| [group.as_slice(), &[family], tail].concat();
+        if !has(&grouped(0x11, g.as_bytes())) || !has(&grouped(0x16, c)) {
+            return Err(format!(
+                "{k}: the version or the object marker is not in its group"
+            ));
+        }
+        let mut head = KeyBuf::namespace(&t, &n, 0x10).map_err(fail)?;
+        head.id(&b).map_err(fail)?.esc(k.as_bytes());
+        if !has(&head.finish().map_err(fail)?) {
+            return Err(format!("{k}: no ObjectHead 0x10 (LIST's index)"));
+        }
+        let mut flat = KeyBuf::namespace(&t, &n, 0x11).map_err(fail)?;
+        flat.id(&b)
+            .map_err(fail)?
+            .esc(k.as_bytes())
+            .id(g.as_bytes())
+            .map_err(fail)?;
+        let mut flat_marker = KeyBuf::namespace(&t, &n, 0x16).map_err(fail)?;
+        flat_marker.id(c).map_err(fail)?;
+        if has(&flat.finish().map_err(fail)?) || has(&flat_marker.finish().map_err(fail)?) {
+            return Err(format!(
+                "{k}: an ungrouped version or marker exists (a legacy-layout write)"
+            ));
+        }
+        let mine: Vec<&Vec<u8>> = keys.iter().filter(|x| x.starts_with(&group)).collect();
+        let versions = mine
+            .iter()
+            .filter(|x| x.get(group.len()) == Some(&0x11))
+            .count();
+        if versions != 1
+            || mine
+                .iter()
+                .any(|x| validate_key(x).is_err() && x.get(group.len()) != Some(&0x1A))
+        {
+            return Err(format!(
+                "{k}: its group holds {versions} versions or a key that is not its own"
+            ));
+        }
+        match stored_marker(auth, s, c).await? {
+            Some(m) if m.outcome == MarkerOutcome::Committed as i32 => {}
+            m => return Err(format!("{k}: stored marker {m:?}, want Committed")),
+        }
+    }
+    Ok(())
+}
+
 /// Runs S1-S6 in order and returns each result. `raw` is a second client on the same deployment, used only by S6 to
 /// plant a record outside the authority.
 pub(crate) async fn run(
@@ -2514,6 +2612,10 @@ pub(crate) async fn run(
     out.push((
         "s26_first_lock_meets_a_newer_write",
         s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+    ));
+    out.push((
+        "s29_grouped_publication",
+        s29_grouped_publication(auth, raw, &a, bucket).await,
     ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
