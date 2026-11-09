@@ -13,6 +13,6 @@ mod tests;
 
 pub use ausk::{AuskRecord, AuskSigner, AuthoritySigner, MetaSigFault, SignerError};
 pub use store::{
-    BackupSnapshot, EntryContext, FormatRefusal, LineageCreate, NamespaceSnapshot, OpenOptions, SekSource, Store,
-    StoreError, StoreView, VersionCreate, ViewContext, destroy_commitment,
+    BackupSnapshot, EntryContext, FormatRefusal, LineageCreate, NamespaceSnapshot, OpenOptions,
+    SekSource, Store, StoreError, StoreView, VersionCreate, ViewContext, destroy_commitment,
 };
