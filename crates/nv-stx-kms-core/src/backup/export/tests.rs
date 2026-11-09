@@ -97,11 +97,16 @@ fn rand32(rng: &SystemRandom) -> Zeroizing<[u8; 32]> {
 
 struct TestSek([u8; KEY_LEN]);
 impl SekSource for TestSek {
-    fn current(&self) -> (u32, &[u8; KEY_LEN]) {
-        (1, &self.0)
+    fn with_current(&self, f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool {
+        f(1, &self.0);
+        true
     }
-    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]> {
-        (generation == 1).then_some(&self.0)
+    fn with_generation(&self, generation: u32, f: &mut dyn FnMut(&[u8; KEY_LEN])) -> bool {
+        if generation != 1 {
+            return false;
+        }
+        f(&self.0);
+        true
     }
 }
 

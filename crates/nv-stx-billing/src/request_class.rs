@@ -65,6 +65,10 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     // SEAM-25 INV-BIL-24: CreateTenantPrincipal (S1.14 task 3, pilot) is an admin request, `requests.other` like
     // CreateBucket; the SEAM-25 §3.7 row is owed in nv-stx's docs PR
     (55, OTHER),
+    // SEAM-25 INV-BIL-24: CreateDestinationGrant and RevokeDestinationGrant (WP-D2-05 task 2 PR-2, pilot) are admin
+    // requests, `requests.other` like CreateTenantPrincipal; their SEAM-25 §3.7 rows are owed in nv-stx's docs PR
+    (56, OTHER),
+    (57, OTHER),
 ];
 
 /// The class meter of the operation with SEAM-07 code `code`; `None` for a code with no class, which is a CT-BIL-05
