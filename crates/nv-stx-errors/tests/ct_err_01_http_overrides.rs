@@ -87,18 +87,42 @@ fn ct_err_01_registered_overrides_equal_the_seam20_table() {
     }
 }
 
-/// ADM is a partial domain: only ordinals 6 and 8 are registered until SEAM-21's own fragment adds the rest at their
-/// §6.1 table positions.
+/// ADM is a partial domain: ordinals 6 and 8 (the two approved `http = 429` codes), and since SEAM-21 slice 1 (bucket
+/// limits) 14, 15 and 19, are registered until SEAM-21's own fragment adds the rest. Each registered code's ordinal is
+/// its row position in the SEAM-21 §6.1 table, read from the seam document (not from the fragment), so no ordinal can
+/// take another row's place.
 #[test]
-fn ct_err_01_adm_registers_only_its_two_approved_codes() {
+fn ct_err_01_adm_registers_its_codes_at_their_table_positions() {
     let adm: Vec<(u16, &str)> = entries()
         .filter(|e| e.code().domain() == 0x15)
         .map(|e| (e.code().ordinal(), e.name()))
         .collect();
     assert_eq!(
         adm,
-        vec![(6, "ADM_RATE_LIMITED"), (8, "ADM_PREAUTH_BUDGET")]
+        vec![
+            (6, "ADM_RATE_LIMITED"),
+            (8, "ADM_PREAUTH_BUDGET"),
+            (14, "ADM_DIMENSION_UNSUPPORTED"),
+            (15, "ADM_DIMENSION_UNKNOWN"),
+            (19, "ADM_LIMIT_ENCODING_INVALID"),
+        ]
     );
+    const SEAM_21: &str =
+        include_str!("../../../PLANS/architecture/seams/SEAM-21-admission-quotas.md");
+    let start = SEAM_21.find("### 6.1 Error codes").unwrap();
+    let end = SEAM_21[start..].find("### 6.2").unwrap() + start;
+    let rows: Vec<&str> = SEAM_21[start..end]
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `ADM_"))
+        .filter_map(|l| l.split('`').next())
+        .collect();
+    for (ordinal, name) in adm {
+        let pos = rows
+            .iter()
+            .position(|r| format!("ADM_{r}") == name)
+            .unwrap_or_else(|| panic!("{name} is not a SEAM-21 §6.1 row"));
+        assert_eq!(usize::from(ordinal), pos + 1, "{name}: ordinal vs §6.1 row");
+    }
 }
 
 /// The RPC `ErrorStatus` carries code and kind, never a status, and the CLI exit is the kind's: the override reaches
