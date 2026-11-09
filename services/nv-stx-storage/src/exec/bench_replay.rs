@@ -45,11 +45,29 @@ use nv_stx_types::topology::ServiceInstanceRef;
 
 use super::bench_ack::Job;
 
-/// The live view a namespace's replay mints under: this storage instance's own admission, the namespace's current
-/// values and the context of each bucket its metas name that the namespace owns (read once, before the replay).
+/// SEAM-13: this storage instance's own admission as its signed decision verifies NOW (`crate::acceptor::OwnAdmission`:
+/// expiry, and the revocation feed when one runs); `None` when it does not. Never cached: asked each time a
+/// [`RecoveryLive`] is built.
+pub(crate) trait AdmittedNow: Send + Sync {
+    /// The admission, or `None` (expired, revoked, a stale feed, or no longer verifying).
+    fn admitted_now(&self) -> Option<AdmissionRef>;
+}
+
+impl AdmittedNow for crate::acceptor::OwnAdmission {
+    fn admitted_now(&self) -> Option<AdmissionRef> {
+        crate::acceptor::OwnAdmission::admitted_now(self)
+    }
+}
+
+/// The live view a namespace's replay mints under: this storage instance's admission as verified when the view was
+/// built ([`AdmittedNow`]), the namespace's current values and the context of each bucket its metas name that the
+/// namespace owns (read once, before the replay).
 #[derive(Clone, Debug)]
 pub(crate) struct RecoveryLive {
     pub(crate) local: LocalService,
+    /// SEAM-13 INV-ID-09: the admission [`AdmittedNow`] answered for this view; `None` makes the kernel refuse every
+    /// recovery context (concealed `ScopeMismatch`), so nothing is published.
+    pub(crate) admission: Option<AdmissionRef>,
     pub(crate) scope: NamespaceScope,
     pub(crate) namespace: Option<LiveNamespace>,
     pub(crate) buckets: HashMap<BucketId, BucketContext>,
@@ -57,7 +75,11 @@ pub(crate) struct RecoveryLive {
 
 impl LiveAuthority for RecoveryLive {
     fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef> {
-        (*service == self.local.issuer).then_some(self.local.admission)
+        // SEAM-13 INV-ID-09: the probe's answer, never the instance's own echoed admission
+        if *service != self.local.issuer {
+            return None;
+        }
+        self.admission
     }
     fn namespace(&self, scope: &NamespaceScope) -> Option<LiveNamespace> {
         (*scope == self.scope).then_some(self.namespace).flatten()

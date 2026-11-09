@@ -2898,6 +2898,8 @@ mod bed_rerun {
                 let bucket = ctx.bucket().cloned().unwrap();
                 let live = RecoveryLive {
                     local,
+                    // the restarted node is admitted now (its decision verifies), given explicitly
+                    admission: Some(local.admission),
                     scope: *ctx.scope(),
                     namespace: Some(LiveNamespace {
                         profile: *ctx.profile(),
@@ -3114,14 +3116,17 @@ mod bed_rerun {
                     role: ServiceRole::Storage,
                 };
                 let bucket = ctx.bucket().cloned().unwrap();
-                let live = crate::exec::bench_replay::RecoveryLive {
-                    local: LocalService {
-                        issuer,
-                        admission: AdmissionRef {
-                            service: issuer,
-                            ..*ctx.admission()
-                        },
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*ctx.admission()
                     },
+                };
+                let live = crate::exec::bench_replay::RecoveryLive {
+                    local,
+                    // the restarted node is admitted now (its decision verifies), given explicitly
+                    admission: Some(local.admission),
                     scope: *ctx.scope(),
                     namespace: Some(LiveNamespace {
                         profile: *ctx.profile(),

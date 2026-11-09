@@ -12,13 +12,25 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::Representation;
 use nv_stx_errors::{Deadline, NvStxError, io, md};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
-use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+use nv_stx_identity::decision::signers::AdmissionSigners;
+use nv_stx_identity::decision::{
+    AdmissionDecision, DecisionCommon, DecisionMode, MemberKey,
+    NamespaceScope as DecisionNamespaces, Separation, ServiceScope, ServiceTerms, sign_decision,
+};
+use nv_stx_identity::revocation::RevocationView;
+use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_types::DomainError;
+
+use crate::acceptor::{OwnAdmission, bed_system_clock};
+use crate::own_admission::{NotAdmitted, OwnInputs, Revocation, admitted_at};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{
@@ -111,6 +123,8 @@ fn local() -> LocalService {
 fn live() -> RecoveryLive {
     RecoveryLive {
         local: local(),
+        // admitted now (the probe's ALLOW), given explicitly
+        admission: Some(local().admission),
         scope: ns(NS),
         namespace: Some(LiveNamespace {
             profile: NamespaceProfileRef {
@@ -703,6 +717,43 @@ fn t5_a_meta_of_another_namespaces_bucket_is_never_published() {
             .borrow()
             .contains_key(&(tid(OTHER_BUCKET), b"x".to_vec()))
     );
+}
+
+/// SEAM-13 INV-ID-09: DENY, a view built while storage's own admission does not verify now (`AdmittedNow` answered
+/// `None`: expired, revoked or a stale feed) mints no recovery context, so the answered PUT is refused, never published,
+/// and no context reaches the store; ALLOW, the same meta under the same view with the admission verified is published.
+#[test]
+fn a_view_without_a_current_admission_publishes_nothing() {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        Ok((
+            tid::<AuditEventKind>(1),
+            tid::<OutboxEventKind>(1),
+            tid::<OutboxEventKind>(101),
+        ))
+    };
+    let md = Md::default();
+    let unadmitted = RecoveryLive {
+        admission: None,
+        ..live()
+    };
+    let n = replay_namespace(
+        &md,
+        &unadmitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (1, 0));
+    assert!(md.published.borrow().is_empty());
+    assert!(md.contexts.borrow().is_empty());
+    // the kernel's own refusal, concealed
+    assert_eq!(mint_under(None), Err(DomainError::ScopeMismatch));
+    // ALLOW: the same meta, the admission verified
+    let n = run(&md, vec![meta(BUCKET, b"k1", 1, 100)]).unwrap();
+    assert_eq!((n.refused, n.published), (0, 1));
 }
 
 /// The marks of the fast-classification tests: k1 is current (its head is its own g1), k2's head is an older g9, k3 has
@@ -1737,6 +1788,229 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     );
     assert_eq!((reads, replays), (2, 1));
     assert_eq!(n.published, 1);
+}
+
+// SEAM-13 INV-ID-09: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the answer
+// a recovery view's `admission` takes (INV-ID-10 feed, INV-ID-56 no feed). Each DENY is paired with an ALLOW.
+
+const OWN_TD: &str = "dev-bed";
+const OWN_CLUSTER: [u8; 16] = [0xC1; 16];
+/// The SPKI digest storage's own decision binds and its leaf presents.
+const OWN_SPKI: [u8; 32] = [0x5A; 32];
+const HOUR_MS: u64 = 3_600_000;
+
+/// One admission-signer member and the signers file naming it.
+struct OwnSigner {
+    key: EcdsaKeyPair,
+    member_id: [u8; 16],
+    signers: AdmissionSigners,
+}
+
+fn own_signer() -> OwnSigner {
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref()).unwrap();
+    let mut point = [0u8; 65];
+    point.copy_from_slice(key.public_key().as_ref());
+    let member_id = [0x3E; 16];
+    let signers = AdmissionSigners::new(OWN_TD, OWN_CLUSTER, vec![(member_id, point)]).unwrap();
+    OwnSigner {
+        key,
+        member_id,
+        signers,
+    }
+}
+
+/// Storage's own signed Storage decision naming `local()`'s admission (ID, generation, node), bound to [`OWN_SPKI`],
+/// valid from `issued_at_ms` until `not_after_ms`.
+fn own_decision(s: &OwnSigner, issued_at_ms: u64, not_after_ms: u64) -> Vec<u8> {
+    let a = local().admission;
+    let d = AdmissionDecision {
+        common: DecisionCommon {
+            admission_id: *a.admission.as_bytes(),
+            generation: a.generation.get(),
+            trust_domain: OWN_TD.to_owned(),
+            cluster_id: OWN_CLUSTER,
+            node_id: *a.service.node.as_bytes(),
+            key_epoch: 1,
+            hardware_class: "dev-bed".to_owned(),
+            evidence_digest: [0; 32],
+            challenge_id: [0x21; 16],
+            claims: Vec::new(),
+            policy: ([0x22; 16], 1),
+            reference_set: ([0x23; 16], 1),
+            collateral_generation: 1,
+            verifier: (s.member_id, "bed-fixture".to_owned()),
+            issued_at_ms,
+            not_after_ms,
+            audience: vec!["peers".to_owned()],
+            mode: DecisionMode::Development,
+            extensions: Vec::new(),
+            separation: Separation::Host,
+            trust_root: None,
+        },
+        service: Some(ServiceTerms {
+            device_decision: ([0x24; 16], 1),
+            role: u64::from(ServiceRole::Storage.code()),
+            qualifier: None,
+            service_key_spki_sha256: OWN_SPKI,
+            cert_serial: Vec::new(),
+            software: Vec::new(),
+            scope: ServiceScope {
+                pools: Vec::new(),
+                namespaces: DecisionNamespaces::Pool,
+                scope_generation: 1,
+            },
+            config_generation: 1,
+            development_epoch: 1,
+        }),
+    };
+    let rng = SystemRandom::new();
+    sign_decision(&d, |tbs| {
+        s.key.sign(&rng, tbs).ok().map(|x| x.as_ref().to_vec())
+    })
+    .unwrap()
+}
+
+fn own_inputs<'a>(s: &'a OwnSigner, keys: &'a [MemberKey<'a>]) -> OwnInputs<'a> {
+    OwnInputs {
+        trust_domain: s.signers.trust_domain(),
+        cluster_id: *s.signers.cluster_id(),
+        member_keys: keys,
+        presented_spki_sha256: Some(OWN_SPKI),
+        require_production: false,
+    }
+}
+
+/// The kernel's recovery mint for k1 in BUCKET under `live()` with `admission` as the view's answer.
+fn mint_under(admission: Option<AdmissionRef>) -> Result<(), DomainError> {
+    let view = RecoveryLive {
+        admission,
+        ..live()
+    };
+    mint_recovery_context(
+        &view,
+        &view.local,
+        view.scope,
+        tid(BUCKET),
+        ObjectKey::from_wire_bytes(b"k1").unwrap(),
+        principal(),
+        tid(0x44),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+    )
+    .map(|_| ())
+}
+
+/// ALLOW: a valid, unrevoked decision is admitted now (the pure check at a time, and the bed wrapper on the bed
+/// clock), its answer is exactly the instance's admission, and the recovery mint succeeds under it.
+#[test]
+fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    let keys = s.signers.member_keys();
+    let pure = admitted_at(
+        &bytes,
+        &own_inputs(&s, &keys),
+        now,
+        Revocation::NotConfigured,
+    );
+    assert_eq!(pure, Ok(local().admission));
+    let probe = OwnAdmission::unit_probe(bytes, s.signers.clone(), OWN_SPKI, 2);
+    let a = probe.admitted_now();
+    assert_eq!(a, Some(local().admission));
+    assert_eq!(mint_under(a), Ok(()));
+}
+
+/// DENY: an expired decision is not admitted (at its `not_after_ms`, and a decision whose `not_after_ms` has passed on
+/// the bed clock), the refusal is logged with the generation and the reason, and the mint refuses (concealed). ALLOW
+/// pair: the same bytes before expiry, asked after the refusals, are admitted (every call re-verifies; nothing cached).
+#[test]
+fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let keys = s.signers.member_keys();
+    let inputs = own_inputs(&s, &keys);
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    for t in [now + HOUR_MS, now + 2 * HOUR_MS] {
+        assert_eq!(
+            admitted_at(&bytes, &inputs, t, Revocation::NotConfigured),
+            Err(NotAdmitted::Expired)
+        );
+    }
+    assert_eq!(
+        admitted_at(&bytes, &inputs, now, Revocation::NotConfigured),
+        Ok(local().admission)
+    );
+    // a decision already past its not_after on the bed clock, through the wrapper the replay calls
+    let past = OwnAdmission::unit_probe(
+        own_decision(&s, now - 2 * HOUR_MS, now - 1_000),
+        s.signers.clone(),
+        OWN_SPKI,
+        2,
+    );
+    let (a, log) = logged(|| past.admitted_now());
+    assert_eq!(a, None);
+    assert!(log.contains("expired"), "{log}");
+    assert!(log.contains("generation=2"), "{log}");
+    assert_eq!(mint_under(a), Err(DomainError::ScopeMismatch));
+}
+
+/// DENY: an admission the revocation source names is refused and mints nothing. ALLOW pair: an entry for another
+/// admission refuses nothing, and the same check answers anew on each call (revoked after an admitted answer).
+#[test]
+fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let keys = s.signers.member_keys();
+    let inputs = own_inputs(&s, &keys);
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    let own = *local().admission.admission.as_bytes();
+    let revoked = Cell::new(None::<[u8; 16]>);
+    let check = |id: &[u8; 16], generation: u64| revoked.get() == Some(*id) && generation == 2;
+    // ALLOW: nothing revoked, then another admission revoked
+    assert_eq!(
+        admitted_at(&bytes, &inputs, now, Revocation::ById(&check)),
+        Ok(local().admission)
+    );
+    revoked.set(Some([0x77; 16]));
+    let a = admitted_at(&bytes, &inputs, now, Revocation::ById(&check)).ok();
+    assert_eq!(a, Some(local().admission));
+    assert_eq!(mint_under(a), Ok(()));
+    // DENY: this instance's own admission revoked, on the next call
+    revoked.set(Some(own));
+    let r = admitted_at(&bytes, &inputs, now, Revocation::ById(&check));
+    assert_eq!(r, Err(NotAdmitted::Revoked));
+    assert_eq!(mint_under(r.ok()), Err(DomainError::ScopeMismatch));
+}
+
+/// DENY: a configured feed that has not installed a snapshot (so never fresh, SEAM-13 §3.16 rule 3, the same
+/// `verify_with_feed` the lb's HELLO check reads) refuses a valid decision, fail closed, and the mint refuses. ALLOW
+/// pair: with no feed configured the same decision is admitted (expiry only).
+#[test]
+fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
+    let s = own_signer();
+    let (now, _) = bed_system_clock();
+    let keys = s.signers.member_keys();
+    let inputs = own_inputs(&s, &keys);
+    let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
+    let view = RevocationView::new(OWN_TD, OWN_CLUSTER);
+    for max_staleness_ms in [0, 60_000, u64::MAX] {
+        let r = admitted_at(
+            &bytes,
+            &inputs,
+            now,
+            Revocation::Feed {
+                view: &view,
+                max_staleness_ms,
+            },
+        );
+        assert_eq!(r, Err(NotAdmitted::FeedStale));
+        assert_eq!(mint_under(r.ok()), Err(DomainError::ScopeMismatch));
+    }
+    let a = admitted_at(&bytes, &inputs, now, Revocation::NotConfigured).ok();
+    assert_eq!(a, Some(local().admission));
+    assert_eq!(mint_under(a), Ok(()));
 }
 
 /// A publication port over every key's head: a one-sync publication (`publish_settled`) carries the head-age guard and
