@@ -3862,6 +3862,401 @@ mod bed_rerun {
                 }
             }
 
+            /// E3a, DENY (fail closed; review MED-1, raised to HIGH because object tags can feed authorization): a
+            /// CRC-valid carrier on a REAL CP-014 store whose v2 tag section keeps every byte bound the codec checks
+            /// but breaks the tag-set rule (unordered keys, a duplicate key, a non-UTF-8 key). The codec applies no
+            /// order, dedup or UTF-8 rule, so CP-014's decode accepts and lists it. The publication would refuse it only
+            /// inside the commit (`ObjectTags` `encode_body`: `MD_VALUE_MALFORMED`, which names no record, so the start
+            /// retried without end); the replay step (`bench_replay::replay_one`) applies the same `tag_set_rule` first
+            /// and refuses it as the record's own content. The start runs as the product runs it (`start_replay` under
+            /// `bench_ack::replay_until_done`), with the out-of-bounds test's healthy neighbour in the same namespace
+            /// replay; the damaged key (`k`) replays before it (`n`).
+            /// - Attempts 1..`POISON_ATTEMPTS`: writes are refused at the gate (`replay_write_gate`, retryable
+            ///   `MD_AUTHORITY_UNAVAILABLE`); the attempt is refused with `IO_INTEGRITY_FAILURE` naming the record's
+            ///   (segment, offset) as its own (the quarantine allow-list); nothing is published for either key.
+            /// - Then the record is quarantined: the next attempt still lists it (it decodes), never replays it
+            ///   (`Replayed::quarantined`), and keeps the replay floor back. The damaged key has no head, version,
+            ///   marker, E11 row or tag row: never published without its tags, nor with the refused set.
+            /// - The neighbour publishes with its tag set, and the write gate opens.
+            ///
+            /// Bounded: a start that never quarantines would retry without end (writes held at 503); the test stops it
+            /// after `POISON_ATTEMPTS + 1` attempts and reports every row's refusals. PRESERVE: the neighbour next to
+            /// the unpatched value (both publish, each with its tag set, nothing quarantined), and a valid set at the
+            /// rule's edges (ten tags, 128-byte keys, empty values) is never refused by the pre-check.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3a_a_tag_set_the_codec_accepts_but_the_publication_refuses_is_quarantined() {
+                use crate::exec::bench_ack::{
+                    POISON_ATTEMPTS, replay_until_done, replay_write_gate,
+                };
+                use crate::exec::bench_replay::{RecordAt, floor_may_advance};
+                use nv_stx_format::object_meta::{FIXED, ObjectMetaV1};
+                use nv_stx_metadata::records::object_tags::{ObjectTags, tag_set_rule};
+                use nv_stx_rpc::proto::exec as px;
+
+                let put = px::target_identity::Kind::Put(px::PutTarget::default());
+                type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+                let tags: Pairs = vec![
+                    (b"a".to_vec(), b"1".to_vec()),
+                    (b"b".to_vec(), b"2".to_vec()),
+                ];
+                let crash = tagged_crash(&tags);
+                let reader = Arc::clone(&crash.job.ctx);
+                let bucket = reader.bucket().unwrap().bucket;
+                let key = crash.job.put.key.clone();
+                drop(crash.job);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                assert_eq!(m.tags, tags, "harness: the product wrote the set");
+                let at = FIXED
+                    + m.etag.len()
+                    + m.key.len()
+                    + m.content_type.len()
+                    + m.principal.len()
+                    + m.user_metadata
+                        .iter()
+                        .map(|(n, val)| 4 + n.len() + val.len())
+                        .sum::<usize>();
+                assert_eq!(
+                    v.len() - at,
+                    2 * (4 + 1 + 1),
+                    "harness: the section ends the value"
+                );
+                // the product's value with its tag section replaced by `pairs`, count and lengths kept consistent
+                let section = |pairs: &Pairs| {
+                    let mut b = v[..at].to_vec();
+                    b[FIXED - 2..FIXED]
+                        .copy_from_slice(&u16::try_from(pairs.len()).unwrap().to_le_bytes());
+                    for (k, val) in pairs {
+                        b.extend_from_slice(&u16::try_from(k.len()).unwrap().to_le_bytes());
+                        b.extend_from_slice(&u16::try_from(val.len()).unwrap().to_le_bytes());
+                        b.extend_from_slice(k);
+                        b.extend_from_slice(val);
+                    }
+                    b
+                };
+                let rows: [(&str, Pairs); 3] = [
+                    (
+                        "unordered",
+                        vec![
+                            (b"b".to_vec(), b"2".to_vec()),
+                            (b"a".to_vec(), b"1".to_vec()),
+                        ],
+                    ),
+                    (
+                        "duplicate",
+                        vec![
+                            (b"a".to_vec(), b"1".to_vec()),
+                            (b"a".to_vec(), b"2".to_vec()),
+                        ],
+                    ),
+                    (
+                        "not-utf8",
+                        vec![(vec![0xff], b"1".to_vec()), (b"b".to_vec(), b"2".to_vec())],
+                    ),
+                ];
+
+                // the out-of-bounds test's healthy neighbour: the product's value re-encoded for key `n`, with its
+                // own generation, commit, manifest, T1 IDs, record and tag set
+                let flip = |mut id: [u8; 16]| {
+                    id[15] ^= 0x5A;
+                    id
+                };
+                let mut n = m.clone();
+                n.key = b"n".to_vec();
+                n.generation = flip(n.generation);
+                n.commit_id = flip(n.commit_id);
+                n.manifest_id = flip(n.manifest_id);
+                n.audit = n.audit.map(|a| nv_stx_format::object_meta::MetaAudit {
+                    request_id: flip(a.request_id),
+                    audit_event_id: flip(a.audit_event_id),
+                });
+                let side = vec![(b"side".to_vec(), b"ok".to_vec())];
+                n.tags = side.clone();
+                let neighbour = n.encode().unwrap();
+                let neighbour_key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"n").unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                let neighbour_id = RecordId::from_bytes(flip(*main_id.as_bytes())).unwrap();
+                assert!(
+                    key.as_bytes() < neighbour_key.as_bytes(),
+                    "harness: the damaged key replays first"
+                );
+                let scope = nv_stx_metadata::authority::MetadataScope::from_verified(
+                    &reader,
+                    nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                )
+                .unwrap();
+                let has_head = |md: &Outbox, k: &nv_stx_types::name::ObjectKey| {
+                    md.mem
+                        .get::<nv_stx_metadata::records::publication::ObjectHead>(
+                            &scope,
+                            &nv_stx_metadata::authority::ObjectHeadKey {
+                                bucket,
+                                key: k.clone(),
+                            },
+                        )
+                        .is_some()
+                };
+
+                // PRESERVE: a valid set at the rule's edges (ten tags, 128-byte keys, empty values), written by the
+                // product's own tagged PUT, replays through the pre-check and publishes with its whole set
+                let wide: Pairs = (0..10u8)
+                    .map(|i| (vec![b'a' + i; 128], Vec::new()))
+                    .collect();
+                assert!(
+                    tag_set_rule(wide.iter().map(|(k, val)| (k.as_slice(), val.as_slice())))
+                        .is_ok(),
+                    "harness: the rule accepts the edge set"
+                );
+                let wide_crash = tagged_crash(&wide);
+                let wide_reader = Arc::clone(&wide_crash.job.ctx);
+                let wide_key = wide_crash.job.put.key.clone();
+                drop(wide_crash.job);
+                let wide_v = wide_crash.store.metas.lock().unwrap()[0].1.clone();
+                assert_eq!(
+                    ObjectMetaV1::decode(&wide_v).unwrap().tags,
+                    wide,
+                    "harness: the product wrote the edge set"
+                );
+                let wide_id = wide_crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                let (_pool, st, read, _) =
+                    real_carriers(&wide_crash.store, &[(wide_id, &wide_v[..])], "rule-wide");
+                let md = Outbox::default();
+                let out = start_replay(&st, &read, &md, &wide_crash.live, &Default::default())
+                    .map_err(|f| f.error)
+                    .unwrap();
+                assert_eq!(
+                    (out.replayed.published, out.replayed.quarantined),
+                    (1, 0),
+                    "the edge set is never refused by the pre-check"
+                );
+                assert_eq!(md.counts(), (1, 1, 1));
+                assert_eq!(
+                    stored_tags(
+                        &md,
+                        &wide_reader,
+                        wide_reader.bucket().unwrap().bucket,
+                        &wide_key
+                    ),
+                    Some(wide.clone()),
+                    "published with its whole set"
+                );
+
+                // PRESERVE: the neighbour next to the product's own value, through the same store and start
+                let (_pool, st, read, _) = real_carriers(
+                    &crash.store,
+                    &[(neighbour_id, &neighbour[..]), (main_id, &v[..])],
+                    "rule-ok",
+                );
+                let md = Outbox::default();
+                let out = start_replay(&st, &read, &md, &crash.live, &Default::default())
+                    .map_err(|f| f.error)
+                    .unwrap();
+                assert!(out.quarantined.is_empty(), "nothing quarantined");
+                assert_eq!(out.replayed.published, 2, "both carriers are published");
+                assert_eq!(out.replayed.quarantined, 0);
+                assert_eq!(
+                    md.counts(),
+                    (2, 2, 2),
+                    "one version, marker and E11 row per key"
+                );
+                assert_eq!(stored_tags(&md, &reader, bucket, &key), Some(tags.clone()));
+                assert_eq!(
+                    stored_tags(&md, &reader, bucket, &neighbour_key),
+                    Some(side.clone())
+                );
+
+                let mut problems: Vec<String> = Vec::new();
+                for (name, pairs) in rows {
+                    let forged = section(&pairs);
+                    // harness: the value differs from the product's only from the tag section on; the codec
+                    // accepts exactly this set (inside its byte bounds) and the tag-set rule refuses it
+                    assert_eq!(forged[..FIXED - 2], v[..FIXED - 2], "harness: {name}");
+                    assert_eq!(
+                        ObjectMetaV1::decode(&forged).map(|d| d.tags).ok(),
+                        Some(pairs.clone()),
+                        "harness: {name}: the codec accepts it"
+                    );
+                    assert!(
+                        tag_set_rule(pairs.iter().map(|(k, val)| (k.as_slice(), val.as_slice())))
+                            .is_err(),
+                        "harness: {name}: the tag-set rule refuses it"
+                    );
+                    let (_pool, st, read, at) = real_carriers(
+                        &crash.store,
+                        &[(neighbour_id, &neighbour[..]), (main_id, &forged[..])],
+                        name,
+                    );
+                    let (neighbour_at, damaged_at) = (at[0], at[1]);
+                    assert_eq!(
+                        neighbour_at.0, damaged_at.0,
+                        "harness: {name}: one segment, the neighbour first"
+                    );
+                    let md = Outbox::default();
+                    let mut attempts = 0u32;
+                    let mut seen: Vec<usize> = Vec::new();
+                    let mut refusals: Vec<(nv_stx_errors::ErrorCode, Option<RecordAt>)> =
+                        Vec::new();
+                    let (done, log) = logged(|| {
+                        replay_until_done(
+                            |q| {
+                                attempts += 1;
+                                seen.push(q.len());
+                                if attempts > POISON_ATTEMPTS + 1 {
+                                    // bounded: the product would retry without end
+                                    return Ok(None);
+                                }
+                                // while any attempt is outstanding, writes are refused retryable (the 503)
+                                assert_eq!(
+                                    replay_write_gate(Some(&put), false).map_err(|e| e.code()),
+                                    Err(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE),
+                                    "{name}: attempt {attempts}: no write while replaying"
+                                );
+                                let r = start_replay(&st, &read, &md, &crash.live, q);
+                                match r {
+                                    Ok(a) => Ok(Some(a)),
+                                    Err(f) => {
+                                        // before the quarantine: nothing published for either key, with or without
+                                        // its tags
+                                        assert_eq!(
+                                            md.counts(),
+                                            (0, 0, 0),
+                                            "{name}: attempt {attempts}: nothing published"
+                                        );
+                                        assert!(
+                                            md.mem.rows_of::<ObjectTags>().is_empty(),
+                                            "{name}"
+                                        );
+                                        assert!(md.outcomes.lock().unwrap().is_empty(), "{name}");
+                                        assert_eq!(stored_tags(&md, &reader, bucket, &key), None);
+                                        assert_eq!(
+                                            stored_tags(&md, &reader, bucket, &neighbour_key),
+                                            None,
+                                            "{name}: attempt {attempts}: the neighbour waits for the attempt"
+                                        );
+                                        refusals.push((f.error.code(), f.record));
+                                        Err(f)
+                                    }
+                                }
+                            },
+                            |_| std::time::Duration::from_micros(50),
+                        )
+                    });
+                    // fail closed in every case: the damaged key never gets a head
+                    assert!(
+                        !has_head(&md, &key),
+                        "{name}: the damaged key is never published (no head)"
+                    );
+                    let Some(done) = done else {
+                        problems.push(format!(
+                            "{name}: NOT quarantined after {} refused start attempts (the product retries without \
+                             end, writes held at 503); refusals (code, record named) {refusals:?}; quarantine size \
+                             per attempt {seen:?}",
+                            POISON_ATTEMPTS + 1
+                        ));
+                        continue;
+                    };
+                    // 1. three refusals in a row, each by the replay's pre-check and naming the record as its own
+                    assert_eq!(
+                        refusals,
+                        vec![
+                            (io::IO_INTEGRITY_FAILURE, Some(damaged_at));
+                            POISON_ATTEMPTS as usize
+                        ],
+                        "{name}: refused before the commit, the record's own failure"
+                    );
+                    // 2. quarantined after three refusals in a row; the fourth attempt answers
+                    assert_eq!(attempts, POISON_ATTEMPTS + 1, "{name}");
+                    assert_eq!(
+                        seen,
+                        vec![0, 0, 0, 1],
+                        "{name}: quarantined after three refusals"
+                    );
+                    // the scan has nothing to report (the carrier decodes) and still lists it; the replay skips it
+                    assert!(done.quarantined.is_empty(), "{name}: no scan quarantine");
+                    assert_eq!(done.listed, vec![neighbour_at, damaged_at], "{name}");
+                    assert_eq!(
+                        done.replayed.quarantined, 1,
+                        "{name}: the replay quarantines it"
+                    );
+                    assert!(
+                        !floor_may_advance(&done.replayed),
+                        "{name}: the floor stays back"
+                    );
+                    // 3. the neighbour publishes with its tag set; every row the store holds is the neighbour's
+                    assert_eq!(done.replayed.published, 1, "{name}");
+                    assert_eq!(
+                        md.counts(),
+                        (1, 1, 1),
+                        "{name}: one version, marker and E11 row"
+                    );
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectTags>().len(),
+                        1,
+                        "{name}: one tag row"
+                    );
+                    assert_eq!(
+                        md.outcomes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|o| *o.generation.as_bytes())
+                            .collect::<Vec<_>>(),
+                        vec![n.generation],
+                        "{name}: the one publication is the neighbour's"
+                    );
+                    assert_eq!(stored_tags(&md, &reader, bucket, &key), None, "{name}");
+                    assert_eq!(
+                        stored_tags(&md, &reader, bucket, &neighbour_key),
+                        Some(side.clone()),
+                        "{name}: the neighbour's tag set"
+                    );
+                    // the replay answered, so the start sets its flag and the write gate opens
+                    assert!(
+                        replay_write_gate(Some(&put), true).is_ok(),
+                        "{name}: writes open"
+                    );
+                    // 4. the quarantine is logged with the record and the refusal's code
+                    let seg = damaged_at
+                        .0
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    let quarantine_line = log
+                        .lines()
+                        .find(|l| {
+                            l.contains(
+                                "refused permanently on consecutive start attempts is quarantined",
+                            )
+                        })
+                        .unwrap_or_else(|| panic!("{name}: the quarantine is logged: {log}"));
+                    assert!(
+                        quarantine_line.contains("ERROR"),
+                        "{name}: {quarantine_line}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("segment={seg}")),
+                        "{name}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("offset={}", damaged_at.1)),
+                        "{name}"
+                    );
+                    assert!(quarantine_line.contains("attempts=3"), "{name}");
+                    assert!(
+                        quarantine_line.contains("IO_INTEGRITY_FAILURE"),
+                        "{name}: {quarantine_line}"
+                    );
+                    assert!(
+                        log.lines().any(|l| l.contains("BENCH REPLAY: quarantined:")
+                            && l.contains(&format!("segment={seg}"))
+                            && l.contains(&format!("offset={}", damaged_at.1))),
+                        "{name}: the attempt that goes on reports the quarantined record: {log}"
+                    );
+                }
+                assert!(problems.is_empty(), "{}", problems.join("\n"));
+            }
+
             /// E3a, the fit with tags (the brief's Fit row): with ten tags at the codec's byte bounds (key 128, value
             /// 256), a 1 KiB content type and user metadata whose fit term is the rest of the v2 bound, the PUT is held
             /// and written with its OBJECT_META carrying the ten tags (one sync); one byte more never fits, so the PUT

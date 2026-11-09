@@ -538,6 +538,14 @@ fn replay_one(
             let (ready, verdict) =
                 PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)
                     .map_err(own)?;
+            // SEAM-05 INV-IO-22: the publication's own tag-set rule (on a set it writes: a non-empty one), first,
+            // so a carried set it would refuse is the record's own content, never a failure retried without end
+            if !m.tags.is_empty() {
+                nv_stx_metadata::records::object_tags::tag_set_rule(
+                    m.tags.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+                )
+                .map_err(|_| own(integrity()))?;
+            }
             let (minted, outbox_event_id, handoff_event_id) = ids()?;
             // SEAM-18 INV-TEL-02: a v2 meta replays the T1 event drawn before its answer; only a v1 meta's is reminted
             let v1 = m.audit.is_none();
