@@ -315,9 +315,9 @@ fn allocation_of(
 }
 
 /// The data path once the one pool is open.
-struct DataPath {
+pub(crate) struct DataPath {
     engine: Arc<GetEngine<SharedAuthority>>,
-    pool: Arc<OpenPool>,
+    pub(crate) pool: Arc<OpenPool>,
     allocations: Vec<Allocation>,
     /// The pool's placement inputs, for the capacity re-check of a refused write (none without a registration row).
     placement: Option<placement::PoolPlacement>,
@@ -336,7 +336,7 @@ impl DataPath {
 
     /// The kernel WRITE store scope of a request, through its allocation's placement verdict (re-checked for
     /// capacity), or why there is none.
-    fn write_scope(
+    pub(crate) fn write_scope(
         &self,
         ctx: &RequestContext,
         capability: [u8; 16],
@@ -392,7 +392,7 @@ fn scope_of(
 
 /// The process's exec server (bed only).
 pub(crate) struct ExecHost {
-    reads: ExecReads<SharedAuthority, SharedBedSource>,
+    reads: Arc<ExecReads<SharedAuthority, SharedBedSource>>,
     /// The one PD client the GET engine reads and the PUT arm publishes through.
     meta: SharedAuthority,
     source: SharedBedSource,
@@ -404,7 +404,8 @@ pub(crate) struct ExecHost {
     pool_root: Option<PathBuf>,
     /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
     pool_ref: Option<nv_stx_topology::placement::OpaquePoolRef>,
-    data: OnceLock<DataPath>,
+    /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
+    data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
     keys: KeyProviderHandle,
     /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
@@ -512,7 +513,7 @@ impl ExecHost {
         spawn_gc(meta.clone(), rt.clone());
         let warm = super::warm::WarmWorker::from_env(&rt, super::warm::SPIN_TAIL);
         Self {
-            reads: ExecReads::new(meta.clone(), source.clone()),
+            reads: Arc::new(ExecReads::new(meta.clone(), source.clone())),
             meta,
             source,
             credits: Arc::new(WorkerCredits::new(
@@ -525,7 +526,7 @@ impl ExecHost {
             device_context_digest,
             pool_root,
             pool_ref,
-            data: OnceLock::new(),
+            data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(Reclaimer::from_env()),
@@ -567,11 +568,45 @@ impl ExecHost {
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
     ) -> Self {
-        let feed = Arc::new(CommittedFeed::new(deliver, self.spans.clone()));
+        let mut feed = CommittedFeed::new(deliver, self.spans.clone());
+        if let Some(sink) = sink {
+            feed = feed.with_sink(sink);
+        }
+        let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
+    }
+
+    /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
+    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under `grant` (`None` grants nothing:
+    /// every output is refused). Build it after [`Self::with_inline_max`] and [`Self::with_content_type_index`].
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn derived_sink(
+        &self,
+        grant: Option<super::derived::OutputGrant>,
+        ext: super::derived::ExtensionRef,
+    ) -> Arc<super::derived::DerivedSink> {
+        if grant.is_some() {
+            tracing::warn!(
+                "exec: derived outputs are granted into one bucket ([dev_gate.outputs]; bed only, never a product grant)"
+            );
+        }
+        Arc::new(super::derived::DerivedSink {
+            meta: self.meta.clone(),
+            reads: self.reads.clone(),
+            data: self.data.clone(),
+            service: self.service,
+            keys: self.keys,
+            limits: self.limits,
+            sealer: self.sealer.clone(),
+            index: self.index.clone(),
+            reclaim: self.reclaim.clone(),
+            grant: Arc::new(std::sync::RwLock::new(grant)),
+            ext,
+        })
     }
 
     /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host;

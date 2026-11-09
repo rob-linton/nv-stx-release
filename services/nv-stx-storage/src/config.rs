@@ -116,6 +116,60 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
+    /// (WP-D2-05 slice 1) The one bucket the extension may publish derived output into ([`OutputsValues`]). Absent:
+    /// every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
+    #[serde(default)]
+    outputs: Option<OutputsValues>,
+}
+
+/// `[dev_gate.outputs]`: the bed's interim derived-output grant (the XO's ruling, 9 November 2026), until the
+/// DestinationGrant record (WP-D2-05 task 2). Opaque IDs, 32 lower-case hex digits each.
+#[cfg(feature = "dev-gate")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputsValues {
+    tenant: String,
+    namespace: String,
+    bucket: String,
+}
+
+/// The key path of the derived-output grant.
+#[cfg(feature = "dev-gate")]
+pub(crate) const OUTPUTS_KEY: &str = "dev_gate.outputs";
+
+/// A 16-byte opaque ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
+#[cfg(feature = "dev-gate")]
+fn id16(hex: &str) -> Option<[u8; 16]> {
+    let hex = hex.as_bytes();
+    if hex.len() != 32 || !hex.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(core::str::from_utf8(hex.get(2 * i..2 * i + 2)?).ok()?, 16).ok()?;
+    }
+    (out != [0u8; 16]).then_some(out)
+}
+
+/// The validated `[dev_gate.outputs]` grant.
+#[cfg(feature = "dev-gate")]
+fn outputs(
+    v: Option<&DevGateValues>,
+) -> Result<Option<crate::exec::derived::OutputGrant>, StorageConfigError> {
+    let Some(o) = v.and_then(|v| v.outputs.as_ref()) else {
+        return Ok(None);
+    };
+    let rule = "tenant, namespace and bucket must each be 32 lower-case hex digits, not all zero";
+    match (id16(&o.tenant), id16(&o.namespace), id16(&o.bucket)) {
+        (Some(tenant), Some(namespace), Some(bucket)) => {
+            Ok(Some(crate::exec::derived::OutputGrant {
+                tenant,
+                namespace,
+                bucket,
+            }))
+        }
+        _ => Err(field(OUTPUTS_KEY, rule)),
+    }
 }
 
 /// The key path of the development gate's table.
@@ -472,6 +526,9 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
+    /// (WP-D2-05 slice 1) The derived-output grant ([`OUTPUTS_KEY`]); `None` grants nothing.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_outputs: Option<crate::exec::derived::OutputGrant>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -859,6 +916,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_outputs: outputs(v.dev_gate.as_ref())?,
         generation: eff.generation,
     })
 }

@@ -367,7 +367,7 @@ fn etag_of(content_md5: &[u8]) -> Vec<u8> {
 }
 
 /// The record IDs of one PUT, minted by the storage kernel over the execution's entropy.
-struct Minted<'e, E: IdEntropy>(&'e mut E);
+pub(crate) struct Minted<'e, E: IdEntropy>(pub(crate) &'e mut E);
 
 impl<E: IdEntropy> RecordIds for Minted<'_, E> {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {

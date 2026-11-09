@@ -86,9 +86,9 @@ impl Committed {
     /// unknown version or origin, a zero ID, a key out of bounds, a short or long payload).
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let bytes = match bytes.first()? {
-            &PAYLOAD_VERSION => bytes,
-            &PAYLOAD_VERSION_DERIVED => match bytes.split_last()? {
+        let bytes = match *bytes.first()? {
+            PAYLOAD_VERSION => bytes,
+            PAYLOAD_VERSION_DERIVED => match bytes.split_last()? {
                 (&ORIGIN_DERIVED, rest) => rest,
                 _ => return None,
             },

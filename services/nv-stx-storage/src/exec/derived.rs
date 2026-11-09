@@ -1,0 +1,490 @@
+//! WP-D2-05 slice 1: the bed's derived-output `PublicationSink` (SEAM-16 §3.15, INV-EXT-26; SEAM-05
+//! `PublishDerivedOutput`), and WP-D2-04 task 4's job fence in the publication transaction (INV-EXT-33).
+//!
+//! An `object.committed` job whose provider answered one inline output publishes it here, as a new object in the source
+//! object's bucket under `.nvstx-derived/`, through the ordinary SEAM-05 publication: the same final gates as a PUT. A
+//! derived write skips nv-stx-lb, so storage holds the gates itself (XO ruling, 9 November 2026):
+//! - **Authority.** The job's authority is the bed-config grant alone ([`OutputGrant`], `[dev_gate] outputs`): absent,
+//!   or naming another tenant, namespace or bucket, refuses with `EXT_CAPABILITY_DENIED` and the job dead-letters,
+//!   never `Done`. The grant is checked before any work and again on the locked job row inside every publication attempt
+//!   ([`StorageJob`]), so a grant removed mid-job refuses (the revocation point; SEAM-14, nv-stx7). Product builds hold
+//!   no grant until the DestinationGrant record (WP-D2-05 task 2): no derived output outside the bed yet.
+//! - **Context.** `kernel::authority::mint_job_context`: the source event's tenant, namespace and epoch only, this
+//!   publication's fresh namespace and bucket read, the extension job's own principal ([`job_principal`]), a fresh
+//!   deadline. A moved epoch mints nothing.
+//! - **Gates.** Encryption: the key admit (`ERR_FEATURE_NOT_INSTALLED`, as a PUT's route) and the engine's transform
+//!   refusal (`ERR_UNSUPPORTED`); nothing is written in plaintext. Capacity: the same placement `write_scope` a PUT
+//!   takes. Quota: none, as for a PUT (SEAM-21 has no reservation yet). Versioning: the publication's own
+//!   BucketRecord read. G4 writer locks, G1's epoch and G3 are the publication's.
+//! - **Fence and idempotence.** The job row is locked with the publication, its fence must be the lease's, and the
+//!   output's generation is recorded on it in the same transaction (Job field 19), so a cancelled or taken-over job
+//!   publishes nothing and a redelivered event publishes no second version (MKT §10 L499).
+//! - **Bounds.** Slice 1 publishes inline only: an output above the engine's inline bound (B4, 128 KiB by default) is
+//!   refused `ERR_UNSUPPORTED`, so no record is written and a failed publication leaves nothing to reclaim.
+
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, ext};
+use nv_stx_extension_api::publication::{
+    DerivedOutputProposal, PublicationSink, PublishFailure, PublishFuture, PublishedVersion,
+};
+use nv_stx_kernel::authority::{
+    ExtensionJobPrincipal, JobAuthorityRead, LocalService, OwnedBucket, mint_job_context,
+};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kms_client::KeyProviderHandle;
+use nv_stx_metadata::authority::JobKey;
+use nv_stx_metadata::records::job::{Job, JobState};
+use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::publication::{PublishJob, PublishRequest};
+use nv_stx_types::DomainError;
+use nv_stx_types::context::{RequestContext, StorageFormatVersion};
+use nv_stx_types::id::{
+    AuditEventKind, BucketId, CommitKind, InternalGenerationId, InternalGenerationKind, JobId,
+    ManifestKind, OutboxEventKind, PrincipalId, RequestKind, StagingLeaseKind,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::profile::NamespaceProfileRef;
+use nv_stx_types::scope::{BucketScope, NamespaceScope};
+
+use super::audit_sealer::AuditSealer;
+use super::bed_authority::ExecReads;
+use super::entropy::OsEntropy;
+use super::index_feed::IndexFeed;
+use super::put::Publish as _;
+use super::reclaim::Reclaimer;
+use super::route_put::{MdPublisher, committed_at_ns, ingest_derived};
+use super::serve::DataPath;
+use crate::meta_host::SharedAuthority;
+use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
+
+/// How long one derived publication may take, from its fresh read to its commit.
+const PUBLISH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// `[dev_gate] outputs`: the one bucket the development extension may publish derived output into (opaque IDs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutputGrant {
+    pub(crate) tenant: [u8; 16],
+    pub(crate) namespace: [u8; 16],
+    pub(crate) bucket: [u8; 16],
+}
+
+impl OutputGrant {
+    /// Whether the grant covers an output into `bucket` of `scope`.
+    pub(crate) fn covers(&self, scope: &NamespaceScope, bucket: BucketId) -> bool {
+        self.tenant == *scope.tenant.as_bytes()
+            && self.namespace == *scope.namespace.as_bytes()
+            && self.bucket == *bucket.as_bytes()
+    }
+}
+
+/// The grant as the sink reads it: `None` grants nothing. Shared so that a removal is seen by the next attempt.
+pub(crate) type SharedGrant = Arc<RwLock<Option<OutputGrant>>>;
+
+/// Whether `grant` covers an output into `bucket` of `scope`; an unreadable grant covers nothing.
+fn granted(grant: &SharedGrant, scope: &NamespaceScope, bucket: BucketId) -> bool {
+    grant
+        .read()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|g| g.covers(scope, bucket))
+}
+
+/// The extension a derived output comes from, as its job principal is keyed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtensionRef {
+    /// The release digest its `HELLO` pins.
+    pub(crate) release_digest: [u8; 32],
+    /// The account it runs as.
+    pub(crate) provider_uid: u32,
+    /// Its binding; zeros on the dev-gate bed, which has no PluginBinding record yet.
+    pub(crate) binding: [u8; 16],
+}
+
+/// The interim job principal (SEAM-02 `PrincipalKind::ExtensionJob`; SEAM-14, nv-stx7, 9 November 2026): the first 16
+/// bytes of SHA-256("nvstx-ext-job-principal-v1" ‖ tenant ‖ namespace ‖ release digest ‖ uid u32be ‖ binding), every
+/// field fixed-width, so the same release in two tenants or namespaces is two principals. `None` for an all-zero result.
+pub(crate) fn job_principal(scope: &NamespaceScope, ext: &ExtensionRef) -> Option<PrincipalId> {
+    let mut c = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    c.update(b"nvstx-ext-job-principal-v1");
+    c.update(scope.tenant.as_bytes());
+    c.update(scope.namespace.as_bytes());
+    c.update(&ext.release_digest);
+    c.update(&ext.provider_uid.to_be_bytes());
+    c.update(&ext.binding);
+    let d = c.finish();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(d.as_ref().get(..16)?);
+    PrincipalId::from_bytes(id).ok()
+}
+
+/// Why [`StorageJob::admit`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobSeen {
+    /// The job row is gone, not leased, or at another fence: cancelled or taken over.
+    Fenced,
+    /// The job already recorded this generation as its output: nothing is published again.
+    Published([u8; 16]),
+    /// The grant no longer covers the output.
+    Denied,
+}
+
+/// The publication's job check (SEAM-05 `PublishJob`): run on the locked job row in every attempt.
+#[derive(Debug)]
+pub(crate) struct StorageJob {
+    job: JobId,
+    fence: u64,
+    scope: NamespaceScope,
+    bucket: BucketId,
+    grant: SharedGrant,
+    seen: Mutex<Option<JobSeen>>,
+}
+
+impl StorageJob {
+    fn new(
+        job: JobId,
+        fence: u64,
+        scope: NamespaceScope,
+        bucket: BucketId,
+        grant: SharedGrant,
+    ) -> Self {
+        Self {
+            job,
+            fence,
+            scope,
+            bucket,
+            grant,
+            seen: Mutex::new(None),
+        }
+    }
+
+    fn refuse(&self, why: JobSeen) -> NvStxError {
+        if let Ok(mut s) = self.seen.lock() {
+            *s = Some(why);
+        }
+        let code = if why == JobSeen::Denied {
+            ext::EXT_CAPABILITY_DENIED
+        } else {
+            err::ERR_INTERNAL
+        };
+        NvStxError::builder(code).build()
+    }
+
+    fn seen(&self) -> Option<JobSeen> {
+        self.seen.lock().ok().and_then(|s| *s)
+    }
+}
+
+impl PublishJob for StorageJob {
+    fn key(&self) -> JobKey {
+        JobKey { job: self.job }
+    }
+
+    fn admit(
+        &self,
+        row: Option<&Job>,
+        generation: InternalGenerationId,
+    ) -> Result<Job, NvStxError> {
+        // SEAM-16 INV-EXT-33: only the lease this publication runs under may publish
+        let leased = row.filter(|r| {
+            r.fence == self.fence
+                && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
+        });
+        let Some(row) = leased else {
+            return Err(self.refuse(JobSeen::Fenced));
+        };
+        // MKT §10 L499: a job that recorded its output never publishes again
+        if let Ok(done) = <[u8; 16]>::try_from(row.output_generation.as_slice()) {
+            return Err(self.refuse(JobSeen::Published(done)));
+        }
+        // the revocation point: the grant is read again in every attempt
+        if !granted(&self.grant, &self.scope, self.bucket) {
+            return Err(self.refuse(JobSeen::Denied));
+        }
+        let mut next = row.clone();
+        next.output_generation = generation.as_bytes().to_vec();
+        Ok(next)
+    }
+}
+
+/// A refusal for good with `code`.
+fn refused(code: ErrorCode) -> PublishFailure {
+    PublishFailure::Refused(code)
+}
+
+/// The bed's derived-output sink: the handles a PUT's publication uses, held for the feed's thread.
+pub(crate) struct DerivedSink {
+    pub(crate) meta: SharedAuthority,
+    pub(crate) reads: Arc<ExecReads<SharedAuthority, SharedBedSource>>,
+    pub(crate) data: Arc<OnceLock<DataPath>>,
+    pub(crate) service: LocalService,
+    pub(crate) keys: KeyProviderHandle,
+    pub(crate) limits: EngineLimits,
+    pub(crate) sealer: Arc<AuditSealer>,
+    pub(crate) index: Option<Arc<IndexFeed>>,
+    pub(crate) reclaim: Arc<Reclaimer>,
+    pub(crate) grant: SharedGrant,
+    pub(crate) ext: ExtensionRef,
+}
+
+impl core::fmt::Debug for DerivedSink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DerivedSink").finish_non_exhaustive()
+    }
+}
+
+/// The checks a derived output passes before any read or write: the grant, the bounds the provider side checked,
+/// and slice 1's inline bound.
+fn precheck(
+    grant: &SharedGrant,
+    limits: &EngineLimits,
+    scope: &NamespaceScope,
+    p: &DerivedOutputProposal,
+) -> Result<(), PublishFailure> {
+    if !granted(grant, scope, p.bucket) {
+        return Err(refused(ext::EXT_CAPABILITY_DENIED));
+    }
+    if p.output.check(&p.source_key).is_err() {
+        return Err(refused(ext::EXT_PROVIDER_UNAVAILABLE));
+    }
+    if u64::try_from(p.output.body.len()).map_or(true, |n| n > limits.inline_max) {
+        return Err(refused(err::ERR_UNSUPPORTED));
+    }
+    Ok(())
+}
+
+/// The job context's fresh read, as the kernel takes it.
+fn authority_read(
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    facts: nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ExecFacts,
+) -> Result<JobAuthorityRead, PublishFailure> {
+    let (Some(ns), Some(context)) = (facts.namespace, facts.bucket) else {
+        // no namespace view, or the bucket is gone, not this namespace's or not Active
+        return Err(refused(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    Ok(JobAuthorityRead {
+        profile: NamespaceProfileRef {
+            profile_id: ns.profile_id,
+            profile_version: ns.profile_version,
+            trust_class: ns.trust_class,
+        },
+        policy_generation: ns.policy_generation,
+        storage_format: StorageFormatVersion(ns.storage_format_version.get()),
+        namespace_epoch: ns.namespace_epoch,
+        bucket: OwnedBucket {
+            scope: BucketScope { ns: *scope, bucket },
+            context,
+        },
+    })
+}
+
+/// A context the kernel refused to mint, as a publication failure.
+fn mint_refused(e: DomainError) -> PublishFailure {
+    match e {
+        DomainError::StaleGeneration => refused(nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE),
+        _ => refused(ext::EXT_CAPABILITY_DENIED),
+    }
+}
+
+/// Everything before the first write (no pool, record or metadata write happens before it answers): the job context,
+/// kernel-minted from the source's tenant, namespace and epoch and the `fresh` read under the extension's own
+/// principal, then the key admit. A refusal here has written nothing.
+fn admit_job(
+    service: &LocalService,
+    source: &RequestContext,
+    ext: &ExtensionRef,
+    keys: KeyProviderHandle,
+    fresh: JobAuthorityRead,
+    request_id: nv_stx_types::id::RequestId,
+) -> Result<Arc<RequestContext>, PublishFailure> {
+    let scope = *source.scope();
+    let principal = job_principal(&scope, ext).ok_or(refused(err::ERR_INTERNAL))?;
+    let ctx = mint_job_context(
+        service,
+        source,
+        ExtensionJobPrincipal { principal },
+        fresh,
+        request_id,
+        Deadline::after(Instant::now(), PUBLISH_DEADLINE),
+    )
+    .map_err(mint_refused)?;
+    // SEAM-15 INV-KEY-01: a selected encryption with no key consumer refuses, as a PUT's route does; never plaintext
+    let encrypted = ctx.bucket().is_some_and(|b| {
+        !matches!(
+            b.encryption.mode,
+            nv_stx_types::context::EncryptionSummary::None
+        )
+    });
+    if keys.admit(encrypted).is_err() {
+        return Err(refused(err::ERR_FEATURE_NOT_INSTALLED));
+    }
+    Ok(ctx)
+}
+
+/// The failure a publication error is, given what the job check saw.
+fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>, PublishFailure> {
+    match seen {
+        Some(JobSeen::Fenced) => Err(PublishFailure::Fenced),
+        Some(JobSeen::Published(g)) => Ok(Some(g)),
+        Some(JobSeen::Denied) => Err(refused(ext::EXT_CAPABILITY_DENIED)),
+        None => {
+            let code = e.code();
+            // an undecided or retryable outcome is retried: the job row carries the output if the commit happened
+            let retry = matches!(e.retry(), nv_stx_errors::RetryClass::Backoff)
+                || code == nv_stx_errors::io::IO_COMMIT_AMBIGUOUS;
+            Err(if retry {
+                PublishFailure::Retry(code)
+            } else {
+                refused(code)
+            })
+        }
+    }
+}
+
+impl DerivedSink {
+    async fn publish(
+        &self,
+        source: &RequestContext,
+        p: &DerivedOutputProposal,
+    ) -> Result<PublishedVersion, PublishFailure> {
+        let scope = *source.scope();
+        precheck(&self.grant, &self.limits, &scope, p)?;
+        let facts = self
+            .reads
+            .job_facts(&scope, p.bucket)
+            .await
+            .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
+        let fresh = authority_read(&scope, p.bucket, facts)?;
+        let mut entropy = OsEntropy::new();
+        let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
+        let request_id = ids::mint::<Storage, RequestKind>(&mut entropy).map_err(mint)?;
+        let ctx = admit_job(
+            &self.service,
+            source,
+            &self.ext,
+            self.keys,
+            fresh,
+            request_id,
+        )?;
+        // nothing above wrote anything: the pool is first touched here
+        let Some(data) = self.data.get() else {
+            return Err(PublishFailure::Retry(err::ERR_DEPENDENCY_UNAVAILABLE));
+        };
+        // the job's own identity is the capability the store scope is bound to (no lb token exists)
+        let cap = p.job.job;
+        let store_scope = data
+            .write_scope(&ctx, cap)
+            .map_err(|r| PublishFailure::Retry(r.code()))?;
+        let generation =
+            ids::mint::<Storage, InternalGenerationKind>(&mut entropy).map_err(mint)?;
+        let commit_id = ids::mint::<Storage, CommitKind>(&mut entropy).map_err(mint)?;
+        let manifest_id = ids::mint::<Storage, ManifestKind>(&mut entropy).map_err(mint)?;
+        let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(mint)?;
+        let key = ObjectKey::from_wire_bytes(&p.output.key)
+            .map_err(|_| refused(ext::EXT_PROVIDER_UNAVAILABLE))?;
+        let len = u64::try_from(p.output.body.len()).map_err(|_| refused(err::ERR_UNSUPPORTED))?;
+        let put = PutRequest {
+            bucket: p.bucket,
+            key,
+            len,
+            conditional: PutCondition::None,
+            generation,
+            metadata: PutMetadata {
+                content_type: p.output.content_type.clone(),
+                user_metadata: Vec::new(),
+                tags: Vec::new(),
+            },
+        };
+        let ready = ingest_derived(
+            &ctx,
+            &*data.pool,
+            store_scope,
+            &put,
+            &self.limits,
+            lease,
+            &p.output.body,
+            &mut entropy,
+        )
+        .await
+        .map_err(|e| refused(e.code()))?;
+        let (Some(inline), Some(etag)) = (ready.inline(), ready.inline_etag()) else {
+            return Err(refused(err::ERR_UNSUPPORTED));
+        };
+        let verdict = ready.kernel_verdict(commit_id);
+        let job_id = JobId::from_bytes(p.job.job).map_err(|_| refused(err::ERR_INTERNAL))?;
+        let job = StorageJob::new(job_id, p.job.fence, scope, p.bucket, self.grant.clone());
+        let ids4 = (
+            ids::mint::<Storage, AuditEventKind>(&mut entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+        );
+        let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id), Ok(committed)) = ids4
+        else {
+            return Err(PublishFailure::Retry(err::ERR_INTERNAL));
+        };
+        let req = PublishRequest {
+            ctx: &ctx,
+            put: &put,
+            verdict: &verdict,
+            commit_id,
+            manifest_id,
+            receipts: &[],
+            inline: Some(inline),
+            etag: etag.clone(),
+            committed_at_ns: committed_at_ns(),
+            // the bed's one local placement (serve/placement.rs): an inline output writes no record or directory entry
+            placement_generation: nv_stx_types::generation::PlacementGeneration::FIRST.get(),
+            chunks: &[],
+            audit_event_id,
+            outbox_event_id,
+            handoff_event_id,
+            staged_event_id: None,
+            // the output's own event is written derived (v2): the feed never dispatches it, every other consumer reads it
+            committed_event_id: Some(committed),
+            gate: None,
+            job: Some(&job),
+        };
+        let publisher = MdPublisher(
+            self.meta.authority(),
+            Some((&*self.reclaim, cap)),
+            None,
+            Some(&*self.sealer),
+            None,
+            self.index.as_deref(),
+        );
+        match publisher.publish(&req).await {
+            Ok(out) if out.generation == generation => Ok(PublishedVersion {
+                generation: *generation.as_bytes(),
+                length: len,
+                etag: String::from_utf8_lossy(&etag).into_owned(),
+                replayed: false,
+            }),
+            Ok(_) => Err(PublishFailure::Retry(err::ERR_INTERNAL)),
+            Err(e) => match failure_of(&e, job.seen())? {
+                Some(done) => Ok(PublishedVersion {
+                    generation: done,
+                    length: len,
+                    etag: String::from_utf8_lossy(&etag).into_owned(),
+                    replayed: true,
+                }),
+                None => Err(PublishFailure::Retry(e.code())),
+            },
+        }
+    }
+}
+
+impl PublicationSink for DerivedSink {
+    fn publish_derived<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        p: &'a DerivedOutputProposal,
+    ) -> PublishFuture<'a> {
+        Box::pin(self.publish(ctx, p))
+    }
+}
+
+#[cfg(test)]
+mod tests;

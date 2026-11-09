@@ -959,6 +959,34 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     }
 }
 
+/// (WP-D2-05 slice 1) A derived output's ingest (`super::derived`): `body` through the same engine a PutObject's body
+/// takes, as one inline object page (`begin_object`; B4), under `scope` (the kernel's WRITE scope from the job's
+/// placement verdict). Slice 1 publishes inline only, so a body above the inline bound writes no record: the caller
+/// refuses it before this, and `PutReady::inline` is `None` if it ever got here. Kept on the PUT path, the only
+/// storage files that name a write path (`pools::tests::no_write_path_reaches_an_opened_pool`, `tests/q5`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one caller; the engine's begin_object arguments plus the body and its record IDs"
+)]
+pub(crate) async fn ingest_derived<St: EncodedStore>(
+    ctx: &RequestContext,
+    store: &St,
+    scope: StoreScope,
+    put: &PutRequest,
+    limits: &EngineLimits,
+    lease: nv_stx_types::id::StagingLeaseId,
+    body: &[u8],
+    entropy: &mut OsEntropy,
+) -> Result<nv_stx_object_io::pipeline::put::PutReady, NvStxError> {
+    let mut session = nv_stx_object_io::pipeline::put::PutSession::begin_object(
+        ctx, store, scope, put, limits, lease,
+    )?;
+    session
+        .write(body, &mut super::put::Minted(entropy))
+        .await?;
+    session.finish()
+}
+
 /// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: the bed's system clock (this
 /// module exists only in a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's
 /// [`COMMIT_CLOCK`], so it never goes backwards. With option (A) configured every commit time is [`ordered_at_ns`]

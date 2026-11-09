@@ -332,6 +332,23 @@ impl PutReady {
         )
     }
 
+    /// (WP-D2-05 slice 1) The S3 ETag of an inline body this session ingested, computed over its own bytes (SEAM-07
+    /// INV-S3-34: a derived output's ETag is never its source's): `"` + lower-case hex MD5 + `"`, the single-part form a
+    /// PUT answers. `None` for a body written as records (a derived output is inline in slice 1).
+    pub fn inline_etag(&self) -> Option<Vec<u8>> {
+        use md5::{Digest as _, Md5};
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let md5 = Md5::digest(self.inline.as_ref()?.bytes());
+        let mut out = Vec::with_capacity(34);
+        out.push(b'"');
+        for b in md5 {
+            out.push(HEX[usize::from(b >> 4)]);
+            out.push(HEX[usize::from(b & 0x0F)]);
+        }
+        out.push(b'"');
+        Some(out)
+    }
+
     /// (WP-D2-05 slice 1; SEAM-05 `PublishDerivedOutput`) The verdict of bytes the storage kernel itself holds, a
     /// derived output: no nv-stx-lb permit exists, so nothing is matched, and the length and SHA-256 are the engine's own
     /// count of what it ingested (INV-IO-19: never a caller's word). The publication accepts it only under a

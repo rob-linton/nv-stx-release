@@ -82,6 +82,8 @@ mod bench_replay_tests;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;
+#[cfg(feature = "dev-gate")]
+pub(crate) mod derived;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod index_feed;

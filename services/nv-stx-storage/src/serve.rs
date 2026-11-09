@@ -581,8 +581,17 @@ async fn start_and_serve(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
                     );
+                    // WP-D2-05 slice 1: the feed publishes the observer's derived outputs, under the bed's interim grant
+                    let sink = host.derived_sink(
+                        cfg.dev_gate_outputs,
+                        crate::exec::derived::ExtensionRef {
+                            release_digest: g.release_digest,
+                            provider_uid: g.provider_uid,
+                            binding: [0u8; 16],
+                        },
+                    );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
-                        Some(d) => host.with_committed(Box::new(d)),
+                        Some(d) => host.with_committed(Box::new(d), Some(sink)),
                         None => host,
                     }
                 }
