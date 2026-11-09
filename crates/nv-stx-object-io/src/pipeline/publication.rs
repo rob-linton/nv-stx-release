@@ -67,7 +67,9 @@ use nv_stx_metadata::records::record_directory::{
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
 use nv_stx_types::generation::NamespaceEpoch;
-use nv_stx_types::id::{AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId};
+use nv_stx_types::id::{
+    AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+};
 use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
@@ -565,6 +567,7 @@ fn build_over(
         prior_null: current
             .map(|h| h.record.null_version.clone())
             .unwrap_or_default(),
+        upload: None,
     };
     // W6 (SEAM-05 §3.14): the null version follows the provider's disposition for the bucket's versioning as this
     // transaction read it (`version_rows`: a `Null` version becomes the key's null version, a `Versioned` one keeps it)
@@ -645,6 +648,8 @@ pub(crate) struct VersionFacts<'a> {
     pub(crate) version: PublicVersion,
     /// The head's `null_version` before this publication (empty: none, or no head); a `Versioned` publication keeps it.
     pub(crate) prior_null: Vec<u8>,
+    /// q87 MP2 field 23: the upload a Complete publishes (its part records then belong to the upload), else `None`.
+    pub(crate) upload: Option<UploadId>,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -1027,6 +1032,7 @@ pub(crate) fn version_rows(
             })
             .collect(),
         inline_payload,
+        upload_id: f.upload.map(|u| u.as_bytes().to_vec()).unwrap_or_default(),
         // SEAM-03 INV-MD-38: R5, field 64 absent: no provider bound, or one that declares no attachment (a declaring
         // one is refused before this, `versioning::publish_disposition`); never filler
         provider_attachment: Vec::new(),
