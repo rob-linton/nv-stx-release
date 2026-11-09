@@ -2028,6 +2028,7 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
+ "prost 0.14.4",
  "rustix",
  "rustls",
  "serde",
@@ -2529,6 +2530,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kms-client",
  "nv-stx-kms-core",
  "nv-stx-kms-proto",
  "nv-stx-locks",
@@ -2536,6 +2538,8 @@ dependencies = [
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "redb",
+ "rustix",
  "rustls",
  "tracing",
  "zeroize",
@@ -2544,6 +2548,14 @@ dependencies = [
 [[package]]
 name = "nv-stx-kms-client"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-identity",
+ "nv-stx-kms-proto",
+ "nv-stx-locks",
+ "nv-stx-types",
+ "rustls",
+]
 
 [[package]]
 name = "nv-stx-kms-core"
@@ -2817,6 +2829,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "zeroize",
@@ -2837,6 +2850,7 @@ dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-locks",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "zeroize",
 ]
@@ -3006,7 +3020,9 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-mgmt-api",
+ "nv-stx-package",
  "nv-stx-types",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

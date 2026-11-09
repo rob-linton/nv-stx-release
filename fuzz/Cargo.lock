@@ -443,6 +443,7 @@ dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-locks",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "zeroize",
 ]

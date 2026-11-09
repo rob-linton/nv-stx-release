@@ -105,6 +105,9 @@ pub(crate) mod serve;
 // S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
 #[cfg(any(test, feature = "bed-config-source"))]
 pub(crate) mod versioning;
+// WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
+#[cfg(any(test, feature = "bed-config-source"))]
+pub(crate) mod destination_grant;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spans;

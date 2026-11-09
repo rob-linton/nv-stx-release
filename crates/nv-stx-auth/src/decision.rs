@@ -295,6 +295,10 @@ impl OwnerOnlyEvaluator {
         "s3:GetLifecycleConfiguration",
         "s3:PutBucketNotification",
         "s3:GetBucketNotification",
+        // (WP-D2-05 task 2 PR-2, pilot actions; SEAM-14 §3.10/§3.16 rows owed in lane nv-stx's docs PR) the bucket
+        // owner grants or revokes one extension release's right to write derived output into the bucket
+        "nvstx:CreateDestinationGrant",
+        "nvstx:RevokeDestinationGrant",
     ];
 
     /// The closed list of object-scoped data actions an owner may take on objects in their own bucket (target
@@ -649,6 +653,52 @@ mod ct_auz_64 {
         );
         // the paired PRESERVE on the same fixture: the namespace owner is allowed
         assert_eq!(effect(&r, &s), DecisionEffect::Allow);
+    }
+
+    /// WP-D2-05 task 2 PR-2 (SEAM-14 §3.16, pilot actions): a destination grant is the bucket owner's to create or
+    /// revoke. DENY: a member who does not own the bucket (`NotOwner`), the namespace owner who does not own it, an unread
+    /// owner (`OwnerUnknown`), and either action on the namespace or an object target (`ActionNotPermitted`). ALLOW, on
+    /// the same fixture: the bucket's owner, for both.
+    #[test]
+    fn destination_grant_writes_are_the_bucket_owners_only() {
+        let bkt = || AuthzTarget::Bucket(bucket(BKT));
+        for a in [
+            "nvstx:CreateDestinationGrant",
+            "nvstx:RevokeDestinationGrant",
+        ] {
+            let s = snap(Some(OWNER));
+            for who in [OTHER, NS_OWNER] {
+                assert_eq!(
+                    effect(&req(who, a, bkt()), &s),
+                    DecisionEffect::Deny(DenyReason::NotOwner),
+                    "{a} by a non-owner"
+                );
+            }
+            assert_eq!(
+                effect(&req(OWNER, a, bkt()), &snap(None)),
+                DecisionEffect::Deny(DenyReason::OwnerUnknown),
+                "{a} with no owner read"
+            );
+            // the namespace target, even for the namespace owner, with the namespace read (no bucket)
+            let mut unbucketed = snap(Some(OWNER));
+            unbucketed.bucket = None;
+            assert_eq!(
+                effect(&req(NS_OWNER, a, AuthzTarget::Namespace), &unbucketed),
+                DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+                "{a} on the namespace target"
+            );
+            assert_eq!(
+                effect(&req(OWNER, a, obj()), &s),
+                DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+                "{a} on an object target"
+            );
+            // ALLOW: the bucket's owner
+            assert_eq!(
+                effect(&req(OWNER, a, bkt()), &s),
+                DecisionEffect::Allow,
+                "{a} by the owner"
+            );
+        }
     }
 
     #[test]

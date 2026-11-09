@@ -81,7 +81,10 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
-use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
+use super::console::delegation::{
+    ConsoleOp, SessionAuth, answered, receipt_accepted, refusal, update_delegation,
+};
+use super::console::desired::accept_receipt;
 use super::console::dev;
 use super::console::dispatch;
 use super::console::renew::RenewStore;
@@ -101,10 +104,13 @@ const HEARTBEAT_MS: (u64, u64) = (10, 600_000);
 /// How long a closing session's last frame may take to leave.
 const FLUSH: Duration = Duration::from_secs(1);
 /// The features the card offers: `channel.core`, and `channel.dev` (WP-D1-01 T6a), which a session may use only when the
-/// console enables it in HELLO_ACK key 12 (nv-stx3's ruling, 8 November 2026).
-const SUPPORTED: FeatureSet = FeatureSet::EMPTY
+/// console enables it in HELLO_ACK key 12 (nv-stx3's ruling, 8 November 2026), and `channel.desired-state-receipt`
+/// (WP-D1-01 T5, SEAM-23 §3.15.3), negotiated the same way: `con.desired_state.put` is served only on a session whose
+/// HELLO_ACK enabled it.
+pub(crate) const SUPPORTED: FeatureSet = FeatureSet::EMPTY
     .with(feature::CHANNEL_CORE)
-    .with(feature::CHANNEL_DEV);
+    .with(feature::CHANNEL_DEV)
+    .with(feature::CHANNEL_DESIRED_STATE_RECEIPT);
 
 /// The reconnect backoff (R-C7); tests inject short ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,6 +437,8 @@ pub(crate) struct ChannelTarget {
     pub(crate) delegated_actions: Vec<ActionGroup>,
     /// Key 21 (§3.12 check 3).
     pub(crate) revoked_credential_floor: Option<u64>,
+    /// Key 19's revision: the last accepted desired-state receipt, reported as HELLO key 24 (§3.15.3).
+    pub(crate) desired_state_revision_seen: Option<u64>,
     /// Key 8.
     pub(crate) key_epoch: u64,
     /// Key 9: `[leaf, CA]` DER.
@@ -569,7 +577,7 @@ pub(crate) fn check_ack(ack: &HelloAck, t: &ChannelTarget) -> Result<(), ErrorCo
 
 /// The card's HELLO (§3.10.1). Keys 12-13 are the node's mode and epoch (WP-D1-01 T6a); keys 14-20 report what C1b
 /// knows: no loaded-core digest or capabilities digest yet (the slices that report them fill them).
-fn hello(t: &ChannelTarget) -> Hello {
+pub(crate) fn hello(t: &ChannelTarget) -> Hello {
     Hello {
         proto_minor: PROTO_MINOR,
         features_required: FeatureSet::EMPTY,
@@ -600,7 +608,8 @@ fn hello(t: &ChannelTarget) -> Hello {
         pending_operations: Vec::new(),
         resume: None,
         limits_offer: ChannelLimits::DEFAULT,
-        desired_state_revision_seen: None,
+        // §3.15.3: the revision of the last receipt this binding accepted (0x8021 key 19)
+        desired_state_revision_seen: t.desired_state_revision_seen,
         critical_keys: Vec::new(),
     }
 }
@@ -1032,7 +1041,11 @@ impl Session {
         // C3 (R-C3-9): the session's target follows an applied delegation update, so a renewal REQUEST carries the
         // new key 13; the §3.12 view of console requests
         let mut tt = t.clone();
-        let mut auth = SessionAuth::new(t, ack.enabled().contains(feature::CHANNEL_DEV));
+        let mut auth = SessionAuth::new(t, ack.enabled().contains(feature::CHANNEL_DEV))
+            .with_receipts(
+                ack.enabled()
+                    .contains(feature::CHANNEL_DESIRED_STATE_RECEIPT),
+            );
         let max_body = ack.limits.max_frame_body;
         let period = Duration::from_millis(hb);
         let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
@@ -1181,6 +1194,13 @@ impl Session {
                                         };
                                         dev::answer(op, &req, received, Instant::now(), &ctx)
                                     }
+                                    // T5 (§3.15.3): verified and journalled, executes nothing; an ordinary RESPONSE
+                                    Ok(ConsoleOp::DesiredStatePut(put)) => {
+                                        match accept_receipt(&renewal.store, tt.binding_id, &put) {
+                                            Ok(_) => receipt_accepted(req.request_id),
+                                            Err(code) => refusal(req.request_id, code),
+                                        }
+                                    }
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate
                                     Ok(ConsoleOp::Http(call)) => {
@@ -1269,6 +1289,7 @@ mod tests {
             delegation_revision: 1,
             delegated_actions: vec![ActionGroup::Observe],
             revoked_credential_floor: None,
+            desired_state_revision_seen: None,
             key_epoch: 3,
             chain: Vec::new(),
             journal_high_seq: 9,

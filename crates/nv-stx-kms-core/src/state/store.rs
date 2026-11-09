@@ -49,12 +49,14 @@ use redb::{
 };
 use zeroize::Zeroizing;
 
-use crate::hierarchy::{Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal};
+use crate::hierarchy::{
+    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal, store_value_generation,
+};
 use crate::policy::{
     AuditIndex, AuditReserveTier, BepView, DomainView, KeyVersionState, LeaseRecord, PolicyView,
     Recipient, RevocationSeq, StateView, VersionView,
 };
-use crate::seal::manifest::{PinnedKey, ReleaseFloor};
+use crate::seal::manifest::{P384_SEC1_LEN, PinnedKey, ReleaseFloor};
 use crate::secret_memory::SecretArena;
 use crate::state::ausk::{
     AuskRecord, AuskSigner, AuthoritySigner, MetaSigFault, SignerError, ausk_seal_context,
@@ -97,11 +99,46 @@ const fn table(f: Family) -> TableDefinition<'static, &'static [u8], &'static [u
 }
 
 /// The SEK generations this member holds (the locked arena in production; SEAM-22 INV-KMS-31).
+///
+/// Closure access only: a key is lent to `f` for the call and never returned, so an arena-backed source never hands
+/// out a reference that outlives the slot access ([`with_current_sek`] and [`with_sek_generation`] give results).
 pub trait SekSource: Send + Sync {
-    /// The current generation and its key: every new value is sealed under it.
-    fn current(&self) -> (u32, &[u8; KEY_LEN]);
-    /// The key of a generation this member still holds.
-    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]>;
+    /// Runs `f` once with the current generation and its key (every new value is sealed under it); `false` when the
+    /// key could not be reached and `f` did not run.
+    fn with_current(&self, f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool;
+    /// Runs `f` once with the key of `generation`; `false` when this member does not hold it and `f` did not run.
+    fn with_generation(&self, generation: u32, f: &mut dyn FnMut(&[u8; KEY_LEN])) -> bool;
+}
+
+/// [`SekSource::with_current`] with a result: `None` when the key could not be reached.
+pub fn with_current_sek<R>(
+    keys: &dyn SekSource,
+    f: impl FnOnce(u32, &[u8; KEY_LEN]) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    keys.with_current(&mut |generation, key| {
+        if let Some(f) = f.take() {
+            out = Some(f(generation, key));
+        }
+    });
+    out
+}
+
+/// [`SekSource::with_generation`] with a result: `None` when this member does not hold `generation`.
+pub fn with_sek_generation<R>(
+    keys: &dyn SekSource,
+    generation: u32,
+    f: impl FnOnce(&[u8; KEY_LEN]) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    keys.with_generation(generation, &mut |key| {
+        if let Some(f) = f.take() {
+            out = Some(f(key));
+        }
+    });
+    out
 }
 
 /// How [`Store::open`] opens a store.
@@ -484,17 +521,19 @@ fn open_value_with<R: Record>(
 ) -> Result<R, StoreError> {
     let family = R::FAMILY.code();
     let plain = if R::FAMILY.sealed() {
-        store_open(
-            |g| keys.by_generation(g),
-            &value_context::<R>(authority, key),
-            value,
-        )
-        .map_err(|e| match e {
-            StoreGcmError::UnknownVersion(_) => {
-                StoreError::Quarantine(FormatRefusal::RecordRefused { family })
-            }
-            _ => StoreError::Corrupt { family },
-        })?
+        let ctx = value_context::<R>(authority, key);
+        // the generation is read (with store_open's own version and length checks) before the SEK is lent
+        store_value_generation(value)
+            .and_then(|g| {
+                with_sek_generation(keys, g, |sek| store_open(|_| Some(sek), &ctx, value))
+                    .unwrap_or(Err(StoreGcmError::UnknownSekGeneration(g)))
+            })
+            .map_err(|e| match e {
+                StoreGcmError::UnknownVersion(_) => {
+                    StoreError::Quarantine(FormatRefusal::RecordRefused { family })
+                }
+                _ => StoreError::Corrupt { family },
+            })?
     } else {
         Zeroizing::new(value.to_vec())
     };
@@ -510,6 +549,10 @@ impl fmt::Debug for Store {
             .finish_non_exhaustive()
     }
 }
+
+// SEAM-18 INV-TEL-07: the store holds the SEK source and the AuSK signer (S5); Debug shows the authority and the lease
+// bound only
+impl nv_stx_telemetry::scope::NeverEmit for Store {}
 
 fn read_raw(rtx: &ReadTransaction, f: Family, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
     let t = match rtx.open_table(table(f)) {
@@ -666,37 +709,74 @@ impl Store {
         let db = Database::open(path).map_err(io)?;
         let rtx = db.begin_read().map_err(io)?;
         guard_meta(&rtx, opts, pinned)?.ok_or(StoreError::NotFound("store"))?;
-        let corrupt = StoreError::Corrupt {
-            family: Family::Authority.code(),
-        };
-        for p in pinned
-            .iter()
-            .filter(|p| p.sig_alg == SigAlg::EcdsaP384Sha384)
+        unseal_ausk_in(&rtx, opts, pinned, keys, arena)
+    }
+
+    /// The SEC1 public key of the SEK-sealed AuSK record `key_id` in the store in `dir`, for a caller that holds the
+    /// SEK (opened from the unseal manifest's escrow under ARR rebuilt from k officer shares) but no pinned AuSK key
+    /// yet: `nv-stx-kms backup export` (S4.14 slice 2). The record authenticates under the SEK and its
+    /// `StoreValueContext` (authority, family, storage key), so the key it names is this authority's own; Meta is not
+    /// read here. The caller pins the key and then runs the format guard ([`Store::read_for_backup`]). Opens the file
+    /// read-only.
+    ///
+    /// # Errors
+    /// [`StoreError::Uninitialized`] when `dir` holds no store file; `NotFound("ausk")` when the store holds no record
+    /// of `key_id`; `Corrupt { family: 0x01 }` when it does not open under `keys` or names another key; `Io`.
+    pub fn sealed_ausk_public(
+        dir: &Path,
+        authority_id: &KeyAuthorityId,
+        keys: &dyn SekSource,
+        key_id: Id16,
+    ) -> Result<Vec<u8>, StoreError> {
+        let db = open_read_only(dir)?;
+        let rtx = db.begin_read().map_err(io)?;
+        let key = ausk_key(&key_id);
+        let v = read_raw(&rtx, Family::Authority, &key)?.ok_or(StoreError::NotFound("ausk"))?;
+        let rec: AuskRecord =
+            open_value_with(authority_id, keys, &key, &v).map_err(|_| StoreError::Corrupt {
+                family: Family::Authority.code(),
+            })?;
+        if rec.key_id != key_id
+            || rec.sig_alg != SigAlg::EcdsaP384Sha384
+            || rec.public_key.len() != P384_SEC1_LEN
         {
-            let key = ausk_key(&p.signer_key_id);
-            let Some(v) = read_raw(&rtx, Family::Authority, &key)? else {
-                continue;
-            };
-            let rec: AuskRecord = open_value_with(&opts.authority_id, keys, &key, &v)?;
-            if rec.key_id != p.signer_key_id
-                || rec.sig_alg != SigAlg::EcdsaP384Sha384
-                || rec.public_key != p.public_key
-            {
-                return Err(corrupt);
-            }
-            let sek = keys
-                .by_generation(rec.sek_generation)
-                .ok_or(corrupt.clone())?;
-            let ctx = ausk_seal_context(Id16(*opts.authority_id.as_bytes()), rec.key_id);
-            let signer = AuskSigner::unseal(arena, rec.key_id, sek, &ctx, &rec.wrapped)
-                .map_err(|e| e.map_or(corrupt.clone(), StoreError::Signer))?;
-            // The unwrapped key must be the pinned one, or its signatures would not verify.
-            if signer.public_key() != p.public_key {
-                return Err(corrupt);
-            }
-            return Ok(signer);
+            return Err(StoreError::Corrupt {
+                family: Family::Authority.code(),
+            });
         }
-        Err(StoreError::NotFound("ausk"))
+        Ok(rec.public_key)
+    }
+
+    /// What a backup export carries from the store in `dir` (SEAM-22 §3.21; S4.14 slice 2), and the unsealed AuSK
+    /// that signs it, in one read-only open and one read transaction: the pre-unseal format guard
+    /// ([`Store::verify_sealed`]: Meta's AuSK signature under `pinned`, format, `min_software`), the AuSK opened into
+    /// `arena` (as [`Store::unseal_ausk`]), then one consistent snapshot. Every value must authenticate and decode: a
+    /// failed read is an error, never a stand-in answer, so an export never omits state it could not read.
+    ///
+    /// The file is opened with redb's read-only handle, so the export neither writes a record nor rewrites the file
+    /// (a read-write `Database` rewrites its allocator state when it closes). A store another process holds open, or
+    /// one not shut down cleanly, is refused as `Io`.
+    ///
+    /// # Errors
+    /// As [`Store::verify_sealed`] and [`Store::unseal_ausk`]; [`StoreError::Uninitialized`] for no store or an empty
+    /// one; `NotFound("authority")` before genesis wrote the authority record; `Corrupt` for a missing version of a
+    /// lineage or a domain stored under another key.
+    pub fn read_for_backup(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: &dyn SekSource,
+        arena: &SecretArena,
+    ) -> Result<(AuskSigner, BackupSnapshot), StoreError> {
+        if pinned.is_empty() {
+            return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+        }
+        let db = open_read_only(dir)?;
+        let rtx = db.begin_read().map_err(io)?;
+        let meta = guard_meta(&rtx, opts, pinned)?.ok_or(StoreError::Uninitialized)?;
+        let signer = unseal_ausk_in(&rtx, opts, pinned, keys, arena)?;
+        let snap = snapshot_in(&rtx, &opts.authority_id, keys, meta)?;
+        Ok((signer, snap))
     }
 
     /// The authority this store belongs to.
@@ -779,9 +859,12 @@ impl Store {
         if !R::FAMILY.sealed() {
             return Ok(plain.to_vec());
         }
-        let (generation, sek) = self.keys.current();
-        store_seal(sek, generation, &self.context::<R>(key), &plain, &self.rng)
-            .map_err(|_| StoreError::Crypto)
+        let ctx = self.context::<R>(key);
+        with_current_sek(self.keys.as_ref(), |generation, sek| {
+            store_seal(sek, generation, &ctx, &plain, &self.rng)
+        })
+        .ok_or(StoreError::Crypto)?
+        .map_err(|_| StoreError::Crypto)
     }
 
     fn open_value<R: Record>(&self, key: &[u8], value: &[u8]) -> Result<R, StoreError> {
@@ -925,10 +1008,13 @@ impl Store {
                     Err(StoreError::AlreadyExists("ausk"))
                 };
             }
-            let (generation, sek) = self.keys.current();
             let ctx = ausk_seal_context(Id16(*self.authority.as_bytes()), key_id);
             // SEAM-22 INV-KMS-03: the AuSK private key is stored only sealed under the SEK, never in plaintext.
-            let wrapped = ausk.seal(sek, &ctx).map_err(|_| StoreError::Crypto)?;
+            let (generation, wrapped) = with_current_sek(self.keys.as_ref(), |generation, sek| {
+                ausk.seal(sek, &ctx).map(|w| (generation, w))
+            })
+            .ok_or(StoreError::Crypto)?
+            .map_err(|_| StoreError::Crypto)?;
             let rec = AuskRecord {
                 key_id,
                 sig_alg: SigAlg::EcdsaP384Sha384,
@@ -1522,6 +1608,161 @@ fn seq_from_key(k: &[u8]) -> Result<u64, StoreError> {
         .ok_or(StoreError::Corrupt {
             family: Family::Revocation.code(),
         })
+}
+
+/// Opens the store file in `dir` with redb's read-only handle (no write, no allocator-state rewrite on close).
+fn open_read_only(dir: &Path) -> Result<redb::ReadOnlyDatabase, StoreError> {
+    let path = dir.join(STORE_FILE);
+    // SEAM-22 INV-KMS-06: a deleted store is never mistaken for an empty one.
+    if !path.exists() {
+        return Err(StoreError::Uninitialized);
+    }
+    redb::ReadOnlyDatabase::open(path).map_err(io)
+}
+
+/// The sealed AuSK of the first pinned ECDSA P-384 key with a stored record, opened into `arena` (after the caller's
+/// format guard on the same transaction).
+fn unseal_ausk_in(
+    rtx: &ReadTransaction,
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+    keys: &dyn SekSource,
+    arena: &SecretArena,
+) -> Result<AuskSigner, StoreError> {
+    let corrupt = StoreError::Corrupt {
+        family: Family::Authority.code(),
+    };
+    for p in pinned
+        .iter()
+        .filter(|p| p.sig_alg == SigAlg::EcdsaP384Sha384)
+    {
+        let key = ausk_key(&p.signer_key_id);
+        let Some(v) = read_raw(rtx, Family::Authority, &key)? else {
+            continue;
+        };
+        let rec: AuskRecord = open_value_with(&opts.authority_id, keys, &key, &v)?;
+        if rec.key_id != p.signer_key_id
+            || rec.sig_alg != SigAlg::EcdsaP384Sha384
+            || rec.public_key != p.public_key
+        {
+            return Err(corrupt);
+        }
+        let ctx = ausk_seal_context(Id16(*opts.authority_id.as_bytes()), rec.key_id);
+        let signer = with_sek_generation(keys, rec.sek_generation, |sek| {
+            AuskSigner::unseal(arena, rec.key_id, sek, &ctx, &rec.wrapped)
+        })
+        .ok_or(corrupt.clone())?
+        .map_err(|e| e.map_or(corrupt.clone(), StoreError::Signer))?;
+        // The unwrapped key must be the pinned one, or its signatures would not verify.
+        if signer.public_key() != p.public_key {
+            return Err(corrupt);
+        }
+        return Ok(signer);
+    }
+    Err(StoreError::NotFound("ausk"))
+}
+
+/// One stored value of `R` at `key` in the open table, authenticated and decoded.
+fn get_with<R: Record>(
+    t: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    authority: &KeyAuthorityId,
+    keys: &dyn SekSource,
+    key: &[u8],
+) -> Result<Option<R>, StoreError> {
+    match t.get(key).map_err(io)? {
+        None => Ok(None),
+        Some(v) => open_value_with::<R>(authority, keys, key, v.value()).map(Some),
+    }
+}
+
+/// The [`BackupSnapshot`] of one read transaction (`meta` already authenticated by the caller's format guard).
+fn snapshot_in(
+    rtx: &ReadTransaction,
+    authority: &KeyAuthorityId,
+    keys: &dyn SekSource,
+    meta: StoreMetaRecord,
+) -> Result<BackupSnapshot, StoreError> {
+    let open = |f: Family| rtx.open_table(table(f)).map_err(io);
+    let authority_rec =
+        get_with::<AuthorityRecord>(&open(Family::Authority)?, authority, keys, &authority_key())?
+            .ok_or(StoreError::NotFound("authority"))?;
+    let revocation_seq = match open(Family::Revocation)?.last().map_err(io)? {
+        None => 0,
+        Some((k, _)) => seq_from_key(k.value())?,
+    };
+    let domains = open(Family::Domain)?;
+    let lineages = open(Family::Lineage)?;
+    let versions = open(Family::Version)?;
+    let mut namespaces = Vec::new();
+    // Family 0x10 keys are `10 ‖ tenant ‖ namespace`, so this is (tenant, namespace) ascending.
+    for item in domains.iter().map_err(io)? {
+        let (k, v) = item.map_err(io)?;
+        let domain: NamespaceKeyDomainRecord =
+            open_value_with(authority, keys, k.value(), v.value())?;
+        if domain_key(&domain.scope).as_slice() != k.value() {
+            return Err(StoreError::Corrupt {
+                family: Family::Domain.code(),
+            });
+        }
+        let prefix = lineage_prefix(&domain.scope);
+        let mut of_ns = Vec::new();
+        for item in lineages.range(prefix.as_slice()..).map_err(io)? {
+            let (lk, lv) = item.map_err(io)?;
+            if !lk.value().starts_with(&prefix) {
+                break;
+            }
+            let lineage: KeyLineageRecord =
+                open_value_with(authority, keys, lk.value(), lv.value())?;
+            let mut vs = Vec::new();
+            // Versions are created 1, 2, ... (Store::add_version) and never removed in this slice.
+            for n in 1..lineage.next_version.get() {
+                let vk = version_key(&domain.scope, &lineage.key_id, n);
+                let rec = get_with::<KeyVersionRecord>(&versions, authority, keys, &vk)?.ok_or(
+                    StoreError::Corrupt {
+                        family: Family::Version.code(),
+                    },
+                )?;
+                vs.push(rec);
+            }
+            of_ns.push((lineage, vs));
+        }
+        namespaces.push(NamespaceSnapshot {
+            domain,
+            lineages: of_ns,
+        });
+    }
+    Ok(BackupSnapshot {
+        applied: meta.applied,
+        meta_min_software: meta.min_software,
+        authority: authority_rec,
+        revocation_seq,
+        namespaces,
+    })
+}
+
+/// The store state a backup export carries ([`Store::read_for_backup`]). Holds sealed and wrapped material only as
+/// stored (no unwrapped key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSnapshot {
+    /// The last applied entry stamp (Meta, authenticated by its AuSK signature); `None` before the first entry.
+    pub applied: Option<AuthorityStamp>,
+    /// The store's release floor (`Meta/store.min_software`, authenticated by its AuSK signature; INV-KMS-29).
+    pub meta_min_software: ReleaseFloor,
+    /// The authority record.
+    pub authority: AuthorityRecord,
+    /// The highest committed `RevocationSeq` (`0` before the first revocation).
+    pub revocation_seq: u64,
+    /// Every namespace key domain, (tenant, namespace) ascending.
+    pub namespaces: Vec<NamespaceSnapshot>,
+}
+
+/// One namespace of a [`BackupSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceSnapshot {
+    /// Its key-domain record.
+    pub domain: NamespaceKeyDomainRecord,
+    /// Every lineage of the namespace, `key_id` ascending, each with its versions `1..next_version` in order.
+    pub lineages: Vec<(KeyLineageRecord, Vec<KeyVersionRecord>)>,
 }
 
 /// A read snapshot of the store at one entry's log position: [`StateView`] over persisted state.

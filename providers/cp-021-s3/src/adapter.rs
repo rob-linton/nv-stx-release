@@ -366,6 +366,8 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::ListMultipartUploads => S3OperationId::ListMultipartUploads,
         Op::ListParts => S3OperationId::ListParts,
         Op::CreateTenantPrincipal => S3OperationId::CreateTenantPrincipal,
+        Op::CreateDestinationGrant => S3OperationId::CreateDestinationGrant,
+        Op::RevokeDestinationGrant => S3OperationId::RevokeDestinationGrant,
         Op::WriterLockAcquire => S3OperationId::WriterLockAcquire,
         Op::WriterLockHeartbeat => S3OperationId::WriterLockHeartbeat,
         Op::WriterLockRelease => S3OperationId::WriterLockRelease,
@@ -1878,12 +1880,44 @@ impl S3ProtocolAdapter for Cp021Adapter {
             }
             SuccessOutcome::DeleteBucket
             | SuccessOutcome::PutBucketPolicy
-            | SuccessOutcome::DeleteBucketPolicy => S3Response {
+            | SuccessOutcome::DeleteBucketPolicy
+            | SuccessOutcome::RevokeDestinationGrant => S3Response {
                 status: 204,
                 headers,
                 meta_headers: Vec::new(),
                 body: Vec::new(),
             },
+            // WP-D2-05 task 2 PR-2 (pilot; SEAM-07 text owed in nv-stx's docs PR): the minted grant's canonical text,
+            // the one value in the document; anything but `gt_` and its closed alphabet is a 500 with no body
+            SuccessOutcome::CreateDestinationGrant { grant_id } => {
+                let canonical = grant_id.len() == 29
+                    && grant_id.starts_with("gt_")
+                    && grant_id
+                        .bytes()
+                        .skip(3)
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+                if !canonical {
+                    return S3Response {
+                        status: 500,
+                        headers,
+                        meta_headers: Vec::new(),
+                        body: Vec::new(),
+                    };
+                }
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                let mut body = String::with_capacity(128);
+                body.push_str(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateDestinationGrantResult><GrantId>",
+                );
+                body.push_str(grant_id);
+                body.push_str("</GrantId></CreateDestinationGrantResult>");
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: body.into_bytes(),
+                }
+            }
             SuccessOutcome::PutBucketVersioning => S3Response {
                 status: 200,
                 headers,
