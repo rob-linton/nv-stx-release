@@ -136,3 +136,46 @@ message        = "A plugin worker failed while answering and was replaced."
 status         = "active"
 since          = "1.0"
 source         = "(MKT §6 L226); SEAM-16 §6.1, INV-EXT-18, INV-EXT-29; SEAM-20 §3.24"
+
+# WP-D2-04 task 2 slice 5 (XO, 9 November 2026): the refusals a provider answers for a binding that is suspended or
+# revoked, or for a host call outside its capability set. The development gate keeps each as its own refusal instead of
+# collapsing it into EXT_PROVIDER_UNAVAILABLE, so an object.committed delivery the provider refuses is dead-lettered
+# once and never replayed automatically. Kinds and retry classes per SEAM-16 §6.1.
+[[code]]
+name           = "EXT_BINDING_SUSPENDED"
+ordinal        = 9
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "ext.binding_suspended"
+message        = "The plugin binding is suspended."
+status         = "active"
+since          = "1.0"
+source         = "(MKT §9 L333); SEAM-16 §6.1, §3.18.1; SEAM-20 §3.6"
+
+[[code]]
+name           = "EXT_BINDING_REVOKED"
+ordinal        = 10
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "ext.binding_revoked"
+message        = "The plugin binding is revoked."
+status         = "active"
+since          = "1.0"
+source         = "(MKT §9 L333); SEAM-16 §6.1, §3.18.1; SEAM-20 §3.6"
+
+[[code]]
+name           = "EXT_CAPABILITY_DENIED"
+ordinal        = 11
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "ext.capability_denied"
+message        = "A plugin call was outside its granted capabilities."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-16 §6.1, §3.8; SEAM-20 §3.6"

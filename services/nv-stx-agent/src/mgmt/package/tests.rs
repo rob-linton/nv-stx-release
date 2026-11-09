@@ -632,6 +632,9 @@ mod reprovision;
 /// WP-D1-02 E1: console HTTP ops served by the upload routes as the console delegate, over these upload helpers.
 mod channel;
 
+/// WP-D1-03 T6a: the core-upgrade plan, start and view, on agent.mgmt and over the console channel.
+mod upgrades;
+
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
 /// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class
@@ -4406,7 +4409,7 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
     assert_eq!(recs[1].state, urec::StateCode::Started);
     assert_eq!(recs[1].upgrade_id, s.upgrade_id);
     assert_eq!(queued(), 1);
-    let req = CoreUpdateRequest::parse(&fs::read(&s.request).unwrap()).unwrap();
+    let req = CoreUpdateRequest::parse(&fs::read(s.request.as_ref().unwrap()).unwrap()).unwrap();
     assert_eq!(req.journal_seq, s.journal_seq);
     assert_eq!(req.upgrade_id, s.upgrade_id);
     assert_eq!(req.artifact, core);
@@ -4447,8 +4450,8 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
         fn cpu_bsp_abi(&self) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn generations(&self) -> Result<(u64, NonZeroU64), Check> {
-            Ok((0, NonZeroU64::MIN))
+        fn generations(&self) -> Result<(u64, u64), Check> {
+            Ok((0, 1))
         }
         fn resources(&self) -> Check {
             Check::Pass("test double".to_owned())
@@ -4484,8 +4487,10 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
         !c.dev.transition_blocked(),
         "the lock is released after the queue write"
     );
-    let req = nv_stx_config::core_update::CoreUpdateRequest::parse(&fs::read(&s.request).unwrap())
-        .unwrap();
+    let req = nv_stx_config::core_update::CoreUpdateRequest::parse(
+        &fs::read(s.request.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(req.expected_development_epoch.get(), 2);
     // DENY: after the disable the development core is refused before any plan, and nothing more is queued
     c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();

@@ -47,6 +47,7 @@ L0 = [["nv-stx-types", "nv-stx-errors"],
 L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
       ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
+      ["nv-stx-kms-proto", "nv-stx-telemetry"],   # NeverEmit on the share-carrying KmsAdmin types (SEAM-18 INV-TEL-07; SEAM-01 §3.3 L1 row)
       ["nv-stx-mgmt-api", "nv-stx-config"],       # NodeMode, readiness projections (SEAM-17 §3.18.3)
       ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
       ["nv-stx-mgmt-api", "nv-stx-dcbor"],        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)

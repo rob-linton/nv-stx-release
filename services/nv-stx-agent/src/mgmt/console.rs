@@ -297,6 +297,9 @@ fn channel_target(
         // the channel task reads the node's mode before every attempt (T6a)
         mode: nv_stx_console_proto::hello::ModeCode::Production,
         development_epoch: std::num::NonZeroU64::MIN,
+        // and the core's facts (WP-D1-03 T6a)
+        loaded_core: [0; 32],
+        core_generation: 0,
     })
 }
 

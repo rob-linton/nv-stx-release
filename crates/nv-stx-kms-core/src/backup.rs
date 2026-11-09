@@ -1,10 +1,11 @@
 //! `KmsBackupBundle v1` (SEAM-22 §3.21 [PROPOSED]): the bundle's format, its one encoder and its verification.
 //!
 //! Byte layout: `schemas/records/kms/backup-bundle.v1.md` (header ‖ escrow block ‖ infrastructure section ‖ namespace
-//! sections ‖ signature block). The first writer is the WP-M0-16 feasibility tool
-//! (`examples/kms-feasibility.rs`, `export`), which builds the plaintexts from its persisted state and calls
-//! [`seal_section`] and [`assemble_bundle`] here; `nv-stx-kms backup verify` and the tool's `verify-bundle` call
-//! [`verify_bundle`].
+//! sections ‖ signature block). Two writers call [`seal_section`] and [`assemble_bundle`] here, with the section
+//! plaintexts of the one layout-1 codec ([`layout`]): the product export from the state store ([`export`],
+//! `nv-stx-kms backup export`, S4.14 slice 2) and the WP-M0-16 feasibility tool (`examples/kms-feasibility.rs`,
+//! `export`, from its own persisted state). `nv-stx-kms backup verify` and the tool's `verify-bundle` call
+//! [`verify_bundle`]; [`open_section`] is the inverse of [`seal_section`] for the restore path.
 //!
 //! - Each wrapped section has its own single-use section key `BK`, wrapped under ARR with its
 //!   [`BackupSectionContext`] (NXK1 0x0501; ARR's second permitted use, INV-KMS-41) and used once for AES-256-GCM with
@@ -13,6 +14,7 @@
 //!   no live KMS, S3, TiKV or console (SEAM-22 §3.21; INV-KMS-12). Opening a section needs ARR, so k officer shares;
 //!   that is the restore path, not this module's verification.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -23,10 +25,17 @@ use nv_stx_kms_proto::registry::SigAlg;
 use nv_stx_locks::TimeQuality;
 use nv_stx_types::canon::{Reader, Writer};
 
-use crate::hierarchy::{BackupSectionContext, Id16, KEY_LEN, NxkContext, kwp_ctx_v1_wrap};
+use zeroize::Zeroizing;
+
+use crate::hierarchy::{
+    BackupSectionContext, Id16, KEY_LEN, NxkContext, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
+};
 use crate::seal::manifest::{
     P384_SEC1_LEN, PinnedKey, RecordSignature, ReleaseFloor, UnsealManifest, WRAPPED_LEN,
 };
+
+pub mod export;
+pub mod layout;
 
 /// File magic.
 pub const BUNDLE_MAGIC: [u8; 8] = *b"NVKMSBK1";
@@ -155,6 +164,13 @@ pub enum RefusalKind {
     EscrowBlock,
     /// The escrow block's own signature does not verify under the pinned key.
     EscrowSignature,
+    /// A wrapped section does not open under the given ARR and its section context ([`open_section`]).
+    SectionOpen,
+    /// An opened section plaintext is not a valid layout-1 plaintext ([`layout`]).
+    SectionLayout,
+    /// The header's `min_software` is below the release floor the bundle itself carries (the escrow block's
+    /// manifest), or names another artifact (SEAM-22 INV-KMS-29): a restore must never admit older software.
+    MinSoftwareBelowFloor,
 }
 
 impl RefusalKind {
@@ -178,6 +194,9 @@ impl RefusalKind {
             Self::BadSignature => "bad-signature",
             Self::EscrowBlock => "escrow-block",
             Self::EscrowSignature => "escrow-signature",
+            Self::SectionOpen => "section-open",
+            Self::SectionLayout => "section-layout",
+            Self::MinSoftwareBelowFloor => "min-software-below-floor",
         }
     }
 }
@@ -567,6 +586,53 @@ pub fn seal_section(
     Ok(out)
 }
 
+/// Opens one wrapped section, the inverse of [`seal_section`]: unwraps `BK` under ARR with `ctx` (the section's
+/// [`BundleHeader::section_context`]) and decrypts the body with the same context as AAD. The restore path (bundle
+/// restore and section import, both under k officer shares) and the export tests use it; [`verify_bundle`] never does.
+///
+/// `arr` is borrowed from the caller's locked arena; `BK` and the plaintext are zeroized on drop.
+///
+/// # Errors
+/// [`RefusalKind::SectionOpen`] when the section is too short, `BK` does not unwrap under `arr` and `ctx`, or the
+/// ciphertext does not authenticate. The refusal says which ARR or context was wrong in no detail.
+pub fn open_section(
+    arr: &[u8; KEY_LEN],
+    ctx: &BackupSectionContext,
+    section: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, BundleRefusal> {
+    let refused = || {
+        BundleRefusal::new(
+            RefusalKind::SectionOpen,
+            "the section does not open under this ARR and section context",
+        )
+    };
+    let (wrapped, rest) = section.split_at_checked(WRAPPED_LEN).ok_or_else(refused)?;
+    let (nonce, body) = rest.split_at_checked(GCM_NONCE_LEN).ok_or_else(refused)?;
+    if body.len() < GCM_TAG_LEN {
+        return Err(refused());
+    }
+    // SEAM-22 INV-KMS-41: ARR unwraps only a backup section key here, bound to this bundle, section and scope.
+    let bk = kwp_ctx_v1_unwrap(arr, ctx, wrapped).map_err(|_| refused())?;
+    if bk.len() != KEY_LEN {
+        return Err(refused());
+    }
+    // SEAM-15 OD-KEY-23: the AES-256-GCM key schedule lives in aws-lc's heap, outside the locked arena.
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &bk).map_err(|_| refused())?);
+    let nonce: [u8; GCM_NONCE_LEN] = nonce.try_into().map_err(|_| refused())?;
+    let aad = ctx.encode();
+    let mut plain = Zeroizing::new(body.to_vec());
+    let n = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad.as_slice()),
+            plain.as_mut_slice(),
+        )
+        .map_err(|_| refused())?
+        .len();
+    plain.truncate(n);
+    Ok(plain)
+}
+
 /// Lays out and signs a bundle: fills every table entry's `offset`, `len` and `sha256` from `bodies` (table order:
 /// the escrow block's manifest bytes, then each [`seal_section`] output), sets `signatures_offset`, encodes the
 /// header, hands the signing input to `sign` and returns `header ‖ bodies ‖ signature block`.
@@ -644,14 +710,15 @@ fn slice(bytes: &[u8], off: u64, len: u64) -> Result<&[u8], BundleRefusal> {
 /// Refuses unless the header parses strictly, the table follows its rules and tiles the file, every section's
 /// SHA-256 equals its entry, the signature block parses to the end of the file and its ECDSA entry verifies, and the
 /// escrow block is the manifest of the header's authority and recovery generation whose own signature verifies under
-/// the same key.
+/// the same key, and the header's `min_software` is not below that manifest's release floor
+/// ([`ReleaseFloor::floor_cmp`]).
 ///
 /// # Errors
 /// The first failed check, with its [`RefusalKind`].
 pub fn verify_bundle(bytes: &[u8], ausk_public: &[u8]) -> Result<VerifiedBundle, BundleRefusal> {
     use RefusalKind::{
-        BadPublicKey, BadSignature, EscrowBlock, EscrowSignature, Layout, OutsideFile,
-        SectionDigest, SignatureBlock, TooLarge, UnsupportedSignature,
+        BadPublicKey, BadSignature, EscrowBlock, EscrowSignature, Layout, MinSoftwareBelowFloor,
+        OutsideFile, SectionDigest, SignatureBlock, TooLarge, UnsupportedSignature,
     };
     // SEAM-22 INV-KMS-12: verification reads the bundle and the pinned key only; it never takes a share or ARR.
     if bytes.len() as u64 > BUNDLE_MAX {
@@ -766,6 +833,24 @@ pub fn verify_bundle(bytes: &[u8], ausk_public: &[u8]) -> Result<VerifiedBundle,
             format!("escrow block signature refused: {e}"),
         )
     })?;
+    // SEAM-22 INV-KMS-29: the header's release floor is the one a restore enforces, so it may never be below a floor
+    // the bundle itself carries: the escrow block's manifest (layout 1's infrastructure section carries none). The
+    // restore path (S4.14 slice 3) applies the header floor to the restored store and refuses a binary below it.
+    if !matches!(
+        header.min_software.floor_cmp(&manifest.min_software),
+        Some(Ordering::Equal | Ordering::Greater)
+    ) {
+        return Err(BundleRefusal::new(
+            MinSoftwareBelowFloor,
+            format!(
+                "header min_software {}@{} is below or not comparable with the escrow manifest's {}@{}",
+                header.min_software.artifact_name,
+                header.min_software.security_version,
+                manifest.min_software.artifact_name,
+                manifest.min_software.security_version
+            ),
+        ));
+    }
     Ok(VerifiedBundle {
         header,
         signer_key_id: signer,

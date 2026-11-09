@@ -217,7 +217,28 @@ pub(crate) struct PackageHost {
     /// The trust PUT's answers by (principal, Idempotency-Key), newest last, at most [`TRUST_REPLAYS`]; held across a
     /// whole PUT, so two PUTs never both pass the If-Match check (a restart forgets them).
     trust_updates: Mutex<Vec<TrustReplay>>,
+    /// The core upgrade's facts (WP-D1-03 T6a): the plan checks' sources and the restart reconciliation's. The product
+    /// has none yet ([`crate::upgrade::start::NoSources`]): every plan fails closed and no restart completes.
+    upgrade_sources: Arc<dyn crate::upgrade::reconcile::UpgradeSources>,
+    /// Where an upgrade's start queues the updater's request (`UPDATER_QUEUE_DIR`; a test's own directory).
+    updater_queue: PathBuf,
+    /// The core-upgrade routes' process memory: the `committing` gate starts, readiness, view times. Locked after the
+    /// journal, never before.
+    upgrades: Mutex<crate::upgrade::reconcile::UpgradeMem>,
+    /// The upgrade routes' answers by (principal, Idempotency-Key, route), newest last, at most
+    /// [`crate::upgrade::reconcile::MAX_REPLAYS`]; held across a whole plan or start (taken before every other lock),
+    /// so one key never runs twice (a restart forgets them).
+    upgrade_replays: Mutex<Vec<crate::upgrade::reconcile::Replay>>,
+    /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
+    /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
+    channel_config: std::sync::OnceLock<ChannelConfig>,
     inner: Mutex<Inner>,
+}
+
+/// What `GET /v1/system/config` needs besides the packages store (WP-D1-03 T6a, the channel's `observe` route).
+pub(crate) struct ChannelConfig {
+    pub(crate) node: nv_stx_types::id::NodeId,
+    pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
 }
 
 /// The trust PUT answers kept for replay (SEAM-17 INV-MGT-10); the oldest is forgotten first.
@@ -309,10 +330,26 @@ pub(crate) enum StagedRefusal {
 pub(crate) struct CoreUpdateStarted {
     /// The upgrade's operation ID (the `0x8041` record's key 1).
     pub(crate) upgrade_id: OperationId,
-    /// The `started` record's seq, which the request names.
+    /// The `started` (or, for a plan, `planned`) record's seq, which the request names.
     pub(crate) journal_seq: u64,
-    /// The queued request file.
-    pub(crate) request: PathBuf,
+    /// The queued request file; `None` for a plan, which queues nothing.
+    pub(crate) request: Option<PathBuf>,
+}
+
+/// What [`PackageHost::core_upgrade`] is asked for.
+enum CoreAsk<'a> {
+    /// The local `core update` verb (#1473): a fresh upgrade, planned and started at once.
+    Local {
+        digest: &'a ArtifactDigest,
+        queue: &'a Path,
+    },
+    /// `POST /v1/system/upgrades`: a plan for these expected values, journalled `planned`, nothing queued.
+    Plan {
+        digest: &'a ArtifactDigest,
+        expect: crate::upgrade::start::Planned,
+    },
+    /// `POST /v1/system/upgrades/{id}/start`.
+    Start { id: OperationId, queue: &'a Path },
 }
 
 /// Why no core update was queued.
@@ -705,6 +742,11 @@ impl PackageHost {
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
             trust_updates: Mutex::new(Vec::new()),
+            upgrade_sources: Arc::new(crate::upgrade::start::NoSources),
+            updater_queue: PathBuf::from(nv_stx_config::core_update::UPDATER_QUEUE_DIR),
+            upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
+            upgrade_replays: Mutex::new(Vec::new()),
+            channel_config: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -1262,7 +1304,6 @@ impl PackageHost {
     /// # Errors
     /// [`StagedRefusal::NotServed`], or [`StagedRefusal::Ineligible`] with `DEP_DEV_ONLY_ARTIFACT` for a
     /// development-verified record outside `Development` at its epoch.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn staged_record(
         &self,
         digest: &ArtifactDigest,
@@ -1290,9 +1331,77 @@ impl PackageHost {
         queue: &Path,
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
+        self.core_upgrade(CoreAsk::Local { digest, queue }, sources)
+    }
+
+    /// `POST /v1/system/upgrades` (WP-D1-03 T6a): #1473's plan over the staged core `digest`, for the plan's own
+    /// expected values. Its six checks run as at a start; an all-pass plan is journalled `planned` (one `0x8041`
+    /// record) and nothing is queued. A failing check, an expected value that is not the node's
+    /// (`ERR_REVISION_CONFLICT`) or any earlier refusal journals nothing (SEAM-17 §3.15: no operation is created).
+    pub(crate) fn plan_core_upgrade(
+        &self,
+        digest: &ArtifactDigest,
+        expect: crate::upgrade::start::Planned,
+        sources: &dyn crate::upgrade::start::PlanSources,
+    ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
+        self.core_upgrade(CoreAsk::Plan { digest, expect }, sources)
+    }
+
+    /// `POST /v1/system/upgrades/{id}/start` (WP-D1-03 T6a): the planned upgrade `id` through #1473's start path, for
+    /// its own ID and expected values: the same eligibility, the same `0x8041` `started` (or `failed_before_boundary`)
+    /// record and the same updater request in `queue`. Only an upgrade whose latest record is still `planned` starts
+    /// (else `ERR_FAILED_PREREQUISITE`); an unknown one is the concealed 404.
+    pub(crate) fn start_planned_upgrade(
+        &self,
+        id: OperationId,
+        queue: &Path,
+        sources: &dyn crate::upgrade::start::PlanSources,
+    ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
+        self.core_upgrade(CoreAsk::Start { id, queue }, sources)
+    }
+
+    /// The one plan-and-start path behind [`Self::start_core_update`], [`Self::plan_core_upgrade`] and
+    /// [`Self::start_planned_upgrade`] (#1473's, never forked).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "#1473's start path, one lock span from the eligibility re-check to the queue write"
+    )]
+    fn core_upgrade(
+        &self,
+        ask: CoreAsk<'_>,
+        sources: &dyn crate::upgrade::start::PlanSources,
+    ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
         use crate::upgrade::request::{CoreUpdate, queue_core_update};
         use crate::upgrade::start::{self, Check, HistoryError, PlanTarget};
         use nv_stx_config::upgrade_record as urec;
+        // a start reads its plan first (the journal alone, released before the staged record's lock)
+        let (digest, planned, queue, starting) = match ask {
+            CoreAsk::Local { digest, queue } => (*digest, None, Some(queue), false),
+            CoreAsk::Plan { digest, expect } => (*digest, Some(expect), None, false),
+            CoreAsk::Start { id, queue } => {
+                let found = {
+                    let j = self
+                        .journal
+                        .lock()
+                        .map_err(|_| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
+                    start::latest(j.frames(), &id)
+                        .map_err(|()| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?
+                };
+                let Some((_, r, _)) = found else {
+                    return Err(CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND));
+                };
+                if r.state != urec::StateCode::Planned {
+                    return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
+                }
+                (
+                    ArtifactDigest(r.to_digest),
+                    Some(start::Planned::of(&r)),
+                    Some(queue),
+                    true,
+                )
+            }
+        };
+        let digest = &digest;
         // #1466 review M1: the staged record must be served and eligible at the node's mode and epoch now
         let rec = self.staged_record(digest).map_err(|r| match r {
             StagedRefusal::NotServed => CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND),
@@ -1302,8 +1411,11 @@ impl PackageHost {
             return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
         }
         let mut rng = OsEntropy(aws_lc_rs::rand::SystemRandom::new());
-        let upgrade_id = OperationId::generate(&mut rng)
-            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        let upgrade_id = match &planned {
+            Some(p) => p.upgrade_id,
+            None => OperationId::generate(&mut rng)
+                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?,
+        };
         let request_id = OperationId::generate(&mut rng)
             .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
         // #1473 review M1 (XO: HIGH, fail closed): the mode's read lock, before the journal's and held across the
@@ -1329,10 +1441,41 @@ impl PackageHost {
         let node = j
             .node_id()
             .ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
-        let from_digest = start::from_digest(j.frames()).map_err(|e| match e {
-            HistoryError::InFlight => CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE),
-            HistoryError::Damaged => CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE),
-        })?;
+        // a start re-reads its plan under the lock: still `planned`, with the values it was read with (two starts of one
+        // plan under different keys queue one request)
+        if starting {
+            let now = start::latest(j.frames(), &upgrade_id)
+                .map_err(|()| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
+            let still = now.is_some_and(|(_, r, _)| {
+                r.state == urec::StateCode::Planned && Some(start::Planned::of(&r)) == planned
+            });
+            if !still {
+                return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
+            }
+        }
+        // the plan's expected values are the node's now (SEAM-17 §3.15 revision_conflict), at the plan and its start
+        if let Some(p) = &planned {
+            if p.expected_development_epoch != epoch {
+                return Err(CoreUpdateRefusal::Code(err::ERR_REVISION_CONFLICT));
+            }
+            start::generations_match(
+                p.expected_core_generation,
+                p.expected_config_generation,
+                sources,
+            )
+            .map_err(CoreUpdateRefusal::Code)?;
+        }
+        let from_digest = start::from_digest(j.frames(), starting.then_some(&upgrade_id)).map_err(
+            |e| match e {
+                HistoryError::InFlight => CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE),
+                HistoryError::Damaged => CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE),
+            },
+        )?;
+        let pass_state = if queue.is_some() {
+            urec::StateCode::Started
+        } else {
+            urec::StateCode::Planned
+        };
         let target = PlanTarget {
             upgrade_id,
             to_digest: digest.0,
@@ -1345,13 +1488,44 @@ impl PackageHost {
                 mode.mode.as_str(),
                 epoch
             )),
+            planned: planned.clone(),
+            pass_state,
         };
         let (record, failure) = start::plan(&target, sources);
+        // a plan with a failing check creates no operation, so the POST journals nothing (SEAM-17 §3.15)
+        let Some(queue) = queue else {
+            if let Some(code) = failure {
+                tracing::warn!(
+                    f.artifact = %digest,
+                    f.dep_code = code.name().unwrap_or("?"),
+                    "core upgrade plan: a check failed; nothing journalled"
+                );
+                return Err(CoreUpdateRefusal::Code(code));
+            }
+            let payload =
+                urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+            let seq = j
+                .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
+                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+            self.upgrade_touched(&upgrade_id, true);
+            tracing::info!(
+                f.upgrade_id = %upgrade_id.to_text(),
+                f.artifact = %digest,
+                f.journal_seq = seq,
+                "core upgrade planned"
+            );
+            return Ok(CoreUpdateStarted {
+                upgrade_id,
+                journal_seq: seq,
+                request: None,
+            });
+        };
         let payload =
             urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
         let seq = j
             .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
             .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+        self.upgrade_touched(&upgrade_id, !starting);
         if let Some(code) = failure {
             tracing::warn!(
                 f.upgrade_id = %upgrade_id.to_text(),
@@ -1374,7 +1548,7 @@ impl PackageHost {
             Ok(path) => Ok(CoreUpdateStarted {
                 upgrade_id,
                 journal_seq: seq,
-                request: path,
+                request: Some(path),
             }),
             Err(e) => {
                 // the started record must not stand without a request: fail it before the boundary
@@ -1473,6 +1647,172 @@ impl PackageHost {
             code: name(dep::DEP_DEPENDENCY_MISSING),
             step: Some(7),
             detail: d.name.clone(),
+        })
+    }
+
+    /// The core upgrade's sources and the updater queue (a test's double and directory; the product's are `NoSources`
+    /// and `UPDATER_QUEUE_DIR`).
+    #[cfg(test)]
+    pub(crate) fn with_upgrade_sources(
+        mut self,
+        sources: Arc<dyn crate::upgrade::reconcile::UpgradeSources>,
+        queue: PathBuf,
+    ) -> Self {
+        self.upgrade_sources = sources;
+        self.updater_queue = queue;
+        self
+    }
+
+    /// The core upgrade's sources (the plan checks' and the restart reconciliation's).
+    pub(crate) fn upgrade_sources(&self) -> &dyn crate::upgrade::reconcile::UpgradeSources {
+        &*self.upgrade_sources
+    }
+
+    /// Where an upgrade's start queues the updater's request.
+    pub(crate) fn updater_queue(&self) -> &Path {
+        &self.updater_queue
+    }
+
+    /// The upgrade routes' replays, held across one whole plan or start (taken before every other lock).
+    pub(crate) fn upgrade_replays(&self) -> MutexGuard<'_, Vec<crate::upgrade::reconcile::Replay>> {
+        self.upgrade_replays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The node and footprint host the channel's `GET /v1/system/config` reads (set once, at agent start).
+    pub(crate) fn set_channel_config(&self, c: ChannelConfig) {
+        let _ = self.channel_config.set(c);
+    }
+
+    /// See [`Self::set_channel_config`].
+    pub(crate) fn channel_config(&self) -> Option<&ChannelConfig> {
+        self.channel_config.get()
+    }
+
+    /// The development-mode state machine this store verifies under.
+    pub(crate) fn devmode(&self) -> Option<&crate::devmode::DevMode> {
+        self.devmode.as_deref()
+    }
+
+    fn upgrade_mem(&self) -> MutexGuard<'_, crate::upgrade::reconcile::UpgradeMem> {
+        self.upgrades
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// This process wrote a record of upgrade `id` (`created`: its first).
+    fn upgrade_touched(&self, id: &OperationId, created: bool) {
+        let now = self.wall_now_ms();
+        crate::upgrade::reconcile::touch(&mut self.upgrade_mem(), id, now, created);
+    }
+
+    /// SEAM-19 §3.18.2 (WP-D1-03 T6a): appends the records [`crate::upgrade::reconcile::due`] decides, in order. Run at
+    /// agent start over every record (`at_start`), then once management is ready ([`Self::set_management_ready`]) and
+    /// before every upgrade view over `committing` records only, so a `committing` record completes at the first look
+    /// after readiness, without a restart or a reconnect. A record that cannot be appended stops the pass (logged); the
+    /// next pass decides again.
+    pub(crate) fn reconcile_upgrades(&self, at_start: bool) {
+        use nv_stx_config::upgrade_record as urec;
+        let Ok(mut j) = self.journal.lock() else {
+            tracing::warn!("core upgrade: the host journal is unavailable; not reconciled");
+            return;
+        };
+        let now = self.now_ms();
+        let wall = self.wall_now_ms();
+        let mut m = self.upgrade_mem();
+        let due = match crate::upgrade::reconcile::due(
+            j.frames(),
+            &*self.upgrade_sources,
+            &m,
+            now,
+            at_start,
+        ) {
+            Ok(d) => d,
+            Err(()) => {
+                tracing::warn!("core upgrade: a 0x8041 record does not decode; not reconciled");
+                return;
+            }
+        };
+        for (r, committing) in due {
+            let id = r.upgrade_id;
+            let wrote = urec::encode(&r)
+                .ok()
+                .map(|p| j.append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, p)]));
+            if !matches!(wrote, Some(Ok(_))) {
+                tracing::error!(
+                    f.upgrade_id = %id.to_text(),
+                    f.state = r.state.name(),
+                    "core upgrade: the reconciled record could not be journalled"
+                );
+                return;
+            }
+            if committing {
+                m.committing.insert(*id.as_bytes(), now);
+            }
+            crate::upgrade::reconcile::touch(&mut m, &id, wall, false);
+        }
+    }
+
+    /// Management readiness was reached (the listeners serve): a `committing` upgrade this process entered completes
+    /// within its gate (SEAM-19 §3.18.2 R6).
+    pub(crate) fn set_management_ready(&self) {
+        self.upgrade_mem().ready = true;
+        self.reconcile_upgrades(false);
+    }
+
+    /// HELLO keys 15 and 16 (SEAM-23 §3.10.1): the running core's measured digest (all zero while it is unknown, as
+    /// `from_digest`'s bootstrap sentinel) and the journal's `core_generation` (`None` when it cannot be read).
+    pub(crate) fn core_facts(&self) -> ([u8; 32], Option<u64>) {
+        use nv_stx_mgmt_api::upgrade::Loaded;
+        let loaded = match self.upgrade_sources.loaded() {
+            Loaded::Known(d) => d,
+            Loaded::Unknown => crate::upgrade::start::BOOTSTRAP_FROM_DIGEST,
+        };
+        let generation = self
+            .journal
+            .lock()
+            .ok()
+            .and_then(|j| crate::upgrade::start::core_generation(j.frames()));
+        (loaded, generation)
+    }
+
+    /// The facts of `GET /v1/system/upgrades/{id}` after a reconciliation pass: the latest record of `id`, its
+    /// revision (records of it so far), the node, this process's (created, updated) wall ms, and the staged record's
+    /// statuses. `ERR_CONCEALED_NOT_FOUND` for an unknown ID.
+    pub(crate) fn upgrade_facts(
+        &self,
+        id: &OperationId,
+    ) -> Result<super::upgrades::UpgradeFacts, ErrorCode> {
+        self.reconcile_upgrades(false);
+        let (record, revision, node) = {
+            let j = self
+                .journal
+                .lock()
+                .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+            let node = j
+                .node_id()
+                .and_then(|n| nv_stx_types::id::NodeId::from_bytes(n).ok())
+                .ok_or(err::ERR_INTERNAL)?;
+            match crate::upgrade::start::latest(j.frames(), id) {
+                Ok(Some((_, r, rev))) => (r, rev, node),
+                Ok(None) => return Err(err::ERR_CONCEALED_NOT_FOUND),
+                Err(()) => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
+            }
+        };
+        let times = self.upgrade_mem().times.get(id.as_bytes()).copied();
+        let statuses = self.lock().staged.get(&record.to_digest).map(|s| {
+            (
+                s.signature_status.as_str().to_owned(),
+                s.provenance_status.as_str().to_owned(),
+            )
+        });
+        Ok(super::upgrades::UpgradeFacts {
+            record,
+            revision,
+            node,
+            times: times.unwrap_or((self.wall_origin_ms, self.wall_origin_ms)),
+            statuses,
         })
     }
 
