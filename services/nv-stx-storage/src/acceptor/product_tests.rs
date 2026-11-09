@@ -263,7 +263,7 @@ fn product_identity_loads_at_the_injected_time_only() {
     let ident = Identity::load_product(&s, at_now, "test").unwrap();
     assert_eq!(ident.bundle_generation, 3);
     assert!(ident.peers.require_production);
-    let own = ident.own_admission_now().unwrap();
+    let own = ident.own_admission().admitted_now().unwrap();
     assert_eq!(own.admission.as_bytes(), &[0xA1; 16]);
     assert_eq!(own.service.node.as_bytes(), &STORAGE_NODE);
 
@@ -290,15 +290,15 @@ fn product_identity_loads_at_the_injected_time_only() {
 }
 
 /// #1745 M4: DENY, an admission that has expired since the load refuses the recovery mint (the clock moves on the same
-/// identity). ALLOW is [`product_identity_loads_at_the_injected_time_only`]'s `own_admission_now`.
+/// identity). ALLOW is [`product_identity_loads_at_the_injected_time_only`]'s `admitted_now`.
 #[test]
-fn own_admission_now_refuses_an_expired_admission() {
+fn the_own_admission_probe_refuses_an_expired_admission() {
     let w = World::new("m4");
     let s = w.storage(&w.content());
     let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
-    assert!(ident.own_admission_now().is_ok());
+    assert!(ident.own_admission().admitted_now().is_some());
     ident.clock = two_days_on;
-    assert!(ident.own_admission_now().is_err());
+    assert!(ident.own_admission().admitted_now().is_none());
 }
 
 /// The lb checks on a product identity. ALLOW: an lb chain under the svc plane with a member's production decision.

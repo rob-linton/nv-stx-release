@@ -80,6 +80,7 @@ use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 #[cfg(feature = "bed-file-identity")]
 use crate::config::{FeedConfig, IdentityFiles};
 use crate::config::{IdentityStore, KeyFileFacts, TopologyValues, check_key_facts};
+use crate::own_admission::{self, FeedChecked, verify_with_feed};
 use nv_stx_identity::revocation::client::FeedClient;
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedMember};
@@ -93,7 +94,7 @@ const KEY_NAME: &str = "storage-service";
 #[cfg(feature = "bed-file-identity")]
 const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The audience a service decision on the nvrpc/1 plane lists (SEAM-13 §3.15a).
-const PEER_AUDIENCE: &str = "peers";
+const PEER_AUDIENCE: &str = own_admission::PEER_AUDIENCE;
 /// How long a blocked wait sleeps before it re-checks the stop flag and the session timer.
 const POLL_SLICE_MS: i64 = 200;
 /// One blocking send slice (`SO_SNDTIMEO`): a send to a full socket wakes this often to check its idle bound.
@@ -230,6 +231,22 @@ pub(crate) struct PeerTrust {
 }
 
 impl PeerTrust {
+    /// The bed's signers file as peer trust: its domain, cluster and member keys, development decisions accepted.
+    #[cfg(feature = "bed-file-identity")]
+    fn bed(signers: &nv_stx_identity::decision::signers::AdmissionSigners) -> Self {
+        Self {
+            trust_domain: signers.trust_domain().to_owned(),
+            cluster_id: *signers.cluster_id(),
+            members: signers
+                .member_keys()
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            // SEAM-13 INV-ID-56: the bed's signers file is a dev-* trust root; its decisions are development ones
+            require_production: false,
+        }
+    }
+
     fn member_keys(&self) -> Vec<MemberKey<'_>> {
         self.members
             .iter()
@@ -267,7 +284,8 @@ pub(crate) struct Identity {
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
     /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
-    feed: Option<BedFeed>,
+    /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
+    feed: Option<Arc<BedFeed>>,
 }
 
 /// The running feed client and its rule 3 bound.
@@ -281,6 +299,118 @@ struct BedFeed {
 #[cfg(feature = "bed-file-identity")]
 fn bed_feed_clock() -> u64 {
     bed_system_clock().0
+}
+
+/// Storage's own admission "now" (SEAM-13 §3.10 rule 2 at its identity's clock), the wrapper over
+/// [`own_admission::admitted_at`]: the signed `admission_result` loaded at start, re-verified on EVERY call (never a
+/// cached answer), so a crash replay's recovery context (`exec::bench_replay`) is minted only while this instance is
+/// admitted. Built by [`Identity::own_admission`] after the feed started. P3a: the same probe over a product identity
+/// (the bundle's admission members, production outside `dev-*`, its injected clock) is #1745 M4's product probe.
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+pub(crate) struct OwnAdmission {
+    admission_result: Vec<u8>,
+    /// The admission-signer trust (the bed's signers file, or the product bundle's members).
+    peers: PeerTrust,
+    /// The identity's clock: the bed's §3.15a stand-in, or the product's trusted time.
+    clock: Clock,
+    clock_label: &'static str,
+    /// SHA-256 of storage's own leaf SPKI: the key the decision binds (key 33).
+    presented_spki_sha256: Option<[u8; 32]>,
+    /// The generation verified at load, for the refusal log only (never the answer).
+    generation: u64,
+    feed: Option<Arc<BedFeed>>,
+}
+
+impl core::fmt::Debug for OwnAdmission {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-13 INV-ID-14: never the decision bytes
+        f.debug_struct("OwnAdmission")
+            .field("generation", &self.generation)
+            .field("feed", &self.feed.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+impl OwnAdmission {
+    /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
+    /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
+    /// Time is the identity's clock: on a bed [`bed_system_clock`], the SEAM-13 §3.15a stand-in for trusted time.
+    pub(crate) fn admitted_now(&self) -> Option<nv_stx_types::context::AdmissionRef> {
+        // SEAM-13 INV-ID-57: the identity's clock (the bed's §3.15a stand-in, or a product path's SEAM-06 time)
+        let (now_ms, _) = (self.clock)();
+        let keys = self.peers.member_keys();
+        let inputs = own_admission::OwnInputs {
+            trust_domain: &self.peers.trust_domain,
+            cluster_id: self.peers.cluster_id,
+            member_keys: &keys,
+            require_production: self.peers.require_production,
+            presented_spki_sha256: self.presented_spki_sha256,
+        };
+        let answer = match &self.feed {
+            // SEAM-13 INV-ID-56: no feed configured, expiry only
+            None => own_admission::admitted_at(
+                &self.admission_result,
+                &inputs,
+                now_ms,
+                own_admission::Revocation::NotConfigured,
+            ),
+            // SEAM-13 INV-ID-10: the configured feed's view, on the same clock reading (fail closed when stale)
+            Some(f) => f.client.with_view(|view| {
+                own_admission::admitted_at(
+                    &self.admission_result,
+                    &inputs,
+                    now_ms,
+                    own_admission::Revocation::Feed {
+                        view,
+                        max_staleness_ms: f.max_staleness_ms,
+                    },
+                )
+            }),
+        };
+        self.logged(answer)
+    }
+
+    /// `answer`, a refusal logged at warn (the generation and the reason, never the decision bytes).
+    fn logged(
+        &self,
+        answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
+    ) -> Option<nv_stx_types::context::AdmissionRef> {
+        match answer {
+            Ok(a) => Some(a),
+            Err(why) => {
+                tracing::warn!(
+                    generation = self.generation,
+                    reason = why.reason(),
+                    clock = self.clock_label,
+                    "storage's own admission is not current; no recovery context is minted"
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "bed-config-source"))]
+impl OwnAdmission {
+    /// A probe over a unit test's decision and signers, with no feed (the feed's paths are tested on
+    /// [`own_admission::admitted_at`] directly), on the bed clock.
+    pub(crate) fn unit_probe(
+        admission_result: Vec<u8>,
+        signers: nv_stx_identity::decision::signers::AdmissionSigners,
+        presented_spki_sha256: [u8; 32],
+        generation: u64,
+    ) -> Self {
+        Self {
+            admission_result,
+            peers: PeerTrust::bed(&signers),
+            clock: bed_system_clock,
+            clock_label: "system-bed",
+            presented_spki_sha256: Some(presented_spki_sha256),
+            generation,
+            feed: None,
+        }
+    }
 }
 
 impl core::fmt::Debug for Identity {
@@ -430,17 +560,7 @@ impl Identity {
             clock = "system-bed",
             "storage admission decision verified at load (refusal-only precheck)"
         );
-        let peers = PeerTrust {
-            trust_domain: signers.trust_domain().to_owned(),
-            cluster_id: *signers.cluster_id(),
-            members: signers
-                .member_keys()
-                .iter()
-                .map(|k| (k.member_id, k.public_key.to_vec()))
-                .collect(),
-            // SEAM-13 INV-ID-56: the bed's signers file is a dev-* trust root; its decisions are development ones
-            require_production: false,
-        };
+        let peers = PeerTrust::bed(&signers);
         Ok(Self {
             chain,
             anchors,
@@ -596,11 +716,29 @@ impl Identity {
             clock = "system-bed",
             "storage revocation feed client started"
         );
-        self.feed = Some(BedFeed {
+        self.feed = Some(Arc::new(BedFeed {
             client,
             max_staleness_ms: cfg.max_staleness_ms,
-        });
+        }));
         Ok(())
+    }
+
+    /// Storage's own admission probe ([`OwnAdmission`]) over the decision loaded here and, when it runs, the feed;
+    /// build it after [`Self::start_feed`].
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn own_admission(&self) -> OwnAdmission {
+        OwnAdmission {
+            admission_result: self.admission_result.clone(),
+            peers: self.peers.clone(),
+            clock: self.clock,
+            clock_label: self.clock_label,
+            presented_spki_sha256: self
+                .chain
+                .first()
+                .and_then(|leaf| peer_binding::leaf_spki_sha256(leaf)),
+            generation: self.admission_generation,
+            feed: self.feed.clone(),
+        }
     }
 
     /// D9-4: storage as the exec worker: its service (issuer and admission, from its verified decision) and the
@@ -700,56 +838,16 @@ impl Identity {
             // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and
             // only while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a
             // session already Ready is never re-checked here, so it continues)
-            Some(f) => f.client.with_view(|view| {
-                if view.is_fresh(now_ms, f.max_staleness_ms) {
-                    view.verify_decision(admission_result, &ctx)
-                        .map_err(|e| e.code())
-                } else {
-                    Err(IdCode::RevocationFeedStale)
-                }
-            }),
+            Some(f) => f
+                .client
+                .with_view(|view| {
+                    verify_with_feed(view, f.max_staleness_ms, now_ms, admission_result, &ctx)
+                })
+                .map_err(|e| match e {
+                    FeedChecked::Stale => IdCode::RevocationFeedStale,
+                    FeedChecked::Refused(e) => e.code(),
+                }),
         }
-    }
-
-    /// #1745 M4 (SEAM-14 ruling): storage's own admission, verified again now, for the recovery mint and grant
-    /// (`RecoveryLive::admission`, wired by P3b): its decision under the peer trust at this identity's clock, bound to its
-    /// own leaf, role `Storage`, and still the admission it loaded with. An expired, revoked (with a feed) or stale-feed
-    /// admission is `Err`, and the mint is refused.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn own_admission_now(&self) -> Result<nv_stx_types::context::AdmissionRef, IdCode> {
-        let (now_ms, _) = (self.clock)();
-        let leaf = self.chain.first().ok_or(IdCode::CertChainInvalid)?;
-        // SEAM-13 INV-ID-57: the decision bound to storage's own leaf, on the same clock as every peer check
-        let v = self.verify_service_decision(
-            &self.admission_result,
-            peer_binding::leaf_spki_sha256(leaf),
-            now_ms,
-        )?;
-        let c = &v.decision.common;
-        let storage = v
-            .decision
-            .service
-            .as_ref()
-            .is_some_and(|s| s.role == u64::from(STORAGE_ROLE));
-        if !storage
-            || c.admission_id != self.admission_id
-            || c.generation != self.admission_generation
-            || c.node_id != self.node_id
-        {
-            return Err(IdCode::AdmissionMissing);
-        }
-        Ok(nv_stx_types::context::AdmissionRef {
-            admission: nv_stx_types::id::AdmissionId::from_bytes(self.admission_id)
-                .map_err(|_| IdCode::AdmissionMissing)?,
-            generation: nv_stx_types::generation::AdmissionGeneration::new(
-                self.admission_generation,
-            )
-            .ok_or(IdCode::AdmissionMissing)?,
-            service: ServiceInstanceRef {
-                node: NodeId::from_bytes(self.node_id).map_err(|_| IdCode::AdmissionMissing)?,
-                role: ServiceRole::Storage,
-            },
-        })
     }
 
     fn admission_ref(&self) -> proto::AdmissionRef {
