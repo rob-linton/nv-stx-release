@@ -2558,6 +2558,13 @@ pub trait MetadataAuthority: Send + Sync + 'static {
         scope: &MetadataScope,
         sel: &ObjectSelector,
     ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send;
+
+    /// SEAM-05 OD-IO-05 (G2): the undetermined commit `commit` is now settled (a reconcile read its `Committed` or
+    /// `Abandoned` marker, or wrote `Abandoned` by CAS on absence, INV-MD-60), so it can no longer commit later. A
+    /// broker that held it for a policy writer's drain releases it. The default holds nothing.
+    fn commit_settled(&self, commit: CommitId) {
+        let _ = commit;
+    }
 }
 
 /// [`GuardedTxn::get_fenced_lock_ahead_also`]'s answer: the fenced record and the extra one, each `None` when absent.

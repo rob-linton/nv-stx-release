@@ -1968,6 +1968,13 @@ impl MetadataAuthority for TikvAuthority {
             owner_namespace: n,
         })
     }
+
+    fn commit_settled(&self, commit: CommitId) {
+        // SEAM-05 OD-IO-05: the undetermined commit is settled, so a policy writer's drain (G2) stops waiting for it
+        if let Some(l) = &self.gc {
+            l.settled(*commit.as_bytes());
+        }
+    }
 }
 
 fn not_found() -> MdError {
@@ -2719,6 +2726,13 @@ impl GuardedTxn for TikvTxn<'_> {
             }),
             Err(e) => {
                 let mapped = map_client_error(&e, commit_id.as_ref());
+                if let (tikv_client::Error::UndeterminedError(_), Some(a), Some(id)) =
+                    (&e, &self._active, commit_id.as_ref())
+                {
+                    // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
+                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it
+                    a.undetermined(*id.as_bytes());
+                }
                 if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
                     // a definite non-commit (since D37 cut 3 also an unlocked insert refused by TiKV's constraint check
                     // at prewrite) leaves this transaction's pessimistic and prewrite locks: roll them back, so the

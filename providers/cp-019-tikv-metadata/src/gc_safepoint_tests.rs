@@ -323,3 +323,64 @@ fn g2_allow_snapshots_and_later_writers_are_not_waited_for() {
     assert!(t.elapsed() < Duration::from_secs(1));
     drop((snapshot, later, pending_after));
 }
+
+#[test]
+fn g2_deny_an_undetermined_commit_holds_the_drain_until_its_reconcile_settles_it() {
+    let l = lease();
+    current(&l);
+    // a publication that read at 300 had an undetermined commit: its guard dropped, but it may still commit
+    let publication = writer(&l, Some(300));
+    publication.undetermined([7; 16]);
+    drop(publication);
+    let rt = rt();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l2 = l.clone();
+    rt.spawn(async move {
+        let r = l2
+            .drain_writers_before(400, Instant::now() + Duration::from_secs(10))
+            .await;
+        tx.send(r.is_ok()).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    // another commit settling releases nothing
+    l.settled([8; 16]);
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    l.settled([7; 16]);
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+fn g2_allow_an_undetermined_commit_that_read_after_the_change_is_not_waited_for() {
+    let l = lease();
+    current(&l);
+    let later = writer(&l, Some(500));
+    later.undetermined([9; 16]);
+    drop(later);
+    rt().block_on(l.drain_writers_before(400, Instant::now() + Duration::from_secs(10)))
+        .unwrap();
+}
+
+#[test]
+fn g2_deny_an_incomplete_drain_reports_the_change_committed_never_effect_none() {
+    let l = lease();
+    current(&l);
+    let publication = writer(&l, Some(300));
+    publication.undetermined([7; 16]);
+    drop(publication);
+    let e = rt()
+        .block_on(l.drain_writers_before(400, Instant::now() + Duration::from_millis(30)))
+        .unwrap_err();
+    assert_eq!(e.code(), md::MD_DEADLINE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::Committed);
+}
+
+#[test]
+fn g2_deny_a_commit_with_no_timestamp_waits_for_every_writer() {
+    let l = lease();
+    current(&l);
+    // read back as 0 (no timestamp): even a writer at 500 is waited for
+    let w = writer(&l, Some(500));
+    let r = rt().block_on(l.drain_writers_before(0, Instant::now() + Duration::from_millis(30)));
+    assert_eq!(r.unwrap_err().code(), md::MD_DEADLINE);
+    drop(w);
+}
