@@ -2963,6 +2963,430 @@ fn policy_cache_ages_out_and_keys_on_every_read_input() {
     );
 }
 
+/// The read #2 answer of the golden fixture, its bucket's ID, and one object key per policy stripe of that bucket
+/// (`keys[s]` lies in stripe `s`).
+fn cache_fixture() -> (
+    nv_stx_metadata::lb_adapter::PolicyStateAnswer,
+    nv_stx_types::id::BucketId,
+    Vec<Vec<u8>>,
+) {
+    use nv_stx_metadata::lb_adapter::wire;
+    let req = wire::decode_read_policy_state(&double::md_golden("read-policy-state")).unwrap();
+    let answer =
+        wire::decode_policy_state_answer(&double::md_golden("policy-state-answer-owners"), &req)
+            .unwrap();
+    let bucket = answer.bucket.as_ref().unwrap().bucket;
+    let stripes = nv_stx_metadata::authority::STRIPES;
+    let mut keys: Vec<Option<Vec<u8>>> = vec![None; usize::from(stripes)];
+    for n in 0u32.. {
+        let k = format!("obj-{n}").into_bytes();
+        let s = usize::from(authz::stripe_of(&bucket, &k));
+        if keys[s].is_none() {
+            keys[s] = Some(k);
+        }
+        if keys.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    (
+        answer,
+        bucket,
+        keys.into_iter().map(Option::unwrap).collect(),
+    )
+}
+
+/// The cache tests' slot, and the credential it is keyed on.
+const CACHE_CRED: [u8; 16] = [0x0C; 16];
+fn cache_slot() -> authz::SlotKey {
+    ([0x0E; 16], 1, CACHE_CRED, 1, b"own".to_vec())
+}
+
+/// R4 attribution row 2a (window 01, 1 MiB GET c1 on the card): 17.3% of GETs paid +7.25 ms for two extra
+/// `ReadPolicyState` calls, 16 at a time every 2.006 s, because one clock per slot expired all 16 object-policy stripes
+/// together and the next request of each stripe re-read it on the request path (lb p90 26 ms, client p99 29 ms). The
+/// card numbers come from the R4 instrumented cell; this test is the model of that tail.
+///
+/// A steady c1 stream, one GET every 20 ms for 10 s, round robin over the 16 stripes of one slot, on an injected
+/// clock. The old rule is computed below (a model of it, not its code): the slot's clock starts at its first insert,
+/// and at TTL the whole slot goes, so 16 request-path misses at warm-up and 16 more in each of the 4 later 2 s windows,
+/// 80 in all. The new rule (each entry on its own clock, refresh-ahead from half its life, the background read landing
+/// 7.25 ms later, or a slow 100 ms later) misses once per stripe, at its first touch, and never after: 16 in all, 0
+/// after warm-up, so no steady GET pays the two reads.
+#[test]
+fn policy_cache_steady_gets_pay_no_request_path_miss_after_each_stripes_first_touch() {
+    const STEP: Duration = Duration::from_millis(20);
+    const REQUESTS: u32 = 500;
+    let (answer, _, keys) = cache_fixture();
+    let n = keys.len();
+    assert_eq!(n, 16, "16 object policy stripes");
+    let ttl = authz::POLICY_CACHE_TTL;
+
+    // the old rule, as a model: one clock per slot, the whole slot dropped at TTL
+    let (mut slot_at, mut held, mut old_misses, mut old_after_warmup) =
+        (None, vec![false; n], 0, 0);
+    for i in 0..REQUESTS {
+        let t = STEP * i;
+        let s = i as usize % n;
+        if slot_at.is_some_and(|at: Duration| t - at >= ttl) {
+            (slot_at, held) = (None, vec![false; n]);
+        }
+        if !held[s] {
+            old_misses += 1;
+            if i as usize >= n {
+                old_after_warmup += 1;
+            }
+            slot_at.get_or_insert(t);
+            held[s] = true;
+        }
+    }
+    assert_eq!(
+        (old_misses, old_after_warmup),
+        (80, 64),
+        "the old rule: 16 misses at warm-up and 16 per 2 s window after it (4 windows)"
+    );
+
+    for latency in [Duration::from_micros(7_250), Duration::from_millis(100)] {
+        let c = authz::PolicyCache::default();
+        let t0 = Instant::now();
+        let (mut misses, mut after_warmup, mut claimed, mut landed) = (0, 0, 0, 0);
+        let mut pending: Vec<(Instant, authz::Refresh)> = Vec::new();
+        for i in 0..REQUESTS {
+            let now = t0 + STEP * i;
+            // the background reads due by now land first
+            let (due, later): (Vec<_>, Vec<_>) =
+                pending.into_iter().partition(|(at, _)| *at <= now);
+            pending = later;
+            for (_, r) in due {
+                assert!(c.refreshed(r, &answer), "a timely refresh lands");
+                landed += 1;
+            }
+            let key = &keys[i as usize % n];
+            match c.lookup(&cache_slot(), key, now) {
+                Some((a, refresh)) => {
+                    assert_eq!(a, answer);
+                    if let Some(r) = refresh {
+                        claimed += 1;
+                        pending.push((now + latency, r));
+                    }
+                }
+                None => {
+                    misses += 1;
+                    if i as usize >= n {
+                        after_warmup += 1;
+                    }
+                    c.put(cache_slot(), key, &answer, now);
+                }
+            }
+        }
+        assert_eq!(
+            (misses, after_warmup),
+            (16, 0),
+            "{latency:?}: one request-path miss per stripe at its first touch, none after"
+        );
+        // each stripe is touched every 320 ms and claims its refresh at the first touch past half its life (1 s), so
+        // every fourth touch (1,280 ms): 7 per stripe in 10 s, 112 in all (the landed answer's `read_at` is the claim's
+        // time, whatever the latency)
+        assert!(
+            claimed == 112 && landed + pending.len() == claimed,
+            "{latency:?}: the refreshes ran in the background ({claimed} claimed, {landed} landed)"
+        );
+    }
+}
+
+/// DENY: an entry is never served at or after its expiry, `read_at + entry_lifetime(stripe)` (and so never at or
+/// after `read_at + TTL`), whether its refresh is still running or failed; a running refresh is claimed once, and a
+/// refresh landing after its entry expired never reinserts it.
+#[test]
+fn policy_cache_never_serves_an_entry_past_its_ttl_with_a_refresh_in_flight_or_failed() {
+    let (answer, _, keys) = cache_fixture();
+    let ttl = authz::POLICY_CACHE_TTL;
+    let ns = Duration::from_nanos(1);
+    for (s, key) in keys.iter().enumerate() {
+        let life = authz::entry_lifetime(u16::try_from(s).unwrap());
+        for failed in [false, true] {
+            let c = authz::PolicyCache::default();
+            let t0 = Instant::now();
+            c.put(cache_slot(), key, &answer, t0);
+            let (a, r) = c.lookup(&cache_slot(), key, t0 + ttl / 2).unwrap();
+            assert_eq!(a, answer);
+            let r = r.expect("a hit at half its life claims a refresh");
+            let again = c.lookup(&cache_slot(), key, t0 + ttl / 2).unwrap();
+            assert!(
+                again.1.is_none(),
+                "stripe {s}: one refresh in flight, never a stampede"
+            );
+            if failed {
+                c.refresh_failed(r);
+                assert_eq!(
+                    c.get(&cache_slot(), key, t0 + life - ns),
+                    Some(answer.clone())
+                );
+                assert_eq!(
+                    c.get(&cache_slot(), key, t0 + life),
+                    None,
+                    "stripe {s}: failed refresh, expired"
+                );
+            } else {
+                assert_eq!(
+                    c.get(&cache_slot(), key, t0 + life - ns),
+                    Some(answer.clone())
+                );
+                assert_eq!(
+                    c.get(&cache_slot(), key, t0 + life),
+                    None,
+                    "stripe {s}: refresh in flight, expired"
+                );
+                assert!(
+                    !c.refreshed(r, &answer),
+                    "stripe {s}: a refresh never revives a dropped entry"
+                );
+            }
+            assert_eq!(
+                c.get(&cache_slot(), key, t0 + ttl),
+                None,
+                "stripe {s}: never at read_at + TTL"
+            );
+        }
+    }
+}
+
+/// DENY: `evict(credential, bucket)` after a moved generation drops every stripe of the slot, and a refresh started
+/// before it never lands: not into the emptied cache, and not into the slot a later fresh read starts (which keeps its
+/// own, newer answer). `forget` does the same.
+#[test]
+fn policy_cache_evict_drops_every_stripe_and_an_earlier_refresh_never_reinserts() {
+    let (answer, bucket, keys) = cache_fixture();
+    let ttl = authz::POLICY_CACHE_TTL;
+    let cred = nv_stx_types::id::CredentialId::from_bytes(CACHE_CRED).unwrap();
+    let mut moved = answer.clone();
+    moved.bucket_owner = Some(PrincipalId::from_bytes(OTHER).unwrap());
+    let t0 = Instant::now();
+    let half = t0 + ttl / 2;
+    let c = authz::PolicyCache::default();
+    for k in &keys {
+        c.put(cache_slot(), k, &answer, t0);
+    }
+    let r = c.lookup(&cache_slot(), &keys[3], half).unwrap().1.unwrap();
+    c.evict(&cred, &bucket);
+    for (s, k) in keys.iter().enumerate() {
+        assert_eq!(c.get(&cache_slot(), k, half), None, "stripe {s} evicted");
+    }
+    assert!(
+        !c.refreshed(r, &answer),
+        "an earlier refresh never lands in the emptied slot"
+    );
+    assert_eq!(c.get(&cache_slot(), &keys[3], half), None);
+
+    // the refresh is claimed, the slot evicted, and a fresh request's read (the moved state) starts it again
+    for k in &keys {
+        c.put(cache_slot(), k, &answer, t0);
+    }
+    let r = c.lookup(&cache_slot(), &keys[3], half).unwrap().1.unwrap();
+    c.evict(&cred, &bucket);
+    c.put(cache_slot(), &keys[3], &moved, half);
+    assert!(
+        !c.refreshed(r, &answer),
+        "an earlier refresh never lands in a later slot"
+    );
+    assert_eq!(
+        c.get(&cache_slot(), &keys[3], half),
+        Some(moved.clone()),
+        "the fresh read's answer stays"
+    );
+
+    let r = c
+        .lookup(&cache_slot(), &keys[3], half + ttl / 2)
+        .unwrap()
+        .1
+        .unwrap();
+    c.forget(&cache_slot());
+    assert!(!c.refreshed(r, &moved), "nor after forget");
+    assert_eq!(c.get(&cache_slot(), &keys[3], half + ttl / 2), None);
+}
+
+/// DENY: a revoked policy (the next fresh read returns the new state) is in effect within TTL of the old read. A
+/// refresh that reads it replaces the old answer at once; with every refresh failing, the old answer is never served at
+/// or after `read_at + TTL`, and the next request reads the new state. Probed every 10 ms over three TTLs.
+#[test]
+fn policy_cache_a_revoked_policy_takes_effect_within_the_ttl_of_the_old_read() {
+    let (old, _, keys) = cache_fixture();
+    let ttl = authz::POLICY_CACHE_TTL;
+    let mut revoked = old.clone();
+    revoked.bucket_owner = Some(PrincipalId::from_bytes(OTHER).unwrap());
+    for refresh_works in [true, false] {
+        for (s, key) in keys.iter().enumerate() {
+            let c = authz::PolicyCache::default();
+            let t0 = Instant::now();
+            c.put(cache_slot(), key, &old, t0);
+            let mut last_old = None;
+            for i in 0..(3 * ttl.as_millis() / 10) {
+                let now = t0 + Duration::from_millis(10) * u32::try_from(i).unwrap();
+                match c.lookup(&cache_slot(), key, now) {
+                    Some((a, r)) => {
+                        if a == old {
+                            last_old = Some(now);
+                        }
+                        if let Some(r) = r {
+                            if refresh_works {
+                                assert!(c.refreshed(r, &revoked));
+                            } else {
+                                c.refresh_failed(r);
+                            }
+                        }
+                    }
+                    // a miss: the request's fresh read returns the new state
+                    None => c.put(cache_slot(), key, &revoked, now),
+                }
+            }
+            let last_old = last_old.unwrap();
+            assert!(
+                last_old < t0 + ttl,
+                "stripe {s}, refresh works {refresh_works}: the old answer served at +{:?}",
+                last_old - t0
+            );
+            if refresh_works {
+                assert!(
+                    last_old < t0 + ttl / 2 + Duration::from_millis(10),
+                    "replaced by the first refresh"
+                );
+            }
+            assert_eq!(
+                c.get(&cache_slot(), key, t0 + 3 * ttl - Duration::from_millis(10)),
+                Some(revoked.clone())
+            );
+        }
+    }
+}
+
+/// PRESERVE: the jitter never makes an entry's lifetime longer than TTL and never shorter than 3/4 TTL, spreads the 16
+/// stripes of a slot over 16 distinct lifetimes, and the cache serves each stripe for exactly its lifetime.
+#[test]
+fn policy_cache_jitter_keeps_each_lifetime_between_three_quarters_ttl_and_ttl() {
+    let ttl = authz::POLICY_CACHE_TTL;
+    let mut seen = std::collections::BTreeSet::new();
+    for s in 0..=u16::MAX {
+        let life = authz::entry_lifetime(s);
+        assert!(
+            life <= ttl && life > ttl * 3 / 4,
+            "stripe {s}: lifetime {life:?}"
+        );
+        seen.insert(life);
+    }
+    assert_eq!(seen.len(), 16, "16 distinct lifetimes");
+    let (answer, _, keys) = cache_fixture();
+    let c = authz::PolicyCache::default();
+    let t0 = Instant::now();
+    for (s, k) in keys.iter().enumerate() {
+        c.put(cache_slot(), k, &answer, t0);
+        let life = authz::entry_lifetime(u16::try_from(s).unwrap());
+        assert_eq!(
+            c.get(&cache_slot(), k, t0 + life - Duration::from_nanos(1)),
+            Some(answer.clone())
+        );
+    }
+    // dropping one expired stripe leaves the others: stripe 15's lifetime is the shortest
+    let shortest = authz::entry_lifetime(15);
+    assert_eq!(c.get(&cache_slot(), &keys[15], t0 + shortest), None);
+    assert_eq!(
+        c.get(&cache_slot(), &keys[0], t0 + shortest),
+        Some(answer.clone()),
+        "PRESERVE the other stripes"
+    );
+}
+
+/// PRESERVE: a bucket replaced under the same name starts a fresh slot: only the new bucket's answer is held, and a
+/// refresh claimed under the old bucket never lands.
+#[test]
+fn policy_cache_a_replaced_bucket_starts_fresh() {
+    let (answer, bucket, keys) = cache_fixture();
+    let ttl = authz::POLICY_CACHE_TTL;
+    let other = nv_stx_types::id::BucketId::from_bytes([0x77; 16]).unwrap();
+    assert_ne!(other, bucket);
+    let mut replaced = answer.clone();
+    replaced.bucket.as_mut().unwrap().bucket = other;
+    let c = authz::PolicyCache::default();
+    let t0 = Instant::now();
+    for k in &keys {
+        c.put(cache_slot(), k, &answer, t0);
+    }
+    let r = c
+        .lookup(&cache_slot(), &keys[0], t0 + ttl / 2)
+        .unwrap()
+        .1
+        .unwrap();
+    c.put(cache_slot(), &keys[0], &replaced, t0 + ttl / 2);
+    assert_eq!(c.entries().len(), 1, "only the new bucket's answer is held");
+    assert_eq!(
+        c.get(&cache_slot(), &keys[0], t0 + ttl / 2),
+        Some(replaced.clone())
+    );
+    assert!(
+        !c.refreshed(r, &answer),
+        "the old bucket's refresh never lands"
+    );
+    assert_eq!(c.get(&cache_slot(), &keys[0], t0 + ttl / 2), Some(replaced));
+}
+
+/// The refresh through the pipeline (real session, the storage double): an owner HEAD reads twice and is cached; with
+/// its entry aged past half of TTL, the next HEAD is served from the cache and starts ONE background `ReadPolicyState`
+/// (read #2's keys for the cached bucket ID), which lands a newer entry; a third HEAD reads nothing.
+#[test]
+fn policy_cache_a_hit_past_half_its_life_refreshes_in_the_background_with_one_read() {
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("p-policy-cache-refresh");
+    let sc = script(&storage, &d);
+    let d2 = Arc::clone(&d);
+    let ((reads, statuses, before, entries), _, _) =
+        with_streams(&c, storage, sc, async move |client| {
+            let p = pipeline(directory(NAME), true, client);
+            let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+            let mut statuses = Vec::new();
+            let mut reads = Vec::new();
+            let mut before = None;
+            for i in 0..3 {
+                if i == 1 {
+                    p.policy_cache.backdate(authz::POLICY_CACHE_TTL * 6 / 10);
+                    before = Some(Instant::now());
+                }
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let head = signed("HEAD", "/own/k", &[]);
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                statuses.push((a.response.status, a.code.name()));
+                // a bounded wait for a running refresh to end
+                for _ in 0..200 {
+                    if p.policy_cache.entries().iter().all(|(_, running)| !running) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                reads.push(d2.calls(double::READ_POLICY_STATE));
+            }
+            (reads, statuses, before.unwrap(), p.policy_cache.entries())
+        });
+    assert!(
+        statuses.iter().all(|(status, _)| *status == 200),
+        "every HEAD served: {statuses:?}"
+    );
+    assert_eq!(
+        reads,
+        vec![2, 3, 3],
+        "two reads for the first HEAD, one background refresh for the aged hit, none for the third"
+    );
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0].0 >= before && !entries[0].1,
+        "the refresh landed a newer entry and ended"
+    );
+}
+
 /// WP-D1-07 slice 2 part B, through the pipeline: ALLOW, a HEAD of a version that stores a Content-Type and two
 /// user-metadata entries (`LbReadPlan` fields 14 and 15) answers them as `Content-Type` and `x-amz-meta-<name>` lines,
 /// in stored order, and the framed bytes carry each line once before the blank line; PRESERVE, a version that stores
