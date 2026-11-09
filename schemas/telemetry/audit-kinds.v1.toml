@@ -603,10 +603,10 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 # an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in
 # the console store's batch with the source, before the answer. Replaces the interim legacy 0xC00C string-kind record.
 # Target the source (system scope, `package_source`, its `po`); details the source ID and the change as a closed code
-# (1 created, 2 updated, 3 deleted), never the URL, the allowed hosts or the credential reference. Code 0x000B0016: 0x0013
-# is con.desired_state.accepted on the open card receipt PR, 0x0014 and 0x0015 are reserved by open console PRs.
+# (1 created, 2 updated, 3 deleted), never the URL, the allowed hosts or the credential reference. Code 0x000B0013, the
+# next free console code: the card receipt PR that held it (#1621) is closed; 0x0016 is reserved for con.package.imported.
 [[kind]]
-code           = 0x000B0016
+code           = 0x000B0013
 name           = "con.source.changed"
 stream         = "console"
 requirement    = "A1"

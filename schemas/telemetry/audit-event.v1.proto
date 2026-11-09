@@ -301,7 +301,7 @@ message AuditDetails {
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
     ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
     ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
-    ConSourceChanged con_source_changed = 720918;                     // 0x000B0016, SEAM-23
+    ConSourceChanged con_source_changed = 720915;                     // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)

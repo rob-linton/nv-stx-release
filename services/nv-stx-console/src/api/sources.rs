@@ -41,7 +41,7 @@ use crate::store::{Enrollment, Rec, TxnError};
 
 /// The collection.
 pub(crate) const PACKAGE_SOURCES_PATH: &str = "/v1/system/package-sources";
-/// The audit kind of every source write: `con.source.changed` (0x000B0016), a C1 record in the source's store batch.
+/// The audit kind of every source write: `con.source.changed` (0x000B0013), a C1 record in the source's store batch.
 pub(crate) use nv_stx_telemetry::audit::kinds::CON_SOURCE_CHANGED as AUDIT_SOURCE_CHANGED;
 /// Its shared audit action code.
 pub(crate) const AUDIT_SOURCE_CHANGED_ACTION: u32 = 34;

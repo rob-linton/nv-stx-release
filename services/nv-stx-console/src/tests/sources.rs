@@ -14,7 +14,7 @@
 //! - LIMITS: the 32nd source is created and the 33rd is `ERR_LIMIT_EXCEEDED`.
 //! - DURABILITY: a reopened store has the same sources and a deleted one stays gone; a damaged `0xC012` record fails
 //!   the open.
-//! - AUDIT (nv-stx3's SEAM-18 owner ruling, 9 November 2026): one C1 `con.source.changed` (0x000B0016, action 34) per
+//! - AUDIT (nv-stx3's SEAM-18 owner ruling, 9 November 2026): one C1 `con.source.changed` (0x000B0013, action 34) per
 //!   accepted write, none for a refusal and no legacy `0xC00C` record: the administrator (in its session) as the
 //!   actor, the source as the target (system scope, `package_source`) and in `ConSourceChanged` with the change
 //!   (1 created, 2 updated, 3 deleted); no C1 byte carries the credential reference, the URL or a host.
@@ -103,7 +103,7 @@ fn source_audits(s: &ConsoleStore) -> Vec<SourceAudit> {
         .unwrap()
         .name;
     assert_eq!(kind, "con.source.changed");
-    assert_eq!(AUDIT_SOURCE_CHANGED, 0x000B_0016);
+    assert_eq!(AUDIT_SOURCE_CHANGED, 0x000B_0013);
     let legacy = s
         .read(|e| e.audit.iter().filter(|r| r.kind == kind).count())
         .unwrap();

@@ -726,7 +726,7 @@ DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
 # WP-D3-29 task 2 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026): con.source.changed, action 34, the source as the
 # target and in the details with the change as a closed code (1 created, 2 updated, 3 deleted); never the URL, the hosts
 # or the credential reference
-K_SOURCE_CHANGED, PACKAGE_SOURCES_CHANGE = 0x000B0016, 34
+K_SOURCE_CHANGED, PACKAGE_SOURCES_CHANGE = 0x000B0013, 34
 PACKAGE_SOURCE = bytes.fromhex("706f0000000000000000000000000016")
 SYSTEM_SCOPE = {"kind": 1}
 CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
