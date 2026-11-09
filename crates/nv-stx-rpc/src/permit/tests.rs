@@ -404,6 +404,12 @@ fn the_key_is_never_shown_and_lookup_needs_both_name_and_generation() {
     let shown = format!("{k:?}");
     assert!(!shown.contains("75, 75"), "Debug leaks the key: {shown}");
     assert!(shown.contains("<redacted>"));
+    // CT-TEL-03 (SEAM-18 §3.2): NeverEmit, and the key bytes in no text, hex or byte-list form; the name is still shown.
+    assert!(nv_stx_telemetry::scope::debug_names_none_of(
+        &k,
+        &[0x4B; 32]
+    ));
+    assert!(shown.contains("107, 107"), "{shown}");
     assert!(k.permit_key(&[0x6B; 16], (1 << 33) + 3).is_some());
     assert!(k.permit_key(&[0x6B; 16], (1 << 33) + 2).is_none());
     assert!(k.permit_key(&[0x6C; 16], (1 << 33) + 3).is_none());

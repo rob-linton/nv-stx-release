@@ -71,8 +71,55 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 ];
 
 /// The provider instances `[providers] hosted` may name: a closed list (interim, S1.18 slice 1; replaced by the
-/// system installation record).
-pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023"];
+/// system installation record). `cp-023` is hosted by the agent itself; for `cp-020` (WP-D3-21 slice 3) "hosted"
+/// means the agent supervises its management session on `provider-mgmt/cp-020/mgmt.sock`, while nv-stx-lb remains
+/// its data host (§3.2). `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
+pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023", "cp-020"];
+
+/// The one unit the helper's `UnitControl` may act on (interim, S1.18 slice 2a, nv-stx-59's ruling (2); replaced with
+/// [`HOSTABLE_PROVIDERS`] by the system installation record). Only `Start` and `Stop`, only while `[providers] hosted`
+/// names `cp-023` and its admitted release resolves (`nv-stx-helper`'s `release.rs`).
+pub const INTERIM_UNIT_CONTROL_UNIT: &str = "nv-stx-provider@cp-023.socket";
+
+/// The provider instance [`INTERIM_UNIT_CONTROL_UNIT`] belongs to.
+pub const INTERIM_UNIT_CONTROL_INSTANCE: &str = "cp-023";
+
+/// The admitted-release rule of CP-023 (interim, S1.18 slice 2a, R-D of the SEAM-19 and SEAM-16 owners): the admitted
+/// release digest `<d>` is the final component of the resolved target of [`INTERIM_CP023_ACTIVE`], which must be
+/// exactly `../../releases/<d>` or `/var/lib/nv-stx/releases/<d>`, every directory from `/` down to `releases/<d>/`
+/// and `installations/cp-023/` root-owned and not group- or other-writable, with [`INTERIM_CP023_ENTRYPOINT`] a
+/// regular file below it. The executable's bytes are never hashed for admission. Trusted because only §3.6
+/// `InstallRelease` writes `releases/<digest>/`, after the SEAM-19 steps 1-15 verification; production stays
+/// unavailable until `InstallRelease` or the installation record exists. Follow-up: compare the installation
+/// record's `artifact_digest` to `<d>`.
+pub const INTERIM_CP023_ACTIVE: &str = "/var/lib/nv-stx/installations/cp-023/active";
+
+/// The releases directory the admitted-release rule resolves into (interim, with [`INTERIM_CP023_ACTIVE`]).
+pub const INTERIM_RELEASES_DIR: &str = "/var/lib/nv-stx/releases";
+
+/// CP-023's entrypoint below `releases/<d>/` (interim, with [`INTERIM_CP023_ACTIVE`]).
+pub const INTERIM_CP023_ENTRYPOINT: &str = "bin/nv-stx-cp-023-admin";
+
+/// The socket drop-in's `SocketUser=` for CP-023: its §3.2 account (interim; fixed, never from a request).
+pub const INTERIM_CP023_SOCKET_USER: &str = "nvstx-cp023";
+
+/// The socket drop-in's `SocketGroup=` for CP-023: its host's group, `nvstx-agent` (§3.9; interim, fixed).
+pub const INTERIM_CP023_SOCKET_GROUP: &str = "nvstx-agent";
+
+/// The service drop-in's `User=` and `Group=` per provider instance, as `(instance, user, group)` (interim, S1.18
+/// slice 2a, nv-stx-59's ruling (a)). Keyed on the exact instance name: the account is never formatted from `%i` and
+/// never taken from a request, and an instance not listed here is refused. The template unit carries no `User=`.
+pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 1] =
+    [(INTERIM_UNIT_CONTROL_INSTANCE, "nvstx-cp023", "nvstx-cp023")];
+
+/// The `(user, group)` [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] lists for exactly `instance`, or `None`.
+#[must_use]
+pub fn interim_provider_service_account(instance: &str) -> Option<(&'static str, &'static str)> {
+    INTERIM_PROVIDER_SERVICE_ACCOUNTS
+        .iter()
+        .find(|(i, _, _)| *i == instance)
+        .map(|&(_, u, g)| (u, g))
+}
 
 /// A parsed, validated `node.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +149,7 @@ pub struct Providers {
 }
 
 impl Providers {
-    /// Whether `instance` (for example `cp-023`) is hosted.
+    /// Whether `instance` (for example `cp-023` or `cp-020`) is hosted.
     #[must_use]
     pub fn hosts(&self, instance: &str) -> bool {
         self.hosted.iter().any(|h| h == instance)

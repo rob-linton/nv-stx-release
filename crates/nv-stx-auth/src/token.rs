@@ -111,6 +111,23 @@ impl fmt::Debug for IssuedToken {
     }
 }
 
+// SEAM-18 INV-TEL-07: a bearer token's text has no telemetry form
+/// CT-TEL-03 (SEAM-18 §3.2): a token can be shown with its redacted `Debug`, never passed to a telemetry field API.
+///
+/// ```
+/// use nv_stx_auth::token::{issue, TokenKind};
+/// let t = issue(TokenKind::Access).unwrap();
+/// let _ = format!("{t:?}");
+/// let _ = nv_stx_telemetry::scope::field(&7u32);
+/// ```
+///
+/// ```compile_fail
+/// use nv_stx_auth::token::{issue, TokenKind};
+/// let t = issue(TokenKind::Access).unwrap();
+/// let _ = nv_stx_telemetry::scope::field(&t);
+/// ```
+impl nv_stx_telemetry::scope::NeverEmit for IssuedToken {}
+
 /// Issues a token of `kind` from 32 bytes of the system CSPRNG.
 ///
 /// # Errors
