@@ -475,22 +475,32 @@ async fn start_and_serve(
         time = %time.status_text(),
         "storage: trusted-time evaluator (reporting mode; gates nothing yet)"
     );
-    // P3a of the product data path: a product identity (`[identity.store]`) is checked only at SEAM-06 trusted time,
-    // which no build produces yet (P8); refused before anything is written, never on the system clock
-    if cfg.identity_store.is_some() {
-        // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
-        // SEAM-06 OD-LK-25: no qualified-time producer; the bed clock is never a product identity's fallback
-        tracing::error!(
-            rule = "DEP_CONFIG_INVALID",
-            od = "OD-LK-25",
-            "identity.store: the product identity needs SEAM-06 trusted time, which this build has no producer for \
-             (OD-LK-25); storage is not started"
-        );
-        return Err(StartError::Config(
-            "identity.store: no SEAM-06 trusted time to check the product identity at (OD-LK-25)"
-                .into(),
-        ));
-    }
+    // S1.23 P9: a product identity (`[identity.store]`) is checked at the synchronised kernel clock (SEAM-06 OD-LK-25
+    // widened to storage's start-up identity checks), its two secret rings installed and its bootstrap statement
+    // verified, before anything is written; any refusal is 78, never on the system clock and never READY
+    let _product = match &cfg.identity_store {
+        None => None,
+        Some(store) => {
+            let p = crate::product_start::check(store, crate::product_start::synced_clock)
+                .map_err(|e| {
+                    // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
+                    tracing::error!(
+                        rule = "DEP_CONFIG_INVALID",
+                        od = "OD-LK-25",
+                        reason = %e,
+                        "identity.store: the product start was refused; storage is not started"
+                    );
+                    StartError::Config(e)
+                })?;
+            tracing::info!(
+                rings = p.rings.len(),
+                bootstrap = p.bootstrap.is_some(),
+                clock = "kernel-synced",
+                "storage: product identity, secret rings and bootstrap statement verified at start (P9)"
+            );
+            Some(p)
+        }
+    };
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
