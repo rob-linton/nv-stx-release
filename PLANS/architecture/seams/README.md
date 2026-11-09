@@ -1116,6 +1116,12 @@ Source: [SEAM-17 §12](SEAM-17-management-api.md#12-open-decisions). Skill: `nv-
 | OD-MGT-36 | How ADMIN's `/v1/system/recovery` (ADMIN §4 L140) relates to `/v1/recovery` and `S/recovery-plans` | (c) as §3.20: a cluster read-only recovery-status route, not an alias (the drift check forbids aliases, COV §1 L27) | M0 with SEAM-24 | interim (M0 freeze, 6 November 2026) |
 | OD-MGT-37 | The `node_activation` claim secret's lifetime (SEAM-14 OD-AUZ-32; binds only the remote consume) | (b) a boot-bound lifetime on the monotonic clock (24 h proposed); a reboot expires every open secret, which a local `claim-info` replaces | DEV-0, before WP-D0-05 S4e | open |
 | OD-MGT-38 | How a `u64` `Measured<T>` value travels in JSON (§3.11.1) | Closed in draft (b), SEAM-17 owner ruling, 5 November 2026: a canonical decimal string for every `u64` `value`, whatever its size; (a), a JSON integer with `unavailable` above 2^53 - 1, recorded and rejected | M0 | closed in draft |
+| OD-MGT-39 | Which `Widget` values a descriptor may use (§3.16.2 nine; PCFG §2 L37 approves five) | (a) only the five approved; `Text`, `TextArea`, `List`, `Group` refused | M0 freeze | interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026) |
+| OD-MGT-40 | Whether an optional descriptor or configuration member may carry `null` to mean unset | (a) no: absent = unset (INV-MGT-20) | M0 freeze | interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026) |
+| OD-MGT-41 | What `additionalProperties` may hold | (a) `false` only | M0 freeze | interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026) |
+| OD-MGT-42 | The least number of scopes a descriptor lists | (a) at least 1 | M0 freeze | interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026) |
+| OD-MGT-43 | Whether `x-nv-stx-step` `size`/`base` must be canonical exact-number strings | (a) canonical only | M0 freeze | interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026) |
+| OD-MGT-44 | The unit of the `pattern` length bound (≤ 256) | (a) UTF-8 bytes | M0 freeze | interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026) |
 
 ### SEAM-18 TEL: Logs, audit, metrics, traces and rack telemetry
 

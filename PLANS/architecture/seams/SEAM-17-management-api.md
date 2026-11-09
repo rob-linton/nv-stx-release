@@ -859,7 +859,7 @@ proposes names and meanings, SEAM-20 approves kind, retry and effect; ordinals a
 | 11 | `MGT_UPLOAD_RANGE_CONFLICT` | `state_conflict` | 409 | `no` | Chunk overlaps a received range with different bytes | [ARCH] (ADMIN §5.2 L202) |
 | 12 | `MGT_UPLOAD_EXPIRED` | `state_conflict` | 409 | `no` | Upload session expired; the client starts a new upload | [ARCH] bounded sessions (ADMIN §5.2 L200) |
 | 13 | `MGT_VALIDATION_UNAVAILABLE` | `dependency_unavailable` | 503 | `backoff` | Dynamic options or semantic validation need an absent, failed or over-budget provider; never an accepted value | [ARCH] (ADMIN §1.1 L40; MKT §9 L318) |
-| 14 | `MGT_DESCRIPTOR_PROFILE_UNSUPPORTED` | `unsupported_feature` | 501 | `no` | A configuration descriptor uses a keyword, format or required feature outside the admitted profile (§3.16.3) | [ARCH] (PCFG §2 L23) |
+| 14 | `MGT_DESCRIPTOR_PROFILE_UNSUPPORTED` | `unsupported_feature` | 501 | `no` | A management request names a configuration `descriptor_version` or profile the node does not serve; a descriptor outside the admitted profile is refused at admission as SEAM-16 `EXT_PACKAGE_REJECTED` `descriptor_invalid` instead (R2, §3.16.2, §3.16.3) | [ARCH] (PCFG §2 L23) |
 | 15 | `MGT_OPERATION_NOT_APPROVABLE` | `state_conflict` | 409 | `no` | `POST /v1/operations/{operation_id}/approve` or `/reject` on an operation whose kind declares no approval step, or that is no longer awaiting approval (§3.20) | [PROPOSED] |
 | 16 | `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE` | `validation_failed` | 422 | `no` | Field-error code: the SEAM-09 `generic` transport profile on a node that is not `generic-host` (§3.20 "Transport profiles", 0.7) | [PROPOSED] (SEAM-09 OD-TR-19 (a); SEAM-19 INV-DEP-58) |
 | 17 | `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` | `validation_failed` | 422 | `no` | Field-error code: a relay-only transport profile (`compat-only`, `generic`) on a node with an admitted RDMA provider (§3.20, 0.7) | [ARCH] no bypass of an admitted RDMA path (MVP §12 L942); refusal mechanism [PROPOSED] (OD-TR-19 (a)) |
@@ -1925,7 +1925,7 @@ signed immutable release (MKT §9 L316; CPD §4 L167).
 pub struct ReleaseDescriptor {
     pub descriptor_version: String,           // "1"
     pub schema_version: String,               // author-controlled
-    pub schema_digest: Sha256Digest,          // over canonical bytes of all scope schemas (JCS, RFC 8785) [PROPOSED]
+    pub schema_digest: Sha256Digest,          // SHA-256 over the JCS (RFC 8785) bytes of the whole `scopes` array (R1 below) [PROPOSED]
     pub package_id: String,                   // packed form: must equal the artifact manifest's, else refused
     pub release_id: String,                   // registered form only: filled from the verified release (0.7)
     pub artifact_digest: Sha256Digest,        // registered form only: filled from the verified release (0.7)
@@ -1959,14 +1959,31 @@ Q5). The descriptor file packed inside an artifact (SEAM-16 §3.4 manifest `conf
 digest) cannot carry the artifact digest: that digest is computed over the manifest that lists the descriptor.
 
 - **Packed form.** It omits `release_id` and `artifact_digest`. If either is present, the release is refused at
-  descriptor registration (`MGT_FIELD_INVALID`). It may carry `package_id`, and then it must equal the artifact
-  manifest's, or it is refused the same way.
+  admission (`EXT_PACKAGE_REJECTED`, subcode `descriptor_invalid`; R2 below). It may carry `package_id`, and then it
+  must equal the artifact manifest's, or it is refused the same way.
 - **Registered form.** The `ReleaseDescriptor` registered at import or install takes `package_id`, `release_id`
   and `artifact_digest` from the verified release (SEAM-19 §3.15 verification). It never takes them from the
   author.
 - **Binding.** The binding the [ARCH] rule above requires (PCFG §2 L23; MKT §9 L316; CPD §4 L167) holds. The
   descriptor's bytes are pinned by the artifact digest, and the identity is attached by the verifier, never
   self-declared.
+
+**As built: the SEAM-17 owner's rulings R1-R5** [PROPOSED] (nv-stx3, SEAM-17 owner, 10 November 2026; contracts
+follow code: `nv_stx_mgmt_api::pcfg`, the SEAM-16 V9 admission lint that `nv-stx-package` verify calls). R1 and R2
+are here; R3-R5 are in §3.16.3, §3.16.4 and §3.16.8.
+
+- **R1 `schema_digest`.** SHA-256 over the JCS (RFC 8785) bytes of the whole `scopes` array, so the scope names and
+  their order are covered, not the scope schemas alone. Its JSON form is `sha256:` followed by 64 lowercase hex
+  digits. V9 refuses a descriptor whose `schema_digest` is not the manifest's `config.schema_sha256` or not that
+  SHA-256 (`EXT_PACKAGE_REJECTED`, subcode `schema_digest_mismatch`; `pcfg::admit_packed_descriptor`).
+- **R2 refusal codes, by where the check runs.** At admission (SEAM-19 §3.15 step 8, SEAM-16 §3.6 V9) a descriptor
+  outside the admitted profile is `EXT_PACKAGE_REJECTED` with subcode `descriptor_invalid` (`pcfg::Refusal`).
+  `MGT_DESCRIPTOR_PROFILE_UNSUPPORTED` is a management request that names a `descriptor_version` or profile the node
+  does not serve. `MGT_FIELD_INVALID` is a value that fails an admitted descriptor (configuration validate or apply,
+  `PATCH P/config`).
+- **Accepted as written.** `ConfigScope` and `Sensitivity` travel in snake_case (`system`, `tenant_installation`,
+  `namespace_provider`, `bucket_binding`; `plain`, `secret_reference`); the exact-number `kind` is `integer` or
+  `decimal`; the digest form is `sha256:` + lowercase hex.
 
 #### 3.16.3 Supported schema keywords and nv-stx extensions
 
@@ -1976,9 +1993,15 @@ digest) cannot carry the artifact digest: that digest is computed over the manif
 bundle or pinned platform schemas, with no runtime URL fetching (PCFG §5 L111); no plugin JavaScript, HTML or
 executable expressions (PCFG §5 L111; MKT §9 L322).
 
-[PROPOSED] Admission accepts only these keywords; any other keyword makes admission fail with kind
-`unsupported_feature` (`MGT_DESCRIPTOR_PROFILE_UNSUPPORTED`), so no assertion is silently ignored
-(stricter than, and consistent with, "registration rejects unknown required descriptor features", PCFG §2 L23):
+[PROPOSED] Admission accepts only these keywords; any other keyword makes admission fail with
+`EXT_PACKAGE_REJECTED`, subcode `descriptor_invalid` (R2, §3.16.2; `MGT_DESCRIPTOR_PROFILE_UNSUPPORTED` is only a
+management request naming a `descriptor_version` or profile the node does not serve), so no assertion is silently
+ignored (stricter than, and consistent with, "registration rejects unknown required descriptor features", PCFG §2
+L23). As built (R4, R5; SEAM-17 owner ruling, 10 November 2026; `nv_stx_mgmt_api::pcfg`): `$schema` is allowed only
+on a scope's root schema; the scopes are listed in the fixed order `system`, `tenant_installation`,
+`namespace_provider`, `bucket_binding`, each at most once; and every `x-nv-stx-*` keyword (`x-nv-stx-step`,
+`x-nv-stx-exact-number`) is refused at admission: it is not admitted until the exact-arithmetic engine ships
+(INV-MGT-19, §3.16.4), and the engine slice lifts both:
 
 | Category | Keywords |
 |---|---|
@@ -2057,6 +2080,12 @@ round-trip byte-identical through SDK, CLI and server; `"1e3"` or `"+1"` or `"01
 string → reject; with a tenant ceiling narrowing `batch_size` to 128, `129` → `parent_limit_exceeded` with the
 effective ceiling shown in `GET P/config-schema` [ARCH] (PCFG §6 L173, L189); mode `turbo` outside the enum →
 reject.
+
+**R5, exact numbers as built** [PROPOSED] (SEAM-17 owner ruling, nv-stx3, 10 November 2026): the engine above is not
+yet built. Until the exact-arithmetic engine ships, every `x-nv-stx-*` keyword, `x-nv-stx-step` and
+`x-nv-stx-exact-number` included, is refused at admission (`EXT_PACKAGE_REJECTED`, `descriptor_invalid`;
+`nv_stx_mgmt_api::pcfg`), so no descriptor depends on exact arithmetic that does not run (INV-MGT-19). The slice that
+ships the engine lifts both. The golden cases above that use them are the engine's, not admission's today.
 
 #### 3.16.5 Configuration routes
 
@@ -2184,12 +2213,19 @@ to a generation (MVP §15 L1061; PCFG §5 L111).
 | Limit [PROPOSED] | Default |
 |---|---|
 | Descriptor (all scopes) size | 256 KiB |
-| Fields per descriptor | 512 |
+| Schema nodes per descriptor: every schema object across all scopes, roots included, so at most 512 fields (R3; `pcfg::MAX_SCHEMA_NODES`) | 512 |
 | Schema nesting depth | 16 |
+| `title` and `description` length (R4; `pcfg::MAX_TEXT_BYTES`) | 1 024 bytes |
+| `enum` values per schema (R4; `pcfg::MAX_ENUM_VALUES`) | 64 |
 | `$ref` resolutions per validation | 1 024 |
 | String field `maxLength` ceiling | 65 536 |
 | Array `maxItems` ceiling | 4 096 |
 | Compiled schema cache per card | 32 MiB, LRU, keyed by `schema_digest` |
+
+R3 and R4 (SEAM-17 owner ruling, nv-stx3, 10 November 2026) make the schema-node, text and `enum` limits above, with
+§3.16.3's root-only `$schema` and fixed scope order, normative: they are what admission enforces today
+(`nv_stx_mgmt_api::pcfg`), and one past a limit is `EXT_PACKAGE_REJECTED`, `descriptor_invalid` (R2). The open
+profile questions for the M0 freeze are OD-MGT-39..44 (§12).
 
 ### 3.17 Card-side enrollment and console bindings
 
@@ -4012,6 +4048,12 @@ satisfy them [ARCH] (PCFG §7 L201).
 | OD-MGT-36 | How ADMIN's `/v1/system/recovery` (ADMIN §4 L140) relates to `/v1/recovery` and `S/recovery-plans` | (a) alias of `/v1/recovery`; (b) alias of `S/recovery-plans`; (c) a cluster-authority read-only recovery-status route linking both | Interim (M0 freeze, 6 November 2026): (c) as §3.20: (a) and (b) are aliases two paths would serve, which the drift check forbids (COV §1 L27), and `/v1/recovery` is node-scoped with its own identity | M0 with SEAM-24 |
 | OD-MGT-37 | (0.16) The `node_activation` claim secret's lifetime (SEAM-14 OD-AUZ-32; §3.10.5). A local consume uses no secret, so the lifetime binds only the remote consume (S4e) | (a) no expiry; local `claim-info` is the recovery from a leaked secret; (b) a lifetime bound to the boot on the monotonic clock: a secret is valid for a fixed time after its generation within the boot that issued it, and a reboot expires every open secret, which a local `claim-info` replaces; (c) a wall-clock expiry checked only under trusted time | (b), as SEAM-14 recommends: it keeps the expiry off the untrusted card clock (SEAM-14 OD-AUZ-05) and meets MVP §18 L1340's expired-code check. The value (24 h proposed) and the `0x8023` field are payload version 2, decided before S4e ships. An expired secret is refused like a consumed claim (`AUZ_BOOTSTRAP_CLOSED`) | DEV-0, before WP-D0-05 S4e (owner nv-stx) |
 | OD-MGT-38 | How a `u64` `Measured<T>` value travels in JSON (§3.11.1) | (a) a JSON integer, with a value above 2^53 - 1 reported as `unavailable` with reason `exceeds-json-integer`; (b) every `u64` `value` is a canonical decimal string, whatever its size, as §3.15's generations and SEAM-02 §3.8's 64-bit values are | Closed in draft (b), SEAM-17 owner ruling, 5 November 2026: (a) hides a real measurement and makes the form depend on the value | M0 (closed in draft; SEAM-17 0.17) |
+| OD-MGT-39 | Which `Widget` values a descriptor may use (§3.16.2 lists nine; PCFG §2 L37 approves five widget hints) | (a) only the five approved: `Toggle`, `Select`, `NumericInput`, `Slider`, `SecretReferencePicker`; `Text`, `TextArea`, `List` and `Group` refused; (b) all nine | Interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026): (a) | M0 freeze |
+| OD-MGT-40 | Whether an optional descriptor or configuration member may carry JSON `null` to mean unset (§3.16.2, §3.16.6) | (a) no: an unset optional member is absent, never `null`; (b) `null` accepted as unset | Interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026): (a), absent = unset (INV-MGT-20) | M0 freeze |
+| OD-MGT-41 | What `additionalProperties` may hold (§3.16.3 Structure row: `false` or a schema) | (a) `false` only; (b) `false` or a schema | Interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026): (a), as `nv_stx_mgmt_api::pcfg` admits today | M0 freeze |
+| OD-MGT-42 | The least number of scopes a descriptor lists (§3.16.2 `scopes`) | (a) at least 1 (a configless descriptor too); (b) 0 allowed | Interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026): (a), at least 1 scope (`pcfg`: 1-4) | M0 freeze |
+| OD-MGT-43 | Whether `x-nv-stx-step`'s `size` and `base` must be canonical exact-number strings (§3.16.4) | (a) canonical only (no exponent, leading plus, redundant zeros or negative zero); (b) any decimal token | Interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026): (a); moot until the engine ships (R5, §3.16.4) | M0 freeze |
+| OD-MGT-44 | The unit of §3.16.3's `pattern` length bound (≤ 256) | (a) UTF-8 bytes; (b) characters | Interim (M0 freeze default, SEAM-17 owner ruling 10 November 2026): (a), bytes | M0 freeze |
 
 ## 13 Change protocol
 
