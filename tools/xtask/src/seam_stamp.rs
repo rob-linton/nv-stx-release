@@ -1178,7 +1178,7 @@ fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<S
 /// The generators the stamp re-runs on its view, as `(name, output directory, source)`: every entry of
 /// `codegen::GENERATORS`, since each output's line 1 names its source's digest and a stamped schema header changes that
 /// digest (`the_stamp_reruns_every_codegen_generator` holds the two lists equal).
-const VIEW_GENERATORS: [(&str, &str, &str); 5] = [
+const VIEW_GENERATORS: [(&str, &str, &str); 6] = [
     (
         crate::errors_registry::NAME,
         crate::errors_registry::OUT_DIR,
