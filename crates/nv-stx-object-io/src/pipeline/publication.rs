@@ -168,6 +168,42 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
     ) -> Result<nv_stx_metadata::records::job::Job, NvStxError>;
 }
 
+/// (WP-D2-05 slice 1) Why [`admit_job_row`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobRowRefusal {
+    /// The job row is gone, not leased or running, or at another fence: cancelled or taken over.
+    Fenced,
+    /// The job already recorded this generation as its output (Job field 19): nothing is published again.
+    Published([u8; 16]),
+}
+
+/// (WP-D2-05 slice 1) The fence and replay rule of a derived publication's job row, for a [`PublishJob::admit`]:
+/// only the lease at `fence` of a leased or running job publishes (SEAM-16 INV-EXT-33), and a job that recorded its
+/// output never publishes again (MKT §10 L499: two deliveries, one version). Otherwise the row to write, with
+/// `generation` recorded as the job's output. A takeover's claim keeps field 19, so a redelivery under a new fence is
+/// still a replay.
+///
+/// # Errors
+/// The refusal; the caller refuses the attempt with it.
+pub fn admit_job_row(
+    row: Option<&nv_stx_metadata::records::job::Job>,
+    fence: u64,
+    generation: InternalGenerationId,
+) -> Result<nv_stx_metadata::records::job::Job, JobRowRefusal> {
+    use nv_stx_metadata::records::job::JobState;
+    let Some(row) = row.filter(|r| {
+        r.fence == fence && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
+    }) else {
+        return Err(JobRowRefusal::Fenced);
+    };
+    if let Ok(done) = <[u8; 16]>::try_from(row.output_generation.as_slice()) {
+        return Err(JobRowRefusal::Published(done));
+    }
+    let mut next = row.clone();
+    next.output_generation = generation.as_bytes().to_vec();
+    Ok(next)
+}
+
 /// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
 /// (read with the namespace fence, as every attempt reads it) and the namespace's NsPolicy stripe 0 (read in the same
 /// batch, only when a gate is set). Each was decoded through the SEAM-03 §3.5 owner check.

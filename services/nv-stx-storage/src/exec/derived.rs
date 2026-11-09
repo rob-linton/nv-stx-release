@@ -35,9 +35,11 @@ use nv_stx_kernel::authority::{
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::JobKey;
-use nv_stx_metadata::records::job::{Job, JobState};
+use nv_stx_metadata::records::job::Job;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
-use nv_stx_object_io::pipeline::publication::{PublishJob, PublishRequest};
+use nv_stx_object_io::pipeline::publication::{
+    JobRowRefusal, PublishJob, PublishRequest, admit_job_row,
+};
 use nv_stx_types::DomainError;
 use nv_stx_types::context::{RequestContext, StorageFormatVersion};
 use nv_stx_types::id::{
@@ -186,24 +188,18 @@ impl PublishJob for StorageJob {
         row: Option<&Job>,
         generation: InternalGenerationId,
     ) -> Result<Job, NvStxError> {
-        // SEAM-16 INV-EXT-33: only the lease this publication runs under may publish
-        let leased = row.filter(|r| {
-            r.fence == self.fence
-                && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
-        });
-        let Some(row) = leased else {
-            return Err(self.refuse(JobSeen::Fenced));
-        };
-        // MKT §10 L499: a job that recorded its output never publishes again
-        if let Ok(done) = <[u8; 16]>::try_from(row.output_generation.as_slice()) {
-            return Err(self.refuse(JobSeen::Published(done)));
-        }
+        // SEAM-16 INV-EXT-33 and MKT §10 L499: only the lease this publication runs under publishes, and a job that
+        // recorded its output never publishes again (object-io's shared rule)
+        let next = admit_job_row(row, self.fence, generation).map_err(|r| {
+            self.refuse(match r {
+                JobRowRefusal::Fenced => JobSeen::Fenced,
+                JobRowRefusal::Published(g) => JobSeen::Published(g),
+            })
+        })?;
         // the revocation point: the grant is read again in every attempt
         if !granted(&self.grant, &self.scope, self.bucket) {
             return Err(self.refuse(JobSeen::Denied));
         }
-        let mut next = row.clone();
-        next.output_generation = generation.as_bytes().to_vec();
         Ok(next)
     }
 }
@@ -389,7 +385,11 @@ impl DerivedSink {
             bucket: p.bucket,
             key,
             len,
-            conditional: PutCondition::None,
+            // nv-stx6's review (slice 1): a derived output is written only where no current version exists, so a broken
+            // provider can never replace a client's object under the prefix (on an unversioned bucket, a lost object).
+            // A re-derivation onto an existing output key is refused (`IO_PRECONDITION_FAILED`, dead-lettered); the job's
+            // own replay is decided first, on the job row, so a redelivered output is still answered as published
+            conditional: PutCondition::IfNoneMatchAny,
             generation,
             metadata: PutMetadata {
                 content_type: p.output.content_type.clone(),

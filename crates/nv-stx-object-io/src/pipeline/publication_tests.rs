@@ -2456,6 +2456,119 @@ fn deny_a_moved_fence_publishes_nothing() {
     assert_eq!(read_job(&md, &ctx), job_row());
 }
 
+/// The storage job check's own fence-and-replay rule ([`admit_job_row`]), recording what it refused.
+#[derive(Debug)]
+struct RuleJob {
+    fence: u64,
+    seen: Mutex<Option<JobRowRefusal>>,
+}
+
+impl RuleJob {
+    fn new(fence: u64) -> Self {
+        Self {
+            fence,
+            seen: Mutex::new(None),
+        }
+    }
+}
+
+impl PublishJob for RuleJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        job_key()
+    }
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError> {
+        admit_job_row(row, self.fence, generation).map_err(|r| {
+            *self.seen.lock().unwrap() = Some(r);
+            refuse(nv_stx_errors::err::ERR_INTERNAL)
+        })
+    }
+}
+
+/// A derived case as storage writes it: if no current version exists (nv-stx6's slice-1 review).
+fn derived_if_absent(generation: u8, commit: u8) -> Case {
+    let mut c = Case::new(generation, commit, &[10]);
+    c.verdict = PermitVerdict::for_test_kernel(c.commit, c.put.len);
+    c.put.conditional = PutCondition::IfNoneMatchAny;
+    c
+}
+
+/// nv-stx6's condition 6 (MKT §10 L499), over the metadata double. ALLOW: the first delivery publishes the output and
+/// records its generation on the job. DENY of a second version: the event redelivered under the same lease (its
+/// finish lost) is a fresh attempt with a new generation and commit, and is refused as already published, naming the
+/// first generation; so is a takeover (the claim moved the fence and kept field 19). One version is committed in all.
+#[test]
+fn a_redelivered_or_taken_over_derived_output_is_one_version() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    let first = derived_if_absent(0x11, 0x61);
+    let job = RuleJob::new(3);
+    let mut req = first.req(&ctx);
+    req.job = Some(&job);
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    let (_, commits, _, _) = counts(&md);
+    assert_eq!(commits, 1);
+    let recorded = *first.put.generation.as_bytes();
+    // redelivery under the same lease
+    let again = derived_if_absent(0x12, 0x62);
+    let job = RuleJob::new(3);
+    let mut req = again.req(&ctx);
+    req.job = Some(&job);
+    assert!(block_on(publish_paced(&md, &req, &TestPacer::new())).is_err());
+    assert_eq!(
+        *job.seen.lock().unwrap(),
+        Some(JobRowRefusal::Published(recorded))
+    );
+    // a takeover: the claim moved the fence to 4 and kept field 19
+    {
+        let key = job_key().encode(&scope(&ctx)).unwrap();
+        let mut s = md.0.lock().unwrap();
+        let mut row = read_row(&s.rows[&key].0);
+        row.fence = 4;
+        let mut body = Vec::new();
+        row.encode_body(&mut body).unwrap();
+        s.rows.insert(key, (body, 9));
+    }
+    let job = RuleJob::new(4);
+    let mut req = again.req(&ctx);
+    req.job = Some(&job);
+    assert!(block_on(publish_paced(&md, &req, &TestPacer::new())).is_err());
+    assert_eq!(
+        *job.seen.lock().unwrap(),
+        Some(JobRowRefusal::Published(recorded))
+    );
+    assert_eq!(counts(&md).1, 1, "one version committed");
+    assert_eq!(read_job(&md, &ctx).output_generation, recorded.to_vec());
+}
+
+/// nv-stx6's slice-1 MED. DENY: a derived output never replaces a client's object at its key: with a current version
+/// there, the if-absent derived write is refused `IO_PRECONDITION_FAILED` and the job row is left as it was. (A
+/// client PUT is unconditional by default; the derived path alone writes if absent.)
+#[test]
+fn deny_a_derived_output_onto_a_clients_object() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    let client = Case::new(0x10, 0x60, &[10]);
+    block_on(publish_paced(&md, &client.req(&ctx), &TestPacer::new())).unwrap();
+    let derived = derived_if_absent(0x11, 0x61);
+    let job = RuleJob::new(3);
+    let mut req = derived.req(&ctx);
+    req.job = Some(&job);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PRECONDITION_FAILED);
+    assert_eq!(counts(&md).1, 1, "only the client's commit");
+    assert!(read_job(&md, &ctx).output_generation.is_empty());
+}
+
+fn read_row(body: &[u8]) -> nv_stx_metadata::records::job::Job {
+    nv_stx_metadata::records::job::Job::decode_body(body, 1).unwrap()
+}
+
 /// DENY (the per-attempt revocation point, nv-stx7's condition): the first attempt is admitted and conflicts; the
 /// grant is gone by the retry, which refuses: nothing is published.
 #[test]
