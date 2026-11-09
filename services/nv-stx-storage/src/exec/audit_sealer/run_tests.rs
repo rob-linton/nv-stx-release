@@ -188,6 +188,8 @@ pub(crate) struct Mem {
     begins: AtomicUsize,
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
+    /// Rollbacks of a transaction that took a locking read (on TiKV each is a `PessimisticRollback`, a raft write).
+    locked_rollbacks: AtomicUsize,
 }
 
 impl Mem {
@@ -202,6 +204,10 @@ impl Mem {
             self.commits.swap(0, Ordering::SeqCst),
             self.rollbacks.swap(0, Ordering::SeqCst),
         )
+    }
+    /// Rollbacks that released a lock since the last call.
+    pub(crate) fn locked_rollbacks(&self) -> usize {
+        self.locked_rollbacks.swap(0, Ordering::SeqCst)
     }
     pub(crate) fn get<R: Record>(&self, s: &MetadataScope, k: &R::Key) -> Option<R> {
         let key = k.encode(s).unwrap();
@@ -236,6 +242,8 @@ pub(crate) struct MemTxn<'a> {
     scope: MetadataScope,
     reads: Vec<(Vec<u8>, Option<u64>)>,
     writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// A locking read was taken.
+    locked: bool,
 }
 
 impl MetadataAuthority for Mem {
@@ -259,6 +267,7 @@ impl MetadataAuthority for Mem {
             scope: scope.clone(),
             reads: vec![],
             writes: vec![],
+            locked: false,
         };
         async move { Ok(t) }
     }
@@ -302,6 +311,7 @@ impl GuardedTxn for MemTxn<'_> {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        self.locked = true;
         let r = self.read(k);
         async move { r }
     }
@@ -407,6 +417,9 @@ impl GuardedTxn for MemTxn<'_> {
     }
     async fn rollback(self) -> Result<(), MdError> {
         self.mem.rollbacks.fetch_add(1, Ordering::SeqCst);
+        if self.locked {
+            self.mem.locked_rollbacks.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -479,4 +492,45 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_q
     let run = block_on(sealer.run_once(&mem));
     assert_eq!((run.batches, run.failed), (0, 0));
     assert_eq!(mem.counts(), (0, 0, 0));
+}
+
+/// D36 (XO finding 1): DENY: a seal with nothing to seal takes no lock, so it rolls none back (on TiKV each was one
+/// PessimisticRollback, a raft write and its sync, 0.73 per PUT at 64 KiB c1). ALLOW: a partition with an audit event
+/// is still locked, sealed and its cursor advanced, and a moved cursor is planned from its locked value.
+#[test]
+fn a_seal_with_nothing_to_seal_locks_nothing_and_one_with_work_still_seals() {
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = AuditSealer::new([1; 16], None, None);
+    // the first `committed` queues every partition of the namespace (the restart resume); none has an event
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (0, 0));
+    let (begins, commits, rollbacks) = mem.counts();
+    assert!(
+        begins > 1 && commits == 0 && rollbacks == begins,
+        "{begins} {commits} {rollbacks}"
+    );
+    assert_eq!(
+        mem.locked_rollbacks(),
+        0,
+        "an idle seal locked the cursor and rolled the lock back"
+    );
+    // a queued partition whose events are already sealed: nothing locked either
+    mem.publish(P, 1);
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    assert_eq!(chain(&mem, &c, P), (1, vec![(1, 1, 1, 1)]));
+    let _ = mem.counts();
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (0, 0));
+    assert_eq!(mem.locked_rollbacks(), 0);
+    // work again: sealed from the cursor, the chain whole
+    mem.publish(P, 2);
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    assert_eq!(chain(&mem, &c, P), (2, vec![(1, 1, 1, 1), (2, 2, 2, 1)]));
+    assert_eq!(mem.locked_rollbacks(), 0);
 }
