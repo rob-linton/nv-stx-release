@@ -2655,6 +2655,7 @@ dependencies = [
  "nv-stx-types",
  "rustix",
  "rustls",
+ "toml",
  "zeroize",
 ]
 

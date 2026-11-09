@@ -1,0 +1,58 @@
+x-nv-stx-seam = "SEAM-12"
+x-nv-stx-seam-version = "1.0"
+
+# The listener registry of SEAM-12 §3.3 (canonical). `cargo xtask codegen` (generator `net-registry`) validates it and
+# writes crates/nv-stx-net/src/generated/registry.rs, read as `nv_stx_net::registry::LISTENERS`; `--check` fails on
+# drift (SEAM-01 §3.17). Never edit the generated file by hand.
+#
+# WP-D0-16 P4a-2 starts the table with the rows its first binders need; every other §3.3 row is added here, under its
+# §3.3 ID, when its binder adopts the table. tests/ct_net_05_listener_registry.rs (nv-stx-net) holds every row to the
+# §3.3 table and §3.3.1, the independent source.
+#
+# Rules (the generator refuses a violation):
+# - `id` is a u16, unique and non-zero; IDs are append-only and a retired ID is never reused (INV-NET-05, §3.3).
+# - `name` is dotted lowercase segments, unique.
+# - `service`: agent | lb | storage | kms | console | verifier | extension-host | frontend | os | third-party:<name>.
+#   A provider process unit (`nv-stx-provider@<unit>`) is not generated yet.
+# - `plane`: local | management | frontend | control | fabric | client-rdma | kms-peer | external | platform (§3.1).
+# - `transport`: tcp-tls | tcp-proxy-v2-tls | udp-quic (each needs `alpn`, `default_port` and `tls_policy`) |
+#   unix-stream | unix-seqpacket (each needs `default_socket`, relative to the SEAM-19 runtime directory, on the `local`
+#   plane) | inherited-socketpair | rdma-cm | vendor.
+# - `socket_mode` (unix rows only, §3.3.1): absent unless §3.3.1 states the mode; the unix Binder refuses `None`.
+# - `tls_policy`: tls.s3 | tls.mgmt | tls.console | tls.service | tls.kms | tls.quic (§3.6).
+# - `preauth`: s3 | mgmt | service-mtls | kms | local (§3.7).
+# - `enabled_when`: host-enabled | role-assigned:<SEAM-11 role> | provider-installed:<cp-NNN> | profile-selected:<name>
+#   | assignment-installed | reserved.
+
+[[listener]]
+id = 0x0010
+name = "lb.s3"
+service = "lb"
+plane = "frontend"
+transport = "tcp-tls"
+alpn = ["http/1.1"]
+default_port = 443
+tls_policy = "tls.s3"
+preauth = "s3"
+# §3.3 also needs the lb role and an Active endpoint; CP-021 is the condition the bed lb checks (WP-D0-16 P5-3d-0)
+enabled_when = "provider-installed:cp-021"
+
+[[listener]]
+id = 0x0021
+name = "storage.rpc.local"
+service = "storage"
+plane = "local"
+transport = "unix-seqpacket"
+default_socket = "storage/rpc.sock"
+preauth = "local"
+enabled_when = "role-assigned:storage"
+
+[[listener]]
+id = 0x0022
+name = "storage.payload.local"
+service = "storage"
+plane = "local"
+transport = "unix-stream"
+default_socket = "storage/payload.sock"
+preauth = "local"
+enabled_when = "role-assigned:storage"
