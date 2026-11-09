@@ -4,8 +4,9 @@
 //! the seams in `seams-consumed`).
 //!
 //! Subcommands:
-//! - WP-D3-14 slice 1 PR-B: `serve`, the colocated development KMS answering `AcquireLease` on `kms.local`
-//!   ([`serve`]); decision only, over a stand-in state ([`dev_state`]).
+//! - WP-D3-14: `serve`, the colocated development KMS answering `AcquireLease` on `kms.local` ([`serve`]); decision
+//!   only, over the SEAM-22 state store `kms-feasibility genesis` created, unsealed at start with k officer shares read
+//!   from descriptors (`--share-fd`), every grant recorded in the store ([`session`]).
 //! - S4.14 / WP-D3-14 task 7, slice 1: `backup verify --in BUNDLE --ausk-public PUBKEY` checks a `KmsBackupBundle v1`
 //!   off card with the pinned AuSK public key only (SEAM-22 §3.21; module [`backup_cli`]).
 //! - Slice 2: `backup export --state DIR --out FILE --share-fd N...` writes a bundle of the kms-core state store, with
@@ -25,7 +26,6 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 mod backup_cli;
-mod dev_state;
 mod serve;
 mod session;
 #[cfg(test)]

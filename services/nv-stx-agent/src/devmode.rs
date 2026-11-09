@@ -35,9 +35,10 @@
 //!   `revoke_development_capabilities`, before
 //!   `ProductionIneligible` is persisted. A root that cannot be created or reloaded in `Development` is a typed fault
 //!   ([`RootFault`]): the node stays in `Development` (the mode record is durable and is never rolled back) and
-//!   issuance is refused ([`DevMode::dev_root`]) until the next entry creates a new root. No route or CLI issues
-//!   leaves in this build (no DEV-0 caller); the status view carries no root field (SEAM-17 §3.18.3 has none), so the
-//!   trust domain and the root's SHA-256 fingerprint are logged at creation and at reload.
+//!   issuance is refused ([`DevMode::dev_root`]) until the next entry creates a new root. The one issuing caller is
+//!   `agent.svcadmit.local` ([`crate::service_admission`], WP-D3-17 B3: a supervised unit's leaf, issued on the card,
+//!   operator ruling q74 (c)); no route or CLI issues leaves. The status view carries no root field (SEAM-17
+//!   §3.18.3 has none), so the trust domain and the root's SHA-256 fingerprint are logged at creation and at reload.
 //! - **Lock order.** The state's lock, then the floors' (then the journal). A package verification takes the state's
 //!   read lock after its own lock and holds it across its stale-epoch check and its append, so a transition can never
 //!   land between the two.
@@ -500,13 +501,6 @@ impl DevMode {
     /// # Errors
     /// [`RootRefusal::NotInDevelopment`] outside `Development`; [`RootRefusal::Fault`] when the root is missing or
     /// damaged.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "S1.8 task 5: no DEV-0 route or CLI issues dev leaves; the issuing API is exercised by tests"
-        )
-    )]
     pub(crate) fn dev_root(&self) -> Result<Arc<DevRoot>, RootRefusal> {
         let state = self.read();
         // SEAM-13 INV-ID-17: a dev-* leaf is issued only in Development, never in a production or transitional state
@@ -566,8 +560,9 @@ impl DevMode {
     }
 
     /// The caller's wall-clock seconds, from the start's wall origin and the monotonic clock (the same source as the
-    /// audit stamps; the agent has no SEAM-06 trusted time yet).
-    fn now_s(&self) -> u64 {
+    /// audit stamps; the agent has no SEAM-06 trusted time yet). The root is created on it, so the local leaf issuance
+    /// of `agent.svcadmit.local` (WP-D3-17 B3) issues on it too.
+    pub(crate) fn now_s(&self) -> u64 {
         let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.wall_origin_ms.saturating_add(ms) / 1000
     }

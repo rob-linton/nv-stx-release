@@ -352,9 +352,16 @@ impl SecretArena {
             .len())
     }
 
+    /// Test hook: the address range `[start, end)` of the arena's mapping (the crate's memory scans skip it and
+    /// attribute what they find inside it to the arena).
+    #[cfg(test)]
+    pub(crate) fn range(&self) -> (usize, usize) {
+        self.inner.region.range()
+    }
+
     /// Test hook: the raw bytes of slot `index` (only meaningful for a free slot).
     #[cfg(test)]
-    fn raw_slot(&self, index: usize) -> Vec<u8> {
+    pub(crate) fn raw_slot(&self, index: usize) -> Vec<u8> {
         let off = index.saturating_mul(self.inner.slot_len);
         self.inner
             .region
@@ -379,6 +386,20 @@ impl SecretArena {
 impl SecretSlot {
     fn offset(&self) -> usize {
         self.index.saturating_mul(self.inner.slot_len)
+    }
+
+    /// Test hook: the slot's index in its arena (for [`SecretArena::raw_slot`] after the slot is dropped).
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Test hook: a handle to the slot's arena (keeps the mapping alive after the slot drops).
+    #[cfg(test)]
+    pub(crate) fn arena(&self) -> SecretArena {
+        SecretArena {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     fn zeroize_in_place(&self) {
