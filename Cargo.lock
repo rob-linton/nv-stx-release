@@ -2529,6 +2529,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kms-client",
  "nv-stx-kms-core",
  "nv-stx-kms-proto",
  "nv-stx-locks",

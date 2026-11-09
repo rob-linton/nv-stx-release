@@ -29,6 +29,8 @@ mod dev_state;
 mod serve;
 mod session;
 #[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
 mod tests;
 
 fn main() -> ExitCode {
