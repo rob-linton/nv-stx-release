@@ -475,6 +475,16 @@ pub fn spawn(
     if !missing.is_empty() {
         return Err(SpawnError::NotImplemented(missing));
     }
+    // an in-unit plan leaves namespaces, mounts, the uid and the cgroup to its systemd unit: spawned from a service
+    // it would run the worker with none of them, so it is refused here and runs only through `exec_in_place`
+    if plan.in_unit {
+        return Err(SpawnError::NotImplemented(vec![
+            Control::Namespaces,
+            Control::Mounts,
+            Control::UidMap,
+            Control::Cgroup,
+        ]));
+    }
     let ruleset = landlock_ruleset(plan)?;
     let devnull = File::options()
         .read(true)
@@ -606,6 +616,10 @@ pub fn exec_in_place(
     let missing = plan.unimplemented();
     if !missing.is_empty() {
         return SpawnError::NotImplemented(missing);
+    }
+    // only the in-unit plan: any other would leave out controls that no systemd unit applied
+    if !plan.in_unit {
+        return SpawnError::Setup(io::ErrorKind::InvalidInput);
     }
     let ruleset = match landlock_ruleset(plan) {
         Ok(r) => r,

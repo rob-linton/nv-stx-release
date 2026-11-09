@@ -7,15 +7,27 @@
 //! `LAUNCH` on the same connection, as on the local socketpair (§3.12.1), and checks the kernel-attached credentials of
 //! `HELLO`. The uid check that comes before all of this (R-03 (c)) is the launcher binary's first action, not here.
 //!
+//! The broker side ([`start_in_unit`], R-21 and R-23) binds the socket, starts the unit through a [`UnitControl`]
+//! (storage's systemd client), accepts one connection, checks with `SO_PEERCRED` and `/proc/<pid>/cgroup` that it is
+//! the slot uid inside the slot's unit, and only then sends the material and starts the session.
+//!
 //! Not passed yet (recorded gaps): the package-directory fd and a scratch directory, so the worker reads only its
 //! executable and the runtime libraries and writes nowhere.
 
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, IoSlice, IoSliceMut};
+use std::io::{self, IoSlice, IoSliceMut, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+use nv_stx_extension_api::errors::ExtError;
+use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+use nv_stx_extension_api::nvwk::RPC_VERSION;
 
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
@@ -23,9 +35,13 @@ use rustix::net::{
     recvmsg, sendmsg,
 };
 
+use super::peer::ExpectedPeer;
 use super::plan::{PlanError, SpawnPlan};
 use super::policy::{DEFAULT_LIMITS, SandboxPolicy};
 use super::spawn::{SpawnError, exec_in_place};
+use crate::rpc::hello::BrokerOffer;
+use crate::rpc::proto;
+use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 /// The directory of the per-slot broker sockets (SEAM-16 §12.2 R-21; SEAM-19 §3.9).
 pub const WORKER_SOCKET_DIR: &str = "/run/nv-stx/workers";
@@ -171,6 +187,278 @@ pub fn launch_in_unit(
             Err(e) => return UnitLaunchError::Plan(e),
         };
     UnitLaunchError::Spawn(exec_in_place(&plan, exe, conn, devnull))
+}
+
+// ---- The broker side (SEAM-16 §12.2 R-21, R-23): nv-stx-storage starts a worker unit and checks who connected ----
+
+/// Starts and ends worker units: storage's `WorkerUnits` over systemd and polkit in production (SEAM-19 §3.5).
+pub trait UnitControl: Send + Sync {
+    /// Starts the unit of slot `uid`; returns once systemd has started its launcher.
+    ///
+    /// # Errors
+    /// Why the unit did not start (polkit's refusal, a failed start, a timeout).
+    fn start(&self, uid: u32) -> io::Result<()>;
+    /// Ends the unit of slot `uid`: `SIGKILL` to all of its processes, then stop (R-04). Best effort, idempotent.
+    fn end(&self, uid: u32);
+}
+
+/// Where one worker unit runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitTarget {
+    /// The slot uid: the uid the peer must have, on the connection and on `HELLO`.
+    pub uid: u32,
+    /// The unit name the peer's cgroup must be in, `nvstx-worker@<uid>.service`.
+    pub unit: String,
+    /// The broker socket, `/run/nv-stx/workers/<uid>.sock` ([`socket_path`]).
+    pub socket: PathBuf,
+}
+
+/// Why the peer that connected was refused (R-23). The launcher gets EOF and the unit is ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerRefusal {
+    /// Its uid is not the slot's.
+    Uid(u32),
+    /// Its cgroup is not the slot's unit (or could not be read).
+    Cgroup,
+}
+
+/// Why no worker unit was started and served.
+#[derive(Debug)]
+pub enum UnitStartError {
+    /// The executable could not be read.
+    Executable(io::ErrorKind),
+    /// The executable's bytes are not the pinned release: nothing was started.
+    DigestMismatch,
+    /// The broker socket could not be made.
+    Socket(io::ErrorKind),
+    /// The unit did not start.
+    Start(io::ErrorKind),
+    /// No launcher connected within the deadline, or accept failed.
+    Accept(io::ErrorKind),
+    /// The connected peer is not the unit's launcher.
+    Peer(PeerRefusal),
+    /// The launch material could not be sent.
+    Material(io::ErrorKind),
+    /// The system random source failed (the spawn nonce).
+    Entropy,
+    /// The worker did not complete `HELLO`.
+    Hello(StartFailure),
+}
+
+/// R-23: whether a `/proc/<pid>/cgroup` text puts the process in `unit`, a system unit placed directly under
+/// slices. The text must be the one cgroup v2 line `0::<path>`; the unit must be a component of the path with only
+/// `.slice` components before it, so a cgroup of the same name inside another unit's delegated tree (a user
+/// manager's, say) is refused, while the unit's own delegated sub-cgroups (`Delegate=yes`) are accepted.
+pub fn cgroup_in_unit(text: &str, unit: &str) -> bool {
+    let mut lines = text.lines();
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    let Some(path) = line.strip_prefix("0::/") else {
+        return false;
+    };
+    for c in path.split('/') {
+        if c == unit {
+            return true;
+        }
+        if !c.ends_with(".slice") {
+            return false;
+        }
+    }
+    false
+}
+
+/// A worker running in its systemd unit, with its checked session. Dropped without [`UnitWorker::end`], it ends
+/// the unit, so no worker outlives its handle.
+pub struct UnitWorker {
+    session: BrokerSession<UnixDatagram>,
+    control: Arc<dyn UnitControl>,
+    uid: u32,
+    pid: i32,
+    digest: [u8; 32],
+    next_invocation: u64,
+    ended: bool,
+}
+
+impl UnitWorker {
+    /// The SHA-256 of the executed bytes.
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// The worker's pid in storage's pid namespace (diagnostics only).
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    /// Runs one gate hook within `deadline`.
+    pub fn invoke(
+        &mut self,
+        hook: HookId,
+        user_metadata: BTreeMap<String, String>,
+        content_type: &str,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+        };
+        let input = proto::MetadataInput {
+            user_metadata,
+            content_type: content_type.to_owned(),
+        };
+        self.session.invoke(hook, context, input, deadline)
+    }
+
+    /// Ends the unit now (R-04: kill, then stop). Idempotent.
+    pub fn end(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.control.end(self.uid);
+        }
+    }
+}
+
+impl Drop for UnitWorker {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Ends the unit (if started) and removes the socket when a start fails part-way.
+struct StartGuard<'a> {
+    control: &'a Arc<dyn UnitControl>,
+    target: &'a UnitTarget,
+    started: bool,
+    armed: bool,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.target.socket);
+        if self.armed && self.started {
+            self.control.end(self.target.uid);
+        }
+    }
+}
+
+/// Starts the worker unit of `target` and serves it the executable `exe`, whose bytes must be `pinned`:
+///
+/// 1. the digest is taken from the descriptor that will be sent, and checked before anything starts
+///    (SEAM-16 INV-EXT-29);
+/// 2. the broker socket is bound at `target.socket`, mode 0666 (storage has no `CAP_CHOWN`; the boundary is the
+///    peer check, R-21), and the unit is started;
+/// 3. the one accepted connection must come from `target.uid` in `target.unit`'s cgroup (R-23), otherwise it is
+///    closed and the unit ended; the socket is removed as soon as it is accepted, so no second peer can connect;
+/// 4. the material (the executable fd) is sent, then `LAUNCH`, and `HELLO` must carry the same pid and the slot uid.
+///
+/// # Errors
+/// Every failure ends the unit if it was started and removes the socket.
+pub fn start_in_unit(
+    control: Arc<dyn UnitControl>,
+    target: &UnitTarget,
+    exe: &Path,
+    pinned: [u8; 32],
+    accept_deadline: Duration,
+) -> Result<UnitWorker, UnitStartError> {
+    let mut file = File::open(exe).map_err(|e| UnitStartError::Executable(e.kind()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| UnitStartError::Executable(e.kind()))?;
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+    drop(bytes);
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(d.as_ref());
+    if digest != pinned {
+        return Err(UnitStartError::DigestMismatch);
+    }
+    let mut guard = StartGuard {
+        control: &control,
+        target,
+        started: false,
+        armed: true,
+    };
+    let sock = |e: io::Error| UnitStartError::Socket(e.kind());
+    match std::fs::remove_file(&target.socket) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(sock(e)),
+        _ => {}
+    }
+    let listener = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| sock(e.into()))?;
+    rustix::net::bind(
+        &listener,
+        &SocketAddrUnix::new(&target.socket).map_err(|e| sock(e.into()))?,
+    )
+    .map_err(|e| sock(e.into()))?;
+    std::fs::set_permissions(&target.socket, std::fs::Permissions::from_mode(0o666))
+        .map_err(sock)?;
+    rustix::net::listen(&listener, 1).map_err(|e| sock(e.into()))?;
+    // accept honours the receive timeout: a launcher that never connects is a bounded failure
+    rustix::net::sockopt::set_socket_timeout(
+        &listener,
+        rustix::net::sockopt::Timeout::Recv,
+        Some(accept_deadline),
+    )
+    .map_err(|e| sock(e.into()))?;
+    control
+        .start(target.uid)
+        .map_err(|e| UnitStartError::Start(e.kind()))?;
+    guard.started = true;
+    let conn = rustix::net::accept_with(&listener, SocketFlags::CLOEXEC)
+        .map_err(|e| UnitStartError::Accept(io::Error::from(e).kind()))?;
+    drop(listener);
+    let _ = std::fs::remove_file(&target.socket);
+    let cred = rustix::net::sockopt::socket_peercred(&conn)
+        .map_err(|e| UnitStartError::Accept(io::Error::from(e).kind()))?;
+    let (pid, uid) = (cred.pid.as_raw_nonzero().get(), cred.uid.as_raw());
+    // SEAM-16 INV-EXT-59: only the unit's own launcher, as the slot uid, gets the executable
+    if uid != target.uid {
+        return Err(UnitStartError::Peer(PeerRefusal::Uid(uid)));
+    }
+    let in_unit = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .is_ok_and(|t| cgroup_in_unit(&t, &target.unit));
+    if !in_unit {
+        return Err(UnitStartError::Peer(PeerRefusal::Cgroup));
+    }
+    send_material(conn.as_fd(), file.as_fd()).map_err(|e| UnitStartError::Material(e.kind()))?;
+    let mut nonce = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut nonce).map_err(|_| UnitStartError::Entropy)?;
+    let offer = BrokerOffer {
+        rpc_min: RPC_VERSION,
+        rpc_max: RPC_VERSION,
+        known_features: 0,
+        required_features: 0,
+        pinned_digest: pinned,
+        launched_digest: digest,
+        spawn_nonce: nonce,
+    };
+    // the exec is in place, so HELLO comes from the pid that connected, as the slot uid
+    let peer = ExpectedPeer {
+        pid,
+        uid: target.uid,
+    };
+    let session = BrokerSession::start(UnixDatagram::from(conn), &offer, HELLO_DEADLINE, &peer)
+        .map_err(UnitStartError::Hello)?;
+    guard.armed = false;
+    drop(guard);
+    Ok(UnitWorker {
+        session,
+        control,
+        uid: target.uid,
+        pid,
+        digest,
+        next_invocation: 1,
+        ended: false,
+    })
 }
 
 #[cfg(test)]

@@ -1078,6 +1078,30 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
             [0x5A; 32]
         )
     );
+    assert_eq!(c.slot, None, "no slot_uid: the local-development launch");
+    // t2b-2: ALLOW a slot uid at both ends of the range; DENY one outside it (root included)
+    for uid in [1_000_000u32, 1_001_023] {
+        let mut v = values("dw-slot");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        let c = parse_t(&file(v, ROLE))
+            .expect("valid")
+            .dev_worker
+            .expect("present");
+        assert_eq!(
+            c.slot.map(nv_stx_config::worker_slots::SlotUid::get),
+            Some(uid)
+        );
+    }
+    for uid in [0u32, 999_999, 1_001_024] {
+        let mut v = values("dw-slot-bad");
+        v["dev_worker"] =
+            json!({"exe": "/w", "scratch": "/s", "release_digest": d, "slot_uid": uid});
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+            "slot_uid {uid} was accepted"
+        );
+    }
     assert!(
         parse_t(&file(values("dw-absent"), ROLE))
             .expect("valid")

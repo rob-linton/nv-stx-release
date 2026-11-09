@@ -1,8 +1,10 @@
 //! The host's worker supervisor (WP-D1-07 task 2, first slice; SEAM-16 §3.21, §6.2; INV-EXT-29, -59, -80).
 //!
 //! The supervisor owns the one worker process that serves a binding's hooks in this host, and it starts and replaces
-//! that process. It does not decide how a process is made: a [`WorkerLauncher`] does. The production launcher (the
-//! storage `nvstx-worker@<uid>` unit route of OD-DEP-06, SEAM-19 §3.5) is the next slice. The local-development
+//! that process. It does not decide how a process is made: a [`WorkerLauncher`] does. The production route is the storage
+//! `nvstx-worker@<uid>` unit of OD-DEP-06 (SEAM-19 §3.5): storage's launcher starts the unit through systemd and
+//! [`crate::sandbox::unit_launch::start_in_unit`] serves it, so the worker is a
+//! [`crate::sandbox::unit_launch::UnitWorker`]. The local-development
 //! launcher ([`LocalDevLauncher`], feature `local-launch`) runs the real SDK worker under `SpawnPlan::local_dev`, which
 //! is development, never isolation evidence.
 //!
@@ -370,6 +372,39 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
 
     fn kill(&mut self) {
         self.stop();
+    }
+}
+
+/// The production worker (SEAM-16 §12.2; SEAM-19 §3.5): an `nvstx-worker@<uid>` unit that storage's launcher
+/// started through systemd ([`crate::sandbox::unit_launch::start_in_unit`]). Killing it ends the unit.
+impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
+    fn digest(&self) -> [u8; 32] {
+        crate::sandbox::unit_launch::UnitWorker::digest(self)
+    }
+
+    fn pid(&self) -> i32 {
+        crate::sandbox::unit_launch::UnitWorker::pid(self)
+    }
+
+    fn gate(
+        &mut self,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        // as for the local worker: metadata that is not UTF-8 is refused, never passed through altered
+        let text =
+            |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+        let mut md = std::collections::BTreeMap::new();
+        for (k, v) in input.user_metadata {
+            md.insert(text(k)?, text(v)?);
+        }
+        let content_type = text(input.content_type)?;
+        self.invoke(hook, md, &content_type, deadline)
+    }
+
+    fn kill(&mut self) {
+        self.end();
     }
 }
 
