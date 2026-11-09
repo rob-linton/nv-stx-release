@@ -4,7 +4,7 @@
 //! revocation, peer death, a debugger stop and a provider error with unknown device state never do: an in-flight
 //! slot stays in flight or becomes `Quarantined`, which only a qualified fence leaves.
 
-/// The eight §3.5 states.
+/// The eight §3.5 states, and `HandedOff` (R-E read-into-slot, the SEAM-09 owner's ruling of 8 November 2026).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SlotState {
     Cleared,
@@ -15,6 +15,11 @@ pub enum SlotState {
     Completed,
     Fenced,
     Clearing,
+    /// A relay slot whose verified bytes this process gave to the peer that reads them (storage to the lb, after the
+    /// sealed verifier accepted them): the peer owns the slot, and this process neither writes, clears nor re-leases
+    /// it until the peer grants it again. Left only by [`Event::HandBack`] (the same namespace's regrant) or
+    /// [`Event::Reclaim`] (another namespace's: through `Clearing` and `Zeroed` first, INV-TR-05).
+    HandedOff,
 }
 
 /// What can happen to a slot.
@@ -42,6 +47,14 @@ pub enum Event {
     LastReferenceReleased,
     /// Clearing → Cleared.
     Zeroed,
+    /// Owned → HandedOff: the owner's verified bytes go to the peer, unzeroed (SEAM-09 :345 ownership handoff).
+    HandOff,
+    /// HandedOff → Cleared: the peer granted the slot again to the namespace that handed it off, whose bytes it may
+    /// keep (the caller checks the namespace; the next `Allocate` relabels the slot).
+    HandBack,
+    /// HandedOff → Clearing: the peer granted the slot again to another owner; the bytes are zeroed (`Zeroed`) before
+    /// the slot can be allocated (INV-TR-05).
+    Reclaim,
     // Non-completion events (SEAM-09 INV-TR-04): none of them ends a lifetime.
     Cancel,
     Timeout,
@@ -54,7 +67,7 @@ pub enum Event {
 
 impl Event {
     /// Every event, for exhaustive tests.
-    pub const ALL: [Event; 18] = [
+    pub const ALL: [Event; 21] = [
         Event::Allocate,
         Event::Expose,
         Event::Release,
@@ -66,6 +79,9 @@ impl Event {
         Event::SameStreamReuse,
         Event::LastReferenceReleased,
         Event::Zeroed,
+        Event::HandOff,
+        Event::HandBack,
+        Event::Reclaim,
         Event::Cancel,
         Event::Timeout,
         Event::LeaseExpired,
@@ -166,7 +182,15 @@ impl Slot {
             (S::Completed, E::SameStreamReuse) => S::Registered,
             (S::Completed | S::Fenced, E::LastReferenceReleased) => S::Clearing,
             (S::Clearing, E::Zeroed) => S::Cleared,
-            // Outside InFlight a non-completion event has nothing to end; it changes nothing.
+            // SEAM-09 INV-TR-05: :345 ownership handoff (XO ruling 8 Nov): only an owned (never exposed, so never in
+            // flight) slot is handed off, and the hand-off itself zeroes nothing
+            (S::Owned, E::HandOff) => S::HandedOff,
+            // SEAM-09 INV-TR-05: a handed-off slot comes back unzeroed only to its own namespace; for any other owner
+            // it goes through Clearing, so Zeroed precedes the next Allocate
+            (S::HandedOff, E::HandBack) => S::Cleared,
+            (S::HandedOff, E::Reclaim) => S::Clearing,
+            // Outside InFlight a non-completion event has nothing to end; it changes nothing (a HandedOff slot stays
+            // the peer's).
             (s, e) if e.is_non_completion() => s,
             (state, event) => return Err(Refused::NotAllowed { state, event }),
         };
@@ -217,6 +241,55 @@ mod tests {
         assert!(s.apply(Event::LastReferenceReleased).is_err());
         s.apply(Event::QualifiedFence).unwrap();
         assert_eq!(s.state(), SlotState::Fenced);
+    }
+
+    // The hand-off (SEAM-09 owner's ruling, 8 November 2026): only an Owned slot is handed off; a HandedOff slot is
+    // left only by HandBack (to Cleared, the same namespace) or Reclaim (to Clearing, then Zeroed); every other event
+    // is refused or, for a non-completion event, changes nothing; and the generation never moves until the next
+    // Allocate.
+    #[test]
+    fn a_handed_off_slot_leaves_only_by_hand_back_or_reclaim() {
+        let mut s = Slot::new();
+        assert!(s.apply(Event::HandOff).is_err(), "a Cleared slot");
+        s.apply(Event::Allocate).unwrap();
+        s.apply(Event::HandOff).unwrap();
+        assert_eq!((s.state(), s.owner_gen()), (SlotState::HandedOff, 1));
+        assert!(!s.is_reusable());
+        for e in Event::ALL {
+            let mut t = s;
+            match (e, t.apply(e)) {
+                (Event::HandBack, Ok(())) => assert_eq!(t.state(), SlotState::Cleared),
+                (Event::Reclaim, Ok(())) => assert_eq!(t.state(), SlotState::Clearing),
+                (e, Ok(())) if e.is_non_completion() => assert_eq!(t, s, "{e:?} moved it"),
+                (e, r) => assert_eq!(
+                    r,
+                    Err(Refused::NotAllowed {
+                        state: SlotState::HandedOff,
+                        event: e
+                    }),
+                    "{e:?}"
+                ),
+            }
+            assert_eq!(t.owner_gen(), 1, "{e:?}");
+        }
+        // the paired positives: back to the same namespace, then allocated under the next generation; or reclaimed,
+        // zeroed and allocated
+        let mut same = s;
+        same.apply(Event::HandBack).unwrap();
+        same.apply(Event::Allocate).unwrap();
+        assert_eq!((same.state(), same.owner_gen()), (SlotState::Owned, 2));
+        let mut other = s;
+        other.apply(Event::Reclaim).unwrap();
+        assert!(other.apply(Event::Allocate).is_err(), "not before Zeroed");
+        other.apply(Event::Zeroed).unwrap();
+        other.apply(Event::Allocate).unwrap();
+        assert_eq!(other.owner_gen(), 2);
+        // a registered or in-flight slot is never handed off
+        let mut t = same;
+        t.apply(Event::Expose).unwrap();
+        assert!(t.apply(Event::HandOff).is_err(), "Registered");
+        t.apply(Event::Submit).unwrap();
+        assert!(t.apply(Event::HandOff).is_err(), "InFlight");
     }
 
     #[test]

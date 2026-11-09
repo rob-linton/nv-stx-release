@@ -349,11 +349,11 @@ fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
     assert_eq!(v["publishers"][0]["keys"], serde_json::json!([key]));
     assert_eq!(
         v["publishers"][0]["allowed_kinds"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(
         v["publishers"][0]["allowed_classes"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(v["freshness"]["sequence"], serde_json::json!(1));
     assert_eq!(v["freshness_max_age_s"], serde_json::json!(86400));
@@ -628,6 +628,9 @@ fn ct_err_13_an_unknown_trust_put_reconciles_by_its_request_id() {
 
 /// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
 mod reprovision;
+
+/// WP-D1-02 E1: console HTTP ops served by the upload routes as the console delegate, over these upload helpers.
+mod channel;
 
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
@@ -1105,10 +1108,21 @@ fn upload(
     settled(h, token, &id)
 }
 
+/// The staged trees (and anything else but a kept manifest) in `packages/staged`, sorted.
 fn staged(d: &Path) -> Vec<String> {
+    staged_entries(d, false)
+}
+
+/// The kept manifests (`<digest>.manifest.json`) in `packages/staged`, sorted.
+fn staged_manifests(d: &Path) -> Vec<String> {
+    staged_entries(d, true)
+}
+
+fn staged_entries(d: &Path, manifests: bool) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(d.join("packages/staged"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(staged_manifest::SUFFIX) == manifests)
         .collect();
     v.sort();
     v
@@ -1698,6 +1712,14 @@ fn a_signed_artifact_is_verified_and_staged_inert() {
     assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
     let tree = d.0.join("packages/staged").join(SIGNED_DIGEST);
     assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+    // the verified manifest is kept beside the tree, the bytes the digest hashes (SEAM-19 owner ruling Q1)
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{SIGNED_DIGEST}{}", staged_manifest::SUFFIX)]
+    );
+    let digest = ArtifactDigest::from_str(SIGNED_DIGEST).unwrap();
+    let kept = staged_manifest::read(&d.0.join("packages/staged"), &digest).unwrap();
+    assert_eq!(nv_stx_package::sha256(&kept), digest.0);
     assert_eq!(
         fs::read_dir(d.0.join("packages/uploads")).unwrap().count(),
         0
@@ -1905,6 +1927,10 @@ fn refused_artifacts_stage_nothing() {
     );
     assert_eq!(v["failure"]["code"], "DEP_UPLOAD_UNBOUND", "{v}");
     assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    assert!(
+        staged_manifests(&d.0).is_empty(),
+        "a refused artifact keeps no manifest"
+    );
     // ALLOW: the same signed bytes under the right reservation are staged
     let v = upload(
         &h,
@@ -1976,6 +2002,28 @@ fn a_fixture_policy_is_honoured_only_in_a_bed_build() {
     assert_eq!(staged(&d.0).len(), n, "{:?}", staged(&d.0));
 }
 
+/// Operator ruling q78: an older peer's reservation of the retired `debug-tool` kind is 501 `ERR_UNSUPPORTED` (never
+/// the malformed-message answer), opens no session and binds no idempotency key; ALLOW: the same key then reserves a
+/// `core` upload.
+#[test]
+fn a_retired_debug_tool_reservation_is_unsupported() {
+    let d = tmp("retired");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &dbg);
+    assert_eq!((s, detail(&b)), (501, "ERR_UNSUPPORTED".to_owned()), "{b}");
+    // a kind that never existed stays the malformed-message answer
+    let unknown = reservation("firmware", "0.3.0", SIGNED_DIGEST, 10);
+    assert_eq!(
+        detail(&reserve(&h, &admin, "ik_unknown_0123456789", &unknown).1),
+        "ERR_MALFORMED_MESSAGE"
+    );
+    let core = reservation("core", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &core);
+    assert_eq!(s, 201, "{b}");
+}
+
 #[test]
 fn chunks_are_bounded_checked_and_idempotent() {
     let d = tmp("chunks");
@@ -1997,12 +2045,7 @@ fn chunks_are_bounded_checked_and_idempotent() {
         detail(&reserve(&h, &admin, "ik_chunks_0123456789", &other).1),
         "ERR_IDEMPOTENCY_KEY_REUSED"
     );
-    // a debug tool needs development mode; a missing key is refused
-    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
-    assert_eq!(
-        detail(&reserve(&h, &admin, "ik_debug_0123456789", &dbg).1),
-        "MGT_DEV_MODE_REQUIRED"
-    );
+    // a missing key is refused
     let (s, _, b) = ask(&h, request("POST", UPLOADS_PATH, Some(&admin), "", &body));
     assert_eq!(
         (s, detail(&b)),
@@ -2132,11 +2175,11 @@ fn an_upload_over_a_lowered_staging_budget_is_refused() {
     let (s, b) = reserve(&h, &admin, "ik_at_0123456789abcd", &at);
     assert_eq!(s, 201, "{b}");
     assert_eq!(upload_dirs(&d.0).len(), 1);
-    // DENY: the open sessions' reserved bytes together stay within the same budget
+    // DENY: the open sessions' reserved bytes together stay within the same budget (transient: the room is held now)
     let frames = frame_count(&h);
     let more = reservation("core", "0.3.1", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_more_0123456789ab", &more);
-    assert_eq!(detail(&b), "ERR_LIMIT_EXCEEDED", "{s} {b}");
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
     assert_eq!(frame_count(&h), frames);
     assert_eq!(upload_dirs(&d.0).len(), 1);
 
@@ -2178,8 +2221,8 @@ fn a_signed_artifact_stages_under_a_lowered_staging_budget() {
 
 /// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
 /// bring the reserved bytes EXACTLY to the budget and both are created (201). DENY: a third create of one byte would
-/// take the sum past the budget and is refused `ERR_LIMIT_EXCEEDED` (400, the aggregate bound's status), journalling
-/// and creating nothing.
+/// take the sum past the budget and is refused with the transient `ERR_RESERVE_EXHAUSTED`, journalling and creating
+/// nothing.
 #[test]
 fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let d = tmp("budget-sum");
@@ -2194,16 +2237,98 @@ fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let (s, b) = reserve(&h, &admin, "ik_sum_b_0123456789a", &second);
     assert_eq!(s, 201, "the sum may reach the budget exactly: {b}");
     assert_eq!(upload_dirs(&d.0).len(), 2);
-    // DENY: one byte more over the full sum. The aggregate bound answers the registry status of ERR_LIMIT_EXCEEDED
-    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets. SEAM-17 owner ruling (nv-stx3,
-    // 8 Nov 2026): the sum refusal renders ERR_LIMIT_EXCEEDED at its registry status, 400; the single-reservation
-    // refusal stays 413
+    // DENY: one byte more over the full sum. The open sessions hold the room now, so the aggregate bound is the
+    // transient (`after_change`) ERR_RESERVE_EXHAUSTED at its registry status, never the permanent ERR_LIMIT_EXCEEDED
+    // a single over-budget reservation gets (413). SEAM-17 owner ruling (nv-stx3, 8 Nov 2026, revising the same day's
+    // 400 ERR_LIMIT_EXCEEDED): the E2 executor waits and retries on it instead of failing the device
     let frames = frame_count(&h);
     let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
-    assert_eq!((s, detail(&b)), (400, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert!(!(200..300).contains(&s) && s != 413, "{s} {b}");
     assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
     assert_eq!(upload_dirs(&d.0).len(), 2);
+}
+
+/// #1405 review MED-1 (XO): settled sessions give their `MAX_SESSIONS` slots back. ALLOW: with the bound filled by
+/// settled (failed) sessions and open ones, a new create succeeds, and only the settled sessions are forgotten. DENY:
+/// with the bound filled by open sessions only, a create is the transient ERR_RESERVE_EXHAUSTED and every open
+/// session stays.
+#[test]
+fn settled_sessions_give_their_slots_back_at_the_session_bound() {
+    let d = tmp("settled-slots");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    // two settled sessions: a verification that fails (no release envelope, step 10)
+    let unsigned = fixture("unsigned-production.nvx");
+    let mut failed = Vec::new();
+    for i in 0..2 {
+        let v = upload(
+            &h,
+            &admin,
+            &format!("ik_fail_{i:02}_0123456789"),
+            &reservation("core", &format!("0.4.{i}"), SIGNED_DIGEST, unsigned.len()),
+            &unsigned,
+        );
+        assert_eq!(v["state"], "failed", "{v}");
+        failed.push(v["upload_id"].as_str().unwrap().to_owned());
+    }
+    // fill the rest of the bound with open sessions
+    let mut open = Vec::new();
+    for i in 0..(super::MAX_SESSIONS - 2) {
+        let (s, b) = reserve(
+            &h,
+            &admin,
+            &format!("ik_open_{i:02}_0123456789"),
+            &reservation("core", &format!("0.5.{i}"), SIGNED_DIGEST, 16),
+        );
+        assert_eq!(s, 201, "{b}");
+        open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    }
+    // ALLOW: the bound is full, but two of its sessions are settled: the create succeeds
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_after_settled_0123",
+        &reservation("core", "0.6.0", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "a settled session's slot comes back: {b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    for id in &failed {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            404,
+            "the settled session {id} is forgotten"
+        );
+    }
+    for id in &open {
+        assert_eq!(get(&h, &admin, id).0, 200, "the open session {id} stays");
+    }
+    // DENY: now 31 open sessions and one free slot; fill it, then the bound holds only open sessions
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_last_slot_01234567",
+        &reservation("core", "0.6.1", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "{b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    let frames = frame_count(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_over_open_01234567",
+        &reservation("core", "0.6.2", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    for id in &open {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            200,
+            "an open session is never forgotten: {id}"
+        );
+    }
 }
 
 /// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
@@ -2721,12 +2846,23 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
             let tree = d.0.join("packages/staged").join(digest.to_string());
             fs::create_dir_all(tree.join("bin")).unwrap();
             fs::write(tree.join("bin/tool"), b"tool").unwrap();
+            fs::write(
+                staged_manifest::path(&d.0.join("packages/staged"), &digest),
+                b"{}",
+            )
+            .unwrap();
         }
+        fs::write(d.0.join("packages/staged/stray.json"), b"{}").unwrap();
     }
     let h = host(&d.0, card_facts());
     let p = h.packages.as_ref().unwrap();
     // DENY: the unrecorded tree is gone, and neither it nor the treeless record is served
     assert_eq!(staged(&d.0), vec![recorded.to_string()]);
+    // a kept manifest lives and dies with its tree's record; a stray file goes too
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{recorded}{}", staged_manifest::SUFFIX)]
+    );
     assert!(matches!(
         p.staged_record(&unrecorded),
         Err(StagedRefusal::NotServed)

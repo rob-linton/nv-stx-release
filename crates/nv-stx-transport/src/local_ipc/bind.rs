@@ -43,6 +43,9 @@ impl core::fmt::Debug for PayloadChannelBind {
     }
 }
 
+// SEAM-18 INV-TEL-07: the single-use bind token has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for PayloadChannelBind {}
+
 /// Why a bind frame was refused, in the order [`PayloadChannelBind::decode`] checks. The connection is then closed
 /// before any window is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

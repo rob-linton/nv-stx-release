@@ -16,13 +16,18 @@
 //!   `/usr/lib/nv-stx/core/bin/<name>` for an entrypoint `<name>`, mode exactly 0555, and its SHA-256 equals that
 //!   entrypoint's verified file; each entrypoint appears exactly once;
 //! - every other regular file is 0444 and is not code (no ELF image, no `#!` script), so nothing loadable bypasses the
-//!   identity rule; files lie only under `/usr/lib/nv-stx/core/`, directly in `/usr/lib/systemd/system/`, or at the
-//!   core's preset; directories are 0755 and only those paths or their parents; the one symlink is
+//!   identity rule; files lie only under `/usr/lib/nv-stx/core/`, directly in `/usr/lib/systemd/system/` as a
+//!   `.service`, `.path` or `.slice` unit (the suffixes the producer emits; no timer, socket or other unit type), or
+//!   at the core's preset; directories are 0755 and only those paths or their parents; the one symlink is
 //!   `/usr/bin/nv-stxctl` to the core's `nv-stxctl`;
 //! - every entry is owned by root (uid and gid 0, names `root`), has a canonical path, and appears once;
 //!   `data.tar` holds nothing but directories, regular files and symlinks.
 //!
-//! The result is [`CheckedCoreDeb`], which only this function constructs. An installer takes the bytes to install from
+//! The root core updater has no [`Verified`]: the agent is the only verifier. [`check_core_deb_pinned`] binds the
+//! updater to the agent's verdict by digest instead: the artifact digest is SHA-256 of the manifest bytes, so the
+//! manifest the updater reads must hash to the digest the agent verified, and then the same check runs on it.
+//!
+//! The result is [`CheckedCoreDeb`], which only these functions construct. An installer takes the bytes to install from
 //! it, so there is no path from a `.deb` to `dpkg` that skips the check, and no flag or [`AdmissionMode`] changes it:
 //! a development-mode verification is checked exactly as a production one.
 //!
@@ -33,10 +38,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::digest::{hex, sha256};
+use crate::digest::{ArtifactDigest, artifact_digest, hex, sha256};
 use crate::error::{DepCode, Rejection};
-use crate::manifest::ArtifactKind;
-use crate::verify::Verified;
+use crate::json::{jcs, parse_strict};
+use crate::manifest::{ArtifactKind, ArtifactManifest, FileEntry};
+use crate::verify::{MAX_MANIFEST_BYTES, Verified};
 
 /// Where the core package installs its executables (SEAM-19 §3.9; `tools/xtask` `package_core::BIN_DIR`).
 pub const CORE_BIN_DIR: &str = "/usr/lib/nv-stx/core/bin";
@@ -88,6 +94,14 @@ const CONTROL_FIELDS: [&str; 8] = [
     "Description",
 ];
 
+/// The unit types the core installs (`package_core`'s `is_unit`); a timer is forbidden (INV-DEP-49).
+const UNIT_SUFFIXES: [&str; 3] = [".service", ".path", ".slice"];
+
+/// `n` is `<stem><suffix>` with a non-empty stem.
+fn unit_named(n: &str, suffix: &str) -> bool {
+    n.strip_suffix(suffix).is_some_and(|stem| !stem.is_empty())
+}
+
 fn dir_allowed(path: &str) -> bool {
     PARENT_DIRS.contains(&path) || path.starts_with(CORE_ROOT)
 }
@@ -97,12 +111,12 @@ fn file_allowed(path: &str) -> bool {
         || path == PRESET_PATH
         || path
             .strip_prefix(UNIT_DIR)
-            .is_some_and(|n| !n.is_empty() && !n.contains('/'))
+            .is_some_and(|n| !n.contains('/') && UNIT_SUFFIXES.iter().any(|x| unit_named(n, x)))
 }
 
 /// `./control` (§3.16): one `Field: value` per line, exactly [`CONTROL_FIELDS`], `Package: nv-stx-core`, the
 /// manifest's version and the Debian architecture of its target triple.
-fn check_control(text: &[u8], m: &crate::ArtifactManifest) -> Result<(), Rejection> {
+fn check_control(text: &[u8], m: &ArtifactManifest) -> Result<(), Rejection> {
     let bad = |d: String| {
         Rejection::new(
             DepCode::SourceArtifactRejected,
@@ -189,7 +203,84 @@ fn mismatch(detail: impl Into<String>) -> Rejection {
 /// Checks `deb` against the verified core artifact `v` (see the module doc). Takes the bytes it returns, so the
 /// caller installs exactly what was checked.
 pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Rejection> {
-    let m = &v.manifest;
+    check_against(&v.manifest, v.artifact_digest_text(), deb)
+}
+
+/// [`check_core_deb`] for the root core updater, in one call: [`PinnedCoreManifest::open`] then
+/// [`PinnedCoreManifest::check`].
+///
+/// # Errors
+/// Every refusal of either.
+pub fn check_core_deb_pinned(
+    manifest: &[u8],
+    pinned: &ArtifactDigest,
+    deb: Vec<u8>,
+) -> Result<CheckedCoreDeb, Rejection> {
+    PinnedCoreManifest::open(manifest, pinned)?.check(deb)
+}
+
+/// A core artifact's manifest as the root core updater holds it: the exact bytes the agent verified, bound to the
+/// artifact digest it verified them under. The updater has no [`Verified`] (the agent is the only verifier); the
+/// artifact digest is SHA-256 of the manifest bytes (SEAM-19 §3.14), so bytes that hash to the pinned digest are the
+/// verified manifest. No signature or trust decision is made here.
+#[derive(Debug)]
+pub struct PinnedCoreManifest {
+    manifest: ArtifactManifest,
+    digest: String,
+}
+
+impl PinnedCoreManifest {
+    /// Binds `manifest` to `pinned` and parses it under the manifest's own step-3 rules (strict I-JSON,
+    /// JCS-canonical, the schema and its references).
+    ///
+    /// # Errors
+    /// `DEP_ARTIFACT_DIGEST_MISMATCH` when the bytes are not the pinned manifest; `DEP_ARTIFACT_LAYOUT_INVALID` or
+    /// `DEP_MANIFEST_UNKNOWN_REQUIRED` when they do not parse as one.
+    pub fn open(manifest: &[u8], pinned: &ArtifactDigest) -> Result<Self, Rejection> {
+        if u64::try_from(manifest.len()).map_or(true, |n| n > MAX_MANIFEST_BYTES) {
+            return Err(layout("the manifest is larger than the container allows"));
+        }
+        if artifact_digest(manifest) != *pinned {
+            return Err(mismatch(
+                "the manifest bytes are not the artifact the agent verified",
+            ));
+        }
+        let v = parse_strict(manifest, false)
+            .map_err(|e| layout(format!("manifest is not I-JSON: {e}")))?;
+        if jcs(&v).map_err(layout)? != manifest {
+            return Err(layout("manifest bytes are not JCS-canonical"));
+        }
+        let m: ArtifactManifest = serde_json::from_value(v)
+            .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e.to_string()))?;
+        m.validate_schema()
+            .and_then(|()| m.validate_references())
+            .map_err(|e| Rejection::new(DepCode::ManifestUnknownRequired, e))?;
+        Ok(Self {
+            manifest: m,
+            digest: pinned.to_string(),
+        })
+    }
+
+    /// The core `.deb`'s path in the artifact (`payload/<deb>`) and its verified size, so the updater reads exactly
+    /// that file and at most that many bytes.
+    ///
+    /// # Errors
+    /// As [`check_core_deb`] for a non-core artifact or one without exactly one `payload/*.deb`.
+    pub fn payload(&self) -> Result<(&str, u64), Rejection> {
+        core_payload(&self.manifest).map(|f| (f.path.as_str(), f.size))
+    }
+
+    /// Checks `deb` exactly as [`check_core_deb`] does against a [`Verified`] of this manifest.
+    ///
+    /// # Errors
+    /// Every refusal of [`check_core_deb`].
+    pub fn check(&self, deb: Vec<u8>) -> Result<CheckedCoreDeb, Rejection> {
+        check_against(&self.manifest, self.digest.clone(), deb)
+    }
+}
+
+/// The core artifact's one `payload/*.deb` file entry.
+fn core_payload(m: &ArtifactManifest) -> Result<&FileEntry, Rejection> {
     if m.artifact_kind != ArtifactKind::Core {
         return Err(layout("not a core artifact: no core .deb to install"));
     }
@@ -204,6 +295,15 @@ pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Reje
             payloads.len()
         )));
     };
+    Ok(payload)
+}
+
+fn check_against(
+    m: &ArtifactManifest,
+    artifact_digest: String,
+    deb: Vec<u8>,
+) -> Result<CheckedCoreDeb, Rejection> {
+    let payload = core_payload(m)?;
     if deb.len() > MAX_CORE_DEB_BYTES {
         return Err(layout(format!(
             "{}: {} bytes, more than {MAX_CORE_DEB_BYTES}",
@@ -374,7 +474,7 @@ pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Reje
     Ok(CheckedCoreDeb {
         deb,
         file_name,
-        artifact_digest: v.artifact_digest_text(),
+        artifact_digest,
     })
 }
 

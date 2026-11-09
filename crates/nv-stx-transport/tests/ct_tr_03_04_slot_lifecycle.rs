@@ -22,6 +22,7 @@ fn slot_in(target: SlotState) -> Slot {
         S::Completed => &[E::Allocate, E::Expose, E::Submit, E::AllCompletionsObserved],
         S::Fenced => &[E::Allocate, E::Expose, E::Submit, E::FenceConfirmed],
         S::Clearing => &[E::Allocate, E::Release],
+        S::HandedOff => &[E::Allocate, E::HandOff],
     };
     let mut s = Slot::new();
     for e in path {
@@ -76,9 +77,12 @@ fn ct_tr_03_no_path_from_inflight_or_quarantined_to_cleared_without_completed_or
             q.push_back((next, tainted_next));
         }
     }
-    // Non-vacuity: all eight states are reachable, and a lifetime does end through Completed/Fenced to Clearing.
+    // Non-vacuity: all nine states (the eight of §3.5 and HandedOff) are reachable, and a lifetime does end through
+    // Completed/Fenced to Clearing.
     let states: HashSet<SlotState> = seen.iter().map(|(s, _)| *s).collect();
-    assert_eq!(states.len(), 8, "{states:?}");
+    assert_eq!(states.len(), 9, "{states:?}");
+    // A HandedOff slot is never reached inside a DMA lifetime (only an Owned slot is handed off).
+    assert!(!seen.contains(&(SlotState::HandedOff, true)));
     assert!(
         reached_clearing_after_lifetime && edges > 20,
         "edges={edges}"

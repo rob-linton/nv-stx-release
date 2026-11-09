@@ -22,7 +22,10 @@
 //!
 //! Audit (WP-D0-11): a login and a logout write J1 `mgt.session.created`/`revoked` before the answer
 //! ([`super::session_audit`]); a refused login (`AUZ_LOGIN_FAILED`, the throttle's `AUZ_RATE_LIMITED`) is folded per
-//! source and written after the answer ([`ClaimHost::login_refused`]).
+//! source and written after the answer ([`ClaimHost::login_refused`]). A verified session asking for the development
+//! enable or disable (routes of `agent.admin.local` only), by any method (POST, PATCH, PUT, DELETE, GET, ...), gets the
+//! concealed 404 after its `dev.mode.refused` record, action 5 or 6 by path, actor the principal (WP-D1-04 task 6); an
+//! unauthenticated one gets the 401 and no record.
 //!
 //! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; the
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
@@ -196,6 +199,25 @@ pub(crate) struct Head {
     pub(crate) declared: usize,
     /// Body bytes read with the head.
     prefix: Vec<u8>,
+}
+
+impl Head {
+    /// The head of a console channel request the card dispatches to a node route (WP-D1-02 E1; SEAM-23 §3.12 step
+    /// 10): its body follows in full from the request's reader, `declared` bytes.
+    pub(crate) fn for_channel(
+        method: &str,
+        target: String,
+        headers: Headers,
+        declared: usize,
+    ) -> Self {
+        Self {
+            method: method.to_owned(),
+            target,
+            headers,
+            declared,
+            prefix: Vec::new(),
+        }
+    }
 }
 
 /// What a route answered.
@@ -474,6 +496,13 @@ async fn route<S: AsyncRead + Unpin>(
         .target
         .split_once('?')
         .map_or(rq.target.as_str(), |(p, _)| p);
+    // WP-D1-04 task 6: the development enable and disable are agent.admin.local's only; asked for here by a verified
+    // session, by any method, they get the same concealed not_found, after their dev.mode.refused record (actor the
+    // principal)
+    if let Some(action) = super::admin::development_action(path) {
+        refuse_development(host, &session, action).await;
+        return concealed();
+    }
     let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
@@ -513,6 +542,8 @@ async fn route<S: AsyncRead + Unpin>(
         }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
+        // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
+        "search.query" => super::search::search(&rq.body, &session, host).await,
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),
@@ -525,11 +556,44 @@ async fn route<S: AsyncRead + Unpin>(
     }
 }
 
+/// Writes the `dev.mode.refused` record of `session` asking for development route `action` on this listener, before
+/// the answer. A host without the state machine has no mode to stamp and writes nothing (logged); a record that is
+/// not written is logged by [`crate::devmode::DevMode::refuse_session`]. Neither changes the answer.
+async fn refuse_development(host: &Arc<ClaimHost>, session: &VerifiedSession, action: u32) {
+    let Some(dev) = host.devmode.clone() else {
+        tracing::warn!(
+            f.action = action,
+            "agent.mgmt: a development route was refused without a development state machine; no record"
+        );
+        return;
+    };
+    let (principal, sid) = (
+        *session.principal_id.as_bytes(),
+        *session.session_id.as_bytes(),
+    );
+    let _ = tokio::task::spawn_blocking(move || dev.refuse_session(principal, sid, action)).await;
+}
+
 /// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every
 /// role-owned feature is `feature_not_installed`; without a packages store the routes that need it
-/// (`discovery::row_dependency`) make their features `dependency_unavailable`.
+/// (`discovery::row_dependency`) make their features `dependency_unavailable`. A hosted CP-023 installs
+/// `product_admin`, and while the supervisor has no session up the role is also unavailable, so its features are
+/// `provider_unavailable` rather than not installed (SEAM-17 §3.8; the state the services list reports).
 pub(crate) fn host_facts(host: &ClaimHost) -> discovery::HostFacts {
+    use super::providers::ProviderState;
     let mut facts = discovery::HostFacts::default();
+    let role = discovery::ProviderRole::ProductAdmin;
+    match host.provider.get() {
+        ProviderState::NotInstalled => {}
+        ProviderState::Running => {
+            facts.installed_roles.insert(role);
+        }
+        // SEAM-17 INV-MGT-06: a hosted provider that is down is reported unavailable, never as absent or served
+        ProviderState::Unavailable => {
+            facts.installed_roles.insert(role);
+            facts.unavailable_roles.insert(role);
+        }
+    }
     if host.packages.is_none() {
         facts
             .unavailable_dependencies

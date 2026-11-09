@@ -75,6 +75,8 @@ message Hello {
   uint64 trust_bundle_generation = 19;        // SEAM-02 TrustBundleGeneration, never 0
   repeated bytes service_cert_chain = 20;     // DER certificates; Unix-domain sessions only, at most 8 KiB in all
   bytes cap_key_share = 21;                   // Unix-domain sessions only, 1-256 bytes (SEAM-14 §3.15.1)
+  uint32 max_early_windows = 22;              // D36 (c), feature bit 20: the most windows a single-shot PutObject may
+                                              // post before Accepted; a Storage acceptor's HELLO only, <= 16; 0 = none
 }
 
 // HELLO_ACK, sent by the acceptor (§3.6): the acceptor's own HELLO fields and the session's capability key ID.

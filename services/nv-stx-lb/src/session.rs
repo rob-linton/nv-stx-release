@@ -26,7 +26,7 @@ use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -358,36 +358,93 @@ impl From<Zeroizing<Vec<u8>>> for Outgoing {
     }
 }
 
-/// What the reader thread passes to the session.
+/// What one receive from storage yields.
 enum Rx {
     /// One packet, exactly as received (wiped when dropped).
     Packet(Zeroizing<Vec<u8>>),
-    /// `ECONNRESET`: the reader goes on reading the frames still buffered.
+    /// `ECONNRESET`: the next receives still return the frames storage sent before it closed.
     Reset,
     /// A packet larger than the current buffer (its full length); the kernel consumed it.
     Truncated(usize),
     /// EOF.
     Closed,
-    /// Any other receive error; the reader has stopped.
+    /// Any other receive error; every later receive is `Failed` too.
     Failed,
 }
 
-/// The connected socket and its reader thread (plan P5-3c-2 "Async integration", option (ii)): the helper's socket is
-/// blocking, and tokio 1.53's `AsyncFd` registration is `unsafe` (this crate is `forbid(unsafe_code)`), so one thread
-/// per session does the blocking `recv` and hands each packet to the runtime over a bounded channel; no runtime thread
-/// ever blocks in `recv`. A send is tried first without blocking, on the session's own task; only when the socket is
-/// full does it move to tokio's blocking pool, one `SO_SNDTIMEO` slice at a time, while storage makes progress.
+/// The helper's socket as registered with the runtime's reactor. It holds its own clone of the socket, so the
+/// descriptor it was registered with stays open, and the same, for as long as the registration lives (the condition
+/// tokio's `AsyncFd::register` states).
+struct SockFd(Arc<SeqpacketSocket>);
+
+impl std::os::fd::AsRawFd for SockFd {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsFd as _;
+        self.0.as_fd().as_raw_fd()
+    }
+}
+
+/// The connected socket, read on the session's own task (lever 2 of the x86 64 KiB GET c1 attribution, XO 8 November
+/// 2026). The socket stays blocking; a receive is a non-blocking peek and receive (`MSG_DONTWAIT`) once the reactor
+/// reports it readable, so no runtime thread blocks in `recv` and no thread hands packets over (the earlier reader
+/// thread cost one cross-thread wake-up per packet, about 97 µs on average with C6 on). A send is tried first without
+/// blocking; only when the socket is full does it move to tokio's blocking pool, one `SO_SNDTIMEO` slice at a time,
+/// and while it waits it goes on receiving storage's packets into [`held`](Self::held), so storage's progress counts.
 struct Sock {
     sock: Arc<SeqpacketSocket>,
-    rx: tokio::sync::mpsc::Receiver<Rx>,
-    /// The receive buffer the reader uses: one byte over a full frame at the session's current limits.
-    want: Arc<AtomicUsize>,
-    /// Storage's progress as the lb sees it: the packets the reader has received from it.
-    progress: Arc<AtomicU64>,
+    /// The socket's readiness (read interest only).
+    fd: tokio::io::unix::AsyncFd<SockFd>,
+    /// Packets a waiting send received for the session, delivered first (at most [`RX_QUEUE`]).
+    held: std::sync::Mutex<std::collections::VecDeque<Rx>>,
+    /// Set once a receive gave `Closed` or `Failed`: no receive is tried after it.
+    done: AtomicBool,
+    /// The receive buffer: one byte over a full frame at the session's current limits.
+    want: AtomicUsize,
+    /// Storage's progress as the lb sees it: the packets received from it.
+    progress: AtomicU64,
     /// How long a send to a full socket waits with no [`progress`](Self::progress) before it fails ([`SEND_IDLE`]).
     send_idle: Duration,
     /// The received frames' buffers, reused ([`RecvPool`]).
     pool: Arc<RecvPool>,
+    /// The clock [`poll_until`](Self::poll_until) counts from.
+    epoch: Instant,
+    /// Until when (ns after [`epoch`](Self::epoch)) a receive may spin instead of parking: [`poll_window`] after a
+    /// Dispatch's REQUEST, until storage's first packet back closes it (0: closed).
+    ///
+    /// [`poll_window`]: Self::poll_window
+    poll_until: AtomicU64,
+    /// How long the window stays open with no answer ([`POLL_WINDOW`]; a test sets its own).
+    poll_window: Duration,
+    /// Whether this session counts in [`waiting`](Self::waiting): a Dispatch sent, no packet received since.
+    awaiting: AtomicBool,
+    /// The sessions of this process waiting on storage's answer ([`WAITING`]; a test gives its own).
+    waiting: Arc<AtomicUsize>,
+}
+
+/// How long after a Dispatch's REQUEST a receive may spin on the socket instead of parking its worker (x86 64 KiB GET
+/// c1 attribution, XO 8 November 2026): storage's first answer to a `Dispatch` comes about 300 µs after it (p50), and
+/// a worker parked that long sleeps its core into C6, whose wake-up cost about 88 µs of every GET. Bounded: storage's
+/// first packet back closes the window (the session task then yields to the request it woke), and with no answer
+/// the receive parks as before once the window has passed.
+const POLL_WINDOW: Duration = Duration::from_micros(500);
+
+/// A receive spins only while at most this many sessions of the process wait on storage. Spinning pays only when the
+/// lb is mostly idle (its cores would sleep into C6); under concurrency the cores stay awake anyway, and a spinning
+/// worker would take CPU from the other requests (option (b)'s A/B: 64 KiB c32 lost 11 % to a poll at any load).
+const POLL_MAX_WAITING: usize = 2;
+
+/// The process's sessions waiting on storage's answer ([`Sock::waiting`]).
+static WAITING: std::sync::LazyLock<Arc<AtomicUsize>> =
+    std::sync::LazyLock::new(|| Arc::new(AtomicUsize::new(0)));
+
+/// One non-blocking receive attempt.
+enum Take {
+    /// An event for the session.
+    Got(Rx),
+    /// Nothing queued: wait for the reactor.
+    Empty,
+    /// Interrupted: try again.
+    Retry,
 }
 
 /// The buffers the reader receives frames into, reused across frames (D36 GET CPU, XO 7 November 2026): a 64 MiB GET
@@ -400,8 +457,8 @@ pub(crate) struct RecvPool {
     free: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
-/// Buffers a pool keeps (the rest are freed). A pool only grows to the frames in flight at once (the reader's queue of
-/// [`RX_QUEUE`], the frames streams hold, one being received), so a session keeps at most this many of its largest
+/// Buffers a pool keeps (the rest are freed). A pool only grows to the frames in flight at once (what a waiting send
+/// holds, at most [`RX_QUEUE`], the frames streams hold, one being received), so a session keeps at most this many of its largest
 /// frames: about 2 MiB at 61.5 KiB windows, about 13 MiB at 416 KiB ones.
 const POOL_MAX: usize = 32;
 /// The least capacity a new pooled buffer gets: a full default frame (a 64 KiB body and its header).
@@ -485,7 +542,7 @@ fn clear_for_reuse(b: &mut [u8]) {
     std::hint::black_box(&*b);
 }
 
-/// The reader's receive timeout: how often a blocked `recv` re-checks whether the session is still listening.
+/// The drain's receive timeout after the session is dropped: one second with nothing from storage ends it.
 const READ_SLICE: Duration = Duration::from_secs(1);
 /// One blocking send attempt on a full socket: no pool thread blocks longer than this at a time.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -493,35 +550,43 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// send bound tore sessions down during storage's record syncs, 104 `why="send"` losses in one b1 run). SEAM-08 §3.18
 /// gives an exec stream 60 s idle.
 const SEND_IDLE: Duration = Duration::from_secs(60);
-/// Packets queued between the reader and the session.
+/// Packets a send waiting on a full socket receives and holds for the session.
 const RX_QUEUE: usize = 16;
 
 impl Sock {
+    /// Registers the socket with the current runtime's reactor; outside a runtime it is an error, never a panic.
     fn new(s: SeqpacketSocket, buf_len: usize) -> std::io::Result<Sock> {
         use rustix::net::sockopt::{Timeout, set_socket_timeout};
+        // the drain after drop reads blocking, one slice at a time; the session's own receives never block
         set_socket_timeout(&s, Timeout::Recv, Some(READ_SLICE))?;
         set_socket_timeout(&s, Timeout::Send, Some(SEND_TIMEOUT))?;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(std::io::Error::other(
+                "the storage session needs a tokio runtime",
+            ));
+        }
         let sock = Arc::new(s);
-        let want = Arc::new(AtomicUsize::new(buf_len));
-        let progress = Arc::new(AtomicU64::new(0));
-        let (tx, rx) = tokio::sync::mpsc::channel(RX_QUEUE);
-        let pool = Arc::new(RecvPool::new());
-        let (s2, w2, p2, pool2) = (
-            Arc::clone(&sock),
-            Arc::clone(&want),
-            Arc::clone(&progress),
-            Arc::clone(&pool),
-        );
-        std::thread::Builder::new()
-            .name("lb-storage-rx".into())
-            .spawn(move || reader(&s2, &w2, &p2, &pool2, &tx))?;
+        // tokio 1.53 deprecates the safe constructor for lacking I/O safety; its condition (the descriptor stays open
+        // and the same while registered) holds by construction: `SockFd` owns a clone of the socket
+        #[allow(deprecated)]
+        let fd = tokio::io::unix::AsyncFd::with_interest(
+            SockFd(Arc::clone(&sock)),
+            tokio::io::Interest::READABLE,
+        )?;
         Ok(Sock {
             sock,
-            rx,
-            want,
-            progress,
+            fd,
+            held: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(RX_QUEUE)),
+            done: AtomicBool::new(false),
+            want: AtomicUsize::new(buf_len),
+            progress: AtomicU64::new(0),
             send_idle: SEND_IDLE,
-            pool,
+            pool: Arc::new(RecvPool::new()),
+            epoch: Instant::now(),
+            poll_until: AtomicU64::new(0),
+            poll_window: POLL_WINDOW,
+            awaiting: AtomicBool::new(false),
+            waiting: Arc::clone(&WAITING),
         })
     }
 
@@ -529,19 +594,159 @@ impl Sock {
         &self.sock
     }
 
-    /// The reader takes a new size at its next receive, so a receive already blocked keeps the old buffer. An exec
-    /// session agrees up to 1 MiB (SEAM-08 §3.3), and `establish_as` sizes the reader for it once Ready; storage sends
-    /// the lb nothing over 64 KiB anyway (the machine refuses it), so the first frame never needs the larger buffer.
+    /// The next receive takes the new size. An exec session agrees up to 1 MiB (SEAM-08 §3.3), and `establish_as`
+    /// sizes the buffer for it once Ready; storage sends the lb nothing over 64 KiB anyway (the machine refuses it), so
+    /// the first frame never needs the larger buffer.
     fn set_buf_len(&self, n: usize) {
         self.want.store(n, Ordering::Relaxed);
     }
 
-    /// The next event; a reader that is gone is `Failed`. Cancel-safe (an mpsc receive).
+    /// The next event: what a waiting send held first, then the socket; after `Closed` or `Failed`, `Failed`.
+    /// While the poll window of a Dispatch is open (until storage's first packet back, at most
+    /// [`poll_window`](Self::poll_window)) and at most [`POLL_MAX_WAITING`] sessions of the process wait on storage, it
+    /// first spins on the socket ([`spin`](Self::spin)) instead of parking its worker; else, and once the window has
+    /// passed with nothing, it waits for readiness. Cancel-safe: the only await is the readiness wait, and a packet
+    /// received is returned with no await after it, so a dropped `recv` has consumed nothing.
     async fn recv(&mut self) -> Rx {
-        self.rx.recv().await.unwrap_or(Rx::Failed)
+        if let Some(ev) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
+            return ev;
+        }
+        loop {
+            if self.done.load(Ordering::Relaxed) {
+                return Rx::Failed;
+            }
+            if self.may_spin() {
+                if let Some(ev) = self.spin() {
+                    return ev;
+                }
+                // the window passed with nothing, or more sessions now wait: wait for readiness, as before
+                continue;
+            }
+            let Ok(mut ready) = self.fd.readable().await else {
+                self.done.store(true, Ordering::Relaxed);
+                return Rx::Failed;
+            };
+            match self.try_take() {
+                Take::Got(ev) => return ev,
+                // readiness is cleared only on a receive that found nothing, so no wake-up is lost
+                Take::Empty => ready.clear_ready(),
+                Take::Retry => {}
+            }
+        }
     }
 
-    /// How many packets the reader has received from storage so far (fed or still queued).
+    /// One receive without blocking: the packet's own length first (`MSG_PEEK | MSG_TRUNC` consumes nothing), so it is
+    /// received into a buffer that takes it, and that buffer is handed over whole: no copy of the frame, and none kept
+    /// here (a HELLO_ACK carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound it
+    /// is refused as truncated; 0 (EOF) is Closed. A reset does not end receiving, so the frames storage sent before it
+    /// closed still arrive after the `Reset` (storage lane, #576).
+    fn try_take(&self) -> Take {
+        let bound = self.want.load(Ordering::Relaxed).max(1);
+        let got = peek_len(&self.sock)
+            .and_then(|full| recv_frame(&self.sock, &self.pool, full.clamp(1, bound), bound));
+        let ev = match got {
+            Ok(p) => {
+                // storage is alive and sending: a blocked send keeps waiting (Sock::send)
+                self.progress.fetch_add(1, Ordering::Release);
+                Rx::Packet(p)
+            }
+            Err(SeqpacketError::Io(e)) => match e.kind() {
+                std::io::ErrorKind::Interrupted => return Take::Retry,
+                std::io::ErrorKind::WouldBlock => return Take::Empty,
+                std::io::ErrorKind::ConnectionReset => Rx::Reset,
+                _ => Rx::Failed,
+            },
+            // SEAM-08 INV-RPC-28: a frame over the bound is refused, never cut short
+            Err(SeqpacketError::Truncated { len }) => Rx::Truncated(len),
+            Err(SeqpacketError::Closed) => Rx::Closed,
+        };
+        if matches!(ev, Rx::Closed | Rx::Failed) {
+            self.done.store(true, Ordering::Relaxed);
+        }
+        // storage answered (or the session ended): this session no longer waits
+        self.settle();
+        Take::Got(ev)
+    }
+
+    /// Spins on the socket (`try_take`, then `spin_loop`) while [`may_spin`](Self::may_spin) holds, until a packet
+    /// comes; `None` when it stops holding with nothing (the window passed, or more sessions now wait). It never
+    /// yields, so no other worker is woken: the worker's core only stays out of C6.
+    fn spin(&self) -> Option<Rx> {
+        loop {
+            match self.try_take() {
+                Take::Got(ev) => return Some(ev),
+                Take::Retry => {}
+                Take::Empty if self.may_spin() => std::hint::spin_loop(),
+                Take::Empty => return None,
+            }
+        }
+    }
+
+    /// Whether a receive may spin now: the poll window is open and at most [`POLL_MAX_WAITING`] sessions of the
+    /// process wait on storage (checked on every try, so a spin stops as soon as the lb gets busy).
+    fn may_spin(&self) -> bool {
+        self.polling() && self.waiting.load(Ordering::Relaxed) <= POLL_MAX_WAITING
+    }
+
+    /// Storage's packet came (or the session ends): the poll window closes, so the session task goes back to the
+    /// runtime and the request it woke runs, and the session leaves [`waiting`](Self::waiting).
+    fn settle(&self) {
+        self.poll_until.store(0, Ordering::Relaxed);
+        if self.awaiting.swap(false, Ordering::Relaxed) {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// While a send waits on a full socket: receives what storage has sent into [`held`](Self::held), up to
+    /// [`RX_QUEUE`], so storage (which may itself be waiting to send to the lb) goes on and its progress counts.
+    fn hold_ready(&self, ready: &mut tokio::io::unix::AsyncFdReadyGuard<'_, SockFd>) {
+        while self.can_hold() {
+            match self.try_take() {
+                Take::Got(ev) => {
+                    if let Ok(mut h) = self.held.lock() {
+                        h.push_back(ev);
+                    }
+                }
+                Take::Empty => {
+                    ready.clear_ready();
+                    return;
+                }
+                Take::Retry => {}
+            }
+        }
+    }
+
+    /// Whether the poll window is open: storage has sent nothing since a Dispatch at most
+    /// [`poll_window`](Self::poll_window) ago.
+    fn polling(&self) -> bool {
+        self.since_epoch() < self.poll_until.load(Ordering::Relaxed)
+    }
+
+    /// After a Dispatch's REQUEST: opens the poll window, and the session waits on storage's answer until a packet
+    /// comes.
+    fn arm_poll(&self) {
+        let until = self.since_epoch().saturating_add(nanos(self.poll_window));
+        self.poll_until.store(until, Ordering::Relaxed);
+        if !self.awaiting.swap(true, Ordering::Relaxed) {
+            self.waiting.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn since_epoch(&self) -> u64 {
+        nanos(self.epoch.elapsed())
+    }
+
+    /// Whether a waiting send may receive another packet for the session.
+    fn can_hold(&self) -> bool {
+        !self.done.load(Ordering::Relaxed)
+            && self
+                .held
+                .lock()
+                .map(|h| h.len() < RX_QUEUE)
+                .unwrap_or(false)
+    }
+
+    /// How many packets have been received from storage so far (fed or still held).
     fn progress(&self) -> u64 {
         self.progress.load(Ordering::Acquire)
     }
@@ -563,13 +768,23 @@ impl Sock {
         let mut idle_since = Instant::now();
         loop {
             let (s, p) = (Arc::clone(&self.sock), Arc::clone(&packet));
-            let sent = tokio::task::spawn_blocking(move || s.send(p.as_slice()))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(SeqpacketError::Io(std::io::Error::other(
-                        "the send task did not finish",
-                    )))
-                });
+            let mut job = tokio::task::spawn_blocking(move || s.send(p.as_slice()));
+            // while the slice runs, receive what storage sends (into `held`), so a storage that waits to send to the
+            // lb before it reads goes on, and its packets count as progress
+            let sent = loop {
+                tokio::select! {
+                    r = &mut job => break r,
+                    ready = self.fd.readable(), if self.can_hold() => match ready {
+                        Ok(mut ready) => self.hold_ready(&mut ready),
+                        Err(_) => break (&mut job).await,
+                    },
+                }
+            };
+            let sent = sent.unwrap_or_else(|_| {
+                Err(SeqpacketError::Io(std::io::Error::other(
+                    "the send task did not finish",
+                )))
+            });
             match sent {
                 // the slice ran out with the socket still full
                 Err(SeqpacketError::Io(e))
@@ -592,53 +807,49 @@ impl Sock {
     }
 }
 
-/// The reader thread: blocking `recv`s, each packet into a pooled buffer or one of exactly its length ([`RecvPool`]),
-/// handed to the session as it is. A reset does not stop it, so the frames storage sent before it closed still arrive after the
-/// `Reset` (storage lane, #576). Once the session has closed its end of the channel, the reader discards what is still
-/// queued (bounded), so storage reads the lb's last frame rather than a reset, then stops.
-fn reader(
-    sock: &SeqpacketSocket,
-    want: &AtomicUsize,
-    progress: &AtomicU64,
-    pool: &RecvPool,
-    tx: &tokio::sync::mpsc::Sender<Rx>,
-) {
-    let mut discarded = 0usize;
-    loop {
-        let bound = want.load(Ordering::Relaxed).max(1);
-        // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer that
-        // takes it, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
-        // carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound it is refused as
-        // truncated; 0 (EOF) is Closed.
-        let got =
-            peek_len(sock).and_then(|full| recv_frame(sock, pool, full.clamp(1, bound), bound));
-        let ev = match got {
-            Ok(p) => {
-                // storage is alive and sending: a blocked send keeps waiting (Sock::send)
-                progress.fetch_add(1, Ordering::Release);
-                Rx::Packet(p)
-            }
-            Err(e) => match on_recv_error(e, tx) {
-                Next::Deliver(ev) => ev,
-                Next::Retry => continue,
-                Next::Stop => break,
-            },
-        };
-        if tx.is_closed() || tx.blocking_send(ev).is_err() {
-            discarded = discarded.saturating_add(1);
-            if discarded > DRAIN_MAX_FRAMES {
-                break;
-            }
+/// `d` in nanoseconds, saturating.
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl Drop for Sock {
+    /// A frame of storage's still queued here when the lb closes would make the kernel report `ECONNRESET` to storage
+    /// before the lb's last frame (a SESSION_ERROR or GOAWAY; `Conn::drop` has shut the write side). So one short
+    /// thread, holding its own clone of the socket, discards what storage still sends (bounded, [`drain`]) until
+    /// storage closes or goes quiet, then drops the socket. The reactor registration ends with this `Sock`.
+    fn drop(&mut self) {
+        // a session that ends while it waits on storage leaves the process-wide count
+        self.settle();
+        let sock = Arc::clone(&self.sock);
+        // a thread that cannot start leaves the socket to close now (the reset storage may then see is only a cause)
+        let _ = std::thread::Builder::new()
+            .name("lb-storage-drain".into())
+            .spawn(move || drain(&sock));
+    }
+}
+
+/// Discards at most [`DRAIN_MAX_FRAMES`] packets, each received into no buffer (`MSG_TRUNC`; no byte is copied, so no
+/// secret frame is either), blocking one [`READ_SLICE`] at most; stops at EOF, at the first slice with nothing
+/// received, or on any error.
+fn drain(sock: &SeqpacketSocket) {
+    for _ in 0..DRAIN_MAX_FRAMES {
+        match rustix::net::recv(sock, &mut [0u8; 0][..], rustix::net::RecvFlags::TRUNC) {
+            Ok((_, 0)) => return,
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return,
         }
     }
 }
 
-/// The full length of the next packet, without receiving it (`MSG_PEEK | MSG_TRUNC` into no buffer; 0 at EOF).
+/// The full length of the next packet, without receiving it or blocking (`MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT` into
+/// no buffer; 0 at EOF, `WouldBlock` when nothing is queued).
 fn peek_len(sock: &SeqpacketSocket) -> Result<usize, SeqpacketError> {
     let (_, full) = rustix::net::recv(
         sock,
         &mut [0u8; 0][..],
-        rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
+        rustix::net::RecvFlags::PEEK
+            | rustix::net::RecvFlags::TRUNC
+            | rustix::net::RecvFlags::DONTWAIT,
     )?;
     Ok(full)
 }
@@ -646,7 +857,7 @@ fn peek_len(sock: &SeqpacketSocket) -> Result<usize, SeqpacketError> {
 /// Receives the next packet (`len` bytes by its peeked length, at most `bound`) into a [`RecvPool`] buffer's spare
 /// capacity: nothing is zero-filled first, and the buffer's length is what the kernel wrote. The same outcomes as
 /// `SeqpacketSocket::recv`: a packet over `bound` is `Truncated` (the kernel consumed it; the bytes received are wiped
-/// before the buffer goes back), EOF is `Closed`.
+/// before the buffer goes back), EOF is `Closed`. It never blocks (`MSG_DONTWAIT`): nothing queued is `WouldBlock`.
 fn recv_frame(
     sock: &SeqpacketSocket,
     pool: &RecvPool,
@@ -658,7 +869,7 @@ fn recv_frame(
     let got = rustix::net::recv(
         sock,
         rustix::buffer::spare_capacity(&mut v),
-        rustix::net::RecvFlags::TRUNC,
+        rustix::net::RecvFlags::TRUNC | rustix::net::RecvFlags::DONTWAIT,
     );
     match got {
         Ok((_, full)) if full > bound => {
@@ -674,47 +885,6 @@ fn recv_frame(
         Err(e) => {
             pool.give(v);
             Err(e.into())
-        }
-    }
-}
-
-/// What the reader does after a failed peek or receive.
-enum Next {
-    /// Hand this to the session, then read on.
-    Deliver(Rx),
-    /// Read again (an interrupted call, or the receive timeout while the session still listens).
-    Retry,
-    /// Stop reading.
-    Stop,
-}
-
-fn on_recv_error(e: SeqpacketError, tx: &tokio::sync::mpsc::Sender<Rx>) -> Next {
-    match e {
-        SeqpacketError::Io(e) if e.kind() == std::io::ErrorKind::Interrupted => Next::Retry,
-        SeqpacketError::Io(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            if tx.is_closed() {
-                Next::Stop
-            } else {
-                Next::Retry
-            }
-        }
-        SeqpacketError::Io(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-            Next::Deliver(Rx::Reset)
-        }
-        // SEAM-08 INV-RPC-28: a frame over the bound is refused, never cut short
-        SeqpacketError::Truncated { len } => Next::Deliver(Rx::Truncated(len)),
-        SeqpacketError::Closed => {
-            let _ = tx.blocking_send(Rx::Closed);
-            Next::Stop
-        }
-        SeqpacketError::Io(_) => {
-            let _ = tx.blocking_send(Rx::Failed);
-            Next::Stop
         }
     }
 }
@@ -758,6 +928,10 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
     // operator q44 R-E: an exec session offers bit 19 unless NVSTX_IPC_RELAY=0, and binds its GET relay pool after Ready
     if kind == SessionKind::Exec && relay::offered() {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
+    }
+    // D36 (c): an exec session posts a PutObject's first windows with its Dispatch when storage offers bit 20 and a cap
+    if kind == SessionKind::Exec {
+        supported = supported.with(Feature::EXEC_EARLY_WINDOWS);
     }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
@@ -816,6 +990,9 @@ pub(crate) struct StorageFacts {
     pub(crate) device_admission: AdmissionId,
     /// Key 33 of storage's verified decision.
     pub(crate) service_key_spki_sha256: [u8; 32],
+    /// (D36 (c)) Storage's HELLO `max_early_windows` (validated: at most `MAX_EARLY_WINDOWS`); used only with bit 20
+    /// negotiated.
+    pub(crate) early_cap: u32,
 }
 
 /// A refusal of storage's identity: the rule and the SEAM-13 code.
@@ -926,6 +1103,7 @@ fn verify_storage(
         node_id,
         device_admission,
         service_key_spki_sha256: svc.service_key_spki_sha256,
+        early_cap: h.max_early_windows,
     };
     Ok(VerifiedStorage {
         facts,
@@ -1307,11 +1485,10 @@ impl Conn {
 impl Drop for Conn {
     /// Closes cleanly: a frame of storage's still queued here when the lb closes would make the kernel report
     /// `ECONNRESET` to storage before the lb's last frame (a SESSION_ERROR or GOAWAY). So shut the write side (storage
-    /// reads the last frame, then EOF) and close the channel: the reader then discards what storage still sends
-    /// (bounded) until storage closes, and stops, dropping the socket. The frame buffer is wiped.
+    /// reads the last frame, then EOF); the socket's drop then discards what storage still sends (bounded) until
+    /// storage closes, and closes it ([`Sock`]'s `Drop`). The frame buffer is wiped.
     fn drop(&mut self) {
         let _ = rustix::net::shutdown(self.sock.inner(), rustix::net::Shutdown::Write);
-        self.sock.rx.close();
         self.buf.zeroize();
     }
 }
@@ -1375,6 +1552,9 @@ pub(crate) struct ExecPeer {
     pub(crate) hop: Hop,
     /// (operator q44 R-E) The session's bound GET relay pool; `None`: every GET of the session is inline.
     pub(crate) relay: Option<Arc<relay::Relay>>,
+    /// (D36 (c)) The most windows a PutObject of this session may post before `Accepted`: storage's HELLO cap with bit
+    /// 20 negotiated, else 0.
+    pub(crate) early_windows: u32,
 }
 
 /// The hop between the lb and the storage worker of a session (operator q44 R-D, 7 November 2026 20:07). On the
@@ -1424,6 +1604,11 @@ impl Ready {
             own_admission,
             relay,
         } = self;
+        let early_windows = if negotiated.features.contains(Feature::EXEC_EARLY_WINDOWS) {
+            storage.early_cap
+        } else {
+            0
+        };
         (
             Live { conn, negotiated },
             ExecPeer {
@@ -1435,6 +1620,7 @@ impl Ready {
                 // a Ready session's socket is a SeqpacketSocket: AF_UNIX, so its peer is on this machine
                 hop: Hop::SameMachine,
                 relay,
+                early_windows,
             },
         )
     }
@@ -1613,9 +1799,11 @@ const BIND_WAIT: Duration = Duration::from_secs(5);
 /// (every GET of the session inline) when the pool cannot be made, the stream cannot open or storage refuses; `Err` only
 /// when the session itself failed (it is then not used).
 async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, SessionError> {
-    use nv_stx_rpc::exec::{RELAY_SLOT_SIZE, method, service};
+    use nv_stx_rpc::exec::{method, service};
     use nv_stx_transport::local_ipc::relay::RelayPool;
-    let pool = match RelayPool::create(relay::POOL_SLOTS) {
+    // the slot-size knob: the pool's bytes stay POOL_BYTES at either size
+    let slot_size = relay::slot_size();
+    let pool = match RelayPool::create(relay::pool_slots(slot_size), slot_size) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(err = %e, "lb: no relay pool; this session's GETs are inline");
@@ -1651,7 +1839,7 @@ async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, Sessio
         body: Some(proto::envelope::Body::BindRelayPool(
             proto::exec::BindRelayPool {
                 slots: u32::try_from(pool.slots()).unwrap_or(0),
-                slot_size: RELAY_SLOT_SIZE,
+                slot_size: u32::try_from(pool.slot_size()).unwrap_or(0),
             },
         )),
         ..proto::Envelope::default()
@@ -1775,6 +1963,8 @@ fn build_hello(
             .map(|c| c.as_ref().to_vec())
             .collect(),
         cap_key_share: share.to_vec(),
+        // D36 (c): only a storage worker holds early windows
+        max_early_windows: 0,
     }
 }
 

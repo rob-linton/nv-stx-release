@@ -64,14 +64,18 @@ pub fn forbidden_feature(name: &str) -> bool {
             "bed-test-pki",
             // since SEAM-01 0.58: the agent's sealed probe-root injection (SEAM-19 §3.27), command-line only
             "bed-probe-root",
+            // storage's bench ceiling (XO GO 8 November 2026): acknowledges a PUT before its publication, not
+            // crash-safe; a bench build is a plain `cargo build`, never an artifact
+            "bench-ack-before-publish",
         ]
         .contains(&name)
 }
 
-/// A fault-point feature: the name rule `nv-stx-package::assemble::is_development_only` uses (`failpoint*`). Such a
-/// build is `development_only`, so a release artifact never resolves one on any package of its graph.
+/// A fault-point feature: the name rule `nv-stx-package::assemble::is_development_only` uses (`failpoint*`, and
+/// `dev-failpoints`, the feature SEAM-17 §3.18.6 names, WP-D1-11). Such a build is `development_only`, so a release
+/// artifact never resolves one on any package of its graph.
 pub fn failpoint_feature(name: &str) -> bool {
-    name.starts_with("failpoint")
+    name.starts_with("failpoint") || name == "dev-failpoints"
 }
 
 /// Third-party crates of the test tier only (SEAM-01 0.33, INV-WS-59): the AWS SDK for Rust of the DEV-0 S3 test
@@ -151,6 +155,7 @@ mod tests {
             "dev-mode",
             "bed-test-pki",
             "bed-probe-root",
+            "bench-ack-before-publish",
             "insecure-tls",
             "skip-verify",
             "fake-clock",
@@ -164,6 +169,7 @@ mod tests {
             "my-test-doubles",
             "bed-test-pki-extra",
             "bed-probe-root-extra",
+            "bench-ack-before-publish-extra",
         ] {
             assert!(!forbidden_feature(f), "{f}");
         }

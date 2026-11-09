@@ -1,0 +1,18 @@
+{
+  "node": "fsp01-bf3",
+  "baseline": {
+    "footprint": {"memory_bytes": 2171391181, "cpu_millicores": 310, "hugepages_2m": 0, "pinned_bytes": null, "nic_queues": null, "accelerator_slots": null},
+    "source": "evidence/runs/s04-t4-nvp-baseline-20261108/README.md: peak used 2,070.8 MiB and mean CPU 3.87 % of 8 cores (window 2, apt-daily in), HugePages 0; pinned, queues, slots not sampled"
+  },
+  "core_incremental": {
+    "footprint": {"memory_bytes": null, "cpu_millicores": null, "hugepages_2m": null, "pinned_bytes": null, "nic_queues": null, "accelerator_slots": null},
+    "source": "WP-M0-20 (SEAM-19 FootprintReport), not measured yet; the idle nv-stx-agent (3.0 MiB) is inside the baseline"
+  },
+  "adapters": [],
+  "activated_vendor_services": [],
+  "data_roles": {
+    "footprint": {"memory_bytes": null, "cpu_millicores": null, "hugepages_2m": null, "pinned_bytes": null, "nic_queues": null, "accelerator_slots": null},
+    "source": "no data role ran in the baseline windows; WP-M0-20 task 4 measures them"
+  },
+  "capacity": {"memory_bytes": 33544680243, "cpu_millicores": 8000, "hugepages_2m": 0, "pinned_bytes": null, "nic_queues": null, "accelerator_slots": null}
+}

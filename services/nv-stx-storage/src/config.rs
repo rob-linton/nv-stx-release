@@ -20,6 +20,9 @@ pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
 pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
 /// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
 pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// SEAM-12 §3.3 listener 0x0026 `storage.broker.local` (SEAM-19 §3.9: in `mdbroker/`, never under `storage/`),
+/// relative to the runtime directory.
+pub(crate) const STORAGE_BROKER_SOCKET: &str = "mdbroker/broker.sock";
 /// The socket type of each local listener (SEAM-12 §3.3 transport column).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalKind {
@@ -69,7 +72,36 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
+    /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
+    /// (`exec::bench_ack::gate`).
+    #[cfg(feature = "bench-ack-before-publish")]
+    #[serde(default)]
+    bench_ack_before_publish: bool,
+    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
+    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
+    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
+    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default = "object_meta_one_sync_default")]
+    object_meta_one_sync: bool,
 }
+
+/// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
+#[cfg(feature = "bed-config-source")]
+fn object_meta_one_sync_default() -> bool {
+    true
+}
+
+/// The key of the bench ceiling switch (XO GO 8 November 2026).
+#[cfg(feature = "bench-ack-before-publish")]
+pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
+
+/// The key of option (A)'s 1-sync form (XO, 9 November 2026): an eligible PUT's data record carries its OBJECT_META
+/// and is answered after that record's one fdatasync; its publication runs in the background, and every start replays
+/// the unpublished ones before serving.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -156,6 +188,11 @@ struct NamespaceProfiles {
     /// default (`EngineLimits::DEFAULT.inline_max`).
     #[serde(default)]
     inline_max_bytes: Option<u64>,
+    /// S4.2 slice (d) (`namespace_profiles.content_type_index`): run the built-in content_type index consumer for every
+    /// namespace (every PUT and Complete then also writes its `object.committed` event). Absent or false: off, no path
+    /// changes.
+    #[serde(default)]
+    content_type_index: bool,
 }
 
 /// The key path of the B4 inline threshold.
@@ -233,6 +270,94 @@ pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.bed_small_record_lanes
 #[serde(deny_unknown_fields)]
 struct Identity {
     files: IdentityFiles,
+    /// S4.17 (a1): `[identity.feed]`, the verifier's revocation feed ([`FeedConfig`]); absent, storage's HELLO gate
+    /// consults no feed (as before).
+    #[serde(default)]
+    feed: Option<FeedValues>,
+    /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300): a feed message dated later than now plus this is refused
+    /// (§3.16 rule 3). Read only with `[identity.feed]`.
+    #[serde(default)]
+    max_clock_skew_s: Option<u64>,
+}
+
+/// `[identity.feed]` as written.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedValues {
+    verifier: String,
+    cluster_id: String,
+    #[serde(default)]
+    max_staleness_s: Option<u64>,
+}
+
+/// S4.17 (a1), bed build only: storage reads the verifier's revocation feed over `verifier.api` with its own `svc` leaf
+/// and refuses, at its HELLO gate, an lb decision the feed revokes (`ID_ADMISSION_REVOKED`) and any new session while
+/// the feed is stale (`ID_REVOCATION_FEED_STALE`, SEAM-13 §3.16 rule 3). Keys `identity.feed.*` and
+/// `identity.max_clock_skew_s` (SEAM-19 rows owed in the docs PR).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FeedConfig {
+    /// `identity.feed.verifier`: the verifier's `verifier.api` address (SEAM-12 0x0040), an IP:port literal.
+    pub(crate) verifier: SocketAddr,
+    /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id`, the verifier's (development) cluster.
+    pub(crate) cluster_id: [u8; 16],
+    /// `identity.feed.max_staleness_s` (default 120, 1-3600), in milliseconds.
+    pub(crate) max_staleness_ms: u64,
+    /// `identity.max_clock_skew_s` (default 300, 0-3600), in milliseconds.
+    pub(crate) max_skew_ms: u64,
+}
+
+/// SEAM-13 §3.25 defaults.
+#[cfg(feature = "bed-file-identity")]
+const FEED_MAX_STALENESS_S: u64 = 120;
+#[cfg(feature = "bed-file-identity")]
+const MAX_CLOCK_SKEW_S: u64 = 300;
+
+#[cfg(feature = "bed-file-identity")]
+fn feed_config(
+    f: Option<&FeedValues>,
+    skew: Option<u64>,
+) -> Result<Option<FeedConfig>, StorageConfigError> {
+    let Some(f) = f else {
+        return Ok(None);
+    };
+    let verifier: SocketAddr = f
+        .verifier
+        .parse()
+        .map_err(|_| field("identity.feed.verifier", "must be an IP:port literal"))?;
+    // SEAM-12 INV-NET-01: a named destination only
+    if verifier.ip().is_unspecified() || verifier.ip().is_multicast() || verifier.port() == 0 {
+        return Err(field(
+            "identity.feed.verifier",
+            "must name a unicast address and a port 1-65535",
+        ));
+    }
+    let hex = f.cluster_id.as_bytes();
+    let mut cluster_id = [0u8; 16];
+    if hex.len() != 32 {
+        return Err(field("identity.feed.cluster_id", "must be 32 hex digits"));
+    }
+    for (i, b) in cluster_id.iter_mut().enumerate() {
+        *b = core::str::from_utf8(&hex[2 * i..2 * i + 2])
+            .ok()
+            .and_then(|d| u8::from_str_radix(d, 16).ok())
+            .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
+    }
+    let staleness = f.max_staleness_s.unwrap_or(FEED_MAX_STALENESS_S);
+    if !(1..=3600).contains(&staleness) {
+        return Err(field("identity.feed.max_staleness_s", "1 to 3600"));
+    }
+    let skew = skew.unwrap_or(MAX_CLOCK_SKEW_S);
+    if skew > 3600 {
+        return Err(field("identity.max_clock_skew_s", "0 to 3600"));
+    }
+    Ok(Some(FeedConfig {
+        verifier,
+        cluster_id,
+        max_staleness_ms: staleness * 1000,
+        max_skew_ms: skew * 1000,
+    }))
 }
 
 /// The bed's file-backed identity inputs (the lb's precedent: a file-backed SEAM-13 `CertResolver` for the bed and dev
@@ -299,6 +424,9 @@ pub(crate) struct StorageConfig {
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
+    /// S4.17 (a1): the revocation feed storage's HELLO gate reads; `None` reads none.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) identity_feed: Option<FeedConfig>,
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: TopologyValues,
@@ -318,9 +446,19 @@ pub(crate) struct StorageConfig {
     /// B4: the inline threshold in bytes ([`INLINE_MAX_KEY`]); `None` keeps the engine default.
     #[cfg(feature = "bed-config-source")]
     pub(crate) inline_max: Option<u64>,
+    /// S4.2 slice (d): the content_type index consumer runs (`namespace_profiles.content_type_index`); false (the default) keeps
+    /// every path as it was.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) content_type_index: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
+    /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) bench_ack_before_publish: bool,
+    /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) object_meta_one_sync: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -573,7 +711,11 @@ fn parse_inner(
         "runtime_dir",
     )?;
     // a socket path `bind` cannot take is a configuration error now, never a confusing start failure later
-    for rel in [STORAGE_RPC_SOCKET, STORAGE_PAYLOAD_SOCKET] {
+    for rel in [
+        STORAGE_RPC_SOCKET,
+        STORAGE_PAYLOAD_SOCKET,
+        STORAGE_BROKER_SOCKET,
+    ] {
         if runtime_dir.join(rel).as_os_str().len() > MAX_SOCKET_PATH {
             return Err(field(
                 "runtime_dir",
@@ -581,6 +723,8 @@ fn parse_inner(
             ));
         }
     }
+    #[cfg(feature = "bed-file-identity")]
+    let identity_feed = feed_config(v.identity.feed.as_ref(), v.identity.max_clock_skew_s)?;
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
@@ -679,6 +823,8 @@ fn parse_inner(
         #[cfg(feature = "bed-file-identity")]
         identity,
         #[cfg(feature = "bed-file-identity")]
+        identity_feed,
+        #[cfg(feature = "bed-file-identity")]
         topology,
         #[cfg(feature = "bed-config-source")]
         bed_source,
@@ -690,8 +836,14 @@ fn parse_inner(
         get_whole_digest_on,
         #[cfg(feature = "bed-config-source")]
         inline_max,
+        #[cfg(feature = "bed-config-source")]
+        content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
+        #[cfg(feature = "bench-ack-before-publish")]
+        bench_ack_before_publish: v.bench_ack_before_publish,
+        #[cfg(feature = "bed-config-source")]
+        object_meta_one_sync: v.object_meta_one_sync,
         generation: eff.generation,
     })
 }

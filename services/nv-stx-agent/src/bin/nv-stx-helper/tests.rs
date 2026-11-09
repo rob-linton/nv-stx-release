@@ -70,11 +70,12 @@ const BASE_PASSWD: &str =
 const BASE_GROUP: &str = "root:x:0:\ndaemon:x:1:\n";
 const AGENT_PW: &str =
     "nvstx-agent:x:990:990:nv-stx node agent:/var/lib/nv-stx/agent:/usr/sbin/nologin";
-const AGENT_GR: [&str; 4] = [
+const AGENT_GR: [&str; 5] = [
     "nvstx-agent:x:990:",
     "nvstx-admin:x:991:nvstx-agent",
     "nvstx-recovery:x:992:nvstx-agent",
     "nvstx-mdadmin:x:993:nvstx-agent",
+    "nvstx-svcadmit:x:994:nvstx-agent",
 ];
 const AGENT_UID: u32 = 990;
 const AGENT_GID: u32 = 990;
@@ -327,6 +328,7 @@ impl Exec for FakeExec {
                     "nvstx-admin",
                     "nvstx-recovery",
                     "nvstx-mdadmin",
+                    "nvstx-svcadmit",
                 ],
             ),
         })
@@ -428,7 +430,7 @@ impl Fx {
 
     /// Writes account files that hold the agent: `agent` replaces the agent's passwd line, `groups` its group
     /// lines, `extra` is appended to passwd.
-    fn accounts(&self, agent: &str, groups: [&str; 4], extra: &str) {
+    fn accounts(&self, agent: &str, groups: [&str; 5], extra: &str) {
         let passwd = format!("{BASE_PASSWD}{agent}\n{extra}");
         let group = format!("{BASE_GROUP}{}\n", groups.join("\n"));
         self.root.write("etc/passwd", passwd.as_bytes(), 0o644);
@@ -797,11 +799,26 @@ fn ct_dep_80_u10_each_account_check_refuses() {
     fx.accounts(AGENT_PW, AGENT_GR, "");
     pass(fx.run());
     let g = AGENT_GR;
+    // PRESERVE: a supervised role account beside the agent in nvstx-svcadmit (the kms release's
+    // `m nvstx-kms nvstx-svcadmit`) is no refusal
+    fx.accounts(
+        AGENT_PW,
+        [
+            g[0],
+            g[1],
+            g[2],
+            g[3],
+            "nvstx-svcadmit:x:994:nvstx-agent,nvstx-kms",
+        ],
+        "",
+    );
+    fx.exec.calls.borrow_mut().clear();
+    pass(fx.run());
     let uid0 = AGENT_PW.replace(":990:990:", ":0:990:");
     let uid1000 = AGENT_PW.replace(":990:990:", ":1000:990:");
     let bash = AGENT_PW.replace("/usr/sbin/nologin", "/bin/bash");
     let gid0 = AGENT_PW.replace(":990:990:", ":990:0:");
-    let cases: [(&str, [&str; 4], &str, &str); 11] = [
+    let cases: [(&str, [&str; 5], &str, &str); 13] = [
         // a second group entry with the agent group's gid (an alias group, or one of the agent's own groups)
         (
             AGENT_PW,
@@ -810,13 +827,14 @@ fn ct_dep_80_u10_each_account_check_refuses() {
                 g[1],
                 g[2],
                 "nvstx-mdadmin:x:993:nvstx-agent\nops:x:990:alice",
+                g[4],
             ],
             "",
             "account_gid_shared",
         ),
         (
             AGENT_PW,
-            [g[0], "nvstx-admin:x:990:nvstx-agent", g[2], g[3]],
+            [g[0], "nvstx-admin:x:990:nvstx-agent", g[2], g[3], g[4]],
             "",
             "account_gid_shared",
         ),
@@ -831,25 +849,38 @@ fn ct_dep_80_u10_each_account_check_refuses() {
         (bash.as_str(), g, "", "account_shell"),
         (
             gid0.as_str(),
-            ["nvstx-agent:x:0:", g[1], g[2], g[3]],
+            ["nvstx-agent:x:0:", g[1], g[2], g[3], g[4]],
             "",
             "account_gid_zero",
         ),
         (
             AGENT_PW,
-            [g[0], "nvstx-admin:x:991:", g[2], g[3]],
+            [g[0], "nvstx-admin:x:991:", g[2], g[3], g[4]],
+            "",
+            "account_member_missing",
+        ),
+        // nvstx-svcadmit without the agent: the agent could not give svcadmit.sock its group
+        (
+            AGENT_PW,
+            [g[0], g[1], g[2], g[3], "nvstx-svcadmit:x:994:nvstx-kms"],
             "",
             "account_member_missing",
         ),
         (
             AGENT_PW,
-            ["nvstx-agent:x:990:alice", g[1], g[2], g[3]],
+            ["nvstx-agent:x:990:alice", g[1], g[2], g[3], g[4]],
             "",
             "account_extra_member",
         ),
         (
             AGENT_PW,
-            [g[0], g[1], g[2], "nvstx-mdadmin:x:0:nvstx-agent"],
+            [g[0], g[1], g[2], "nvstx-mdadmin:x:0:nvstx-agent", g[4]],
+            "",
+            "account_group_gid_zero",
+        ),
+        (
+            AGENT_PW,
+            [g[0], g[1], g[2], g[3], "nvstx-svcadmit:x:0:nvstx-agent"],
             "",
             "account_group_gid_zero",
         ),
@@ -1110,7 +1141,8 @@ fn ct_dep_80_child_argv_is_fixed() {
             "nvstx-agent",
             "nvstx-admin",
             "nvstx-recovery",
-            "nvstx-mdadmin"
+            "nvstx-mdadmin",
+            "nvstx-svcadmit"
         ]
     );
     for call in [
@@ -1146,36 +1178,93 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
         &["--version", "x"],
         &["drain-queue"],
         &["core-update", "--queue"],
+        &["core-update", "--queue", "/q"],
+        &["core-update", "--queue", "/run/nv-stx/updater/queue/"],
+        &["core-update", "--queue", "/run/nv-stx/helper/queue"],
+        &[
+            "core-update",
+            "--queue",
+            "/run/nv-stx/updater/queue",
+            "--skip-check",
+        ],
+        &[
+            "core-update",
+            "--skip-check",
+            "--queue",
+            "/run/nv-stx/updater/queue",
+        ],
+        &["core-update", "--no-verify"],
+        &["core-update", "--dev"],
+        &["core-update", "--force"],
+        &["core-update"],
     ] {
         let calls = Cell::new(0);
-        let code = dispatch(&argv(words), || {
-            calls.set(calls.get() + 1);
-            0
-        });
+        let code = dispatch(
+            &argv(words),
+            || {
+                calls.set(calls.get() + 1);
+                0
+            },
+            || {
+                calls.set(calls.get() + 1);
+                0
+            },
+        );
         assert_eq!(code, EX_USAGE, "argv {words:?}");
-        assert_eq!(calls.get(), 0, "argv {words:?} reached prepare");
+        assert_eq!(
+            calls.get(),
+            0,
+            "argv {words:?} reached prepare or core-update"
+        );
         assert_eq!(parse_argv(&argv(words)), Verb::Usage);
     }
     // PRESERVE
     let calls = Cell::new(0);
     assert_eq!(
-        dispatch(&argv(&["prepare"]), || {
-            calls.set(calls.get() + 1);
-            0
-        }),
+        dispatch(
+            &argv(&["prepare"]),
+            || {
+                calls.set(calls.get() + 1);
+                0
+            },
+            || panic!("core-update ran")
+        ),
         0
     );
     assert_eq!(calls.get(), 1);
-    assert_eq!(dispatch(&argv(&["--version"]), || panic!("prepare ran")), 0);
-    for words in [
-        ["drain-queue", "--queue", "/q"],
-        ["core-update", "--queue", "/q"],
-    ] {
-        assert_eq!(
-            dispatch(&argv(&words), || panic!("prepare ran")),
-            EX_UNAVAILABLE
-        );
-    }
+    assert_eq!(
+        dispatch(
+            &argv(&["--version"]),
+            || panic!("prepare ran"),
+            || panic!("core-update ran")
+        ),
+        0
+    );
+    assert_eq!(
+        dispatch(
+            &argv(&["drain-queue", "--queue", "/q"]),
+            || panic!("prepare ran"),
+            || panic!("core-update ran")
+        ),
+        EX_UNAVAILABLE
+    );
+    // the one core-update argv reaches the action, and its status is the action's
+    assert_eq!(
+        dispatch(
+            &argv(&["core-update", "--queue", "/run/nv-stx/updater/queue"]),
+            || panic!("prepare ran"),
+            || 78
+        ),
+        78
+    );
+    assert_eq!(
+        parse_argv(&argv(&[
+            "core-update",
+            "--queue",
+            "/run/nv-stx/updater/queue"
+        ])),
+        Verb::CoreUpdate
+    );
 }
 
 #[test]

@@ -130,8 +130,11 @@ impl Body for SafePoint {
     }
 }
 
-/// The metadata layout a deployment's records use (D37 key layout K-1): only [`METADATA_LAYOUT_GROUPED`] is served.
-pub const METADATA_LAYOUT_GROUPED: u32 = 2;
+/// The metadata layout a deployment's records use: only [`METADATA_LAYOUT_GROUPED`] is served. 2 = D37 K1 (the
+/// ObjectGroup `0xE7` for the version rows); 3 = D37 K2 (ManifestPage `0x20` and RecordDirectory `0x22` grouped too,
+/// RecordOwner `0x2B` intents). A K1 store has plain `0x20`/`0x22` rows and no intents, so a K2 broker refuses it
+/// (XO ruling, 8 November 2026): its sweep would read every live record of such a store as an orphan.
+pub const METADATA_LAYOUT_GROUPED: u32 = 3;
 
 /// DeploymentDescriptor `0x01` v1 (`schema_id` 0x031A, D37 K-1; 0x0318/0x0319 are PluginBinding's, #1347): the
 /// deployment's metadata layout, written once by the first broker start (or bed seed) on an empty store and checked at every broker start. 1 = the per-family layout

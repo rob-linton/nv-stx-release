@@ -1,10 +1,12 @@
 # nv-stx core-only package: /usr/lib/systemd/system/nv-stx-updater.path (SEAM-19 §3.6, 0.21).
-# Identical to nv-stx-helper.path except for the queue. Enabled together with the agent; absent while dormant.
+# Like nv-stx-helper.path except for the queue and its trigger: a finished request (`<request_id>.json`), never the
+# `.json.tmp` the agent is still writing. `core-update` consumes every `.json` before acting, so it cannot loop.
+# Enabled together with the agent; absent while dormant.
 [Unit]
 Description=nv-stx core updater request queue
 
 [Path]
-DirectoryNotEmpty=/run/nv-stx/updater/queue
+PathExistsGlob=/run/nv-stx/updater/queue/*.json
 Unit=nv-stx-updater.service
 
 [Install]

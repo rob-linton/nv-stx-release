@@ -67,7 +67,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 
-use crate::config::{IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
+use crate::config::{FeedConfig, IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
+use nv_stx_identity::revocation::client::{self, FeedClient, FeedClientConfig, FeedMember};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
 /// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
@@ -216,6 +217,20 @@ pub(crate) struct BedIdentity {
     device_admission: [u8; 16],
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
+    /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`BedIdentity::start_feed`]).
+    feed: Option<BedFeed>,
+}
+
+/// The running feed client and its rule 3 bound.
+struct BedFeed {
+    client: FeedClient,
+    max_staleness_ms: u64,
+}
+
+/// The feed client's clock: [`bed_system_clock`], the named bed stand-in for SEAM-06 trusted time (SEAM-13 §3.15a's
+/// bed-only system clock). A production consumer passes `QualifiedNow.upper`.
+fn bed_feed_clock() -> u64 {
+    bed_system_clock().0
 }
 
 impl core::fmt::Debug for BedIdentity {
@@ -377,7 +392,54 @@ impl BedIdentity {
             node_id,
             device_admission,
             service_key_spki_sha256,
+            feed: None,
         })
+    }
+
+    /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) on `verifier.api` with
+    /// storage's own `svc` leaf and key, the trust bundle's anchors for the verifier's leaf, and the signers file's
+    /// member keys for the feed's signature. From then on [`verify_lb`] refuses a revoked lb decision and, while the feed
+    /// is stale, every new session. Time is [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
+    pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
+        let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
+        let tls = client::svc_leaf_client_config(
+            store,
+            KEY_NAME,
+            &self.chain,
+            self.anchors.clone(),
+            self.signers.trust_domain(),
+        )
+        .map_err(|e| refused("identity.feed", e))?;
+        let members = self
+            .signers
+            .member_keys()
+            .iter()
+            .map(|k| FeedMember {
+                member_id: k.member_id,
+                public_key: k.public_key.to_vec(),
+            })
+            .collect();
+        let client = FeedClient::spawn(FeedClientConfig {
+            verifier: cfg.verifier,
+            tls,
+            members,
+            trust_domain: self.signers.trust_domain().to_owned(),
+            cluster_id: cfg.cluster_id,
+            max_skew_ms: cfg.max_skew_ms,
+            now_ms: bed_feed_clock,
+        })
+        .map_err(|e| refused("identity.feed", e))?;
+        tracing::info!(
+            verifier = %cfg.verifier,
+            max_staleness_ms = cfg.max_staleness_ms,
+            clock = "system-bed",
+            "storage revocation feed client started"
+        );
+        self.feed = Some(BedFeed {
+            client,
+            max_staleness_ms: cfg.max_staleness_ms,
+        });
+        Ok(())
     }
 
     /// D9-4: storage as the exec worker: its service (issuer and admission, from its verified decision) and the
@@ -760,6 +822,22 @@ fn relay_offered() -> bool {
     std::env::var_os("NVSTX_IPC_RELAY").is_none_or(|v| v != "0")
 }
 
+/// (D36 (c), feature bit 20) The most windows of one single-shot PutObject this worker holds before `Accepted`: the
+/// HELLO's `max_early_windows`. `NVSTX_STORAGE_EARLY_WINDOWS` (0 to the PUT arm's window credits); 0, unset or
+/// unparsable is off, and bit 20 is then not offered. Off by default until its A/B (nv-stx8 C7).
+pub(crate) fn early_windows_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("NVSTX_STORAGE_EARLY_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(0, |k| k.min(crate::exec::route_put::CREDITS));
+        // once per process: an A/B reads which arm offered bit 20 from storage's own log
+        tracing::info!(early_windows = cap, "storage: early-window cap");
+        cap
+    })
+}
+
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
 /// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported). Q8: `META_POLICY_STATE` (bit 15) is
 /// supported only when this process has a META host (`meta_host`), and is never required.
@@ -782,6 +860,10 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay_offered() {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
+    }
+    // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
+    if early_windows_cap() > 0 {
+        supported = supported.with(Feature::EXEC_EARLY_WINDOWS);
     }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
@@ -864,6 +946,11 @@ pub(crate) trait ExecServe: Send + Sync {
         permit_key: PermitKey,
         instance: ([u8; 16], u64),
     ) -> Option<Box<dyn ExecConn>>;
+
+    /// R4: the span sink META calls write their spans to (`exec::spans` "META spans"); none by default.
+    fn spans(&self) -> Option<Arc<crate::exec::spans::ExecSpans>> {
+        None
+    }
 }
 
 /// D9-4 PILOT: one session's exec requests, after `validate_envelope`.
@@ -908,12 +995,26 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
         now_ms,
         member_keys: &keys,
         require_production: false,
-        // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a)
+        // SEAM-13 INV-ID-56: no per-decision callback; with `[identity.feed]` the feed's entries apply below (S4.17 (a1))
         is_revoked: &never,
         presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
     };
     // SEAM-13 INV-ID-57: check 2, the lb's decision, bound to the leaf it presented (KeyHashMismatch otherwise)
-    let v = verify_decision(&vh.admission_result, &ctx).map_err(|e| id_refusal(e.code()))?;
+    let v = match &ident.feed {
+        None => verify_decision(&vh.admission_result, &ctx).map_err(|e| e.code()),
+        // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and only
+        // while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a session
+        // already Ready is never re-checked here, so it continues)
+        Some(f) => f.client.with_view(|view| {
+            if view.is_fresh(now_ms, f.max_staleness_ms) {
+                view.verify_decision(&vh.admission_result, &ctx)
+                    .map_err(|e| e.code())
+            } else {
+                Err(IdCode::RevocationFeedStale)
+            }
+        }),
+    }
+    .map_err(id_refusal)?;
     let svc = v
         .decision
         .service
@@ -1033,7 +1134,9 @@ struct Conn {
     send_cap: usize,
     /// (operator q44 R-E) The session's bound GET relay pool, once `BindRelayPool` was accepted.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
-    relay: Option<nv_stx_transport::local_ipc::relay::RelayPool>,
+    relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
+    /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
+    relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
     /// (operator q44 R-E) Reads take a passed descriptor: set at Ready when bit 19 was negotiated, cleared at the bind.
     take_fd: bool,
     /// The descriptor the last packet carried, for the `BindRelayPool` it came with; dropped (closed) otherwise.
@@ -1400,6 +1503,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         send_cap,
         relay: None,
+        relay_slots: None,
         take_fd: false,
         passed_fd: None,
     };
@@ -1610,6 +1714,12 @@ fn handshake(
             trust_bundle_generation: BED_TRUST_BUNDLE_GENERATION,
             service_cert_chain: ident.chain.clone(),
             cap_key_share: our_share.to_vec(),
+            // D36 (c): named with bit 20 offered (`local_hello`), else 0
+            max_early_windows: if ours.offer.supported().contains(Feature::EXEC_EARLY_WINDOWS) {
+                early_windows_cap()
+            } else {
+                0
+            },
         }),
         cap_key_id: cap_key_id.get(),
         permit_key_ref: Vec::new(),
@@ -1942,6 +2052,10 @@ struct MetaInflight {
     wake: std::os::unix::net::UnixStream,
     waker: Arc<std::os::unix::net::UnixStream>,
     pending: usize,
+    /// R4: the exec server's span sink, when this process has one; each call started here writes its META span there
+    /// (`exec::spans` "META spans") once the sink is attached.
+    #[cfg(feature = "bed-config-source")]
+    spans: Option<Arc<crate::exec::spans::ExecSpans>>,
 }
 
 /// Where one started META call's response goes. Dropped unsent (the host dropped its `done` without calling it, as a
@@ -2005,6 +2119,8 @@ impl MetaInflight {
             wake,
             waker: Arc::new(waker),
             pending: 0,
+            #[cfg(feature = "bed-config-source")]
+            spans: None,
         })
     }
 
@@ -2018,6 +2134,14 @@ impl MetaInflight {
         host: &Arc<dyn MetaServe>,
         keys: &ReadyKeys,
     ) -> bool {
+        // R4: the call's span, from the hand-off to the host to its answer (nothing is read while spans are off)
+        #[cfg(feature = "bed-config-source")]
+        let span = self
+            .spans
+            .as_ref()
+            .filter(|s| s.attached())
+            .zip(env.as_ref().ok())
+            .map(|(s, e)| (Arc::clone(s), crate::exec::spans::MetaSpan::begin(e)));
         let call = match meta_call(env, keys.negotiated, keys.lb_node) {
             Ok(c) => c,
             Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
@@ -2033,7 +2157,13 @@ impl MetaInflight {
             call.method,
             call.body,
             call.budget,
-            Box::new(move |served| answer.send(served)),
+            Box::new(move |served| {
+                #[cfg(feature = "bed-config-source")]
+                if let Some((sink, span)) = span {
+                    span.end(&sink, served.is_ok());
+                }
+                answer.send(served);
+            }),
         );
         true
     }
@@ -2134,6 +2264,7 @@ fn answer_exec(
                 keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             exec.dispatch(env, d, kind, &mut io)
         }
@@ -2170,6 +2301,31 @@ struct ConnStream<'a> {
     pending: std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>,
     /// Credits for events received and not yet returned (fewer than the session's `credit_batch`).
     owed: u32,
+    /// The receive buffer's leading bytes a PUT window's frame left unwiped (the window's own bytes); wiped when the
+    /// stream ends (D36 (c), SEAM-09 INV-TR-05).
+    unwiped: usize,
+}
+
+/// (D36 (c), SEAM-09 INV-TR-05) Zeroes the bytes of every PUT window still held in `pending` (early windows of a PUT
+/// that ended before `Accepted`), in place, before they are freed.
+#[cfg(feature = "bed-config-source")]
+fn wipe_held(pending: &mut std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>) {
+    for ev in pending.iter_mut() {
+        if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &mut ev.event {
+            w.window.as_mut_slice().zeroize();
+        }
+    }
+}
+
+/// A stream's end (served, refused or lost): no held window and no window byte left in the receive buffer outlives it.
+#[cfg(feature = "bed-config-source")]
+impl Drop for ConnStream<'_> {
+    fn drop(&mut self) {
+        wipe_held(&mut self.pending);
+        if self.unwiped > 0 {
+            self.conn.wipe(self.unwiped);
+        }
+    }
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -2198,7 +2354,9 @@ impl ConnStream<'_> {
             let ev = nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n));
             // a PUT window's bytes (object bytes only, already copied out by the decode) stay until the next frame
             // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped
-            if !ev.as_ref().is_ok_and(payload_window) {
+            if ev.as_ref().is_ok_and(payload_window) {
+                self.unwiped = self.unwiped.max(n);
+            } else {
                 self.conn.wipe(n);
             }
             // the event is consumed: its credit goes back to the lb in batches of half the window
@@ -2384,6 +2542,16 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
         }
     }
 
+    fn held_windows(&self) -> Vec<u32> {
+        self.pending
+            .iter()
+            .filter_map(|ev| match &ev.event {
+                Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) => Some(w.seq),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn keepalive(&mut self, slice: Duration) -> Result<(), crate::exec::route_put::StreamClosed> {
         use crate::exec::route_put::StreamClosed;
         let end = Instant::now() + slice;
@@ -2446,7 +2614,27 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
-        self.conn.relay.as_ref()
+        self.conn.relay.as_deref()
+    }
+
+    fn relay_slots(&self) -> Option<nv_stx_kernel::resources::buffers::HostPool> {
+        self.conn.relay_slots.clone()
+    }
+
+    fn try_recv_event(
+        &mut self,
+    ) -> Result<Option<nv_stx_rpc::proto::exec::StreamEvent>, crate::exec::route_put::StreamClosed>
+    {
+        use crate::exec::route_put::StreamClosed;
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(Some(ev));
+        }
+        // one frame if the socket has one now; a PING is answered by the machine and yields no event
+        match poll_in(self.conn.sock.as_fd(), 0) {
+            Ok(true) => self.pump(),
+            Ok(false) => Ok(None),
+            Err(_) => Err(StreamClosed),
+        }
     }
 }
 
@@ -2487,13 +2675,34 @@ impl Conn {
             return refused("no descriptor on the packet");
         };
         let slots = usize::try_from(b.slots).unwrap_or(usize::MAX);
-        match RelayPool::adopt(fd, slots) {
+        // the slot-size knob: the bind names the pool's slot size (validated against RELAY_SLOT_SIZES), and adopt checks
+        // the descriptor is exactly slots × that size
+        let slot_size = usize::try_from(b.slot_size).unwrap_or(usize::MAX);
+        match RelayPool::adopt(fd, slots, slot_size) {
             Ok(p) => {
                 tracing::info!(
                     slots = p.slots(),
                     slot_size = p.slot_size(),
                     "exec: relay pool bound"
                 );
+                let p = std::sync::Arc::new(p);
+                // R-E read-into-slot: one kernel ledger over the session's slots, only when a slot is the engine's
+                // read window (1 MiB), so every whole-object read fits one slot. A session with a ledger reads into
+                // its slots and never copies (a handed-off slot refuses `RelayPool::write`); one without it copies
+                // every relayed GET as before
+                let read_window =
+                    usize::try_from(nv_stx_encoded_store::store::MAX_READ_WINDOW).ok();
+                if read_window == Some(p.slot_size()) {
+                    match nv_stx_kernel::resources::buffers::HostPool::over_slots(
+                        p.slot_memory(),
+                        nv_stx_kernel::resources::buffers::Reuse::SameNamespace,
+                    ) {
+                        Ok(slots) => self.relay_slots = Some(slots),
+                        Err(e) => {
+                            tracing::warn!(err = ?e, "exec: no slot ledger over the relay pool; relayed GETs copy")
+                        }
+                    }
+                }
                 self.relay = Some(p);
                 proto::ResponseEnvelope {
                     status: RpcStatus::Ok.to_wire(),
@@ -2584,6 +2793,11 @@ fn serve(
             })
             .ok()
     });
+    // R4: this session's META spans go to the exec server's span sink
+    #[cfg(feature = "bed-config-source")]
+    if let Some(q) = inflight.as_mut() {
+        q.spans = ctx.exec.as_ref().and_then(|e| e.spans());
+    }
     loop {
         let wake = inflight.as_ref().map(|q| q.wake.as_fd());
         match conn.recv_or_wake(stop, wake) {
@@ -3118,6 +3332,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3334,6 +3549,92 @@ mod tests {
         }
     }
 
+    /// D36 (c), nv-stx8 (SEAM-09 INV-TR-05): an early window the session read before `Accepted` is held, and when the
+    /// stream ends without it (a refusal, a deadline, a cancel, a lost peer: the `ConnStream` drops) its slot reads zero:
+    /// the receive buffer's window bytes and the held decoded copy alike.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn an_early_windows_slot_reads_zero_after_a_refusal() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        let (me, peer) = pair("early-wipe");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let window = px::StreamEvent {
+            event: Some(Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: 4096,
+                window: vec![0xA5; 4096],
+                crc32c: 1,
+            })),
+        };
+        let body = window.encode_to_vec();
+        let len = u32::try_from(body.len()).expect("len");
+        let eh =
+            FrameHeader::new(FrameType::Event, 0, id, len, DecodeLimits::PRE_HELLO).expect("hdr");
+        peer.send(&[&eh.encode()[..], &body[..]].concat())
+            .expect("early window");
+        let n = HEADER_LEN + body.len();
+        {
+            let mut io = ConnStream {
+                conn: &mut conn,
+                id,
+                stop: &stop,
+                meta: None,
+                keys: &keys,
+                pending: std::collections::VecDeque::new(),
+                owed: 0,
+                unwiped: 0,
+            };
+            // the session reads the early window while the worker admits the PUT (keepalive keeps it in `pending`)
+            let ev = io.pump().ok().flatten().expect("the early window");
+            io.pending.push_back(ev);
+            assert_eq!(crate::exec::route_put::StreamIo::held_windows(&io), vec![0]);
+            assert!(
+                io.conn.buf[HEADER_LEN..n].iter().any(|b| *b != 0),
+                "held: its bytes are still in the slot"
+            );
+            // the PUT is refused before Accepted: the stream drops
+        }
+        assert!(
+            conn.buf[..n].iter().all(|b| *b == 0),
+            "the receive slot reads zero after the refusal"
+        );
+        // the held decoded copy is zeroed in place before it is freed
+        let mut held = std::collections::VecDeque::from([window]);
+        wipe_held(&mut held);
+        let Some(Event::WindowPosted(w)) = &held[0].event else {
+            panic!("the held window");
+        };
+        assert_eq!(w.window.len(), 4096);
+        assert!(w.window.iter().all(|b| *b == 0), "the held copy reads zero");
+    }
+
     /// D36 per-window cost, receive side (the rule agreed with lane nv-stx8). PRESERVE: a received PUT window's frame
     /// bytes are not wiped (the decode copied them out; the next frame overwrites them). DENY: every other event
     /// (`Accepted`, with its payload-channel token) and a frame that fails to decode are wiped after the decode.
@@ -3357,6 +3658,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3406,6 +3708,7 @@ mod tests {
             keys: &keys,
             pending: std::collections::VecDeque::new(),
             owed: 0,
+            unwiped: 0,
         };
         // PRESERVE
         let n = send(&window.encode_to_vec());
@@ -3453,6 +3756,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3472,6 +3776,7 @@ mod tests {
             keys: &keys,
             pending: std::collections::VecDeque::new(),
             owed: 0,
+            unwiped: 0,
         };
         let event = |seq: u32| px::StreamEvent {
             event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
@@ -3569,6 +3874,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3590,6 +3896,7 @@ mod tests {
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             if serve {
                 assert_eq!(crate::exec::serve::serving(&mut io, op), Some(()));
@@ -3646,6 +3953,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3676,6 +3984,7 @@ mod tests {
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             assert!(io.send_event(post(262_144, reference.clone())));
             assert!(io.send_event(post(5, b"bytes".to_vec())));
@@ -3766,6 +4075,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3847,6 +4157,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3876,6 +4187,175 @@ mod tests {
         assert!(r.body.is_none());
     }
 
+    /// R4 instrumented cell (lane nv-stx4, XO ruling of 8 November 2026): each META call a session serves on its
+    /// concurrent path writes one span line, in the child form under the lb's root span, named by its method as the
+    /// lb's child class is, `calls` 1, with the host's time. PRESERVE: a forced `ResolveRead` answered OK is
+    /// `meta.resolve_read` `OK`; a forced `LookupCredential` the host fails is `meta.lookup_credential` `FAILED`
+    /// (`failed` 1). DENY: an unsampled, unforced success writes nothing (SEAM-18 §3.14 downstream of the root), and
+    /// no line holds a byte of a request body.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn each_served_meta_call_writes_one_span_line_under_the_lbs_root_span() {
+        use nv_stx_telemetry::trace::{TraceContext, TraceFlags, TraceScope};
+        struct Answers;
+        impl MetaServe for Answers {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                method: u16,
+                body: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                std::thread::sleep(Duration::from_millis(2));
+                if u32::from(method) == meta::method::LOOKUP_CREDENTIAL {
+                    return Err(MetaFailure::Failed(
+                        NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+                    ));
+                }
+                Ok(Zeroizing::new(body.to_vec()))
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let trace = |dev_forced: bool| {
+            TraceContext {
+                flags: TraceFlags {
+                    dev_forced,
+                    ..TraceFlags::default()
+                },
+                scope: TraceScope::Namespace,
+                trace_id: [0xab; 16],
+                parent_span_id: [0x12; 8],
+                sample_rate_ppm: 0,
+            }
+            .encode()
+            .to_vec()
+        };
+        let mount = std::env::temp_dir().join(format!("nvstx-meta-spans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mount);
+        let sink = Arc::new(crate::exec::spans::ExecSpans::default());
+        sink.attach(&mount);
+        let (me, peer) = pair("meta-spans");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let calls = [
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-resolve".to_vec(),
+                true,
+            ),
+            (
+                meta::method::LOOKUP_CREDENTIAL,
+                b"canary-body-lookup".to_vec(),
+                true,
+            ),
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-unsampled".to_vec(),
+                false,
+            ),
+        ];
+        for (method, body, forced) in &calls {
+            let id = lb.open_stream().expect("open");
+            let mut e = envelope(*method, body.clone());
+            e.trace = trace(*forced);
+            let env = e.encode_to_vec();
+            let len = u32::try_from(env.len()).expect("len");
+            let req =
+                FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&req.encode()[..], &env[..]].concat())
+                .expect("request");
+        }
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let host: Arc<dyn MetaServe> = Arc::new(Answers);
+        let mut q = MetaInflight::new().expect("the wake pair");
+        q.spans = Some(Arc::clone(&sink));
+        for _ in &calls {
+            let Recv::Frame(h, n) = conn.recv(&stop) else {
+                panic!("the lb's REQUEST");
+            };
+            assert!(!conn.feed(h, n));
+            let env = proto::Envelope::decode(conn.body(n));
+            conn.wipe(n);
+            assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
+        }
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        sink.sync();
+        let text = std::fs::read_to_string(
+            crate::pools::spool::spool_dir(&mount).join(crate::exec::spans::SPAN_FILE),
+        )
+        .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&mount);
+        let mut lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        lines.sort_by_key(|l| l["op"].as_str().unwrap_or_default().to_owned());
+        let summary: Vec<(&str, u64, u64, &str)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    l["op"].as_str().unwrap(),
+                    l["calls"].as_u64().unwrap(),
+                    l["failed"].as_u64().unwrap(),
+                    l["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("meta.lookup_credential", 1, 1, "FAILED"),
+                ("meta.resolve_read", 1, 0, "OK"),
+            ],
+            "{text}"
+        );
+        let request = nv_stx_types::id::RequestId::from_bytes([0x44; 16])
+            .map(|r| r.to_text())
+            .unwrap_or_else(|_| "invalid".to_owned());
+        for l in &lines {
+            assert_eq!(l["svc"], "storage", "{l}");
+            assert_eq!(l["request_id"], request.as_str(), "{l}");
+            assert_eq!(l["trace_id"], "ab".repeat(16), "{l}");
+            assert_eq!(
+                l["parent_span_id"],
+                "12".repeat(8),
+                "the lb's root span: {l}"
+            );
+            assert!(
+                l["duration_ns"].as_u64().unwrap() >= 2_000_000,
+                "the host's time: {l}"
+            );
+        }
+        assert!(!text.contains("canary"), "no body byte in a span: {text}");
+    }
+
     /// A Ready-free connection for the send-path tests (no session state is read by a send).
     fn send_conn(tag: &str) -> (Conn, SeqpacketSocket) {
         let (me, peer) = pair(tag);
@@ -3888,6 +4368,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -4090,6 +4571,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: cap,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };

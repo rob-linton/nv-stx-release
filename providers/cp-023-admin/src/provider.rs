@@ -1,11 +1,9 @@
 //! The CP-023 provider process's side of `nvpv/1` (SEAM-16 §3.19.5; S1.18 slice 1): the environment the agent
-//! writes through the unit, the systemd socket-activation names (SEAM-19 §3.9 `nv-stx-provider@.socket`), and the
-//! accept loop over [`nv_stx_provider_sdk::nvpv::serve`].
+//! writes through the unit, the socket-activation name of its listener (SEAM-19 §3.9 `nv-stx-provider@.socket`), and
+//! the accept loop over [`nv_stx_provider_sdk::nvpv::serve`].
 //!
-//! `main` is not wired to this module yet. Taking over the inherited listening descriptor needs `from_raw_fd`, which
-//! is `unsafe`, and this crate is `#![forbid(unsafe_code)]`; a follow-up wires `main` to a safe `listen_fds` helper
-//! once the SEAM-16 and SEAM-01 owners add one to nv-stx-provider-sdk. Until then [`activation_fd`] only names the
-//! descriptor, and the agent's tests drive [`serve_listener`] on a listener they bind.
+//! `main` adopts the listener with `nv_stx_provider_sdk::activation::listener` ([`FD_NAME`]), the one rule set for a
+//! socket-activated provider (SEAM-16 OD-EXT-36 (a)), then serves it with [`serve_listener`].
 
 use std::fmt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -24,26 +22,11 @@ pub const ENV_RELEASE_DIGEST: &str = "NVSTX_PROVIDER_RELEASE_DIGEST";
 /// The agent's uid, decimal: the only account whose sessions are served (`SO_PEERCRED`).
 pub const ENV_HOST_UID: &str = "NVSTX_PROVIDER_HOST_UID";
 
-/// sd_listen_fds(3): the pid the descriptors were passed to.
-pub const ENV_LISTEN_PID: &str = "LISTEN_PID";
-
-/// sd_listen_fds(3): how many descriptors were passed, from [`SD_LISTEN_FDS_START`].
-pub const ENV_LISTEN_FDS: &str = "LISTEN_FDS";
-
-/// sd_listen_fds(3): the `FileDescriptorName=` of each passed descriptor, `:`-separated, in order.
-pub const ENV_LISTEN_FDNAMES: &str = "LISTEN_FDNAMES";
-
 /// The `FileDescriptorName=` of the provider's `nvpv/1` socket.
 pub const FD_NAME: &str = "nvpv";
 
-/// sd_listen_fds(3): the first passed descriptor.
-pub const SD_LISTEN_FDS_START: i32 = 3;
-
 /// sysexits(3) `EX_CONFIG`: every environment refusal (SEAM-19 §3.5: 78 is never restarted).
 pub const EX_CONFIG: u8 = 78;
-
-/// The most descriptors a unit may pass; more is a malformed environment, never a large allocation.
-const MAX_LISTEN_FDS: usize = 64;
 
 /// The status every `DISPATCH` answers in slice 1, where CP-023 has no routes yet (nv-stx6's ruling 4).
 pub const NO_ROUTES_STATUS: &str = "ERR_FEATURE_PLANNED";
@@ -151,42 +134,6 @@ fn parse_decimal(s: &str) -> Option<u64> {
         return None;
     }
     s.parse().ok()
-}
-
-/// The descriptor of the `nvpv` socket systemd passed to this process (sd_listen_fds(3)), from the activation
-/// variables read through `get` and this process's pid. It takes nothing over: adopting the descriptor is the
-/// follow-up's safe SDK helper.
-///
-/// # Errors
-/// [`EnvError`] naming the variable: [`ENV_LISTEN_PID`] absent or not `own_pid`, [`ENV_LISTEN_FDS`] absent, zero or
-/// not decimal, or [`ENV_LISTEN_FDNAMES`] absent, of another length than `LISTEN_FDS`, or without `nvpv`.
-pub fn activation_fd(get: impl Fn(&str) -> Option<String>, own_pid: u32) -> Result<i32, EnvError> {
-    let pid = get(ENV_LISTEN_PID).ok_or_else(|| env_err(ENV_LISTEN_PID, "is not set"))?;
-    if parse_decimal(&pid) != Some(u64::from(own_pid)) {
-        return Err(env_err(ENV_LISTEN_PID, "does not name this process"));
-    }
-    let fds = get(ENV_LISTEN_FDS).ok_or_else(|| env_err(ENV_LISTEN_FDS, "is not set"))?;
-    let n = parse_decimal(&fds)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| (1..=MAX_LISTEN_FDS).contains(n))
-        .ok_or_else(|| env_err(ENV_LISTEN_FDS, "must be a decimal count from 1 to 64"))?;
-    let names = get(ENV_LISTEN_FDNAMES).ok_or_else(|| env_err(ENV_LISTEN_FDNAMES, "is not set"))?;
-    let names: Vec<&str> = names.split(':').collect();
-    if names.len() != n {
-        return Err(env_err(
-            ENV_LISTEN_FDNAMES,
-            "must name exactly LISTEN_FDS descriptors",
-        ));
-    }
-    let index = names
-        .iter()
-        .position(|name| *name == FD_NAME)
-        .ok_or_else(|| env_err(ENV_LISTEN_FDNAMES, "names no `nvpv` descriptor"))?;
-    // n ≤ 64, so the index always fits
-    i32::try_from(index)
-        .ok()
-        .and_then(|i| SD_LISTEN_FDS_START.checked_add(i))
-        .ok_or_else(|| env_err(ENV_LISTEN_FDNAMES, "names no `nvpv` descriptor"))
 }
 
 /// The slice-1 handler: CP-023 has no routes yet, so every `DISPATCH` answers [`NO_ROUTES_STATUS`] (nv-stx6's

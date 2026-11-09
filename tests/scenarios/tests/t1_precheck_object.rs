@@ -681,11 +681,16 @@ fn py(code: &str) -> String {
 /// this test in another lane would take them: the whole body holds a host-wide flock (`test-slice.lock` in the claim
 /// directory, a bounded wait), so concurrent copies run one after another instead of reddening each other.
 /// - **PRESERVE:** every claimed port lies outside the kernel's ephemeral range (read here from /proc); 16 concurrent
-///   claimers on a 16-port band hold 16 distinct ports; a port held by another process is claimable again once that
-///   process exits; ScratchArm releases its claim when the arm is removed.
+///   claimers on a 48-port band, one of whose ports a plain listener occupies, hold 16 distinct ports and never the
+///   occupied one; a port held by another process is claimable again once that process exits; ScratchArm releases its
+///   claim when the arm is removed.
 /// - **DENY:** while another process holds the only port, or a listener occupies it, a claim is a LocalRowError, never
-///   a fallback; a 17th claim on the full 16-port band is refused (exhaustion); a band inside the kernel's range (an
+///   a fallback; a claim on a fully held 2-port band is refused (exhaustion); a band inside the kernel's range (an
 ///   injected range file), a band outside the test slice, and T1_TEST_PORT_BAND without T1_TEST are refused.
+/// - The race's band has spare ports because other tests on a shared builder bind random loopback ports below the
+///   ephemeral range without claiming them (lb_ready.rs `free_port`, real_console_e2e.rs `pick_port`): on the old
+///   16-port band one such listener left a claimer refused (train run 0954 on b2; reproduced on b1 with a plain listener
+///   on one band port: 15 distinct, 1 refused, the 17th refused).
 #[test]
 fn scratch_arm_ports_are_claimed_outside_the_ephemeral_range() {
     let out = py(r##"
@@ -753,12 +758,29 @@ res["after_exit"] = claim("31950-31950")
 l = socket.socket(); l.bind(("127.0.0.1", 31951)); l.listen(1)
 res["listener"] = claim("31951-31951")
 l.close()
-# 16 claimers on a 16-port band, all started before any is read (they race), each holding until released; then a 17th
-kids = [spawn("31960-31975", i) for i in range(16)]
+# 16 claimers, all started before any is read (they race), each holding until released, on a 48-port band with room to
+# spare: other tests on a shared host bind random loopback ports below the ephemeral range without claiming them
+# (lb_ready.rs free_port, real_console_e2e.rs pick_port), and on a band with no spare port one such listener left a
+# claimer refused (train run 0954). One band port is held by a plain listener here, so a skipped occupied port is part
+# of the property: the 16 still hold 16 distinct ports, never the occupied one
+occupant = socket.socket()
+try:
+    occupant.bind(("127.0.0.1", 31947)); occupant.listen(1)
+except OSError:
+    pass  # another program already occupies it: still an occupied, unclaimed port
+kids = [spawn("31900-31947", i) for i in range(16)]
 ports = [held(k) for k in kids]
 res["ports"] = ports
 res["distinct"] = len({p for p in ports if p is not None})
-res["seventeenth"] = claim("31960-31975")
+res["occupied_taken"] = 31947 in ports
+for k in kids:
+    k.stdin.close(); k.wait()
+occupant.close()
+# exhaustion: a band whose every port is held (or, on a shared host, otherwise in use) refuses the next claim
+kids = [spawn("31960-31961", i) for i in range(2)]
+for k in kids:
+    held(k)
+res["seventeenth"] = claim("31960-31961")
 for k in kids:
     k.stdin.close(); k.wait()
 shutil.rmtree(ENVS)
@@ -865,8 +887,18 @@ print(json.dumps(res))
         r["listener"][0], "refused",
         "a port in use was claimed: {r}"
     );
-    assert_eq!(r["distinct"], 16, "concurrent claimers shared a port: {r}");
-    assert_eq!(r["seventeenth"][0], "refused", "{r}");
+    assert_eq!(
+        r["distinct"], 16,
+        "concurrent claimers shared a port or one was refused with room left: {r}"
+    );
+    assert_eq!(
+        r["occupied_taken"], false,
+        "a port a listener occupies was claimed: {r}"
+    );
+    assert_eq!(
+        r["seventeenth"][0], "refused",
+        "a claim on a fully held band: {r}"
+    );
     assert_eq!(
         r["inside_range"][0], "refused",
         "a band inside the kernel's range was used: {r}"

@@ -481,21 +481,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // the packages store serves the upload routes, over HTTP and (WP-D1-02 E1) over the console channel
+    let packages = mgmt::package::open_for_node(
+        bed_state,
+        platform,
+        now.saturating_mul(1000),
+        node.journal.clone(),
+        devmode.clone(),
+        &share,
+        staging_budget,
+    );
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
         // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
         // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
         .with_resource_policy(Some(resources))
-        .with_packages(mgmt::package::open_for_node(
-            bed_state,
-            platform,
-            now.saturating_mul(1000),
-            node.journal.clone(),
-            devmode.clone(),
-            &share,
-            staging_budget,
-        ))
+        .with_packages(packages.clone())
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
         // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
@@ -513,7 +515,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )
             .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
             .ok()
-            .map(std::sync::Arc::new),
+            // T6a: the channel's HELLO reports the node's mode and development epoch
+            .map(|h| {
+                std::sync::Arc::new(
+                    h.with_devmode(devmode.clone())
+                        .with_packages(packages.clone()),
+                )
+            }),
         )
         .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]
@@ -630,7 +638,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the listener runs until the service returns; the runtime's shutdown drops it and every connection
     // one host for both sockets: the claim's account and sessions are the ones login, me and logout see
-    let claim_host = std::sync::Arc::new(claim_host);
+    // S4.2 c: POST /v1/search reaches the CP-019 broker at <runtime_dir>/mdbroker/broker.sock (SEAM-12 0x0026); a
+    // storage that does not serve it answers 503 per request, never at start
+    let claim_host = std::sync::Arc::new(claim_host.with_broker(Some(std::sync::Arc::new(
+        mgmt::search::UnixBrokerClient::under(&runtime_dir),
+    ))));
     let _server = tokio::spawn(mgmt::listener::serve(
         listeners,
         std::sync::Arc::clone(&tls),

@@ -5684,6 +5684,7 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
         &["nv-stx-kms-core", "nv-stx-kms-proto"],
     ),
     ("provider-attest-tpm", &["nv-stx-verifier"]),
+    ("bmc-redfish", &["nv-stx-types"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
@@ -7670,15 +7671,8 @@ mod tests {
             }
         }
         // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
-        // vacuously). DebugGrantId is agent-issued in SEAM-02 §3.2 too, but deferred until a slice needs it, so it
-        // stays refused until its own grant.
-        for k in [
-            "TenantId",
-            "BucketId",
-            "AdmissionId",
-            "RequestId",
-            "DebugGrantId",
-        ] {
+        // vacuously).
+        for k in ["TenantId", "BucketId", "AdmissionId", "RequestId"] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
                 assert!(
@@ -7686,6 +7680,14 @@ mod tests {
                     "{k}: {v:?}"
                 );
             }
+        }
+        // DENY: DebugGrantId 0x001E is retired (operator ruling q78), so it is refused as a retired kind
+        for src in forms("DebugGrantId") {
+            let v = mint_call_violations("nv-stx-agent", &src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("a retired DM registry kind")),
+                "DebugGrantId: {v:?}"
+            );
         }
         // DENY: the helper binary and the CLI have no mint-ids grant
         for pkg in ["nv-stx-helper", "nv-stxctl"] {
@@ -7698,6 +7700,49 @@ mod tests {
                 [
                     "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3",
                     "0x00D0"
+                ]
+                .map(String::from)
+                .to_vec()
+            )
+        );
+    }
+
+    /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,
+    /// condition 4): nv-stx-console mints `AuditEventId` 0x00A3 for its own C1 records, and its grant is exactly this
+    /// list, so a later widening fails here.
+    #[test]
+    fn ct_ws_23_console_mints_its_c1_audit_event_ids() {
+        let l = layers();
+        for src in [
+            "fn audit() { let id = AuditEventId::generate(&mut e); }",
+            "fn audit() { let id = TypedId::<AuditEventKind>::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(v.is_empty(), "{v:?}");
+        }
+        for src in [
+            "fn audit() { let id = NodeId::generate(&mut e); }",
+            "fn audit() { let id = TenantId::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            l.mint_kinds().get("nv-stx-console").cloned(),
+            Some(
+                [
+                    "0x000F",
+                    "0x0016",
+                    "0x0017",
+                    "0x0018",
+                    "0x001D",
+                    "0x00A3",
+                    "0x00C0-0x00CF",
+                    "0x00D0",
+                    "0x00E8"
                 ]
                 .map(String::from)
                 .to_vec()
@@ -8402,13 +8447,16 @@ mod tests {
         ];
         assert_eq!(retired.len(), 32);
         for (n, c) in retired {
-            assert_eq!(l.kinds.alias(n), Some((*c, true)), "{n}");
+            // DebugGrantId 0x001E was retired by operator ruling q78 (it keeps its code and emits no type)
+            let active = *n != "DebugGrantId";
+            assert_eq!(l.kinds.alias(n), Some((*c, active)), "{n}");
             let m = format!("{}Kind", n.strip_suffix("Id").unwrap());
-            assert_eq!(l.kinds.marker(&m), Some((*c, true)), "{m}");
+            assert_eq!(l.kinds.marker(&m), Some((*c, active)), "{m}");
         }
         // the registry knows the kind the excerpt lacked, and a retired kind resolves as retired
         assert_eq!(l.kinds.alias("ScopedCapabilityId"), Some((0x00D6, true)));
         assert_eq!(l.kinds.alias("UpgradeId"), Some((0x001C, false)));
+        assert_eq!(l.kinds.alias("DebugGrantId"), Some((0x001E, false)));
         let text = include_str!("../../../schemas/workspace/layers.toml");
         assert!(!l.mint.contains_key("kind-codes"));
         assert!(
@@ -11344,6 +11392,15 @@ mod tests {
             )],
         );
         format.features.insert("pcre-regex".into(), vec![]);
+        // the SEAM-26 §3.6 recovery-path selector name, in its one listed package
+        let types = src_pkg(
+            "nv-stx-types",
+            "p-types",
+            &[(
+                "src/platform.rs",
+                "pub fn rec(r: &str) -> bool { matches!(r, \"rshim\" | \"bmc-redfish\") }\n",
+            )],
+        );
         let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
         let outside = [
             src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
@@ -11364,7 +11421,7 @@ mod tests {
             ),
         ];
         let mut pkgs = vec![
-            member, identity, kms_core, kms_proto, verifier, topology, format,
+            member, identity, kms_core, kms_proto, verifier, topology, format, types,
         ];
         pkgs.extend(outside);
         let scan = scan62(pkgs);
@@ -11522,7 +11579,7 @@ mod tests {
         // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
         assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
         assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
-        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 4);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 5);
         assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
     }
 
@@ -11555,6 +11612,16 @@ mod tests {
         };
         let verifier =
             |src: &str| src_pkg("nv-stx-verifier", "s-verifier", &[("src/main.rs", src)]);
+        let types = || {
+            src_pkg(
+                "nv-stx-types",
+                "s-types",
+                &[(
+                    "src/platform.rs",
+                    "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
+                )],
+            )
+        };
         let run = |pkgs: Vec<Pkg>| {
             let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
             let f = check_attestation_boundary(&ws(pkgs), &l);
@@ -11567,6 +11634,7 @@ mod tests {
         let f = run(vec![
             identity("s-identity", "nv-stx-identity"),
             kms(),
+            types(),
             verifier(product),
         ]);
         assert!(f.ok(), "{f:?}");
@@ -11574,6 +11642,7 @@ mod tests {
         let f = run(vec![
             identity("s-identity2", "nv-stx-identity"),
             kms(),
+            types(),
             verifier(in_test),
         ]);
         assert!(
@@ -11584,6 +11653,7 @@ mod tests {
         let f = run(vec![
             identity("s-agent", "nv-stx-agent"),
             kms(),
+            types(),
             verifier(product),
         ]);
         for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
@@ -11593,6 +11663,26 @@ mod tests {
             );
             assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
         }
+        // DENY: the SEAM-26 selector name is allowed in nv-stx-types only; in another core package it is refused, and
+        // the entry, with no site left in its own package, is stale
+        let f = run(vec![
+            identity("s-identity3", "nv-stx-identity"),
+            kms(),
+            src_pkg(
+                "nv-stx-net",
+                "s-net",
+                &[(
+                    "src/lib.rs",
+                    "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
+                )],
+            ),
+            verifier(product),
+        ]);
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"bmc-redfish\" matches no product site of [\"nv-stx-types\"]"),
+            "{f:?}"
+        );
+        assert!(f.has("INV-WS-62: (d) nv-stx-net: src/lib.rs"), "{f:?}");
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
@@ -11940,7 +12030,7 @@ mod tests {
             .iter()
             .map(|a| a.literal.clone())
             .collect();
-        assert_eq!(listed.len(), 4, "the committed allowlist");
+        assert_eq!(listed.len(), 5, "the committed allowlist");
         assert_eq!(scan.literals_matched, listed);
         for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
             assert!(

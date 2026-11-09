@@ -23,7 +23,10 @@
 //!   `nvstx://dev-<id>/cl_<node bits>/node/<node>/role/<role>` and no URI 2, where the cluster is the `ClusterId`
 //!   carrying the `NodeId`'s bits (through `TypedId::from_bytes`, the public decoding constructor, never a mint);
 //!   BasicConstraints CA=false; KU digitalSignature; EKU serverAuth and clientAuth; ECDSA P-256 SHA-256; valid from
-//!   issue − 300 s to `min(root notAfter, issue + 24 h)`. Roles: `lb`, `storage`, `metadata-tikv`, `metadata-pd` only.
+//!   issue − 300 s to `min(root notAfter, issue + 24 h)`. Roles: [`DEV_ROOT_ROLES`] only.
+//! * **Service admission (WP-D3-17 slice 2).** [`DevRoot::issue_admitted`] issues the same leaf for a service the
+//!   development verifier admitted, against a proof of possession over [`svc_pop_message`] (bound to the device
+//!   decision, no nonce); this module still parses no CSR (INV-ID-32).
 //! * **Keys (INV-ID-14).** The root key never leaves the store (every signature is `ServiceKeyStore::sign`), and the
 //!   store zeroizes each in-memory copy of the PKCS#8 document; no `Debug` output carries key bytes.
 //! * **Time.** Every time is the caller's ([`IssueTime`]); nothing here reads a clock.
@@ -71,14 +74,22 @@ pub const P256_POINT_LEN: usize = 65;
 pub const DEV_ID_HEX_LEN: usize = 16;
 /// The roles the development root issues for (Q3). `Verifier` (S4.17, WP-D3-17 slice 1): the development verifier's
 /// `verifier.api` server leaf (SEAM-13 §3.13 "`svc` leaf `verifier`"), issued by this root, never by the verifier's
-/// own signer (INV-ID-41).
-pub const DEV_ROOT_ROLES: [ServiceRole; 5] = [
+/// own signer (INV-ID-41). `Agent` (WP-D3-17 slice 2, XO ruling (i)): the card agent's `svc` leaf at mode entry, the
+/// identity the development verifier accepts for `RequestServiceAdmission` (an `MK` session may not, INV-ID-44).
+/// `Kms` (WP-D3-15 task 0, OD-ID-17 (c)): the development KMS's leaf, which the verifier's service admission issues
+/// through [`DevRoot::issue_admitted`] once WP-D3-17 task 3 takes over.
+pub const DEV_ROOT_ROLES: [ServiceRole; 7] = [
     ServiceRole::Lb,
     ServiceRole::Storage,
     ServiceRole::MetadataTikv,
     ServiceRole::MetadataPd,
     ServiceRole::Verifier,
+    ServiceRole::Agent,
+    ServiceRole::Kms,
 ];
+
+/// The domain-separation label of a service admission's proof of possession (WP-D3-17 slice 2).
+pub const SVC_POP_LABEL: &[u8] = b"nv-stx/svc-admission-pop/v1";
 
 /// The root key's name in its [`FileKeyStore`] (file `root.p8`).
 const ROOT_KEY: &str = "root";
@@ -181,6 +192,8 @@ pub struct DevLeaf {
     pub uri: String,
     /// Its `notAfter`, Unix seconds.
     pub not_after: u64,
+    /// Its serial number's content octets (a service decision's key 34 `cert_serial`).
+    pub serial: Vec<u8>,
 }
 
 impl fmt::Debug for DevLeaf {
@@ -188,6 +201,39 @@ impl fmt::Debug for DevLeaf {
         f.debug_struct("DevLeaf")
             .field("uri", &self.uri)
             .field("not_after", &self.not_after)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A card agent's `agent` identity from [`DevRoot::issue_agent_identity`]: the leaf and its PKCS#8 private key.
+pub struct AgentIdentity {
+    leaf: DevLeaf,
+    pkcs8: crate::keystore::Zeroizing<Vec<u8>>,
+}
+
+impl AgentIdentity {
+    /// The `agent` leaf.
+    pub fn leaf(&self) -> &DevLeaf {
+        &self.leaf
+    }
+
+    /// The leaf's private key, PKCS#8 DER, for the agent's TLS client identity only (never logged or exported,
+    /// SEAM-13 INV-ID-14).
+    pub fn private_key_pkcs8(&self) -> &[u8] {
+        &self.pkcs8
+    }
+
+    /// SHA-256 of the leaf certificate's DER, lowercase hex (what the agent logs at issuance).
+    pub fn fingerprint_hex(&self) -> String {
+        lower_hex(digest(&SHA256, self.leaf.cert_der.as_ref()).as_ref())
+    }
+}
+
+impl fmt::Debug for AgentIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-13 INV-ID-14: no key bytes
+        f.debug_struct("AgentIdentity")
+            .field("leaf", &self.leaf)
             .finish_non_exhaustive()
     }
 }
@@ -256,6 +302,31 @@ pub fn pop_message(
     m
 }
 
+/// What a service key signs to prove possession in a service admission (WP-D3-17 slice 2): `SVC_POP_LABEL ‖ 0x00 ‖
+/// trust domain ‖ 0x00 ‖ NodeId (16) ‖ device AdmissionId (16) ‖ be64(config_generation) ‖ role token`. The trust
+/// domain carries no NUL, every other field but the trailing role token has a fixed length, so the concatenation is
+/// unambiguous. It carries no nonce: a replayed proof can only re-certify the same key for the same node, role and
+/// device decision, which only its holder can use.
+pub fn svc_pop_message(
+    trust_domain: &str,
+    node: &NodeId,
+    role: ServiceRole,
+    device_admission: &[u8; 16],
+    config_generation: u64,
+) -> Vec<u8> {
+    let role = role_token(role).as_bytes();
+    let mut m = Vec::with_capacity(SVC_POP_LABEL.len() + trust_domain.len() + 42 + role.len());
+    m.extend_from_slice(SVC_POP_LABEL);
+    m.push(0);
+    m.extend_from_slice(trust_domain.as_bytes());
+    m.push(0);
+    m.extend_from_slice(node.as_bytes());
+    m.extend_from_slice(device_admission);
+    m.extend_from_slice(&config_generation.to_be_bytes());
+    m.extend_from_slice(role);
+    m
+}
+
 /// The `ClusterId` of a development leaf: the `NodeId`'s 128 bits, through the public decoding constructor (Q4; not a
 /// mint, SEAM-01 `[mint]` is not involved).
 pub fn dev_cluster(node: &NodeId) -> Result<ClusterId, DevRootError> {
@@ -288,6 +359,25 @@ fn root_params() -> CertificateParams {
     p.extended_key_usages = Vec::new();
     p.key_identifier_method = KeyIdMethod::Sha256;
     p
+}
+
+/// The checks both issue paths run first: the role is one of [`DEV_ROOT_ROLES`], the key is a 65-byte uncompressed
+/// point and aws-lc-rs accepts it on P-256.
+fn checked_key(
+    public_key: &[u8],
+    role: ServiceRole,
+) -> Result<aws_lc_rs::signature::ParsedPublicKey, DevRootError> {
+    // SEAM-13 OD-ID-17: the development root issues only the roles of a development card, the development verifier's
+    // listener leaf and the leaves its service admission grants
+    if !DEV_ROOT_ROLES.contains(&role) {
+        return Err(DevRootError::RoleNotAllowed(role));
+    }
+    if public_key.len() != P256_POINT_LEN || public_key.first() != Some(&0x04) {
+        return Err(DevRootError::KeyFormat);
+    }
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public_key)
+        .parse()
+        .map_err(|_| DevRootError::KeyNotOnCurve)
 }
 
 /// Reads a file of the root: a regular file owned by the process uid, mode 0600, at most `max` bytes.
@@ -584,22 +674,101 @@ impl DevRoot {
         nonce: &[u8; NONCE_LEN],
         now: IssueTime,
     ) -> Result<DevLeaf, DevRootError> {
-        // SEAM-13 OD-ID-17: the development root issues only the data-plane and metadata roles of a development card,
-        // and the development verifier's listener leaf
-        if !DEV_ROOT_ROLES.contains(&role) {
-            return Err(DevRootError::RoleNotAllowed(role));
-        }
-        if public_key.len() != P256_POINT_LEN || public_key.first() != Some(&0x04) {
-            return Err(DevRootError::KeyFormat);
-        }
-        let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public_key)
-            .parse()
-            .map_err(|_| DevRootError::KeyNotOnCurve)?;
+        let key = checked_key(public_key, role)?;
         // the nonce is spent before the signature is checked, so a failed proof cannot be retried with it
         self.spend(nonce)?;
         // SEAM-13 INV-ID-08: the leaf is issued only to the holder of the key it certifies
         key.verify_sig(&pop_message(&self.trust_domain, node, role, nonce), pop)
             .map_err(|_| DevRootError::PopInvalid)?;
+        self.build_leaf(public_key, node, role, now)
+    }
+
+    /// Issues a development leaf for a service the development verifier admitted (WP-D3-17 slice 2, SEAM-13 §3.12):
+    /// as [`DevRoot::issue`], but the proof of possession is `pop` over [`svc_pop_message`] for the device decision
+    /// `device_admission` and `config_generation`, with no root nonce (the request is one round trip). The proof is
+    /// checked here, by the issuer, whatever the caller checked before (INV-ID-08).
+    ///
+    /// # Errors
+    /// As [`DevRoot::issue`], without `NonceUnknown`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the issue arguments with the decision binding in place of the nonce"
+    )]
+    pub fn issue_admitted(
+        &self,
+        public_key: &[u8],
+        pop: &[u8],
+        node: &NodeId,
+        role: ServiceRole,
+        device_admission: &[u8; 16],
+        config_generation: u64,
+        now: IssueTime,
+    ) -> Result<DevLeaf, DevRootError> {
+        let key = checked_key(public_key, role)?;
+        // SEAM-13 INV-ID-08: the leaf is issued only to the holder of the key it certifies
+        key.verify_sig(
+            &svc_pop_message(
+                &self.trust_domain,
+                node,
+                role,
+                device_admission,
+                config_generation,
+            ),
+            pop,
+        )
+        .map_err(|_| DevRootError::PopInvalid)?;
+        self.build_leaf(public_key, node, role, now)
+    }
+
+    /// The card agent's `agent` identity at development-mode entry (WP-D3-17, XO ruling (i)): a fresh P-256 key drawn
+    /// here, its proof of possession over [`pop_message`] with a root nonce, and the leaf from [`DevRoot::issue`], the
+    /// one issuer. It is the identity the development verifier accepts for `RequestServiceAdmission`; the agent holds
+    /// it in memory only, next to the root, and drops it with the root.
+    ///
+    /// # Errors
+    /// As [`DevRoot::issue`]; `Random` when the key cannot be drawn.
+    pub fn issue_agent_identity(
+        &self,
+        node: &NodeId,
+        now: IssueTime,
+    ) -> Result<AgentIdentity, DevRootError> {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = SystemRandom::new();
+        // SEAM-13 INV-ID-14: the PKCS#8 document is held only in a zeroizing buffer and never printed
+        let pkcs8 = crate::keystore::Zeroizing::new(
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+                .map_err(|_| DevRootError::Random)?
+                .as_ref()
+                .to_vec(),
+        );
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8)
+            .map_err(|_| DevRootError::KeyFormat)?;
+        let nonce = self.nonce()?;
+        let pop = key
+            .sign(
+                &rng,
+                &pop_message(&self.trust_domain, node, ServiceRole::Agent, &nonce),
+            )
+            .map_err(|_| DevRootError::Random)?;
+        let leaf = self.issue(
+            key.public_key().as_ref(),
+            pop.as_ref(),
+            node,
+            ServiceRole::Agent,
+            &nonce,
+            now,
+        )?;
+        Ok(AgentIdentity { leaf, pkcs8 })
+    }
+
+    /// The leaf for a checked key and role (both issue paths, after their proof of possession).
+    fn build_leaf(
+        &self,
+        public_key: &[u8],
+        node: &NodeId,
+        role: ServiceRole,
+        now: IssueTime,
+    ) -> Result<DevLeaf, DevRootError> {
         if now.0 >= self.not_after {
             return Err(DevRootError::RootExpired);
         }
@@ -617,7 +786,9 @@ impl DevRoot {
         }
         let mut p = CertificateParams::default();
         set_validity(&mut p, not_before, not_after)?;
-        p.serial_number = Some(serial()?);
+        let sn = serial()?;
+        let serial_bytes = sn.to_bytes();
+        p.serial_number = Some(sn);
         let mut dn = DistinguishedName::new();
         dn.push(
             DnType::CommonName,
@@ -649,6 +820,7 @@ impl DevRoot {
             cert_der: cert.into(),
             uri,
             not_after,
+            serial: serial_bytes,
         })
     }
 }

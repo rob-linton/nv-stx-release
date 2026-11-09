@@ -63,6 +63,14 @@ fn a_patch_needs_the_current_revision_and_an_admin_and_the_list_filters_by_its_l
                 vec![
                     Rec::Device(device(&a, &["observe"])),
                     Rec::Device(device(&b, &["observe"])),
+                    // WP-D3-29 R5: a device may name only a group the console holds
+                    Rec::Group(crate::store::groups::DeviceGroup {
+                        id: lab.clone(),
+                        name: "lab".to_owned(),
+                        revision: 1,
+                        created_unix_ms: 0,
+                        deleted: false,
+                    }),
                 ],
                 (),
             ))

@@ -46,4 +46,5 @@ pub mod read;
 pub mod reclaim;
 pub mod reconcile;
 pub mod stage;
+pub mod tagging;
 pub mod write;

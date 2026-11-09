@@ -373,9 +373,30 @@ fn wp_m0_04_fsp01_registry_draft_follows_seam_26() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(no_sel, listed);
-    // nv-stx8's WP-M0-09 asks stay explicit
-    assert!(reg["nvmeof_sf_backing_function"].get("no_data").is_some());
-    assert!(reg["rdma_holders"]["post_upgrade"]["value"].is_null());
+    // nv-stx8's WP-M0-09 asks, answered by the 8 Nov 2026 card read: the NVMe-oF SF's parent PF and sfnum, and the
+    // post-upgrade RDMA holders of every function with the state of the F13 positive control
+    let sf = &reg["nvmeof_sf_backing_function"]["value"];
+    assert!(sf["pf"].as_str().is_some_and(bdf), "{sf}");
+    assert!(sf["sfnum"].is_u64(), "{sf}");
+    assert!(reg["nvmeof_sf_backing_function"]["no_data"].is_null());
+    let post = &reg["rdma_holders"]["post_upgrade"];
+    for dev in ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "user_space"] {
+        assert!(
+            post["value"][dev].as_str().is_some_and(|s| !s.is_empty()),
+            "{dev}"
+        );
+    }
+    assert!(
+        post["positive_control"]
+            .as_str()
+            .is_some_and(|s| s.contains("F13"))
+    );
+    // the function behind the NVMe-oF SF is addressed as that SF, never as its parent PF's `fn/`
+    let sf_sel = format!("sf/{}/{}", sf["pf"].as_str().unwrap(), sf["sfnum"]);
+    assert!(
+        recs.iter()
+            .any(|r| r["kind"] == "NetworkFunction" && r["selector"] == sf_sel.as_str())
+    );
 }
 
 type Mutation = Box<dyn Fn(&mut Value)>;
@@ -425,7 +446,8 @@ fn wp_m0_04_registry_falsification_each_broken_rule_fails() {
         (
             "null-without-reason",
             Box::new(|r: &mut Value| {
-                let i = idx(r, "R3");
+                // R14 (the boot NVMe id) is still NO DATA; R3 has its selector since the 8 Nov card read
+                let i = idx(r, "R14");
                 r["records"][i].as_object_mut().unwrap().remove("no_data");
             }),
         ),

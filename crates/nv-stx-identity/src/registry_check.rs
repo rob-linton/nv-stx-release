@@ -35,6 +35,12 @@ fn all() -> Vec<IdCode> {
         IdCode::CertExpired,
         // the identity-floor refusals (floors::FloorError::code, §3.3)
         IdCode::FloorRollback,
+        // the verifier's no-admitted-time refusal (CT-ID-37)
+        IdCode::TimeUntrusted,
+        // the development verifier's service-admission role refusal (WP-D3-17 slice 2)
+        IdCode::RoleMismatch,
+        // the revocation feed's consumer refusal (revocation::FeedError::code, §3.16)
+        IdCode::RevocationFeedStale,
     ];
     for c in every {
         match c {
@@ -60,7 +66,10 @@ fn all() -> Vec<IdCode> {
             | IdCode::AdmissionExpired
             | IdCode::AdmissionRevoked
             | IdCode::CertExpired
-            | IdCode::FloorRollback => {}
+            | IdCode::FloorRollback
+            | IdCode::TimeUntrusted
+            | IdCode::RoleMismatch
+            | IdCode::RevocationFeedStale => {}
         }
     }
     every.to_vec()
@@ -72,7 +81,7 @@ fn all() -> Vec<IdCode> {
 #[test]
 fn id_codes_are_registered() {
     let codes = all();
-    assert_eq!(codes.len(), 23);
+    assert_eq!(codes.len(), 26);
     for c in codes {
         let e = nv_stx_errors::registry::lookup_name(c.as_str())
             .unwrap_or_else(|| panic!("{} is raised but not registered", c.as_str()));

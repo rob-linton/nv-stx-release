@@ -1,0 +1,37 @@
+; x-nv-stx-seam: SEAM-26
+; x-nv-stx-seam-version: 1.0
+;
+; The platform-resource selector grammar (SEAM-26 §3.2, RFC 5234 ABNF), copied from the seam document; the seam
+; document is the contract and this file follows it. A ResourceId is node_id (16 bytes, SEAM-02) || selector; its
+; display form is "<NodeId text>:<selector>". Canonical-form rules the ABNF alone does not state (SEAM-26 §3.2):
+; - characters [a-z0-9:./_%-] only, at most 200 bytes; any other byte of a vendor identifier is written %hh in
+;   lower-case hex, and only such a byte is escaped (an ACPI name is lower-cased instead of escaped);
+; - hex digits are lower case (RFC 5234 HEXDIG is case-insensitive; the canonical form is not);
+; - one canonical form per resource: a decimal field has no leading zero (implementation reading, nv-stx-types
+;   platform.rs; owed as a SEAM-26 row);
+; - "serial." parses but is never committed to a record or fixture.
+; Implemented by nv_stx_types::platform::Selector; golden vectors in fixtures/selectors.json (CT-NVP-01).
+
+selector   = lifecycle / esw / mirror / fn / sf / queues / blk / ctrl / clock / rec
+lifecycle  = "lifecycle/card" [ "/" component ]
+component  = "nic-fw" / "bmc-fw" / "dpu-os" / "uefi" / "power"
+esw        = "esw/" bdf
+mirror     = "mirror/" bdf "/" 1*3DIGIT
+fn         = "fn/" bdf
+sf         = "sf/" bdf "/" 1*5DIGIT
+queues     = "q/" ( fn / sf ) "/" qclass
+qclass     = "eth" / "rdma" / "doca-" 1*16(ALPHA / DIGIT)
+blk        = "blk/" ( "eui." 16HEXDIG / "nguid." 32HEXDIG / "wwn." 1*64HEXDIG
+                      / "nvmeof." nqn "/" 1*10DIGIT / "serial." 1*64sel-char "/" 1*10DIGIT
+                      / "mmc." mmc-host )
+mmc-host   = "acpi." 1*8lcalnum ":" 1*16lcalnum
+           / "acpipath." 1*120path-char
+           / "dt." 1*150path-char
+lcalnum    = %x61-7A / DIGIT
+path-char  = %x61-7A / DIGIT / ":" / "." / "_" / "%" / "-"
+sel-char   = %x61-7A / DIGIT / ":" / "." / "/" / "_" / "%" / "-"
+nqn        = 1*178path-char
+ctrl       = "ctrl/" ( bdf / "nvmeof." nqn )
+clock      = "clock/system" / "clock/phc." bdf
+rec        = "rec/" ( "rshim" / "bmc-redfish" / "bmc-console" / "uart" )
+bdf        = 4HEXDIG ":" 2HEXDIG ":" 2HEXDIG "." 1HEXDIG

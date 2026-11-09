@@ -50,11 +50,14 @@ impl Feature {
     /// The lb-owned GET relay pool on one machine (operator q44 R-E): `BindRelayPool`, plan kind `LocalRelay`, slot
     /// windows.
     pub const TRANSPORT_LOCAL_RELAY: Feature = Feature(19);
+    /// A single-shot PutObject posts its first `Dispatch.early_windows` windows before `Accepted`, up to the storage
+    /// HELLO's `max_early_windows` (D36 lever (c)).
+    pub const EXEC_EARLY_WINDOWS: Feature = Feature(20);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 21] = [
+    pub const ALL: [Feature; 22] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -75,6 +78,7 @@ impl Feature {
         Feature::EXEC_COMPLETE_CONTINUATION,
         Feature::PERMIT_CRC32C,
         Feature::TRANSPORT_LOCAL_RELAY,
+        Feature::EXEC_EARLY_WINDOWS,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -111,6 +115,7 @@ impl Feature {
             17 => "exec.complete-continuation",
             18 => "permit.crc32c",
             19 => "transport.local-relay",
+            20 => "exec.early-windows",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -129,8 +134,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-19 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_000F_FFFF);
+    /// Every registered bit (bits 0-20 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_001F_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -294,23 +299,28 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 21);
+        assert_eq!(all.unregistered().bits().count(), 128 - 22);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
             || b == 18
             || b == 19
+            || b == 20
             || b == 64));
         assert_eq!(
-            FeatureSet::from_bits(1 << 20 | 1 << 127)
+            FeatureSet::from_bits(1 << 21 | 1 << 127)
                 .unregistered()
                 .bits()
                 .collect::<Vec<_>>(),
-            [20, 127]
+            [21, 127]
         );
         assert!(FeatureSet::REGISTERED.unregistered().is_empty());
         assert_eq!(FeatureSet::from_bits(5).to_bits(), 5);
-        assert_eq!(Feature::from_bit(20), None);
+        assert_eq!(Feature::from_bit(21), None);
+        assert_eq!(
+            Feature::from_bit(20).map(Feature::name),
+            Some("exec.early-windows")
+        );
         assert_eq!(
             Feature::from_bit(19).map(Feature::name),
             Some("transport.local-relay")

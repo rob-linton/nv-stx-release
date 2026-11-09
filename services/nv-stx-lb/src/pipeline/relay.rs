@@ -153,6 +153,8 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::UploadPart
             | S3OperationId::CompleteMultipartUpload
             | S3OperationId::PutBucketPolicy
+            | S3OperationId::PutBucketVersioning
+            | S3OperationId::PutObjectTagging
     )
 }
 
@@ -463,6 +465,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 last_modified_ms: plan.last_modified_ms.get(),
                 version_id: version.as_deref().map(str::as_bytes),
                 user_metadata: &meta,
+                // LbReadPlan 16 (S4.6): x-amz-tagging-count of a tagged version
+                tag_count: tag_count(&plan),
                 content_length: plan.logical_length,
             },
             &r.header.request_id,
@@ -471,7 +475,8 @@ impl<C: MonotonicClock> Pipeline<C> {
 
     /// Answers one authorized GetObjectTagging (S4.6, pilot) from the current version's resolution, like a HEAD: no
     /// capability, no EXEC and no bytes. The version must exist and be released (a miss or a current delete marker is
-    /// `404 NoSuchKey`), and its tag set is empty, since no version stores tags yet.
+    /// `404 NoSuchKey`); its tag set is the plan's field 16, read from the version's ObjectTags row in the plan's
+    /// snapshot (empty for an untagged version).
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
@@ -487,9 +492,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-05 INV-IO-29: the answer discloses only what the resolved, released version's plan holds (its version)
         let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
         let version = plan.public_version.map(|v| v.to_string());
+        let tags = pairs(plan.tags.iter().map(|t| (&t.key, &t.value)));
         Ok(self.adapter.render_success(
             SuccessOutcome::GetObjectTagging {
                 version_id: version.as_deref().map(str::as_bytes),
+                tags: &tags,
             },
             &r.header.request_id,
         ))
@@ -707,11 +714,19 @@ impl<C: MonotonicClock> Pipeline<C> {
                 _ => None,
             },
         };
-        if let (true, Some(if_match)) = (get, unresolved_if_match) {
+        // WP RDMA R1: a cuObject GET (a signed `x-amz-rdma-token`, admitted by CP-021) keeps the resolved path below,
+        // which checks the client's region against the resolved length before any transfer and writes the body there;
+        // the unresolved read would serve it inline over the connection, a transport the client did not ask for
+        let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
+        if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let token = issue_with(None, None, all, CapKind::ObjectRead)?;
+            // R4: the GET's capability is the child span `lb.capability`, as the PUT's (bed_spans)
+            let timer = crate::bed_spans::Timer::start();
+            let token = issue_with(None, None, all, CapKind::ObjectRead);
+            timer.end("lb.capability", token.is_ok());
+            let token = token?;
             parts.capability = Zeroizing::new(token.into_token());
             let target = px::ReadTarget {
                 bucket: bucket.bucket.as_bytes().to_vec(),
@@ -776,6 +791,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                             total: hc.length,
                         }),
                         user_metadata: &meta,
+                        // HeadConfirm 10 (S4.6): the version's stored tag count, from the same snapshot
+                        tag_count: hc.tag_count,
                         content_length: len,
                     },
                     request_id,
@@ -872,7 +889,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
             let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead)?;
+            let timer = crate::bed_spans::Timer::start();
+            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead);
+            timer.end("lb.capability", token.is_ok());
+            let token = token?;
             parts.capability = Zeroizing::new(token.into_token());
             let target = px::ReadTarget {
                 bucket: bucket.bucket.as_bytes().to_vec(),
@@ -903,6 +923,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // `None` for no Range header: the whole object, 200
                     range: requested.map(|_| ContentRange { first, last, total }),
                     user_metadata: &meta,
+                    tag_count: tag_count(&plan),
                     content_length: len,
                 },
                 &r.header.request_id,
@@ -1009,7 +1030,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // the client's Content-Type and x-amz-meta-*, as CP-021 parsed and bounded them (PutTarget fields 5 and 6)
         let metadata = match &normalized.args {
-            OperationArgs::PutObject(p) => PutMetadata::from_args(p),
+            // S4.6: and the x-amz-tagging set (PutTarget field 7); normalize already refused a set outside the rule
+            OperationArgs::PutObject(p) => {
+                PutMetadata::from_args(p).with_tags(nv_stx_cp_021_s3::tagging::put_tagging(r.p)?)
+            }
             _ => PutMetadata::default(),
         };
         let begun = exec
@@ -1123,6 +1147,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut md5 = Md5::new();
         let mut sha = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         let window = u64::try_from(INLINE_WINDOW).map_err(|_| code(err::ERR_INTERNAL))?;
+        // RDMA R4 instrument (XO, 8 November 2026): the request's reads and the bytes they returned, against the body
+        // length, so an on-card window can set the lb's own count beside the SF's vport_rdma counter
+        let span = tracing::debug_span!(
+            "lb.cuobject_pull",
+            f.declared = declared,
+            f.rdma_reads = tracing::field::Empty,
+            f.rdma_bytes = tracing::field::Empty
+        );
+        let (mut reads, mut pulled) = (0u64, 0u64);
         let mut off = 0u64;
         while off < declared {
             let n = u32::try_from(declared.saturating_sub(off).min(window))
@@ -1131,6 +1164,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 tracing::warn!(error = ?e, "a cuObject PUT's RDMA read failed; the PUT is refused");
                 code(err::ERR_TRANSPORT_LOST)
             })?;
+            reads = reads.saturating_add(1);
+            pulled = pulled.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
             if u64::try_from(bytes.len()).ok() != Some(u64::from(n)) {
                 return Err(code(err::ERR_TRANSPORT_LOST));
             }
@@ -1138,6 +1173,15 @@ impl<C: MonotonicClock> Pipeline<C> {
             sha.update(&bytes);
             sink.take(&bytes).await?;
             off = off.saturating_add(u64::from(n));
+        }
+        span.record("f.rdma_reads", reads);
+        span.record("f.rdma_bytes", pulled);
+        if pulled == declared {
+            tracing::debug!(parent: &span, f.declared = declared, f.rdma_reads = reads, f.rdma_bytes = pulled,
+                "a cuObject PUT's body pulled");
+        } else {
+            tracing::warn!(parent: &span, f.declared = declared, f.rdma_reads = reads, f.rdma_bytes = pulled,
+                "a cuObject PUT pulled a byte count other than its body length");
         }
         let md5: [u8; 16] = md5.finalize().into();
         let sha: [u8; 32] = sha
@@ -1354,10 +1398,11 @@ async fn direct_get<W: AsyncWrite + Unpin>(
         .headers
         .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
     let framed = super::render::frame(&rendered, true, close);
-    body.write_all(&framed)
-        .await
-        .and(body.flush().await)
-        .map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
+    // R4: the reply after the last RDMA write is the child span `lb.reply_head` (bed_spans)
+    let timer = crate::bed_spans::Timer::start();
+    let replied = body.write_all(&framed).await.and(body.flush().await);
+    timer.end("lb.reply_head", replied.is_ok());
+    replied.map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
     Ok(Relayed::Streamed {
         head: rendered,
         aborted: None,
@@ -1405,10 +1450,16 @@ pub(super) fn empty_object(
             version_id: version.as_deref().map(str::as_bytes),
             range: None,
             user_metadata: &meta,
+            tag_count: tag_count(plan),
             body: Vec::new(),
         },
         request_id,
     )))
+}
+
+/// `LbReadPlan` field 16's tag count (S4.6), at most 10 by the plan's shape check: what `x-amz-tagging-count` renders.
+fn tag_count(plan: &LbReadPlan) -> u32 {
+    u32::try_from(plan.tags.len()).unwrap_or(u32::MAX)
 }
 
 /// Stored `(name, value)` pairs as the borrowed slices [`SuccessOutcome`]'s `user_metadata` takes.

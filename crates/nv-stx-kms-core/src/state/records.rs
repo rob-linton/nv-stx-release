@@ -1,0 +1,1403 @@
+//! State-store records (SEAM-22 §3.7-§3.12) and their DM-CBE/1 bytes: the plaintext before `kms-store-gcm-v1`.
+//!
+//! Each record decodes only to a value its rules accept (enum codes, non-zero IDs and generations, bounded counts,
+//! sorted sets, the per-record consistency rules below), and every value has exactly one encoding. Where SEAM-22
+//! names a field whose own type is not specified yet (`AuthorityPolicy`, `KmsBackupPolicy`, `DestroyIntent`,
+//! `ProviderHandleRef`, `RotationSchedule`), this slice's choice is stated at the field and listed for the docs PR.
+
+use std::collections::BTreeSet;
+
+use nv_stx_kms_proto::keyref::{KEYREF_LEN, KeyDomain, KeyRef, KeyVersion};
+use nv_stx_kms_proto::lease_types::AuthorityStamp;
+use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KmsClientRole, ReleaseMode};
+use nv_stx_locks::UnixMillis;
+use nv_stx_types::canon::{Cbe, Reader, Writer};
+use nv_stx_types::generation::{KeyPolicyGeneration, RecoveryGeneration};
+use nv_stx_types::id::{
+    AdmissionId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId, KeyId,
+    KmsApprovalId, KmsBackupId, LeaseId, NodeId, RestoreId, SecurityDomainId,
+};
+use nv_stx_types::profile::ProfileRef;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceRole;
+
+use crate::lease_cbe::LEASE_RECORD_STRUCT_CODE;
+use crate::policy::{AuditIndex, DomainState, KeyVersionState, LeaseRecord, RestorePhase};
+use crate::seal::manifest::{ReleaseFloor, artifact_name_ok};
+use crate::state::codec::{
+    Code, Record, RecordError, enc, finish, prim, read_seq, reader_for, seq_len, value, writer_for,
+};
+use crate::state::families::Family;
+
+/// `AuthorityStamp.term = (authority_epoch << 40) | raft_term` needs `authority_epoch < 2^24` (SEAM-22 §3.11).
+pub const AUTHORITY_EPOCH_LIMIT: u32 = 1 << 24;
+/// Most shares of an officer set (`shamir-gf256-v1`: `n ≤ 16`).
+pub const MAX_OFFICERS: u8 = 16;
+/// Most transport profiles an authority admits (chosen: three are registered).
+pub const MAX_ADMITTED_TRANSPORT: usize = 8;
+/// Most pinned AuSK public keys (chosen: one per algorithm, plus one rollover each).
+pub const MAX_AUSK_PUBLIC: u32 = 4;
+/// Most security domains of one namespace (chosen).
+pub const MAX_SECURITY_DOMAINS: usize = 256;
+/// Most role entries of one key policy (one per `KmsClientRole`).
+pub const MAX_POLICY_ROLES: u32 = 16;
+/// Most signatures on one key policy (ECDSA P-384 in M1, plus ML-DSA-65 in M2).
+pub const MAX_POLICY_SIGNATURES: u32 = 2;
+/// Most lease IDs one `RevocationRecord` names (chosen).
+pub const MAX_REVOKED_LEASES: usize = 1024;
+/// Most LB ingress purposes on one assignment (chosen).
+pub const MAX_LB_PURPOSES: usize = 16;
+/// `kms-kwp-ctx-v1` in the KMS-internal wrap registry (SEAM-22 §3.7); the only `wrap_alg` this slice accepts.
+pub const WRAP_ALG_KMS_KWP_CTX_V1: u16 = 0x0101;
+/// Largest `pool.max_batch` (SEAM-15 `IssueDekBatch`, count ≤ 256).
+pub const MAX_POOL_BATCH: u16 = 256;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Enum codes (u16 on the wire, code 0 and unlisted codes refused)
+
+impl Code for DomainState {
+    const KIND: &'static str = "DomainState";
+    fn code(self) -> u16 {
+        u16::from(self as u8)
+    }
+    fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => DomainState::Active,
+            2 => DomainState::Suspended,
+            3 => DomainState::Deleting,
+            4 => DomainState::Restoring,
+            5 => DomainState::Tombstoned,
+            _ => return None,
+        })
+    }
+}
+
+impl Code for RestorePhase {
+    const KIND: &'static str = "RestorePhase";
+    fn code(self) -> u16 {
+        u16::from(self as u8)
+    }
+    fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => RestorePhase::Staging,
+            2 => RestorePhase::Promoting,
+            _ => return None,
+        })
+    }
+}
+
+impl Code for KeyVersionState {
+    const KIND: &'static str = "KeyVersionState";
+    fn code(self) -> u16 {
+        u16::from(self as u8)
+    }
+    fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => KeyVersionState::Active,
+            2 => KeyVersionState::DecryptOnly,
+            3 => KeyVersionState::Retired,
+            4 => KeyVersionState::Revoked,
+            5 => KeyVersionState::DestroyPending,
+            6 => KeyVersionState::Destroyed,
+            _ => return None,
+        })
+    }
+}
+
+/// Key class of a lineage (SEAM-22 §3.7).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyClass {
+    /// A key-encryption key (parent: the NRK).
+    Kek = 1,
+    /// A working key (parent: a KEK lineage).
+    WorkingKey = 2,
+    /// The namespace root key.
+    NamespaceRoot = 3,
+    /// The namespace seal key.
+    NamespaceSeal = 4,
+    /// The namespace record-signing key.
+    RecordSigning = 5,
+}
+
+impl Code for KeyClass {
+    const KIND: &'static str = "KeyClass";
+    fn code(self) -> u16 {
+        self as u16
+    }
+    fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => KeyClass::Kek,
+            2 => KeyClass::WorkingKey,
+            3 => KeyClass::NamespaceRoot,
+            4 => KeyClass::NamespaceSeal,
+            5 => KeyClass::RecordSigning,
+            _ => return None,
+        })
+    }
+}
+
+/// Revocation class of a namespace or policy (SEAM-15 §3.11.3).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RevocationClass {
+    /// `standard`.
+    Standard = 1,
+    /// `strict`: `confirm_within_ms > 0`.
+    Strict = 2,
+}
+
+impl Code for RevocationClass {
+    const KIND: &'static str = "RevocationClass";
+    fn code(self) -> u16 {
+        self as u16
+    }
+    fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => RevocationClass::Standard,
+            2 => RevocationClass::Strict,
+            _ => return None,
+        })
+    }
+}
+
+/// Why something was revoked (SEAM-22 §3.11). Billing and licence have no code, so they cannot be stored
+/// (ADMIN §7 L239; MKT L669).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RevocationReason {
+    /// `security_incident`.
+    SecurityIncident = 1,
+    /// `key_compromised`.
+    KeyCompromised = 2,
+    /// `admission_revoked`.
+    AdmissionRevoked = 3,
+    /// `namespace_suspended`.
+    NamespaceSuspended = 4,
+    /// `member_removed`.
+    MemberRemoved = 5,
+    /// `policy_change`.
+    PolicyChange = 6,
+    /// `operator_request`.
+    OperatorRequest = 7,
+}
+
+impl Code for RevocationReason {
+    const KIND: &'static str = "RevocationReason";
+    fn code(self) -> u16 {
+        self as u16
+    }
+    fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => RevocationReason::SecurityIncident,
+            2 => RevocationReason::KeyCompromised,
+            3 => RevocationReason::AdmissionRevoked,
+            4 => RevocationReason::NamespaceSuspended,
+            5 => RevocationReason::MemberRemoved,
+            6 => RevocationReason::PolicyChange,
+            7 => RevocationReason::OperatorRequest,
+            _ => return None,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared embedded forms
+
+fn write_keyref(w: &mut Writer, k: &KeyRef) {
+    w.raw(&k.to_bytes());
+}
+
+fn read_keyref(r: &mut Reader<'_>, field: &'static str) -> Result<KeyRef, RecordError> {
+    KeyRef::from_bytes(prim(r.take(KEYREF_LEN))?).map_err(|_| RecordError::Invalid(field))
+}
+
+fn write_opt_keyref(w: &mut Writer, k: Option<&KeyRef>) {
+    match k {
+        None => w.u8(0),
+        Some(k) => {
+            w.u8(1);
+            write_keyref(w, k);
+        }
+    }
+}
+
+fn read_tag(r: &mut Reader<'_>) -> Result<bool, RecordError> {
+    match prim(r.u8())? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(RecordError::Malformed),
+    }
+}
+
+fn read_opt_keyref(r: &mut Reader<'_>, field: &'static str) -> Result<Option<KeyRef>, RecordError> {
+    if read_tag(r)? {
+        Ok(Some(read_keyref(r, field)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_opt<T: Cbe>(r: &mut Reader<'_>, field: &'static str) -> Result<Option<T>, RecordError> {
+    if read_tag(r)? {
+        Ok(Some(value::<T>(r, field)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_version(r: &mut Reader<'_>, field: &'static str) -> Result<KeyVersion, RecordError> {
+    KeyVersion::new(prim(r.u64())?).map_err(|_| RecordError::Invalid(field))
+}
+
+fn write_release_floor(w: &mut Writer, f: &ReleaseFloor) -> Result<(), RecordError> {
+    if !artifact_name_ok(&f.artifact_name) {
+        return Err(RecordError::Invalid("min_software.artifact_name"));
+    }
+    enc(
+        w.name8(f.artifact_name.as_bytes()),
+        "min_software.artifact_name",
+    )?;
+    w.u32(f.security_version);
+    Ok(())
+}
+
+// SEAM-22 INV-KMS-29: `min_software` is the SEAM-19 anti-rollback pair, refused unless its name is well formed.
+fn read_release_floor(r: &mut Reader<'_>) -> Result<ReleaseFloor, RecordError> {
+    let name = std::str::from_utf8(prim(r.name8())?)
+        .ok()
+        .filter(|s| artifact_name_ok(s))
+        .ok_or(RecordError::Invalid("min_software.artifact_name"))?
+        .to_owned();
+    Ok(ReleaseFloor {
+        artifact_name: name,
+        security_version: prim(r.u32())?,
+    })
+}
+
+fn write_set<'a, T: Cbe + 'a>(
+    w: &mut Writer,
+    items: impl IntoIterator<Item = &'a T>,
+    field: &'static str,
+) -> Result<(), RecordError> {
+    enc(w.set(items), field)
+}
+
+fn read_set<T: Cbe>(r: &mut Reader<'_>, max: usize) -> Result<Vec<T>, RecordError> {
+    let v = prim(r.set::<T>())?;
+    if v.len() > max {
+        return Err(RecordError::Malformed);
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2201 AuthorityRecord (family 0x01)
+
+/// The authority's trust domain (SEAM-13): `prod`, or `dev-<id>` with `<id>` of 1-60 bytes `[a-z0-9-]`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrustDomain(String);
+
+impl TrustDomain {
+    /// The production trust domain.
+    pub fn production() -> Self {
+        TrustDomain("prod".to_owned())
+    }
+
+    /// A trust domain from its text.
+    ///
+    /// # Errors
+    /// `Invalid("trust_domain")` for any other spelling.
+    pub fn new(s: &str) -> Result<Self, RecordError> {
+        let ok = s == "prod"
+            || s.strip_prefix("dev-").is_some_and(|id| {
+                (1..=60).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            });
+        if ok {
+            Ok(TrustDomain(s.to_owned()))
+        } else {
+            Err(RecordError::Invalid("trust_domain"))
+        }
+    }
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The officer set an authority's ARR is split for (SEAM-22 §3.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfficerPolicy {
+    /// n.
+    pub share_count: u8,
+    /// k, `1 ≤ k ≤ n ≤ 16` (production `k ≥ 2`, `n ≥ 3` is checked at genesis, not by the codec).
+    pub threshold: u8,
+    /// The ARR generation the shares belong to.
+    pub recovery_generation: RecoveryGeneration,
+}
+
+/// `AuthorityRecord` (struct 0x2201, family 0x01; SEAM-22 §3.8).
+///
+/// v1 carries every §3.8 field whose type SEAM-22 fixes. `defaults` (`AuthorityPolicy`) and `backup`
+/// (`KmsBackupPolicy`) have no defined bytes yet and are not in v1; they arrive as schema 2 with §3.9/§3.21.
+/// `ausk_public` entries are opaque SPKI DER here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityRecord {
+    /// This authority.
+    pub authority_id: KeyAuthorityId,
+    /// `AuthorityEpoch`, below 2^24.
+    pub epoch: u32,
+    /// `prod` or `dev-<id>`.
+    pub trust_domain: TrustDomain,
+    /// Custody profile (§3.2).
+    pub custody: ProfileRef,
+    /// Admitted client transport profiles, at most 8.
+    pub admitted_transport: BTreeSet<ProfileRef>,
+    /// Officer set.
+    pub officers: OfficerPolicy,
+    /// Current `SekGeneration` (non-zero).
+    pub sek_generation: u32,
+    /// Refuse unseal on an older signed release.
+    pub min_software: ReleaseFloor,
+    /// Pinned AuSK trust anchors (SPKI DER, each 1..=65 535 bytes), at most 4.
+    pub ausk_public: Vec<Vec<u8>>,
+    /// The genesis approval.
+    pub genesis_approval: KmsApprovalId,
+}
+
+impl Record for AuthorityRecord {
+    const FAMILY: Family = Family::Authority;
+    const STRUCT_CODE: u16 = 0x2201;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        self.authority_id.encode(&mut w);
+        w.u32(self.epoch);
+        enc(w.name8(self.trust_domain.0.as_bytes()), "trust_domain")?;
+        self.custody.encode(&mut w);
+        write_set(&mut w, &self.admitted_transport, "admitted_transport")?;
+        w.u8(self.officers.share_count);
+        w.u8(self.officers.threshold);
+        self.officers.recovery_generation.encode(&mut w);
+        w.u32(self.sek_generation);
+        write_release_floor(&mut w, &self.min_software)?;
+        w.u32(seq_len(
+            self.ausk_public.len(),
+            MAX_AUSK_PUBLIC,
+            "ausk_public",
+        )?);
+        for k in &self.ausk_public {
+            enc(w.bytes16(k), "ausk_public")?;
+        }
+        self.genesis_approval.encode(&mut w);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let authority_id = value(&mut r, "authority_id")?;
+        let epoch = prim(r.u32())?;
+        let td = std::str::from_utf8(prim(r.name8())?)
+            .map_err(|_| RecordError::Invalid("trust_domain"))?;
+        let trust_domain = TrustDomain::new(td)?;
+        let custody = value(&mut r, "custody")?;
+        let admitted_transport = read_set::<ProfileRef>(&mut r, MAX_ADMITTED_TRANSPORT)?
+            .into_iter()
+            .collect();
+        let officers = OfficerPolicy {
+            share_count: prim(r.u8())?,
+            threshold: prim(r.u8())?,
+            recovery_generation: value(&mut r, "officers.recovery_generation")?,
+        };
+        let sek_generation = prim(r.u32())?;
+        let min_software = read_release_floor(&mut r)?;
+        let ausk_public = read_seq(&mut r, MAX_AUSK_PUBLIC, 2, |r| {
+            Ok(prim(r.bytes16())?.to_vec())
+        })?;
+        let genesis_approval = value(&mut r, "genesis_approval")?;
+        finish(&r)?;
+        let rec = AuthorityRecord {
+            authority_id,
+            epoch,
+            trust_domain,
+            custody,
+            admitted_transport,
+            officers,
+            sek_generation,
+            min_software,
+            ausk_public,
+            genesis_approval,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+impl AuthorityRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        if self.epoch >= AUTHORITY_EPOCH_LIMIT {
+            return Err(RecordError::Invalid("epoch"));
+        }
+        if self.admitted_transport.len() > MAX_ADMITTED_TRANSPORT {
+            return Err(RecordError::Invalid("admitted_transport"));
+        }
+        let o = &self.officers;
+        if o.threshold == 0 || o.threshold > o.share_count || o.share_count > MAX_OFFICERS {
+            return Err(RecordError::Invalid("officers"));
+        }
+        if self.sek_generation == 0 {
+            return Err(RecordError::Invalid("sek_generation"));
+        }
+        if self.ausk_public.iter().any(Vec::is_empty) {
+            return Err(RecordError::Invalid("ausk_public"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2210 NamespaceKeyDomainRecord (family 0x10)
+
+/// `NamespaceKeyDomainRecord` (struct 0x2210, family 0x10; SEAM-22 §3.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceKeyDomainRecord {
+    /// Tenant and namespace.
+    pub scope: NamespaceScope,
+    /// SEAM-03 `encryption_hierarchy_ref`.
+    pub hierarchy_id: KeyHierarchyId,
+    /// Domain state.
+    pub state: DomainState,
+    /// Custody profile.
+    pub custody: ProfileRef,
+    /// Transport profile the namespace requires.
+    pub required_transport: ProfileRef,
+    /// `standard` or `strict`.
+    pub revocation_class: RevocationClass,
+    /// The namespace's recovery generation.
+    pub recovery_generation: RecoveryGeneration,
+    /// The namespace root key (in this scope).
+    pub nrk: KeyRef,
+    /// The namespace record-signing key (in this scope).
+    pub nrsk: KeyRef,
+    /// The namespace's security domains, at most 256.
+    pub security_domains: BTreeSet<SecurityDomainId>,
+    /// Custody provider.
+    pub provider: CustodyProviderId,
+    /// SEAM-24 restore; `Some` exactly while `Restoring`.
+    pub restore: Option<(RestoreId, RestorePhase)>,
+    /// K1 index of creation.
+    pub created: AuditIndex,
+    /// The entry of the last state change.
+    pub state_stamp: AuthorityStamp,
+}
+
+impl NamespaceKeyDomainRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        if (self.state == DomainState::Restoring) != self.restore.is_some() {
+            return Err(RecordError::Invalid("restore"));
+        }
+        if *self.nrk.domain().scope() != self.scope {
+            return Err(RecordError::Invalid("nrk"));
+        }
+        if *self.nrsk.domain().scope() != self.scope {
+            return Err(RecordError::Invalid("nrsk"));
+        }
+        if self.security_domains.len() > MAX_SECURITY_DOMAINS {
+            return Err(RecordError::Invalid("security_domains"));
+        }
+        Ok(())
+    }
+}
+
+impl Record for NamespaceKeyDomainRecord {
+    const FAMILY: Family = Family::Domain;
+    const STRUCT_CODE: u16 = 0x2210;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        self.scope.encode(&mut w);
+        self.hierarchy_id.encode(&mut w);
+        self.state.write(&mut w);
+        self.custody.encode(&mut w);
+        self.required_transport.encode(&mut w);
+        self.revocation_class.write(&mut w);
+        self.recovery_generation.encode(&mut w);
+        write_keyref(&mut w, &self.nrk);
+        write_keyref(&mut w, &self.nrsk);
+        write_set(&mut w, &self.security_domains, "security_domains")?;
+        self.provider.encode(&mut w);
+        match &self.restore {
+            None => w.u8(0),
+            Some((id, phase)) => {
+                w.u8(1);
+                id.encode(&mut w);
+                phase.write(&mut w);
+            }
+        }
+        w.u64(self.created.0);
+        self.state_stamp.encode(&mut w);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let scope = value(&mut r, "scope")?;
+        let hierarchy_id = value(&mut r, "hierarchy_id")?;
+        let state = DomainState::read(&mut r)?;
+        let custody = value(&mut r, "custody")?;
+        let required_transport = value(&mut r, "required_transport")?;
+        let revocation_class = RevocationClass::read(&mut r)?;
+        let recovery_generation = value(&mut r, "recovery_generation")?;
+        let nrk = read_keyref(&mut r, "nrk")?;
+        let nrsk = read_keyref(&mut r, "nrsk")?;
+        let security_domains = read_set::<SecurityDomainId>(&mut r, MAX_SECURITY_DOMAINS)?
+            .into_iter()
+            .collect();
+        let provider = value(&mut r, "provider")?;
+        let restore = if read_tag(&mut r)? {
+            let id = value::<RestoreId>(&mut r, "restore.restore_id")?;
+            Some((id, RestorePhase::read(&mut r)?))
+        } else {
+            None
+        };
+        let created = AuditIndex(prim(r.u64())?);
+        let state_stamp = value(&mut r, "state_stamp")?;
+        finish(&r)?;
+        let rec = NamespaceKeyDomainRecord {
+            scope,
+            hierarchy_id,
+            state,
+            custody,
+            required_transport,
+            revocation_class,
+            recovery_generation,
+            nrk,
+            nrsk,
+            security_domains,
+            provider,
+            restore,
+            created,
+            state_stamp,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2212 key policy (family 0x12)
+
+/// The per-namespace rate limits of a policy (SEAM-22 §3.9 `rate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyRate {
+    /// Leases per second.
+    pub leases_per_s: u32,
+    /// Remote unwraps per second.
+    pub unwraps_per_s: u32,
+    /// Burst.
+    pub burst: u32,
+}
+
+/// The pool parameters of a policy (SEAM-22 §3.9 `pool`, mode 2 only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyPool {
+    /// Target pool size.
+    pub target: u16,
+    /// Refill threshold.
+    pub refill_at: u16,
+    /// Largest batch, at most 256.
+    pub max_batch: u16,
+}
+
+/// One signature on a key policy (the SEAM-15 §3.18 entry form).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySignature {
+    /// SEAM-15 `SigAlg` code.
+    pub sig_alg: u16,
+    /// The NRSK key ID.
+    pub signer_key_id: KeyId,
+    /// The signature bytes (non-empty; verified by the client, opaque here).
+    pub signature: Vec<u8>,
+}
+
+/// The key policy of one (namespace, security domain, purpose) (struct 0x2212 `SignedKeyPolicy`, family 0x12;
+/// SEAM-22 §3.9). `signatures` may be empty until NRSK signing lands (WP-D3-14 task 1); the store reads only the
+/// policy fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPolicyRecord {
+    /// (scope, security domain or none, purpose).
+    pub domain: KeyDomain,
+    /// Strictly increasing.
+    pub policy_generation: KeyPolicyGeneration,
+    /// Client roles with the operations each may request; one entry per role, ascending role code.
+    pub allowed_roles: Vec<(KmsClientRole, KeyOps)>,
+    /// Release modes.
+    pub modes: Vec<ReleaseMode>,
+    /// Whether a working key may leave custody (mode 1).
+    pub export_permitted: bool,
+    /// Every secret in the HSM.
+    pub all_secrets_in_hsm: bool,
+    /// Longest lease.
+    pub max_ttl_ms: u32,
+    /// `standard` or `strict`.
+    pub revocation_class: RevocationClass,
+    /// `strict` requires a value above 0.
+    pub confirm_within_ms: u32,
+    /// Rate limits.
+    pub rate: PolicyRate,
+    /// Pool parameters.
+    pub pool: PolicyPool,
+    /// Transport profile the policy requires.
+    pub required_transport: ProfileRef,
+    /// SEAM-15 wrap algorithm codes.
+    pub wrap_algs: BTreeSet<u16>,
+    /// Destroy approvals.
+    pub destroy_approvals: u8,
+    /// Validity start.
+    pub not_before: UnixMillis,
+    /// Validity end (not before `not_before`).
+    pub not_after: UnixMillis,
+    /// NRSK signatures, at most 2.
+    pub signatures: Vec<PolicySignature>,
+}
+
+impl KeyPolicyRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        let ascending = self
+            .allowed_roles
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.0.code() < b.0.code()));
+        if !ascending {
+            return Err(RecordError::Invalid("allowed_roles"));
+        }
+        // `leased-working-key` only if `export_permitted` (SEAM-22 §3.9; [ARCH] MVP §10 L736).
+        if self.modes.contains(&ReleaseMode::LeasedWorkingKey) && !self.export_permitted {
+            return Err(RecordError::Invalid("modes"));
+        }
+        if self.revocation_class == RevocationClass::Strict && self.confirm_within_ms == 0 {
+            return Err(RecordError::Invalid("confirm_within_ms"));
+        }
+        if self.pool.max_batch > MAX_POOL_BATCH {
+            return Err(RecordError::Invalid("pool.max_batch"));
+        }
+        if self.not_before > self.not_after {
+            return Err(RecordError::Invalid("not_after"));
+        }
+        if self.signatures.iter().any(|s| s.signature.is_empty()) {
+            return Err(RecordError::Invalid("signatures"));
+        }
+        Ok(())
+    }
+}
+
+impl Record for KeyPolicyRecord {
+    const FAMILY: Family = Family::Policy;
+    const STRUCT_CODE: u16 = 0x2212;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        self.domain.encode(&mut w);
+        self.policy_generation.encode(&mut w);
+        w.u32(seq_len(
+            self.allowed_roles.len(),
+            MAX_POLICY_ROLES,
+            "allowed_roles",
+        )?);
+        for (role, ops) in &self.allowed_roles {
+            role.encode(&mut w);
+            ops.encode(&mut w);
+        }
+        write_set(&mut w, &self.modes, "modes")?;
+        w.bool(self.export_permitted);
+        w.bool(self.all_secrets_in_hsm);
+        w.u32(self.max_ttl_ms);
+        self.revocation_class.write(&mut w);
+        w.u32(self.confirm_within_ms);
+        w.u32(self.rate.leases_per_s);
+        w.u32(self.rate.unwraps_per_s);
+        w.u32(self.rate.burst);
+        w.u16(self.pool.target);
+        w.u16(self.pool.refill_at);
+        w.u16(self.pool.max_batch);
+        self.required_transport.encode(&mut w);
+        write_set(&mut w, &self.wrap_algs, "wrap_algs")?;
+        w.u8(self.destroy_approvals);
+        self.not_before.encode(&mut w);
+        self.not_after.encode(&mut w);
+        w.u32(seq_len(
+            self.signatures.len(),
+            MAX_POLICY_SIGNATURES,
+            "signatures",
+        )?);
+        for s in &self.signatures {
+            w.u16(s.sig_alg);
+            s.signer_key_id.encode(&mut w);
+            enc(w.bytes16(&s.signature), "signatures")?;
+        }
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let domain = value(&mut r, "domain")?;
+        let policy_generation = value(&mut r, "policy_generation")?;
+        let allowed_roles = read_seq(&mut r, MAX_POLICY_ROLES, 4, |r| {
+            Ok((
+                value::<KmsClientRole>(r, "allowed_roles")?,
+                value::<KeyOps>(r, "allowed_roles")?,
+            ))
+        })?;
+        let modes = read_set::<ReleaseMode>(&mut r, 3)?;
+        let export_permitted = prim(r.bool())?;
+        let all_secrets_in_hsm = prim(r.bool())?;
+        let max_ttl_ms = prim(r.u32())?;
+        let revocation_class = RevocationClass::read(&mut r)?;
+        let confirm_within_ms = prim(r.u32())?;
+        let rate = PolicyRate {
+            leases_per_s: prim(r.u32())?,
+            unwraps_per_s: prim(r.u32())?,
+            burst: prim(r.u32())?,
+        };
+        let pool = PolicyPool {
+            target: prim(r.u16())?,
+            refill_at: prim(r.u16())?,
+            max_batch: prim(r.u16())?,
+        };
+        let required_transport = value(&mut r, "required_transport")?;
+        let wrap_algs = read_set::<u16>(&mut r, 16)?.into_iter().collect();
+        let destroy_approvals = prim(r.u8())?;
+        let not_before = value(&mut r, "not_before")?;
+        let not_after = value(&mut r, "not_after")?;
+        let signatures = read_seq(&mut r, MAX_POLICY_SIGNATURES, 20, |r| {
+            Ok(PolicySignature {
+                sig_alg: prim(r.u16())?,
+                signer_key_id: value(r, "signatures.signer_key_id")?,
+                signature: prim(r.bytes16())?.to_vec(),
+            })
+        })?;
+        finish(&r)?;
+        let rec = KeyPolicyRecord {
+            domain,
+            policy_generation,
+            allowed_roles,
+            modes,
+            export_permitted,
+            all_secrets_in_hsm,
+            max_ttl_ms,
+            revocation_class,
+            confirm_within_ms,
+            rate,
+            pool,
+            required_transport,
+            wrap_algs,
+            destroy_approvals,
+            not_before,
+            not_after,
+            signatures,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2213 KeyLineageRecord (family 0x13)
+
+/// `KeyLineageRecord` (struct 0x2213, family 0x13; SEAM-22 §3.7). `rotation` (`RotationSchedule`, not yet
+/// specified) is a period in milliseconds here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyLineageRecord {
+    /// The lineage.
+    pub key_id: KeyId,
+    /// Its domain; never changes.
+    pub domain: KeyDomain,
+    /// Its class.
+    pub class: KeyClass,
+    /// The KEK lineage of a working key; `None` for every other class.
+    pub parent: Option<KeyId>,
+    /// Custody provider; never changes.
+    pub provider: CustodyProviderId,
+    /// The one `Active` version, if any.
+    pub current_active: Option<KeyVersion>,
+    /// The next version to create (above every existing one).
+    pub next_version: KeyVersion,
+    /// Automatic rotation period (ms, non-zero).
+    pub rotation: Option<u64>,
+    /// K1 index of creation.
+    pub created: AuditIndex,
+}
+
+impl KeyLineageRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        if self.parent.is_some() != (self.class == KeyClass::WorkingKey) {
+            return Err(RecordError::Invalid("parent"));
+        }
+        if self.current_active.is_some_and(|v| v >= self.next_version) {
+            return Err(RecordError::Invalid("current_active"));
+        }
+        if self.rotation == Some(0) {
+            return Err(RecordError::Invalid("rotation"));
+        }
+        Ok(())
+    }
+}
+
+impl Record for KeyLineageRecord {
+    const FAMILY: Family = Family::Lineage;
+    const STRUCT_CODE: u16 = 0x2213;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        self.key_id.encode(&mut w);
+        self.domain.encode(&mut w);
+        self.class.write(&mut w);
+        w.option(self.parent.as_ref());
+        self.provider.encode(&mut w);
+        w.option(self.current_active.map(KeyVersion::get).as_ref());
+        w.u64(self.next_version.get());
+        w.option(self.rotation.as_ref());
+        w.u64(self.created.0);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let key_id = value(&mut r, "key_id")?;
+        let domain = value(&mut r, "domain")?;
+        let class = KeyClass::read(&mut r)?;
+        let parent = read_opt::<KeyId>(&mut r, "parent")?;
+        let provider = value(&mut r, "provider")?;
+        let current_active = if read_tag(&mut r)? {
+            Some(read_version(&mut r, "current_active")?)
+        } else {
+            None
+        };
+        let next_version = read_version(&mut r, "next_version")?;
+        let rotation = read_opt::<u64>(&mut r, "rotation")?;
+        let created = AuditIndex(prim(r.u64())?);
+        finish(&r)?;
+        let rec = KeyLineageRecord {
+            key_id,
+            domain,
+            class,
+            parent,
+            provider,
+            current_active,
+            next_version,
+            rotation,
+            created,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2214 KeyVersionRecord (family 0x14)
+
+/// Where a version's key material is (SEAM-22 §3.7 `KeyMaterialRef`; codes 1-3 chosen here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyMaterialRef {
+    /// 1: the `kms-kwp-ctx-v1` output (non-empty); the whole value is SEK-sealed besides.
+    Software {
+        /// Wrapped key bytes.
+        blob: Vec<u8>,
+    },
+    /// 2: a provider handle reference, never key bytes (HSM profile). `handle` is opaque (non-empty) until
+    /// `ProviderHandleRef` is specified with CP-022.
+    Provider {
+        /// The provider.
+        provider: CustodyProviderId,
+        /// The handle reference.
+        handle: Vec<u8>,
+    },
+    /// 3: tombstone after destruction.
+    Destroyed {
+        /// Commitment to the destroyed material.
+        commitment: [u8; 32],
+    },
+}
+
+/// `KeyVersionRecord` (struct 0x2214, family 0x14; SEAM-22 §3.7).
+///
+/// `destroy` (`DestroyIntent`, §3.20) has no defined bytes yet: v1 writes its `Option` tag as `0x00` and refuses
+/// `0x01`, so a version with a destroy intent cannot be stored until WP-D3-14 task 6 fixes its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyVersionRecord {
+    /// SEAM-15 `KeyRef v1`.
+    pub key: KeyRef,
+    /// State.
+    pub state: KeyVersionState,
+    /// +1 on every transition; starts at 1.
+    pub state_generation: u64,
+    /// Material reference.
+    pub material: KeyMaterialRef,
+    /// KMS-internal wrap algorithm (`kms-kwp-ctx-v1` = 0x0101 only).
+    pub wrap_alg: u16,
+    /// KEK version for a working key; NRK version for a KEK.
+    pub wrapped_under: Option<KeyRef>,
+    /// The entry that created it.
+    pub created_stamp: AuthorityStamp,
+    /// The entry of the last transition.
+    pub state_stamp: AuthorityStamp,
+    /// May be leased as a working key (mode 1).
+    pub export_permitted: bool,
+    /// First completed KMS backup containing this version (§3.21).
+    pub backup_coverage: Option<KmsBackupId>,
+}
+
+const MATERIAL_SOFTWARE: u16 = 1;
+const MATERIAL_PROVIDER: u16 = 2;
+const MATERIAL_DESTROYED: u16 = 3;
+
+impl KeyVersionRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        if self.state_generation == 0 {
+            return Err(RecordError::Invalid("state_generation"));
+        }
+        let destroyed = matches!(self.material, KeyMaterialRef::Destroyed { .. });
+        if destroyed != (self.state == KeyVersionState::Destroyed) {
+            return Err(RecordError::Invalid("material"));
+        }
+        match &self.material {
+            KeyMaterialRef::Software { blob } if blob.is_empty() => {
+                return Err(RecordError::Invalid("material"));
+            }
+            KeyMaterialRef::Provider { handle, .. } if handle.is_empty() => {
+                return Err(RecordError::Invalid("material"));
+            }
+            _ => {}
+        }
+        // SEAM-22 INV-KMS-34: an unknown wrap construction is refused, never guessed.
+        if self.wrap_alg != WRAP_ALG_KMS_KWP_CTX_V1 {
+            return Err(RecordError::Invalid("wrap_alg"));
+        }
+        Ok(())
+    }
+}
+
+impl Record for KeyVersionRecord {
+    const FAMILY: Family = Family::Version;
+    const STRUCT_CODE: u16 = 0x2214;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        write_keyref(&mut w, &self.key);
+        self.state.write(&mut w);
+        w.u64(self.state_generation);
+        match &self.material {
+            KeyMaterialRef::Software { blob } => {
+                w.u16(MATERIAL_SOFTWARE);
+                enc(w.bytes16(blob), "material")?;
+            }
+            KeyMaterialRef::Provider { provider, handle } => {
+                w.u16(MATERIAL_PROVIDER);
+                provider.encode(&mut w);
+                enc(w.bytes16(handle), "material")?;
+            }
+            KeyMaterialRef::Destroyed { commitment } => {
+                w.u16(MATERIAL_DESTROYED);
+                w.raw(commitment);
+            }
+        }
+        w.u16(self.wrap_alg);
+        write_opt_keyref(&mut w, self.wrapped_under.as_ref());
+        self.created_stamp.encode(&mut w);
+        self.state_stamp.encode(&mut w);
+        w.bool(self.export_permitted);
+        w.option(self.backup_coverage.as_ref());
+        // `destroy`: no DestroyIntent bytes in v1.
+        w.u8(0);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let key = read_keyref(&mut r, "key")?;
+        let state = KeyVersionState::read(&mut r)?;
+        let state_generation = prim(r.u64())?;
+        let material = match prim(r.u16())? {
+            MATERIAL_SOFTWARE => KeyMaterialRef::Software {
+                blob: prim(r.bytes16())?.to_vec(),
+            },
+            MATERIAL_PROVIDER => KeyMaterialRef::Provider {
+                provider: value(&mut r, "material.provider")?,
+                handle: prim(r.bytes16())?.to_vec(),
+            },
+            MATERIAL_DESTROYED => KeyMaterialRef::Destroyed {
+                commitment: prim(r.array())?,
+            },
+            code => {
+                return Err(RecordError::UnknownVariant {
+                    kind: "KeyMaterialRef",
+                    code,
+                });
+            }
+        };
+        let wrap_alg = prim(r.u16())?;
+        let wrapped_under = read_opt_keyref(&mut r, "wrapped_under")?;
+        let created_stamp = value(&mut r, "created_stamp")?;
+        let state_stamp = value(&mut r, "state_stamp")?;
+        let export_permitted = prim(r.bool())?;
+        let backup_coverage = read_opt::<KmsBackupId>(&mut r, "backup_coverage")?;
+        if read_tag(&mut r)? {
+            return Err(RecordError::Invalid("destroy"));
+        }
+        finish(&r)?;
+        let rec = KeyVersionRecord {
+            key,
+            state,
+            state_generation,
+            material,
+            wrap_alg,
+            wrapped_under,
+            created_stamp,
+            state_stamp,
+            export_permitted,
+            backup_coverage,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2218 BEP projection (family 0x18) and 0x2219 assignment (family 0x19): chosen here
+
+/// The `BucketEncryptionProfile` projection (SEAM-02 §3.10) pool batches and remote unwraps are checked against
+/// (struct 0x2218, family 0x18; chosen here). The BEP ID is the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BepRecord {
+    /// The security domain the profile is bound to.
+    pub security_domain: SecurityDomainId,
+    /// Record encryption suite code (`ReprTag.code`; 0x0000 refused, `none` 0x0201 stored and refused by
+    /// `decide_lease`).
+    pub suite_code: u16,
+    /// Record encryption suite version (`ReprTag.version`).
+    pub suite_version: u16,
+}
+
+impl Record for BepRecord {
+    const FAMILY: Family = Family::BucketProfile;
+    const STRUCT_CODE: u16 = 0x2218;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        // SEAM-02 INV-DM-14: representation code 0x0000 is invalid in every family.
+        if self.suite_code == 0 {
+            return Err(RecordError::Invalid("suite_code"));
+        }
+        let mut w = writer_for::<Self>();
+        self.security_domain.encode(&mut w);
+        w.u16(self.suite_code);
+        w.u16(self.suite_version);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let security_domain = value(&mut r, "security_domain")?;
+        let suite_code = prim(r.u16())?;
+        let suite_version = prim(r.u16())?;
+        finish(&r)?;
+        if suite_code == 0 {
+            return Err(RecordError::Invalid("suite_code"));
+        }
+        Ok(BepRecord {
+            security_domain,
+            suite_code,
+            suite_version,
+        })
+    }
+}
+
+/// An instance assigned to a namespace, from the agent descriptor (SEAM-22 §3.10 row 4; struct 0x2219, family 0x19;
+/// chosen here). The node and instance IDs are the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignmentRecord {
+    /// The SEAM-02 role the instance runs as.
+    pub admitted_role: ServiceRole,
+    /// The LB's configured ingress purposes (SEAM-15 §3.20); empty for every other role.
+    pub lb_purposes: BTreeSet<KeyPurpose>,
+}
+
+impl Record for AssignmentRecord {
+    const FAMILY: Family = Family::Assignment;
+    const STRUCT_CODE: u16 = 0x2219;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        self.admitted_role.encode(&mut w);
+        write_set(&mut w, &self.lb_purposes, "lb_purposes")?;
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let admitted_role = value(&mut r, "admitted_role")?;
+        let lb_purposes = read_set::<KeyPurpose>(&mut r, MAX_LB_PURPOSES)?
+            .into_iter()
+            .collect();
+        finish(&r)?;
+        let rec = AssignmentRecord {
+            admitted_role,
+            lb_purposes,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+impl AssignmentRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        // SEAM-15 INV-KEY-09: only an LB instance carries ingress purposes.
+        if !self.lb_purposes.is_empty() && self.admitted_role != ServiceRole::Lb {
+            return Err(RecordError::Invalid("lb_purposes"));
+        }
+        if self.lb_purposes.len() > MAX_LB_PURPOSES {
+            return Err(RecordError::Invalid("lb_purposes"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2220 LeaseRecord (family 0x20): the lease_cbe bytes
+
+impl Record for LeaseRecord {
+    const FAMILY: Family = Family::Lease;
+    const STRUCT_CODE: u16 = LEASE_RECORD_STRUCT_CODE;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        Ok(self.to_cbe_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        Ok(LeaseRecord::from_cbe_bytes(bytes)?)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2230 RevocationRecord (family 0x30)
+
+/// `RevocationRecord` (struct 0x2230, family 0x30; SEAM-22 §3.11): commits `RevocationSeq + 1` and names what it
+/// revokes. At least one target is present; `lease_ids` need `scope`, and `key` lies in `scope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationRecord {
+    /// The sequence this record commits (non-zero; the key).
+    pub revocation_seq: u64,
+    /// Why.
+    pub reason: RevocationReason,
+    /// The namespace.
+    pub scope: Option<NamespaceScope>,
+    /// Leases revoked, at most 1024.
+    pub lease_ids: BTreeSet<LeaseId>,
+    /// A key version revoked.
+    pub key: Option<KeyRef>,
+    /// A purpose revoked.
+    pub purpose: Option<KeyPurpose>,
+    /// An admission revoked.
+    pub admission_id: Option<AdmissionId>,
+    /// A recipient instance revoked.
+    pub recipient: Option<(NodeId, InstanceId)>,
+}
+
+impl RevocationRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        if self.revocation_seq == 0 {
+            return Err(RecordError::Invalid("revocation_seq"));
+        }
+        if self.lease_ids.len() > MAX_REVOKED_LEASES {
+            return Err(RecordError::Invalid("lease_ids"));
+        }
+        if !self.lease_ids.is_empty() && self.scope.is_none() {
+            return Err(RecordError::Invalid("lease_ids"));
+        }
+        if let (Some(k), Some(s)) = (&self.key, &self.scope)
+            && k.domain().scope() != s
+        {
+            return Err(RecordError::Invalid("key"));
+        }
+        let any = self.scope.is_some()
+            || self.key.is_some()
+            || self.admission_id.is_some()
+            || self.recipient.is_some();
+        if !any {
+            return Err(RecordError::Invalid("target"));
+        }
+        Ok(())
+    }
+}
+
+impl Record for RevocationRecord {
+    const FAMILY: Family = Family::Revocation;
+    const STRUCT_CODE: u16 = 0x2230;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        w.u64(self.revocation_seq);
+        self.reason.write(&mut w);
+        w.option(self.scope.as_ref());
+        write_set(&mut w, &self.lease_ids, "lease_ids")?;
+        write_opt_keyref(&mut w, self.key.as_ref());
+        w.option(self.purpose.as_ref());
+        w.option(self.admission_id.as_ref());
+        match &self.recipient {
+            None => w.u8(0),
+            Some((node, instance)) => {
+                w.u8(1);
+                node.encode(&mut w);
+                instance.encode(&mut w);
+            }
+        }
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let revocation_seq = prim(r.u64())?;
+        let reason = RevocationReason::read(&mut r)?;
+        let scope = read_opt::<NamespaceScope>(&mut r, "scope")?;
+        let lease_ids = read_set::<LeaseId>(&mut r, MAX_REVOKED_LEASES)?
+            .into_iter()
+            .collect();
+        let key = read_opt_keyref(&mut r, "key")?;
+        let purpose = read_opt::<KeyPurpose>(&mut r, "purpose")?;
+        let admission_id = read_opt::<AdmissionId>(&mut r, "admission_id")?;
+        let recipient = if read_tag(&mut r)? {
+            Some((
+                value::<NodeId>(&mut r, "recipient.node_id")?,
+                value::<InstanceId>(&mut r, "recipient.instance_id")?,
+            ))
+        } else {
+            None
+        };
+        finish(&r)?;
+        let rec = RevocationRecord {
+            revocation_seq,
+            reason,
+            scope,
+            lease_ids,
+            key,
+            purpose,
+            admission_id,
+            recipient,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2231 AdmissionFloor and 0x2232 feed watermark (family 0x31)
+
+/// An admission in `AdmissionFloor` (struct 0x2231, family 0x31; SEAM-22 §3.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionFloorRecord {
+    /// Why.
+    pub reason: RevocationReason,
+    /// The verifier feed generation that floored it.
+    pub feed_generation: u64,
+}
+
+impl Record for AdmissionFloorRecord {
+    const FAMILY: Family = Family::AdmissionFloor;
+    const STRUCT_CODE: u16 = 0x2231;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        self.reason.write(&mut w);
+        w.u64(self.feed_generation);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let reason = RevocationReason::read(&mut r)?;
+        let feed_generation = prim(r.u64())?;
+        finish(&r)?;
+        Ok(AdmissionFloorRecord {
+            reason,
+            feed_generation,
+        })
+    }
+}
+
+/// The verifier-feed watermark (struct 0x2232, key `31`; chosen here): the last ingested feed generation and the
+/// time until which the feed counts as fresh (last ingest + `max_feed_staleness`, SEAM-13 default 120 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionFeedRecord {
+    /// Last ingested feed generation; never decreases.
+    pub feed_generation: u64,
+    /// Fresh until (the leader's time of the ingesting entry plus the staleness bound).
+    pub valid_until: UnixMillis,
+}
+
+impl Record for AdmissionFeedRecord {
+    const FAMILY: Family = Family::AdmissionFloor;
+    const STRUCT_CODE: u16 = 0x2232;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        w.u64(self.feed_generation);
+        self.valid_until.encode(&mut w);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let feed_generation = prim(r.u64())?;
+        let valid_until = value(&mut r, "valid_until")?;
+        finish(&r)?;
+        Ok(AdmissionFeedRecord {
+            feed_generation,
+            valid_until,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0x227F StoreMetaRecord (family 0x7F, plaintext)
+
+/// Plaintext store metadata (struct 0x227F, key `7F ‖ "store"`; chosen here), read by the format guard before
+/// unseal. The format version itself is the bare u16 at `7F ‖ "store_format"`, so every format can read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreMetaRecord {
+    /// A binary below this release refuses to open the store (SEAM-22 INV-KMS-29).
+    pub min_software: ReleaseFloor,
+    /// The highest entry stamp this store has applied.
+    pub applied: Option<AuthorityStamp>,
+}
+
+impl Record for StoreMetaRecord {
+    const FAMILY: Family = Family::Meta;
+    const STRUCT_CODE: u16 = 0x227F;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut w = writer_for::<Self>();
+        write_release_floor(&mut w, &self.min_software)?;
+        w.option(self.applied.as_ref());
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let min_software = read_release_floor(&mut r)?;
+        let applied = read_opt::<AuthorityStamp>(&mut r, "applied")?;
+        finish(&r)?;
+        Ok(StoreMetaRecord {
+            min_software,
+            applied,
+        })
+    }
+}

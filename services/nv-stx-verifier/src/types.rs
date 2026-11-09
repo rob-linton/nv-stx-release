@@ -46,3 +46,14 @@ impl IdentityTypes for VerifierTypes {
 
 /// The one hardware class slice 1 admits, with format `DevelopmentNone` (development trust domain only).
 pub(crate) const DEV_CLASS: &str = "development";
+
+/// The service roles the development verifier admits for [`DEV_CLASS`] through `RequestServiceAdmission` (WP-D3-17
+/// slice 2): the data plane, the metadata processes and the development KMS. Never `verifier` (INV-ID-41: another
+/// member issues a listener leaf) nor `agent` (the development root issues it at mode entry, XO ruling (i)).
+pub(crate) const DEV_SERVICE_ROLES: [nv_stx_types::ServiceRole; 5] = [
+    nv_stx_types::ServiceRole::Lb,
+    nv_stx_types::ServiceRole::Storage,
+    nv_stx_types::ServiceRole::MetadataTikv,
+    nv_stx_types::ServiceRole::MetadataPd,
+    nv_stx_types::ServiceRole::Kms,
+];

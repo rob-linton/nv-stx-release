@@ -32,7 +32,10 @@ SHAPE = {("namespace", 0x05): "policy-stripe", ("namespace", 0x07): "identity-ma
 # Rows the code carries ahead of the document (order-free, CLAUDE.md "contracts follow code"): each is used only while
 # the document has no row for its (domain, tag); the daily docs PR adds the row and this entry then stops applying.
 PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
-                tuple=["bucket_id:id128", "key:esc", "family:u8"], alt=[], shape="object-group", optional=False)]
+                tuple=["bucket_id:id128", "key:esc", "family:u8"], alt=[], shape="object-group", optional=False),
+           # D37 K2 (K-2): a record's RecordOwner intent row, the object its grouped directory entry lives under
+           dict(domain="namespace", tag=0x2B, name="RecordOwner",
+                tuple=["record_id:id128"], alt=[], shape="plain", optional=False)]
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -108,10 +111,10 @@ def rows(exact=True):
     have = {(r["domain"], r["tag"]) for r in out}
     out += [r for r in PENDING if (r["domain"], r["tag"]) not in have]
     # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); 134 with namespace 0x1A ReadLease (#1140);
-    # 135 with the pending ObjectGroup 0xE7 (D37 K-6). --check-lead lets the document lead: more rows there than in the
-    # code is not an error.
+    # 135 with the pending ObjectGroup 0xE7 (D37 K-6); 136 with the pending RecordOwner 0x2B (D37 K2). --check-lead lets
+    # the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 135, f"expected 135 families, found {len(out)}"
+        assert len(out) == 136, f"expected 136 families, found {len(out)}"
     return out
 
 
