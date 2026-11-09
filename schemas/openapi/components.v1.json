@@ -164,6 +164,18 @@
         "type": "object",
         "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)"
       },
+      "NodeConfigExport": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present and null in v1 (no document applied; the typed document arrives with apply). Never carries a secret value: certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
+        "required": ["node_id", "authority_scope", "generation", "document"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "document": { "type": "null" }
+        }
+      },
       "NodeConfigView": {
         "type": "object",
         "additionalProperties": false,

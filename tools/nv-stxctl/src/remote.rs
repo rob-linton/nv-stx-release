@@ -14,6 +14,8 @@
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
+//! - `config export`: the redacted desired document, `POST /v1/system/config/export` with no body (node administrators
+//!   only); it prints the JSON body;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
@@ -88,7 +90,9 @@ use nv_stx_mgmt_api::audit::{
     AUDIT_PATH, AuditItemView, AuditListView, PARAM_CURSOR, PARAM_PAGE_SIZE,
 };
 use nv_stx_mgmt_api::auth::{ME_PATH, MeView};
-use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView, VerificationPolicyView};
+use nv_stx_mgmt_api::config::{
+    CONFIG_PATH, NodeConfigView, VerificationPolicyView, export_request,
+};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{
     CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
@@ -126,6 +130,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
+     config export\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
@@ -187,6 +192,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
     ("config show", "system.config.get"),
+    ("config export", "system.config.export"),
     ("me show", "me.get"),
     ("search", "search.query"),
     ("trust show", "system.trust.get"),
@@ -280,6 +286,8 @@ pub(crate) enum Command {
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
+    /// `config export`: `POST /v1/system/config/export` with no body; the JSON body is printed.
+    ConfigExport,
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
@@ -712,6 +720,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
         | Command::Search(_)
+        | Command::ConfigExport
         | Command::Login { .. }
         | Command::Logout
         | Command::TrustUpdate { .. } => None,
@@ -1049,6 +1058,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
+        (["config", "export"], None) => Command::ConfigExport,
         (["me", "show"], None) => Command::MeShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
@@ -1086,7 +1096,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `config export`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -1733,6 +1743,8 @@ pub(crate) fn run_paced(
             };
             (client.search_head(payload.len()), false)
         }
+        // no body, no side effect: the export is a read
+        Command::ConfigExport => (export_request(&host, token.as_deref(), USER_AGENT), false),
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {

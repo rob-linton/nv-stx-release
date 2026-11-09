@@ -532,6 +532,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.footprint.get" => footprint(&session, host).await,
         // S5c: the node's configuration state (SEAM-17 §3.22), for node.admin only
         "system.config.get" => system_config(&session, host).await,
+        // the redacted desired document (SEAM-17 §3.22), for node.admin only; no body, no side effect
+        "system.config.export" => system_config_export(&rq.body, &session, host),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -1292,6 +1294,32 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         host.packages.as_deref(),
     )
     .await
+}
+
+/// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1): the redacted desired document for an unrestricted
+/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
+/// `NO_DESIRED_GENERATION` and `document` is `null`. It takes no body (empty or `{}`) and changes nothing.
+fn system_config_export(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    use nv_stx_mgmt_api::config::{NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigExport};
+    // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    // the export takes no member: an empty body or `{}`
+    let empty = body.is_empty()
+        || serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body)
+            .is_ok_and(|m| m.is_empty());
+    if !empty {
+        return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID));
+    }
+    // SEAM-17 INV-MGT-13: never a secret value; v1 has no document, so nothing to redact yet
+    json_200(&NodeConfigExport {
+        node_id: host.node.to_text(),
+        authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
+        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
+        generation: NO_DESIRED_GENERATION,
+        document: NoDesiredDocument::NONE,
+    })
 }
 
 /// The body of `GET /v1/system/config`: the one builder of the `agent.mgmt` route and of the console channel's

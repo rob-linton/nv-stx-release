@@ -789,6 +789,10 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("system health show", get(Command::SystemHealthShow)),
         ("config show", get(Command::ConfigShow)),
+        (
+            "config export",
+            nv_stx_mgmt_api::config::export_request("h:1", None, "t").unwrap(),
+        ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
         ("trust show", get(Command::TrustShow)),
@@ -2037,6 +2041,52 @@ fn config_show_runs_against_the_double() {
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
         "config-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+const EXPORT: &str = r#"{"node_id":"nd_0000000000000000000000000r","authority_scope":"node","generation":"0","document":null}"#;
+
+/// `config export` parses with no option and runs end to end against the serving double: one
+/// `POST /v1/system/config/export` and no GET; the table prints the JSON body and a newline, `--output json` the body
+/// byte-equal, and a 401 prints the raw problem and exits 3.
+#[test]
+fn config_export_runs_against_the_double() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["config", "export"]), Ok(Command::ConfigExport));
+    assert!(parse(&["config", "export", "x"]).is_err());
+    assert!(parse(&["config", "export", "--page-size", "1"]).is_err());
+    assert_eq!(get_target(&Command::ConfigExport), None, "not a GET");
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigExport,
+        Output::Table,
+        vec![(200, EXPORT.to_owned())],
+        "export-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["POST /v1/system/config/export HTTP/1.1".to_owned()]
+    );
+    assert_eq!(out, format!("{EXPORT}\n").into_bytes());
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigExport,
+        Output::Json,
+        vec![(200, EXPORT.to_owned())],
+        "export-json",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert_eq!(out, EXPORT.as_bytes(), "json is the body unchanged");
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigExport,
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "export-401",
     );
     assert_eq!((code, lines.len()), (3, 1));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());

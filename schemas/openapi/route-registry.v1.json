@@ -236,6 +236,31 @@
       }
     },
     {
+      "operation": "system.config.export",
+      "method": "POST",
+      "path_template": "/v1/system/config/export",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.export" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeConfigExport",
+      "openapi": {
+        "summary": "This node's desired configuration as a redacted document (SEAM-17 §3.22; export v1): node_id, authority_scope, generation \"0\" and document null while no desired document has been applied. Never carries a secret value; with the typed document, certificates stay references and secret fields are replaced by their references (INV-MGT-13). Takes no body (empty or {}; any other body is 422 MGT_FIELD_INVALID) and has no side effect. Needs an unrestricted node.admin session; an unreadable account store is 503",
+        "success": { "status": 200, "description": "NodeConfigExport v1" },
+        "problems": [401, 403, 422, 503]
+      }
+    },
+    {
       "operation": "system.nodes.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}",

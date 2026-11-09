@@ -904,10 +904,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 33 = WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
-    // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
-    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 33, "the routes this host serves: {ops:?}");
+    // 34 = POST /v1/system/config/export (33 + 1) beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3), S4.2
+    // c's POST /v1/search (30), S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
+    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 34, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -3235,6 +3235,113 @@ fn the_system_config_reports_the_development_policy() {
     assert_eq!(v["development"], json(&ready)["development"]);
     assert_eq!(v["generation"], "0");
     assert!(v["desired"].is_null());
+}
+
+/// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1), sent as `nv-stxctl config export` sends it
+/// (`config::export_request`). DENY: no session is 401; the claim's restricted session and a full session of a
+/// `node.read-only` account get the refusal `GET /v1/system/config` gives them (403 `AUZ_DENIED`) with no document;
+/// a body with a member is 422 `MGT_FIELD_INVALID`; a GET of the export path is the router's concealed 404. ALLOW:
+/// node.admin gets 200 and the body decodes strictly as `NodeConfigExport` with this node's ID, generation `"0"` and
+/// document `null`, the same for `{}`, and the export changes nothing (a second export is byte-equal).
+#[test]
+fn the_config_export_needs_node_admin_and_serves_the_redacted_document() {
+    use nv_stx_mgmt_api::config::{
+        CONFIG_EXPORT_PATH, CONFIG_PATH, NodeConfigExport, export_request,
+    };
+    let d = tmp("cfg-export");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(26).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let export = |h: &Arc<ClaimHost>, t: Option<&str>| {
+        ask(h, export_request("node", t, "t/1").unwrap().as_bytes())
+    };
+    // a refusal with no document, the same one GET /v1/system/config gives
+    let refused = |h: &Arc<ClaimHost>, who: &str, t: &str| {
+        let (status, _, body) = export(h, Some(t));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{who}: {body}"
+        );
+        assert!(!body.contains("document"), "{who}: no document: {body}");
+        let (gs, _, gbody) = ask(
+            h,
+            &with_auth("GET", CONFIG_PATH, Some(&format!("Bearer {t}"))),
+        );
+        assert_eq!((status, detail(&body)), (gs, detail(&gbody)), "{who}");
+    };
+
+    // DENY: no session
+    let (status, _, body) = export(&h, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the claim's restricted session
+    let restricted = claim(&h, "admin");
+    refused(&h, "the restricted session", &restricted);
+    // DENY: a full session of a node.read-only account
+    seed_account(&j, "reader", &["node.read-only"], 0x61);
+    // the restart folds the new account
+    drop(h);
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let reader = login(&h, "reader");
+    refused(&h, "node.read-only", &reader);
+
+    let admin = login(&h, "admin");
+    let export_with = |body: &str| {
+        let req = format!(
+            "POST {CONFIG_EXPORT_PATH} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        ask(&h, req.as_bytes())
+    };
+    // DENY: the export takes no member
+    let (status, _, body) = export_with(r#"{"include_secrets":true}"#);
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    // DENY: a GET of the export path has no registry row: the router's concealed not_found
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", CONFIG_EXPORT_PATH, Some(&format!("Bearer {admin}"))),
+    );
+    assert_eq!(status, 404, "{body}");
+    assert!(json(&body).get("detail_code").is_none(), "concealed");
+
+    // ALLOW: node.admin, an empty body
+    let (status, _, body) = export(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let typed: NodeConfigExport = serde_json::from_str(&body).expect("the strict decode");
+    assert_eq!(typed.generation.get(), 0);
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": node(26).to_text(),
+            "authority_scope": "node",
+            "generation": "0",
+            "document": null,
+        })
+    );
+    assert!(
+        body.contains(r#""document":null"#),
+        "document is sent: {body}"
+    );
+    // ALLOW: `{}` is no member too; no side effect, so the answer is the same
+    let (status, _, again) = export_with("{}");
+    assert_eq!((status, &again), (200, &body));
 }
 
 /// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
