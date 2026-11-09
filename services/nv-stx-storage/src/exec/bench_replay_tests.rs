@@ -845,6 +845,11 @@ fn a_late_older_publication_never_replaces_a_newer_version() {
 
 /// The [`Job`] replay would build for `m` (one key's head, as the publication sees it).
 fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
+    job_within(m, Duration::from_secs(5))
+}
+
+/// [`job_of`] with its context's deadline `budget` from now.
+fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
     use std::cell::Cell;
     let captured: Cell<Option<Job>> = Cell::new(None);
     struct Capture<'a>(&'a Cell<Option<Job>>);
@@ -885,7 +890,7 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
             Ok(MarkerState::Absent)
         }
     }
-    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let dl = || Deadline::after(Instant::now(), budget);
     let mut ids = || -> Result<EventIds, NvStxError> {
         Ok((
             tid::<AuditEventKind>(1),
@@ -918,12 +923,17 @@ struct Guarded {
     /// Publications still to refuse with `MD_LEASE_FENCED` (the broker's lapsed MVCC lease after a long quorum loss,
     /// until its renewal re-registers it).
     fenced: std::sync::atomic::AtomicU32,
+    /// The store refuses a transaction whose deadline has passed with `MD_DEADLINE`, as CP-019's `begin` does
+    /// (`TikvAuthority::begin`: `scope.deadline().expired(now)`), once it answers again.
+    deadline_bound: std::sync::atomic::AtomicBool,
 }
 
-impl super::put::Publish for Guarded {
-    async fn publish(
+impl Guarded {
+    /// One publication, as the store sees it within `deadline`.
+    fn publish_at(
         &self,
         req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+        deadline: Deadline,
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
         use std::sync::atomic::Ordering;
@@ -944,6 +954,7 @@ impl super::put::Publish for Guarded {
         {
             return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
         }
+        self.begin(deadline)?;
         let mut head = self.head.lock().unwrap();
         let PutCondition::HeadOlderThan(at) = req.put.conditional else {
             panic!("the arm publishes under the head-age guard");
@@ -963,6 +974,54 @@ impl super::put::Publish for Guarded {
         })
     }
 
+    /// One marker read, as the store sees it within `deadline`.
+    fn marker_at(&self, deadline: Deadline) -> Result<MarkerState, NvStxError> {
+        if self.flaky.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        self.begin(deadline)?;
+        Ok(MarkerState::Absent)
+    }
+
+    /// `MD_DEADLINE` when [`Guarded::deadline_bound`] and `d` has passed.
+    fn begin(&self, d: Deadline) -> Result<(), NvStxError> {
+        if self
+            .deadline_bound
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && d.expired(Instant::now())
+        {
+            return Err(NvStxError::builder(md::MD_DEADLINE).build());
+        }
+        Ok(())
+    }
+}
+
+impl super::put::Publish for Guarded {
+    async fn publish(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        self.publish_at(req, req.ctx.deadline())
+    }
+
+    async fn publish_until(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+        deadline: Deadline,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        self.publish_at(req, deadline)
+    }
+
+    async fn marker_until(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+        deadline: Deadline,
+    ) -> Result<MarkerState, NvStxError> {
+        self.marker_at(deadline)
+    }
+
     async fn reconcile(
         &self,
         _: &RequestContext,
@@ -974,14 +1033,11 @@ impl super::put::Publish for Guarded {
 
     async fn marker(
         &self,
-        _: &RequestContext,
+        ctx: &RequestContext,
         _: &nv_stx_object_io::pipeline::engine::PutRequest,
         _: nv_stx_types::id::CommitId,
     ) -> Result<MarkerState, NvStxError> {
-        if self.flaky.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
-        }
-        Ok(MarkerState::Absent)
+        self.marker_at(ctx.deadline())
     }
 }
 
@@ -1048,6 +1104,47 @@ fn a_long_quorum_loss_stalls_the_publication_and_never_ends_it() {
     assert!(!transient(
         &NvStxError::builder(io::IO_GENERATION_EXISTS).build()
     ));
+}
+
+/// S6.22 follow-up (XO, 10 November 2026): a quorum loss that outlasts the answered PUT's own deadline still ends
+/// in the publication once the store answers again. The store refuses a transaction whose deadline has passed
+/// (`MD_DEADLINE`, retry class backoff, so `transient`): run under the PUT's spent deadline, every later attempt would
+/// be refused and the publication would never land. DENY: the job's deadline (1 ms) has passed before the store is
+/// back; PRESERVE: it commits exactly once.
+#[test]
+fn a_quorum_loss_past_the_puts_deadline_still_ends_in_the_publication() {
+    use super::bench_ack::publish_settled_with;
+    use std::sync::atomic::Ordering;
+    let job = job_within(meta(BUCKET, b"k", 1, 100), Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(
+        job.ctx.deadline().expired(Instant::now()),
+        "the PUT's own deadline is spent"
+    );
+    let md = std::sync::Arc::new(Guarded::default());
+    md.deadline_bound.store(true, Ordering::SeqCst);
+    md.flaky.store(3, Ordering::SeqCst);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bg = std::sync::Arc::clone(&md);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let r = publish_settled_with(&*bg, rt.handle(), &job, Duration::from_millis(5), |_| {
+            Duration::from_micros(50)
+        });
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("the publication settles once the store answers, whatever the PUT's deadline")
+        .expect("and commits");
+    assert_eq!(
+        md.flaky.load(Ordering::SeqCst),
+        0,
+        "the outage was waited out"
+    );
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "exactly once");
 }
 
 /// Promotion review H1: after a quorum loss long enough to lapse the broker's MVCC lease, the coordinator fences it
