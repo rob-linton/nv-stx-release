@@ -1141,12 +1141,21 @@ hosted = ["cp-023"]              # provider instances the agent supervises; abse
 
 [PROPOSED] `[providers] hosted` (interim, S1.18 slice 1, #1365; replaced by the system installation record) names the
 provider instances nv-stx-agent supervises over `nvpv/1`. It is a closed list, `nv_stx_config::bootstrap::
-HOSTABLE_PROVIDERS`, which is `["cp-023"]` on main and matches the `enum` of `schemas/config/node-bootstrap.v1.schema.json`.
+HOSTABLE_PROVIDERS`, which is `["cp-023", "cp-020"]` on main (`cp-020` since #1591, WP-D3-21 slice 3) and matches the
+`enum` of `schemas/config/node-bootstrap.v1.schema.json`.
 A name outside the list, a repeated name, or a value that is not an array of strings is refused at bootstrap parse,
 never ignored (INV-DEP-41). An absent table or key, or an empty list, hosts nothing, so the empty core is unchanged. For
 a hosted `cp-023`, the agent measures the resolved `installations/cp-023/active` executable, checks the peer uid and
 the `HELLO` release digest, keeps the session alive with reader-thread liveness and reconnects with a 1-30 s backoff.
 `/services` reports `nv-stx-provider@cp-023` as `running`, `unavailable` or `not_installed` (SEAM-17 §3.12).
+For `cp-020` (#1591) "hosted" means only that the agent supervises CP-020's management session on
+`provider-mgmt/cp-020/mgmt.sock` (SEAM-12 `0x0063`), where the provider's `HELLO` may offer only
+`nv-stx.mgmt-handler.v1` (SEAM-16 §3.19.5); nv-stx-lb stays CP-020's data host (§3.2), and the agent is refused on its
+`nvpv.sock`. The admitted release comes from the same `installations/<instance>/active` rule as CP-023's, keyed by
+CP-020's own instance and entrypoint, and `/services` reports `nv-stx-provider@cp-020` from that supervisor alone. The
+CP-020 process reads the lb account's uid (`NVSTX_PROVIDER_HOST_UID`, the only peer served on `nvpv`) and the agent's
+(`NVSTX_PROVIDER_AGENT_UID`, the only peer served on `mgmt`, which must differ) from its environment; no unit text on
+main sets them for CP-020 yet.
 
 [PROPOSED] The `node.toml` default becomes `preset = "empty-core@2"` (XO ruling (a), 7 November 2026). empty-core@2 is
 empty-core@1's values bound to the fsp01 platform BOM r3 (card.part_number in the DMI product_sku form,
