@@ -33,5 +33,5 @@ UMask=0077
 # IPv4/IPv6 packet and byte counters of the unit, read at each window's start and end (§3.5, §3.23)
 IPAccounting=yes
 Restart=on-failure
-# EX_CONFIG: explicit failure, never restarted (§3.5)
-RestartPreventExitStatus=78
+# EX_USAGE, EX_UNAVAILABLE (platform) and EX_CONFIG: explicit failures, never restarted (§3.5), as the agent unit
+RestartPreventExitStatus=64 69 78

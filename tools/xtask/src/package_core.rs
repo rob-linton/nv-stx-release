@@ -913,7 +913,7 @@ pub(crate) mod tests {
             ("Service", "UMask", "0077"),
             ("Service", "IPAccounting", "yes"),
             ("Service", "Restart", "on-failure"),
-            ("Service", "RestartPreventExitStatus", "78"),
+            ("Service", "RestartPreventExitStatus", "64 69 78"),
         ];
 
         /// Keys the template must not set: the drop-in's three, and two that are per instance or would break CP-020.
