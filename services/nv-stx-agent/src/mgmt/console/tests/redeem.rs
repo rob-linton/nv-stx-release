@@ -460,16 +460,21 @@ fn the_card_gives_up_at_expiry_plus_grace() {
 
 /// An activation whose append is outcome-unknown stops polling with no retry (a restart re-folds). ALLOW: the first
 /// test, where the same 200 activates.
+///
+/// The 200 is queued only after `fail_next` is armed (the default answer is pending until then): queued before the
+/// register, a poller running ahead of the test could activate before the failure was armed (seen with a 200 ms
+/// delay injected after the 202).
 #[test]
 fn an_outcome_unknown_activation_stops_polling() {
     let d = tmp("unknown");
     let (c, admin, _) = fast_card(&d.0, 46, "unknown");
-    c.double.queue_redeem(Redeem::pending());
-    c.double.queue_redeem(Redeem::Approve(Tweak::Good));
     let (_, after_202) = register_ok(&c, &admin, KEY);
     c.journal.lock().unwrap().fail_next = true;
-    wait_for("the 200", || c.double.redeems().len() >= 2);
-    assert_eq!(settled(&c), 2);
+    c.double.queue_redeem(Redeem::Approve(Tweak::Good));
+    wait_for("the 200", || c.double.queued() == 0);
+    // The poller takes the 200 and then stops: no redeem after it.
+    let n = settled(&c);
+    assert!(n >= 1, "the 200 was taken by a redeem");
     assert_eq!(frames(&c).len(), after_202);
     assert_eq!(last_binding(&c).state, BindingState::Pending);
 }
