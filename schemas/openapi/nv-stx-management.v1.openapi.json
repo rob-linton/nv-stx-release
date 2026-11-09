@@ -2111,6 +2111,7 @@
         "x-nv-stx-feature": "API-B26",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 65536,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
