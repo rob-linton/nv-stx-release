@@ -120,7 +120,7 @@ pub(crate) async fn create(body: &[u8], session: &VerifiedSession, console: &Con
     };
     drop(req);
     let policy = console.policy;
-    let Ok(Ok(verifier)) = tokio::task::spawn_blocking(move || policy.hash(&secret)).await else {
+    let Ok(Ok(verifier)) = super::audit::blocking(move || policy.hash(&secret)).await else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
     let mut e = entropy();

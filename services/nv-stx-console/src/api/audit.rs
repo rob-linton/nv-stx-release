@@ -33,10 +33,101 @@ use nv_stx_telemetry::audit::proto::{
     audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
 use nv_stx_telemetry::audit::{SCHEMA_VERSION, encode};
-use nv_stx_types::id::AuditEventId;
+use nv_stx_types::id::{AuditEventId, RequestId};
 
 use super::entropy;
 use crate::store::{C1Record, Enrollment, Rec};
+
+/// The request a console HTTP exchange answers (SEAM-20 owner ruling, 8 November 2026): its `RequestId`, minted once
+/// when the request is read, is the problem document's `request_id` and the `request_id` (SEAM-18 field 12) of every
+/// C1 record its handler builds; and whether a batch whose outcome is unknown carried such a record, which alone makes
+/// `reconcile: {kind: request}` legal (the record's presence is exactly the batch's durability).
+#[derive(Debug)]
+pub(crate) struct RequestScope {
+    request_id: RequestId,
+    audited_unknown: std::sync::atomic::AtomicBool,
+}
+
+impl RequestScope {
+    pub(crate) fn new(request_id: RequestId) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            request_id,
+            audited_unknown: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) const fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    /// Whether a batch of this request whose write or `fdatasync` failed carried a C1 record holding its ID.
+    pub(crate) fn audited_unknown(&self) -> bool {
+        self.audited_unknown
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// The request scope of the async handler being polled.
+    static TASK_SCOPE: std::sync::Arc<RequestScope>;
+}
+
+thread_local! {
+    /// The request scope of the blocking closure running on this thread ([`blocking`]).
+    static THREAD_SCOPE: std::cell::RefCell<Option<std::sync::Arc<RequestScope>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (a request's routing and handler) in `scope`.
+pub(crate) async fn scoped<F: std::future::Future>(
+    scope: std::sync::Arc<RequestScope>,
+    f: F,
+) -> F::Output {
+    TASK_SCOPE.scope(scope, f).await
+}
+
+/// The scope of the request being answered on this thread or task, if any.
+pub(crate) fn current() -> Option<std::sync::Arc<RequestScope>> {
+    THREAD_SCOPE
+        .with(|c| c.borrow().clone())
+        .or_else(|| TASK_SCOPE.try_with(std::sync::Arc::clone).ok())
+}
+
+/// `tokio::task::spawn_blocking` carrying the caller's request scope into `f`; the scope ends with `f`, also when it
+/// unwinds.
+pub(crate) fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let scope = current();
+    tokio::task::spawn_blocking(move || {
+        struct Restore(Option<std::sync::Arc<RequestScope>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                THREAD_SCOPE.with(|c| *c.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(THREAD_SCOPE.with(|c| c.replace(scope)));
+        f()
+    })
+}
+
+/// The store's report of a batch whose write or `fdatasync` failed: marks the current request when the batch carries
+/// a C1 record holding its ID (decoded from the record's bytes, not from how it was built).
+pub(crate) fn note_unknown(recs: &[Rec]) {
+    let Some(scope) = current() else {
+        return;
+    };
+    let rq = scope.request_id.as_bytes();
+    let holds = recs.iter().any(|r| {
+        matches!(r, Rec::C1(c) if nv_stx_telemetry::audit::decode(&c.event)
+            .is_ok_and(|d| d.event().request_id.as_slice() == rq.as_slice()))
+    });
+    if holds {
+        scope
+            .audited_unknown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// SEAM-17 audit code 8, `auth.sessions.create`: a console sign-in, issued or refused.
 pub(crate) const ACTION_SESSION_CREATE: u32 = 8;
@@ -252,6 +343,10 @@ pub(crate) fn event(
             .details
             .clone()
             .map(|x| proto::AuditDetails { details: Some(x) }),
+        // SEAM-20 INV-ERR-13: the request this batch answers, so an unknown outcome reconciles by request ID
+        request_id: current()
+            .map(|s| s.request_id.as_bytes().to_vec())
+            .unwrap_or_default(),
         ..Default::default()
     })
 }

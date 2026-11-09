@@ -318,6 +318,7 @@ mod grants;
 mod groups;
 mod keys;
 mod local;
+mod outcome;
 mod password;
 mod registry;
 mod restart;

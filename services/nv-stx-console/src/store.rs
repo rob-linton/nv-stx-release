@@ -238,6 +238,19 @@ struct State {
     enrollment: Enrollment,
     /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
     broken: bool,
+    /// Test fault hook: a batch's bytes are written, then its `fdatasync` fails (an outcome-unknown batch).
+    #[cfg(test)]
+    fail_sync: bool,
+}
+
+/// Writes one batch's bytes and makes them durable (`fdatasync`). An error leaves the batch possibly durable.
+fn write_batch(s: &mut State, bytes: &[u8]) -> io::Result<()> {
+    s.file.write_all(bytes)?;
+    #[cfg(test)]
+    if s.fail_sync {
+        return Err(io::Error::other("injected fdatasync failure"));
+    }
+    s.file.sync_data()
 }
 
 /// The journal-backed console store.
@@ -422,6 +435,8 @@ impl ConsoleStore {
                 admins: vec![admin],
                 enrollment: Enrollment::default(),
                 broken: false,
+                #[cfg(test)]
+                fail_sync: false,
             }),
         }))
     }
@@ -523,6 +538,8 @@ impl ConsoleStore {
                 admins,
                 enrollment,
                 broken: false,
+                #[cfg(test)]
+                fail_sync: false,
             }),
         }))
     }
@@ -591,12 +608,9 @@ impl ConsoleStore {
             .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
             bytes.extend_from_slice(&frame);
         }
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
+        if write_batch(&mut s, &bytes).is_err() {
             s.broken = true;
+            crate::api::audit::note_unknown(&recs);
             return Err(TxnError::Store(StoreError::OutcomeUnknown));
         }
         s.next_seq = s.next_seq.saturating_add(n as u64);
@@ -625,6 +639,12 @@ impl ConsoleStore {
         s.file.write_all(&bytes).unwrap();
         s.file.sync_data().unwrap();
         s.next_seq += 1;
+    }
+
+    /// Test fault hook: every later batch is written and then its `fdatasync` fails, so its outcome is unknown.
+    #[cfg(test)]
+    pub(crate) fn fail_syncs(&self) {
+        self.state.lock().unwrap().fail_sync = true;
     }
 
     pub(crate) const fn console_id_bytes(&self) -> [u8; 16] {
@@ -732,12 +752,9 @@ impl ConsoleStore {
             .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
             bytes.extend_from_slice(&frame);
         }
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
+        if write_batch(&mut s, &bytes).is_err() {
             s.broken = true;
+            crate::api::audit::note_unknown(&recs);
             return Err(TxnError::Store(StoreError::OutcomeUnknown));
         }
         s.next_seq = s.next_seq.saturating_add(n as u64);
@@ -797,11 +814,7 @@ impl ConsoleStore {
             bytes.extend_from_slice(&frame);
         }
         // a failed write may or may not be durable: the next open's replay decides, and nothing more is appended
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
+        if write_batch(&mut s, &bytes).is_err() {
             s.broken = true;
             return Err(TxnError::Store(StoreError::OutcomeUnknown));
         }

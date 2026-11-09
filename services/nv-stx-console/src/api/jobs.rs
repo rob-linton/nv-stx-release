@@ -283,7 +283,7 @@ pub(super) async fn create(
     body: Vec<u8>,
 ) -> Answer {
     let c = Arc::clone(c);
-    tokio::task::spawn_blocking(move || create_blocking(&c, &principal, &key, &body))
+    super::audit::blocking(move || create_blocking(&c, &principal, &key, &body))
         .await
         .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
