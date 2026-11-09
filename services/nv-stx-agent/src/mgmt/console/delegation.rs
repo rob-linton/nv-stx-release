@@ -18,14 +18,17 @@
 //!      group, or (WP-D1-02 E1) a node route the SEAM-17 registry marks `channel_delegable` with exactly the request's
 //!      `action_group` and no query (`CON_ACTION_NOT_DELEGATED`; a cluster-only route is `CON_AUTHORITY_MISMATCH`). A
 //!      `dev.*` op also needs `channel.dev` negotiated on this session AND the binding's own `console_role` (`0x8021`
-//!      key 16) `pdk` (nv-stx3's T6c ruling; never the role a HELLO_ACK claims); a `dev_only` node route is never
-//!      dispatched as a route (`CON_ACTION_NOT_DELEGATED`);
+//!      key 16) `pdk` (nv-stx3's T6c ruling; never the role a HELLO_ACK claims). A node route in the `dev` group needs
+//!      the same gate (fail closed); a `dev_only` node route is never dispatched as a route
+//!      (`CON_ACTION_NOT_DELEGATED`);
 //!   7. the group is in the effective delegated set (`CON_ACTION_NOT_DELEGATED`), except `con.delegation.update`, the
 //!      op that sets that set (R-C3-1);
 //!   8. a `dev.*` op's development binding (key 14): `node_id` is this card (`CON_TARGET_MISMATCH`), its binding
 //!      generation is the request's key 4 (`CON_BINDING_STALE`), the node is in `Development` at that
 //!      `development_epoch` now (`CON_MODE_EPOCH_STALE`), and the deadline, receipt + min(key 12, key 14.7), has not
-//!      passed (`CON_REQUEST_EXPIRED`); a grant is not needed by any op served yet;
+//!      passed (`CON_REQUEST_EXPIRED`); a grant is not needed by any op served yet. A node route in the `dev` group
+//!      carries no key 14, so it needs the node in `Development` at the epoch its session's HELLO carried
+//!      (`CON_MODE_EPOCH_STALE`);
 //!   9. a mutation carries an `operation_key` (`ERR_IDEMPOTENCY_KEY_REQUIRED`): every §3.13 op, and every node route
 //!      other than `GET` and `HEAD`; a `dev.*` read is exempt, and a key it carries is ignored.
 //!
@@ -116,6 +119,30 @@ const fn proto_group(g: ChannelGroup) -> ActionGroup {
     }
 }
 
+/// Check 6 for a node route `row` requested under `group`. The row must be channel-delegable, not `dev_only`, and
+/// under exactly that group. An upload (`uploads`) may also go under `core_upgrade`. A `dev`-group row additionally
+/// needs `dev`, meaning `channel.dev` negotiated on a `pdk` binding: the gate a `dev.*` named op passes, applied fail
+/// closed.
+pub(crate) fn node_route_delegable(
+    row: &route::RouteSpec,
+    group: ActionGroup,
+    uploads: bool,
+    dev: bool,
+) -> bool {
+    let group_ok = row.channel_group.map(proto_group) == Some(group)
+        || (uploads && group == ActionGroup::CoreUpgrade);
+    let dev_ok = dev || row.channel_group != Some(ChannelGroup::Dev);
+    row.channel_delegable && !row.dev_only && group_ok && dev_ok
+}
+
+/// Check 8 for a `dev`-group node route. The node's `mode` must be `Development` at `session_epoch`, the epoch its
+/// session's HELLO carried. An HTTP op carries no key 14 (the decoder refuses one), so the session's epoch stands in
+/// for the binding's. Production, or a development epoch entered after the session opened, is
+/// `CON_MODE_EPOCH_STALE`.
+pub(crate) fn dev_route_mode_ok(mode: (ModeCode, u64), session_epoch: u64) -> bool {
+    mode.0 == ModeCode::Development && mode.1 == session_epoch
+}
+
 /// One session's view for the §3.12 checks: the binding's identity and generations, the effective set and the
 /// replay state. Built from the session's [`ChannelTarget`]; [`SessionAuth::delegated`] moves it after an applied
 /// update (R-C3-9).
@@ -131,6 +158,9 @@ pub(crate) struct SessionAuth {
     pub(crate) effective: Vec<ActionGroup>,
     /// `channel.dev` negotiated on this session and the binding's own role `pdk` (check 6, T6c).
     dev: bool,
+    /// HELLO key 13, the development epoch this session was opened at. A dev-group node route carries no key 14,
+    /// so this stands in for the binding's epoch at check 8.
+    session_epoch: u64,
     last_stream: u64,
     last_seq: u64,
     seen: VecDeque<[u8; 16]>,
@@ -142,6 +172,7 @@ impl SessionAuth {
     pub(crate) fn new(t: &ChannelTarget, dev_enabled: bool) -> Self {
         Self {
             dev: dev_enabled && t.console_role == binding::ConsoleRole::Pdk,
+            session_epoch: t.development_epoch.get(),
             node: t.node_id,
             binding_generation: t.g.get(),
             credential_generation: t.credential_generation.get(),
@@ -243,14 +274,18 @@ impl SessionAuth {
             // the uploads' group follows the artifact kind (SEAM-17 §3.14 ByArtifactKind): `core` → core_upgrade and
             // every other kind → the registry's packages; dispatch checks the kind against the request's group
             let uploads = path == UPLOADS_PATH || path.starts_with(&format!("{UPLOADS_PATH}/"));
-            let group_ok = row.channel_group.map(proto_group) == Some(req.action_group)
-                || (uploads && req.action_group == ActionGroup::CoreUpgrade);
-            if !row.channel_delegable || row.dev_only || !group_ok {
+            if !node_route_delegable(row, req.action_group, uploads, self.dev) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
             // 7. the effective set
             if !self.effective.contains(&req.action_group) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            // 8. a dev-group route: the node in development mode at this session's epoch (fail closed)
+            if row.channel_group == Some(ChannelGroup::Dev)
+                && !dev_route_mode_ok(mode, self.session_epoch)
+            {
+                return Err(con::CON_MODE_EPOCH_STALE);
             }
             // 9. a mutation needs its operation key
             let read = matches!(method, HttpMethod::Get | HttpMethod::Head);
