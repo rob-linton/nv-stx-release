@@ -954,6 +954,84 @@ fn stand_in(profile: u8) -> NamespaceAuthorityStandIn {
     }
 }
 
+/// A baseline `NamespaceSecurityProfile` (SEAM-02 §3.9) with profile `[profile; 16]` at version 2.
+fn profile(profile: u8) -> NamespaceSecurityProfile {
+    use nv_stx_types::profile::{
+        AlgorithmCapabilities, EncryptionDefault, KeyProfileSelection, NamespaceDefaults,
+        ProfileRef, ProviderAdmissions, SchemaVersion, TransportCapabilities,
+    };
+    NamespaceSecurityProfile {
+        schema: SchemaVersion::V1_0,
+        profile_id: NamespaceProfileId::from_bytes([profile; 16]).unwrap(),
+        profile_version: ProfileVersion::new(2).unwrap(),
+        base_profile: ProfileRef {
+            id: "trusted-infrastructure".parse().unwrap(),
+            version: 1,
+        },
+        owner: scope(0x11, 0x22),
+        trust_class: TrustClass::TrustedInfrastructure,
+        policy_generation: PolicyGeneration::new(1).unwrap(),
+        admitted_hardware: Default::default(),
+        algorithms: AlgorithmCapabilities::default(),
+        transport: TransportCapabilities {
+            allowed: Default::default(),
+            plaintext_rdma_permitted: false,
+        },
+        providers: ProviderAdmissions::default(),
+        defaults: NamespaceDefaults {
+            encryption: EncryptionDefault::None,
+            compression: Selection::None,
+            dedup: Selection::None,
+        },
+        key_profiles: KeyProfileSelection::None,
+        required: Default::default(),
+        extensions: Default::default(),
+    }
+}
+
+fn from_profile(p: &NamespaceSecurityProfile) -> Result<NamespaceAuthorityStandIn, DomainError> {
+    NamespaceAuthorityStandIn::from_profile(
+        p,
+        NamespaceEpoch::new(3).unwrap(),
+        NonZeroU16::new(1).unwrap(),
+        Selection::None,
+        ReadAudit::NotRequired,
+        ProviderProfileGeneration::new(5).unwrap(),
+    )
+}
+
+/// SEAM-02 CT-DM-11 integration (INV-DM-11), the namespace authority the adapter answers. ALLOW: a baseline profile
+/// yields the stand-in whose view carries the profile's own triple and passes the answer check. DENY: a confidential
+/// profile, by class or by base profile, and an unknown base profile refuse; none becomes a baseline view.
+#[test]
+fn the_authority_view_takes_its_profile_from_an_admitted_profile() {
+    let p = profile(0x0e);
+    let s = from_profile(&p).unwrap();
+    assert_eq!(s, stand_in(0x0e));
+    let view = s.view(PolicyGeneration::new(4).unwrap());
+    assert_eq!(view.check_shape(), Ok(()));
+    assert_eq!((view.profile_id, view.profile_version, view.trust_class), {
+        let r = p.reference();
+        (r.profile_id, r.profile_version, r.trust_class)
+    });
+    // DENY
+    let mut by_class = p.clone();
+    by_class.trust_class = TrustClass::ConfidentialNamespace;
+    let mut by_base = p.clone();
+    by_base.base_profile.id = "confidential-namespace".parse().unwrap();
+    let mut unknown = p.clone();
+    unknown.base_profile.id = "made-up".parse().unwrap();
+    assert_eq!(
+        from_profile(&by_class),
+        Err(DomainError::ProfileNotImplemented)
+    );
+    assert_eq!(
+        from_profile(&by_base),
+        Err(DomainError::ProfileNotImplemented)
+    );
+    assert_eq!(from_profile(&unknown), Err(DomainError::UnknownProfile));
+}
+
 /// The fixture's store plus namespace A's NsPolicy stripe 0 at `generation` (SEAM-03 0.25: every `ReadPolicyState`
 /// reads it).
 fn fixture_store_with_stripe0(
@@ -3308,6 +3386,86 @@ mod policy_state {
                 "a bucket with no record"
             );
             assert!(!check(NS_B, vec![ns0(4), photos(7)]), "A's guards under B");
+        }
+
+        /// S6.22 slice A2 (nv-stx's conditions): a PUT's head order, read in the facts' own snapshot. ALLOW: no head
+        /// row is `Absent`, a summary with `tso_ordered` is `Tso`. DENY (fail-closed, never `Tso`): `tso_ordered`
+        /// false, a head with no summary, a row owned by another namespace (the §3.5 owner check) and a row that does
+        /// not decode are each `PreTso`. PRESERVE: the facts equal `read_exec_facts`'s in every case.
+        #[test]
+        fn a2_a_puts_head_order_is_tso_only_for_a_tso_ordered_summary() {
+            use crate::lb_adapter::exec_reads::{HeadOrder, read_put_facts_at};
+            use nv_stx_metadata::authority::ObjectHeadKey;
+            use nv_stx_metadata::records::publication::{EntryKind, HeadSummary, ObjectHead};
+            use nv_stx_types::name::ObjectKey;
+            let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+            let head_key = ObjectHeadKey {
+                bucket: bucket(PHOTOS),
+                key: key.clone(),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            let head = |tso_ordered: bool| ObjectHead {
+                current: vec![0x71; 16],
+                current_kind: EntryKind::Object as i32,
+                last_version_seq: 1,
+                summary: Some(HeadSummary {
+                    logical_length: 3,
+                    etag: b"\"e\"".to_vec(),
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                    tso_ordered,
+                }),
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                payload_inline: true,
+                ..Default::default()
+            };
+            // a head with no current version carries no summary (R-rules: none of kind, summary, manifest, inline)
+            let bare = ObjectHead {
+                last_version_seq: 1,
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                ..Default::default()
+            };
+            let order = |m: &Mem| {
+                let (got, _, order) = run(read_put_facts_at(
+                    &m,
+                    &&Stand { tenant: true },
+                    &ns(NS_A),
+                    bucket(PHOTOS),
+                    &key,
+                ))
+                .unwrap();
+                let want = facts(m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap();
+                assert_eq!(got, want, "the facts are read_exec_facts' (PRESERVE)");
+                order
+            };
+            let mut m = seeded();
+            assert_eq!(order(&m), HeadOrder::Absent, "no head row");
+            m.put(ns(NS_A), head_key.clone(), &head(true));
+            assert_eq!(order(&m), HeadOrder::Tso);
+            m.put(ns(NS_A), head_key.clone(), &head(false));
+            assert_eq!(order(&m), HeadOrder::PreTso, "a head stamped before A2");
+            m.put(ns(NS_A), head_key.clone(), &bare);
+            assert_eq!(order(&m), HeadOrder::PreTso, "a head with no summary");
+            // B's own correctly stamped head (the encoder builds it only at B's key), planted at A's key
+            let b_key = ObjectHeadKey {
+                bucket: bucket(PHOTOS),
+                key: key.clone(),
+            }
+            .encode_in(&ns(NS_B))
+            .unwrap();
+            m.put(ns(NS_B), b_key.clone(), &head(true));
+            let b_value = m.map[&b_key].clone();
+            m.map.insert(head_key.clone(), b_value);
+            assert_eq!(
+                order(&m),
+                HeadOrder::PreTso,
+                "a row owned by B under A's key"
+            );
+            m.map.insert(head_key.clone(), vec![0xFF; 9]);
+            assert_eq!(order(&m), HeadOrder::PreTso, "a row that does not decode");
         }
 
         /// The PUT guard fold (XO GO, 7 November 2026): the view's round also fetches the carried guards' records, so

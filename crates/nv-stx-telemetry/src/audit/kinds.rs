@@ -29,6 +29,26 @@ pub enum Stream {
     PerScope,
 }
 
+impl Stream {
+    /// Whether an event of this class may be admitted on the §3.7 path `kind`: namespace T1 or S1 (forwarded into T1),
+    /// infrastructure T2 or S1 (the node spool), administrative T2, node J1, kms K1, verifier V1, console C1, and a
+    /// per-scope kind on any.
+    #[must_use]
+    pub fn admits(self, kind: crate::audit::proto::StreamKind) -> bool {
+        use crate::audit::proto::StreamKind as K;
+        match self {
+            Self::Namespace => matches!(kind, K::T1 | K::S1),
+            Self::Infrastructure => matches!(kind, K::T2 | K::S1),
+            Self::Administrative => kind == K::T2,
+            Self::Node => kind == K::J1,
+            Self::Kms => kind == K::K1,
+            Self::Verifier => kind == K::V1,
+            Self::Console => kind == K::C1,
+            Self::PerScope => kind != K::Unspecified,
+        }
+    }
+}
+
 /// §3.7 requirement class of a kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Requirement {
@@ -47,8 +67,8 @@ pub struct KindRow {
     pub code: u32,
     /// `<domain>.<entity>.<action>`.
     pub name: &'static str,
-    /// Stream class.
-    pub stream: Stream,
+    /// The stream classes the kind may be admitted on (one, or a set: SEAM-18 §3.6, owner ruling of 8 November 2026).
+    pub streams: &'static [Stream],
     /// Requirement class.
     pub requirement: Requirement,
     /// `none`, or `<file>#<Message>`, with ` (owed)` when the owner has not published it.
@@ -63,6 +83,12 @@ pub struct KindRow {
 }
 
 impl KindRow {
+    /// Whether an event of this kind may be admitted on the §3.7 path `kind` (one of its classes admits it).
+    #[must_use]
+    pub fn admits(&self, kind: crate::audit::proto::StreamKind) -> bool {
+        self.streams.iter().any(|s| s.admits(kind))
+    }
+
     /// Whether this kind's `details` member is defined in `audit-event.v1.proto` (so this crate decodes it and an
     /// event of the kind must carry it).
     #[must_use]

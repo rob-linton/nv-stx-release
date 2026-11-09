@@ -206,6 +206,7 @@ fn only_object_heads_are_listed() {
         etag: b"\"abc\"".to_vec(),
         last_modified_ns: 1_700_000_000_123_456_789,
         storage_class: 0,
+        tso_ordered: false,
     });
     let head = |current: Vec<u8>, kind: EntryKind, summary: Option<HeadSummary>| ObjectHead {
         current,

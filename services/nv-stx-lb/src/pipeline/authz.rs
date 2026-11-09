@@ -52,6 +52,9 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::GetObject | S3OperationId::HeadObject => Some("s3:GetObject"),
         // S4.6 (AWS): its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
         S3OperationId::GetObjectTagging => Some("s3:GetObjectTagging"),
+        // S4.6 slice 2 (AWS): each its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
+        S3OperationId::PutObjectTagging => Some("s3:PutObjectTagging"),
+        S3OperationId::DeleteObjectTagging => Some("s3:DeleteObjectTagging"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2
@@ -60,6 +63,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         | S3OperationId::GetBucketLocation => Some("s3:ListBucket"),
         // WP-D3-02 (SEAM-14 §3.10 row 6, AWS): on the bucket target (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`)
         S3OperationId::GetBucketVersioning => Some("s3:GetBucketVersioning"),
+        // S4.6 slice 1 (SEAM-14 §3.10, AWS): likewise, the bucket's owner only; the provider then decides the change
+        S3OperationId::PutBucketVersioning => Some("s3:PutBucketVersioning"),
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
@@ -84,6 +89,15 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::PutBucketPolicy => Some("s3:PutBucketPolicy"),
         S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
         S3OperationId::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
+        // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): nv-stx actions on the bucket target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
+        S3OperationId::CreateDestinationGrant => Some("nvstx:CreateDestinationGrant"),
+        S3OperationId::RevokeDestinationGrant => Some("nvstx:RevokeDestinationGrant"),
+        // S4.6 writer locks (SEAM-14 names, s46-locks-nvstx7-ok): on the object target, which the bucket owner holds
+        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`); nvstx:WriterLockBreak is never served here
+        S3OperationId::WriterLockAcquire => Some("nvstx:WriterLockAcquire"),
+        S3OperationId::WriterLockHeartbeat => Some("nvstx:WriterLockHeartbeat"),
+        S3OperationId::WriterLockRelease => Some("nvstx:WriterLockRelease"),
         _ => None,
     }
 }
@@ -107,12 +121,15 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::HeadBucket
             | S3OperationId::GetBucketLocation
             | S3OperationId::GetBucketVersioning
+            | S3OperationId::PutBucketVersioning
             | S3OperationId::DeleteBucket
             | S3OperationId::ListMultipartUploads
             | S3OperationId::ListObjectVersions
             | S3OperationId::PutBucketPolicy
             | S3OperationId::GetBucketPolicy
             | S3OperationId::DeleteBucketPolicy
+            | S3OperationId::CreateDestinationGrant
+            | S3OperationId::RevokeDestinationGrant
     )
 }
 
@@ -337,25 +354,11 @@ pub(crate) async fn read_policy_state_hinted(
         }
         return Ok(answer);
     };
-    let stripe = key.map_or(0, |k| stripe_of(&id, k));
-    let req = ReadPolicyState {
-        endpoint: ev.endpoint,
-        endpoint_generation: ev.endpoint_generation,
-        credential: CredentialRef {
-            id: ev.credential,
-            generation: ev.credential_generation,
-        },
-        guard_keys: decision_keys(ev, id, stripe),
-        bucket: Some(bucket.to_vec()),
-    };
-    // SEAM-14 INV-AUZ-29: the hint decides nothing; only an answer naming the hinted bucket is read #2's answer
-    match read(meta, header, &req, 2).await {
-        Ok(answer) if answer.bucket.as_ref().map(|b| b.bucket) == Some(id) => return Ok(answer),
-        _ => {
-            tracing::debug!("the bucket hint did not hold: one full attempt");
-            hints.forget(&slot);
-        }
+    if let Some(answer) = read_known(meta, header, ev, bucket, id, key).await {
+        return Ok(answer);
     }
+    tracing::debug!("the bucket hint did not hold: one full attempt");
+    hints.forget(&slot);
     match attempt(meta, header, ev, bucket, key).await {
         Ok(Some(answer)) => {
             if let Some(b) = answer.bucket.as_ref() {
@@ -368,25 +371,140 @@ pub(crate) async fn read_policy_state_hinted(
     }
 }
 
+/// One `ReadPolicyState` of read #2's keys for bucket ID `id`, already known for `bucket` (a hint, or a cached slot's):
+/// its answer only when it names that same bucket, so it is exactly read #2 of an attempt whose read #1 answered `id`.
+/// `None` for any other outcome (another bucket, no bucket, any failure), which never becomes an answer.
+async fn read_known(
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+    bucket: &[u8],
+    id: BucketId,
+    key: Option<&[u8]>,
+) -> Option<PolicyStateAnswer> {
+    let stripe = key.map_or(0, |k| stripe_of(&id, k));
+    let req = ReadPolicyState {
+        endpoint: ev.endpoint,
+        endpoint_generation: ev.endpoint_generation,
+        credential: CredentialRef {
+            id: ev.credential,
+            generation: ev.credential_generation,
+        },
+        guard_keys: decision_keys(ev, id, stripe),
+        bucket: Some(bucket.to_vec()),
+    };
+    // SEAM-14 INV-AUZ-29: the known ID decides nothing; only an answer naming that bucket is read #2's answer
+    read(meta, header, &req, 2)
+        .await
+        .ok()
+        .filter(|answer| answer.bucket.as_ref().map(|b| b.bucket) == Some(id))
+}
+
 /// How long a read #2 answer may decide later GetObject, HeadObject and PutObject requests. Freshness never rests on
 /// this bound. A GET's or HEAD's ResolveRead carries the decision's policy generation and accepted guards, CP-019
 /// rereads them in the snapshot it resolves from, and a moved one is `AUZ_POLICY_CHANGED` (SEAM-03 §3.16 item (f)).
 /// A PUT's `Dispatch` carries the same, and storage step 6 rereads every pair in the snapshot it admits the PUT from
 /// (SEAM-14 §3.15 holder step 6 item 2; #1159), refusing a moved one `AUZ_STALE_GENERATION` before `Accepted`. Either
 /// refusal evicts the entry ([`PolicyCache::evict`]). The bound only ages out answers no request disproves.
+///
+/// Each object policy stripe's answer ages on its own clock (R4 attribution row 2a: one clock per slot expired all 16
+/// stripes together every 2 s, and the next 16 GETs each paid two reads, 7.25 ms). An answer read at `read_at` is
+/// served until `read_at + ` [`entry_lifetime`]`(stripe)`, a lifetime of at least 3/4 of this bound and never more
+/// (the jitter spreads a slot's stripes apart), and never at or after `read_at + POLICY_CACHE_TTL`. A hit past half
+/// of the bound starts one background read of the same request facts, which replaces the answer when it succeeds.
 pub(crate) const POLICY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most (endpoint, credential, bucket) slots the cache holds; a full cache is emptied before the next insert.
 const POLICY_CACHE_SLOTS: usize = 1_024;
+/// The jitter's step count: stripe `s` loses `(s % 16) / 64` of [`POLICY_CACHE_TTL`], so at most 15/64, under 1/4.
+const JITTER_STEPS: u32 = 64;
+
+/// How long the answer for object policy stripe `stripe` may be served after it was read: [`POLICY_CACHE_TTL`] less a
+/// jitter in [0, TTL/4) derived from the stripe alone (deterministic, so a test needs no RNG). The 16 stripes of one
+/// slot get 16 distinct lifetimes, from TTL down to TTL - 15/64 TTL.
+pub(crate) fn entry_lifetime(stripe: u16) -> std::time::Duration {
+    let jitter = POLICY_CACHE_TTL
+        .checked_div(JITTER_STEPS)
+        .and_then(|step| step.checked_mul(u32::from(stripe % 16)))
+        .unwrap_or_default();
+    POLICY_CACHE_TTL.saturating_sub(jitter)
+}
 
 /// (endpoint, its generation, credential, its generation, bucket name): every input of read #2 but the object's
 /// stripe, which needs the bucket ID the slot holds.
 pub(crate) type SlotKey = ([u8; 16], u64, [u8; 16], u64, Vec<u8>);
 
+/// One stripe's read #2 answer, on its own clock.
+struct Entry {
+    stripe: u16,
+    answer: PolicyStateAnswer,
+    /// When the read that produced `answer` started (a refresh's: when it was started).
+    read_at: std::time::Instant,
+    /// `read_at + entry_lifetime(stripe)`: never served at or after it.
+    expires_at: std::time::Instant,
+    /// A background refresh of this entry is running; no other is started.
+    refreshing: bool,
+}
+
+impl Entry {
+    fn new(stripe: u16, answer: PolicyStateAnswer, read_at: std::time::Instant) -> Entry {
+        // an unrepresentable expiry (never on a real clock) is the read itself: never served
+        let expires_at = read_at
+            .checked_add(entry_lifetime(stripe))
+            .unwrap_or(read_at);
+        Entry {
+            stripe,
+            answer,
+            read_at,
+            expires_at,
+            refreshing: false,
+        }
+    }
+
+    /// Past half of [`POLICY_CACHE_TTL`] at `now`: a hit starts a refresh.
+    fn half_life(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.read_at) >= POLICY_CACHE_TTL / 2
+    }
+}
+
 struct Slot {
-    at: std::time::Instant,
     bucket: BucketId,
+    /// This slot's incarnation, unique in the cache: a refresh started under another one never lands.
+    epoch: u64,
     /// Read #2's answer per object policy stripe (at most `NS_POLICY_STRIPES`).
-    by_stripe: Vec<(u16, PolicyStateAnswer)>,
+    by_stripe: Vec<Entry>,
+}
+
+#[derive(Default)]
+struct Slots {
+    map: std::collections::HashMap<SlotKey, Slot>,
+    /// The last epoch handed out; never reset, also not when the cache is emptied.
+    epochs: u64,
+}
+
+impl Slots {
+    fn new_slot(&mut self, bucket: BucketId) -> Slot {
+        self.epochs = self.epochs.wrapping_add(1);
+        Slot {
+            bucket,
+            epoch: self.epochs,
+            by_stripe: Vec::new(),
+        }
+    }
+}
+
+/// A claimed background refresh of one stripe's entry ([`PolicyCache::lookup`]). It lands only on the very entry it was
+/// claimed for: the same slot incarnation (no `evict`, `forget`, emptying or replaced bucket since), the same read, its
+/// flag still set ([`PolicyCache::refreshed`]).
+#[derive(Debug)]
+pub(crate) struct Refresh {
+    slot: SlotKey,
+    bucket: BucketId,
+    epoch: u64,
+    stripe: u16,
+    /// The refreshed entry's `read_at`.
+    of: std::time::Instant,
+    /// When the refresh started: the new answer's `read_at`.
+    started: std::time::Instant,
 }
 
 /// The lb's cache of read #2 answers for GetObject, HeadObject and (D37 item C (b) step 2) PutObject (D37: two of a
@@ -395,9 +513,15 @@ struct Slot {
 /// a GET's or HEAD's by its ResolveRead, a PUT's by storage step 6 before `Accepted` (see [`POLICY_CACHE_TTL`]).
 /// Every other operation reads the policy state each time. The decision itself (evaluator, restriction, acceptance)
 /// still runs per request.
+///
+/// Each (slot, stripe) entry expires on its own ([`entry_lifetime`]); an expired one is dropped alone, never its slot.
+/// A hit past half of [`POLICY_CACHE_TTL`] claims at most one background refresh per entry ([`Refresh`]); the request
+/// is decided from the cached answer, the refresh serves nothing, and a refresh that fails or never lands leaves the
+/// entry to expire as it would have. A slot that `evict`, `forget` or emptying removed, or a replaced bucket, takes its
+/// in-flight refreshes with it: they never reinsert the old state.
 #[derive(Default)]
 pub(crate) struct PolicyCache {
-    slots: std::sync::Mutex<std::collections::HashMap<SlotKey, Slot>>,
+    slots: Arc<std::sync::Mutex<Slots>>,
 }
 
 impl std::fmt::Debug for PolicyCache {
@@ -418,34 +542,77 @@ pub(crate) fn slot_key(ev: &VerifiedRequestEvidence, bucket: &[u8]) -> SlotKey {
 }
 
 impl PolicyCache {
-    fn slots(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<SlotKey, Slot>> {
+    fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The cached answer for object `key` in slot `k` ([`slot_key`]), if one younger than [`POLICY_CACHE_TTL`] exists
-    /// at `now`.
+    /// The same cache, for a background refresh to land in.
+    fn shared(&self) -> PolicyCache {
+        PolicyCache {
+            slots: Arc::clone(&self.slots),
+        }
+    }
+
+    /// The cached answer for object `key` in slot `k` ([`slot_key`]), if its entry has not expired at `now`, and the
+    /// refresh this hit claimed: one when the entry is past half of [`POLICY_CACHE_TTL`] and none is running. An
+    /// expired entry is dropped (its slot too once it holds none).
+    pub(crate) fn lookup(
+        &self,
+        k: &SlotKey,
+        key: &[u8],
+        now: std::time::Instant,
+    ) -> Option<(PolicyStateAnswer, Option<Refresh>)> {
+        self.hit(k, key, now, true)
+    }
+
+    /// [`PolicyCache::lookup`]'s answer, claiming no refresh.
+    #[cfg(test)]
     pub(crate) fn get(
         &self,
         k: &SlotKey,
         key: &[u8],
         now: std::time::Instant,
     ) -> Option<PolicyStateAnswer> {
-        let mut slots = self.slots();
-        let slot = slots.get(k)?;
-        if now.saturating_duration_since(slot.at) >= POLICY_CACHE_TTL {
-            slots.remove(k);
-            return None;
-        }
-        let stripe = stripe_of(&slot.bucket, key);
-        slot.by_stripe
-            .iter()
-            .find(|(s, _)| *s == stripe)
-            .map(|(_, a)| a.clone())
+        self.hit(k, key, now, false).map(|(a, _)| a)
     }
 
-    /// Keeps read #2's `answer` for object `key` in slot `k`; an answer without a bucket is never kept.
+    fn hit(
+        &self,
+        k: &SlotKey,
+        key: &[u8],
+        now: std::time::Instant,
+        claim: bool,
+    ) -> Option<(PolicyStateAnswer, Option<Refresh>)> {
+        let mut slots = self.slots();
+        let slot = slots.map.get_mut(k)?;
+        let stripe = stripe_of(&slot.bucket, key);
+        let i = slot.by_stripe.iter().position(|e| e.stripe == stripe)?;
+        let (bucket, epoch) = (slot.bucket, slot.epoch);
+        let e = slot.by_stripe.get_mut(i)?;
+        if now >= e.expires_at {
+            slot.by_stripe.swap_remove(i);
+            if slot.by_stripe.is_empty() {
+                slots.map.remove(k);
+            }
+            return None;
+        }
+        let refresh = (claim && !e.refreshing && e.half_life(now)).then(|| {
+            e.refreshing = true;
+            Refresh {
+                slot: k.clone(),
+                bucket,
+                epoch,
+                stripe,
+                of: e.read_at,
+                started: now,
+            }
+        });
+        Some((e.answer.clone(), refresh))
+    }
+
+    /// Keeps read #2's `answer` for object `key` in slot `k`, read at `now`; an answer without a bucket is never kept.
     pub(crate) fn put(
         &self,
         k: SlotKey,
@@ -458,29 +625,59 @@ impl PolicyCache {
         };
         let stripe = stripe_of(&id, key);
         let mut slots = self.slots();
-        if !slots.contains_key(&k) && slots.len() >= POLICY_CACHE_SLOTS {
-            slots.clear();
+        if !slots.map.contains_key(&k) && slots.map.len() >= POLICY_CACHE_SLOTS {
+            slots.map.clear();
         }
-        let slot = slots.entry(k).or_insert_with(|| Slot {
-            at: now,
-            bucket: id,
-            by_stripe: Vec::new(),
-        });
-        // a bucket replaced under the same name starts a new slot; its age is the new answer's
-        if slot.bucket != id {
-            *slot = Slot {
-                at: now,
-                bucket: id,
-                by_stripe: Vec::new(),
-            };
+        // a bucket replaced under the same name starts a new slot (a new incarnation: its refreshes never land)
+        let fresh = slots.map.get(&k).is_none_or(|s| s.bucket != id);
+        if fresh {
+            let slot = slots.new_slot(id);
+            slots.map.insert(k.clone(), slot);
         }
-        slot.by_stripe.retain(|(s, _)| *s != stripe);
-        slot.by_stripe.push((stripe, answer.clone()));
+        let Some(slot) = slots.map.get_mut(&k) else {
+            return;
+        };
+        slot.by_stripe.retain(|e| e.stripe != stripe);
+        slot.by_stripe.push(Entry::new(stripe, answer.clone(), now));
+    }
+
+    /// Lands refresh `r`'s `answer`: only on the entry it was claimed for, still in the same slot incarnation with
+    /// its flag set, and only when the answer names the slot's bucket. Whether it landed.
+    pub(crate) fn refreshed(&self, r: Refresh, answer: &PolicyStateAnswer) -> bool {
+        if answer.bucket.as_ref().map(|b| b.bucket) != Some(r.bucket) {
+            self.refresh_failed(r);
+            return false;
+        }
+        let mut slots = self.slots();
+        let Some(e) = Self::claimed(&mut slots, &r) else {
+            return false;
+        };
+        *e = Entry::new(r.stripe, answer.clone(), r.started);
+        true
+    }
+
+    /// Ends refresh `r` without an answer: the entry keeps its answer and expires as it would have.
+    pub(crate) fn refresh_failed(&self, r: Refresh) {
+        let mut slots = self.slots();
+        if let Some(e) = Self::claimed(&mut slots, &r) {
+            e.refreshing = false;
+        }
+    }
+
+    /// The entry `r` was claimed for, if it is still there with its flag set.
+    fn claimed<'a>(slots: &'a mut Slots, r: &Refresh) -> Option<&'a mut Entry> {
+        let slot = slots
+            .map
+            .get_mut(&r.slot)
+            .filter(|s| s.epoch == r.epoch && s.bucket == r.bucket)?;
+        slot.by_stripe
+            .iter_mut()
+            .find(|e| e.stripe == r.stripe && e.read_at == r.of && e.refreshing)
     }
 
     /// Drops slot `k`: its answer was found behind the request's own facts when it was decided.
     pub(crate) fn forget(&self, k: &SlotKey) {
-        self.slots().remove(k);
+        self.slots().map.remove(k);
     }
 
     /// Drops every answer for `bucket` under `credential`: its ResolveRead found a guard or the policy generation
@@ -488,15 +685,76 @@ impl PolicyCache {
     pub(crate) fn evict(&self, credential: &nv_stx_types::id::CredentialId, bucket: &BucketId) {
         let c = *credential.as_bytes();
         self.slots()
+            .map
             .retain(|k, s| !(k.2 == c && s.bucket == *bucket));
+    }
+
+    /// Every entry's `read_at` moved `by` into the past (a test's stand-in for waiting).
+    #[cfg(test)]
+    pub(crate) fn backdate(&self, by: std::time::Duration) {
+        for slot in self.slots().map.values_mut() {
+            for e in &mut slot.by_stripe {
+                if let (Some(r), Some(x)) =
+                    (e.read_at.checked_sub(by), e.expires_at.checked_sub(by))
+                {
+                    (e.read_at, e.expires_at) = (r, x);
+                }
+            }
+        }
+    }
+
+    /// Every entry's (`read_at`, refresh running), expired or not.
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> Vec<(std::time::Instant, bool)> {
+        self.slots()
+            .map
+            .values()
+            .flat_map(|s| s.by_stripe.iter().map(|e| (e.read_at, e.refreshing)))
+            .collect()
     }
 }
 
+/// Starts refresh `r` in the background: read #2's keys for the slot's bucket ID and `r`'s stripe under the same
+/// request facts (`ev`'s endpoint and credential generations are the slot's key), one `ReadPolicyState` taken exactly
+/// as [`read_policy_state_hinted`] takes its hinted read, so its answer is what a fresh request's read #2 would answer
+/// now. It serves nothing: it lands in `cache` or ends without an answer. Outside a tokio runtime nothing starts.
+fn spawn_refresh(
+    cache: &PolicyCache,
+    r: Refresh,
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+    bucket: &[u8],
+    key: &[u8],
+) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        cache.refresh_failed(r);
+        return;
+    };
+    let (cache, meta, header, ev) = (cache.shared(), meta.clone(), header.clone(), ev.clone());
+    let (bucket, key) = (bucket.to_vec(), key.to_vec());
+    drop(rt.spawn(async move {
+        match read_known(&meta, &header, &ev, &bucket, r.bucket, Some(&key)).await {
+            Some(answer) => {
+                cache.refreshed(r, &answer);
+            }
+            None => {
+                tracing::debug!(
+                    "a policy cache refresh found no answer for the slot's bucket; its entry expires on its own"
+                );
+                cache.refresh_failed(r);
+            }
+        }
+    }));
+}
+
 /// Steps 1-5, through `cache` when one is given and the request names a key (a GetObject, HeadObject or PutObject,
-/// [`policy_cacheable`]): its answer when it holds one younger than [`POLICY_CACHE_TTL`], else a fresh read, whose
-/// answer it keeps. A fresh read is [`read_policy_state_hinted`] when `hints` is given (a PutObject), else
-/// [`read_policy_state`]. The flag is whether the answer came from the cache (the caller re-decides once, uncached,
-/// when the request's ResolveRead or storage step 6 finds it moved).
+/// [`policy_cacheable`]): its answer when its entry for the key's stripe has not expired, else a fresh read, whose
+/// answer it keeps. A hit past half of [`POLICY_CACHE_TTL`] also starts the entry's one background refresh
+/// ([`spawn_refresh`]); this request is decided from the cached answer either way. A fresh read is
+/// [`read_policy_state_hinted`] when `hints` is given (a PutObject), else [`read_policy_state`]. The flag is whether
+/// the answer came from the cache (the caller re-decides once, uncached, when the request's ResolveRead or storage
+/// step 6 finds it moved).
 ///
 /// # Errors
 /// As [`read_policy_state`].
@@ -518,7 +776,10 @@ pub(crate) async fn read_policy_state_via(
     };
     let now = std::time::Instant::now();
     let slot = slot_key(ev, bucket);
-    if let Some(answer) = cache.get(&slot, k, now) {
+    if let Some((answer, refresh)) = cache.lookup(&slot, k, now) {
+        if let Some(r) = refresh {
+            spawn_refresh(cache, r, meta, header, ev, bucket, k);
+        }
         return Ok((answer, true));
     }
     let answer = fresh().await?;

@@ -190,6 +190,122 @@ pub fn search_fingerprint_input(prefix: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The canonical query a kind-6 cursor of an indexed search is bound to (S4.2 (d)): `"search.v1"`, the filter code
+/// `0x02` (`KeyPrefix` and `content_type`), then the u16-length-prefixed prefix and content type. A cursor of a
+/// prefix-only search never opens an indexed one, or the reverse.
+#[must_use]
+pub fn index_search_fingerprint_input(prefix: &[u8], content_type: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(
+        prefix
+            .len()
+            .saturating_add(content_type.len())
+            .saturating_add(14),
+    );
+    v.extend_from_slice(b"search.v1");
+    v.push(0x02);
+    for part in [prefix, content_type.as_bytes()] {
+        // each is at most 1,024 bytes (the broker request's shape check)
+        let n = u16::try_from(part.len()).unwrap_or(u16::MAX);
+        v.extend_from_slice(&n.to_be_bytes());
+        v.extend_from_slice(part);
+    }
+    v
+}
+
+/// The IndexEntry `0x50` range of one value of the built-in `content_type` index of one bucket under one namespace
+/// (S4.2 (d)): `H` = family header + bucket + `field_id` 1 + the typed utf8 value. Entries follow as `esc(key) ‖
+/// generation`, so one value's entries are one range in key order and a key prefix narrows it (INV-MD-07: every bound
+/// extends `H`, built from the admitted scope and bucket only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexScan {
+    family: Vec<u8>,
+    h: Vec<u8>,
+}
+
+impl IndexScan {
+    /// The entries of `content_type` in `bucket`'s built-in content-type index under `ns`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero ID or a value the codec refuses.
+    pub fn content_type(
+        ns: &NamespaceScope,
+        bucket: &BucketId,
+        content_type: &str,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-06: the one typed key builder; the header is the scope's, never a request field
+        let mut k = KeyBuf::namespace(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            crate::authority::FAMILY_INDEX_ENTRY,
+        )?;
+        let family = k.as_bytes().to_vec();
+        k.id(bucket.as_bytes())?
+            .u32(crate::records::index::FIELD_CONTENT_TYPE)
+            .typed(key::TypedValue::Str(content_type))?;
+        Ok(Self {
+            family,
+            h: k.as_bytes().to_vec(),
+        })
+    }
+
+    /// The entries whose object key starts with `prefix` (every entry of the value for an empty prefix).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the codec.
+    pub fn range(&self, prefix: &[u8]) -> Result<KeyRange, MdError> {
+        Ok(key::prefix_range(&self.h, prefix)?)
+    }
+
+    /// The object key and generation of the scanned entry key `raw`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a key outside `H` or not an entry key (a scan never returns one: a store fault).
+    pub fn entry_of(
+        &self,
+        raw: &[u8],
+    ) -> Result<(Vec<u8>, nv_stx_types::id::InternalGenerationId), MdError> {
+        // SEAM-03 INV-MD-07: a scanned key outside the requested bucket and value is a fault, never a hit
+        let rest = raw.strip_prefix(self.h.as_slice()).ok_or_else(malformed)?;
+        let mut r = key::tail_reader(rest);
+        let k = r.esc().map_err(|_| malformed())?;
+        let g = r.id().map_err(|_| malformed())?;
+        r.finish().map_err(|_| malformed())?;
+        if k.is_empty() {
+            return Err(malformed());
+        }
+        let g = nv_stx_types::id::InternalGenerationId::from_bytes(g).map_err(|_| malformed())?;
+        Ok((k, g))
+    }
+
+    /// A cursor's `resume` for entry key `raw` (exclusive): the bytes after the family header.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a key outside the family (never scanned).
+    pub fn resume_of(&self, raw: &[u8]) -> Result<Vec<u8>, MdError> {
+        raw.strip_prefix(self.family.as_slice())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())
+    }
+
+    /// The scan start after a cursor's `resume` (exclusive only).
+    ///
+    /// # Errors
+    /// `MD_TOKEN_INVALID` for a position outside `H` or flags other than exclusive.
+    pub fn resume_start(&self, resume: &[u8], flags: ResumeFlags) -> Result<Vec<u8>, MdError> {
+        let mut pos = self.family.clone();
+        pos.extend_from_slice(resume);
+        // SEAM-03 INV-MD-02: the cursor moves only within the request's bucket and value (INV-MD-27)
+        if !pos.starts_with(&self.h) || pos.len() <= self.h.len() {
+            return Err(token_invalid());
+        }
+        if !flags.exclusive || flags.after_common_prefix {
+            return Err(token_invalid());
+        }
+        pos.push(0x00);
+        Ok(pos)
+    }
+}
+
 /// A listable head's summary, or `None` when its current version is not an object.
 ///
 /// # Errors

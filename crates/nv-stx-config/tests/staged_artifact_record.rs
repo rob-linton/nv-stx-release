@@ -117,7 +117,7 @@ fn accept_vectors_decode_and_re_encode_byte_identically() {
         assert_eq!(artifact_hint(&v.bytes), Some(rec.artifact), "{}", v.label);
         n += 1;
     }
-    assert_eq!(n, 22, "accept vectors read");
+    assert_eq!(n, 21, "accept vectors read");
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn refuse_vectors_are_refused_with_their_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 43, "refuse vectors read");
+    assert_eq!(n, 44, "refuse vectors read");
 }
 
 #[test]
