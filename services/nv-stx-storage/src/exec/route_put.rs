@@ -633,6 +633,11 @@ where
         Instant::now(),
     )) {
         Early::Acked(c, job) => {
+            // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
+            #[cfg(feature = "dev-failpoints")]
+            let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
+                return BenchStep::Done(Ok(*c));
+            };
             if let Err(job) = slot.send(job) {
                 // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                 tracing::error!(

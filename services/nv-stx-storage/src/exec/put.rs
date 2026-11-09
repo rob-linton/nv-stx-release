@@ -1623,8 +1623,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
-    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, the principal at most
-    /// `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value; each record 96).
+    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 188 bytes since E3, the principal
+    /// at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value; each record 96). A PUT that does not
+    /// fit is never held, so it takes the synchronous publication (two syncs) and is never refused for it.
     #[cfg(feature = "bed-config-source")]
     fn object_meta_fits(&self, records: usize) -> bool {
         let m = &self.req.metadata;
@@ -1715,11 +1716,17 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .map_err(|_| internal(PutCheck::Order))
     }
 
-    /// Option (A): this PUT's OBJECT_META value, naming the record that carries it as the whole object (1-sync: no
-    /// record list). `None` when it does not encode (a bound).
+    /// Option (A): this PUT's OBJECT_META value (v2), naming the record that carries it as the whole object (1-sync: no
+    /// record list), with the request ID and `audit_event_id`, the T1 event's ID drawn before the answer, so the
+    /// replay writes that very event. `None` when it does not encode (a bound).
     #[cfg(feature = "bed-config-source")]
-    fn object_meta_value(&self, etag: &[u8], committed_at_ns: i64) -> Option<Vec<u8>> {
-        use nv_stx_format::object_meta::ObjectMetaV1;
+    fn object_meta_value(
+        &self,
+        etag: &[u8],
+        committed_at_ns: i64,
+        audit_event_id: AuditEventId,
+    ) -> Option<Vec<u8>> {
+        use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
         let ready = self.ready.as_ref()?;
         let meta = ObjectMetaV1 {
             bucket: *self.req.bucket.as_bytes(),
@@ -1740,6 +1747,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             user_metadata: self.req.metadata.user_metadata.clone(),
             records: Vec::new(),
             carrier_is_object: true,
+            // SEAM-18 INV-TEL-02: the T1 event's non-derivable inputs ride the data fdatasync (no extra write or sync)
+            audit: Some(MetaAudit {
+                request_id: *self.ctx.request_id().as_bytes(),
+                audit_event_id: *audit_event_id.as_bytes(),
+            }),
         };
         meta.encode().ok()
     }
@@ -1809,7 +1821,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             let r = internal(PutCheck::Audit);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         }
-        // the IDs publish_folded draws, drawn here, before the answer
+        // SEAM-18 INV-TEL-02: ruling A5's pre-ack site; the T1 outbox reserve tier is read here once SEAM-03's budget exists
+        // the IDs publish_folded draws, drawn here, before the answer (the T1 event's ID rides the OBJECT_META, E3)
         let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id)) = (
             ids::mint::<Storage, AuditEventKind>(&mut self.entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
@@ -1824,7 +1837,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(feature = "bed-config-source")]
         {
             let marked = if self.deferred.is_some() {
-                match self.object_meta_value(&prepared.etag, committed_at_ns) {
+                match self.object_meta_value(&prepared.etag, committed_at_ns, audit_event_id) {
                     Some(meta) => self.flush_deferred(Some(meta)).await,
                     None => Err(internal(PutCheck::Engine)),
                 }

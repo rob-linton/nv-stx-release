@@ -19,6 +19,17 @@
 //! | 32 | `sha256` of the payload |
 //! | 2 × 6 | `etag_len` (≤ 64), `key_len` (1..=1024), `content_type_len` (≤ 1024), `metadata_count`, `record_count`, `principal_len` (1..=128) |
 //! | … | `etag`, `key`, `content_type`, `principal` (the PUT's SEAM-02 DM-CBE `PrincipalContext`, opaque here: the principal crash replay mints its recovery context for), then per metadata entry `name_len u16, value_len u16, name, value`, then per record `record_id[16], locator[80]` |
+//!
+//! Value layout v2 (S6.20 E3, owner addendum of 9 November 2026): v1 with `version` = 2 and two fixed fields between
+//! the length block and the variable parts, so the fixed part is 188 bytes:
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 16 | `request_id`: the PUT's SEAM-02 `RequestId` (the T1 event's `request_id` and `trace_id`), never all zero |
+//! | 16 | `audit_event_id`: the `AuditEventId` of the PUT's T1 `io.object.published` event, drawn before the answer, never all zero |
+//!
+//! A decoder accepts v1 (no audit fields) and v2; any other version is `PF_FORMAT_UNSUPPORTED`. The writer writes v2
+//! when [`ObjectMetaV1::audit`] is `Some`, v1 when it is `None`.
 
 use crate::error::FormatError;
 use crate::locator::{LOCATOR_LEN, RecordLocatorV1, decode_locator, encode_locator};
@@ -26,10 +37,13 @@ use crate::locator::{LOCATOR_LEN, RecordLocatorV1, decode_locator, encode_locato
 /// The TLV type (§3.9 "reserved baseline" range; bench arm only, never registered in v1).
 pub const TLV_OBJECT_META: u16 = 0x0008;
 const MAGIC: &[u8; 8] = b"NVXOMETA";
-const VERSION: u16 = 1;
+const VERSION_V1: u16 = 1;
+const VERSION_V2: u16 = 2;
 const STATE_COMMITTED: u8 = 1;
-/// The fixed part of a value (156 bytes); a value is at least this long.
-pub const FIXED: usize = 8 + 2 + 1 + 5 + 16 * 4 + 8 * 4 + 32 + 2 * 6;
+/// The fixed part of a v1 value (156 bytes); a value is at least this long.
+pub const FIXED_V1: usize = 8 + 2 + 1 + 5 + 16 * 4 + 8 * 4 + 32 + 2 * 6;
+/// The fixed part of a v2 value, the form a PUT writes (188 bytes: v1 plus `request_id` and `audit_event_id`).
+pub const FIXED: usize = FIXED_V1 + 16 * 2;
 /// The largest `principal` (a DM-CBE `PrincipalContext` is 59..=75 bytes today).
 pub const MAX_PRINCIPAL: usize = 128;
 /// The largest value: the 8,192-byte header less the 192-byte fixed header, PROFILE_CONTEXT (48) and this TLV's own
@@ -46,7 +60,15 @@ pub struct MetaRecordRef {
     pub locator: RecordLocatorV1,
 }
 
-/// The decoded `OBJECT_META` value. Its presence in a CRC-verified header is the commit mark.
+/// The v2 audit fields: the inputs of the PUT's T1 `io.object.published` event that neither the record nor the node
+/// can derive (S6.20 E3). Both are SEAM-02 canonical bytes, never all zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetaAudit {
+    pub request_id: [u8; 16],
+    pub audit_event_id: [u8; 16],
+}
+
+/// The decoded `OBJECT_META` value (v1 or v2). Its presence in a CRC-verified header is the commit mark.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObjectMetaV1 {
     pub bucket: [u8; 16],
@@ -67,6 +89,8 @@ pub struct ObjectMetaV1 {
     pub records: Vec<MetaRecordRef>,
     /// The 1-sync form: the record carrying this TLV is the whole object (`records` empty).
     pub carrier_is_object: bool,
+    /// v2 only: the T1 event's request and event IDs (`None`: a v1 value, written before E3).
+    pub audit: Option<MetaAudit>,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -76,6 +100,7 @@ impl core::fmt::Debug for ObjectMetaV1 {
             .field("logical_length", &self.logical_length)
             .field("key_len", &self.key.len())
             .field("records", &self.records.len())
+            .field("v2", &self.audit.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -100,12 +125,20 @@ impl ObjectMetaV1 {
             || self.principal.is_empty()
             || self.principal.len() > MAX_PRINCIPAL
             || self.records.is_empty() != self.carrier_is_object
+            || self
+                .audit
+                .is_some_and(|a| a.request_id == [0; 16] || a.audit_event_id == [0; 16])
         {
             return Err(FormatError::LengthOverflow("OBJECT_META field bound"));
         }
         let mut v = Vec::with_capacity(FIXED + 256);
         v.extend_from_slice(MAGIC);
-        v.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if self.audit.is_some() {
+            VERSION_V2
+        } else {
+            VERSION_V1
+        };
+        v.extend_from_slice(&version.to_le_bytes());
         v.push(STATE_COMMITTED);
         v.push(u8::from(self.carrier_is_object));
         v.extend_from_slice(&[0; 4]);
@@ -128,6 +161,11 @@ impl ObjectMetaV1 {
         v.extend_from_slice(&len16(self.user_metadata.len(), "metadata count")?);
         v.extend_from_slice(&len16(self.records.len(), "record count")?);
         v.extend_from_slice(&len16(self.principal.len(), "principal")?);
+        // SEAM-18 INV-TEL-02: the T1 event's non-derivable inputs ride the data fdatasync
+        if let Some(a) = &self.audit {
+            v.extend_from_slice(&a.request_id);
+            v.extend_from_slice(&a.audit_event_id);
+        }
         v.extend_from_slice(&self.etag);
         v.extend_from_slice(&self.key);
         v.extend_from_slice(&self.content_type);
@@ -152,15 +190,24 @@ impl ObjectMetaV1 {
     /// torn; SEAM-04 0.3 §3.9).
     ///
     /// # Errors
-    /// `Unsupported` for a wrong magic, version or state, reserved bytes set, a bound broken, a length that does not
-    /// account for every byte; the locator codec's errors.
+    /// `Unsupported` for a wrong magic, a version other than 1 or 2, a wrong state, reserved bytes set, a bound
+    /// broken, an all-zero v2 audit ID, a length that does not account for every byte; the locator codec's errors.
     pub fn decode(b: &[u8]) -> Result<Self, FormatError> {
         let bad = FormatError::Unsupported("malformed OBJECT_META");
-        if b.len() < FIXED || b.len() > MAX_OBJECT_META_LEN {
+        if b.len() < FIXED_V1 || b.len() > MAX_OBJECT_META_LEN {
             return Err(bad);
         }
         let mut r = Reader { b, at: 0 };
-        if r.take(8)? != MAGIC || r.u16()? != VERSION || r.take(1)? != [STATE_COMMITTED] {
+        if r.take(8)? != MAGIC {
+            return Err(bad);
+        }
+        // SEAM-04 INV-PF-04: v1 and v2 only; an unknown version is never read as either
+        let v2 = match r.u16()? {
+            VERSION_V1 => false,
+            VERSION_V2 => true,
+            _ => return Err(bad),
+        };
+        if r.take(1)? != [STATE_COMMITTED] {
             return Err(bad);
         }
         let carrier_is_object = match r.take(1)? {
@@ -192,6 +239,18 @@ impl ObjectMetaV1 {
         {
             return Err(bad);
         }
+        let audit = if v2 {
+            let a = MetaAudit {
+                request_id: r.id()?,
+                audit_event_id: r.id()?,
+            };
+            if a.request_id == [0; 16] || a.audit_event_id == [0; 16] {
+                return Err(bad);
+            }
+            Some(a)
+        } else {
+            None
+        };
         let etag = r.take(usize::from(etag_len))?.to_vec();
         let key = r.take(usize::from(key_len))?.to_vec();
         let content_type = r.take(usize::from(ct_len))?.to_vec();
@@ -228,6 +287,7 @@ impl ObjectMetaV1 {
             user_metadata,
             records,
             carrier_is_object,
+            audit,
         })
     }
 }
@@ -303,7 +363,71 @@ mod tests {
                 locator: loc(),
             }],
             carrier_is_object: false,
+            audit: Some(MetaAudit {
+                request_id: [0x52; 16],
+                audit_event_id: [0xA3; 16],
+            }),
         }
+    }
+
+    /// E3, the decoder: v1 (no audit fields) and v2 are both accepted, each round-tripping; v2 is v1 with `version` 2
+    /// and the two IDs at offsets 156 and 172 (the module table, read here by offset, not through the decoder), so its
+    /// value is 32 bytes longer; versions 0 and 3 are refused, as is an all-zero ID in a v2 value (at decode and at
+    /// encode).
+    #[test]
+    fn the_decoder_takes_v1_and_v2_and_refuses_every_other_version() {
+        let m2 = meta();
+        let v2 = m2.encode().expect("encode v2");
+        assert_eq!(ObjectMetaV1::decode(&v2).expect("decode v2"), m2);
+        let mut m1 = meta();
+        m1.audit = None;
+        let v1 = m1.encode().expect("encode v1");
+        assert_eq!(ObjectMetaV1::decode(&v1).expect("decode v1"), m1);
+        assert_eq!(v1.get(8..10), Some(&[1u8, 0][..]));
+        assert_eq!(v2.get(8..10), Some(&[2u8, 0][..]));
+        assert_eq!(v2.len(), v1.len() + 32);
+        assert_eq!(FIXED_V1, 156);
+        assert_eq!(FIXED, 188);
+        assert_eq!(v2.get(FIXED_V1..FIXED_V1 + 16), Some(&[0x52u8; 16][..]));
+        assert_eq!(v2.get(FIXED_V1 + 16..FIXED), Some(&[0xA3u8; 16][..]));
+        // the bytes around the two IDs are v1's, in v1's order
+        assert_eq!(v2.get(10..FIXED_V1), v1.get(10..FIXED_V1));
+        assert_eq!(v2.get(FIXED..), v1.get(FIXED_V1..));
+        for (version, bytes) in [(0u16, &v1), (3, &v1), (0, &v2), (3, &v2)] {
+            let mut w = bytes.clone();
+            w.get_mut(8..10)
+                .expect("version")
+                .copy_from_slice(&version.to_le_bytes());
+            assert!(
+                matches!(ObjectMetaV1::decode(&w), Err(FormatError::Unsupported(_))),
+                "version {version}"
+            );
+        }
+        // a v2 value relabelled v1 (or the reverse) does not account for its bytes
+        let mut relabelled = v2.clone();
+        *relabelled.get_mut(8).expect("version") = 1;
+        assert!(ObjectMetaV1::decode(&relabelled).is_err());
+        let mut relabelled = v1;
+        *relabelled.get_mut(8).expect("version") = 2;
+        assert!(ObjectMetaV1::decode(&relabelled).is_err());
+        for at in [FIXED_V1, FIXED_V1 + 16] {
+            let mut zero = v2.clone();
+            zero.get_mut(at..at + 16)
+                .expect("id")
+                .copy_from_slice(&[0; 16]);
+            assert!(ObjectMetaV1::decode(&zero).is_err(), "zero id at {at}");
+        }
+        let mut z = meta();
+        z.audit = Some(MetaAudit {
+            request_id: [0; 16],
+            audit_event_id: [1; 16],
+        });
+        assert!(z.encode().is_err());
+        z.audit = Some(MetaAudit {
+            request_id: [1; 16],
+            audit_event_id: [0; 16],
+        });
+        assert!(z.encode().is_err());
     }
 
     #[test]
@@ -326,7 +450,7 @@ mod tests {
         // no principal: replay could mint no context for it
         let mut nobody = v.clone();
         nobody
-            .get_mut(FIXED - 2..FIXED)
+            .get_mut(FIXED_V1 - 2..FIXED_V1)
             .expect("principal_len")
             .copy_from_slice(&[0, 0]);
         assert!(ObjectMetaV1::decode(&nobody).is_err());

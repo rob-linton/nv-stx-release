@@ -120,6 +120,8 @@ struct MemStore {
     written: Mutex<Vec<Written>>,
     /// BENCH ARM (A): the OBJECT_META TLV value (type 0x0008) of each record that carries one, with its record ID.
     metas: Mutex<Vec<(RecordId, Vec<u8>)>>,
+    /// E3: the receipt of each record that carries an OBJECT_META, in `metas` order (what a CP-014 scan rebuilds).
+    meta_receipts: Mutex<Vec<DurabilityReceipt>>,
 }
 
 impl EncodedStore for MemStore {
@@ -133,13 +135,14 @@ impl EncodedStore for MemStore {
         for r in batch.records {
             let n = w.len() as u64;
             w.push((r.record_id, r.payload.to_vec(), *r.staging_lease.as_bytes()));
-            if let Some(t) = r.tlvs.iter().find(|t| t.typ == 0x0008) {
+            let meta = r.tlvs.iter().find(|t| t.typ == 0x0008);
+            if let Some(t) = meta {
                 self.metas
                     .lock()
                     .unwrap()
                     .push((r.record_id, t.value.clone()));
             }
-            out.push(DurabilityReceipt {
+            let receipt = DurabilityReceipt {
                 receipt_version: 1,
                 record_id: r.record_id,
                 tenant: scope.tenant,
@@ -168,7 +171,11 @@ impl EncodedStore for MemStore {
                 staging_lease_id: r.staging_lease,
                 provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
                 scope_capability: scope.capability,
-            });
+            };
+            if meta.is_some() {
+                self.meta_receipts.lock().unwrap().push(receipt.clone());
+            }
+            out.push(receipt);
         }
         Ok(out)
     }
@@ -2279,6 +2286,7 @@ mod bed_rerun {
             use std::sync::{Arc, Condvar, Mutex};
 
             use nv_stx_object_io::pipeline::engine::PutCondition;
+            use nv_stx_types::id::{AuditEventId, RequestId};
 
             use crate::exec::bench_ack::{BenchAck, BenchPut, BgPublish, READ_BARRIER};
             use crate::exec::put::Early;
@@ -2296,6 +2304,9 @@ mod bed_rerun {
                 cv: Condvar,
                 seen: Mutex<Vec<Published>>,
                 live: Option<Arc<Reclaimer>>,
+                /// E3: each publication's T1 `io.object.published` inputs, `(event_id, request_id)` (the event's
+                /// `trace_id` is its request ID, `published_audit::event`).
+                events: Mutex<Vec<(AuditEventId, RequestId)>>,
             }
 
             impl Held {
@@ -2332,6 +2343,10 @@ mod bed_rerun {
                         req.etag.clone(),
                         live,
                     ));
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push((req.audit_event_id, req.ctx.request_id()));
                     Ok(PublishOutcome {
                         generation: req.put.generation,
                         version_seq: 1,
@@ -2369,6 +2384,9 @@ mod bed_rerun {
                     publisher: Arc::clone(held) as Arc<dyn BgPublish>,
                     live: live.cloned(),
                     rt: rt.handle().clone(),
+                    // nothing armed: the product's behaviour
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
                 }
             }
 
@@ -2393,6 +2411,19 @@ mod bed_rerun {
                 limits: EngineLimits,
                 store: &MemStore,
             ) -> Result<px::Completed, PutFailure> {
+                serve_bench_target(script, publisher, bench, rt, limits, store, |_| {})
+            }
+
+            /// [`serve_bench_on`] with the Dispatch's `PutTarget` edited by `edit` first (its metadata, E3's fit).
+            fn serve_bench_target(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                limits: EngineLimits,
+                store: &MemStore,
+                edit: impl FnOnce(&mut px::PutTarget),
+            ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
                 let mut fx = Fx::from(spec());
@@ -2400,6 +2431,14 @@ mod bed_rerun {
                 let mut env =
                     put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
                 set_attempt(&mut env, 1);
+                if let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut()
+                    && let Some(px::target_identity::Kind::Put(t)) =
+                        d.target.as_mut().and_then(|t| t.kind.as_mut())
+                {
+                    edit(t);
+                } else {
+                    panic!("harness: put_with builds a PUT Dispatch");
+                }
                 let a = admitted(fx.admit(&env, fx.at(1)));
                 let meters = PutMeters::default();
                 route_put_with(
@@ -2534,6 +2573,432 @@ mod bed_rerun {
                 assert!(ack.wait_bucket(b, READ_BARRIER));
                 assert_eq!(held.seen().len(), 1, "published in the background");
                 assert_eq!(sync.count(), 0);
+            }
+
+            /// S6.20 E3, ALLOW (SEAM-18 INV-TEL-02): unarmed, a one-sync PUT's background publication writes exactly
+            /// one T1 event, whose event ID and request ID are the ones its durable OBJECT_META (v2) carries; and the
+            /// request ID is the admitted request's own.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn e3_the_normal_one_sync_path_publishes_one_event_with_the_records_ids() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap();
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1);
+                let carried = ObjectMetaV1::decode(&metas[0].1)
+                    .unwrap()
+                    .audit
+                    .expect("a v2 value");
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let events = held.events.lock().unwrap().clone();
+                assert_eq!(events.len(), 1, "exactly one T1 event");
+                assert_eq!(*events[0].0.as_bytes(), carried.audit_event_id);
+                assert_eq!(*events[0].1.as_bytes(), carried.request_id);
+                assert_eq!(events[0].1, request_id(), "the admitted request's own ID");
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// The admitted PUT's request ID (the fixture's claim, `lb_claim_for`).
+            fn request_id() -> RequestId {
+                tid(REQUEST)
+            }
+
+            /// The names, in ascending order, of a user-metadata set whose fit term (`object_meta_fits`: 4 + name + value
+            /// per entry) is exactly `t` while names plus values stay within the 2,048-byte rule: the fewest entries
+            /// that can reach `t` (one-byte names, then two-byte ones), the rest of `t` in the first entry's value.
+            fn metadata_of_fit_term(t: usize) -> Vec<px::UserMetadataEntry> {
+                let names = (0..=255u8)
+                    .map(|a| vec![a])
+                    .chain((0..=255u8).flat_map(|a| (0..=255u8).map(move |b| vec![a, b])));
+                let c = (t - 2048).div_ceil(4);
+                let mut chosen: Vec<Vec<u8>> = names.take(c).collect();
+                let names_len: usize = chosen.iter().map(Vec::len).sum();
+                let value = t - 4 * c - names_len;
+                assert!(names_len + value <= 2048, "harness: within the 2 KiB rule");
+                chosen.sort();
+                chosen
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| px::UserMetadataEntry {
+                        name,
+                        value: if i == 0 {
+                            vec![b'v'; value]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .collect()
+            }
+
+            /// S6.20 E3, the fit boundary (owner addendum): with a 1 KiB content type, user metadata whose fit term is
+            /// the v2 maximum less one and the maximum is held and written with its OBJECT_META (one sync, answered
+            /// before its publication); one byte more never fits, so the PUT is not held, takes the synchronous
+            /// publication (two syncs, no mark) and is still answered with success, never refused.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn e3_metadata_past_the_v2_bound_falls_back_to_two_sync_and_still_succeeds() {
+                use nv_stx_format::object_meta::{
+                    FIXED, MAX_OBJECT_META_LEN, MAX_PRINCIPAL, ObjectMetaV1,
+                };
+                let content_type = vec![b'x'; 1024];
+                let max = MAX_OBJECT_META_LEN
+                    - FIXED
+                    - MAX_PRINCIPAL
+                    - 64
+                    - KEY.len()
+                    - content_type.len();
+                for (t, one_sync) in [(max - 1, true), (max, true), (max + 1, false)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let md = metadata_of_fit_term(t);
+                    let ct = content_type.clone();
+                    let c = serve_bench_target(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                        move |p| {
+                            p.content_type = ct;
+                            p.user_metadata = md;
+                        },
+                    )
+                    .unwrap_or_else(|f| panic!("term {t}: refused {f:?}"));
+                    assert_eq!(committed_put(&c).etag, pv("etag-abc"), "term {t}");
+                    let metas = store.metas.lock().unwrap().clone();
+                    assert_eq!(store.written.lock().unwrap().len(), 1, "term {t}");
+                    if one_sync {
+                        assert_eq!(metas.len(), 1, "term {t}: held and marked");
+                        let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                        assert!(m.audit.is_some(), "term {t}: v2");
+                        let term: usize = m
+                            .user_metadata
+                            .iter()
+                            .map(|(n, v)| 4 + n.len() + v.len())
+                            .sum();
+                        assert_eq!(term, t, "harness: the fit term written");
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        assert_eq!(
+                            held.seen().len(),
+                            1,
+                            "term {t}: published in the background"
+                        );
+                        assert_eq!(sync.count(), 0, "term {t}");
+                    } else {
+                        assert!(metas.is_empty(), "term {t}: no mark");
+                        assert_eq!(sync.count(), 1, "term {t}: published before its answer");
+                        assert!(held.seen().is_empty(), "term {t}");
+                    }
+                }
+            }
+
+            /// S6.20 E3, DENY (SEAM-18 INV-TEL-02; SEAM-05 owner conditions (c) and (d)): a crash right after the
+            /// answer. With `io.w7.after_ack` armed the one-sync PUT is answered and its background publication is held,
+            /// never sent; the process state is then dropped (the job, the bench state, the failpoints), leaving only
+            /// what the store made durable: the record and its OBJECT_META. The start's replay over that record writes
+            /// exactly one publication, under the ORIGINAL CommitId and generation, with the ORIGINAL T1
+            /// `io.object.published` event ID and request ID (those the held job was about to publish: an oracle
+            /// independent of the record's bytes), and the client's acked ETag, generation and `null` version are the
+            /// published ones. A second replay (the version current) and a third (the head gone, the marker
+            /// `Committed`, as after `io.w6.after_commit_before_reply`) add no version, marker or event.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3_a_crash_after_the_ack_replays_the_same_audit_event_once() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+                use crate::exec::bench_replay::{RecoveryLive, replay_namespace};
+                use crate::exec::failpoint::Failpoints;
+
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let fp = Arc::new(Failpoints::parse(&format!(
+                    "io.w7.after_ack={}",
+                    String::from_utf8(KEY.to_vec()).unwrap()
+                )));
+                let mut b = bench(&ack, &held, None, &rt);
+                b.failpoints = Arc::clone(&fp);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                // the failpoint held the publication: it never ran on either port
+                let mut kept = fp.take_held();
+                assert_eq!(kept.len(), 1, "the publication is held");
+                let (slot, job) = kept.pop().unwrap();
+                let original = (
+                    job.audit_event_id,
+                    job.ctx.request_id(),
+                    job.commit_id,
+                    job.put.generation,
+                    job.etag.clone(),
+                );
+                let ctx = Arc::clone(&job.ctx);
+                // the crash: the process state is gone; its thread ends with nothing published
+                drop((slot, job, fp, ack));
+                assert!(held.seen().is_empty() && held.events.lock().unwrap().is_empty());
+                assert_eq!(sync.count(), 0);
+                assert_eq!(
+                    original.2.as_bytes().as_slice(),
+                    answered.commit_id.as_slice()
+                );
+                assert_eq!(
+                    original.3.as_bytes().as_slice(),
+                    answered.internal_generation.as_slice()
+                );
+                assert_eq!(original.4, answered.etag);
+                assert_eq!(original.1, request_id());
+
+                // what survived: the carrier record's OBJECT_META and its receipt (the CP-014 scan's output)
+                let metas: Vec<_> = store
+                    .metas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .zip(store.meta_receipts.lock().unwrap().iter())
+                    .map(|((_, v), r)| (ObjectMetaV1::decode(v).unwrap(), r.clone()))
+                    .collect();
+                assert_eq!(metas.len(), 1);
+                // the restarted node's live view (its own admission, the namespace and bucket as they are)
+                let issuer = ServiceInstanceRef {
+                    node: ctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*ctx.admission()
+                    },
+                };
+                let bucket = ctx.bucket().cloned().unwrap();
+                let live = RecoveryLive {
+                    local,
+                    scope: *ctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *ctx.profile(),
+                        policy_generation: ctx.policy_generation(),
+                        storage_format: ctx.storage_format(),
+                        namespace_epoch: ctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                };
+                drop(ctx);
+                let md = Outbox::default();
+                let replay = |md: &Outbox| {
+                    let mut n = 0u8;
+                    replay_namespace(
+                        md,
+                        &live,
+                        metas.clone(),
+                        &crate::exec::bench_replay::deadline,
+                        &mut || {
+                            // fresh IDs, as a start mints them: never the original
+                            n += 1;
+                            Ok((
+                                AuditEventId::from_bytes([0xE0 + n; 16]).unwrap(),
+                                nv_stx_types::id::OutboxEventId::from_bytes([0xF0 + n; 16])
+                                    .unwrap(),
+                                nv_stx_types::id::OutboxEventId::from_bytes([0xD0 + n; 16])
+                                    .unwrap(),
+                            ))
+                        },
+                        &mut |_| false,
+                    )
+                    .unwrap()
+                };
+                let first = replay(&md);
+                assert_eq!((first.published, first.v1_audit_ids_reminted), (1, 0));
+                let e11 = md.e11.lock().unwrap().clone();
+                assert_eq!(e11.len(), 1, "exactly one io.object.published event");
+                assert_eq!(
+                    e11[0], original,
+                    "the ORIGINAL event, request, commit, generation, etag"
+                );
+                assert_eq!(
+                    answered.public_version_id, b"null",
+                    "the unversioned publication's version"
+                );
+                assert_eq!(
+                    md.counts(),
+                    (1, 1, 1),
+                    "one version, one marker, one E11 row"
+                );
+                // a second replay: the version is current; a third: the head gone, the marker Committed
+                let second = replay(&md);
+                assert_eq!((second.published, second.current), (0, 1));
+                md.versions.lock().unwrap().clear();
+                let third = replay(&md);
+                assert_eq!((third.published, third.settled), (0, 1));
+                assert_eq!(md.e11.lock().unwrap().len(), 1, "no second event");
+                assert_eq!(md.markers.lock().unwrap().len(), 1, "no second marker");
+            }
+
+            /// The replay's metadata double for E3: one key's versions, the markers committed and the
+            /// `io.object.published` (E11) rows, written by [`crate::exec::bench_ack::publish_settled`] through its
+            /// [`Publish`] half as the real publication writes them (the marker expected absent; the event from the
+            /// request's `audit_event_id` and its context's request ID, `published_audit::event`).
+            #[cfg(feature = "dev-failpoints")]
+            #[derive(Default)]
+            struct Outbox {
+                versions: Mutex<Vec<VersionRow>>,
+                markers: Mutex<Vec<CommitId>>,
+                e11: Mutex<Vec<E11Row>>,
+            }
+
+            /// One version row of [`Outbox`]: bucket, key, generation and commit time.
+            #[cfg(feature = "dev-failpoints")]
+            type VersionRow = (BucketId, Vec<u8>, InternalGenerationId, i64);
+
+            /// One `io.object.published` row of [`Outbox`]: event ID, request ID (= trace ID), commit, generation,
+            /// ETag.
+            #[cfg(feature = "dev-failpoints")]
+            type E11Row = (
+                AuditEventId,
+                RequestId,
+                CommitId,
+                InternalGenerationId,
+                Vec<u8>,
+            );
+
+            #[cfg(feature = "dev-failpoints")]
+            impl Outbox {
+                /// (versions, markers, E11 rows)
+                fn counts(&self) -> (usize, usize, usize) {
+                    (
+                        self.versions.lock().unwrap().len(),
+                        self.markers.lock().unwrap().len(),
+                        self.e11.lock().unwrap().len(),
+                    )
+                }
+            }
+
+            #[cfg(feature = "dev-failpoints")]
+            impl Publish for Outbox {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    let mut markers = self.markers.lock().unwrap();
+                    if markers.contains(&req.commit_id) {
+                        return Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build());
+                    }
+                    markers.push(req.commit_id);
+                    self.versions.lock().unwrap().push((
+                        req.put.bucket,
+                        req.put.key.as_bytes().to_vec(),
+                        req.put.generation,
+                        req.committed_at_ns,
+                    ));
+                    self.e11.lock().unwrap().push((
+                        req.audit_event_id,
+                        req.ctx.request_id(),
+                        req.commit_id,
+                        req.put.generation,
+                        req.etag.clone(),
+                    ));
+                    Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: 1,
+                        commit_id: req.commit_id,
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                    })
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    panic!("the replay never reconciles (an absent marker would be withdrawn)");
+                }
+
+                async fn marker(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                    Ok(if self.markers.lock().unwrap().contains(&commit_id) {
+                        MarkerState::Committed
+                    } else {
+                        MarkerState::Absent
+                    })
+                }
+            }
+
+            #[cfg(feature = "dev-failpoints")]
+            impl crate::exec::bench_replay::ReplayPort for Outbox {
+                fn head(
+                    &self,
+                    _: &RequestContext,
+                    bucket: BucketId,
+                    key: &nv_stx_types::name::ObjectKey,
+                ) -> Result<Option<crate::exec::bench_replay::Head>, NvStxError> {
+                    Ok(self
+                        .versions
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .rev()
+                        .find(|(b, k, _, _)| *b == bucket && k.as_slice() == key.as_bytes())
+                        .map(|(_, _, g, at)| crate::exec::bench_replay::Head {
+                            generation: *g.as_bytes(),
+                            committed_at_ns: Some(*at),
+                        }))
+                }
+
+                fn publish(&self, job: &crate::exec::bench_ack::Job) -> Result<(), NvStxError> {
+                    let rt = runtime();
+                    crate::exec::bench_ack::publish_settled(self, rt.handle(), job)
+                }
+
+                fn marker(
+                    &self,
+                    job: &crate::exec::bench_ack::Job,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    block_on(<Self as Publish>::marker(
+                        self,
+                        &job.ctx,
+                        &job.put,
+                        job.commit_id,
+                    ))
+                }
             }
 
             /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes

@@ -1028,6 +1028,9 @@ pub(crate) struct BenchPut {
     pub(crate) live: Option<Arc<Reclaimer>>,
     /// The runtime the publication runs on.
     pub(crate) rt: tokio::runtime::Handle,
+    /// E3: the bed failpoints, for `io.w7.after_ack` (`dev-failpoints` builds only).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) failpoints: Arc<super::failpoint::Failpoints>,
 }
 
 impl core::fmt::Debug for BenchPut {
