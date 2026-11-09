@@ -313,11 +313,11 @@ pub fn check_hello_ack(
     if ack.pid == 0 {
         return Err(SccRefusal::PidZero);
     }
-    // SEAM-19 §3.7: a token of the wrong length or all zero is malformed, never compared.
+    // A token of the wrong length or all zero is malformed and never compared (SEAM-19 §3.7).
     if ack.instance_token.len() != INSTANCE_TOKEN_LEN || all_zero(&ack.instance_token) {
         return Err(SccRefusal::TokenMalformed);
     }
-    // SEAM-17 §3.21.1: the agent refuses to manage a role whose token differs from the current launch's.
+    // The agent refuses to manage a role whose token differs from the current launch's (SEAM-17 §3.21.1).
     if !expected.matches_wire(&ack.instance_token) {
         return Err(SccRefusal::TokenMismatch);
     }
