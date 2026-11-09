@@ -58,11 +58,6 @@ pub(crate) const MARKER: &str = "ceiling-not-crash-safe";
 pub(crate) const READ_BARRIER: Duration = Duration::from_secs(5);
 /// The most background publications in flight in this process; past it a PUT takes the normal path.
 pub(crate) const MAX_PENDING: usize = 256;
-/// Residual (a) (option (A) promotion, XO ruling): the margin the start's commit-clock seed adds to the TSO
-/// (`route_put::tso_seed_ns`). S6.22 slice A: with option (A) configured every commit time is a TSO's
-/// (`route_put::ordered_at_ns`), so the margin covers only heads a run with option (A) off stamped from a wall clock
-/// ahead of PD's; the skew guard it once bounded is retired (no node clock orders anything).
-pub(crate) const TSO_SKEW_MARGIN: Duration = Duration::from_secs(2);
 
 /// The start's bench gate: `Ok(None)` when the config does not ask for the ceiling; `Ok(Some(_))`, with one WARN line,
 /// when it does and `marker` (the environment's [`MARKER_ENV`]) is [`MARKER`].
@@ -192,6 +187,8 @@ pub(crate) struct BenchAck {
     /// S6.23 (q81): how long each committed background publication took from its PUT's answer, the time another node
     /// may still miss the write (the "small delay" q81 accepts).
     lag: PublicationLag,
+    /// S6.22 slice A2: eligible PUTs over a head with no raw TSO stamp (`HeadOrder::PreTso`), taken two-sync once.
+    pre_tso: AtomicU64,
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
@@ -394,6 +391,24 @@ impl BenchAck {
         }
     }
 
+    /// S6.22 slice A2: an eligible PUT found its key's head stamped before raw TSO ordering and took two-sync once.
+    pub(crate) fn pre_tso_two_sync(&self) {
+        let n = self
+            .pre_tso
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, "S6.22 A2: a pre-TSO head; this PUT takes two-sync once");
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// The count of [`Self::pre_tso_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn pre_tso_count(&self) -> u64 {
+        self.pre_tso.load(Ordering::Relaxed)
+    }
+
     /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path).
     pub(crate) fn log_counts(&self) {
         tracing::info!(
@@ -404,6 +419,7 @@ impl BenchAck {
             lag_p50_us = self.lag.quantile_us(500).unwrap_or(0),
             lag_p99_us = self.lag.quantile_us(990).unwrap_or(0),
             lag_max_us = self.lag.max_us(),
+            pre_tso = self.pre_tso.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
     }
@@ -686,6 +702,9 @@ pub(crate) struct Job {
     pub(crate) manifest_id: ManifestId,
     pub(crate) etag: Vec<u8>,
     pub(crate) committed_at_ns: i64,
+    /// S6.23 A2: `committed_at_ns` is a raw TSO stamp of this process (a live early answer); `false` for a replayed
+    /// carrier, whose stamp may predate A2 (lifted), so its head reads pre-TSO and the key's next PUT takes two-sync.
+    pub(crate) tso_ordered: bool,
     pub(crate) placement_generation: u64,
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
@@ -791,8 +810,10 @@ pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const POISON_ATTEMPTS: u32 = 3;
 
-/// Option (A), S6.22 slice A (review MED-1): seeds the commit clock past every existing head from the start's TSO `ts`
-/// (its physical time + the margin) and answers it, the lock sweeps' bound too. No TSO is a failed start attempt
+/// Option (A), S6.22 slice A (review MED-1; A2: no margin): records the start's TSO `ts` on the commit clock (its
+/// `latest`, the replay floor's bound) and answers it, the lock sweeps' bound too. Order stamps are raw TSOs
+/// (`route_put::ordered_at_ns`), so no seed lifts them: every TSO-stamped head is below a later TSO, and a head without
+/// a TSO stamp takes two-sync at its next PUT (the permit view reads its stamp source at `T`). No TSO is a failed start attempt
 /// naming no record ([`replay_until_done`] retries it, writes stay at 503): with the skew guard retired, a start never
 /// serves a write with an unseeded clock, which could stamp an acked overwrite below an existing head.
 ///
@@ -808,7 +829,7 @@ pub(crate) fn seed_commit_clock(
             "BENCH REPLAY: no TSO at start; the commit clock is not seeded, nothing is served yet (retried)"
         );
     })?;
-    super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_seed_ns(ts));
+    super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_ns(ts));
     Ok(ts)
 }
 
@@ -1054,10 +1075,12 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
-        // eligible PUTs are never inline and never chunked (`PutExec::early_eligible`)
-        inline: None,
+        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
+        // never chunked (`PutExec::early_eligible`)
+        inline: job.ready.inline(),
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
+        tso_ordered: job.tso_ordered,
         placement_generation: job.placement_generation,
         chunks: &[],
         audit_event_id: job.audit_event_id,
