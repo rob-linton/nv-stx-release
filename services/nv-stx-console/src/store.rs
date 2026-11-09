@@ -74,11 +74,11 @@ pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
 pub(crate) mod sources;
 pub(crate) mod trust;
 pub(crate) use enrollment::{
-    AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record, CacheEntry,
-    CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation, DesiredNodeConfig,
-    DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
-    DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant, GrantState, OsAction,
-    OsActionKind, PendingDelegation, Rec, ReceiptState, RegisteredDevice, TxnError,
+    AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
+    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
+    DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevSession,
+    DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant, GrantState,
+    OsAction, OsActionKind, PendingDelegation, Rec, ReceiptState, RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
