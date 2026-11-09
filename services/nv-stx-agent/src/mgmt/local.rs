@@ -88,6 +88,9 @@ pub(crate) const DEVELOPMENT_STATUS_PATH: &str = "/local/v1/development";
 /// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
 const FACTOR_LOCAL_PEER: u16 = 1 << 3;
 
+/// SEAM-14 §3.6 `FactorSet` bit 1, `public_key` (the bit the reference provider reports, `nv_stx_auth::provider`).
+const FACTOR_PUBLIC_KEY: u16 = 1 << 1;
+
 /// What `GET /v1/system/nodes/{node_id}/topology` reads (SEAM-11 §3.6): node.toml's `instance_id` and `[topology]`
 /// table, as loaded at start, and the build's deployment profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +144,9 @@ pub(crate) struct ClaimHost {
     /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
     /// attached, and the route answers 503.
     pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
+    /// The node realm's provider-mechanism login broker behind `POST /v1/auth/challenges` (WP-D3-07 slice 4b); `None`
+    /// when node.toml does not host `authn-reference`, and the routes then offer no mechanism.
+    pub(crate) authn: Option<Arc<super::authn::AuthnBroker>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -151,6 +157,8 @@ pub(crate) struct ClaimHost {
     /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
     login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    /// A `complete` refused because the authentication provider was unavailable (WP-D3-07 slice 4b).
+    login_unavailable: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     /// The development-route attempts' fold on this socket, keyed by (uid, action) (WP-D1-04 task 6).
     dev_refusals: Mutex<super::claim_audit::RefusalFold<(u32, u32)>>,
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
@@ -259,12 +267,14 @@ impl ClaimHost {
                 devmode: None,
                 console: None,
                 broker: None,
+                authn: None,
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 info_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_failed: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
+                login_unavailable: Mutex::new(super::claim_audit::RefusalFold::default()),
                 dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
             },
@@ -374,6 +384,12 @@ impl ClaimHost {
         broker: Option<Arc<dyn super::search::BrokerClient>>,
     ) -> Self {
         self.broker = broker;
+        self
+    }
+
+    /// The host with its provider-mechanism login broker (WP-D3-07 slice 4b).
+    pub(crate) fn with_authn(mut self, authn: Option<Arc<super::authn::AuthnBroker>>) -> Self {
+        self.authn = authn;
         self
     }
 
@@ -500,6 +516,7 @@ impl ClaimHost {
         for r in [
             super::session_audit::LoginRefusal::Failed,
             super::session_audit::LoginRefusal::Throttled,
+            super::session_audit::LoginRefusal::ProviderUnavailable,
         ] {
             let held = self
                 .login_fold(r)
@@ -528,6 +545,7 @@ impl ClaimHost {
         match r {
             super::session_audit::LoginRefusal::Failed => &self.login_failed,
             super::session_audit::LoginRefusal::Throttled => &self.login_throttled,
+            super::session_audit::LoginRefusal::ProviderUnavailable => &self.login_unavailable,
         }
     }
 
@@ -815,6 +833,8 @@ pub(crate) enum Factor {
     Password,
     /// Bit 3, a uid-0 peer on `agent.mgmt.local`.
     LocalPeer,
+    /// Bit 1, a verified key-pair proof from an authentication provider (SEAM-14 §3.6 `FactorSet` `public_key`).
+    PublicKey,
 }
 
 impl Factor {
@@ -822,6 +842,7 @@ impl Factor {
         match self {
             Self::Password => 1,
             Self::LocalPeer => FACTOR_LOCAL_PEER,
+            Self::PublicKey => FACTOR_PUBLIC_KEY,
         }
     }
     /// The factor's name in `SessionView.assurance`.
@@ -829,11 +850,12 @@ impl Factor {
         match self {
             Self::Password => "password",
             Self::LocalPeer => "local_peer",
+            Self::PublicKey => "public_key",
         }
     }
     /// The factors of a session's bits, by name.
     pub(crate) fn names(bits: u16) -> Vec<String> {
-        [Self::Password, Self::LocalPeer]
+        [Self::Password, Self::PublicKey, Self::LocalPeer]
             .into_iter()
             .filter(|f| bits & f.bit() != 0)
             .map(|f| f.name().to_owned())

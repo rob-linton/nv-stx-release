@@ -153,6 +153,49 @@
         "required": ["start", "end"],
         "type": "object"
       },
+      "ChallengeCompleteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "client_verifier": { "pattern": "^[0-9a-f]{64}$", "type": "string", "writeOnly": true },
+          "response": {
+            "description": "For ref-keypair: the subject's length (one byte), the subject, then the 64-byte signature",
+            "pattern": "^([0-9a-f]{2})+$",
+            "type": "string",
+            "writeOnly": true
+          },
+          "step": { "minimum": 1, "type": "integer" }
+        },
+        "required": ["step", "response", "client_verifier"],
+        "type": "object"
+      },
+      "ChallengeRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/auth/challenges (SEAM-14 §3.5): nv-stx-mgmt-api `auth::ChallengeRequest`. The realm comes from the accepting listener",
+        "properties": {
+          "client_verifier_hash": {
+            "description": "SHA-256 of the verifier the client presents at complete",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "mechanism": { "enum": ["ref-keypair"], "type": "string" }
+        },
+        "required": ["mechanism", "client_verifier_hash"],
+        "type": "object"
+      },
+      "ChallengeResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge": {
+            "description": "For ref-keypair, the exact bytes the client signs with its Ed25519 key",
+            "pattern": "^([0-9a-f]{2})+$",
+            "type": "string"
+          },
+          "challenge_id": { "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "step": { "minimum": 1, "type": "integer" }
+        },
+        "required": ["challenge_id", "step", "challenge"],
+        "type": "object"
+      },
       "ClaimRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1306,6 +1349,82 @@
     "version": "1.0.0-m0"
   },
   "paths": {
+    "/v1/auth/challenges": {
+      "post": {
+        "operationId": "auth.challenges.create",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ChallengeRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ChallengeResponse" } }
+            },
+            "description": "Transaction begun; its first challenge"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Begin a provider-mechanism login transaction (SEAM-17 §3.10.1; SEAM-14 §3.5)",
+        "x-nv-stx-action": "mgmt:auth.challenges.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/auth/challenges/{challenge_id}/complete": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "challenge_id",
+          "required": true,
+          "schema": { "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "auth.challenges.complete",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ChallengeCompleteRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LoginResponse" } }
+            },
+            "description": "Session issued"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Complete a login transaction's step (SEAM-17 §3.10.1; SEAM-14 §3.5)",
+        "x-nv-stx-action": "mgmt:auth.challenges.complete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/auth/sessions": {
       "post": {
         "operationId": "auth.sessions.create",

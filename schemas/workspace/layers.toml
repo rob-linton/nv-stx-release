@@ -157,7 +157,10 @@ allowed-literals = [
 # issues at reservation (SEAM-17 §3.14.2; SEAM-02 §3.2).
 # WP-D0-09 slice 1 (XO GO of 7 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds ConsoleBindingId 0x001A: the binding ID `POST /v1/system/console-bindings` issues with its pending 0x8021 (SEAM-17 §3.17.2; SEAM-23 §3.3).
 # S1.6 task 3 (XO GO; nv-stx ruling (a) of 8 November 2026, code first; the SEAM-01 row follows in the docs PR) adds OperationId 0x0017: the operation ID the management host journals for an accepted asynchronous request (SEAM-17 operations; SEAM-02 §3.2)
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3", "0x00D0"]
+# WP-D3-07 slice 4b (XO GO option 4, code first; the SEAM-01 row follows in the docs PR) adds LoginTransactionId 0x00D5: the
+# challenge_id of POST /v1/auth/challenges, issued by the node realm's login broker the agent hosts (SEAM-14 §3.5; SEAM-02
+# §3.2 issuer "Broker"; SEAM-17 §3.10.1)
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3", "0x00D0", "0x00D5"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"

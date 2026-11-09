@@ -185,6 +185,10 @@ fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
         "hosted = [\"CP-020\"]",
         "hosted = [\"cp-20\"]",
         "hosted = [\"cp-020 \"]",
+        // WP-D3-07 slice 4b: authn-reference only under its exact name, once
+        "hosted = [\"authn-reference\", \"authn-reference\"]",
+        "hosted = [\"authn_reference\"]",
+        "hosted = [\"Authn-Reference\"]",
     ] {
         assert_eq!(
             invalid(&with("providers", bad)),
@@ -250,7 +254,7 @@ fn ct_dep_33_the_schema_enum_is_the_hostable_list() {
         .map(|x| x.as_str().unwrap())
         .collect();
     assert_eq!(schema, HOSTABLE_PROVIDERS);
-    assert_eq!(schema, ["cp-023", "cp-020"]);
+    assert_eq!(schema, ["cp-023", "cp-020", "authn-reference"]);
     // every schema member parses, alone
     for name in schema {
         let b =
@@ -488,4 +492,28 @@ fn ct_dep_33_json_schema_matches_the_parser_and_the_document() {
             }
         }
     }
+}
+
+/// WP-D3-07 slice 4b: `authn-reference` joins the closed list (the agent's login broker dials it). ALLOW: alone and
+/// beside the others, in file order. Its DENY halves (a repeat, another spelling) are in
+/// `ct_dep_33_providers_hosted_is_a_closed_strict_list`, beside the unknown-name refusal.
+#[test]
+fn ct_dep_33_providers_hosted_accepts_authn_reference() {
+    for (text, want) in [
+        ("hosted = [\"authn-reference\"]", &["authn-reference"][..]),
+        (
+            "hosted = [\"cp-023\", \"authn-reference\", \"cp-020\"]",
+            &["cp-023", "authn-reference", "cp-020"],
+        ),
+    ] {
+        let b = NodeBootstrap::parse(&with("providers", text)).unwrap();
+        assert_eq!(b.providers.hosted, want, "{text}");
+        assert!(b.providers.hosts("authn-reference"), "{text}");
+    }
+    assert!(
+        !NodeBootstrap::parse(&with("providers", "hosted = [\"cp-023\"]"))
+            .unwrap()
+            .providers
+            .hosts("authn-reference")
+    );
 }

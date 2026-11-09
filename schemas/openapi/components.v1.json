@@ -84,6 +84,36 @@
           "password": { "type": "string", "writeOnly": true }
         }
       },
+      "ChallengeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/auth/challenges (SEAM-14 §3.5): nv-stx-mgmt-api `auth::ChallengeRequest`. The realm comes from the accepting listener",
+        "required": ["mechanism", "client_verifier_hash"],
+        "properties": {
+          "mechanism": { "type": "string", "enum": ["ref-keypair"] },
+          "client_verifier_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the verifier the client presents at complete" }
+        }
+      },
+      "ChallengeResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["challenge_id", "step", "challenge"],
+        "properties": {
+          "challenge_id": { "type": "string", "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$" },
+          "step": { "type": "integer", "minimum": 1 },
+          "challenge": { "type": "string", "pattern": "^([0-9a-f]{2})+$", "description": "For ref-keypair, the exact bytes the client signs with its Ed25519 key" }
+        }
+      },
+      "ChallengeCompleteRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step", "response", "client_verifier"],
+        "properties": {
+          "step": { "type": "integer", "minimum": 1 },
+          "response": { "type": "string", "pattern": "^([0-9a-f]{2})+$", "writeOnly": true, "description": "For ref-keypair: the subject's length (one byte), the subject, then the 64-byte signature" },
+          "client_verifier": { "type": "string", "pattern": "^[0-9a-f]{64}$", "writeOnly": true }
+        }
+      },
       "SearchRequest": {
         "type": "object",
         "additionalProperties": false,

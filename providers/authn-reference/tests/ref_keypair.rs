@@ -197,7 +197,7 @@ fn allow_a_subject_signing_its_challenge_is_verified() {
             assert_eq!(v.auth_time_ms, NOW);
             assert!(v.expires_at_ms > NOW);
             assert_eq!(v.aal, 1);
-            // SEAM-14 §3.6 FactorSet: bit 1 `public_key`, never bit 0 `password`
+            // §3.6 FactorSet: bit 1 `public_key`, never bit 0 `password`
             assert_eq!(v.factors, 1 << 1);
             assert_eq!(v.evidence_digest.len(), 32);
         }
@@ -231,6 +231,44 @@ fn deny_a_wrong_key_an_unknown_subject_and_another_audience_alike() {
             "{subject}"
         );
     }
+    p.close();
+}
+
+/// #1785 M1 (closed in 4b): an unknown subject is verified against a fixed dummy key, RFC 8032 §7.1 test 1's public
+/// key, whose private key is published. DENY: a valid signature under that key, for a subject the provider does not
+/// have, is still `InvalidCredentials`. ALLOW: alice, with her own key, on the same provider.
+#[test]
+fn deny_an_unknown_subject_signed_with_the_dummy_keys_private_key() {
+    let seed: Vec<u8> = (0..32)
+        .map(|i| {
+            u8::from_str_radix(
+                &"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+                    [2 * i..2 * i + 2],
+                16,
+            )
+            .unwrap()
+        })
+        .collect();
+    let dummy = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    assert_eq!(
+        public(&dummy)[..4],
+        [0xd7, 0x5a, 0x98, 0x01],
+        "the RFC 8032 test-1 pair"
+    );
+    let alice = key();
+    let mut p = provider(&[("alice", public(&alice))]);
+    let i = inv(31);
+    let c = begin(&mut p, &i);
+    assert_eq!(
+        complete(&mut p, &i, answer("nobody", &dummy, &i, &c)),
+        failed(FailureKind::InvalidCredentials)
+    );
+    let i = inv(32);
+    let c = begin(&mut p, &i);
+    assert!(matches!(
+        complete(&mut p, &i, answer("alice", &alice, &i, &c)),
+        Some(Outcome::Verified(_))
+    ));
     p.close();
 }
 

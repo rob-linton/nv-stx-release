@@ -904,10 +904,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
+    // 35 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (33 + 2) beside
     // 33 = WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
     // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 33, "the routes this host serves: {ops:?}");
+    assert_eq!(ops.len(), 35, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -1160,6 +1161,8 @@ fn every_served_row_enforces_the_roles_it_declares() {
             // on agent.mgmt.local, no session)
             r.class != RouteClass::LocalOnly
                 && (r.method.as_str(), r.path_template) != ("POST", SESSIONS_PATH)
+                // WP-D3-07 slice 4b: the challenge login's two entry points take no session either
+                && !(r.method.as_str() == "POST" && crate::mgmt::authn::is_route(r.path_template))
         })
         .collect();
     // logout revokes the bearer, so it runs last
@@ -2620,6 +2623,10 @@ fn status_started_says_what_agent_mgmt_serves() {
         "{STATUS_STARTED}"
     );
     assert!(
+        STATUS_STARTED.contains("provider-mechanism login at POST /v1/auth/challenges"),
+        "{STATUS_STARTED}"
+    );
+    assert!(
         STATUS_STARTED
             .contains("any other well-formed request without a valid session bearer is 401"),
         "{STATUS_STARTED}"
@@ -2641,6 +2648,10 @@ fn status_started_says_what_agent_mgmt_serves() {
                 continue;
             }
             let m = method.to_uppercase();
+            // WP-D3-07 slice 4b: the challenge login's two entry points take no bearer (their own tests)
+            if m == "POST" && crate::mgmt::authn::is_route(path) {
+                continue;
+            }
             if format!("{m} {path}") != login_route {
                 // a templated segment gets a placeholder: authentication comes before any path parameter
                 let p: String = path

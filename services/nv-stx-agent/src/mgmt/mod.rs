@@ -4,6 +4,8 @@
 
 pub(crate) mod admin;
 pub(crate) mod audit_read;
+// WP-D3-07 slice 4b: the node realm's provider-mechanism login broker (POST /v1/auth/challenges)
+pub(crate) mod authn;
 pub(crate) mod claim_audit;
 pub(crate) mod console;
 pub(crate) mod console_audit;

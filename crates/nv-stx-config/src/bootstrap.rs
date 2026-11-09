@@ -73,8 +73,10 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 /// The provider instances `[providers] hosted` may name: a closed list (interim, S1.18 slice 1; replaced by the
 /// system installation record). `cp-023` is hosted by the agent itself; for `cp-020` (WP-D3-21 slice 3) "hosted"
 /// means the agent supervises its management session on `provider-mgmt/cp-020/mgmt.sock`, while nv-stx-lb remains
-/// its data host (§3.2). `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
-pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023", "cp-020"];
+/// its data host (§3.2). `authn-reference` (WP-D3-07 slice 4b) is the reference `AuthenticationProvider` the agent's
+/// login broker dials on `providers/authn-reference/nvpv.sock`. `schemas/config/node-bootstrap.v1.schema.json` lists the
+/// same names in the same order.
+pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023", "cp-020", "authn-reference"];
 
 /// The one unit the helper's `UnitControl` may act on (interim, S1.18 slice 2a, nv-stx-59's ruling (2); replaced with
 /// [`HOSTABLE_PROVIDERS`] by the system installation record). Only `Start` and `Stop`, only while `[providers] hosted`
