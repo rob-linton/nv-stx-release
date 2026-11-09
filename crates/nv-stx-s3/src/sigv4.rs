@@ -76,6 +76,9 @@ impl core::fmt::Debug for SigningKeyGrant {
     }
 }
 
+// SEAM-18 INV-TEL-07: kSigning has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for SigningKeyGrant {}
+
 /// A field-for-field copy of SEAM-14 `CredentialRestriction` (SEAM-14 §3.8); narrows only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialRestrictionView {
@@ -192,6 +195,28 @@ impl SigningRegion {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// CT-TEL-03 (SEAM-18 §3.2): the grant is NeverEmit and its `Debug` names none of kSigning's bytes in any text, hex or
+    /// byte-list form, while the credential generation and expiry it does show are still there.
+    #[test]
+    fn the_grant_never_emits_k_signing() {
+        use nv_stx_types::generation::CredentialGeneration;
+        use nv_stx_types::id::CredentialId;
+        let k: [u8; 32] = core::array::from_fn(|i| 0x91 ^ u8::try_from(i).unwrap());
+        let grant = SigningKeyGrant {
+            k_signing: Zeroizing::new(k),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([1; 16]).unwrap(),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            principal: PrincipalId::from_bytes([2; 16]).unwrap(),
+            namespace_id: NamespaceId::from_bytes([3; 16]).unwrap(),
+            restriction: None,
+            not_after_ms: 424_242,
+        };
+        assert!(nv_stx_telemetry::scope::debug_names_none_of(&grant, &k));
+        assert!(format!("{grant:?}").contains("424242"));
+    }
 
     #[test]
     fn access_key_id_bounds_both_ways() {

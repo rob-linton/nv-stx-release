@@ -178,6 +178,7 @@ pub(crate) fn recheck(
     Ok(PutMetadata {
         content_type: request.content_type.clone(),
         user_metadata: merged,
+        tags: request.tags.clone(),
     })
 }
 
@@ -212,6 +213,7 @@ mod tests {
                 .iter()
                 .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
                 .collect(),
+            tags: Vec::new(),
         }
     }
 
@@ -334,6 +336,7 @@ mod tests {
         let near = PutMetadata {
             content_type: Vec::new(),
             user_metadata: vec![(b"big".to_vec(), vec![b'v'; 2_030])],
+            tags: Vec::new(),
         };
         assert!(recheck(&near, &proposal(&[("k", "v")])).is_err());
         assert!(recheck(&near, &[]).is_ok());

@@ -481,17 +481,19 @@ mod tests {
                 "EXT_",
                 0x10,
                 // 1-5, then EXT_HOOK_DENIED (6), WP-D1-07 slice 2; EXT_HOOK_TIMEOUT (7) and EXT_WORKER_CRASHED (8),
-                // WP-D1-07 task 7 slice 2; EXT_HOOK_ERROR (9) and EXT_HOOK_INDETERMINATE (10), WP-D2-02 slice 2
-                10,
+                // WP-D1-07 task 7 slice 2; EXT_BINDING_SUSPENDED (9), EXT_BINDING_REVOKED (10) and
+                // EXT_CAPABILITY_DENIED (11), WP-D2-04 slice 5; EXT_HOOK_ERROR (12) and EXT_HOOK_INDETERMINATE (13),
+                // WP-D2-02 slice 2 (SEAM-20 owner ruling, 10 November 2026)
+                13,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),
                 "S3_",
                 0x07,
-                // ordinals 1-30 and 32-42 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
+                // ordinals 1-30 and 32-43 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
                 // completion codes, pilot; 40, S3_LOCATION_CONSTRAINT_INVALID, bucket ops; 41, S3_POLICY_MALFORMED,
-                // WP-D0-17 PR-2; 42, S3_COPY_SOURCE_RANGE_INVALID, S4.6)
-                41,
+                // WP-D0-17 PR-2; 42, S3_COPY_SOURCE_RANGE_INVALID, S4.6; 43, S3_TAG_INVALID, S4.6)
+                42,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/id/codes.v1.json"),

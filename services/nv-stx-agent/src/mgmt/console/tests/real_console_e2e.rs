@@ -484,6 +484,29 @@ impl RealConsole {
         ))
     }
 
+    /// `PUT /v1/system/registered-devices/{node}/desired-state` at `If-Match: "r<revision>"` with the JSON `body`
+    /// (WP-D1-01 T5).
+    fn put_desired(&self, token: &str, node: &NodeId, revision: u64, body: &str) -> (u16, String) {
+        self.ask(format!(
+            "PUT /v1/system/registered-devices/{}/desired-state HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\nif-match: \"r{revision}\"\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            node.to_text(),
+            self.port,
+            body.len()
+        ))
+    }
+
+    /// `GET /v1/system/registered-devices/{node}/desired-state` (WP-D1-01 T5).
+    fn get_desired(&self, token: &str, node: &NodeId) -> (u16, String) {
+        self.ask(format!(
+            "GET /v1/system/registered-devices/{}/desired-state HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\n\r\n",
+            node.to_text(),
+            self.port
+        ))
+    }
+
     /// The single pending authorization under `user_code`: its dz text.
     fn dz_of(&self, token: &str, user_code: &str) -> String {
         let view = self.lookup(token, user_code);
@@ -583,6 +606,16 @@ fn real_card(d: &Path, last: u8) -> RealCard {
 }
 
 fn real_card_timed(d: &Path, last: u8, timing: PollTiming) -> RealCard {
+    real_card_with(d, last, timing, None)
+}
+
+/// [`real_card_timed`], its channel reading the node's mode from `devmode` (T6c).
+fn real_card_with(
+    d: &Path,
+    last: u8,
+    timing: PollTiming,
+    devmode: Option<Arc<crate::devmode::DevMode>>,
+) -> RealCard {
     let fj = Arc::new(Mutex::new(FaultJournal {
         store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
         fail_next: false,
@@ -592,7 +625,8 @@ fn real_card_timed(d: &Path, last: u8, timing: PollTiming) -> RealCard {
     let keys = keys_in(d);
     let console = open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), WALL_MS, timing)
         .unwrap()
-        .with_channel_timing(E2E_CHANNEL);
+        .with_channel_timing(E2E_CHANNEL)
+        .with_devmode(devmode);
     let host = Arc::new(
         ClaimHost::open(j, node(last), WALL_MS)
             .unwrap()
@@ -1543,4 +1577,173 @@ fn a_narrowing_changes_the_delegation_revision_on_both_ends_and_the_channel_stay
         console.log()
     );
     assert_eq!(card_view(&card, &binding_id)["channel"], "connected");
+}
+
+/// WP-D1-01 T5 e2e ALLOW (SEAM-23 §3.15.3, INV-CON-51), both ends real: the card is active with `observe` and its
+/// channel is up (both ends negotiated `channel.desired-state-receipt`). The administrator PUTs a desired state at
+/// `"r0"`; the console signs revision 1's receipt with its desired-state key and sends `con.desired_state.put` on the
+/// live session; the card verifies it against the key it pinned at redeem, journals key 19 and answers 200. Then: the
+/// PUT and a GET both show the receipt `delivered`; the card's latest `0x8021` holds revision 1 and the SHA-256 of the
+/// `DeviceDesiredState` CBOR, which this test hand-encodes (never through either codec); and nothing executed (the
+/// delegation is unchanged). After the card's channel reconnects, the console reads HELLO key 24 = 1.
+#[test]
+fn a_desired_state_put_reaches_the_real_card_as_a_signed_receipt_and_reads_back_delivered() {
+    const CORE: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let mut console = RealConsole::start("chan-receipt");
+    let d = tmp("real-chan-receipt");
+    let card = real_card_timed(&d.0, 0x3c, E2E);
+    let binding_id = activate_with(&card, &console, 0x3c, &["observe"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3c)) == "connected"
+    });
+    let before = latest_binding(&card, &binding_id);
+    assert_eq!(before.last_desired_revision, None);
+
+    let (st, body) =
+        console.put_desired(&token, &node(0x3c), 0, &format!(r#"{{"core":"{CORE}"}}"#));
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let v = json(&body);
+    assert_eq!(
+        v["receipt"],
+        serde_json::json!({"revision": 1, "state": "delivered"}),
+        "{body}; console log: {}",
+        console.log()
+    );
+    let (st, body) = console.get_desired(&token, &node(0x3c));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json(&body)["receipt"], v["receipt"], "{body}");
+
+    // the card journalled key 19: revision 1 and the digest of {1: 1, 2: "manual", 3: CORE, 4: [], 5: []}, encoded
+    // by hand (RFC 8949 §4.2.1: map(5), keys 1-5 ascending, a 71-byte text head 0x78 0x47)
+    let mut cbor = vec![0xa5, 0x01, 0x01, 0x02, 0x66];
+    cbor.extend_from_slice(b"manual");
+    cbor.extend_from_slice(&[0x03, 0x78, 0x47]);
+    cbor.extend_from_slice(CORE.as_bytes());
+    cbor.extend_from_slice(&[0x04, 0x80, 0x05, 0x80]);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cbor);
+    let after = latest_binding(&card, &binding_id);
+    let seen = after.last_desired_revision.expect("key 19");
+    assert_eq!(
+        (seen.revision, seen.digest.as_slice()),
+        (1, digest.as_ref())
+    );
+    // nothing executed: every other key is the one before
+    assert_eq!(
+        ConsoleBinding {
+            last_desired_revision: None,
+            ..after
+        },
+        before
+    );
+
+    // the next session's HELLO reports key 24 = 1, which the console stores
+    console.restart();
+    // console sessions do not survive a restart: sign in again
+    let token = console.admin_token();
+    wait_for("the console reads HELLO key 24", &console, || {
+        let (st, body) = console.get_desired(&token, &node(0x3c));
+        st == 200 && json(&body)["desired_state_revision_seen"] == 1
+    });
+}
+
+/// WP-D1-01 T6c e2e ALLOW, against the real console process (role `pdk`) and the real card channel: a card in
+/// `Development` (enabled by node-root, epoch read from its state) registers, the administrator approves `observe` and
+/// `dev`, creates a development session over it and starts it (the epoch pinned from the card's HELLO), then
+/// `GET D/cards/{node}/capabilities` reaches the card over `nvcc/1`, which runs the §3.12 checks 6-8 against its own
+/// binding (key 16 `pdk`) and current mode and answers from its op table: `{ops: [dev.capabilities.get], debug: [],
+/// faults: []}`; T6d: `GET D/cards/{node}/state` answers the card's journal state at the request.
+#[test]
+fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
+    use crate::devmode::tests::{ROOT, dev_card, request};
+    let console = RealConsole::start("chan-devcaps");
+    let d = tmp("real-chan-devcaps");
+    let dc = dev_card(&d.0.join("devmode"), true);
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    let epoch = dc.dev.state().epoch.get();
+    let card = real_card_with(&d.0, 0x3b, E2E, Some(Arc::clone(&dc.dev)));
+    let binding_id = activate_with(&card, &console, 0x3b, &["observe", "dev"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3b)) == "connected"
+    });
+    let nd = node(0x3b).to_text();
+    let send = |method: &str, path: &str, body: &str| {
+        console.ask(format!(
+            "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ))
+    };
+    let create = serde_json::json!({
+        "cards": [nd],
+        "workspace": "ws-e2e",
+        "permitted_operations": ["dev.capabilities.get"],
+        "external_test_endpoints": ["https://s3.test.local:9000"],
+    })
+    .to_string();
+    let (st, body) = send("POST", "/dev/v1/sessions", &create);
+    assert_eq!(st, 201, "{body}; console log: {}", console.log());
+    let ds = json(&body)["session_id"].as_str().unwrap().to_owned();
+    let (st, body) = send("POST", &format!("/dev/v1/sessions/{ds}/start"), "");
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    assert_eq!(
+        json(&body)["development_epochs"],
+        serde_json::json!([{"node_id": nd, "development_epoch": epoch}]),
+        "{body}"
+    );
+    let (st, body) = send(
+        "GET",
+        &format!("/dev/v1/sessions/{ds}/cards/{nd}/capabilities"),
+        "",
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    assert_eq!(
+        json(&body),
+        // WP-D1-11: dev.faults.arm is listed on every build (without dev-failpoints it answers unsupported_feature)
+        serde_json::json!({
+            "ops": ["dev.capabilities.get", "dev.faults.arm", "dev.state.snapshot"],
+            "debug": [],
+            "faults": []
+        })
+    );
+    // T6d: the card's state as its own journal holds it (oracle: the card's latest 0x8021 and last frame seq, read
+    // here, not through the channel)
+    let (st, body) = send(
+        "GET",
+        &format!("/dev/v1/sessions/{ds}/cards/{nd}/state"),
+        "",
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let b = latest_binding(&card, &binding_id);
+    let e = b.established.clone().unwrap();
+    let seq = card
+        .journal
+        .lock()
+        .unwrap()
+        .store
+        .frames()
+        .last()
+        .unwrap()
+        .seq;
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "binding_generation": b.binding_generation.to_string(),
+            "credential_generation": e.credential_generation.to_string(),
+            "delegation_revision": e.delegation_revision.to_string(),
+            "key_epoch": e.key_epoch.to_string(),
+            "mode": "development",
+            "development_epoch": epoch.to_string(),
+            "journal_high_seq": seq.to_string(),
+            "loaded_core": null,
+        })
+    );
 }

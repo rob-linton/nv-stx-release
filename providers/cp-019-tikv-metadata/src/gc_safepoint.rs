@@ -13,9 +13,11 @@
 //!   first renewal is the registration: it reads SafePoint and refuses `protected_ts <= safe_point` with
 //!   `MD_SNAPSHOT_TOO_OLD`, and writes RegistrationEpoch, so it serialises with every advancement. The broker admits a
 //!   new transaction only while its lease is current: registered, not fenced, and less than TTL − 10 s (monotonic) since
-//!   the last successful renewal was sent. Otherwise `MD_AUTHORITY_UNAVAILABLE` (retried), or `MD_LEASE_FENCED` once a
-//!   renewal found the lease fenced: that lease is never continued, the broker moves to a fresh `MvccLeaseId` at the
-//!   next `InstanceGeneration`, and a later renewal registers it through the same SafePoint check (no restart needed).
+//!   the last successful renewal was sent. Otherwise `MD_AUTHORITY_UNAVAILABLE` (retried). A renewal that finds the
+//!   lease fenced answers `MD_LEASE_FENCED`: that lease is never continued, the broker moves to a fresh `MvccLeaseId` at
+//!   the next `InstanceGeneration`, and the renewal registers it at once through the same SafePoint check
+//!   ([`crate::authority::TikvAuthority::renew_gc_lease`]; no restart needed). New transactions meanwhile get
+//!   `MD_AUTHORITY_UNAVAILABLE`, never `MD_LEASE_FENCED`: they are not work under the fenced lease.
 //! - **Coordinator.** [`GcCoordinator::tick`] campaigns for or renews GcCoordinatorLease `0x04` (TTL 30 s), and every
 //!   [`GcConfig::cycle`] runs one advancement transaction that rewrites its own coordinator lease (a lost epoch
 //!   conflicts and never writes), scans every lease, and writes `SafePoint = max(old, min(min protected_ts of Active or
@@ -335,7 +337,8 @@ impl BrokerLease {
     }
 
     /// SEAM-03 INV-MD-24: the current lease was found fenced (or its row gone). Work under it fails
-    /// (`MD_LEASE_FENCED`, returned to the renewal and to every new transaction until the broker re-registers); the
+    /// (`MD_LEASE_FENCED`, returned to the renewal; a new transaction gets `MD_AUTHORITY_UNAVAILABLE` until the broker
+    /// re-registers, [`BrokerLease::admit`]); the
     /// broker moves to a fresh `MvccLeaseId` and the next `InstanceGeneration`, and its next renewal registers that
     /// through the normal registration, which reads SafePoint and refuses (`MD_SNAPSHOT_TOO_OLD`) while any of its open
     /// work still reads below it. It never continues the old lease and never restarts itself.
@@ -378,12 +381,16 @@ impl BrokerLease {
     /// Whether a new transaction may start now (SEAM-03 INV-MD-21: no timestamp is taken outside a current lease).
     ///
     /// # Errors
-    /// `MD_LEASE_FENCED` after a renewal found the lease fenced, until the broker re-registers;
-    /// `MD_AUTHORITY_UNAVAILABLE` while it is not registered or its last renewal is too old.
+    /// `MD_AUTHORITY_UNAVAILABLE` while the lease is not registered (also after a renewal found it fenced, until the
+    /// fresh lease registers) or its last renewal is too old.
     pub fn admit(&self) -> Result<(), MdError> {
         let s = self.st();
+        // SEAM-03 INV-MD-24: the fenced lease is never continued (its ID is already rotated away), and the renewal
+        // that found it learns MD_LEASE_FENCED. A NEW transaction is not work under that lease: it waits for the
+        // fresh lease's registration like any unregistered broker, so it is refused retryably (503), never as a
+        // fenced holder (409 OperationAborted to an S3 client; XO defect, nv-stx8's M1 c32-major, 9 November 2026)
         if s.fenced && !s.registered {
-            return Err(fenced());
+            return Err(unavailable());
         }
         match s.valid_until {
             Some(t) if s.registered && Instant::now() < t => Ok(()),

@@ -59,16 +59,44 @@ fn admit_refuses_until_registered_and_after_the_lease_lapses_or_is_fenced() {
         l.admit().err().unwrap().code(),
         md::MD_AUTHORITY_UNAVAILABLE
     );
-    // DENY: fenced, until a fresh lease registers
+    // DENY: fenced, until a fresh lease registers; the renewal that found it learns MD_LEASE_FENCED, while a new
+    // transaction waits for the fresh lease's registration (retryable, never the fenced holder's refusal)
     let before = (l.lease_id(), l.instance().generation);
     let e = l.fence_and_rotate("test");
     assert_eq!(e.code(), md::MD_LEASE_FENCED);
-    assert_eq!(l.admit().err().unwrap().code(), md::MD_LEASE_FENCED);
+    assert_eq!(
+        l.admit().err().unwrap().code(),
+        md::MD_AUTHORITY_UNAVAILABLE
+    );
     assert_ne!(l.lease_id(), before.0);
     assert_eq!(l.instance().generation, before.1 + 1);
     // ALLOW: re-registered
     current(&l);
     assert!(l.admit().is_ok());
+}
+
+/// XO defect (nv-stx8's M1 c32-major r2/r3, 9 November 2026): after a quorum loss the coordinator fences this broker's
+/// own MVCC lease, and until the fresh lease registers every new transaction was refused `MD_LEASE_FENCED`, which an
+/// S3 client saw as a non-retryable 409 OperationAborted (about 85k refusals a rep). DENY half: while this process's
+/// own lease is fenced and re-registering, a new transaction's refusal renders as a retryable 503 ServiceUnavailable,
+/// never a 409. Control: a fence a client holds (a job or writer lease, `MD_LEASE_FENCED`) still renders 409.
+#[test]
+fn an_own_broker_lease_fence_answers_a_new_transaction_503_and_a_client_held_fence_stays_409() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    let l = lease();
+    current(&l);
+    let _ = l.fence_and_rotate("coordinator sweep after a quorum loss");
+    let refused = l
+        .enter()
+        .err()
+        .expect("no transaction under a fenced lease");
+    let m = to_s3(&refused, S3Resource::Object);
+    assert_eq!((m.code, m.http), ("ServiceUnavailable", 503));
+    assert_ne!(m.http, 409);
+    // the client-held fence keeps its rendering
+    let client_fence = NvStxError::builder(md::MD_LEASE_FENCED).build();
+    let m = to_s3(&client_fence, S3Resource::Object);
+    assert_eq!((m.code, m.http), ("OperationAborted", 409));
 }
 
 #[test]

@@ -1178,7 +1178,7 @@ fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<S
 /// The generators the stamp re-runs on its view, as `(name, output directory, source)`: every entry of
 /// `codegen::GENERATORS`, since each output's line 1 names its source's digest and a stamped schema header changes that
 /// digest (`the_stamp_reruns_every_codegen_generator` holds the two lists equal).
-const VIEW_GENERATORS: [(&str, &str, &str); 5] = [
+const VIEW_GENERATORS: [(&str, &str, &str); 6] = [
     (
         crate::errors_registry::NAME,
         crate::errors_registry::OUT_DIR,
@@ -1203,6 +1203,11 @@ const VIEW_GENERATORS: [(&str, &str, &str); 5] = [
         crate::net_registry::NAME,
         crate::net_registry::OUT_DIR,
         crate::net_registry::SOURCE,
+    ),
+    (
+        crate::metrics_registry::NAME,
+        crate::metrics_registry::OUT_DIR,
+        crate::metrics_registry::SOURCE,
     ),
 ];
 
@@ -1260,6 +1265,22 @@ fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
             Ok(o) => outputs.extend(o),
             Err(e) => errs.push(format!(
                 "INV-WS-63: net-registry on the stamped view: {e:#}"
+            )),
+        }
+    }
+    // metrics-registry also reads the histogram sets; a view without them is an error of this branch
+    if let Some(src) = view.read_opt(crate::metrics_registry::SOURCE) {
+        let r = match view.read_opt(crate::metrics_registry::BUCKETS) {
+            Some(buckets) => crate::metrics_registry::generate_from(&src, &buckets),
+            None => Err(anyhow::anyhow!(
+                "{} is absent",
+                crate::metrics_registry::BUCKETS
+            )),
+        };
+        match r {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!(
+                "INV-WS-63: metrics-registry on the stamped view: {e:#}"
             )),
         }
     }

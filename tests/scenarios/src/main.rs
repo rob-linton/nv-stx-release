@@ -810,13 +810,20 @@ fn main() -> ExitCode {
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
              nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>\n       \
-             {SCENARIO_USAGE}"
+             {SCENARIO_USAGE}\n       \
+             nv-stx-scenarios probes run --config <file.toml>"
         );
         ExitCode::from(2)
     };
     let sub = args.get(1).map(String::as_str);
     if sub == Some("scenario") {
         return scenario_cmd(&args);
+    }
+    // WP-D1-09 task 3: per SEAM-01 §3.20 the probes' results go to stdout; the session token is read from its 0600 file
+    if sub == Some("probes") {
+        let rest = args.get(2..).unwrap_or_default();
+        let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+        return ExitCode::from(nv_stx_scenarios::probes::cli(rest, &mut out, &mut err));
     }
     if sub == Some("stage") || sub == Some("unstage") {
         let (Some(cfg), Some(mount), Some(dir)) = (

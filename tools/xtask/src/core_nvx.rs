@@ -332,6 +332,46 @@ mod tests {
         nv_stx_package::dsse::b64_decode(v.as_str().unwrap()).unwrap()
     }
 
+    /// SEAM-19 INV-DEP-49: the packer and the installer agree on what a core package holds. The `.deb` is built
+    /// as `package_core::run` builds it, from the real `packaging/core` tree, wrapped by this module's `write`, then
+    /// checked by the root updater's own call (`check_core_deb_pinned`, `nv-stx-helper core-update` steps 2-4) on the
+    /// signing request's manifest bytes and artifact digest. A unit type, path or mode the packer ships and the
+    /// installer refuses turns this red (on 10 Nov 2026 `nv-stx-provider@.socket`, S1.2 x86 attempt 4).
+    #[test]
+    fn the_packaged_core_passes_the_installers_check() {
+        use crate::package_core::{control, layout, tests::packaging};
+        use nv_stx_build::deb::{self, DebSpec, Entry};
+        let d = three();
+        let entries = layout(&packaging(), &d).unwrap();
+        assert!(
+            entries.iter().any(|e| matches!(e,
+                Entry::File { path, .. } if path == "/usr/lib/systemd/system/nv-stx-provider@.socket")),
+            "the packaging tree ships the provider socket unit"
+        );
+        let arch = deb::debian_arch(&d[0].record.target).unwrap();
+        let spec = DebSpec {
+            control: control(&d[0].record.version, arch),
+            entries,
+            mtime: 1_793_491_200,
+        };
+        let bytes = deb::build(&spec).unwrap();
+        let name = deb::file_name(&spec.control);
+        let dir = std::env::temp_dir().join(format!("core-nvx-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir, &d, &name, &bytes, &opts()).unwrap();
+        let req: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("signing-request.json")).unwrap())
+                .unwrap();
+        let mbytes = b64d(&req["manifest"]);
+        let pin: nv_stx_package::ArtifactDigest =
+            req["artifact_digest"].as_str().unwrap().parse().unwrap();
+        let checked = nv_stx_package::core_deb::check_core_deb_pinned(&mbytes, &pin, bytes.clone())
+            .unwrap_or_else(|r| panic!("the installer refuses the packaged core: {r:?}"));
+        assert_eq!(checked.bytes(), bytes.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_core_nvx_and_its_request_name_one_artifact() {
         let dir = std::env::temp_dir().join(format!("core-nvx-{}", std::process::id()));

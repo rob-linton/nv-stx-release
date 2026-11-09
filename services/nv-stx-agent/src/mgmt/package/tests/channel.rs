@@ -326,7 +326,9 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
     use nv_stx_console_proto::binding::ConsoleRole;
     use nv_stx_console_proto::envelope::{ChannelOp, ChannelRequest, HttpMethod, RequestHeader};
     use nv_stx_console_proto::frame::{DEFAULT_MAX_FRAME_BODY, FrameHeader, FrameType, HEADER_LEN};
-    use nv_stx_console_proto::hello::{ChannelLimits, CredentialStatus, FeatureSet, HelloAck};
+    use nv_stx_console_proto::hello::{
+        ChannelLimits, CredentialStatus, FeatureSet, HelloAck, ModeCode,
+    };
     use nv_stx_console_proto::session::{CHANNEL_CONTENT_TYPE, CHANNEL_SUFFIX};
     use nv_stx_identity::tls::console::ConsolePin;
     use nv_stx_types::id::{ChannelSessionId, ConsoleId};
@@ -395,9 +397,16 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
         delegation_revision: 1,
         delegated_actions: vec![ActionGroup::Observe, ActionGroup::Packages],
         revoked_credential_floor: None,
+        desired_state_revision_seen: None,
         key_epoch: 1,
         chain: Vec::new(),
         journal_high_seq: 0,
+        // the binding's own role (T6c) and the node's mode and epoch for the HELLO (T6a): a production card
+        console_role: ConsoleRole::Production,
+        mode: ModeCode::Production,
+        development_epoch: NonZeroU64::MIN,
+        loaded_core: [0; 32],
+        core_generation: 0,
     };
     let keys = mk_store(&d.0.join("mk"));
     let renew_journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
@@ -422,6 +431,8 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
         heartbeat_ms: NonZeroU64::new(30_000).unwrap(),
         renew_nonce: [5; 32],
         console_time_ms: 0,
+        // no `channel.dev`: this session serves the upload routes only
+        features_enabled: None,
         critical_keys: Vec::new(),
     };
     let (node_id, g, cg) = (t.node_id, t.g, t.credential_generation);
@@ -443,6 +454,8 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
             expected_revision: None,
             headers: Vec::new(),
             ttl_ms: 30_000,
+            // key 14 is only for a dev.* op
+            dev: None,
             body: BodyDescriptor::Empty,
             critical_keys: Vec::new(),
         }
