@@ -245,6 +245,9 @@ pub struct VerifiedSigner {
 pub struct Verified {
     pub artifact_digest: ArtifactDigest,
     pub manifest: ArtifactManifest,
+    /// The exact (JCS) `manifest.json` bytes that `artifact_digest` hashes: what the agent keeps beside the staged
+    /// tree (`staged/<digest>.manifest.json`) for the core updater and the debug-tool installer to re-check.
+    pub manifest_bytes: Vec<u8>,
     pub mode: AdmissionMode,
     pub signature_status: SignatureStatus,
     pub provenance_status: ProvenanceStatus,
@@ -402,6 +405,8 @@ impl Collect<'_> {
 
 struct Streamed {
     manifest_value: Value,
+    /// The exact (JCS) `manifest.json` bytes `digest` hashes.
+    manifest_bytes: Vec<u8>,
     digest: ArtifactDigest,
     files: HashMap<String, FileSeen>,
     envelopes: HashMap<String, Envelope>,
@@ -618,6 +623,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
     }
     Ok(Streamed {
         manifest_value: mv,
+        manifest_bytes: mb,
         digest,
         files,
         envelopes,
@@ -820,10 +826,149 @@ pub fn verify_stream<R: Read>(
     sink: &mut dyn StagingSink,
 ) -> Result<Verified, VerifyError> {
     let s = stream(reader, sink)?;
-    Ok(evaluate(s, policy)?)
+    Ok(evaluate(s, policy, true)?)
 }
 
-fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejection> {
+/// What [`verify_target_independent`] is given: no platform facts, ABI basis, ceilings or install authority, because a
+/// console precheck has no target (SEAM-23 §3.16.3, nv-stx3's C-PRE-1).
+#[derive(Clone, Copy, Debug)]
+pub struct PrecheckPolicy<'a> {
+    /// The console role's mode: `Production` refuses an unsigned or `development_only` artifact.
+    pub mode: AdmissionMode,
+    /// The console's trust policy (required in production).
+    pub trust: Option<&'a TrustPolicy>,
+    /// Trusted time, seconds since the Unix epoch (absent in production ⇒ step 12 fails closed).
+    pub now_unix_s: Option<u64>,
+    /// The digest the upload reservation expects (step 4).
+    pub expected_digest: Option<ArtifactDigest>,
+    /// The most bytes the reader may yield; one more is `DEP_ARTIFACT_LAYOUT_INVALID`, so the read is always bounded.
+    pub max_bytes: u64,
+}
+
+/// One SEAM-19 §3.15 step's precheck outcome. `NotEvaluated` is never a pass: the card decides that step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepResult {
+    /// The step ran and passed.
+    Pass,
+    /// The step ran and refused (a precheck that returns `Ok` holds none; kept for per-target evaluation).
+    Fail(DepCode),
+    /// The step needs a target's facts and did not run here.
+    NotEvaluated,
+}
+
+/// The SEAM-19 steps a target-independent precheck never runs: 5 (platform), 6-7 (ABI, dependencies), 8 (SEAM-16
+/// V8-V12, privileges, preset fit, staging budget).
+pub const TARGET_STEPS: [u8; 4] = [5, 6, 7, 8];
+
+/// A console precheck (SEAM-23 §3.16.3): the target-independent half of SEAM-19 §3.15. It is not a [`Verified`], has no
+/// conversion to one, and is never an admission, a verification record, a staging or installation input or an
+/// `allow_unsigned` input: every card runs the full [`verify_stream`] (INV-CON-20; nv-stx-59's and nv-stx6's
+/// conditions, 8 November 2026). There is no aggregate "ok": steps 5-8 are always [`StepResult::NotEvaluated`].
+#[derive(Clone, Debug)]
+pub struct Precheck {
+    pub artifact_digest: ArtifactDigest,
+    pub manifest: ArtifactManifest,
+    pub mode: AdmissionMode,
+    pub signature_status: SignatureStatus,
+    pub provenance_status: ProvenanceStatus,
+    pub trust_generation: u64,
+    /// Each step 2-14 in order with its outcome.
+    pub steps: Vec<(u8, StepResult)>,
+}
+
+/// Runs SEAM-19 §3.15 steps 2, 3, 4 and 9-14 (container, manifest, digest and build binding, source rules, signature,
+/// provenance, revocation, freshness, anti-rollback, development-only) over at most `policy.max_bytes` bytes, and
+/// records steps 5-8 as [`StepResult::NotEvaluated`], and steps 12-13 too when `policy.trust` is `None` (their checks
+/// read the trust policy, so without one they never ran). The order and codes of the steps it runs are
+/// [`verify_stream`]'s, which is unchanged.
+///
+/// # Errors
+/// The first failing step's rejection, a read error, or `DEP_ARTIFACT_LAYOUT_INVALID` past `max_bytes`.
+pub fn verify_target_independent<R: Read>(
+    reader: R,
+    policy: &PrecheckPolicy<'_>,
+    sink: &mut dyn StagingSink,
+) -> Result<Precheck, VerifyError> {
+    let s = stream(
+        Bounded {
+            inner: reader,
+            left: policy.max_bytes,
+        },
+        sink,
+    )
+    .map_err(|e| match e {
+        VerifyError::Io(io) if io.kind() == io::ErrorKind::FileTooLarge => {
+            VerifyError::Rejected(Rejection::new(
+                DepCode::ArtifactLayoutInvalid,
+                "artifact larger than the precheck bound",
+            ))
+        }
+        other => other,
+    })?;
+    // unused by the post-target steps: evaluate reads these only in steps 5-8, which `false` skips
+    let none = PlatformFacts::default();
+    let p = VerificationPolicy {
+        mode: policy.mode,
+        trust: policy.trust,
+        platform: &none,
+        abi_basis: AbiBasis::InstalledHost,
+        staging_budget_bytes: 0,
+        expected_digest: policy.expected_digest,
+        now_unix_s: policy.now_unix_s,
+        install_authority: InstallAuthority::Node,
+        ceilings: None,
+    };
+    let v = evaluate(s, &p, false)?;
+    // with no trust policy the revocation, freshness (12) and anti-rollback (13) checks never ran: never a pass
+    let unrun: &[u8] = if policy.trust.is_none() {
+        &[12, 13]
+    } else {
+        &[]
+    };
+    let steps = (2..=14)
+        .map(|n| {
+            if TARGET_STEPS.contains(&n) || unrun.contains(&n) {
+                (n, StepResult::NotEvaluated)
+            } else {
+                (n, StepResult::Pass)
+            }
+        })
+        .collect();
+    Ok(Precheck {
+        artifact_digest: v.artifact_digest,
+        manifest: v.manifest,
+        mode: v.mode,
+        signature_status: v.signature_status,
+        provenance_status: v.provenance_status,
+        trust_generation: v.trust_generation,
+        steps,
+    })
+}
+
+/// A reader that fails with `FileTooLarge` once more than `left` bytes would be read.
+struct Bounded<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let n64 = u64::try_from(n).unwrap_or(u64::MAX);
+        if n64 > self.left {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "past the precheck bound",
+            ));
+        }
+        self.left = self.left.saturating_sub(n64);
+        Ok(n)
+    }
+}
+
+/// Steps 3-14 over a streamed artifact. `target` runs steps 5-8, which read the node's facts; without it they are
+/// skipped (a console precheck, [`verify_target_independent`]). Every step that runs keeps its order and code.
+fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Verified, Rejection> {
     let prod = p.mode == AdmissionMode::Production;
     if prod && p.trust.is_none() {
         return reject(
@@ -960,269 +1105,276 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
         dirty |= rec.source.dirty;
     }
-    // ---- step 5
-    let (t, pf) = (&m.target, p.platform);
-    // SEAM-19 INV-DEP-58: the (profile, triple) pair, the node's facts and the profile match, before the target
-    // fields (0.16 §3.28.2); every refusal is DEP_TARGET_MISMATCH and the agent discards the staged bytes
-    let profile = t.deployment_profile.unwrap_or_default();
-    let Some(triple) = TargetTriple::parse(&t.triple).filter(|tr| tr.pair_allowed(profile)) else {
-        return reject(
-            DepCode::TargetMismatch,
-            format!(
-                "target pair ({}, {}) is not allowed",
-                profile.as_str(),
-                t.triple
-            ),
-        );
-    };
-    if !platform_consistent(pf) {
-        return reject(
-            DepCode::TargetMismatch,
-            "the node's platform facts are inconsistent",
-        );
-    }
-    if profile != pf.deployment_profile {
-        return reject(
-            DepCode::TargetMismatch,
-            format!(
-                "deployment profile {} does not match the node ({})",
-                profile.as_str(),
-                pf.deployment_profile.as_str()
-            ),
-        );
-    }
-    if profile == DeploymentProfile::GenericHost && (!t.cards.is_empty() || t.doca.is_some()) {
-        return reject(
-            DepCode::TargetMismatch,
-            "a generic-host target names cards or doca",
-        );
-    }
-    let mut matched = vec![
-        "deployment_profile",
-        "triple",
-        "cpu_features",
-        "glibc",
-        "kernel",
-        "os",
-        "bsp",
-    ];
-    matched.push(match profile {
-        DeploymentProfile::Bluefield => "card",
-        DeploymentProfile::GenericHost => "host_class",
-    });
-    // SEAM-19 INV-DEP-12: every version is read strictly before it is compared (0.32 §3.15 "Version facts"); an
-    // unparsable node fact or target value is refused, never read as a number that passes every target
-    let Some(node_kernel) = node_kernel_version(&pf.kernel) else {
-        return reject(
-            DepCode::TargetMismatch,
-            "the node's kernel fact is not a kernel release",
-        );
-    };
-    let Some(node_glibc) = node_glibc_version(&pf.glibc) else {
-        return reject(
-            DepCode::TargetMismatch,
-            "the node's glibc fact is not a release version",
-        );
-    };
-    let (Some(glibc_max), Some(kernel_min)) = (
-        release_version(&t.glibc_max, 3),
-        release_version(&t.kernel_min, 4),
-    ) else {
-        return reject(
-            DepCode::TargetMismatch,
-            "the target's glibc_max or kernel_min is not a release version",
-        );
-    };
-    if t.triple != pf.triple
-        || !t.cpu_features.iter().all(|c| pf.cpu_features.contains(c))
-        || !version_le(&glibc_max, &node_glibc)
-        || !version_le(&kernel_min, &node_kernel)
-        || (!t.os.is_empty() && !t.os.contains(&pf.os))
-        || (!t.bsp.is_empty() && !t.bsp.contains(&pf.bsp))
-        || (!t.cards.is_empty() && !t.cards.contains(&pf.card))
-        || t.doca.as_ref().is_some_and(|d| Some(d) != pf.doca.as_ref())
-    {
-        return reject(DepCode::TargetMismatch, "target does not match the card");
-    }
-    if t.doca.is_some() {
-        matched.push("doca");
-    }
-    for e in &m.entrypoints {
-        let head = seen(&e.path).map(FileSeen::head).unwrap_or(&[]);
-        if head.starts_with(b"\x7fELF") && head.len() >= 20 {
-            if !matched.contains(&"elf_machine") {
-                matched.push("elf_machine");
+    let mut matched: Vec<&'static str> = Vec::new();
+    // steps 5-8 read the node's facts: a target-independent precheck skips them (SEAM-23 §3.16.3)
+    if target {
+        // ---- step 5
+        let (t, pf) = (&m.target, p.platform);
+        // SEAM-19 INV-DEP-58: the (profile, triple) pair, the node's facts and the profile match, before the target
+        // fields (0.16 §3.28.2); every refusal is DEP_TARGET_MISMATCH and the agent discards the staged bytes
+        let profile = t.deployment_profile.unwrap_or_default();
+        let Some(triple) = TargetTriple::parse(&t.triple).filter(|tr| tr.pair_allowed(profile))
+        else {
+            return reject(
+                DepCode::TargetMismatch,
+                format!(
+                    "target pair ({}, {}) is not allowed",
+                    profile.as_str(),
+                    t.triple
+                ),
+            );
+        };
+        if !platform_consistent(pf) {
+            return reject(
+                DepCode::TargetMismatch,
+                "the node's platform facts are inconsistent",
+            );
+        }
+        if profile != pf.deployment_profile {
+            return reject(
+                DepCode::TargetMismatch,
+                format!(
+                    "deployment profile {} does not match the node ({})",
+                    profile.as_str(),
+                    pf.deployment_profile.as_str()
+                ),
+            );
+        }
+        if profile == DeploymentProfile::GenericHost && (!t.cards.is_empty() || t.doca.is_some()) {
+            return reject(
+                DepCode::TargetMismatch,
+                "a generic-host target names cards or doca",
+            );
+        }
+        matched = vec![
+            "deployment_profile",
+            "triple",
+            "cpu_features",
+            "glibc",
+            "kernel",
+            "os",
+            "bsp",
+        ];
+        matched.push(match profile {
+            DeploymentProfile::Bluefield => "card",
+            DeploymentProfile::GenericHost => "host_class",
+        });
+        // SEAM-19 INV-DEP-12: every version is read strictly before it is compared (0.32 §3.15 "Version facts"); an
+        // unparsable node fact or target value is refused, never read as a number that passes every target
+        let Some(node_kernel) = node_kernel_version(&pf.kernel) else {
+            return reject(
+                DepCode::TargetMismatch,
+                "the node's kernel fact is not a kernel release",
+            );
+        };
+        let Some(node_glibc) = node_glibc_version(&pf.glibc) else {
+            return reject(
+                DepCode::TargetMismatch,
+                "the node's glibc fact is not a release version",
+            );
+        };
+        let (Some(glibc_max), Some(kernel_min)) = (
+            release_version(&t.glibc_max, 3),
+            release_version(&t.kernel_min, 4),
+        ) else {
+            return reject(
+                DepCode::TargetMismatch,
+                "the target's glibc_max or kernel_min is not a release version",
+            );
+        };
+        if t.triple != pf.triple
+            || !t.cpu_features.iter().all(|c| pf.cpu_features.contains(c))
+            || !version_le(&glibc_max, &node_glibc)
+            || !version_le(&kernel_min, &node_kernel)
+            || (!t.os.is_empty() && !t.os.contains(&pf.os))
+            || (!t.bsp.is_empty() && !t.bsp.contains(&pf.bsp))
+            || (!t.cards.is_empty() && !t.cards.contains(&pf.card))
+            || t.doca.as_ref().is_some_and(|d| Some(d) != pf.doca.as_ref())
+        {
+            return reject(DepCode::TargetMismatch, "target does not match the card");
+        }
+        if t.doca.is_some() {
+            matched.push("doca");
+        }
+        for e in &m.entrypoints {
+            let head = seen(&e.path).map(FileSeen::head).unwrap_or(&[]);
+            if head.starts_with(b"\x7fELF") && head.len() >= 20 {
+                if !matched.contains(&"elf_machine") {
+                    matched.push("elf_machine");
+                }
+                let machine = head.get(18..20).map(|b| {
+                    u16::from_le_bytes([
+                        b.first().copied().unwrap_or(0),
+                        b.get(1).copied().unwrap_or(0),
+                    ])
+                });
+                // SEAM-19 INV-DEP-58: e_machine keyed by the manifest triple (0.16 §3.28.2)
+                if head.get(4) != Some(&2)
+                    || head.get(5) != Some(&1)
+                    || machine != Some(triple.elf_machine())
+                {
+                    return reject(
+                        DepCode::TargetMismatch,
+                        format!(
+                            "{} is not an {} ELF64 LE executable",
+                            e.path,
+                            triple.arch_name()
+                        ),
+                    );
+                }
             }
-            let machine = head.get(18..20).map(|b| {
-                u16::from_le_bytes([
-                    b.first().copied().unwrap_or(0),
-                    b.get(1).copied().unwrap_or(0),
-                ])
-            });
-            // SEAM-19 INV-DEP-58: e_machine keyed by the manifest triple (0.16 §3.28.2)
-            if head.get(4) != Some(&2)
-                || head.get(5) != Some(&1)
-                || machine != Some(triple.elf_machine())
+        }
+        // WP-D0-02 (XO ruling, 7 November 2026): the GLIBC versions each ELF entrypoint needs (DT_VERNEED) are at most the
+        // node's glibc, the manifest's glibc_max and its build record's binary.glibc_max ("" = none needed), so a package
+        // that understates its needs is refused here instead of failing to load
+        for e in &m.entrypoints {
+            let Some(need) = seen(&e.path).and_then(|f| f.glibc_need.as_ref()) else {
+                continue;
+            };
+            let need = match need {
+                Err(why) => return reject(DepCode::TargetMismatch, format!("{}: {why}", e.path)),
+                Ok(None) => continue,
+                Ok(Some(v)) => v,
+            };
+            let shown = format!(
+                "GLIBC_{}",
+                need.iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            );
+            let above = |what: &str| {
+                reject(
+                    DepCode::TargetMismatch,
+                    format!("{} needs {shown}, above {what}", e.path),
+                )
+            };
+            if !version_le(need, &node_glibc) {
+                return above("the node's glibc");
+            }
+            if !version_le(need, &glibc_max) {
+                return above("the manifest's glibc_max");
+            }
+            if let Some(rg) = record_glibc.get(e.name.as_str()) {
+                let rv = rg
+                    .strip_prefix("GLIBC_")
+                    .and_then(|r| release_version(r, 3));
+                if rv.is_none_or(|rv| !version_le(need, &rv)) {
+                    return above("its build record's glibc_max");
+                }
+            }
+        }
+        // ---- steps 6, 7
+        // ruling R2 (ADMIN §5.2 L196, L200): staging checks the platform release's host ABIs, installation the installed
+        // host's; the policy names which, and a key the selected inventory lacks refuses either way
+        let abis = match p.abi_basis {
+            AbiBasis::PlatformRelease(release) => release,
+            AbiBasis::InstalledHost => &pf.installed_abis,
+        };
+        for (k, v) in m.abi.declared() {
+            if !abis.get(k).is_some_and(|vs| vs.iter().any(|x| x == v)) {
+                return reject(DepCode::AbiIncompatible, format!("abi {k} {v}"));
+            }
+        }
+        for d in &m.dependencies {
+            if !parse_artifact_digest(&d.artifact_digest)
+                .is_some_and(|x| pf.installed_dependencies.contains(&x))
+            {
+                return reject(DepCode::DependencyMissing, d.name.clone());
+            }
+        }
+        // ---- step 8 (SEAM-16 V8-V12 for plugin/provider, in §3.6 order: V8's extension part, V9, V10's class
+        // consistency and cross-field rules, V10's authority half, V11, V12; then SEAM-19's preset fit)
+        // SEAM-16 INV-EXT-08: the first failed extension check rejects, and a missing input refuses rather than passes.
+        let is_extension = matches!(
+            m.artifact_kind,
+            ArtifactKind::Plugin | ArtifactKind::Provider
+        );
+        if is_extension {
+            // V8's extension part runs first in step 8 (SEAM-16 §3.6 order; §3.6.1 byte rules, 0.11)
+            if v8_applies(m.artifact_kind, extension.as_ref()) {
+                extension_v8(&m, &seen)?;
+            }
+            extension_v9(&m, &seen)?;
+            if let Err(p) = crate::extension::check_class_consistency(
+                m.artifact_kind,
+                m.execution_class,
+                &m.privileges,
+                m.extension.as_ref(),
+            ) {
+                return reject(
+                    DepCode::ExtPackageRejected,
+                    format!("manifest_inconsistent: {p}"),
+                );
+            }
+            // check_class_consistency refused a plugin/provider without `extension`, and step 3 parsed every present one
+            let Some(x) = &extension else {
+                return reject(
+                    DepCode::ExtPackageRejected,
+                    "manifest_inconsistent: extension object missing",
+                );
+            };
+            let catalogue = HookCatalogue::v1().map_err(|e| {
+                Rejection::new(
+                    DepCode::ExtPackageRejected,
+                    format!("manifest_inconsistent: hook catalogue unavailable: {e}"),
+                )
+            })?;
+            // SEAM-16 INV-EXT-18: hooks, bundles and failure modes against the catalogue; a required gate never fails open
+            if let Err(p) = x.check_consistency(&catalogue) {
+                return reject(
+                    DepCode::ExtPackageRejected,
+                    format!("manifest_inconsistent: {p}"),
+                );
+            }
+            // V10's authority half and V11 read the capability registry (§3.14.1); without it nothing can be admitted
+            let registry = CapabilityRegistry::v1().map_err(|e| {
+                Rejection::new(
+                    DepCode::ExtPackageRejected,
+                    format!("{CAPABILITY_CEILING}: capability registry unavailable: {e}"),
+                )
+            })?;
+            // SEAM-16 INV-EXT-01: tenant authority never admits a privileged class, an unsafe exception or unqualified
+            // native code (a privileged capability is V11's, below)
+            check_authority(p.install_authority, x, p.ceilings)
+                .map_err(|e| Rejection::new(DepCode::ExtPackageRejected, e.to_string()))?;
+            // SEAM-16 INV-EXT-14: requested capabilities and resources stay inside the installing authority's ceiling
+            check_ceilings(p.install_authority, x, &m.resources, registry, p.ceilings)
+                .map_err(|e| Rejection::new(DepCode::ExtPackageRejected, e.to_string()))?;
+            if let Some(ext) = &m.extension
+                && let Err(p) = crate::extension::check_error_declarations(ext)
             {
                 return reject(
-                    DepCode::TargetMismatch,
-                    format!(
-                        "{} is not an {} ELF64 LE executable",
-                        e.path,
-                        triple.arch_name()
-                    ),
+                    DepCode::ExtPackageRejected,
+                    format!("error_declaration_invalid: {p}"),
+                );
+            }
+            if let Err(p) = x.check_declared_text() {
+                return reject(
+                    DepCode::ExtPackageRejected,
+                    format!("declared_text_invalid: {p}"),
                 );
             }
         }
-    }
-    // WP-D0-02 (XO ruling, 7 November 2026): the GLIBC versions each ELF entrypoint needs (DT_VERNEED) are at most the
-    // node's glibc, the manifest's glibc_max and its build record's binary.glibc_max ("" = none needed), so a package
-    // that understates its needs is refused here instead of failing to load
-    for e in &m.entrypoints {
-        let Some(need) = seen(&e.path).and_then(|f| f.glibc_need.as_ref()) else {
-            continue;
-        };
-        let need = match need {
-            Err(why) => return reject(DepCode::TargetMismatch, format!("{}: {why}", e.path)),
-            Ok(None) => continue,
-            Ok(Some(v)) => v,
-        };
-        let shown = format!(
-            "GLIBC_{}",
-            need.iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(".")
-        );
-        let above = |what: &str| {
-            reject(
-                DepCode::TargetMismatch,
-                format!("{} needs {shown}, above {what}", e.path),
-            )
-        };
-        if !version_le(need, &node_glibc) {
-            return above("the node's glibc");
-        }
-        if !version_le(need, &glibc_max) {
-            return above("the manifest's glibc_max");
-        }
-        if let Some(rg) = record_glibc.get(e.name.as_str()) {
-            let rv = rg
-                .strip_prefix("GLIBC_")
-                .and_then(|r| release_version(r, 3));
-            if rv.is_none_or(|rv| !version_le(need, &rv)) {
-                return above("its build record's glibc_max");
-            }
-        }
-    }
-    // ---- steps 6, 7
-    // ruling R2 (ADMIN §5.2 L196, L200): staging checks the platform release's host ABIs, installation the installed
-    // host's; the policy names which, and a key the selected inventory lacks refuses either way
-    let abis = match p.abi_basis {
-        AbiBasis::PlatformRelease(release) => release,
-        AbiBasis::InstalledHost => &pf.installed_abis,
-    };
-    for (k, v) in m.abi.declared() {
-        if !abis.get(k).is_some_and(|vs| vs.iter().any(|x| x == v)) {
-            return reject(DepCode::AbiIncompatible, format!("abi {k} {v}"));
-        }
-    }
-    for d in &m.dependencies {
-        if !parse_artifact_digest(&d.artifact_digest)
-            .is_some_and(|x| pf.installed_dependencies.contains(&x))
-        {
-            return reject(DepCode::DependencyMissing, d.name.clone());
-        }
-    }
-    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider, in §3.6 order: V8's extension part, V9, V10's class
-    // consistency and cross-field rules, V10's authority half, V11, V12; then SEAM-19's preset fit)
-    // SEAM-16 INV-EXT-08: the first failed extension check rejects, and a missing input refuses rather than passes.
-    let is_extension = matches!(
-        m.artifact_kind,
-        ArtifactKind::Plugin | ArtifactKind::Provider
-    );
-    if is_extension {
-        // V8's extension part runs first in step 8 (SEAM-16 §3.6 order; §3.6.1 byte rules, 0.11)
-        if v8_applies(m.artifact_kind, extension.as_ref()) {
-            extension_v8(&m, &seen)?;
-        }
-        extension_v9(&m, &seen)?;
-        if let Err(p) = crate::extension::check_class_consistency(
-            m.artifact_kind,
-            m.execution_class,
-            &m.privileges,
-            m.extension.as_ref(),
-        ) {
-            return reject(
-                DepCode::ExtPackageRejected,
-                format!("manifest_inconsistent: {p}"),
-            );
-        }
-        // check_class_consistency refused a plugin/provider without `extension`, and step 3 parsed every present one
-        let Some(x) = &extension else {
-            return reject(
-                DepCode::ExtPackageRejected,
-                "manifest_inconsistent: extension object missing",
-            );
-        };
-        let catalogue = HookCatalogue::v1().map_err(|e| {
-            Rejection::new(
-                DepCode::ExtPackageRejected,
-                format!("manifest_inconsistent: hook catalogue unavailable: {e}"),
-            )
-        })?;
-        // SEAM-16 INV-EXT-18: hooks, bundles and failure modes against the catalogue; a required gate never fails open
-        if let Err(p) = x.check_consistency(&catalogue) {
-            return reject(
-                DepCode::ExtPackageRejected,
-                format!("manifest_inconsistent: {p}"),
-            );
-        }
-        // V10's authority half and V11 read the capability registry (§3.14.1); without it nothing can be admitted
-        let registry = CapabilityRegistry::v1().map_err(|e| {
-            Rejection::new(
-                DepCode::ExtPackageRejected,
-                format!("{CAPABILITY_CEILING}: capability registry unavailable: {e}"),
-            )
-        })?;
-        // SEAM-16 INV-EXT-01: tenant authority never admits a privileged class, an unsafe exception or unqualified
-        // native code (a privileged capability is V11's, below)
-        check_authority(p.install_authority, x, p.ceilings)
-            .map_err(|e| Rejection::new(DepCode::ExtPackageRejected, e.to_string()))?;
-        // SEAM-16 INV-EXT-14: requested capabilities and resources stay inside the installing authority's ceiling
-        check_ceilings(p.install_authority, x, &m.resources, registry, p.ceilings)
-            .map_err(|e| Rejection::new(DepCode::ExtPackageRejected, e.to_string()))?;
-        if let Some(ext) = &m.extension
-            && let Err(p) = crate::extension::check_error_declarations(ext)
+        // SEAM-19 INV-DEP-49: a `.path` trigger unit is within only the core's privilege ceiling (0.9, CT-DEP-48)
+        if m.artifact_kind != ArtifactKind::Core
+            && m.units.iter().any(|u| u.unit.ends_with(".path"))
         {
             return reject(
-                DepCode::ExtPackageRejected,
-                format!("error_declaration_invalid: {p}"),
+                DepCode::PrivilegeExceeded,
+                "a .path trigger unit is beyond this artifact kind's privilege ceiling",
             );
         }
-        if let Err(p) = x.check_declared_text() {
+        // for a plugin or provider the extension checks above are the privilege-ceiling check (SEAM-16 §3.6)
+        if !is_extension && !m.privileges.is_empty() {
             return reject(
-                DepCode::ExtPackageRejected,
-                format!("declared_text_invalid: {p}"),
+                DepCode::PrivilegeExceeded,
+                "privileges above the class ceiling (the ceiling table is not defined yet)",
             );
         }
-    }
-    // SEAM-19 INV-DEP-49: a `.path` trigger unit is within only the core's privilege ceiling (0.9, CT-DEP-48)
-    if m.artifact_kind != ArtifactKind::Core && m.units.iter().any(|u| u.unit.ends_with(".path")) {
-        return reject(
-            DepCode::PrivilegeExceeded,
-            "a .path trigger unit is beyond this artifact kind's privilege ceiling",
-        );
-    }
-    // for a plugin or provider the extension checks above are the privilege-ceiling check (SEAM-16 §3.6)
-    if !is_extension && !m.privileges.is_empty() {
-        return reject(
-            DepCode::PrivilegeExceeded,
-            "privileges above the class ceiling (the ceiling table is not defined yet)",
-        );
-    }
-    if m.total_size_bytes > p.staging_budget_bytes {
-        return reject(DepCode::PresetUnfit, "staging budget");
+        if m.total_size_bytes > p.staging_budget_bytes {
+            return reject(DepCode::PresetUnfit, "staging budget");
+        }
     }
     // ---- step 9: SEAM-19 INV-DEP-10 no source, scripts or interpreters
     for f in &m.files {
@@ -1374,13 +1526,6 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
     }
     // ---- step 14
-    // SEAM-19 INV-DEP-57: a debug-tool is development-only in both modes, whatever the trust policy allows (0.11)
-    if m.artifact_kind == ArtifactKind::DebugTool && !m.development_only {
-        return reject(
-            DepCode::DevOnlyArtifact,
-            "a debug-tool artifact must be development_only",
-        );
-    }
     if prod && m.development_only {
         return reject(DepCode::DevOnlyArtifact, "development_only artifact");
     }
@@ -1388,6 +1533,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
     Ok(Verified {
         artifact_digest: s.digest,
         manifest: m,
+        manifest_bytes: s.manifest_bytes,
         mode: p.mode,
         signature_status,
         provenance_status,

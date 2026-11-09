@@ -1,0 +1,196 @@
+//! The nv-stx-kms role configuration (`serve --config FILE`): the `values` of its SEAM-19 §3.10 effective config
+//! (`nv-stx.effective-config.v1`, role `kms`; the unit's `/var/lib/nv-stx/services/kms/current.json`), holding every
+//! non-secret setting `serve`'s flags carry. Code first: the SEAM-19 §3.10 `kms` values schema
+//! (`schemas/config/kms-service.v1.schema.json`) is owed.
+//!
+//! ```text
+//! values = {
+//!   "state_dir": "/var/lib/nv-stx/kms", "ausk_public": "/…/ausk.pub", "separation": "dpu" | "host",
+//!   "client_uids": [u32, …], "client_group": "nvstx-kmsclient"?, "kms_local_socket": "/run/nv-stx/kms/local.sock"?,
+//!   "tls": { "cert_chain": "/…", "key_file": "/…", "client_ca": "/…" },
+//!   "supervisor": { "agent_uid": u32, "agent_group": "nvstx-agent"?, "socket": "/run/nv-stx/supervisor/kms/supervisor.sock"? }
+//! }
+//! ```
+//!
+//! Every level refuses unknown keys (SEAM-19 INV-DEP-41). Paths are absolute. A configuration never carries a share
+//! or any other secret (SEAM-22 §3.14, INV-KMS-13): before the envelope is checked, every key of `values` naming a
+//! share, secret, password, token or private key is refused, and so is every string value that looks like one (a PEM
+//! block, or a path segment of 40 or more hex digits or of base64 with digits and both cases, which an encoded
+//! 33-byte share is). A refusal names the key, never the value. Any refusal is exit 78. The `--config` start is
+//! always sealed: shares arrive over the supervisor socket only.
+
+use std::path::{Component, Path, PathBuf};
+
+use nv_stx_config::effective::{EffectiveConfig, MAX_FILE_BYTES};
+use nv_stx_kms_proto::lease_types::Separation;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::serve::{CLIENT_GROUP_DEFAULT, KMS_LOCAL_DEFAULT, ServeArgs, check_uids};
+use crate::supervisor::{AGENT_GROUP_DEFAULT, SUPERVISOR_DEFAULT};
+
+/// The SEAM-02 `ServiceRole` name the effective config must carry.
+pub(crate) const ROLE: &str = "kms";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Values {
+    state_dir: String,
+    ausk_public: String,
+    separation: String,
+    client_uids: Vec<u32>,
+    #[serde(default)]
+    client_group: Option<String>,
+    #[serde(default)]
+    kms_local_socket: Option<String>,
+    tls: TlsValues,
+    supervisor: SupervisorValues,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsValues {
+    cert_chain: String,
+    key_file: String,
+    client_ca: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupervisorValues {
+    agent_uid: u32,
+    #[serde(default)]
+    agent_group: Option<String>,
+    #[serde(default)]
+    socket: Option<String>,
+}
+
+/// Key fragments a configuration key never names (lower case).
+const SECRET_KEY_WORDS: [&str; 5] = ["share", "secret", "password", "token", "private"];
+/// A path segment this long made only of hex digits, or of base64 with digits and both cases, looks like key material.
+const SECRET_SEGMENT_MIN: usize = 40;
+
+/// Whether `s` looks like a secret (module docs).
+pub(crate) fn secret_looking(s: &str) -> bool {
+    if s.contains("-----BEGIN") || s.contains("PRIVATE KEY") {
+        return true;
+    }
+    s.split('/').any(|seg| {
+        if seg.len() < SECRET_SEGMENT_MIN {
+            return false;
+        }
+        let hex = seg.bytes().all(|b| b.is_ascii_hexdigit());
+        let b64 = seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'=' | b'_' | b'-'))
+            && seg.bytes().any(|b| b.is_ascii_digit())
+            && seg.bytes().any(|b| b.is_ascii_uppercase())
+            && seg.bytes().any(|b| b.is_ascii_lowercase());
+        hex || b64
+    })
+}
+
+/// Walks `v` (at key path `at`) for a secret-naming key or a secret-looking string.
+fn scan_secrets(v: &Value, at: &str) -> Result<(), String> {
+    match v {
+        Value::String(s) if secret_looking(s) => Err(format!(
+            "`{at}` looks like a secret: a configuration never carries a share or key material (SEAM-22 §3.14)"
+        )),
+        Value::Array(a) => a.iter().try_for_each(|x| scan_secrets(x, at)),
+        Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+            let lower = k.to_ascii_lowercase();
+            if SECRET_KEY_WORDS.iter().any(|w| lower.contains(w)) {
+                return Err(format!(
+                    "`{at}.{k}`: a configuration never carries a share or secret (SEAM-22 §3.14)"
+                ));
+            }
+            scan_secrets(x, &format!("{at}.{k}"))
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn abs_path(key: &str, s: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(s);
+    let plain = p.is_absolute()
+        && !s.split('/').any(|seg| seg == "." || seg == "..")
+        && p.components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    if plain {
+        Ok(p)
+    } else {
+        Err(format!(
+            "`{key}` must be an absolute path without `.` or `..`"
+        ))
+    }
+}
+
+/// Reads and validates the role configuration in `bytes` into `serve`'s settings (no share descriptor: the start is
+/// sealed). `Err` is exit 78.
+pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(format!("larger than {MAX_FILE_BYTES} bytes"));
+    }
+    // SEAM-22 INV-KMS-13: a share or secret in the configuration is refused before anything else is judged
+    let raw: Value = serde_json::from_slice(bytes).map_err(|e| format!("malformed: {e}"))?;
+    if let Some(v) = raw.get("values") {
+        scan_secrets(v, "values")?;
+    }
+    drop(raw);
+    // SEAM-19 INV-DEP-41: the envelope, its digest, the role and every unknown key are refused here
+    let eff =
+        EffectiveConfig::<Values>::parse(bytes, ROLE).map_err(|e| format!("{} ({e})", e.rule()))?;
+    let v = eff.values;
+    let separation = match v.separation.as_str() {
+        "dpu" => Separation::Dpu,
+        "host" => Separation::Host,
+        _ => return Err("`values.separation` must be dpu or host".to_owned()),
+    };
+    if v.client_uids.is_empty() {
+        return Err(
+            "`values.client_uids` must name the admitted lb and storage accounts".to_owned(),
+        );
+    }
+    let mut client_uids = Vec::new();
+    for uid in v.client_uids {
+        if client_uids.contains(&uid) {
+            return Err("`values.client_uids` repeats a uid".to_owned());
+        }
+        client_uids.push(uid);
+    }
+    check_uids(&client_uids, Some(v.supervisor.agent_uid))?;
+    let args = ServeArgs {
+        state_dir: abs_path("values.state_dir", &v.state_dir)?,
+        ausk_public: abs_path("values.ausk_public", &v.ausk_public)?,
+        share_fds: Vec::new(),
+        socket: abs_path(
+            "values.kms_local_socket",
+            v.kms_local_socket.as_deref().unwrap_or(KMS_LOCAL_DEFAULT),
+        )?,
+        client_uids,
+        client_group: v
+            .client_group
+            .unwrap_or_else(|| CLIENT_GROUP_DEFAULT.to_owned()),
+        separation,
+        cert_chain: abs_path("values.tls.cert_chain", &v.tls.cert_chain)?,
+        key_file: abs_path("values.tls.key_file", &v.tls.key_file)?,
+        client_ca: abs_path("values.tls.client_ca", &v.tls.client_ca)?,
+        supervisor_socket: abs_path(
+            "values.supervisor.socket",
+            v.supervisor.socket.as_deref().unwrap_or(SUPERVISOR_DEFAULT),
+        )?,
+        agent_uid: Some(v.supervisor.agent_uid),
+        agent_group: v
+            .supervisor
+            .agent_group
+            .unwrap_or_else(|| AGENT_GROUP_DEFAULT.to_owned()),
+    };
+    Ok(args)
+}
+
+/// Reads `path` (a regular file reached without a symlink, at most [`MAX_FILE_BYTES`]) and [`parse`]s it.
+pub(crate) fn load(path: &Path) -> Result<ServeArgs, String> {
+    let max = u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX);
+    let bytes = crate::serve::read_input(path, max, false)?;
+    parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}

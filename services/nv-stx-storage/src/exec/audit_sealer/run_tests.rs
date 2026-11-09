@@ -180,17 +180,44 @@ type Rows = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
 /// `(partition, order)` -> the event
 type Outbox = BTreeMap<(u16, u64), (OutboxEventKey, OutboxEvent)>;
 
-/// key bytes -> (revision, body); the outbox by `(partition, order)`; transaction counters.
+/// key bytes -> (revision, body); the outbox by `(partition, order)`; transaction counters. Since S6.20 E3 also the
+/// markers its commits wrote and the record type of each row a transaction put (E3's crash test runs the real
+/// publication over it and counts what that committed).
 #[derive(Default)]
 pub(crate) struct Mem {
     pub(crate) rows: Mutex<Rows>,
     pub(crate) outbox: Mutex<Outbox>,
+    /// Each committed transaction's marker, in commit order.
+    pub(crate) markers: Mutex<Vec<MarkerPut>>,
+    /// key bytes -> the record type a committed `put` wrote there (`core::any::type_name`).
+    types: Mutex<BTreeMap<Vec<u8>, &'static str>>,
     begins: AtomicUsize,
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
 }
 
 impl Mem {
+    /// Every stored row of record type `R`, decoded, in key order.
+    pub(crate) fn rows_of<R: Record>(&self) -> Vec<R> {
+        let want = core::any::type_name::<R>();
+        let types = self.types.lock().unwrap();
+        self.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| types.get(*k) == Some(&want))
+            .map(|(_, (_, b))| R::decode_body(b, R::SCHEMA_VERSION).unwrap())
+            .collect()
+    }
+    /// Removes every stored row of record type `R` (a test's "the row is gone"); answers how many went.
+    pub(crate) fn remove_all<R: Record>(&self) -> usize {
+        let want = core::any::type_name::<R>();
+        let types = self.types.lock().unwrap();
+        let mut rows = self.rows.lock().unwrap();
+        let before = rows.len();
+        rows.retain(|k, _| types.get(k) != Some(&want));
+        before - rows.len()
+    }
     /// A publication's committed outbox event (its commit is the PUT's, not this test's).
     fn publish(&self, p: u16, order: u64) {
         let (k, e) = event(p, order);
@@ -236,6 +263,8 @@ pub(crate) struct MemTxn<'a> {
     scope: MetadataScope,
     reads: Vec<(Vec<u8>, Option<u64>)>,
     writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The record type of each `put`, applied to [`Mem`]'s type map at commit.
+    typed: Vec<(Vec<u8>, &'static str)>,
 }
 
 impl MetadataAuthority for Mem {
@@ -259,6 +288,7 @@ impl MetadataAuthority for Mem {
             scope: scope.clone(),
             reads: vec![],
             writes: vec![],
+            typed: vec![],
         };
         async move { Ok(t) }
     }
@@ -308,7 +338,9 @@ impl GuardedTxn for MemTxn<'_> {
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         let mut body = Vec::new();
         v.encode_body(&mut body)?;
-        self.writes.push((k.encode(&self.scope)?, Some(body)));
+        let key = k.encode(&self.scope)?;
+        self.typed.push((key.clone(), core::any::type_name::<R>()));
+        self.writes.push((key, Some(body)));
         Ok(())
     }
     fn put_if_revision<R: Record>(
@@ -352,6 +384,117 @@ impl GuardedTxn for MemTxn<'_> {
             .collect();
         async move { Ok(page) }
     }
+    fn heads_after(
+        &mut self,
+        bucket: nv_stx_types::id::BucketId,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                nv_stx_metadata::authority::ObjectHeadKey,
+                nv_stx_metadata::records::publication::ObjectHead,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        let r =
+            nv_stx_metadata::authority::heads_after_range(&self.scope, &bucket, after.as_deref())
+                .unwrap();
+        let rows: Vec<_> = self
+            .mem
+            .rows
+            .lock()
+            .unwrap()
+            .range(r.start..r.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (_, b))| {
+                (
+                    nv_stx_metadata::authority::ObjectHeadKey::decode_under(&self.scope, k).unwrap(),
+                    <nv_stx_metadata::records::publication::ObjectHead as Record>::decode_body(
+                        b,
+                        <nv_stx_metadata::records::publication::ObjectHead as Record>::SCHEMA_VERSION,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        async move { Ok(rows) }
+    }
+    fn index_definitions_after(
+        &mut self,
+        after: Option<nv_stx_metadata::authority::IndexDefinitionKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                nv_stx_metadata::authority::IndexDefinitionKey,
+                nv_stx_metadata::records::index::IndexDefinition,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        type Def = nv_stx_metadata::records::index::IndexDefinition;
+        let r =
+            nv_stx_metadata::authority::index_definitions_after_range(&self.scope, after.as_ref())
+                .unwrap();
+        let rows: Vec<_> = self
+            .mem
+            .rows
+            .lock()
+            .unwrap()
+            .range(r.start..r.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (_, b))| {
+                (
+                    nv_stx_metadata::authority::IndexDefinitionKey::decode_under(&self.scope, k)
+                        .unwrap(),
+                    <Def as Record>::decode_body(b, <Def as Record>::SCHEMA_VERSION).unwrap(),
+                )
+            })
+            .collect();
+        async move { Ok(rows) }
+    }
+    fn job_queue_after(
+        &mut self,
+        state: u8,
+        after: Option<nv_stx_metadata::authority::JobQueueIndexKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                nv_stx_metadata::authority::JobQueueIndexKey,
+                nv_stx_metadata::records::job::JobQueueEntry,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        // the committed rows of the one state's range, in key order (WP-D2-04 task 2, slice 2)
+        let page = nv_stx_metadata::authority::job_queue_range(&self.scope, state, after.as_ref())
+            .map(|r| {
+                self.mem
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .range(r.start..r.end)
+                    .take(usize::try_from(limit).unwrap())
+                    .map(|(k, (_, b))| {
+                        (
+                            nv_stx_metadata::authority::JobQueueIndexKey::decode_under(
+                                &self.scope,
+                                k,
+                            )
+                            .unwrap(),
+                            <nv_stx_metadata::records::job::JobQueueEntry as Record>::decode_body(
+                                b, 1,
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .collect()
+            });
+        async move { page }
+    }
     fn last_audit_batch(
         &mut self,
         stream_kind: u8,
@@ -389,9 +532,15 @@ impl GuardedTxn for MemTxn<'_> {
                 }
             }
             assert!(marker.is_some(), "a sealing commit carries its marker");
+            self.mem.markers.lock().unwrap().extend(marker);
+            self.mem.types.lock().unwrap().extend(self.typed);
             for (k, v) in self.writes {
                 match v {
                     Some(b) => {
+                        // as CP-019's commit does: every written key is of a registered family (slice 5 review H1)
+                        if let Err(e) = nv_stx_metadata::families::validate_key(&k) {
+                            panic!("the double refuses an unregistered key ({e:?}): {k:02x?}");
+                        }
                         let rev = rows.get(&k).map_or(1, |(r, _)| r + 1);
                         rows.insert(k, (rev, b));
                     }

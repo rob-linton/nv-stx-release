@@ -85,7 +85,7 @@ fn cached(l: &ReadLeases, shape: &[u8], tok: u64, t0: Instant) -> Vec<u8> {
     let epoch = l.cache.lock().expect("lock").epoch;
     assert!(l.insert(
         e.clone(),
-        LeasedValues { ts: 42, map },
+        LeasedValues::new(42, map),
         rows,
         &fresh,
         t0,
@@ -187,6 +187,33 @@ fn b1_lease_keys_cover_only_leased_namespace_families() {
     let mut admin = head();
     admin[1] = DomainClass::Administrative.byte();
     assert!(lease_key(&admin).is_none());
+}
+
+/// The lease rows CP-019 writes are keys SEAM-03's registry accepts: every family it leases is one the ReadLease
+/// `0x1A` shape takes (`families::READ_LEASED`, the registry's independent copy), and the lease row of a real
+/// ObjectTags `0x15` key (leased since #1662) passes `validate_key` as a ReadLease row. DENY: an unleased family's key
+/// has no lease row.
+#[test]
+fn b1_every_leased_family_is_a_registry_read_leased_family() {
+    use nv_stx_metadata::families::{READ_LEASED, validate_key};
+    for f in LEASED {
+        assert!(
+            READ_LEASED.contains(&f),
+            "CP-019 leases {f:#04x}, which the registry refuses"
+        );
+    }
+    let mut tags = nv_stx_metadata::key::KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x15).unwrap();
+    tags.id(&[0x5A; 16])
+        .unwrap()
+        .esc(b"a\x00/b")
+        .id(&[0x6B; 16])
+        .unwrap();
+    let row = lease_key(&tags.finish().unwrap()).expect("ObjectTags is leased");
+    assert_eq!(validate_key(&row).unwrap().1.name, "ReadLease");
+    let mut order =
+        nv_stx_metadata::key::KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x19).unwrap();
+    order.id(&[0x5A; 16]).unwrap().esc(b"k").inv_u64(5);
+    assert!(lease_key(&order.finish().unwrap()).is_none());
 }
 
 /// A grouped key (D37 K1, ObjectGroup `0xE7`) of `family` for object `b"a\x00/b"` (an escaped byte inside), with
@@ -561,7 +588,7 @@ fn b1_a_populate_that_began_before_a_local_write_caches_nothing() {
     let fresh = vec![(lrow(), 4)];
     assert!(!a.insert(
         entry_key(&head(), b"s"),
-        LeasedValues { ts: 1, map },
+        LeasedValues::new(1, map),
         fresh.clone(),
         &fresh,
         Instant::now(),
@@ -807,4 +834,346 @@ fn b1_deny_a_peers_entry_over_a_compacted_row_is_never_served_after_the_revoke()
         mine.iter().any(|h| h.is(C, 3) && !h.revoked),
         "its own token stays live"
     );
+}
+
+/// R2b: the NsPolicy stripe 0 record of the tests' namespace at `generation`, as its key and stored value.
+fn stripe_at(generation: u64) -> (Vec<u8>, Vec<u8>) {
+    use nv_stx_metadata::authority::{NamespaceKey, PolicyStripeKey, StripeScope};
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    let s = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).expect("tenant"),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).expect("namespace"),
+    };
+    let k = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode_in(&s)
+    .expect("key");
+    let v = crate::record_value::encode_owned(
+        &s,
+        &k,
+        &PolicyStripe {
+            policy_generation: generation,
+        },
+    )
+    .expect("value");
+    (k, v)
+}
+
+/// R2b: an entry of `l` over the head (raw bytes) and the stripe at `generation` (a real record), held under this
+/// node's token `tok` on both rows, as a populate would insert it.
+fn cached_stripe(l: &ReadLeases, generation: u64, tok: u64) -> (Vec<u8>, Vec<u8>) {
+    let (k, v) = stripe_at(generation);
+    let e = entry_key(&head(), b"r2b");
+    let map = [(head(), Some(b"head-v1".to_vec())), (k.clone(), Some(v))]
+        .into_iter()
+        .collect();
+    let rows = vec![(lrow(), tok), (lease_key(&k).expect("leased"), tok)];
+    let current = l.tokens(&[rows[0].0.clone(), rows[1].0.clone()]);
+    let fresh: Vec<(Vec<u8>, u64)> = rows
+        .iter()
+        .filter(|(r, t)| current.get(r) != Some(t))
+        .cloned()
+        .collect();
+    let epoch = l.cache.lock().expect("lock").epoch;
+    assert!(l.insert(
+        e.clone(),
+        LeasedValues::new(42, map),
+        rows,
+        &fresh,
+        Instant::now(),
+        epoch
+    ));
+    (e, k)
+}
+
+/// R2b: what the next GET's typed read of `k` answers from `l`'s entry `e`: `None` when the entry is gone (that GET
+/// reads TiKV), else the stripe's generation and how many records the entry has decoded after it.
+fn next_get(l: &Arc<ReadLeases>, e: &[u8], k: &[u8]) -> Option<(u64, usize)> {
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    let values = l.lookup(e)?;
+    let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+        Arc::clone(&values),
+        Arc::clone(l),
+        e.to_vec(),
+    ));
+    let got = rt()
+        .block_on(snap.get_decoded::<PolicyStripe>(k.to_vec()))
+        .expect("held")
+        .expect("present");
+    Some((got.record.policy_generation, values.decoded_count()))
+}
+
+#[test]
+fn r2b_allow_an_unchanged_entry_decodes_each_record_once() {
+    // ALLOW: the first GET decodes the stripe (every §3.5 check), and the next GETs of the unchanged entry are answered
+    // from that decode, with no store read and no second decode
+    let a = Arc::new(ReadLeases::with_node(A, TTL));
+    let (e, k) = cached_stripe(&a, 7, 3);
+    assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+    assert_eq!(next_get(&a, &e, &k), Some((7, 1)), "the memo answers");
+    assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+    // the raw read of the same key still answers the stored bytes
+    let values = a.lookup(&e).expect("live");
+    let mut snap = Prefetch::new(TikvPolicySnapshot::leased(values, Arc::clone(&a), e));
+    assert_eq!(
+        rt().block_on(snap.get(k)).expect("held"),
+        Some(stripe_at(7).1)
+    );
+}
+
+#[test]
+fn r2b_deny_a_policy_change_overwrite_or_delete_is_seen_on_the_very_next_get() {
+    // DENY: after a cached GET whose decode is memoized, a write of any key the entry read (the stripe: a policy
+    // change; the head: an overwrite or a delete) leaves the next GET nothing from that entry, decode included
+    for written in [stripe_at(7).0, head()] {
+        // by this process: evicted before its commit returns
+        let a = Arc::new(ReadLeases::with_node(A, TTL));
+        let (e, k) = cached_stripe(&a, 7, 3);
+        assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+        a.evict_written(std::slice::from_ref(&written));
+        assert_eq!(next_get(&a, &e, &k), None, "the next GET reads TiKV");
+        // a repopulate after the write holds the new record, decoded afresh, never the old decode
+        let (e, k) = cached_stripe(&a, 8, 4);
+        assert_eq!(next_get(&a, &e, &k), Some((8, 1)));
+        // by another process: once its commit returned (after its wait), the entry and its decodes are gone
+        let a = Arc::new(ReadLeases::with_node(A, TTL));
+        let (e, k) = cached_stripe(&a, 7, 5);
+        assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+        let row = lease_key(&written).expect("leased");
+        let rr = revoke_row(
+            &row,
+            Some(&encode_row(&row, &[live(A, 5)]).expect("row")),
+            Some(B),
+        );
+        assert!(rr.wait, "the writer saw A's token and waits out its lease");
+        rt().block_on(settle(
+            Revoke {
+                written: vec![written.clone()],
+                wait: true,
+                waited: Vec::new(),
+            },
+            None,
+            WAIT,
+        ));
+        assert_eq!(next_get(&a, &e, &k), None, "never served past the write");
+    }
+}
+
+#[test]
+fn r2b_deny_a_refused_decode_is_never_memoized_and_a_decode_is_per_type() {
+    use nv_stx_metadata::records::policy_state::BucketRecord;
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    // DENY: bytes that fail §3.5 are refused on every GET (never cached as a success), and a record decoded as one type
+    // is never answered for another
+    let a = Arc::new(ReadLeases::with_node(A, TTL));
+    let (k, mut v) = stripe_at(7);
+    let last = v.len() - 1;
+    v[last] ^= 0x01;
+    let e = entry_key(&head(), b"bad");
+    let map = [(k.clone(), Some(v))].into_iter().collect();
+    let rows = vec![(lease_key(&k).expect("leased"), 2)];
+    let epoch = a.cache.lock().expect("lock").epoch;
+    assert!(a.insert(
+        e.clone(),
+        LeasedValues::new(1, map),
+        rows.clone(),
+        &rows,
+        Instant::now(),
+        epoch
+    ));
+    let values = a.lookup(&e).expect("live");
+    for _ in 0..2 {
+        let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+            Arc::clone(&values),
+            Arc::clone(&a),
+            e.clone(),
+        ));
+        let got = rt().block_on(snap.get_decoded::<PolicyStripe>(k.clone()));
+        assert_eq!(
+            got.expect_err("CRC").code(),
+            nv_stx_errors::md::MD_VALUE_MALFORMED
+        );
+    }
+    assert_eq!(values.decoded_count(), 0);
+    // per type: the stripe decoded as a stripe is never served as a bucket record
+    let b = Arc::new(ReadLeases::with_node(A, TTL));
+    let (e, k) = cached_stripe(&b, 7, 3);
+    assert_eq!(next_get(&b, &e, &k), Some((7, 1)));
+    let values = b.lookup(&e).expect("live");
+    let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+        Arc::clone(&values),
+        Arc::clone(&b),
+        e,
+    ));
+    assert!(
+        rt().block_on(snap.get_decoded::<BucketRecord>(k)).is_err(),
+        "the family check runs for the asked type"
+    );
+    assert_eq!(values.decoded_count(), 1);
+}
+
+/// S4.6: the ObjectTags `0x15` row of generation `[g; 16]` of the object `bucket/object`, built by the product's typed
+/// builder under the namespace of [`key`] (so the bytes are exactly those a GET reads and a tag write writes).
+fn tags_key(g: u8) -> Vec<u8> {
+    use nv_stx_metadata::authority::{NamespaceKey, ObjectTagsKey};
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{BucketId, InternalGenerationId, NamespaceId, TenantId};
+    use nv_stx_types::name::ObjectKey;
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).expect("id"),
+        namespace: NamespaceId::from_bytes([0x22; 16]).expect("id"),
+    };
+    let k = ObjectTagsKey {
+        bucket: BucketId::from_bytes([0x42; 16]).expect("id"),
+        key: ObjectKey::from_wire_bytes(b"bucket/object").expect("key"),
+        generation: InternalGenerationId::from_bytes([g; 16]).expect("id"),
+    }
+    .encode_in(&scope)
+    .expect("encodes");
+    assert_eq!(
+        &k[..NS_HEADER],
+        &head()[..NS_HEADER],
+        "same namespace header"
+    );
+    k
+}
+
+/// An entry of `l` over `reads` (each key's lease row held under this node's token `tok`), as a populate that wrote
+/// them would insert it.
+fn cached_over(
+    l: &ReadLeases,
+    shape: &[u8],
+    tok: u64,
+    reads: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Vec<u8> {
+    let e = entry_key(&head(), shape);
+    let mut rows: Vec<(Vec<u8>, u64)> = Vec::new();
+    for (k, _) in reads {
+        let r = lease_key(k).expect("every read is leasable");
+        if !rows.iter().any(|(x, _)| *x == r) {
+            rows.push((r, tok));
+        }
+    }
+    let keys: Vec<Vec<u8>> = rows.iter().map(|(r, _)| r.clone()).collect();
+    let current = l.tokens(&keys);
+    let fresh: Vec<(Vec<u8>, u64)> = rows
+        .iter()
+        .filter(|(r, t)| current.get(r) != Some(t))
+        .cloned()
+        .collect();
+    let epoch = l.cache.lock().expect("lock").epoch;
+    let map = reads.iter().cloned().collect();
+    assert!(l.insert(
+        e.clone(),
+        LeasedValues::new(42, map),
+        rows,
+        &fresh,
+        Instant::now(),
+        epoch
+    ));
+    e
+}
+
+fn stat(l: &ReadLeases, s: Stat) -> u64 {
+    l.stats.n[s as usize].load(Ordering::Relaxed)
+}
+
+/// S4.6 (the 9 Nov 2026 64 KiB GET regression): every held GET reads its version's tag row, present or absent. Before
+/// `0x15` was leased, `want` refused every GET's read log as unleasable, so no GET was ever answered from a lease.
+/// ALLOW: a tagged and an untagged GET are both queued for a populate, and a live entry answers the tag row (a set, or
+/// the held absence) with no store read, counted as a hit.
+#[test]
+fn s46_allow_a_get_that_reads_the_tag_row_is_leasable_and_hits() {
+    let a = Arc::new(ReadLeases::with_node(A, TTL));
+    let tagged = tags_key(7);
+    let untagged = tags_key(8);
+    let base = |t: &Vec<u8>, v: Option<&[u8]>| {
+        vec![
+            (head(), Some(b"head-v1".to_vec())),
+            (stripe0(), Some(b"gen-7".to_vec())),
+            (t.clone(), v.map(<[u8]>::to_vec)),
+        ]
+    };
+    let set: Option<&[u8]> = Some(b"tags-v1");
+    a.want(b"tagged".to_vec(), base(&tagged, set), served());
+    a.want(b"untagged".to_vec(), base(&untagged, None), served());
+    let queued: Vec<Vec<u8>> = a.take_pending().into_iter().map(|p| p.entry).collect();
+    assert_eq!(queued, vec![b"tagged".to_vec(), b"untagged".to_vec()]);
+    assert_eq!(stat(&a, Stat::Want), 2);
+    assert_eq!(stat(&a, Stat::WantUnleasable), 0, "a tag row is leasable");
+
+    let e = cached_over(&a, b"t", 8, &base(&tagged, set));
+    let u = cached_over(&a, b"u", 8, &base(&untagged, None));
+    for (entry, key, want) in [(e, tagged, Some(b"tags-v1".to_vec())), (u, untagged, None)] {
+        let values = a.lookup(&entry).expect("a live entry");
+        let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+            values,
+            Arc::clone(&a),
+            entry.clone(),
+        ));
+        let got = rt().block_on(snap.get(key)).expect("held, never a gap");
+        assert_eq!(got, want);
+        assert!(a.lookup(&entry).is_some(), "no gap evicted it");
+    }
+    assert_eq!(stat(&a, Stat::Hit), 4);
+}
+
+/// S4.6: tags can feed authorization, so a lease must never answer a tag set a tag write has replaced (fail closed).
+/// A tag write's key is leased, so the commit gives it a lease row to revoke (`lease_rows`) and lists it in
+/// `revoke.written`. DENY: after PutObjectTagging or DeleteObjectTagging by this process, the entries that read the
+/// row are gone at once, whether they held a set or the absence; after one by another process, the entry is not served
+/// once the writer's wait returns, and a renewal that finds its token revoked evicts it.
+#[test]
+fn s46_deny_a_tag_write_is_never_answered_from_a_lease() {
+    let t = tags_key(7);
+    let row = lease_key(&t).expect("a tag write revokes the row's lease");
+    let reads = |v: Option<&[u8]>| {
+        vec![
+            (head(), Some(b"head-v1".to_vec())),
+            (stripe0(), Some(b"gen-7".to_vec())),
+            (t.clone(), v.map(<[u8]>::to_vec)),
+        ]
+    };
+    // this process: PutObjectTagging over a set, PutObjectTagging over no set, DeleteObjectTagging
+    for (held, what) in [
+        (Some(&b"tags-v1"[..]), "a replaced set"),
+        (None, "a set put where none was"),
+        (Some(&b"tags-v1"[..]), "a deleted set"),
+    ] {
+        let a = ReadLeases::with_node(A, TTL);
+        let e = cached_over(&a, b"s", 5, &reads(held));
+        assert!(a.lookup(&e).is_some(), "served while held");
+        a.evict_written(std::slice::from_ref(&t));
+        assert!(
+            a.lookup(&e).is_none(),
+            "{what} is never served from the lease"
+        );
+    }
+    // another process: the writer revokes this node's holder and waits it out
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached_over(&a, b"s", 6, &reads(Some(&b"tags-v1"[..])));
+    let rr = revoke_row(
+        &row,
+        Some(&encode_row(&row, &[live(A, 6)]).expect("encodes")),
+        Some(B),
+    );
+    assert!(rr.wait, "B's tag write read A under its lock: B waits");
+    let after = rr.value.expect("A kept, revoked");
+    assert!(!holds(&row, Some(&after), A, 6), "no renewal accepts it");
+    rt().block_on(settle(
+        Revoke {
+            written: vec![t.clone()],
+            wait: true,
+            waited: Vec::new(),
+        },
+        None,
+        WAIT,
+    ));
+    assert!(a.lookup(&e).is_none(), "a foreign tag write returned");
+    let a2 = ReadLeases::with_node(A, TTL);
+    let e2 = cached_over(&a2, b"s", 9, &reads(None));
+    a2.renewed(std::slice::from_ref(&e2), &[(row, 9)], Instant::now());
+    assert!(a2.lookup(&e2).is_none(), "a revoked tag-row token evicts");
 }
