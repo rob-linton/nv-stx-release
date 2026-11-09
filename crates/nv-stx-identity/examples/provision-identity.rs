@@ -10,8 +10,11 @@
 //!   --pki <new dir> --trust-domain <prod|dev-…> --cluster-id <32 hex> --now-ms "$(date +%s%3N)"
 //! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
-//!   [--key-name service] [--ttl-s 86400]
+//!   [--key-name <storage-service|service>] [--ttl-s 86400]
 //! ```
+//!
+//! - The default `--key-name` is the name the role's service loads: `storage-service` for storage (nv-stx-storage's
+//!   acceptor `KEY_NAME`) and `service` for lb (nv-stx-lb's `SERVICE_KEY_NAME`), so a default issue is loadable as is.
 //!
 //! - `init` writes `root.p8`, `root.der`, `svc-ca.p8`, `svc-ca.der`, `member.p8` and `member.der`. It also writes
 //!   `trust-bundle.cbor` (generation 1, the `svc` plane, the member with `admission-sign` and `feed-sign`) and
@@ -188,6 +191,14 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// The key name `role`'s service loads from its key store (storage: `storage-service`; lb: `service`).
+fn default_key_name(role: ServiceRole) -> &'static str {
+    match role {
+        ServiceRole::Storage => "storage-service",
+        _ => "service",
+    }
+}
+
 fn issue(f: &[(String, String)]) -> Result<(), String> {
     let pki = PathBuf::from(get(f, "--pki")?);
     let role = match get(f, "--role")? {
@@ -202,7 +213,9 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
     let now_ms: u64 = get(f, "--now-ms")?
         .parse()
         .map_err(|_| "--now-ms: a number")?;
-    let key_name = get(f, "--key-name").unwrap_or("service").to_owned();
+    let key_name = get(f, "--key-name")
+        .unwrap_or_else(|_| default_key_name(role))
+        .to_owned();
     let ttl_s: u64 = match get(f, "--ttl-s") {
         Ok(v) => v.parse().map_err(|_| "--ttl-s: a number")?,
         Err(_) => 86_400,
@@ -413,12 +426,29 @@ mod tests {
             trust_bundle: dir.join("out-storage/trust-bundle.cbor"),
             service_cert_chain: dir.join("out-storage/chain.pem"),
             key_store: dir.join("keys-storage"),
-            key_name: "service".to_owned(),
+            // the name nv-stx-storage loads (its acceptor's KEY_NAME), the tool's default for storage
+            key_name: "storage-service".to_owned(),
             admission_result: dir.join("out-storage/admission.cbor"),
             min_bundle_generation: 1,
         };
         load(&src, ServiceRole::Storage, 1_800_000_000_000).unwrap();
         assert!(load(&src, ServiceRole::Lb, 1_800_000_000_000).is_err());
+        // DENY: the store holds no `service` key for storage, so the old shared default would not load
+        let old = ServiceIdentitySource {
+            key_name: "service".to_owned(),
+            ..src.clone()
+        };
+        assert!(load(&old, ServiceRole::Storage, 1_800_000_000_000).is_err());
+        // ALLOW: lb's default stays `service`, the name nv-stx-lb loads
+        let lb = ServiceIdentitySource {
+            trust_bundle: dir.join("out-lb/trust-bundle.cbor"),
+            service_cert_chain: dir.join("out-lb/chain.pem"),
+            key_store: dir.join("keys-lb"),
+            key_name: "service".to_owned(),
+            admission_result: dir.join("out-lb/admission.cbor"),
+            ..src
+        };
+        load(&lb, ServiceRole::Lb, 1_800_000_000_000).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
