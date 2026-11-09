@@ -1520,6 +1520,30 @@ impl Record for crate::records::destination_grant::DestinationGrant {
         )?;
         Ok(bodies::decode_body(body)?)
     }
+    fn self_key(&self) -> Result<Option<DestinationGrantKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the grant it is stored under, so a revoke by grant ID finds the row a
+        // publish reads (fail closed: a row whose body names another grant is refused, never covered)
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::destination_grant::DestinationGrant {
+    fn own_key(&self) -> Result<DestinationGrantKey, MdError> {
+        let id: [u8; 16] = self
+            .grant_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("grant_id is not 16 bytes"))?;
+        Ok(DestinationGrantKey {
+            grant: nv_stx_types::id::DestinationGrantId::from_bytes(id).map_err(|_| {
+                MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
+            })?,
+        })
+    }
 }
 
 /// The job family tags (§3.4.4; SEAM-16 §3.18; WP-D2-04 task 2).

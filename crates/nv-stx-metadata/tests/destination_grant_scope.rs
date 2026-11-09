@@ -95,4 +95,12 @@ fn a_destination_grant_is_read_only_under_its_owners_scope() {
     let (kh_b, _) = read_header(&at_b).unwrap();
     let e = decode_value(&kh_b, &value(&at_a, &a), &[]).unwrap_err();
     assert_eq!(e.code(), "MD_OWNERSHIP_MISMATCH");
+    // DENY, a body naming another grant: the store compares the body's own key with the row's key (INV-MD-38), so a
+    // row a revoke by grant ID would miss is refused, never covered; ALLOW: the body names its own key
+    assert_eq!(grant().self_key_in(&a).unwrap(), Some(at_a.clone()));
+    let mut other = grant();
+    other.grant_id = vec![0xD9; 16];
+    assert_ne!(other.self_key_in(&a).unwrap(), Some(at_a));
+    other.grant_id = vec![0xD9; 15];
+    assert!(other.self_key_in(&a).is_err());
 }
