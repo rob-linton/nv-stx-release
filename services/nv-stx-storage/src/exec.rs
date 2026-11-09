@@ -613,6 +613,10 @@ pub(crate) enum AdmittedTarget {
         /// The generation the DELETE removes while it is still current.
         generation: InternalGenerationId,
     },
+    /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, under an
+    /// unresolved `ObjectDelete` token. It withdraws the key's given-up one-sync records and nothing else: it never
+    /// reads, removes or replaces a head (SEAM-14 INV-AUZ-68).
+    Withdraw,
     /// PILOT multipart: an UploadPart, streamed like a PUT. `generation` is `PartTarget.generation`, the lb-minted one
     /// the token was checked against; the part's marker names it, and no version is published under it.
     Part {
@@ -1098,7 +1102,10 @@ pub(crate) fn admit(
     // SEAM-08 INV-RPC-37: for a PUT this is `PutTarget.generation`, which validate_target refused when absent, short
     // or all zeros. B3: a Read target with no generation reads the current version, which this worker resolves once
     // in its own snapshot (validate_target admits the empty generation only on a Read)
-    let unresolved = kind == TargetKind::Read && generation_wire.is_empty();
+    // S6.23 D2-3: a DELETE with no generation is the blind DELETE of a key the lb resolved as absent or as a delete
+    // marker; step 5 then admits only an unresolved ObjectDelete token, and the target is withdraw-only (below)
+    let unresolved =
+        matches!(kind, TargetKind::Read | TargetKind::Delete) && generation_wire.is_empty();
     let named = if unresolved {
         BoundGeneration::UnresolvedCurrent
     } else {
@@ -1267,6 +1274,10 @@ pub(crate) fn admit(
     // B3: a Read keeps its bound generation, unresolved or not; every other target names one
     let target = if kind == TargetKind::Read {
         AdmittedTarget::Read { generation: named }
+    } else if delete && named == BoundGeneration::UnresolvedCurrent {
+        // SEAM-14 INV-AUZ-68: (S6.23 D2-3, the owner's condition 2) the unresolved ObjectDelete reaches only the
+        // withdrawal of the key's given-up records, never a head; the enforcement point is this target, not the lb
+        AdmittedTarget::Withdraw
     } else {
         let BoundGeneration::Resolved(generation) = named else {
             return Err(structure());

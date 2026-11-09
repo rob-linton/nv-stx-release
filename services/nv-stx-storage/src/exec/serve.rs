@@ -38,7 +38,9 @@ use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
-use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
+use nv_stx_object_io::pipeline::delete::{
+    DeleteRequest, WithdrawRequest, delete_current, withdraw_given_up_only,
+};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
@@ -2930,6 +2932,69 @@ impl SessionExec {
         }
     }
 
+    /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, admitted under an
+    /// unresolved `ObjectDelete` token. It withdraws the key's given-up one-sync records (object-io's
+    /// `withdraw_given_up_only`: no head, version or versioning read, so it never removes a version and works on any
+    /// bucket) and nothing else. Whether there was anything to withdraw or not, a success answers `IO_NOT_FOUND`, which
+    /// the lb renders as the 204 of a key with no current version, so the answer says nothing about given-up state. A
+    /// failed withdrawal is an error (the client retries), never a 204: the given-up record could still be published.
+    fn withdraw_only(&mut self, a: &Admitted, t: &px::DeleteTarget) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let gone = NvStxError::builder(io::IO_NOT_FOUND).build();
+        #[cfg(feature = "bed-config-source")]
+        let withdraw = self.host.given_up.of(bucket, &key);
+        #[cfg(not(feature = "bed-config-source"))]
+        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        // nothing given up: no transaction at all
+        if withdraw.is_empty() {
+            return failure(engine_status(&gone), &gone);
+        }
+        let req = WithdrawRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            withdraw: &withdraw,
+        };
+        let meta = self.host.meta.authority();
+        let done = self.host.rt.block_on(async {
+            match withdraw_given_up_only(meta, &req).await {
+                // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
+                // its marker read skips what landed, and a late landing writes the same Abandoned bytes
+                Err(e) if e.effect() == Effect::Unknown => {
+                    tracing::info!("exec: blind DELETE withdrawal undetermined; settling by re-reading its markers");
+                    withdraw_given_up_only(meta, &req).await
+                }
+                done => done,
+            }
+        });
+        match done {
+            Ok(w) => {
+                for c in &w.withdrawn {
+                    tracing::warn!(
+                        commit_id = %c,
+                        "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
+                    );
+                }
+                // every listed commit is settled now (withdrawn here or before), so none is offered again
+                #[cfg(feature = "bed-config-source")]
+                self.host.given_up.withdrawn(bucket, &key, &withdraw);
+                failure(engine_status(&gone), &gone)
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: blind DELETE withdrawal refused");
+                failure(status, &e)
+            }
+        }
+    }
+
     /// S4.6 tagging slice 2: the unary PutObjectTagging or DeleteObjectTagging. object-io's `write_tags` replaces or
     /// removes the tag set of `generation` in one transaction, only while the head still names it, under a fresh
     /// storage-minted `CommitId`; it is answered `Committed` as a DELETE is (no etag, no version ID). Refusals: another
@@ -3588,6 +3653,10 @@ impl SessionExec {
             }
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
+            }
+            // S6.23 D2-3: the blind DELETE reaches only the withdrawal, never `delete` (the head-removing path)
+            (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Withdraw) => {
+                self.withdraw_only(&admitted, t)
             }
             (
                 Some(px::target_identity::Kind::Metadata(t)),

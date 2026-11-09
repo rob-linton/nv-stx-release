@@ -221,7 +221,7 @@ pub async fn delete_current<Md: MetadataAuthority>(
     let mut retries = 0u32;
     let started = std::time::Instant::now();
     loop {
-        let mut txn = begin(md, &scope, req).await?;
+        let mut txn = begin(md, &scope, req.ctx).await?;
         let mut stage = "begin";
         let attempted = match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
             // S6.23 slice D2-1: the given-up PUTs of this key are withdrawn with the DELETE, all or nothing
@@ -269,31 +269,161 @@ async fn withdraw_given_up<T: GuardedTxn>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
 ) -> Result<(), NvStxError> {
-    for &(commit, generation) in req.withdraw {
+    for (_, m) in still_absent(txn, req.bucket, req.key, req.withdraw).await? {
+        txn.withdraw(m)?;
+    }
+    Ok(())
+}
+
+/// The commit and withdrawal marker of each entry of `list` whose marker is still absent, in order; a settled commit
+/// (its marker exists) is skipped.
+async fn still_absent<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    key: &ObjectKey,
+    list: &[(CommitId, InternalGenerationId)],
+) -> Result<Vec<(CommitId, MarkerPut)>, NvStxError> {
+    let mut out = Vec::new();
+    for &(commit, generation) in list {
         let at = PublicationMarkerKey::Object {
-            bucket: req.bucket,
-            key: req.key.clone(),
+            bucket,
+            key: key.clone(),
             commit,
         };
         if txn.get::<PublicationMarker>(&at).await?.is_some() {
             continue;
         }
-        txn.withdraw(MarkerPut::withdrawal_of(
-            req.bucket,
-            req.key.clone(),
+        out.push((
             commit,
-            generation,
-        ))?;
+            MarkerPut::withdrawal_of(bucket, key.clone(), commit, generation),
+        ));
     }
-    Ok(())
+    Ok(out)
+}
+
+/// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker. It withdraws the
+/// key's given-up records and nothing else.
+#[derive(Clone, Copy, Debug)]
+pub struct WithdrawRequest<'a> {
+    /// The kernel-minted context of the DELETE (its scope and bucket).
+    pub ctx: &'a RequestContext,
+    /// The bucket the DELETE names; must be the context's.
+    pub bucket: BucketId,
+    /// The key.
+    pub key: &'a ObjectKey,
+    /// The key's answered PUTs whose publication was given up, as `(CommitId, generation)`; not empty.
+    pub withdraw: &'a [(CommitId, InternalGenerationId)],
+}
+
+/// What [`withdraw_given_up_only`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// The commits whose `Abandoned` marker this call wrote (empty when every listed commit was settled already).
+    pub withdrawn: Vec<CommitId>,
+}
+
+/// The most given-up commits one withdraw-only transaction carries. Each costs at most two mutations (its `Abandoned`
+/// marker, and with #1775 its outbox row), so a batch stays far below SEAM-03's 256-mutation bound (`MAX_MUTATIONS`)
+/// however many records a key has (nv-stx3's #1775 review MED; the XO's order of 10 November 2026).
+pub const WITHDRAW_BATCH: usize = 64;
+
+/// S6.23 D2-3 (shape A): withdraws `req.withdraw`'s still-absent commits in transactions of at most
+/// [`WITHDRAW_BATCH`] commits that read and write nothing else: no head, version, bucket or versioning read, so it
+/// never removes or replaces a version and works on any bucket. In each batch, the first still-absent commit's
+/// `Abandoned` marker is the transaction's own marker (a CP-019 write commit needs one, SEAM-03 INV-MD-60); the rest
+/// are queued with [`GuardedTxn::withdraw`], all expected absent, so a batch lands whole or not at all. Settled commits
+/// are skipped; a batch whose commits are all settled writes nothing. A failed batch ends the call with its error; the
+/// batches before it stay withdrawn (each withdrawal stands alone), and a retry skips them.
+///
+/// An undetermined commit is passed through as the store reports it; the caller settles it by calling again, whose
+/// marker read skips what landed (the markers' bytes are the same, so a late landing and the re-run agree).
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket.
+/// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
+/// - Any other store error, unchanged.
+pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
+    md: &Md,
+    req: &WithdrawRequest<'_>,
+) -> Result<Withdrawn, NvStxError> {
+    // SEAM-05 INV-IO-14: the withdrawal never leaves the context's bucket, so never its namespace
+    match req.ctx.bucket() {
+        Some(b) if b.bucket == req.bucket => {}
+        _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    let mut withdrawn = Vec::new();
+    for batch in req.withdraw.chunks(WITHDRAW_BATCH) {
+        withdrawn.extend(withdraw_batch(md, &scope, req, batch).await?);
+    }
+    Ok(Withdrawn { withdrawn })
+}
+
+/// One [`withdraw_given_up_only`] transaction over `batch`: the commits it withdrew.
+async fn withdraw_batch<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &WithdrawRequest<'_>,
+    batch: &[(CommitId, InternalGenerationId)],
+) -> Result<Vec<CommitId>, NvStxError> {
+    let mut retries = 0u32;
+    loop {
+        let mut txn = begin(md, scope, req.ctx).await?;
+        let pending = match still_absent(&mut txn, req.bucket, req.key, batch).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                if e.code() != md::MD_CONFLICT {
+                    return Err(e);
+                }
+                if retries >= PUBLISH_CONFLICT_RETRIES {
+                    return Err(refuse(io::IO_PUBLISH_CONFLICT));
+                }
+                retries += 1;
+                continue;
+            }
+        };
+        let mut rest = pending.into_iter();
+        let Some((first, own)) = rest.next() else {
+            let _ = txn.rollback().await;
+            return Ok(Vec::new());
+        };
+        let mut withdrawn = vec![first];
+        let mut queued = Ok(());
+        for (c, m) in rest {
+            withdrawn.push(c);
+            if let Err(e) = txn.withdraw(m) {
+                queued = Err(e);
+                break;
+            }
+        }
+        if let Err(e) = queued {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+        match txn.commit(Some(own)).await {
+            Ok(CommitOutcome::Committed { .. }) => return Ok(withdrawn),
+            Err(e) if e.code() == md::MD_CONFLICT => {}
+            Err(e) => return Err(e),
+        }
+        if retries >= PUBLISH_CONFLICT_RETRIES {
+            tracing::warn!(
+                attempts = retries + 1,
+                "withdraw-only DELETE still conflicting after its retries"
+            );
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
+        retries += 1;
+    }
 }
 
 async fn begin<'m, Md: MetadataAuthority>(
     md: &'m Md,
     scope: &MetadataScope,
-    req: &DeleteRequest<'_>,
+    ctx: &RequestContext,
 ) -> Result<Md::Txn<'m>, NvStxError> {
-    md.begin(scope, TxnOptions::publication(req.ctx.deadline()))
+    md.begin(scope, TxnOptions::publication(ctx.deadline()))
         .await
 }
 
