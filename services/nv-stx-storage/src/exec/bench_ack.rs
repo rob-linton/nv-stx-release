@@ -316,6 +316,11 @@ impl BenchAck {
         let _ = self.window.set(w);
     }
 
+    /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).
+    pub(crate) fn two_sync_everywhere(&self) -> bool {
+        self.process_two_sync.load(Ordering::Acquire)
+    }
+
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync from now on (no early place), with one WARN
     /// naming `why`; the start is never refused for it.
     pub(crate) fn two_sync_process(&self, why: &str) {

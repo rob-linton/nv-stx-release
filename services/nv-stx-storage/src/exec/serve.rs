@@ -630,9 +630,9 @@ impl ExecHost {
         let windows = Arc::new(NodeWindows::new(node, port));
         windows.ready();
         bench.set_window(Arc::clone(&windows));
-        windows.settle(&self.source.source().namespaces(), &**bench);
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
-        if spawn_ticks(windows, pending).is_err() {
+        // the settle runs on the window's own thread: this caller may be inside the runtime (pilot review HIGH-1)
+        if spawn_ticks(windows, pending, self.source.source().namespaces()).is_err() {
             tracing::error!(
                 "q90: this node's window rows have no rewrite thread; their buckets keep waiting on other nodes"
             );
@@ -922,6 +922,7 @@ impl DataSink for ExecHost {
             // their own thread
             if let Some(b) = self.bench.as_ref()
                 && b.object_meta()
+                && !b.two_sync_everywhere()
                 && self.source.source().holder_count() > 1
             {
                 self.start_window(b);

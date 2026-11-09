@@ -39,6 +39,9 @@ struct Inner {
     /// "tso" and "write" in call order.
     log: Vec<&'static str>,
     fail_write: bool,
+    fail_read: bool,
+    /// The next write commits, then answers a failure (an ambiguous commit).
+    land_then_fail: bool,
 }
 
 /// The rows in a map, with TiKV's revision rule; TSOs count up by 10 from 100.
@@ -78,6 +81,9 @@ impl WindowPort for MapPort {
         n: &NamespaceScope,
         _node: NodeId,
     ) -> Result<Option<(NodeWindow, u64)>, NvStxError> {
+        if self.0.lock().unwrap().fail_read {
+            return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
+        }
         Ok(self.row(n))
     }
     fn write(
@@ -99,6 +105,10 @@ impl WindowPort for MapPort {
         let revision = current.unwrap_or(0) + 1;
         i.rows.insert(*n, (row.clone(), revision));
         i.log.push("write");
+        if std::mem::take(&mut i.land_then_fail) {
+            // a commit whose answer was lost (a timeout after it landed)
+            return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
+        }
         Ok(revision)
     }
 }
@@ -338,4 +348,54 @@ fn q90_a_places_floor_is_the_newest_tso_seen_before_it() {
         ack.pending_in(&BTreeSet::from([bucket(4)])),
         (BTreeSet::new(), None)
     );
+}
+
+/// Review HIGH-2: a drop rewrite that landed but answered a failure (ambiguous) is never trusted from memory: the next
+/// write of the bucket re-reads the stored row and lists it again before its stamp (DENY: acked while unlisted).
+#[test]
+fn q90_an_ambiguous_drop_is_reread_and_the_bucket_listed_again() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 50);
+    places.take(bucket(2), 70);
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    assert!(w.ensure_listed(&ns(1), bucket(2), &places));
+    places.finish(bucket(1), 50);
+    w.finished();
+    port.0.lock().unwrap().land_then_fail = true;
+    w.tick(&places, Instant::now() + ROW_PERIOD);
+    // the drop landed: the stored row no longer lists bucket 1
+    assert_eq!(listed(&port.row(&ns(1)).unwrap().0), vec![2]);
+    // a new write of bucket 1 must list it again, never take the stale memory copy
+    places.take(bucket(1), 80);
+    let before = port.writes();
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    assert_eq!(port.writes(), before + 1);
+    assert_eq!(listed(&port.row(&ns(1)).unwrap().0), vec![1, 2]);
+}
+
+/// Review MED-1: a start settle whose read failed is retried by the ticks until the crashed process's row is rewritten.
+#[test]
+fn q90_a_failed_settle_is_retried_by_the_ticks() {
+    let stale = NodeWindow {
+        node: node().as_bytes().to_vec(),
+        s: 60,
+        mark: 40,
+        buckets: vec![vec![7; 16]],
+        epoch: 3,
+    };
+    let port = std::sync::Arc::new(MapPort::with(|i| {
+        i.rows.insert(ns(1), (stale.clone(), 9));
+        i.fail_read = true;
+    }));
+    let w = windows(&port);
+    let places = Places::default();
+    w.settle(&[ns(1)], &places);
+    assert_eq!(port.row(&ns(1)).unwrap().0, stale);
+    port.0.lock().unwrap().fail_read = false;
+    w.tick(&places, Instant::now());
+    let (row, revision) = port.row(&ns(1)).unwrap();
+    assert!(row.buckets.is_empty());
+    assert_eq!((revision, row.epoch), (10, 4));
 }

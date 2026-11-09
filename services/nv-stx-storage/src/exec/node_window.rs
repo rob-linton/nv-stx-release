@@ -94,8 +94,12 @@ struct Row {
     loaded: bool,
     revision: Option<u64>,
     epoch: u64,
-    /// The buckets of the committed row.
+    /// The buckets of the stored row as last read or committed; trusted only while `loaded` (pilot review HIGH-2: after
+    /// a failed or ambiguous write the stored row is re-read, never assumed).
     listed: BTreeSet<BucketId>,
+    /// Buckets this process had listed that the re-read row no longer holds (an ambiguous drop that landed, or another
+    /// claimant's write): every one still holding pending places is written back by the next write.
+    owed: BTreeSet<BucketId>,
     written: Option<Instant>,
 }
 
@@ -162,11 +166,12 @@ impl NodeWindows {
         let listed = self.ready.load(Ordering::Acquire) && {
             let mut rows = self.lock();
             let row = rows.entry(*ns).or_default();
-            if row.listed.contains(&bucket) {
+            // the fast path trusts only a listing read or committed by this process (review HIGH-2)
+            if row.loaded && row.listed.contains(&bucket) {
                 true
             } else if self.load(ns, row).is_err() || row.listed.len() >= MAX_WINDOW_BUCKETS {
                 false
-            } else if row.listed.contains(&bucket) {
+            } else if row.listed.contains(&bucket) && row.owed.is_empty() {
                 true
             } else {
                 let mut buckets = row.listed.clone();
@@ -199,7 +204,12 @@ impl NodeWindows {
         let mut rows = self.lock();
         let mut retry = false;
         for (ns, row) in rows.iter_mut() {
-            if row.listed.is_empty() {
+            // a row whose last read or write failed is re-read first (review HIGH-2, MED-1)
+            if self.load(ns, row).is_err() {
+                retry = true;
+                continue;
+            }
+            if row.listed.is_empty() && row.owed.is_empty() {
                 continue;
             }
             let since = row
@@ -222,13 +232,17 @@ impl NodeWindows {
     }
 
     /// At the start, after the crash replay: loads this node's row of every namespace in `namespaces` and rewrites one
-    /// that still lists buckets without the drained ones (all of them, before any new write). A failure leaves the row
-    /// for the next tick.
+    /// that still lists buckets without the drained ones. A failed read or write leaves the row in the map, unloaded, so
+    /// every tick re-reads and rewrites it until it succeeds.
     pub(crate) fn settle(&self, namespaces: &[NamespaceScope], pending: &dyn PendingPlaces) {
         let mut rows = self.lock();
         for ns in namespaces {
             let row = rows.entry(*ns).or_default();
-            if self.load(ns, row).is_err() || row.listed.is_empty() {
+            if self.load(ns, row).is_err() {
+                self.dirty.store(true, Ordering::Release);
+                continue;
+            }
+            if row.listed.is_empty() {
                 continue;
             }
             let all = row.listed.clone();
@@ -236,8 +250,13 @@ impl NodeWindows {
         }
     }
 
-    /// Reads the stored row once per process: its revision, its listing (kept, fail closed, until a rewrite drops what
-    /// drained) and the next epoch.
+    /// Reads the stored row when this process does not trust its copy (first use, or after a failed or ambiguous
+    /// write): its revision, its listing exactly as stored (kept, fail closed, until a rewrite drops what drained), the
+    /// next epoch (never below this process's), and as owed every bucket this process had listed that the stored row
+    /// lacks.
+    ///
+    /// # Errors
+    /// The store's; a stored bucket that is not a BucketId refuses the row (never skipped, review LOW-3).
     fn load(&self, ns: &NamespaceScope, row: &mut Row) -> Result<(), NvStxError> {
         if row.loaded {
             return Ok(());
@@ -245,24 +264,27 @@ impl NodeWindows {
         let stored = self.port.read(ns, self.node).inspect_err(|e| {
             tracing::warn!(code = %e.code(), "q90: this node's window row could not be read");
         })?;
-        match stored {
+        let mut listed = BTreeSet::new();
+        let (revision, epoch) = match stored {
             Some((w, revision)) => {
-                row.revision = Some(revision);
-                row.epoch = w.epoch.saturating_add(1);
                 for b in &w.buckets {
-                    if let Some(b) = <[u8; 16]>::try_from(b.as_slice())
+                    let b = <[u8; 16]>::try_from(b.as_slice())
                         .ok()
                         .and_then(|b| BucketId::from_bytes(b).ok())
-                    {
-                        row.listed.insert(b);
-                    }
+                        .ok_or_else(|| {
+                            NvStxError::builder(nv_stx_errors::md::MD_VALUE_MALFORMED).build()
+                        })?;
+                    listed.insert(b);
                 }
+                (Some(revision), w.epoch.saturating_add(1))
             }
-            None => {
-                row.revision = None;
-                row.epoch = 1;
-            }
-        }
+            None => (None, 1),
+        };
+        let lost: Vec<BucketId> = row.listed.difference(&listed).copied().collect();
+        row.owed.extend(lost);
+        row.listed = listed;
+        row.revision = revision;
+        row.epoch = row.epoch.max(epoch);
         row.loaded = true;
         Ok(())
     }
@@ -279,9 +301,16 @@ impl NodeWindows {
     ) -> Result<(), NvStxError> {
         let s = self.port.tso()?;
         saw_tso(s);
-        // read after S: a place taken later reads its T after S, so it never needs this row's floor
-        let (busy, floor) = pending.pending_in(&buckets);
-        let buckets = if drop { busy } else { buckets };
+        // read after S: a place taken later reads its T after S, so it never needs this row's floor; an owed bucket
+        // still holding places is written back (review HIGH-2)
+        let mut asked = buckets.clone();
+        asked.extend(row.owed.iter().copied());
+        let (busy, floor) = pending.pending_in(&asked);
+        let buckets = if drop {
+            busy
+        } else {
+            buckets.union(&busy).copied().collect()
+        };
         let window = NodeWindow {
             node: self.node.as_bytes().to_vec(),
             s,
@@ -293,6 +322,7 @@ impl NodeWindows {
             Ok(revision) => {
                 row.revision = Some(revision);
                 row.listed = buckets;
+                row.owed.clear();
                 row.written = Some(Instant::now());
                 Ok(())
             }
@@ -315,13 +345,18 @@ pub(crate) fn window_mark(s: u64, floor: Option<u64>) -> u64 {
 }
 
 /// Runs `windows.tick` every [`ROW_PERIOD`] for the life of the process, on a thread of its own.
+///
+/// The thread first settles `settle` ([`NodeWindows::settle`]): the metadata calls block on the runtime, which the
+/// start's caller may be inside (pilot review HIGH-1), so they never run on the caller's thread.
 pub(crate) fn spawn_ticks(
     windows: Arc<NodeWindows>,
     pending: Arc<dyn PendingPlaces + Send + Sync>,
+    settle: Vec<NamespaceScope>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("node-window".into())
         .spawn(move || {
+            windows.settle(&settle, &*pending);
             loop {
                 std::thread::sleep(ROW_PERIOD);
                 windows.tick(&*pending, Instant::now());

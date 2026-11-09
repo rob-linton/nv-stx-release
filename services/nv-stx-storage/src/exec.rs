@@ -75,11 +75,11 @@ pub(crate) mod bed_authority;
 pub(crate) mod bench_ack;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod bench_ack_tests;
-// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod bench_replay_tests;
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod node_window;
 #[cfg(all(test, feature = "bed-config-source"))]
