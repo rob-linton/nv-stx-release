@@ -579,13 +579,16 @@ pub(crate) fn prepare_serving(
     )?);
     // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
     // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
-    let bound = store
-        .read(|e| {
-            e.devices
-                .iter()
-                .any(|d| !d.credential_chain_der_hex.is_empty())
-        })
-        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
+    // a store refused by its poison marker replayed nothing, so it cannot say no device is bound: count it as bound,
+    // which never re-creates a missing key
+    let bound = store.refused()
+        || store
+            .read(|e| {
+                e.devices
+                    .iter()
+                    .any(|d| !d.credential_chain_der_hex.is_empty())
+            })
+            .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
     let issuer = api::issuer::Issuer::open(
         Arc::clone(&keys),
         store.identity().console_id,

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nv_stx_auth::local::{
@@ -13,6 +14,10 @@ use super::{
     Accounts, Admin, ConsoleRole, ConsoleStore, ConsoleStoreError, Identity, JOURNAL_FILE,
     ROLE_PDK, decode_admin, encode_admin,
 };
+
+/// Two fake boot IDs, well formed as the kernel writes them: the boot a write failed in, and the next one.
+pub(crate) const BOOT_A: &str = "0a0a0a0a-1111-4111-8111-0a0a0a0a0a0a";
+pub(crate) const BOOT_B: &str = "0b0b0b0b-2222-4222-8222-0b0b0b0b0b0b";
 
 /// A fresh private directory under the system temp dir.
 pub(crate) fn scratch(tag: &str) -> PathBuf {
@@ -482,6 +487,7 @@ fn a_role_change_and_its_record_are_one_batch_never_half() {
 
     // a batch whose fdatasync failed: neither the change nor its record in memory
     let d = scratch("role-batch-fail");
+    super::set_boot_id_for_test(&d, BOOT_A);
     let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
     s.fail_syncs();
     let r = change_role(&s, ConsoleRole::ReadOnly);
@@ -503,7 +509,9 @@ fn a_role_change_and_its_record_are_one_batch_never_half() {
     ));
     assert_eq!(len(&d), written);
     drop(s);
-    // after a reopen the possibly-durable batch is all or nothing: the role set exactly when its record is there
+    // after a reopen the possibly-durable batch is all or nothing: the role set exactly when its record is there (a
+    // reopen in another boot: a same-boot one is refused, see the poison tests below)
+    super::set_boot_id_for_test(&d, BOOT_B);
     let s = ConsoleStore::open(&d).unwrap();
     let changed = s.admin_role(principal).unwrap() == Some(ConsoleRole::ReadOnly);
     assert_eq!(usize::from(changed), role_records(&s));
@@ -548,5 +556,131 @@ fn a_legacy_v1_role_change_record_still_opens_and_new_changes_write_c1_only() {
         s.admin_role(admin().principal_id).unwrap(),
         Some(ConsoleRole::ReadOnly)
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Every reader and writer of a refused store answers `Unavailable`: the request ID lookup's read, the plain read,
+/// the role gate's reads, the sign-in's credential lookup and a write.
+fn assert_refused(s: &Arc<ConsoleStore>) {
+    use nv_stx_auth::local::StoreError::Unavailable;
+    let principal = admin().principal_id;
+    assert!(s.refused());
+    assert!(matches!(s.read_settled(|e| e.c1.len()), Err(Unavailable)));
+    assert!(matches!(s.read(|e| e.c1.len()), Err(Unavailable)));
+    assert!(matches!(s.admin_role(principal), Err(Unavailable)));
+    assert!(matches!(s.admin_must_change(principal), Err(Unavailable)));
+    assert!(matches!(s.active_admin(principal), Err(Unavailable)));
+    assert!(matches!(
+        Accounts(Arc::clone(s)).lookup(identity().realm, &LoginName::new("root-admin").unwrap()),
+        Err(Unavailable)
+    ));
+    assert!(matches!(
+        change_role(s, ConsoleRole::ReadOnly),
+        Err(super::TxnError::Store(Unavailable))
+    ));
+}
+
+/// The XO's boot-scoped poison marker (M2 raised to HIGH, 9 November 2026). A batch whose `fdatasync` failed may sit
+/// in this boot's page cache and not on the disk, so a same-boot reopen would replay a record a power loss drops.
+///
+/// - (a) DENY: a failed sync writes `POISONED` (0600, the boot's ID), and a reopen in the same boot is refused:
+///   nothing replayed, every read and write `Unavailable`, the journal untouched and the marker kept.
+/// - (b) ALLOW: a reopen in another boot replays the batch (its record and its role) and removes the marker.
+/// - (c) ALLOW: a store that never failed has no marker and opens as before.
+/// - (d) DENY, fail closed: a garbled marker, a marker that is not a regular file, or a running boot ID that is not a
+///   boot ID is refused like a same-boot one.
+#[test]
+fn a_failed_sync_poisons_the_store_for_this_boot_and_a_reboot_replays_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let marker = |d: &std::path::Path| d.join(super::POISON_FILE);
+
+    // (c) a clean store: no marker, an ordinary open
+    let d = scratch("poison-clean");
+    super::set_boot_id_for_test(&d, BOOT_A);
+    let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+    change_role(&s, ConsoleRole::ReadOnly).unwrap().unwrap();
+    drop(s);
+    let s = ConsoleStore::open(&d).unwrap();
+    assert!(!marker(&d).exists());
+    assert!(!s.refused());
+    assert_eq!(role_records(&s), 1);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // (a) the failed sync, then a same-boot reopen
+    let d = scratch("poison-same-boot");
+    super::set_boot_id_for_test(&d, BOOT_A);
+    let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+    s.fail_syncs();
+    assert!(matches!(
+        change_role(&s, ConsoleRole::ReadOnly),
+        Err(super::TxnError::Store(
+            nv_stx_auth::local::StoreError::OutcomeUnknown
+        ))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(marker(&d)).unwrap(),
+        format!("{BOOT_A}\n")
+    );
+    assert_eq!(
+        std::fs::metadata(marker(&d)).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(s);
+    let journal = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+    let s = ConsoleStore::open(&d).unwrap();
+    assert_eq!(s.identity(), identity(), "the identity is still served");
+    assert_refused(&s);
+    drop(s);
+    assert_eq!(
+        std::fs::read(d.join(JOURNAL_FILE)).unwrap(),
+        journal,
+        "a refused store writes nothing"
+    );
+    assert!(marker(&d).exists(), "the marker stays until a reboot");
+
+    // (b) the next boot: replayed from the journal, the marker removed
+    super::set_boot_id_for_test(&d, BOOT_B);
+    let s = ConsoleStore::open(&d).unwrap();
+    assert!(!s.refused());
+    assert_eq!(role_records(&s), 1, "the batch's record is replayed");
+    assert_eq!(
+        s.admin_role(admin().principal_id).unwrap(),
+        Some(ConsoleRole::ReadOnly)
+    );
+    assert!(
+        !marker(&d).exists(),
+        "the marker is removed after the replay"
+    );
+    // and the store writes again
+    change_role(&s, ConsoleRole::Admin).unwrap().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // (d) fail closed
+    let well_formed = format!("{BOOT_A}\n");
+    for (tag, plant, running) in [
+        ("garbled", "not a boot id\n", BOOT_B),
+        ("short", "0a0a0a0a-1111-4111-8111\n", BOOT_B),
+        ("empty", "", BOOT_B),
+        ("upper", "0A0A0A0A-1111-4111-8111-0A0A0A0A0A0A\n", BOOT_B),
+        ("bad-running", well_formed.as_str(), "garbage"),
+    ] {
+        let d = scratch(&format!("poison-{tag}"));
+        super::set_boot_id_for_test(&d, running);
+        drop(ConsoleStore::create(&d, identity(), admin()).unwrap());
+        std::fs::write(marker(&d), plant).unwrap();
+        let s = ConsoleStore::open(&d).unwrap();
+        assert_refused(&s);
+        drop(s);
+        assert!(marker(&d).exists(), "{tag}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // a marker that is not a regular file (here a directory) is refused too
+    let d = scratch("poison-not-a-file");
+    super::set_boot_id_for_test(&d, BOOT_B);
+    drop(ConsoleStore::create(&d, identity(), admin()).unwrap());
+    std::fs::create_dir(marker(&d)).unwrap();
+    assert_refused(&ConsoleStore::open(&d).unwrap());
     let _ = std::fs::remove_dir_all(&d);
 }
