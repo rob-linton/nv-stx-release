@@ -1,0 +1,193 @@
+//! SEAM-23 §3.12 step 10 on the card (WP-D1-02 E1): a console channel request that passed checks 1-9 as a
+//! channel-delegable node route ([`super::delegation::HttpCall`]) is served by that route's own handler, as the
+//! binding's console delegate (SEAM-14 §3.19 `node.console-delegate`: the action set the binding delegates, a subset
+//! of `node.admin`). The route applies its own checks (its body bounds, `Idempotency-Key`, chunk digests, package
+//! verification); its answer goes back as the RESPONSE.
+//!
+//! - **Routes.** The package upload routes, the core-upgrade plan, start and view (`crate::mgmt::upgrades`, group
+//!   `core_upgrade`) and `GET /v1/system/config` (group `observe`; WP-D1-03 T6a) are delegable (SEAM-17 registry); a
+//!   row the registry marks delegable with no dispatcher here is `ERR_UNSUPPORTED`, never served some other way.
+//! - **Group by kind** (SEAM-17 §3.14 `ByArtifactKind`; nv-stx3's ruling of 8 November 2026): an upload's channel group
+//!   is `core_upgrade` for a `core` artifact and `packages` for every other kind. The reserve takes it from the body's
+//!   `artifact_kind`, the other four routes from the session's stored kind; a request whose group is not that one is
+//!   `CON_ACTION_NOT_DELEGATED` with nothing written. Checks 6 and 7 already put the request's group in the binding's
+//!   effective set, so a binding without `core_upgrade` can never reserve or drive a `core` upload.
+//! - **Principal.** The console delegate of a binding is [`delegate_principal`]: a `PrincipalId` derived from the
+//!   binding ID under a domain separator. It is never a node account and never another binding's. Upload sessions are
+//!   principal-bound (another principal's session is the concealed 404, SEAM-17 INV-MGT-09): one the console opens is
+//!   visible to that binding's requests only, never to a node administrator or to a later binding, and the reverse.
+//! - **Bodies.** The request's inline body (at most `MAX_INLINE_BODY`); the answer's body must fit one inline body
+//!   too, else `ERR_INTERNAL` (an upload session view is far smaller).
+
+use std::sync::Arc;
+
+use aws_lc_rs::digest;
+use nv_stx_console_proto::action_groups::ActionGroup;
+use nv_stx_console_proto::envelope::{
+    BodyDescriptor, ChannelResponse, MAX_INLINE_BODY, ResponseHeader,
+};
+use nv_stx_errors::{ErrorCode, auz, con, err};
+use nv_stx_mgmt_api::config::CONFIG_PATH;
+use nv_stx_mgmt_api::package::{UPLOADS_PATH, UploadReservation};
+use nv_stx_types::ArtifactKind;
+use nv_stx_types::id::{ConsoleBindingId, OperationId, PrincipalId, RequestId};
+
+use super::delegation::{HttpCall, refusal};
+use crate::mgmt::local::{Headers, Refusal};
+use crate::mgmt::package::{self, PackageHost};
+use crate::mgmt::session::{Answer, Head};
+
+/// The domain separator of [`delegate_principal`].
+const DELEGATE_DOMAIN: &[u8] = b"nv-stx/con/console-delegate/v1\0";
+
+/// The console delegate of `binding`: the first 16 bytes of SHA-256(domain ‖ binding ID). `None` only if those bytes
+/// are not a valid `PrincipalId` (all zero).
+pub(crate) fn delegate_principal(binding: ConsoleBindingId) -> Option<PrincipalId> {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(DELEGATE_DOMAIN);
+    ctx.update(binding.as_bytes());
+    let d = ctx.finish();
+    let b: [u8; 16] = d.as_ref().get(..16)?.try_into().ok()?;
+    PrincipalId::from_bytes(b).ok()
+}
+
+/// Serves `call` for `binding` (module doc) and answers `request_id`.
+pub(crate) async fn http(
+    call: HttpCall,
+    request_id: RequestId,
+    binding: ConsoleBindingId,
+    packages: Option<&Arc<PackageHost>>,
+) -> ChannelResponse {
+    let uploads = call.path == UPLOADS_PATH || call.path.starts_with(&format!("{UPLOADS_PATH}/"));
+    let upgrades = crate::mgmt::upgrades::is_route(call.method, &call.path);
+    let config = call.method == "GET" && call.path == CONFIG_PATH;
+    if !uploads && !upgrades && !config {
+        return refusal(request_id, err::ERR_UNSUPPORTED);
+    }
+    // SEAM-17 INV-MGT-34: no packages store on this card is an error, never a silent success
+    let Some(p) = packages else {
+        return refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE);
+    };
+    // WP-D1-03 T6a: the configuration view (group observe), the agent.mgmt route's own builder
+    if config {
+        let Some(c) = p.channel_config() else {
+            return refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        let answer =
+            crate::mgmt::session::config_view(c.node, c.footprint.as_ref(), p.devmode(), Some(p))
+                .await;
+        return response(request_id, answer);
+    }
+    let Some(owner) = delegate_principal(binding) else {
+        return refusal(request_id, err::ERR_INTERNAL);
+    };
+    // WP-D1-03 T6a: the core-upgrade plan, start and view (group core_upgrade only: check 6 put the request's group
+    // on the registry row's; checked again here, fail closed)
+    if upgrades {
+        if call.group != ActionGroup::CoreUpgrade {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        let (head, body) = channel_head(call);
+        let mut reader: &[u8] = &body;
+        let answer = crate::mgmt::upgrades::serve(&mut reader, head, owner, p, &request_id).await;
+        return response(request_id, answer);
+    }
+    // the kind's group: the reserve's body, else the owner's session (a foreign or absent one is left to the route,
+    // whose answer is the concealed 404)
+    let kind = if call.path == UPLOADS_PATH {
+        // fail closed: a reserve whose kind cannot be read never reaches the route unchecked
+        match serde_json::from_slice::<UploadReservation>(&call.body) {
+            Ok(r) => Some(r.artifact_kind),
+            Err(_) => return refusal(request_id, err::ERR_MALFORMED_MESSAGE),
+        }
+    } else {
+        call.path
+            .strip_prefix(UPLOADS_PATH)
+            .and_then(|r| r.strip_prefix('/'))
+            .and_then(|r| r.split('/').next())
+            .and_then(|id| p.session_kind(owner, id))
+    };
+    if let Some(k) = kind {
+        let group = if k == ArtifactKind::Core {
+            ActionGroup::CoreUpgrade
+        } else {
+            ActionGroup::Packages
+        };
+        if group != call.group {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+    }
+    let (head, body) = channel_head(call);
+    let mut reader: &[u8] = &body;
+    let answer = package::serve(&mut reader, head, owner, p).await;
+    response(request_id, answer)
+}
+
+/// The route's head for `call` (its body follows from the returned bytes): the request's headers, its length and its
+/// `operation_key` as the `Idempotency-Key`.
+fn channel_head(call: HttpCall) -> (Head, Vec<u8>) {
+    let mut headers = call.headers;
+    headers.push(("content-length".to_owned(), call.body.len().to_string()));
+    if let Some(k) = &call.operation_key {
+        headers.push(("idempotency-key".to_owned(), k.clone()));
+    }
+    let head = Head::for_channel(
+        call.method,
+        call.path,
+        Headers::from_pairs(headers),
+        call.body.len(),
+    );
+    (head, call.body)
+}
+
+/// The RESPONSE of a route's answer.
+fn response(request_id: RequestId, a: Answer) -> ChannelResponse {
+    let ok = |status: u16, body: Vec<u8>, headers: Vec<(ResponseHeader, String)>| {
+        if body.len() > MAX_INLINE_BODY {
+            return refusal(request_id, err::ERR_INTERNAL);
+        }
+        // the route's operation, when its Location names one (`…/operations/op_…`)
+        let operation_id = headers
+            .iter()
+            .find(|(h, _)| *h == ResponseHeader::Location)
+            .and_then(|(_, l)| l.rsplit('/').next())
+            .and_then(|id| OperationId::parse_text(id).ok());
+        ChannelResponse {
+            request_id,
+            http_status: status,
+            error: None,
+            headers,
+            operation_id,
+            body: if body.is_empty() {
+                BodyDescriptor::Empty
+            } else {
+                BodyDescriptor::Inline(body)
+            },
+            critical_keys: Vec::new(),
+        }
+    };
+    let code = |c: ErrorCode| refusal(request_id, c);
+    match a {
+        Answer::Json(s, b) => ok(s, b, Vec::new()),
+        Answer::Replayed(s, b) => ok(
+            s,
+            b,
+            vec![(ResponseHeader::IdempotentReplayed, "true".to_owned())],
+        ),
+        Answer::Located(s, b, l) => ok(s, b, vec![(ResponseHeader::Location, l)]),
+        Answer::Tagged(s, b, t) => ok(s, b, vec![(ResponseHeader::Etag, t)]),
+        Answer::ReplayedTagged(s, b, t) => ok(
+            s,
+            b,
+            vec![
+                (ResponseHeader::Etag, t),
+                (ResponseHeader::IdempotentReplayed, "true".to_owned()),
+            ],
+        ),
+        Answer::NoContent => ok(204, Vec::new(), Vec::new()),
+        Answer::Refused(Refusal::Problem { code: c, .. }) | Answer::RefusedWith(c, _) => code(c),
+        Answer::Refused(Refusal::Close) => code(err::ERR_MALFORMED_MESSAGE),
+        Answer::Throttled(_) => code(auz::AUZ_RATE_LIMITED),
+        Answer::Unauthenticated(c) => code(c),
+    }
+}

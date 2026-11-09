@@ -158,6 +158,7 @@ fn audit_record(
                 node_id: node.to_vec(),
                 service: "agent".into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {

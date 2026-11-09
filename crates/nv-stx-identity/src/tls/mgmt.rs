@@ -264,7 +264,8 @@ fn spki_der(content: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn cert_error(e: webpki::Error) -> Error {
+/// Maps a webpki chain error to the rustls certificate error a client reports (also used by `tls::kms_uri`).
+pub(super) fn cert_error(e: webpki::Error) -> Error {
     let ce = match e {
         webpki::Error::CertExpired { .. } => CertificateError::Expired,
         webpki::Error::CertNotValidYet { .. } => CertificateError::NotValidYet,

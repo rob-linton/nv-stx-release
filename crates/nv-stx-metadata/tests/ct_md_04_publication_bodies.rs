@@ -102,6 +102,7 @@ fn head_object() -> ObjectHead {
             etag: b"\"abc\"".to_vec(),
             last_modified_ns: T0,
             storage_class: 1,
+            tso_ordered: false,
         }),
         head_revision: 9,
         last_commit_id: b(0x63, 16),
@@ -215,6 +216,7 @@ fn positive(f: &Fixture) {
                     etag: vec![],
                     last_modified_ns: T0,
                     storage_class: 0,
+                    tso_ordered: false,
                 }),
                 head_revision: 10,
                 ..head_object()

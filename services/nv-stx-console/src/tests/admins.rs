@@ -177,8 +177,6 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
             "{body}"
         );
         bodies.push(body);
-        let (_, body) = ask(get("/v1/me", Some(&b_token))).await.unwrap();
-        assert_eq!(val(&body)["roles"], serde_json::json!(["console.admin"]));
         let before = journal();
         let (st, _) = ask(patch(&item(&b_id), &a_token, &role("console.admin")))
             .await
@@ -201,6 +199,11 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
         held.store()
             .set_must_change(PrincipalId::parse_text(&b_id).unwrap(), false)
             .unwrap();
+        // B's first request it may make (C1c: a must_change session reaches only the password change and its sign-out)
+        // sees the promotion: the role applies to the next request
+        let (st, body) = ask(get("/v1/me", Some(&b_token))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["roles"], serde_json::json!(["console.admin"]));
 
         // ALLOW: with B an admin who can administer, A may demote itself; its next write is refused, its reads pass
         let (st, body) = ask(patch(&item(&a_id), &a_token, &role("console.read-only")))

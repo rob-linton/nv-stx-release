@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | 1 | `upload_id` | bstr, 16 bytes: a SEAM-02 `PackageUploadId`, never all-zero |
 //! | 2 | `owner` | bstr, 16 bytes: the reserving SEAM-02 `PrincipalId`, never all-zero |
-//! | 3 | `artifact_kind` | tstr, one of the ten SEAM-02 §3.7c `ArtifactKind` text forms |
+//! | 3 | `artifact_kind` | tstr, one of the nine SEAM-02 §3.7c `ArtifactKind` text forms |
 //! | 4 | `package_id` | tstr, 1..=[`MAX_TEXT_BYTES`] bytes |
 //! | 5 | `release_id` | tstr, 1..=[`MAX_TEXT_BYTES`] bytes |
 //! | 6 | `version` | tstr, 1..=[`MAX_TEXT_BYTES`] bytes |

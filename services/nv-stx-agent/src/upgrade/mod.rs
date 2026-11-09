@@ -1,6 +1,9 @@
 //! The agent's side of the core upgrade (SEAM-19 §3.18, WP-D1-03). Task 3b: reading the core updater's step journal
 //! (§3.18.3) into the progress §3.18.2's reconciliation takes, through `nv-stx-journal` (opened with no symlink and
 //! trusted on the `fstat` of the opened descriptors). Nothing calls this module yet; the service wires it in with the
-//! upgrade path.
+//! upgrade path. `start` plans a core update and, for an all-pass plan, queues `request` (the local `core update` verb).
 
+pub(crate) mod reconcile;
+pub(crate) mod request;
+pub(crate) mod start;
 pub(crate) mod updater_journal;

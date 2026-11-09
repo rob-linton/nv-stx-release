@@ -11,8 +11,8 @@
 //!   the `RegisteredDevice` so a re-delivery is byte-identical (INV-CON-06).
 //! - The CA key also signs the unattended enrollment grants (SEAM-13 §3.6 rule 7: COSE_Sign1, ES256, over
 //!   deterministic CBOR; [`Issuer::sign_grant`]). The store's DER signature is converted to COSE's fixed `r || s`.
-//! - The desired-state key signs nothing yet (receipts and transfer authorizations are later slices); its SPKI is
-//!   delivered for the card to pin (`desired_state_key_spki_b64`).
+//! - The desired-state key signs the §3.15.3 desired-state receipts ([`Issuer::sign_receipt`], WP-D1-01 T5; transfer
+//!   authorizations are a later slice); its SPKI is delivered for the card to pin (`desired_state_key_spki_b64`).
 //!
 //! Time: the console's system clock (no SEAM-06 trusted time yet).
 
@@ -129,6 +129,20 @@ impl Issuer {
         sign1(&Sign1Header::new(CoseAlg::Es256), payload, &[], |tbs| {
             self.keys
                 .sign(DEVICE_CA_KEY, tbs)
+                .ok()
+                .and_then(|der| der_to_fixed(&der))
+        })
+    }
+
+    /// A desired-state receipt's COSE_Sign1 (SEAM-23 §3.15.3; WP-D1-01 T5), signed with the desired-state key, never
+    /// the CA key (INV-CON-48: separate roots), ES256 as the `alg` the card pinned at redeem records.
+    pub(crate) fn sign_receipt(
+        &self,
+        receipt: &nv_stx_console_proto::receipt::DesiredStateReceipt,
+    ) -> Result<Vec<u8>, nv_stx_console_proto::receipt::ReceiptError> {
+        receipt.sign(|tbs| {
+            self.keys
+                .sign(DESIRED_STATE_KEY, tbs)
                 .ok()
                 .and_then(|der| der_to_fixed(&der))
         })

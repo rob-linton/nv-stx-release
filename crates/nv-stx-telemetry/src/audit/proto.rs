@@ -221,6 +221,9 @@ pub struct LiveSource {
     /// Process boot epoch.
     #[prost(uint64, tag = "3")]
     pub boot_epoch: u64,
+    /// 16-byte `ConsoleId`: the producer of a C1 event (then `node_id` is empty); empty on every other stream.
+    #[prost(bytes = "vec", tag = "4")]
+    pub console_id: Vec<u8>,
 }
 
 /// `OriginalSource`.
@@ -553,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 720897, 720898, 720899, 720900, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -603,9 +606,21 @@ pub mod audit_details {
         /// 0x000B0004 `con.delegation.updated` (SEAM-23; WP-D1-01 C3).
         #[prost(message, tag = "720900")]
         ConDelegationUpdated(super::ConDelegationUpdated),
+        /// 0x000B000B `con.desired_state.updated` (SEAM-23; WP-D1-01 T5).
+        #[prost(message, tag = "720907")]
+        ConDesiredStateUpdated(super::ConDesiredStateUpdated),
+        /// 0x000B000D `con.dev_session.invalidated` (SEAM-23; WP-D1-01 T6b).
+        #[prost(message, tag = "720909")]
+        ConDevSessionInvalidated(super::ConDevSessionInvalidated),
+        /// 0x000B0012 `con.device_group.changed` (SEAM-23; WP-D3-29 task 5).
+        #[prost(message, tag = "720914")]
+        ConDeviceGroupChanged(super::ConDeviceGroupChanged),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
+        /// 0x000C0002 `tel.audit.refusal_ceiling_reached` (SEAM-18).
+        #[prost(message, tag = "786434")]
+        TelAuditRefusalCeilingReached(super::TelAuditRefusalCeilingReached),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -628,6 +643,8 @@ pub enum MgtOrigin {
     ConsoleChannel = 4,
     /// `recovery`.
     Recovery = 5,
+    /// `http_console`: the console's own `console.api` (C1).
+    HttpConsole = 6,
 }
 
 /// `MgtCommon` (SEAM-17 §3.23).
@@ -877,6 +894,34 @@ pub struct ConBindingActivated {
     pub alg_desired_state: String,
 }
 
+/// `ConDesiredStateUpdated` (SEAM-23 §3.15.2): the revision replaced and the new one.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDesiredStateUpdated {
+    /// The revision replaced: 0 = absent (first PUT); a revision is never 0 (SEAM-18 §3.5 presence).
+    #[prost(uint64, tag = "1")]
+    pub from_revision: u64,
+    /// At least 1 and greater than `from_revision`.
+    #[prost(uint64, tag = "2")]
+    pub to_revision: u64,
+}
+
+/// `ConDevSessionInvalidated` (SEAM-23 §3.20.1): the card, its pin and what its HELLO showed.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionInvalidated {
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// At least 1: the session's pin for the card.
+    #[prost(uint64, tag = "2")]
+    pub pinned_epoch: u64,
+    /// At least 1: the HELLO's development epoch.
+    #[prost(uint64, tag = "3")]
+    pub observed_epoch: u64,
+    /// 0-4: the HELLO's mode code.
+    #[prost(uint32, tag = "4")]
+    pub observed_mode: u32,
+}
+
 /// `ConDelegationUpdated` (SEAM-23 §3.13; nv-stx3's ruling R-C3-8): never key material.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConDelegationUpdated {
@@ -900,6 +945,15 @@ pub struct ConDelegationUpdated {
     pub effective_groups: Vec<u8>,
 }
 
+/// `ConDeviceGroupChanged` (SEAM-23 §3.24; nv-stx3's ruling D329g-R7): the group is the envelope's target, never its
+/// name here.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDeviceGroupChanged {
+    /// 1-3: 1 created, 2 renamed, 3 deleted.
+    #[prost(uint32, tag = "1")]
+    pub change: u32,
+}
+
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConBindingRemoved {
@@ -915,6 +969,14 @@ pub struct ConBindingRemoved {
     /// 1-8, the `0x8023` key 11 claim-cause code.
     #[prost(uint32, tag = "4")]
     pub cause: u32,
+}
+
+/// `TelAuditRefusalCeilingReached`: the refused sign-in ceiling in force when it tripped.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelAuditRefusalCeilingReached {
+    /// At least 1.
+    #[prost(uint64, tag = "1")]
+    pub ceiling: u64,
 }
 
 /// `TelAuditReserveTierChanged`.
@@ -1012,8 +1074,8 @@ pub struct AuditRef {
     /// 16 bytes, not all zero; required.
     #[prost(bytes = "vec", tag = "2")]
     pub event_id: Vec<u8>,
-    /// Exactly one position.
-    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7")]
+    /// Exactly one position. Every member's tag is listed here: prost silently drops a member whose tag is missing.
+    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7, 8")]
     pub position: Option<audit_ref::Position>,
 }
 
@@ -1037,6 +1099,9 @@ pub mod audit_ref {
         /// K1, V1 or C1.
         #[prost(message, tag = "7")]
         External(super::ExternalPosition),
+        /// T1, carried by a commit's carrier record before its outbox commit order is assigned (S6.20 E3b-1).
+        #[prost(message, tag = "8")]
+        Carried(super::CarriedPosition),
     }
 }
 
@@ -1093,4 +1158,13 @@ pub struct ExternalPosition {
     /// The store's log index.
     #[prost(uint64, tag = "2")]
     pub index: u64,
+}
+
+/// `CarriedPosition` (S6.20 E3b-1): the T1 event was durably admitted by the fdatasync of commit `commit_id`'s
+/// carrier record; a reader resolves it to its outbox position through SEAM-03 `PublicationMarker(commit_id)`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CarriedPosition {
+    /// 16 bytes, a SEAM-02 `CommitId`, not all zero; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
 }

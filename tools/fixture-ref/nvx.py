@@ -1390,9 +1390,7 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         # ---- step 13: anti-rollback
         floor = max(policy["anti_rollback"].get(m["name"], 0), fr["min_security_version"].get(m["name"], 0))
         if m["security_version"] < floor: raise Reject("DEP_ROLLBACK_REFUSED", 13, f"security_version below {floor}")
-    # ---- step 14: development-only artifacts; a debug-tool is development-only in both modes (INV-DEP-57, 0.11)
-    if m["artifact_kind"] == "debug-tool" and not m["development_only"]:
-        raise Reject("DEP_DEV_ONLY_ARTIFACT", 14, "a debug-tool artifact must be development_only")
+    # ---- step 14: development-only artifacts
     if prod and m["development_only"]: raise Reject("DEP_DEV_ONLY_ARTIFACT", 14, "development_only artifact")
     return {"expect": "ok", "artifact_digest": digest, "signature_status": sig_status, "provenance_status": prov_status,
             "signers": signers, "builder": builder, "platform_match": sorted(set(matched))}
@@ -1432,7 +1430,7 @@ def policy(cls, keys=True, fixture_key_in_pre_release=False):
     pub_keys = [key_entry(PUB_KID, PUB_PK)] if keys or fixture_key_in_pre_release else []
     return {"schema": "nv-stx.trust-policy.v1", "policy_class": cls, "generation": 1, "roots": [],
             "publishers": [{"publisher_id": "fixture-publisher", "keys": pub_keys,
-                            "allowed_kinds": ["core", "debug-tool"], "allowed_classes": ["core", "debug-tool"]}] if pub_keys else [],
+                            "allowed_kinds": ["core"], "allowed_classes": ["core"]}] if pub_keys else [],
             "builders": [{"builder_id": FIXTURE_BUILDER, "keys": [key_entry(BLD_KID, BLD_PK)],
                           "allowed_source_repos": [FIXTURE_REPO]}] if keys else [],
             "freshness": {"sequence": 1, "issued_at_s": NOW - 3600, "expires_at_s": NOW + 7 * 86400, "revoked_digests": [],
@@ -1584,7 +1582,7 @@ class Art:
     def files(self):
         rec = self.record if self.record is not None else build_record(self.ep)
         out = [("bin/nv-stxctl-fixture", self.ep, "0555", self.ep_zstd)]
-        if self.record is not NO_RECORD:  # a debug-tool carries no build record (SEAM-19 0.11 §3.14)
+        if self.record is not NO_RECORD:  # an artifact with no build-record file (records = [])
             out.append(("share/build-record.nv-stxctl-fixture.json", rec, "0444", False))
         out += [("share/sbom.cdx.json", jcs({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []}), "0444", False),
                 ("share/config.schema.json", self.config, "0444", False)]
@@ -1654,20 +1652,7 @@ class Art:
 
 
 DEL = object()
-NO_RECORD = object()  # Art(record=NO_RECORD): no build-record file (a debug-tool, SEAM-19 0.11)
-# a debug-tool recipe stand-in: the manifest's lockfile_sha256 is its SHA-256 and source_tree_sha256 its upstream digest
-DEBUG_RECIPE = jcs({"schema": "nv-stx.pdk.debug-tool-recipe.v0", "name": "gdbserver", "artifact_kind": "debug-tool",
-                    "upstream": {"version": "18.1", "sha256": "88" * 32}})
-
-
-def debug_tool_art(**kw):
-    """A `debug-tool` with records = [] and the §3.14 0.11 build mapping; kw overrides Art knobs."""
-    patch = {"artifact_kind": "debug-tool", "execution_class": "debug-tool", "development_only": True,
-             "build": {"source_revision": REV, "source_tree_sha256": "88" * 32,
-                       "lockfile_sha256": hashlib.sha256(DEBUG_RECIPE).hexdigest(), "records": []}}
-    patch.update(kw.pop("manifest_patch", {}))
-    return Art(record=NO_RECORD, files_extra=[("share/debug-tool-recipe.json", DEBUG_RECIPE, "0444", False)],
-               manifest_patch=patch, **kw)
+NO_RECORD = object()  # Art(record=NO_RECORD): no build-record file
 
 
 def assemble(entries, end=None):
@@ -1881,16 +1866,10 @@ def cases():
     add("dev-only-production", "signed with provenance, development_only true", assemble(a[0]),
         [dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14),
          dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")], a[1])
-    # ---- CT-DEP-70: debug-tool packages (records = [], the 0.11 build mapping, INV-DEP-57)
-    a = debug_tool_art(sign=True, provenance=True).build()
-    add("debug-tool-development", "a debug-tool with no build record and the mapped build strings, development_only true",
-        assemble(a[0]),
-        [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified"),
-         dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14)], a[1])
-    a = debug_tool_art(sign=True, provenance=True, manifest_patch={"development_only": False}).build()
-    add("debug-tool-not-dev-only", "the same debug-tool with development_only false, signed by a key allowed debug-tool",
-        assemble(a[0]),
-        [dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14), dict(dev, expect="DEP_DEV_ONLY_ARTIFACT", step=14)], a[1])
+    # ---- operator ruling q78: `debug-tool` is a retired artifact_kind (never reused); both verifiers refuse it at step 3
+    a = Art(sign=True, provenance=True, manifest_patch={"artifact_kind": "debug-tool"}).build()
+    add("retired-kind-debug-tool", "artifact_kind debug-tool, retired by operator ruling q78: refused at step 3 in both modes",
+        assemble(a[0]), [dict(prod, expect=MANIFEST, step=3), dict(dev, expect=MANIFEST, step=3)], a[1])
     a = Art(manifest_patch={"target": lambda t: dict(t, glibc_max="2.40")}).build()
     add("target-glibc-too-new", "glibc_max 2.40 on a 2.39 card", assemble(a[0]), [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
     # ---- SEAM-19 0.32 §3.15 "Version facts" (CT-DEP-11): the node's kernel and glibc facts are read strictly. Each run

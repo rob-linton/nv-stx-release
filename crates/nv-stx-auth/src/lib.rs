@@ -18,6 +18,8 @@ pub mod error;
 pub mod guard;
 pub mod local;
 pub mod node;
+/// Role bindings and the delegation check (SEAM-14 §3.9; CT-AUZ-15).
+pub mod rbac;
 pub mod realm;
 pub mod s3cred;
 pub mod session;

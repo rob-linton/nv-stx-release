@@ -190,19 +190,37 @@ pub unsafe trait RegistrableMemory: Send + Sync + 'static {
     }
 }
 
-/// A page-aligned, zeroed heap buffer for tests and tooling (production memory comes from CP-015 `native_mem`).
+/// A zeroed heap buffer aligned to the system page size, for tests and tooling (production memory comes from CP-015 `native_mem`).
 /// Its bytes are reachable only through [`crate::Region::read`] and [`crate::Region::write`].
 pub struct OwnedBuffer {
     ptr: core::ptr::NonNull<u8>,
     layout: std::alloc::Layout,
 }
 
-const PAGE: usize = 4096;
+/// The smallest alignment a buffer gets (and the fallback if the page size cannot be read).
+const MIN_PAGE: usize = 4096;
+
+/// The system page size, at least [`MIN_PAGE`], read once. A buffer must start on a page of the running kernel: on a
+/// 64 KiB-page kernel a 4096-aligned start makes `madvise` fail (EINVAL) and a registration pin one page more than
+/// its length implies (WP-M0-09 task 2, the memlock budget).
+fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: ownership: no memory crosses the call; bounds: a constant name argument; aliasing: none, sysconf
+        // only reads process-wide configuration; lifetime: nothing outlives the call.
+        let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(v)
+            .ok()
+            .filter(|p| p.is_power_of_two())
+            .map_or(MIN_PAGE, |p| p.max(MIN_PAGE))
+    })
+}
 
 impl OwnedBuffer {
-    /// `len` bytes (at least 1), page aligned. `None` if the size is invalid or the allocation fails.
+    /// `len` bytes (at least 1), aligned to the system page size. `None` if the size is invalid or the allocation
+    /// fails.
     pub fn new(len: usize) -> Option<Self> {
-        let layout = std::alloc::Layout::from_size_align(len.max(1), PAGE).ok()?;
+        let layout = std::alloc::Layout::from_size_align(len.max(1), page_size()).ok()?;
         // SAFETY: ownership: the allocation is owned by the returned value and freed only in Drop; bounds: `layout`
         // has a nonzero size; aliasing: fresh memory, no reference exists; lifetime: until Drop.
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
