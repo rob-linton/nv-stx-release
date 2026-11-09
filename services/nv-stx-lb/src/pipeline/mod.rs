@@ -597,6 +597,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         let keep_alive = p.keep_alive() && framed.is_some();
         let fail = |e: S3Error, stage: Stage| {
+            let e = with_outage_hint(e, self.storage_outage());
             let response = self.adapter.render_error(&e, target, &request_id);
             Answer {
                 response,
@@ -1477,7 +1478,42 @@ impl<C: MonotonicClock> Pipeline<C> {
     }
 }
 
+/// q81 (XO, 9 November 2026): the `Retry-After` an outage 503 carries, in milliseconds. The lb retries a lost storage
+/// session at least every 8 s (`SESSION_RETRY_MAX`), so a client is never told to wait past a recovery.
+const OUTAGE_RETRY_AFTER_MS: u32 = 1_000;
+
+/// q81: while a storage session is lost and being re-established (`outage`), a refusal that renders as a 503 whose
+/// `Retry-After` SEAM-20 §3.20 sends only with a known hint gets the lb's own hint, so a client of the outage reads a
+/// clean `ServiceUnavailable` with `Retry-After` (SEAM-07 §3.22). Only an error with no hint, no effect and no reconcile
+/// reference is rebuilt, keeping its code and retry class; every other error is unchanged.
+fn with_outage_hint(e: S3Error, outage: bool) -> S3Error {
+    use nv_stx_errors::map::s3::{RetryAfterRule, S3Resource, to_s3};
+    let err = e.error();
+    if !outage
+        || err.retry_after().is_some()
+        || err.effect() != nv_stx_errors::Effect::None
+        || err.reconcile().is_some()
+    {
+        return e;
+    }
+    let m = to_s3(err, S3Resource::Object);
+    if m.http != 503 || m.retry_after != RetryAfterRule::WhenHintKnown {
+        return e;
+    }
+    S3Error::new(
+        nv_stx_errors::NvStxError::builder(err.code())
+            .retry(err.retry())
+            .retry_after(OUTAGE_RETRY_AFTER_MS)
+            .build(),
+    )
+}
+
 impl<C> Pipeline<C> {
+    /// q81: whether a storage session is lost and not yet re-established (the lb answers 503 with `Retry-After`).
+    fn storage_outage(&self) -> bool {
+        self.meta.any_lost() || self.exec.as_ref().is_some_and(|p| p.any_lost())
+    }
+
     /// WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29, XO ruling of 7 November 2026): a GetObject's cuObject token
     /// is admitted only signed and only with a provider, and its descriptor (P-5) must parse, before any dispatch, so
     /// no refused token ever reaches a transfer. Every other operation is unchanged (its own refusals stand).
