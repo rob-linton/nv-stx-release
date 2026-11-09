@@ -459,6 +459,29 @@ pub(crate) fn delete_bucket_gate(
     }))
 }
 
+/// Residual (b) (option (A) promotion, XO HIGH): the exec server's gate in front of every Dispatch that writes. Exec
+/// sessions are accepted from READY, before the start's crash replay has run (`ExecHost::hosted`), and only the GET and
+/// PUT/UploadPart arms need the data path the replay opens. A write served before the replay ended would act on heads
+/// the replay has not published yet (a DELETE then undone by it) and take a commit time the replay's scan has not
+/// seeded (a Complete then replaced by the replay's older answered PUT under a stepped-back clock). So until the replay
+/// ended (`replayed`, set by `hosted` whatever `object_meta_one_sync` says), every kind but a GET is refused with the
+/// retryable `MD_AUTHORITY_UNAVAILABLE`, as the META reads and DeleteBucket are: PUT, UploadPart, Complete, Create and
+/// Abort upload, DELETE, bucket ops and CreateTenantPrincipal (no CopyObject target exists: `exec.proto` reserves it). A
+/// GET is not held here: its arm refuses without the data path, which is set only after the replay.
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` for a write kind (or no target) before the replay ended.
+pub(crate) fn replay_write_gate(
+    target: Option<&px::target_identity::Kind>,
+    replayed: bool,
+) -> Result<(), NvStxError> {
+    use px::target_identity::Kind;
+    if replayed || matches!(target, Some(Kind::Read(_))) {
+        return Ok(());
+    }
+    Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build())
+}
+
 /// The bucket a C2 META call reads objects of: `ResolveRead`, `ListObjects`, `ListUploads` and `ListParts`.
 pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
     use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;

@@ -2661,6 +2661,19 @@ impl SessionExec {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
         let target = d.target.as_ref().and_then(|t| t.kind.as_ref());
+        // residual (b), option (A) promotion: no write is served before the start's crash replay ended (retryable)
+        if let Err(e) = super::bench_ack::replay_write_gate(
+            target,
+            self.host
+                .replayed
+                .load(std::sync::atomic::Ordering::Acquire),
+        ) {
+            tracing::info!(
+                code = %e.code(),
+                "exec: a write Dispatch refused before the start's crash replay ended (retryable)"
+            );
+            return failure(engine_status(&e), &e);
+        }
         // bucket ops PR2b: a CreateBucket names no bucket yet, so its view is the namespace's alone
         if let Some(px::target_identity::Kind::Bucket(t)) = target {
             return self.bucket(env, d, t, scope, received_at);

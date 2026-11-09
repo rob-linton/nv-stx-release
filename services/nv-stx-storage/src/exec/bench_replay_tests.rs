@@ -1043,3 +1043,60 @@ fn e3_a_backward_clock_step_never_drops_the_later_answered_put() {
     // wall time is kept whenever the clock is ahead of everything issued (Last-Modified stays the wall clock)
     assert_eq!(restarted.issue(WALL + 1_000_000_000), WALL + 1_000_000_000);
 }
+
+/// Residual (b) (XO HIGH, promotion): a write that an exec session serves while the start's crash replay still runs
+/// would read heads the replay has not published yet, and take a commit time the replay's scan has not seeded: a
+/// multipart Complete of a key whose answered 1-sync PUT is still unpublished, with the clock stepped back, would be
+/// replaced by the replay's publication of that older PUT, and a DELETE would be undone by it. DENY: until the replay
+/// ends, every write kind (PUT, UploadPart, Complete, Create/Abort upload, DELETE, bucket ops, CreatePrincipal) is
+/// refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a GET is not held here (it has no data path
+/// before the replay); after the replay every kind passes, and the Complete sent again then, under the clock the scan
+/// seeded, is current: nothing is lost.
+#[test]
+fn b_writes_sent_while_the_replay_runs_are_refused_and_nothing_is_lost_after_it() {
+    use super::bench_ack::replay_write_gate;
+    use super::route_put::CommitClock;
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    const WALL: i64 = 1_762_646_400_000_000_000;
+    let writes = [
+        Kind::Put(px::PutTarget::default()),
+        Kind::Part(px::PartTarget::default()),
+        Kind::Complete(px::CompleteTarget::default()),
+        Kind::Upload(px::UploadTarget::default()),
+        Kind::Delete(px::DeleteTarget::default()),
+        Kind::Bucket(px::BucketTarget::default()),
+        Kind::Principal(px::PrincipalTarget::default()),
+    ];
+    // the replay is running: the crashed process's answered 1-sync PUT of k (at WALL + 5 s) is not yet published
+    for w in &writes {
+        let e = replay_write_gate(Some(w), false).expect_err("held until the replay ends");
+        assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE, "{w:?}");
+    }
+    assert!(replay_write_gate(Some(&Kind::Read(px::ReadTarget::default())), false).is_ok());
+    // the replay: its scan seeds the clock, then it publishes the answered PUT
+    let clock = CommitClock::new();
+    let md = Md::default();
+    let pending = meta(BUCKET, b"k", 1, WALL + 5_000_000_000);
+    clock.observe(pending.0.committed_at_ns);
+    assert_eq!(run(&md, vec![pending]).unwrap().published, 1);
+    // after it every write passes; the Complete sent again (the wall clock still 5 s behind) is current
+    for w in &writes {
+        assert!(replay_write_gate(Some(w), true).is_ok(), "{w:?}");
+    }
+    let complete_at = clock.issue(WALL);
+    md.heads.borrow_mut().insert(
+        (tid(BUCKET), b"k".to_vec()),
+        Head {
+            generation: gen_id(2),
+            committed_at_ns: Some(complete_at),
+        },
+    );
+    // a later start's replay over the same pool keeps the Complete current (the older PUT is never republished)
+    let n = run(&md, vec![meta(BUCKET, b"k", 1, WALL + 5_000_000_000)]).unwrap();
+    assert_eq!((n.superseded, n.published), (1, 0));
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(2)
+    );
+}
