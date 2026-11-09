@@ -18,8 +18,9 @@
 //!      group, or (WP-D1-02 E1) a node route the SEAM-17 registry marks `channel_delegable` with exactly the request's
 //!      `action_group` and no query (`CON_ACTION_NOT_DELEGATED`; a cluster-only route is `CON_AUTHORITY_MISMATCH`). A
 //!      `dev.*` op also needs `channel.dev` negotiated on this session AND the binding's own `console_role` (`0x8021`
-//!      key 16) `pdk` (nv-stx3's T6c ruling; never the role a HELLO_ACK claims); a `dev_only` node route is never
-//!      dispatched as a route (`CON_ACTION_NOT_DELEGATED`);
+//!      key 16) `pdk` (nv-stx3's T6c ruling; never the role a HELLO_ACK claims). A node route in the `dev` group needs
+//!      the same gate (fail closed); a `dev_only` node route is never dispatched as a route
+//!      (`CON_ACTION_NOT_DELEGATED`);
 //!   7. the group is in the effective delegated set (`CON_ACTION_NOT_DELEGATED`), except `con.delegation.update`, the
 //!      op that sets that set (R-C3-1);
 //!   8. a `dev.*` op's development binding (key 14): `node_id` is this card (`CON_TARGET_MISMATCH`), its binding
@@ -114,6 +115,22 @@ const fn proto_group(g: ChannelGroup) -> ActionGroup {
         ChannelGroup::Dev => ActionGroup::Dev,
         ChannelGroup::Transfer => ActionGroup::Transfer,
     }
+}
+
+/// Check 6 for a node route `row` requested under `group`. The row must be channel-delegable, not `dev_only`, and
+/// under exactly that group. An upload (`uploads`) may also go under `core_upgrade`. A `dev`-group row additionally
+/// needs `dev`, meaning `channel.dev` negotiated on a `pdk` binding: the gate a `dev.*` named op passes, applied fail
+/// closed.
+pub(crate) fn node_route_delegable(
+    row: &route::RouteSpec,
+    group: ActionGroup,
+    uploads: bool,
+    dev: bool,
+) -> bool {
+    let group_ok = row.channel_group.map(proto_group) == Some(group)
+        || (uploads && group == ActionGroup::CoreUpgrade);
+    let dev_ok = dev || row.channel_group != Some(ChannelGroup::Dev);
+    row.channel_delegable && !row.dev_only && group_ok && dev_ok
 }
 
 /// One session's view for the §3.12 checks: the binding's identity and generations, the effective set and the
@@ -243,9 +260,7 @@ impl SessionAuth {
             // the uploads' group follows the artifact kind (SEAM-17 §3.14 ByArtifactKind): `core` → core_upgrade and
             // every other kind → the registry's packages; dispatch checks the kind against the request's group
             let uploads = path == UPLOADS_PATH || path.starts_with(&format!("{UPLOADS_PATH}/"));
-            let group_ok = row.channel_group.map(proto_group) == Some(req.action_group)
-                || (uploads && req.action_group == ActionGroup::CoreUpgrade);
-            if !row.channel_delegable || row.dev_only || !group_ok {
+            if !node_route_delegable(row, req.action_group, uploads, self.dev) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
             // 7. the effective set

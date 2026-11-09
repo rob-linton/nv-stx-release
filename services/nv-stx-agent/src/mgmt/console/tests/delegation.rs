@@ -752,3 +752,59 @@ fn a_console_http_op_is_served_only_for_a_delegable_route_in_its_delegated_group
     read.operation_key = None;
     assert!(matches!(check(&mut a, &read), Ok(ConsoleOp::Http(_))));
 }
+
+/// SEAM-23 §3.12 check 6 for a node route in the `dev` group (deny/allow pair; fail closed). No registry row is in
+/// that group today, so the row is the real upload-reserve row with its group set to `dev`.
+/// - DENY: without `channel.dev` on a `pdk` binding (`dev` false), the dev-group row is refused, under `dev` and
+///   under every other group.
+/// - ALLOW: with the gate open, the dev-group row passes under `dev`, and the registry's `packages` row still passes
+///   either way.
+/// - ALLOW, wired: a session with `channel.dev` on a `pdk` binding still routes the real upload reserve.
+#[test]
+fn a_dev_group_node_route_needs_channel_dev_on_a_pdk_binding() {
+    use crate::mgmt::console::delegation::node_route_delegable;
+    use nv_stx_mgmt_api::route::{self, ChannelGroup, RouteSpec};
+
+    let uploads = nv_stx_mgmt_api::package::UPLOADS_PATH;
+    let (packages, _) = route::resolve("POST", uploads).expect("the upload reserve row");
+    assert_eq!(packages.channel_group, Some(ChannelGroup::Packages));
+    let dev_row = RouteSpec {
+        channel_group: Some(ChannelGroup::Dev),
+        ..*packages
+    };
+
+    // DENY: the gate closed
+    assert!(!node_route_delegable(
+        &dev_row,
+        ActionGroup::Dev,
+        false,
+        false
+    ));
+    for g in [ActionGroup::Packages, ActionGroup::Observe] {
+        assert!(!node_route_delegable(&dev_row, g, false, false), "{g:?}");
+        assert!(!node_route_delegable(&dev_row, g, false, true), "{g:?}");
+    }
+    // ALLOW: the gate open, and a packages row with the gate open or closed
+    assert!(node_route_delegable(
+        &dev_row,
+        ActionGroup::Dev,
+        false,
+        true
+    ));
+    for dev in [false, true] {
+        assert!(node_route_delegable(
+            packages,
+            ActionGroup::Packages,
+            true,
+            dev
+        ));
+    }
+
+    // ALLOW, wired: a negotiated pdk session still routes the reserve in packages
+    let card = DelegationCard::new("deleg-devgroup");
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    a.effective.push(ActionGroup::Packages);
+    let mut reserve = http_req(1, HttpMethod::Post, uploads, ActionGroup::Packages);
+    reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
+    assert!(matches!(check(&mut a, &reserve), Ok(ConsoleOp::Http(_))));
+}
