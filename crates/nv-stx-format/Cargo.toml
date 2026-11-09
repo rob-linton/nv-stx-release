@@ -30,5 +30,11 @@ crc-fast      = { workspace = true }
 # Test-only: tests/ct_pf_descriptors_segments.rs hashes the seal index with SHA-256 (OD-PF-02). The library itself
 # takes the hash as a caller-supplied function and has no crypto dependency; aws-lc-rs is the workspace crypto
 # provider (SEAM-01 INV-WS-10; never ring in first-party code).
+[features]
+# BENCH ARM ONLY (small-put-parity.md option (A), XO 8 November 2026): the OBJECT_META TLV codec and its acceptance by
+# the record reader. In no default set; `xtask dist` refuses it by name in every artifact graph
+# (`nv_stx_build::graph::forbidden_feature`). Without it the TLV is an unknown critical TLV (PF_FORMAT_UNSUPPORTED).
+bench-object-meta = []
+
 [dev-dependencies]
 aws-lc-rs = { workspace = true }

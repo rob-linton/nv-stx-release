@@ -118,6 +118,8 @@ type Written = (RecordId, Vec<u8>, [u8; 16]);
 #[derive(Default)]
 struct MemStore {
     written: Mutex<Vec<Written>>,
+    /// BENCH ARM (A): the OBJECT_META TLV value (type 0x0008) of each record that carries one, with its record ID.
+    metas: Mutex<Vec<(RecordId, Vec<u8>)>>,
 }
 
 impl EncodedStore for MemStore {
@@ -131,6 +133,12 @@ impl EncodedStore for MemStore {
         for r in batch.records {
             let n = w.len() as u64;
             w.push((r.record_id, r.payload.to_vec(), *r.staging_lease.as_bytes()));
+            if let Some(t) = r.tlvs.iter().find(|t| t.typ == 0x0008) {
+                self.metas
+                    .lock()
+                    .unwrap()
+                    .push((r.record_id, t.value.clone()));
+            }
             out.push(DurabilityReceipt {
                 receipt_version: 1,
                 record_id: r.record_id,
@@ -2021,6 +2029,8 @@ mod bed_rerun {
                     live,
                     // the record path: this test watches the records' staging lease
                     limits: RECORD_PATH,
+                    #[cfg(feature = "bench-ack-before-publish")]
+                    bench: None,
                 },
                 script,
                 Seq(0xC1),
@@ -2195,6 +2205,540 @@ mod bed_rerun {
             );
             assert_eq!(s.sent.len(), 1, "only Accepted: {:?}", s.sent);
             assert_eq!(publisher.count(), 0);
+        }
+
+        /// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): the PUT arm under an active bench start.
+        #[cfg(feature = "bench-ack-before-publish")]
+        mod bench {
+            use super::*;
+
+            use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+            use std::sync::{Arc, Condvar, Mutex};
+
+            use nv_stx_object_io::pipeline::engine::PutCondition;
+
+            use crate::exec::bench_ack::{BenchAck, BenchPut, BgPublish, READ_BARRIER};
+            use crate::exec::put::Early;
+            use crate::exec::reclaim::Reclaimer;
+
+            /// What one background publication carried: its commit, generation, ETag, and whether every record's staging
+            /// lease was still live when it ran.
+            type Published = (CommitId, InternalGenerationId, Vec<u8>, bool);
+
+            /// A background publication port that holds every publication until [`Held::release`], then records it and
+            /// commits it.
+            #[derive(Default)]
+            struct Held {
+                open: Mutex<bool>,
+                cv: Condvar,
+                seen: Mutex<Vec<Published>>,
+                live: Option<Arc<Reclaimer>>,
+            }
+
+            impl Held {
+                fn release(&self) {
+                    *self.open.lock().unwrap() = true;
+                    self.cv.notify_all();
+                }
+
+                fn seen(&self) -> Vec<Published> {
+                    self.seen.lock().unwrap().clone()
+                }
+            }
+
+            impl Publish for Held {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    let mut open = self.open.lock().unwrap();
+                    while !*open {
+                        open = self.cv.wait(open).unwrap();
+                    }
+                    drop(open);
+                    let live = self.live.as_ref().is_some_and(|l| {
+                        !req.receipts.is_empty()
+                            && req
+                                .receipts
+                                .iter()
+                                .all(|r| l.live().is_live(r.staging_lease_id))
+                    });
+                    self.seen.lock().unwrap().push((
+                        req.commit_id,
+                        req.put.generation,
+                        req.etag.clone(),
+                        live,
+                    ));
+                    Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: 1,
+                        commit_id: req.commit_id,
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                    })
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    Ok(Reconciled::Absent)
+                }
+            }
+
+            fn runtime() -> tokio::runtime::Runtime {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+            }
+
+            fn bench(
+                ack: &Arc<BenchAck>,
+                held: &Arc<Held>,
+                live: Option<&Arc<Reclaimer>>,
+                rt: &tokio::runtime::Runtime,
+            ) -> BenchPut {
+                BenchPut {
+                    ack: Arc::clone(ack),
+                    publisher: Arc::clone(held) as Arc<dyn BgPublish>,
+                    live: live.cloned(),
+                    rt: rt.handle().clone(),
+                }
+            }
+
+            /// One admitted 3-byte PUT over `script` under `bench`, with `limits`, on `rt` (the caller keeps it for the
+            /// background publication); `publisher` is the normal path's port.
+            fn serve_bench(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                limits: EngineLimits,
+            ) -> Result<px::Completed, PutFailure> {
+                serve_bench_on(script, publisher, bench, rt, limits, &MemStore::default())
+            }
+
+            /// [`serve_bench`] over the caller's `store`, so a test reads what it wrote.
+            fn serve_bench_on(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                limits: EngineLimits,
+                store: &MemStore,
+            ) -> Result<px::Completed, PutFailure> {
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                let mut fx = Fx::from(spec());
+                let g = reserve_write(&mut fx, A, 1);
+                let mut env =
+                    put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+                set_attempt(&mut env, 1);
+                let a = admitted(fx.admit(&env, fx.at(1)));
+                let meters = PutMeters::default();
+                route_put_with(
+                    PutArgs {
+                        session: &fx.s,
+                        admitted: a,
+                        lb: lb_peer(),
+                        lb_admission: lb_service().admission,
+                        reads: &reads,
+                        store,
+                        scope: store_scope(),
+                        reclaim: None,
+                        publisher,
+                        rt: rt.handle(),
+                        keys: &KeyProviderHandle::Absent,
+                        meters: &meters,
+                        live: None,
+                        limits,
+                        bench,
+                    },
+                    script,
+                    Seq(0xC1),
+                )
+            }
+
+            /// The hard gate's behaviour half, ALLOW: under an active bench start an eligible PUT is answered with its
+            /// `Completed` while its publication is still held (nothing published on either port); its staging lease
+            /// stays live after the request returned; a GET of its bucket (the exec read barrier's wait) does not go
+            /// ahead of the publication; and the publication, once released, is the answered commit, generation and
+            /// ETag, counted as published.
+            #[test]
+            fn an_eligible_put_is_answered_before_its_publication_commits() {
+                let rt = runtime();
+                let live = Arc::new(Reclaimer::new(Duration::from_secs(3600)));
+                let held = Arc::new(Held {
+                    live: Some(Arc::clone(&live)),
+                    ..Held::default()
+                });
+                let ack = Arc::new(BenchAck::default());
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, Some(&live), &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .unwrap();
+                let answered = committed_put(&c).clone();
+                assert_eq!(answered.etag, pv("etag-abc"));
+                // answered while the publication is held: nothing is published on either port yet
+                assert!(held.seen().is_empty());
+                assert_eq!(sync.count(), 0);
+                let b: BucketId = tid(BUCKET);
+                assert_eq!(ack.pending(b), 1);
+                let done = AtomicBool::new(false);
+                std::thread::scope(|sc| {
+                    let get = sc.spawn(|| {
+                        let ok = ack.wait_bucket(b, READ_BARRIER);
+                        done.store(true, AtomicOrdering::SeqCst);
+                        ok
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert!(
+                        !done.load(AtomicOrdering::SeqCst),
+                        "a GET of the bucket went ahead of the publication"
+                    );
+                    held.release();
+                    assert!(get.join().unwrap());
+                });
+                let seen = held.seen();
+                assert_eq!(seen.len(), 1);
+                let (commit, generation, etag, lease_live) = &seen[0];
+                assert_eq!(commit.as_bytes().as_slice(), answered.commit_id.as_slice());
+                assert_eq!(
+                    generation.as_bytes().as_slice(),
+                    answered.internal_generation.as_slice()
+                );
+                assert_eq!(etag, &answered.etag);
+                assert!(
+                    lease_live,
+                    "the staging lease stayed live until the publication"
+                );
+                assert_eq!(ack.counts(), (1, 0));
+                assert_eq!(sync.count(), 0, "the normal port published nothing");
+            }
+
+            /// BENCH ARM (A): with the start's OBJECT_META gate on, an eligible PUT writes one more record after its
+            /// data record and before its answer: an empty one whose OBJECT_META TLV names the answered generation,
+            /// commit and ETag, the bucket, the key and the data record (ID and locator), with the payload's length.
+            /// The publication is still held when the answer arrives. The paired negative: the ceiling alone (gate
+            /// off) writes only the data record.
+            #[cfg(feature = "bench-object-meta")]
+            #[test]
+            fn with_object_meta_the_commit_record_is_durable_before_the_answer() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                for on in [true, false] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = crate::exec::bench_ack::object_meta_gate(
+                        Some(Arc::new(BenchAck::default())),
+                        on,
+                        false,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(ack.object_meta(), on);
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .unwrap();
+                    let answered = committed_put(&c).clone();
+                    assert!(held.seen().is_empty(), "answered before the publication");
+                    let written = store.written.lock().unwrap().clone();
+                    let metas = store.metas.lock().unwrap().clone();
+                    if !on {
+                        assert_eq!(written.len(), 1, "the ceiling alone: the data record only");
+                        assert!(metas.is_empty());
+                        held.release();
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        continue;
+                    }
+                    assert_eq!(written.len(), 2, "the data record, then the commit record");
+                    assert_eq!(written[0].1, b"abc");
+                    assert!(written[1].1.is_empty(), "the commit record has no payload");
+                    assert_eq!(metas.len(), 1);
+                    assert_eq!(metas[0].0, written[1].0);
+                    let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                    let b: BucketId = tid(BUCKET);
+                    assert_eq!(m.bucket, *b.as_bytes());
+                    assert_eq!(
+                        m.generation.as_slice(),
+                        answered.internal_generation.as_slice()
+                    );
+                    assert_eq!(m.commit_id.as_slice(), answered.commit_id.as_slice());
+                    assert_eq!(m.etag, answered.etag);
+                    assert_eq!(m.logical_length, 3);
+                    assert_eq!(m.records.len(), 1);
+                    assert_eq!(m.records[0].record_id, *written[0].0.as_bytes());
+                    held.release();
+                    assert!(ack.wait_bucket(b, READ_BARRIER));
+                }
+            }
+
+            /// The start's second gate: DENY, the OBJECT_META key without an active ceiling refuses the start; ALLOW,
+            /// with one it turns the record on; and without the key an active ceiling stays without it.
+            #[cfg(feature = "bench-object-meta")]
+            #[test]
+            fn the_object_meta_key_needs_an_active_ceiling() {
+                use crate::exec::bench_ack::object_meta_gate;
+                assert!(object_meta_gate(None, true, false).is_err());
+                assert!(object_meta_gate(None, false, false).unwrap().is_none());
+                let on =
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), true, false).unwrap();
+                assert!(on.is_some_and(|a| a.object_meta() && !a.one_sync()));
+                let off =
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), false, false).unwrap();
+                assert!(off.is_some_and(|a| !a.object_meta()));
+                // the 1-sync key needs the 2-sync key (DENY), and with it selects the 1-sync form (ALLOW)
+                assert!(
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), false, true).is_err()
+                );
+                let one =
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), true, true).unwrap();
+                assert!(one.is_some_and(|a| a.object_meta() && a.one_sync()));
+            }
+
+            /// BENCH ARM (A) 1-sync: an eligible one-record PUT writes nothing until its verdict, then exactly one
+            /// record, its data, whose header carries the OBJECT_META naming itself as the whole object (no record
+            /// list), before the answer; the publication (still held at the answer) gets that record's receipt.
+            #[cfg(feature = "bench-object-meta")]
+            #[test]
+            fn one_sync_the_data_record_carries_the_mark_under_one_write() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(
+                    Some(Arc::new(BenchAck::default())),
+                    true,
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap();
+                let answered = committed_put(&c).clone();
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let written = store.written.lock().unwrap().clone();
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(written.len(), 1, "one record, one write: {written:?}");
+                assert_eq!(written[0].1, b"abc");
+                assert_eq!(metas.len(), 1);
+                assert_eq!(metas[0].0, written[0].0, "the data record carries the mark");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert!(m.carrier_is_object && m.records.is_empty());
+                assert_eq!(
+                    m.generation.as_slice(),
+                    answered.internal_generation.as_slice()
+                );
+                assert_eq!(m.etag, answered.etag);
+                assert_eq!(m.logical_length, 3);
+                held.release();
+                let b: BucketId = tid(BUCKET);
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// BENCH ARM (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
+            /// the synchronous path; its record is written first as a plain data record (no mark: nothing early was
+            /// answered), and the normal port publishes it with that record before the answer.
+            #[cfg(feature = "bench-object-meta")]
+            #[test]
+            fn one_sync_a_held_put_without_an_early_place_writes_a_plain_record_then_publishes() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(
+                    Some(Arc::new(BenchAck::default())),
+                    true,
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+                let b: BucketId = tid(BUCKET);
+                let full: Vec<_> = (0..crate::exec::bench_ack::MAX_PENDING)
+                    .map(|_| ack.admit(b, b"another-key").expect("harness: a place"))
+                    .collect();
+                assert!(ack.admit(b, b"another-key").is_none(), "harness: full");
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap();
+                assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+                let written = store.written.lock().unwrap().clone();
+                assert_eq!(written.len(), 1);
+                assert!(
+                    store.metas.lock().unwrap().is_empty(),
+                    "no mark on the fallback"
+                );
+                assert_eq!(sync.count(), 1, "published before its answer");
+                assert_eq!(sync.seen.borrow()[0].records, vec![written[0].0]);
+                assert!(held.seen().is_empty());
+                for t in &full {
+                    ack.finish(t);
+                }
+            }
+
+            /// DENY (never answered early): a PUT the ceiling does not cover takes the normal synchronous path under an
+            /// active bench start. Here a B4 inline body (the server's default limits): the normal port publishes it
+            /// before its answer, and nothing is queued in the background.
+            #[test]
+            fn an_ineligible_put_takes_the_normal_path() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = Arc::new(BenchAck::default());
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    EngineLimits::DEFAULT,
+                )
+                .unwrap();
+                assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+                assert_eq!(sync.count(), 1, "published before its answer");
+                assert!(
+                    sync.seen.borrow()[0].inline.is_some(),
+                    "harness: the inline body"
+                );
+                assert!(held.seen().is_empty());
+                assert_eq!(ack.pending(tid(BUCKET)), 0);
+                assert_eq!(ack.counts(), (0, 0));
+            }
+
+            /// DENY: an eligible PUT whose permit fails (a wrong tag) is refused exactly as on the normal path, before
+            /// any answer; its background publication never runs and its place is released.
+            #[test]
+            fn an_eligible_put_with_a_bad_permit_is_refused_and_publishes_nothing() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = Arc::new(BenchAck::default());
+                let sync = Pub::new(Then::Commit);
+                let mut p = permit_abc();
+                auth(&mut p).value[0] ^= 1;
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(b"abc", crc32c(b"abc")),
+                    ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let f = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .unwrap_err();
+                assert_eq!(f.status, RpcStatus::PermitMismatch);
+                assert!(
+                    ack.wait_bucket(tid(BUCKET), READ_BARRIER),
+                    "its place is released"
+                );
+                assert!(held.seen().is_empty());
+                assert_eq!(sync.count(), 0);
+                assert_eq!(ack.counts(), (0, 0));
+            }
+
+            /// DENY: a PUT with a precondition (`If-None-Match` or `If-Match`, guard G3) is never answered early: it is
+            /// not eligible, and `permit_early` refuses it rather than answer it. PRESERVE: its unconditional twin is
+            /// eligible and is answered with a job holding its one record.
+            #[test]
+            fn a_precondition_put_is_never_answered_early() {
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                for condition in [
+                    PutCondition::IfNoneMatchAny,
+                    PutCondition::IfMatch(b"\"etag\"".to_vec()),
+                ] {
+                    let mut fx = Fx::std();
+                    let store = MemStore::default();
+                    let mut put = open(&mut fx, &store, 3);
+                    send(&fx, &mut put, b"abc");
+                    assert!(
+                        put.early_eligible(),
+                        "harness: the unconditional stream is eligible"
+                    );
+                    put.with_condition(condition);
+                    assert!(!put.early_eligible());
+                    let early = bed_view::block(put.permit_early(
+                        &fx.s,
+                        &reads,
+                        lb_service().admission,
+                        &permit_abc(),
+                        audit_ok(),
+                        LAST_MODIFIED_NS,
+                        fx.at(3),
+                    ));
+                    assert!(
+                        matches!(early, Early::Answer(PutAnswer::Refused(_))),
+                        "{early:?}"
+                    );
+                }
+                let mut fx = Fx::std();
+                let store = MemStore::default();
+                let mut put = open(&mut fx, &store, 3);
+                send(&fx, &mut put, b"abc");
+                match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &permit_abc(),
+                    audit_ok(),
+                    LAST_MODIFIED_NS,
+                    fx.at(3),
+                )) {
+                    Early::Acked(c, job) => {
+                        assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+                        assert_eq!(job.ready.receipts().len(), 1);
+                        assert_eq!(job.commit_id, put.commit_id());
+                    }
+                    other => panic!("not answered: {other:?}"),
+                }
+                assert_eq!(put.state(), PutState::Committed);
+            }
         }
     }
 }

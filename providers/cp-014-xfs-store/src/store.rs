@@ -880,6 +880,93 @@ impl XfsStore {
         Ok(out)
     }
 
+    /// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): every committed
+    /// object of the scope's allocation, read from the blocks alone: the OBJECT_META of each record that carries one,
+    /// segment by segment in file order, each with the receipt of the record that carries it (the whole object in the
+    /// 1-sync form), rebuilt from the record's verified prefix and trailer exactly as the write issued it, except
+    /// `sync_seq` (a lane counter, never on disk: 0). What a crash replay publishes into the index
+    /// (`small-put-parity-replay.md` §5). A carrier whose trailer does not verify was never answered and lists nothing.
+    ///
+    /// # Errors
+    /// [`Self::scan_blocking`]'s, and unlike it a segment that cannot be read is an error (a recovery that skipped it
+    /// would lose its commits); `PF_FORMAT_UNSUPPORTED` for a malformed OBJECT_META.
+    #[cfg(feature = "bench-object-meta")]
+    pub fn scan_object_meta_blocking(
+        &self,
+        scope: &StoreScope,
+    ) -> Result<Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>, PfError> {
+        use nv_stx_format::object_meta::ObjectMetaV1;
+        use nv_stx_types::id::SecurityDomainId;
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let Ok(s) = open_dir(self.root.as_fd(), &format!("{}/s", allocation_dir(&alloc))) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for ss in dir_names(&s)? {
+            let Some([b]) = parse_hex::<1>(&ss) else {
+                continue;
+            };
+            let sub = open_dir(s.as_fd(), &format!("{b:02x}"))?;
+            for name in dir_names(&sub)? {
+                let Some(id) = name.strip_suffix(b".seg").and_then(parse_hex::<16>) else {
+                    continue;
+                };
+                if id[0] != b {
+                    continue;
+                }
+                let scan = scan_segment(self.root.as_fd(), &alloc, &id, self.reg.as_ref())?;
+                // SEAM-04 INV-PF-09: a segment of another tenant or namespace is never read for this scope
+                if scan.header.tenant_id != *scope.tenant.as_bytes()
+                    || scan.header.namespace_id != *scope.namespace.as_bytes()
+                {
+                    continue;
+                }
+                // a scan that stopped early would drop the marks after it: an error, never a silent short list
+                if !scan.clean {
+                    return Err(NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build());
+                }
+                for r in &scan.records {
+                    let (Some(v), Some(c)) = (&r.object_meta, r.carrier) else {
+                        continue;
+                    };
+                    let malformed = || NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build();
+                    // SEAM-04 INV-PF-11: the record verified complete; these are the values its receipt carried
+                    let receipt = DurabilityReceipt {
+                        receipt_version: RECEIPT_VERSION,
+                        record_id: RecordId::from_bytes(r.record_id).map_err(|_| malformed())?,
+                        tenant: scope.tenant,
+                        namespace: scope.namespace,
+                        security_domain: SecurityDomainId::from_bytes(
+                            scan.header.security_domain_id,
+                        )
+                        .map_err(|_| malformed())?,
+                        node: self.cfg.node,
+                        locator: r.locator,
+                        allocation_generation: scope.allocation_generation,
+                        logical_length: c.logical_length,
+                        stored_length: c.stored_length,
+                        prefix_crc32c: r.locator.prefix_crc,
+                        payload_crc32c: c.payload_crc32c,
+                        representation: c.representation,
+                        flush_profile: self.cfg.flush_profile,
+                        qualification: self.cfg.qualification,
+                        sync_seq: 0,
+                        writer_epoch: scan.header.writer_epoch,
+                        staging_lease_id: StagingLeaseId::from_bytes(r.staging_lease_id)
+                            .map_err(|_| malformed())?,
+                        provider_digest: self.cfg.provider_digest,
+                        scope_capability: scope.capability,
+                    };
+                    out.push((ObjectMetaV1::decode(v)?, receipt));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// (WP-D0-13 task 6) [`EncodedStore::reclaim_dead_segment`], synchronously.
     ///
     /// The lane race: every lane writing `segment` is ended while the lane map's lock is held (no writer reaches it

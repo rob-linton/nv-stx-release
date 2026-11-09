@@ -1689,6 +1689,99 @@ mod tests {
         assert!(f.ok(), "{f:?}");
     }
 
+    /// Storage's bench ceiling (XO GO 8 November 2026: a PUT acknowledged before its publication, not crash-safe) can
+    /// never be a release artifact. DENY, from dist's own selection over the real manifest: no build `build_matrix`
+    /// accepts for nv-stx-storage (the `default` set of bluefield, the `generic` set of generic-host, the features `run`
+    /// derives) enables `bench-ack-before-publish`, transitively; and a caller who adds it with `--features` is refused
+    /// by the graph audit dist runs on the resolved graph (`forbidden_feature`). PRESERVE: the matrix is not empty, the
+    /// feature is declared (so the closure check can see it), and the bed build dist does make (`bed-config-source`, as
+    /// tools/pilot/build-pilot-binaries.sh asks for) passes the same audit.
+    #[test]
+    fn the_bench_ceiling_is_in_no_dist_build_and_refused_in_every_artifact() {
+        const BENCH: &str = "bench-ack-before-publish";
+        const STORAGE: &str = "nv-stx-storage";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let pkg = ws
+            .pkgs
+            .get(STORAGE)
+            .expect("storage is a workspace package");
+        assert!(
+            pkg.features.contains_key(BENCH),
+            "harness: the feature is declared"
+        );
+        let builds = build_matrix(pkg);
+        assert!(!builds.is_empty(), "harness: dist builds storage");
+        for b in &builds {
+            let mut roots: Vec<&str> = b.features.iter().map(String::as_str).collect();
+            if !b.no_default_features {
+                roots.push("default");
+            }
+            for root in roots {
+                let c = crate::layers::feature_closure(pkg, root);
+                assert!(
+                    !c.contains(BENCH),
+                    "{STORAGE} {} {} {:?}: `{root}` reaches {BENCH}",
+                    b.class,
+                    b.target,
+                    b.deployment_profile
+                );
+            }
+        }
+        let audit = |feats: &[&str]| {
+            let mut f = Findings::default();
+            audit_graph(STORAGE, "card", &[n(STORAGE, feats)], &layers(), &mut f);
+            f
+        };
+        let f = audit(&["generic", "bed-config-source", BENCH]);
+        assert!(f.has(&format!("{STORAGE}/{BENCH}")), "{f:?}");
+        assert!(forbidden_feature(BENCH));
+        let f = audit(&["generic", "bed-config-source", "bed-file-identity"]);
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// Option (A)'s bench arm (XO, 8 November 2026): `bench-object-meta` is declared on storage, object-io, the
+    /// format crate and CP-014; no dist build of storage reaches it from its roots, and the artifact audit refuses it
+    /// by name (DENY), while the same build without it passes (the PRESERVE half above).
+    #[test]
+    fn the_object_meta_arm_is_in_no_dist_build_and_refused_in_every_artifact() {
+        const ARM: &str = "bench-object-meta";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        for p in [
+            "nv-stx-storage",
+            "nv-stx-object-io",
+            "nv-stx-format",
+            "nv-stx-cp-014-xfs-store",
+        ] {
+            let pkg = ws.pkgs.get(p).expect("a workspace package");
+            assert!(pkg.features.contains_key(ARM), "harness: {p} declares it");
+        }
+        let pkg = ws.pkgs.get("nv-stx-storage").expect("storage");
+        let builds = build_matrix(pkg);
+        assert!(!builds.is_empty(), "harness: dist builds storage");
+        for b in &builds {
+            let mut roots: Vec<&str> = b.features.iter().map(String::as_str).collect();
+            if !b.no_default_features {
+                roots.push("default");
+            }
+            for root in roots {
+                assert!(
+                    !crate::layers::feature_closure(pkg, root).contains(ARM),
+                    "`{root}` reaches {ARM}"
+                );
+            }
+        }
+        assert!(forbidden_feature(ARM));
+        let mut f = Findings::default();
+        audit_graph(
+            "nv-stx-storage",
+            "card",
+            &[n("nv-stx-storage", &["generic", "bed-config-source", ARM])],
+            &layers(),
+            &mut f,
+        );
+        assert!(f.has(&format!("nv-stx-storage/{ARM}")), "{f:?}");
+    }
+
     #[test]
     fn ct_ws_07_core_only_closure_and_positive_control() {
         let mut f = Findings::default();
