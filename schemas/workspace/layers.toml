@@ -221,7 +221,7 @@ allowed-literals = [
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
-"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's data path (`bed-config-source`)
+"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "bootstrap-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's data path (`bed-config-source`); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]
