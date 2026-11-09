@@ -352,6 +352,17 @@ where
             .ok()
             .and_then(|c| release_state_from_code(c).ok())
             .ok_or_else(malformed)?;
+        // SEAM-03 INV-MD-34: S4.6 (the XO's fail-closed ruling, 9 November 2026): a version named by its token must be
+        // one a client can see. Only a `Versioned` version has a token; a null version's public ID is `null` (read
+        // through the head above), and a superseded null version is gone to clients while its rows await reclamation.
+        // So `Id(t)` naming a null version, current or superseded, is concealed exactly as an absent one (a version a
+        // DELETE removed has no row and is concealed above), never served
+        if matches!(req.version, PublicVersionSelector::Id(_))
+            && PublicVersionKind::try_from(version.public_version)
+                != Ok(PublicVersionKind::Versioned)
+        {
+            return Err(concealed());
+        }
         // M6: the public version from the stored kind; the ID derives from the generation
         let public_version = match PublicVersionKind::try_from(version.public_version) {
             Ok(PublicVersionKind::Versioned) => {

@@ -914,6 +914,115 @@ fn version_reads_resolve_under_the_exact_key_only() {
     assert_eq!(ask(&foreign, &lb(), &named(KEY, 0x77)), absent);
 }
 
+/// S4.6, the XO's fail-closed ruling (9 November 2026): a GET or HEAD naming a version by its token reads it only while a
+/// client can see it.
+/// ALLOW: an older `Versioned` version (0x77, while the head names another current version) still reads by its ID; the
+/// key's null version reads by `null`.
+/// DENY, each the concealed miss an absent key answers (404 NoSuchVersion at the lb): the token of a version after a
+/// DELETE ?versionId removed it (its version and release rows gone, as `delete_named` leaves them), the token of a
+/// superseded null version (its rows still stored, the head naming another null version), and the token of the key's
+/// current null version (its ID is `null`, never a token).
+#[test]
+fn a_named_version_reads_only_while_it_is_live() {
+    let fx = fixture();
+    let req_of = |selector| {
+        req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            KEY,
+            selector,
+        )
+    };
+    let named = req_of(PublicVersionSelector::Id(VersionToken::of(gen_(0x77))));
+    let key = || ObjectKey::from_wire_bytes(KEY).unwrap();
+    // the head as later commits left it: another current version (a delete marker a later key DELETE wrote, so R8 needs
+    // no manifest), and `null_version`
+    let rewrite_head = |m: &mut MemPolicyStore, null_version: Vec<u8>| {
+        put(
+            m,
+            &a(),
+            ObjectHeadKey {
+                bucket: bucket(),
+                key: key(),
+            }
+            .encode_in(&a())
+            .unwrap(),
+            &ObjectHead {
+                current: gen_(0x79).as_bytes().to_vec(),
+                current_kind: EntryKind::DeleteMarker as i32,
+                last_version_seq: 5,
+                null_version,
+                summary: Some(nv_stx_metadata::records::publication::HeadSummary {
+                    logical_length: 0,
+                    etag: vec![],
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                }),
+                // the value header's record_revision (`encode_owned` writes 1)
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                ..Default::default()
+            },
+        );
+    };
+    let absent = ask(
+        &adapter(&fx, store_with(&[object(a())])),
+        &lb(),
+        &req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            b"no/such/key",
+            PublicVersionSelector::Current,
+        ),
+    );
+    assert_eq!(absent, Err(err::ERR_CONCEALED_NOT_FOUND));
+
+    // ALLOW: an older Versioned version reads by its ID
+    let mut m = store_with(&[object(a())]);
+    rewrite_head(&mut m, Vec::new());
+    let plan = ask(&adapter(&fx, m), &lb(), &named).unwrap();
+    assert_eq!(plan.generation, gen_(0x77));
+
+    // DENY: after DELETE ?versionId removed it
+    let mut m = store_with(&[object(a())]);
+    rewrite_head(&mut m, Vec::new());
+    for k in [
+        ObjectVersionKey {
+            bucket: bucket(),
+            key: key(),
+            generation: gen_(0x77),
+        }
+        .encode_in(&a())
+        .unwrap(),
+        VersionReleaseRowKey {
+            bucket: bucket(),
+            key: key(),
+            generation: gen_(0x77),
+        }
+        .encode_in(&a())
+        .unwrap(),
+    ] {
+        m.remove(&k);
+    }
+    assert_eq!(ask(&adapter(&fx, m), &lb(), &named), absent);
+
+    // DENY: a superseded null version's token (the head names null version 0x7A)
+    let mut null_obj = object(a());
+    null_obj.public_kind = PublicVersionKind::Null;
+    let mut m = store_with(&[null_obj]);
+    rewrite_head(&mut m, gen_(0x7A).as_bytes().to_vec());
+    assert_eq!(ask(&adapter(&fx, m), &lb(), &named), absent);
+
+    // DENY: the current null version's token; ALLOW: the same version by `null`
+    let mut null_obj = object(a());
+    null_obj.public_kind = PublicVersionKind::Null;
+    let mut m = store_with(&[null_obj]);
+    rewrite_head(&mut m, gen_(0x77).as_bytes().to_vec());
+    let ad = adapter(&fx, m);
+    assert_eq!(ask(&ad, &lb(), &named), absent);
+    let plan = ask(&ad, &lb(), &req_of(PublicVersionSelector::Null)).unwrap();
+    assert_eq!(plan.generation, gen_(0x77));
+    assert_eq!(plan.public_version, None, "a null version's ID is `null`");
+}
+
 #[test]
 fn deny_layouts_outside_the_skeleton_and_bad_pages() {
     let fx = fixture();
