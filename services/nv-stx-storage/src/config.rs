@@ -159,6 +159,11 @@ struct NamespaceProfiles {
     /// default (`EngineLimits::DEFAULT.inline_max`).
     #[serde(default)]
     inline_max_bytes: Option<u64>,
+    /// S4.2 slice (d) (`namespace_profiles.content_type_index`): run the built-in content_type index consumer for every
+    /// namespace (every PUT and Complete then also writes its `object.committed` event). Absent or false: off, no path
+    /// changes.
+    #[serde(default)]
+    content_type_index: bool,
 }
 
 /// The key path of the B4 inline threshold.
@@ -412,6 +417,10 @@ pub(crate) struct StorageConfig {
     /// B4: the inline threshold in bytes ([`INLINE_MAX_KEY`]); `None` keeps the engine default.
     #[cfg(feature = "bed-config-source")]
     pub(crate) inline_max: Option<u64>,
+    /// S4.2 slice (d): the content_type index consumer runs (`namespace_profiles.content_type_index`); false (the default) keeps
+    /// every path as it was.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) content_type_index: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
@@ -792,6 +801,8 @@ fn parse_inner(
         get_whole_digest_on,
         #[cfg(feature = "bed-config-source")]
         inline_max,
+        #[cfg(feature = "bed-config-source")]
+        content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
         generation: eff.generation,

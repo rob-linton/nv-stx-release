@@ -1503,7 +1503,7 @@ fn complete_reads_its_parts_in_batches_not_once_per_part() {
 #[test]
 fn complete_commits_exactly_one_object_committed_with_the_final_size() {
     use crate::pipeline::committed_event::{Committed, partition_of};
-    use crate::pipeline::publication::tests::committed_events;
+    use crate::pipeline::publication::tests::{committed_events, index_entry_keys};
     let listed = |e2: &'static [u8]| {
         vec![
             ListedPart {
@@ -1554,6 +1554,9 @@ fn complete_commits_exactly_one_object_committed_with_the_final_size() {
     // a second Complete of the same upload is refused and commits nothing
     assert!(complete_event(&md, &ctx, KEY, &listed(E2), 0xC6, Some(id)).is_err());
     assert_eq!(committed_events(&md, &ctx).len(), 1);
+    // S4.2 (d) T-a (the XO's async ruling): neither the parts nor the Complete write an IndexEntry 0x50
+    assert!(index_entry_keys(&none).is_empty());
+    assert!(index_entry_keys(&md).is_empty());
 }
 
 /// WP-D0-13 task 6 (XO ruling, 7 November 2026): an Abort commits its `gc.handoff` (the upload, for CP-017 to find
