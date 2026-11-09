@@ -5,8 +5,9 @@
 //! Since SEAM-12 0.8 its unix half exists: [`bind_unix`] opens a `Unix` plan's stream socket with the registry's mode
 //! and the SEAM-19 §3.9 group, and [`UnixListenerHandle::accept`] returns each connection with the sealed
 //! [`PeerCred`] (INV-NET-39, INV-NET-40). [`bind_unix_seqpacket`] is its seqpacket half (the same steps and checks,
-//! one code path) for `UnixSeqpacket` rows, and [`UnixSeqpacketListenerHandle::accept`] returns the connected
-//! `SOCK_SEQPACKET` socket with its [`PeerCred`]. The IP half is still P4b.
+//! one code path) for `UnixSeqpacket` rows, resolving a per-role path (`<role>`) from the process's own role, and
+//! [`UnixSeqpacketListener::accept`] returns a [`UnixSeqpacketConn`] (one `send`/`recv` per packet) with its
+//! [`PeerCred`]. The IP half is still P4b.
 
 use core::net::{IpAddr, SocketAddr};
 
@@ -121,8 +122,8 @@ mod unix;
 pub use nv_stx_peer_seal::PeerCred;
 #[cfg(target_os = "linux")]
 pub use unix::{
-    UnixListenerHandle, UnixSeqpacketListenerHandle, bind_unix, bind_unix_seqpacket, group_gid,
-    read_group_gid,
+    UnixListenerHandle, UnixSeqpacketConn, UnixSeqpacketListener, bind_unix, bind_unix_seqpacket,
+    group_gid, read_group_gid, resolve_socket_path,
 };
 
 #[cfg(test)]

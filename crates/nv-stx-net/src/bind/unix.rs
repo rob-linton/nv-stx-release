@@ -2,6 +2,9 @@
 //! the sealed [`PeerCred`], and the `/etc/group` reader that turns a SEAM-19 §3.9 group name into a gid.
 //!
 //! Order, with nothing reachable before ownership and mode are final (nv-stx's ruling, 5 November 2026):
+//! 0. the plan's path is resolved: a per-role row's `<role>` component (0x0005 `svc.supervisor`) becomes the process's
+//!    own role token in the seqpacket half ([`bind_unix_seqpacket`]'s `role`; a role that is no role service is
+//!    [`NetError::SocketRoleUnknown`]); any other `<`/`>` component, and `<role>` in the stream half, is unsafe;
 //! 1. the spec's mode is checked (present, no "other" bit; no group bit when no group is asked for);
 //! 2. every directory from `runtime_dir` down to the socket's own is checked with `lstat`: under an unmapped view
 //!    (euid == overflow) any owner is refused first; otherwise a directory, not a
@@ -50,7 +53,8 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use super::BindPlan;
 use crate::error::NetError;
 use crate::proc_ids;
-use crate::registry::{ListenerSpec, ListenerTransport};
+use crate::registry::{ListenerSpec, ListenerTransport, ROLE_PLACEHOLDER, role_service_token};
+use nv_stx_types::topology::ServiceRole;
 
 /// The listen backlog of a local socket. Local peers are few (nv-stxctl, the role services); a full backlog makes a
 /// connect wait or fail, never queue without bound (SEAM-12 INV-NET-18).
@@ -89,37 +93,89 @@ impl UnixListenerHandle {
 }
 
 /// A bound, listening `SOCK_SEQPACKET` local socket opened by [`bind_unix_seqpacket`] (for example SEAM-12 0x0005
-/// `svc.supervisor`: one message per packet, boundaries kept by the kernel).
+/// `svc.supervisor`: one message per packet, boundaries kept by the kernel). Its own type, never a mode of
+/// [`UnixListenerHandle`]: no stream API reaches a seqpacket socket.
 #[derive(Debug)]
-pub struct UnixSeqpacketListenerHandle {
+pub struct UnixSeqpacketListener {
     listener: OwnedFd,
     path: PathBuf,
 }
 
-impl UnixSeqpacketListenerHandle {
-    /// The socket's path.
+impl UnixSeqpacketListener {
+    /// The socket's path (the resolved one, for a per-role row).
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Accepts one connection (`SOCK_CLOEXEC`, blocking unless the listener was made nonblocking) and returns the
-    /// connected seqpacket socket with the kernel's `SO_PEERCRED` view of the peer, sealed as [`PeerCred`]
-    /// (SEAM-12 INV-NET-39), as [`UnixListenerHandle::accept`] does for a stream.
+    /// Accepts one connection (`SOCK_CLOEXEC`, blocking unless the listener was made nonblocking) and returns it with
+    /// the kernel's `SO_PEERCRED` view of the peer, sealed as [`PeerCred`] (SEAM-12 INV-NET-39), as
+    /// [`UnixListenerHandle::accept`] does for a stream.
     ///
     /// # Errors
     /// [`NetError::SocketIo`] when `accept` or `getsockopt(SO_PEERCRED)` fails; the connection is dropped, never
     /// served without a credential.
-    pub fn accept(&self) -> Result<(OwnedFd, PeerCred), NetError> {
-        let conn = rustix::net::accept_with(&self.listener, SocketFlags::CLOEXEC)
+    pub fn accept(&self) -> Result<(UnixSeqpacketConn, PeerCred), NetError> {
+        let fd = rustix::net::accept_with(&self.listener, SocketFlags::CLOEXEC)
             .map_err(|e| errno("accept", e))?;
-        let cred = seal_peer(conn.as_fd())?;
-        Ok((conn, cred))
+        let cred = seal_peer(fd.as_fd())?;
+        Ok((UnixSeqpacketConn { fd }, cred))
     }
 
-    /// The listener, for a caller that drives it (nonblocking mode, an event loop). Its accepted connections carry no
-    /// [`PeerCred`]: use [`UnixSeqpacketListenerHandle::accept`] for those.
+    /// The listener's descriptor, for a caller that drives it (nonblocking mode, an event loop). Connections it
+    /// accepts itself carry no [`PeerCred`]: use [`UnixSeqpacketListener::accept`] for those.
     pub fn listener(&self) -> BorrowedFd<'_> {
         self.listener.as_fd()
+    }
+}
+
+/// One accepted `SOCK_SEQPACKET` connection: every [`send`](UnixSeqpacketConn::send) is one packet and every
+/// [`recv`](UnixSeqpacketConn::recv) reads exactly one.
+#[derive(Debug)]
+pub struct UnixSeqpacketConn {
+    fd: OwnedFd,
+}
+
+impl UnixSeqpacketConn {
+    /// Sends `msg` as one packet (`MSG_NOSIGNAL`: a closed peer is an `EPIPE` error, never a `SIGPIPE`). The kernel
+    /// sends a seqpacket message whole or not at all.
+    ///
+    /// # Errors
+    /// The OS error (`EMSGSIZE` above the socket's send buffer, `EPIPE` after the peer closed, `EAGAIN` when
+    /// nonblocking and full), or `WriteZero` should the kernel ever report a partial send.
+    pub fn send(&self, msg: &[u8]) -> std::io::Result<()> {
+        let n = rustix::net::send(&self.fd, msg, rustix::net::SendFlags::NOSIGNAL)?;
+        if n != msg.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "partial seqpacket send",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Receives one packet into `buf` and returns its length; 0 once the peer has closed (or for an empty packet).
+    /// A packet longer than `buf` is never returned cut short: it is an `InvalidData` error (the kernel discards the
+    /// rest of a seqpacket message, so the connection should be closed).
+    ///
+    /// # Errors
+    /// The OS error, or `InvalidData` for a packet longer than `buf`.
+    pub fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cap = buf.len();
+        // MSG_TRUNC makes the kernel report the packet's real length, so a short buffer is seen, never a silent cut
+        let (n, full) = rustix::net::recv(&self.fd, buf, rustix::net::RecvFlags::TRUNC)?;
+        if full > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("seqpacket message of {full} bytes exceeds the {cap}-byte buffer"),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+impl AsFd for UnixSeqpacketConn {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 }
 
@@ -168,7 +224,8 @@ const PERM: u32 = 0o7777;
 ///   bit with `group == None`; `group` is `Some(u32::MAX)`; or the plan is not `Unix`, or `spec` is not a unix-stream
 ///   listener (a `UnixSeqpacket` row goes to [`bind_unix_seqpacket`]);
 /// - [`NetError::SocketPathUnsafe`]: the plan's path is absolute, empty, has a `.` or `..`, or a repeated or trailing
-///   `/`; `runtime_dir` is relative or not in plain form (a `.` or `..` component, a repeated or trailing `/`);
+///   `/`, or carries a `<`/`>` template component (a per-role path is resolved only by [`bind_unix_seqpacket`]);
+///   `runtime_dir` is relative or not in plain form (a `.` or `..` component, a repeated or trailing `/`);
 ///   `runtime_dir` or a directory under it on the way is missing, a symlink, not a directory, owned by neither this
 ///   process nor root, or writable by its group or others; the socket's own directory is not this process's; or the
 ///   path holds anything but a socket (left untouched);
@@ -191,6 +248,7 @@ pub fn bind_unix(
         runtime_dir,
         group,
         ListenerTransport::UnixStream,
+        None,
     )?;
     Ok(UnixListenerHandle {
         listener: UnixListener::from(fd),
@@ -199,36 +257,76 @@ pub fn bind_unix(
 }
 
 /// The seqpacket half of [`bind_unix`]: opens a `UnixSeqpacket` row's socket (`SOCK_SEQPACKET`) with the same steps,
-/// checks and errors, from the same code path. The verify of step 7 reads the bound socket's `SO_TYPE` back as
-/// `SOCK_SEQPACKET`; a `UnixStream` spec is [`NetError::SocketModeInvalid`].
+/// checks and errors, from the same code path. The stale-socket probe connects with `SOCK_SEQPACKET`, and the verify
+/// of step 7 reads the bound socket's `SO_TYPE` back as `SOCK_SEQPACKET`; a `UnixStream` spec is
+/// [`NetError::SocketModeInvalid`].
+///
+/// `role` is the process's own role (from its configuration or identity, never a path): a per-role row's path
+/// (0x0005 `svc.supervisor`, `supervisor/<role>/supervisor.sock`) has its [`ROLE_PLACEHOLDER`] component replaced by
+/// [`role_service_token`]`(role)`, so nv-stx-kms binds `supervisor/kms/supervisor.sock`. A path without the
+/// placeholder ignores `role`.
 ///
 /// # Errors
-/// As [`bind_unix`], with "unix-seqpacket" for "unix-stream".
+/// As [`bind_unix`], with "unix-seqpacket" for "unix-stream", and [`NetError::SocketRoleUnknown`] when the path
+/// carries [`ROLE_PLACEHOLDER`] and `role` is no role service (the service exits 78).
 pub fn bind_unix_seqpacket(
     spec: &ListenerSpec,
     plan: &BindPlan,
     runtime_dir: &Path,
     group: Option<u32>,
-) -> Result<UnixSeqpacketListenerHandle, NetError> {
+    role: ServiceRole,
+) -> Result<UnixSeqpacketListener, NetError> {
     let (listener, path) = bind_local(
         spec,
         plan,
         runtime_dir,
         group,
         ListenerTransport::UnixSeqpacket,
+        Some(role),
     )?;
-    Ok(UnixSeqpacketListenerHandle { listener, path })
+    Ok(UnixSeqpacketListener { listener, path })
 }
 
-/// Steps 1-8 for both halves: `want` is the transport the caller opens, and `spec` must be a row of it.
+/// A registry socket path with its [`ROLE_PLACEHOLDER`] component, if any, replaced by `role`'s token: what a role
+/// service binds and what nv-stx-agent connects to, relative to the runtime directory (SEAM-19 §3.7). Pure; the
+/// result is checked for plain form by the `Binder`, not here.
+///
+/// # Errors
+/// [`NetError::SocketRoleUnknown`] when the path carries the placeholder and `role` is no role service;
+/// [`NetError::SocketPathUnsafe`] for any other `<` or `>` in the path.
+pub fn resolve_socket_path(path: &str, role: ServiceRole) -> Result<String, NetError> {
+    resolve(path, Some(role))
+}
+
+/// [`resolve_socket_path`] with `None` for the stream half, which resolves no template: the placeholder is then an
+/// unsafe path, never bound literally.
+fn resolve(path: &str, role: Option<ServiceRole>) -> Result<String, NetError> {
+    let mut out: Vec<&str> = Vec::new();
+    // split, not components(): an empty, `.` or `..` component survives for the plain-form check after
+    for c in path.split('/') {
+        if c == ROLE_PLACEHOLDER {
+            let r = role.ok_or(NetError::SocketPathUnsafe)?;
+            out.push(role_service_token(r).ok_or(NetError::SocketRoleUnknown)?);
+        } else if c.contains(['<', '>']) {
+            return Err(NetError::SocketPathUnsafe);
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out.join("/"))
+}
+
+/// Steps 1-8 for both halves: `want` is the transport the caller opens, and `spec` must be a row of it; `role` is the
+/// seqpacket half's process role for a per-role path.
 fn bind_local(
     spec: &ListenerSpec,
     plan: &BindPlan,
     runtime_dir: &Path,
     group: Option<u32>,
     want: ListenerTransport,
+    role: Option<ServiceRole>,
 ) -> Result<(OwnedFd, PathBuf), NetError> {
-    let BindPlan::Unix { path: rel } = plan else {
+    let BindPlan::Unix { path: template } = plan else {
         return Err(NetError::SocketModeInvalid);
     };
     // each half opens only its own transport's rows: a stream row never becomes a seqpacket socket or the reverse
@@ -240,6 +338,8 @@ fn bind_local(
     if spec.transport != want {
         return Err(NetError::SocketModeInvalid);
     }
+    // the per-role path from the process's own role (an unknown role is refused here, before anything exists)
+    let resolved = resolve(template, role)?;
     // Step 1. SEAM-12 INV-NET-40: the registry's mode or nothing; never an "other" bit, never a group bit for a socket
     // that keeps the process's own group
     let mode = spec.socket_mode.ok_or(NetError::SocketModeInvalid)?;
@@ -250,7 +350,7 @@ fn bind_local(
     if group == Some(u32::MAX) {
         return Err(NetError::SocketModeInvalid);
     }
-    let rel = Path::new(rel);
+    let rel = Path::new(&resolved);
     // plain form, as runtime_dir: `components()` would silently drop a `.`, a repeated or a trailing `/`
     if rel.as_os_str().is_empty()
         || !rel.components().all(|c| matches!(c, Component::Normal(_)))
