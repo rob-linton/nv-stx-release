@@ -2363,16 +2363,16 @@ impl ScanKey for ObjectHeadKey {
 
 /// A record whose key tuple starts with an `id128` a [`ScopedRange`] may name, so a scan can stay inside it: ObjectHead
 /// `0x10` (its bucket).
+///
+/// The lead is a [`BucketId`] for every family that has one today, named directly: an associated `type Lead = BucketId`
+/// is a type alias of an ID kind, which SEAM-01's mint scan refuses in a crate with no `[mint.kinds]` row (INV-WS-40).
 pub trait LeadKeyed: Record {
-    /// The typed lead component.
-    type Lead;
     /// The lead's key bytes. `None` is the all-zero lead, only for a family whose §3.4.2 row marks its first component
     /// zero-when-absent (PluginBinding `0x80`'s namespace-level `scope_id`); a `Some` that is all-zero is refused.
-    fn lead_id(lead: &Self::Lead) -> Option<[u8; 16]>;
+    fn lead_id(lead: &BucketId) -> Option<[u8; 16]>;
 }
 
 impl LeadKeyed for ObjectHead {
-    type Lead = BucketId;
     fn lead_id(lead: &BucketId) -> Option<[u8; 16]> {
         Some(*lead.as_bytes())
     }
@@ -2471,7 +2471,6 @@ impl ScanKey for PluginBindingKey {
 
 /// A bucket's bindings are the rows under its `scope_id`.
 impl LeadKeyed for crate::records::plugin_binding::PluginBinding {
-    type Lead = BucketId;
     fn lead_id(lead: &BucketId) -> Option<[u8; 16]> {
         Some(*lead.as_bytes())
     }
@@ -2547,7 +2546,7 @@ impl<R: Record> ScopedRange<R> {
 
     /// The rows of `R`'s family in the scope whose key starts with `lead`.
     #[must_use]
-    pub fn lead(lead: &R::Lead) -> Self
+    pub fn lead(lead: &BucketId) -> Self
     where
         R: LeadKeyed,
     {
