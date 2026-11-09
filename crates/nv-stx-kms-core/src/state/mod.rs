@@ -15,4 +15,5 @@ pub use ausk::{AuskRecord, AuskSigner, AuthoritySigner, MetaSigFault, SignerErro
 pub use store::{
     BackupSnapshot, EntryContext, FormatRefusal, LineageCreate, NamespaceSnapshot, OpenOptions,
     SekSource, Store, StoreError, StoreView, VersionCreate, ViewContext, destroy_commitment,
+    with_current_sek, with_sek_generation,
 };

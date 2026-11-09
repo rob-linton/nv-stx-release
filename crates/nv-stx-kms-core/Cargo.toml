@@ -25,8 +25,8 @@ redb      = { workspace = true }
 tokio     = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 # locked, non-dumpable secret arena (module secret_memory; SEAM-22 INV-KMS-31): mmap/mlock/madvise, page size, rlimit
 rustix    = { workspace = true, features = ["mm", "param", "process"] }
-# SEAM-18 §3.2 (CT-TEL-03): SecretSlot and the Shamir Share/Combined implement nv_stx_telemetry::scope::NeverEmit;
-# L4 -> L1, downward
+# SEAM-18 §3.2 (CT-TEL-03): SecretSlot (which also holds the recombined ARR) and the Shamir Share implement
+# nv_stx_telemetry::scope::NeverEmit; L4 -> L1, downward
 nv-stx-telemetry = { workspace = true }
 
 [dev-dependencies]

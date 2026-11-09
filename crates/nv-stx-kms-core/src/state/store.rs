@@ -50,7 +50,8 @@ use redb::{
 use zeroize::Zeroizing;
 
 use crate::hierarchy::{
-    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal, store_value_nonce,
+    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal, store_value_generation,
+    store_value_nonce,
 };
 use crate::policy::{
     AuditIndex, AuditReserveTier, BepView, DomainView, KeyVersionState, LeaseRecord, PolicyView,
@@ -100,11 +101,46 @@ const fn table(f: Family) -> TableDefinition<'static, &'static [u8], &'static [u
 }
 
 /// The SEK generations this member holds (the locked arena in production; SEAM-22 INV-KMS-31).
+///
+/// Closure access only: a key is lent to `f` for the call and never returned, so an arena-backed source never hands
+/// out a reference that outlives the slot access ([`with_current_sek`] and [`with_sek_generation`] give results).
 pub trait SekSource: Send + Sync {
-    /// The current generation and its key: every new value is sealed under it.
-    fn current(&self) -> (u32, &[u8; KEY_LEN]);
-    /// The key of a generation this member still holds.
-    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]>;
+    /// Runs `f` once with the current generation and its key (every new value is sealed under it); `false` when the
+    /// key could not be reached and `f` did not run.
+    fn with_current(&self, f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool;
+    /// Runs `f` once with the key of `generation`; `false` when this member does not hold it and `f` did not run.
+    fn with_generation(&self, generation: u32, f: &mut dyn FnMut(&[u8; KEY_LEN])) -> bool;
+}
+
+/// [`SekSource::with_current`] with a result: `None` when the key could not be reached.
+pub fn with_current_sek<R>(
+    keys: &dyn SekSource,
+    f: impl FnOnce(u32, &[u8; KEY_LEN]) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    keys.with_current(&mut |generation, key| {
+        if let Some(f) = f.take() {
+            out = Some(f(generation, key));
+        }
+    });
+    out
+}
+
+/// [`SekSource::with_generation`] with a result: `None` when this member does not hold `generation`.
+pub fn with_sek_generation<R>(
+    keys: &dyn SekSource,
+    generation: u32,
+    f: impl FnOnce(&[u8; KEY_LEN]) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    keys.with_generation(generation, &mut |key| {
+        if let Some(f) = f.take() {
+            out = Some(f(key));
+        }
+    });
+    out
 }
 
 /// How [`Store::open`] opens a store.
@@ -489,17 +525,19 @@ fn open_value_with<R: Record>(
 ) -> Result<R, StoreError> {
     let family = R::FAMILY.code();
     let plain = if R::FAMILY.sealed() {
-        store_open(
-            |g| keys.by_generation(g),
-            &value_context::<R>(authority, key),
-            value,
-        )
-        .map_err(|e| match e {
-            StoreGcmError::UnknownVersion(_) => {
-                StoreError::Quarantine(FormatRefusal::RecordRefused { family })
-            }
-            _ => StoreError::Corrupt { family },
-        })?
+        let ctx = value_context::<R>(authority, key);
+        // the generation is read (with store_open's own version and length checks) before the SEK is lent
+        store_value_generation(value)
+            .and_then(|g| {
+                with_sek_generation(keys, g, |sek| store_open(|_| Some(sek), &ctx, value))
+                    .unwrap_or(Err(StoreGcmError::UnknownSekGeneration(g)))
+            })
+            .map_err(|e| match e {
+                StoreGcmError::UnknownVersion(_) => {
+                    StoreError::Quarantine(FormatRefusal::RecordRefused { family })
+                }
+                _ => StoreError::Corrupt { family },
+            })?
     } else {
         Zeroizing::new(value.to_vec())
     };
@@ -515,6 +553,10 @@ impl fmt::Debug for Store {
             .finish_non_exhaustive()
     }
 }
+
+// SEAM-18 INV-TEL-07: the store holds the SEK source and the AuSK signer (S5); Debug shows the authority and the lease
+// bound only
+impl nv_stx_telemetry::scope::NeverEmit for Store {}
 
 fn read_raw(rtx: &ReadTransaction, f: Family, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
     let t = match rtx.open_table(table(f)) {
@@ -823,9 +865,12 @@ impl Store {
         if !R::FAMILY.sealed() {
             return Ok(plain.to_vec());
         }
-        let (generation, sek) = self.keys.current();
-        store_seal(sek, generation, &self.context::<R>(key), &plain, &self.rng)
-            .map_err(|_| StoreError::Crypto)
+        let ctx = self.context::<R>(key);
+        with_current_sek(self.keys.as_ref(), |generation, sek| {
+            store_seal(sek, generation, &ctx, &plain, &self.rng)
+        })
+        .ok_or(StoreError::Crypto)?
+        .map_err(|_| StoreError::Crypto)
     }
 
     fn open_value<R: Record>(&self, key: &[u8], value: &[u8]) -> Result<R, StoreError> {
@@ -1162,10 +1207,13 @@ impl Store {
                     Err(StoreError::AlreadyExists("ausk"))
                 };
             }
-            let (generation, sek) = self.keys.current();
             let ctx = ausk_seal_context(Id16(*self.authority.as_bytes()), key_id);
             // SEAM-22 INV-KMS-03: the AuSK private key is stored only sealed under the SEK, never in plaintext.
-            let wrapped = ausk.seal(sek, &ctx).map_err(|_| StoreError::Crypto)?;
+            let (generation, wrapped) = with_current_sek(self.keys.as_ref(), |generation, sek| {
+                ausk.seal(sek, &ctx).map(|w| (generation, w))
+            })
+            .ok_or(StoreError::Crypto)?
+            .map_err(|_| StoreError::Crypto)?;
             let rec = AuskRecord {
                 key_id,
                 sig_alg: SigAlg::EcdsaP384Sha384,
@@ -2020,12 +2068,12 @@ fn unseal_ausk_in(
         {
             return Err(corrupt);
         }
-        let sek = keys
-            .by_generation(rec.sek_generation)
-            .ok_or(corrupt.clone())?;
         let ctx = ausk_seal_context(Id16(*opts.authority_id.as_bytes()), rec.key_id);
-        let signer = AuskSigner::unseal(arena, rec.key_id, sek, &ctx, &rec.wrapped)
-            .map_err(|e| e.map_or(corrupt.clone(), StoreError::Signer))?;
+        let signer = with_sek_generation(keys, rec.sek_generation, |sek| {
+            AuskSigner::unseal(arena, rec.key_id, sek, &ctx, &rec.wrapped)
+        })
+        .ok_or(corrupt.clone())?
+        .map_err(|e| e.map_or(corrupt.clone(), StoreError::Signer))?;
         // The unwrapped key must be the pinned one, or its signatures would not verify.
         if signer.public_key() != p.public_key {
             return Err(corrupt);
