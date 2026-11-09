@@ -163,6 +163,20 @@ fn package_str(v: &toml::Value, key: &str, path: &Path) -> Result<String, Failur
         .ok_or_else(|| Failure::invalid(format!("{}: no [package] {key}", path.display())))
 }
 
+/// The directory that holds the project's `Cargo.lock` and `rust-toolchain.toml` (WP-D2-01 slice 2). It is the project
+/// itself, or, for a member of a nested workspace with no lock of its own (nv-stx's `plugins/`, OD-WS-05 (a)), the
+/// nearest ancestor whose `Cargo.toml` declares `[workspace]`: the root cargo and rustup resolve the member against.
+pub(crate) fn lock_root(dir: &Path) -> PathBuf {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if dir.join("Cargo.lock").is_file() {
+        return dir;
+    }
+    dir.ancestors()
+        .skip(1)
+        .find(|a| read_toml(&a.join("Cargo.toml")).is_ok_and(|v| v.get("workspace").is_some()))
+        .map_or_else(|| dir.clone(), Path::to_path_buf)
+}
+
 /// Q4 (SEAM-16): name and version come from `nv-stx-plugin.toml`; `Cargo.toml` must agree.
 pub(crate) fn identity(dir: &Path) -> Result<(String, String), Failure> {
     let (plugin_path, cargo_path) = (dir.join("nv-stx-plugin.toml"), dir.join("Cargo.toml"));
@@ -179,8 +193,9 @@ pub(crate) fn identity(dir: &Path) -> Result<(String, String), Failure> {
              nv-stx-plugin.toml is authoritative (SEAM-16 §3.4.1), so change Cargo.toml"
         )));
     }
+    let root = lock_root(dir);
     for f in ["Cargo.lock", "rust-toolchain.toml"] {
-        let p = dir.join(f);
+        let p = root.join(f);
         if !p.is_file() {
             return Err(Failure::new(
                 ErrorKind::NotFound,
@@ -809,6 +824,34 @@ mod tests {
         let e = identity(&d).unwrap_err();
         assert!(e.detail.contains("authoritative"), "{e}");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// WP-D2-01 slice 2: a member of a nested workspace takes its lock and toolchain pin from the workspace root.
+    #[test]
+    fn q4_a_nested_workspace_member_uses_the_workspace_lock_and_pin() {
+        let w = tmp("ws");
+        let m = w.join("member");
+        std::fs::create_dir_all(&m).unwrap();
+        let pkg = "[package]\nname = \"demo\"\nversion = \"0.3.1\"\n";
+        std::fs::write(m.join("nv-stx-plugin.toml"), pkg).unwrap();
+        std::fs::write(m.join("Cargo.toml"), pkg).unwrap();
+        std::fs::write(w.join("Cargo.lock"), "").unwrap();
+        std::fs::write(w.join("rust-toolchain.toml"), "").unwrap();
+        // DENY: an ancestor that is no workspace lends nothing
+        std::fs::write(w.join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        assert_eq!(identity(&m).unwrap_err().kind, ErrorKind::NotFound);
+        // PRESERVE: the workspace root's lock and pin serve its member
+        std::fs::write(
+            w.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n",
+        )
+        .unwrap();
+        assert_eq!(lock_root(&m), std::fs::canonicalize(&w).unwrap());
+        assert_eq!(
+            identity(&m).unwrap(),
+            ("demo".to_owned(), "0.3.1".to_owned())
+        );
+        std::fs::remove_dir_all(&w).ok();
     }
 
     #[test]

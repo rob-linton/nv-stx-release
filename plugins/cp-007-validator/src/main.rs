@@ -26,7 +26,7 @@ fn hide_embargoed(ctx: &MetadataContext) -> Decision {
     }
 }
 
-nv_stx_plugin_sdk::plugin!("cp-007-validator", require_dataset_id, hide_embargoed);
+nv_stx_plugin_sdk::plugin!("nv-stx-cp-007-validator", require_dataset_id, hide_embargoed);
 
 /// Unit tests of this worker's own decision logic: each declared hook has at least one case that continues and one
 /// that does not, built with `MetadataContext::new` and nothing beyond the SDK (SEAM-16 INV-EXT-58). They are never
