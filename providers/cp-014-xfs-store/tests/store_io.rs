@@ -1297,3 +1297,41 @@ fn lane_fanout_at_the_default_four_lanes_turns_over_all_four_and_wraps() {
         assert_eq!(&read_all(&st, &sc, r), p);
     }
 }
+
+/// Zero-ahead's load gate through the store (the store enters its write load around each lane write and its sync):
+/// 1 MiB records written one at a time zero ahead only once `SINGLE_FLIGHT_STREAK` writes in a row ran alone (c1
+/// keeps its sync gain); the ones before leave the segment ending at their record (bytes written once). The oracle
+/// is the filesystem: the segment file's length against the last record's span end. Every record reads back.
+#[test]
+fn a_larger_records_lane_zeros_ahead_only_once_the_stores_writes_run_one_at_a_time() {
+    use nv_stx_cp_014_xfs_store::zero_ahead::SINGLE_FLIGHT_STREAK;
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let d = OWNER.security_domain_id;
+    let ps: Vec<Vec<u8>> = (0..SINGLE_FLIGHT_STREAK)
+        .map(|i| pattern(110 + u64::from(i), 1 << 20))
+        .collect();
+    let mut rs = Vec::new();
+    for (i, (p, id)) in ps.iter().zip(800u64..).enumerate() {
+        let r = block_on(st.write_records(&sc, batch(&[record(id, d, p, &tlvs)])))
+            .unwrap()
+            .remove(0);
+        st.quiesce_zero_ahead();
+        let end = r.locator.offset + u64::from(r.locator.span_len);
+        if i + 1 < SINGLE_FLIGHT_STREAK as usize {
+            assert_eq!(pool_bytes(&pool), end, "write {i}: no zeros yet");
+        } else {
+            assert!(
+                pool_bytes(&pool) > end,
+                "write {i}: single-flight, zeros ahead"
+            );
+        }
+        rs.push(r);
+    }
+    assert_eq!(segments(&pool), 1);
+    for (r, p) in rs.iter().zip(&ps) {
+        assert_eq!(&read_all(&st, &sc, r), p);
+    }
+}
