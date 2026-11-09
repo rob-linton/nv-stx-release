@@ -17,8 +17,8 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, ObjectPrime, exec_facts_of, read_exec_facts, read_exec_facts_at,
-    read_exec_facts_held,
+    ExecFacts, GetHints, HeadOrder, ObjectPrime, exec_facts_of, read_exec_facts,
+    read_exec_facts_at, read_exec_facts_held, read_put_facts_at,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -98,6 +98,38 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         Ok((
             ExecView::from_facts(scope, bucket, peer, peer_admission, facts),
             ts,
+        ))
+    }
+
+    /// [`Self::view_at`] for a one-sync PUT of `key` (S6.23 A2): also the key's head stamp source, read in the same
+    /// snapshot at the PUT's `T` (`HeadOrder::PreTso` when nothing was read: fail-closed).
+    ///
+    /// # Errors
+    /// As [`Self::view`].
+    pub(crate) async fn view_for_put(
+        &self,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: BucketId,
+        key: &nv_stx_types::name::ObjectKey,
+    ) -> Result<(ExecView, Option<u64>, HeadOrder), ReadFailed> {
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
+        if !peer.authorizes(&scope.namespace) {
+            return Ok((
+                ExecView::empty(scope, peer, peer_admission),
+                None,
+                HeadOrder::PreTso,
+            ));
+        }
+        let (facts, ts, order) =
+            read_put_facts_at(&self.store, &self.stand_ins, &scope, bucket, key)
+                .await
+                .map_err(|e| read_failed(&e, &scope))?;
+        Ok((
+            ExecView::from_facts(scope, Some(bucket), peer, peer_admission, facts),
+            ts,
+            order,
         ))
     }
 

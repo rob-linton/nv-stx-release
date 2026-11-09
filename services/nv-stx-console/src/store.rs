@@ -113,12 +113,15 @@ pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
 pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
 /// The only payload version slice 1 writes or reads.
 use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
-/// The role byte of a PDK console (SEAM-23 console role).
+/// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
+pub(crate) const ROLE_PRODUCTION: u8 = 0;
+/// The role byte of a PDK console (SEAM-23 `console_role` code 1).
 pub(crate) const ROLE_PDK: u8 = 1;
 
 /// The `console_role` wire name of role byte `role` (SEAM-23: `production` | `pdk`). Only [`ROLE_PDK`] is `pdk`: any
 /// other byte reads as `production`, the role that never serves `/dev/v1`, so an unknown role is never presented as a
-/// development console. [`decode_identity`] admits only a PDK console today.
+/// development console. [`decode_identity`] admits only [`ROLE_PRODUCTION`] and [`ROLE_PDK`], so a stored identity
+/// only ever reaches this with a known byte.
 pub(crate) fn role_name(role: u8) -> &'static str {
     if role == ROLE_PDK {
         "pdk"
@@ -321,7 +324,8 @@ fn decode_identity(p: &[u8]) -> Option<Identity> {
     let role = c.u8()?;
     let console_id = ConsoleId::from_bytes(c.id()?).ok()?;
     let realm = RealmId::from_bytes(c.id()?).ok()?;
-    (c.0.is_empty() && role == ROLE_PDK).then_some(Identity {
+    // D329a-R2: production or pdk; any other byte fails the open (unknown is refused, never read as production)
+    (c.0.is_empty() && matches!(role, ROLE_PRODUCTION | ROLE_PDK)).then_some(Identity {
         role,
         console_id,
         realm,
