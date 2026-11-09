@@ -502,6 +502,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
         )])
         .expect("one pair")
         .to_cbe_vec(),
+        early_windows: 0,
     }
 }
 
@@ -1209,7 +1210,7 @@ struct Capture;
 
 /// Runs `f` with [`Capture`] installed as the global default, and returns its result and the events this thread
 /// emitted meanwhile. Each libtest test runs on its own thread, so another test's events never appear here.
-fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
+pub(crate) fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let installed =
         *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Capture).is_ok());
@@ -3942,5 +3943,209 @@ mod put_admit_gate {
             ))
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// WP-D1-07 task 3, interim (the XO's order on #1331's MED, 8 November 2026): the PutObject arm's gate step with
+    /// the bed's bucket list, through the bucket name read from the stored `BucketRecord` (the in-memory metadata
+    /// double holds a real encoded record under the PUT's own scope). A listed bucket's PUT goes through `put.admit`
+    /// and a refusing provider refuses it; an unlisted bucket's PUT never reaches the provider; a name lookup that
+    /// finds nothing or fails gates the PUT (fail closed, SEAM-16 INV-EXT-18).
+    mod listed_buckets {
+        use super::*;
+        use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+        use crate::exec::gate_buckets::GateBuckets;
+        use crate::exec::put_admit::admit;
+        use nv_stx_metadata::authority::{
+            BucketRecordKey, MetadataScope, Record, RecordKey, ScopePurpose,
+        };
+        use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+
+        /// The PUT's bucket stored as `name`, a real encoded record under the PUT's scope.
+        fn stored(name: &str) -> Mem {
+            let ctx = put_ctx();
+            let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+            let record = BucketRecord {
+                bucket_id: raw(BUCKET).to_vec(),
+                name: name.as_bytes().to_vec(),
+                owner_principal: raw(0x50).to_vec(),
+                created_at_ns: 1,
+                versioning: Versioning::Enabled as i32,
+                encryption_profile: raw(0x0E).to_vec(),
+                pipeline_generation: 1,
+                bucket_policy_generation: 1,
+                state: BucketState::Active as i32,
+                context: bucket_ctx(BUCKET).to_cbe_vec(),
+            };
+            let mut body = Vec::new();
+            record.encode_body(&mut body).unwrap();
+            let key = BucketRecordKey {
+                bucket: tid(BUCKET),
+            }
+            .encode(&scope)
+            .unwrap();
+            let mem = Mem::default();
+            mem.rows.lock().unwrap().insert(key, (1, body));
+            mem
+        }
+
+        fn deny() -> Fixed {
+            fixed(Ok(GateOutcome::Deny {
+                reason: BoundedReason::new("dataset-id metadata is required"),
+            }))
+        }
+
+        fn calls(g: &Fixed) -> usize {
+            g.1.lock().unwrap().len()
+        }
+
+        fn list() -> GateBuckets {
+            GateBuckets::parse(&["gated-bucket".into()]).unwrap()
+        }
+
+        #[test]
+        fn a_listed_bucket_s_put_goes_through_put_admit_and_a_refusing_provider_refuses_it() {
+            let (mem, ctx, g) = (stored("gated-bucket"), put_ctx(), deny());
+            assert_eq!(
+                block_on(admit(&g, None, &list(), &mem, &ctx, &target(true))),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+            );
+            assert_eq!(calls(&g), 1);
+            // and a provider that lets it through admits it
+            let ok = fixed(Ok(GateOutcome::Continue));
+            assert_eq!(
+                block_on(admit(&ok, None, &list(), &mem, &ctx, &target(true))),
+                Ok(())
+            );
+            assert_eq!(calls(&ok), 1);
+        }
+
+        #[test]
+        fn an_unlisted_bucket_s_put_never_reaches_the_provider() {
+            let (mem, ctx, g) = (stored("plain-bucket"), put_ctx(), deny());
+            let l = list();
+            for _ in 0..2 {
+                assert_eq!(
+                    block_on(admit(&g, None, &l, &mem, &ctx, &target(true))),
+                    Ok(())
+                );
+            }
+            assert_eq!(calls(&g), 0, "the empty plan: no provider call");
+        }
+
+        #[test]
+        fn a_name_lookup_that_finds_nothing_or_fails_gates_the_put() {
+            let (ctx, g) = (put_ctx(), deny());
+            // nothing stored: no name, so the PUT is gated and the refusal stands
+            assert_eq!(
+                block_on(admit(
+                    &g,
+                    None,
+                    &list(),
+                    &Mem::default(),
+                    &ctx,
+                    &target(true)
+                )),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+            );
+            // the read fails (a body that does not decode): gated
+            let mem = stored("plain-bucket");
+            for (_, body) in mem.rows.lock().unwrap().values_mut() {
+                *body = vec![0xFF; 3];
+            }
+            assert_eq!(
+                block_on(admit(&g, None, &list(), &mem, &ctx, &target(true))),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+            );
+            assert_eq!(calls(&g), 2);
+        }
+
+        /// The list-aware `then_put` (the merge of #1353's bucket list with D36 (c)): the PUT arm runs only after the
+        /// listed gate step answered `Ok`. DENY: a listed bucket's refused PUT, and a PUT whose name lookup finds
+        /// nothing (gated, fail closed), never call the arm. PRESERVE: an unlisted bucket's PUT calls it once with no
+        /// provider call, and a listed bucket's PUT that the provider lets through calls it once.
+        #[test]
+        fn then_put_with_the_list_runs_the_put_arm_only_after_the_listed_gate_step() {
+            let ctx = put_ctx();
+            let then_put = |g: &Fixed, mem: &Mem| {
+                let read = std::cell::Cell::new(0);
+                let r = crate::exec::put_admit::then_put(
+                    g,
+                    None,
+                    Some((&list(), mem)),
+                    |f| block_on(f),
+                    &ctx,
+                    &target(true),
+                    || read.set(read.get() + 1),
+                );
+                (r, read.get())
+            };
+            let denied = Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED));
+            // DENY: listed and refused; and nothing stored, so gated and refused
+            let g = deny();
+            assert_eq!(then_put(&g, &stored("gated-bucket")), (denied, 0));
+            assert_eq!(then_put(&g, &Mem::default()), (denied, 0));
+            assert_eq!(calls(&g), 2);
+            // PRESERVE: unlisted, so the empty plan and the arm runs; listed and let through, the arm runs
+            let g = deny();
+            assert_eq!(then_put(&g, &stored("plain-bucket")), (Ok(()), 1));
+            assert_eq!(calls(&g), 0, "the empty plan: no provider call");
+            let ok = fixed(Ok(GateOutcome::Continue));
+            assert_eq!(then_put(&ok, &stored("gated-bucket")), (Ok(()), 1));
+            assert_eq!(calls(&ok), 1);
+        }
+    }
+
+    /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
+    /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
+    /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
+    #[test]
+    fn the_put_arm_reads_its_early_windows_only_after_put_admit_continue() {
+        use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+        use crate::exec::gate_buckets::GateBuckets;
+        // no bucket list: every PUT goes through the gate
+        let no_list = None::<(&GateBuckets, &Mem)>;
+        let ctx = put_ctx();
+        for (gate, want) in [
+            (
+                fixed(Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("dataset-id metadata is required"),
+                })),
+                nv_stx_errors::ext::EXT_HOOK_DENIED,
+            ),
+            (
+                fixed(Err(ExtError::HookTimeout)),
+                nv_stx_errors::ext::EXT_HOOK_TIMEOUT,
+            ),
+            (
+                fixed(Err(ExtError::ProviderUnavailable)),
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+        ] {
+            let read = std::cell::Cell::new(0);
+            let r = crate::exec::put_admit::then_put(
+                &gate,
+                None,
+                no_list,
+                |f| block_on(f),
+                &ctx,
+                &target(false),
+                || read.set(read.get() + 1),
+            );
+            assert_eq!(r, Err((RpcStatus::Failed, want)));
+            assert_eq!(read.get(), 0, "no window read before Continue");
+        }
+        let read = std::cell::Cell::new(0);
+        let allow = fixed(Ok(GateOutcome::Continue));
+        let r = crate::exec::put_admit::then_put(
+            &allow,
+            None,
+            no_list,
+            |f| block_on(f),
+            &ctx,
+            &target(true),
+            || read.set(read.get() + 1),
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(read.get(), 1);
     }
 }

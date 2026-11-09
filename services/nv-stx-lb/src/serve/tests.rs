@@ -1543,6 +1543,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             .expect("registry row 0x0021"),
         storage_payload_rel: crate::config::storage_socket(crate::config::STORAGE_PAYLOAD)
             .expect("registry row 0x0022"),
+        identity_store: None,
         identity: IdentityFiles {
             service_cert_chain: PathBuf::from("/x"),
             service_key: PathBuf::from("/x"),

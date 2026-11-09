@@ -71,17 +71,20 @@ pub(crate) mod audit_sealer;
 pub(crate) mod bed_authority;
 // BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): PUTs answered before their publication; never in a release
 // feature set, refused by `xtask dist`, and active only with the config key and the environment marker
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 pub(crate) mod bench_ack;
-#[cfg(all(test, feature = "bench-ack-before-publish"))]
+#[cfg(all(test, feature = "bed-config-source"))]
 mod bench_ack_tests;
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "bed-config-source")]
 pub(crate) mod bench_replay;
-#[cfg(all(test, feature = "bench-object-meta"))]
+#[cfg(all(test, feature = "bed-config-source"))]
 mod bench_replay_tests;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;
+// WP-D1-07 task 3, interim: the bed's list of buckets bound to the development gate
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod gate_buckets;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod index_feed;
@@ -90,6 +93,9 @@ pub(crate) mod index_feed;
 pub(crate) mod jobs;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
+// S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the bed lock-token key
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod writer_lock;
 // D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
 mod credits;
 mod currency;
@@ -102,6 +108,9 @@ pub(crate) mod serve;
 // S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
 #[cfg(any(test, feature = "bed-config-source"))]
 pub(crate) mod versioning;
+// WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
+#[cfg(any(test, feature = "bed-config-source"))]
+pub(crate) mod destination_grant;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spans;

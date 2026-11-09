@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/pcfg/exact-number.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx PCFG exact-number string and the x-nv-stx-exact-number keyword (SEAM-17 §3.16.4)",
+  "description": "The root is the canonical exact-number string: no exponent, no leading plus, no redundant leading or trailing zero, no negative zero (SEAM-17 §3.16.4 parse_canonical: -?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])? and not \"-0\"; PCFG §2 L50), at most MAX_NUMERIC_TOKEN_CHARS = 64 characters (a descriptor may lower it). $defs/keyword is the value of the x-nv-stx-exact-number schema keyword. Rules a schema cannot express are the engine's (nv-stx-mgmt-api::pcfg exact arithmetic): bounds, inclusivity and step evaluated exactly, never in binary floating point, integral values for kind integer. SEAM-17 names the keyword's members only as kind, optional canonical-string bounds, inclusivity and optional step/step_base: the bound and inclusivity member names are not fixed by the seam text, so the keyword object stays open beyond the members named here.",
+  "$ref": "#/$defs/canonical",
+  "$defs": {
+    "canonical": {
+      "description": "Canonical exact-number string (SEAM-17 §3.16.4).",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])?$",
+      "not": { "const": "-0" }
+    },
+    "positive": {
+      "description": "A canonical exact-number string greater than zero (x-nv-stx-step size > 0; the positive step of PCFG §2 L50).",
+      "allOf": [
+        { "$ref": "#/$defs/canonical" },
+        { "pattern": "^[^-]" },
+        { "not": { "const": "0" } }
+      ]
+    },
+    "keyword": {
+      "description": "The x-nv-stx-exact-number keyword (SEAM-17 §3.16.4): kind, optional canonical-string bounds, inclusivity, optional step/step_base. kind values from PCFG §2 L50.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["integer", "decimal"] },
+        "step": { "$ref": "#/$defs/positive" },
+        "step_base": { "$ref": "#/$defs/canonical" }
+      }
+    }
+  }
+}

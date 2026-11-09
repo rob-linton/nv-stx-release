@@ -81,8 +81,9 @@ fn ct_dep_76_preserve_accept_vectors_round_trip() {
         );
         n += 1;
     }
-    // every state, the drain and detail bounds, generation 0 and each loaded-digest variant (SEAM-19 CT-DEP-76)
-    assert_eq!(n, 18, "accept vectors read");
+    // every state, the drain and detail bounds, core generation 0, config generation 0 (XO ruling on SEAM-17,
+    // 9 November 2026: no config applied) and each loaded-digest variant (SEAM-19 CT-DEP-76)
+    assert_eq!(n, 19, "accept vectors read");
 }
 
 #[test]
@@ -162,7 +163,7 @@ fn planned() -> CoreUpgradeRecord {
         to_digest: [1; 32],
         from_digest: [2; 32],
         expected_core_generation: 4,
-        expected_config_generation: NonZeroU64::MIN,
+        expected_config_generation: 1,
         expected_development_epoch: NonZeroU64::MIN,
         state: StateCode::Planned,
         dep_code: None,
