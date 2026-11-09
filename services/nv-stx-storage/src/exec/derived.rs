@@ -188,8 +188,8 @@ impl PublishJob for StorageJob {
         row: Option<&Job>,
         generation: InternalGenerationId,
     ) -> Result<Job, NvStxError> {
-        // SEAM-16 INV-EXT-33 and MKT §10 L499: only the lease this publication runs under publishes, and a job that
-        // recorded its output never publishes again (object-io's shared rule)
+        // SEAM-16 INV-EXT-33: only the lease this publication runs under publishes, and a job that recorded its output
+        // never publishes again (object-io's shared rule; MKT §10 L499)
         let next = admit_job_row(row, self.fence, generation).map_err(|r| {
             self.refuse(match r {
                 JobRowRefusal::Fenced => JobSeen::Fenced,
