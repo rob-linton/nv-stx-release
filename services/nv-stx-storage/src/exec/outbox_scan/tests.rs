@@ -1090,3 +1090,49 @@ fn s34_g3_preserve_a_full_page_of_other_classes_with_nothing_behind_ends_the_pas
         assert!(mem.rows_of::<Job>().is_empty(), "{n}");
     }
 }
+
+/// S3.4 (XO must-fix on #1777's review M2; INV-MD-30, at least once): more idle namespaces than one pass adopts, and more
+/// than the namespace table holds (1,024), are all reached in turn. 1,024 namespaces that get no grant are queued AHEAD
+/// of the one with an undelivered two-sync event, which comes 1,025th: it is reached, and its event delivered with no new
+/// commit, once. (Before the fix the list refused every namespace past 1,024.)
+#[test]
+fn s34_m2_the_1025th_idle_namespace_is_probed_and_its_event_delivered_without_a_commit() {
+    let mem = Mem::default();
+    two_sync_put_left(&mem, b"k");
+    let mut scopes: Vec<NamespaceScope> = (0..1_024u16)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[0] = 0x7E;
+            b[14..].copy_from_slice(&i.to_be_bytes());
+            NamespaceScope {
+                tenant: tid(0x01),
+                namespace: nv_stx_types::id::TypedId::from_bytes(b).unwrap(),
+            }
+        })
+        .collect();
+    assert!(!scopes.contains(&ns()));
+    scopes.push(ns());
+    let probed = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let p = probed.clone();
+    // the double's outbox is not separated by namespace: the 1,024 ahead have no namespace (the mint refuses), so only
+    // `ns()` can deliver, and only once it is reached
+    let (f, seen) = feed(Some(views(move |s, _| {
+        p.lock().unwrap().insert(*s);
+        Ok((*s == ns()).then(|| live_ns(1)))
+    })));
+    f.scan_idle(&scopes);
+    let mut delivered = 0;
+    let mut passes_run = 0;
+    while delivered == 0 && passes_run < 64 {
+        delivered += block_on(f.run_once(&mem)).delivered;
+        passes_run += 1;
+    }
+    assert_eq!(delivered, 1, "the 1,025th namespace's event is delivered");
+    assert_eq!(
+        probed.lock().unwrap().len(),
+        1_025,
+        "every idle namespace was probed"
+    );
+    assert_eq!(passes(&f, &mem).delivered, 0, "never delivered twice");
+    delivered_once(&mem, &seen, 1, 1);
+}

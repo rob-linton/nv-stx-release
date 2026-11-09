@@ -108,16 +108,28 @@ const IDLE_BACKOFF_MS: u64 = 1_000;
 const IDLE_BACKOFF_CAP_MS: u64 = 60_000;
 /// (S3.4) The most further pages a grant page with no `object.committed` event reads for one, in its own read.
 const LOOKAHEAD_PAGES: usize = 64;
+/// (S3.4) The most idle namespaces one pass mints and probes: the earliest due first, so every namespace on the list is
+/// reached in turn however many there are (round-robin past the cap of one pass; INV-MD-30).
+const ADOPT_PER_PASS: usize = 64;
 
 type NsKey = ([u8; 16], [u8; 16]);
 
 /// (S3.4) An idle namespace waiting for its grant: tried once the feed's clock reaches `due` (Unix ms); `backoff` is the
-/// wait that set `due` (0: not failed yet).
+/// wait that set `due` (0: not failed yet); `seq` orders entries due at the same time (first queued, first tried).
 #[derive(Clone, Copy)]
 struct Idle {
     scope: NamespaceScope,
     due: u64,
     backoff: u64,
+    seq: u64,
+}
+
+/// (S3.4) The idle list: one entry per namespace (a namespace of this storage instance's pool), so it is bounded by the
+/// pool's namespaces and never refuses one (a refused namespace's owed event would wait for a commit).
+#[derive(Default)]
+struct IdleList {
+    entries: HashMap<NsKey, Idle>,
+    next_seq: u64,
 }
 
 /// (S3.4) The wait after one more failure of a namespace whose last wait was `prev`.
@@ -129,16 +141,36 @@ fn next_backoff(prev: u64) -> u64 {
     }
 }
 
-/// (S3.4) Adds `entry` to `idle` unless its namespace is already there; `false` when the list is full.
-fn push_idle(idle: &mut Vec<Idle>, entry: Idle) -> bool {
-    if idle.iter().any(|i| i.scope == entry.scope) {
-        return true;
+impl IdleList {
+    /// Adds `scope`, due at `due` after a wait of `backoff`, unless its namespace is already on the list.
+    fn push(&mut self, scope: NamespaceScope, due: u64, backoff: u64) {
+        let seq = self.next_seq;
+        if let std::collections::hash_map::Entry::Vacant(v) = self.entries.entry(ns_key(&scope)) {
+            v.insert(Idle {
+                scope,
+                due,
+                backoff,
+                seq,
+            });
+            self.next_seq = seq.wrapping_add(1);
+        }
     }
-    if idle.len() >= NAMESPACES_CAP {
-        return false;
+
+    /// Takes the at most [`ADOPT_PER_PASS`] entries due at `now`, the earliest due (then the first queued) first.
+    fn take_due(&mut self, now: u64) -> Vec<Idle> {
+        let mut due: Vec<Idle> = self
+            .entries
+            .values()
+            .filter(|i| i.due <= now)
+            .copied()
+            .collect();
+        due.sort_unstable_by_key(|i| (i.due, i.seq));
+        due.truncate(ADOPT_PER_PASS);
+        for i in &due {
+            self.entries.remove(&ns_key(&i.scope));
+        }
+        due
     }
-    idle.push(entry);
-    true
 }
 
 /// One `object.committed` event as the observer receives it (SEAM-16 `CommittedInput`).
@@ -279,7 +311,7 @@ pub(crate) struct CommittedFeed {
     grant_live: Option<Box<dyn GrantLive>>,
     /// (S6.25 (F)) Namespaces handed over after the start replay, granted and probed on the next pass; (S3.4) and
     /// those whose grant was not minted or was refused, each tried again once its backoff passed.
-    idle: Mutex<Vec<Idle>>,
+    idle: Mutex<IdleList>,
     /// (S3.4) The lifetime of the grants this feed mints, in ms: [`GRANT_TTL`] (a test shortens it).
     grant_ttl_ms: AtomicU64,
 }
@@ -299,7 +331,7 @@ impl CommittedFeed {
             jobs: Jobs::new(super::jobs::bed_now_ms),
             pending: Mutex::new(HashMap::new()),
             grant_live: None,
-            idle: Mutex::new(Vec::new()),
+            idle: Mutex::new(IdleList::default()),
             grant_ttl_ms: AtomicU64::new(GRANT_TTL.as_secs().saturating_mul(1_000)),
         }
     }
@@ -336,22 +368,8 @@ impl CommittedFeed {
         let Ok(mut idle) = self.idle.lock() else {
             return;
         };
-        let mut overflow = 0usize;
         for &scope in scopes {
-            let entry = Idle {
-                scope,
-                due: 0,
-                backoff: 0,
-            };
-            if !push_idle(&mut idle, entry) {
-                overflow = overflow.saturating_add(1);
-            }
-        }
-        if overflow > 0 {
-            tracing::warn!(
-                namespaces = overflow,
-                "object.committed feed: idle list full; these idle namespaces are not delivered"
-            );
+            idle.push(scope, 0, 0);
         }
     }
 
@@ -359,18 +377,9 @@ impl CommittedFeed {
     /// after one more backoff step from `prev`.
     fn idle_again(&self, scope: NamespaceScope, prev: u64) {
         let backoff = next_backoff(prev);
-        let entry = Idle {
-            scope,
-            due: self.clock().saturating_add(backoff),
-            backoff,
-        };
-        if let Ok(mut idle) = self.idle.lock()
-            && !push_idle(&mut idle, entry)
-        {
-            tracing::warn!(
-                namespace = %scope.namespace,
-                "object.committed feed: idle list full; this idle namespace is not retried"
-            );
+        let due = self.clock().saturating_add(backoff);
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.push(scope, due, backoff);
         }
     }
 
@@ -385,12 +394,8 @@ impl CommittedFeed {
         let due: Vec<Idle> = match (self.idle.lock(), self.spaces.lock()) {
             (Ok(mut idle), Ok(spaces)) => {
                 // a namespace a commit noted meanwhile runs under its context
-                idle.retain(|i| !spaces.contains_key(&ns_key(&i.scope)));
-                let (due, later) = std::mem::take(&mut *idle)
-                    .into_iter()
-                    .partition(|i| i.due <= now);
-                *idle = later;
-                due
+                idle.entries.retain(|ns, _| !spaces.contains_key(ns));
+                idle.take_due(now)
             }
             _ => return,
         };
@@ -421,7 +426,10 @@ impl CommittedFeed {
                             "object.committed feed: a dropped idle namespace is re-adopted under a new grant"
                         );
                     }
-                    self.granted(grant, owed);
+                    let scope = grant.scope();
+                    if !self.granted(grant, owed) {
+                        self.idle_again(scope, entry.backoff);
+                    }
                 }
                 // logged by the probe (namespace, epoch, actor)
                 Err(ProbeStop::Dropped(_)) => self.idle_again(grant.scope(), entry.backoff),
@@ -439,20 +447,21 @@ impl CommittedFeed {
     }
 
     /// (S6.25 (F)) Queues `owed` of `grant`'s namespace under the grant, unless a commit noted the namespace meanwhile
-    /// (its context wins).
-    fn granted(&self, grant: OutboxScanGrant, owed: Vec<u16>) {
+    /// (its context wins). (S3.4) `false` when the namespace table is full: the caller puts it back on the idle list.
+    fn granted(&self, grant: OutboxScanGrant, owed: Vec<u16>) -> bool {
         let Ok(mut spaces) = self.spaces.lock() else {
-            return;
+            return false;
         };
         let ns = ns_key(&grant.scope());
         if spaces.contains_key(&ns) {
-            return;
+            return true;
         }
         if spaces.len() >= NAMESPACES_CAP {
             tracing::warn!(
-                "object.committed feed: namespace table full; this idle namespace is not delivered"
+                namespace = %grant.namespace(),
+                "object.committed feed: namespace table full; this idle namespace is retried after a backoff"
             );
-            return;
+            return false;
         }
         tracing::info!(
             namespace = %grant.namespace(),
@@ -472,6 +481,7 @@ impl CommittedFeed {
                 lag_logged: None,
             },
         );
+        true
     }
 
     /// (S6.25 (F)) `ns`'s grant was refused: the namespace leaves the table (unless a commit replaced the grant), and
