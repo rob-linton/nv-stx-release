@@ -438,7 +438,7 @@ fn pinned_manifest_checks_like_the_verified_one() {
 }
 
 /// SEAM-19 §3.16 and INV-DEP-49 (XO ruling on #1318 M1): in /usr/lib/systemd/system/ only the producer's unit types.
-/// The producer ships `nv-stx-provider@.socket` since #1383 (§3.2, §3.5), so `.socket` is one of them; a timer, a
+/// The producer ships `nv-stx-provider@.socket` since #1383 (§3.9 core-list text owed), so `.socket` is one of them; a timer, a
 /// mount, a drop-in directory and a unit with an empty stem stay refused.
 #[test]
 fn only_the_producers_unit_types_are_installed() {
