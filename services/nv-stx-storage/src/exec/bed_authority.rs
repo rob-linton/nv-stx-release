@@ -94,7 +94,7 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     ///
     /// # Errors
     /// `ReadFailed` when a read fails (the replay fails closed).
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     pub(crate) async fn recovery_live(
         &self,
         local: nv_stx_kernel::authority::LocalService,

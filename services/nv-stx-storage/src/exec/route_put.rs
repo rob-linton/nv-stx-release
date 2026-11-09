@@ -304,7 +304,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             },
         )
     }
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     async fn marker(
         &self,
         ctx: &RequestContext,
@@ -323,7 +323,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
 /// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
 /// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 pub(crate) struct MdBackground {
     pub(crate) meta: crate::meta_host::SharedAuthority,
     pub(crate) reclaim: Arc<Reclaimer>,
@@ -335,7 +335,7 @@ pub(crate) struct MdBackground {
     pub(crate) index: Option<Arc<IndexFeed>>,
 }
 
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 impl MdBackground {
     fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
         MdPublisher(
@@ -349,7 +349,7 @@ impl MdBackground {
     }
 }
 
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 impl Publish for MdBackground {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
@@ -363,7 +363,7 @@ impl Publish for MdBackground {
     ) -> Result<Reconciled, NvStxError> {
         self.port().reconcile(ctx, put, commit_id).await
     }
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     async fn marker(
         &self,
         ctx: &RequestContext,
@@ -409,7 +409,7 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) limits: EngineLimits,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
     /// answered before its publication ([`bench_permit`]).
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     pub(crate) bench: Option<super::bench_ack::BenchPut>,
 }
 
@@ -474,7 +474,7 @@ where
     )?;
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
     // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
         put.defer_for_bench();
     }
@@ -488,7 +488,7 @@ where
         publisher: a.publisher,
         rt: a.rt,
         meters: a.meters,
-        #[cfg(feature = "bench-ack-before-publish")]
+        #[cfg(feature = "bed-config-source")]
         bench: a.bench.as_ref(),
     };
     let out = serve_put(&mut put, &drive, io);
@@ -553,12 +553,12 @@ struct Drive<'a, S, G, Pb> {
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
     meters: &'a PutMeters,
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     bench: Option<&'a super::bench_ack::BenchPut>,
 }
 
 /// BENCH CEILING ONLY: what the bench path did with a permit.
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 enum BenchStep {
     /// Not eligible (or no room): the normal path serves it.
     Normal,
@@ -572,7 +572,7 @@ enum BenchStep {
 /// eligible PUT takes its key's next place, starts its background publication (which holds the staging lease live),
 /// runs steps 1-4 ([`PutExec::permit_early`]) and is answered before its publication commits. Any other PUT first
 /// waits for the key's earlier answered publications, then takes the normal path.
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 fn bench_permit<St, S, G, Pb, E>(
     put: &mut PutExec<'_, St, E>,
     a: &Drive<'_, S, G, Pb>,
@@ -591,7 +591,7 @@ where
     use super::put::Early;
     let (_, bucket) = put.read_scope();
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
-    #[cfg(feature = "bench-object-meta")]
+    #[cfg(feature = "bed-config-source")]
     put.set_object_meta(bench.ack.object_meta());
     let eligible = put.early_eligible();
     let slot = if eligible {
@@ -732,7 +732,7 @@ where
                 };
                 let permit_at = Instant::now();
                 // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
-                #[cfg(feature = "bench-ack-before-publish")]
+                #[cfg(feature = "bed-config-source")]
                 if let Some(bench) = a.bench {
                     match bench_permit(put, a, bench, &p, audit.clone()) {
                         BenchStep::Normal => {}
@@ -917,11 +917,77 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     }
 }
 
-/// `Last-Modified`: informational only (SEAM-06 INV-LK-31), from the bed's system clock (this module exists only in a
-/// bed build; a production build reads SEAM-06 `TrustedTime`).
-fn committed_at_ns() -> i64 {
+/// A version's commit time (`committed_at_ns`, its `Last-Modified`): the bed's system clock (this module exists only in
+/// a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's [`COMMIT_CLOCK`], so it never
+/// goes backwards. Every version this process publishes takes it: a PUT on either path and a multipart Complete.
+pub(crate) fn committed_at_ns() -> i64 {
     let (unix_ms, _) = crate::acceptor::bed_system_clock();
-    i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+    COMMIT_CLOCK.issue(i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000)))
+}
+
+/// E3 (option (A) promotion, XO HIGH): the process's one commit clock. Option (A) orders the answered writes of a key by
+/// commit time: the background publication's head-age guard (`PutCondition::HeadOlderThan`, a strict `<`) and the crash
+/// replay's §3 rule both compare `committed_at_ns`, which the OBJECT_META a 1-sync record carries holds. Raw wall time
+/// at millisecond resolution let a backward clock step (or two PUTs in one millisecond) drop a later answered overwrite.
+/// So every commit time is `max(wall, last + 1 ns)`: strictly increasing within the process, equal to the wall clock
+/// whenever that is ahead of everything issued (S3 `Last-Modified` stays wall time, and drifts ahead of it only by 1 ns
+/// per write while the wall clock is behind). Across a restart the start's replay scan seeds it ([`Self::observe`])
+/// with the newest commit time any OBJECT_META in the pool carries, before anything is served.
+#[derive(Debug)]
+pub(crate) struct CommitClock {
+    last: std::sync::atomic::AtomicI64,
+}
+
+/// Residual (a) (option (A) promotion, XO ruling): the commit-clock seed of the fresh TSO the start takes before its
+/// replay (`ExecHost::hosted`'s `upto`): the TSO's physical time plus [`super::bench_ack::TSO_SKEW_MARGIN`], in ns. PD's
+/// TSO never goes back (across a PD restart or a host clock step), and every head of every path (inline, chunked,
+/// multipart, fallback, 1-sync) committed at a TSO before it, under a storage clock the skew guard holds within the
+/// margin of PD's ([`super::bench_ack::BenchAck::observe_skew`]); so a commit time issued after this seed is later
+/// than every existing head's, with no scan and no new durable state. While the wall clock is behind the seed, commit
+/// times run 1 ns apart from it (Last-Modified up to the margin ahead, right after a start).
+pub(crate) fn tso_seed_ns(tso: u64) -> i64 {
+    let ms = nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(tso);
+    let margin = u64::try_from(super::bench_ack::TSO_SKEW_MARGIN.as_millis()).unwrap_or(u64::MAX);
+    i64::try_from(ms.saturating_add(margin)).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+}
+
+/// The process's commit clock ([`committed_at_ns`]).
+pub(crate) static COMMIT_CLOCK: CommitClock = CommitClock::new();
+
+impl CommitClock {
+    /// A clock that has issued nothing.
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: std::sync::atomic::AtomicI64::new(i64::MIN),
+        }
+    }
+
+    /// The commit time of a write read at wall time `wall_ns`: `wall_ns`, or 1 ns past the latest time this clock issued
+    /// or observed when that is not before it.
+    pub(crate) fn issue(&self, wall_ns: i64) -> i64 {
+        use std::sync::atomic::Ordering;
+        let mut next = wall_ns;
+        // the closure always answers Some, so the update always lands; `next` is the value it stored
+        let _ = self
+            .last
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                next = wall_ns.max(last.saturating_add(1));
+                Some(next)
+            });
+        next
+    }
+
+    /// A commit time written before this process (the replay scan's): every later [`Self::issue`] is past it.
+    pub(crate) fn observe(&self, at: i64) {
+        self.last.fetch_max(at, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Option (A), S6.20 E5: the latest time this clock issued or observed (`i64::MIN` before any): at least the commit
+    /// time of every OBJECT_META this process wrote or its start's scan read, the replay floor's bound for the
+    /// segments it lists.
+    pub(crate) fn latest(&self) -> i64 {
+        self.last.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]

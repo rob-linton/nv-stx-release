@@ -4869,6 +4869,23 @@ async fn s12_bed_seed_bucket_policy_state(
             ));
         }
     }
+    // option (A)'s versioning gate (XO, 9 November 2026) reads E's BucketRecord range: exactly the one bucket the seed
+    // wrote, with the seed's (unversioned) state; M, where every seed was refused, holds none
+    let states = auth
+        .bed_bucket_versioning(&e)
+        .await
+        .map_err(|x| format!("versioning of E: {:?}", x.code()))?;
+    let unversioned = nv_stx_metadata::records::policy_state::Versioning::Unversioned as i32;
+    if states != vec![(bucket.as_bytes().to_vec(), unversioned)] {
+        return Err(format!("versioning of E: {states:?}"));
+    }
+    let none = auth
+        .bed_bucket_versioning(&m)
+        .await
+        .map_err(|x| format!("versioning of M: {:?}", x.code()))?;
+    if !none.is_empty() {
+        return Err(format!("versioning of M: {none:?}"));
+    }
     let adapter = LbAdapter::new(AdapterPorts {
         endpoints: S9Endpoints {
             a: e,

@@ -83,10 +83,10 @@ pub async fn reconcile_commit<Md: MetadataAuthority>(
     reconcile_paced(md, ctx, commit_id, target, &TokioPacer).await
 }
 
-/// BENCH ARM (A) ONLY (`bench-object-meta`): what `commit_id`'s marker says, read only. Unlike [`reconcile_commit`],
+/// Option (A) (`object-meta`): what `commit_id`'s marker says, read only. Unlike [`reconcile_commit`],
 /// an absent marker is reported, never withdrawn: an answered PUT whose durable OBJECT_META is its authority must stay
 /// publishable (`small-put-parity-replay.md` §3).
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkerState {
     /// No marker: nothing committed, and the commit can still happen.
@@ -101,7 +101,7 @@ pub enum MarkerState {
 ///
 /// # Errors
 /// The store's; `IO_INTEGRITY_FAILURE` for a marker that names another bucket, key or generation (SEAM-05 INV-IO-44).
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 pub async fn marker_state<Md: MetadataAuthority>(
     md: &Md,
     ctx: &RequestContext,

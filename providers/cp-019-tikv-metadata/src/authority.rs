@@ -1419,6 +1419,40 @@ impl TikvAuthority {
             .collect()
     }
 
+    /// BED ONLY (option (A)'s versioning rule, XO 9 November 2026): the `versioning` state of every bucket of `scope`,
+    /// read at one snapshot over the namespace's BucketRecord `0x03` rows, each through [`decode_record`] (the §3.5
+    /// owner check). More than 4,096 buckets is `MD_BOUND_EXCEEDED`, never a short answer.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
+    pub async fn bed_bucket_versioning(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Result<Vec<(Vec<u8>, i32)>, MdError> {
+        const MAX: usize = 4096;
+        let start = nv_stx_metadata::key::KeyBuf::namespace(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+            nv_stx_metadata::authority::FAMILY_BUCKET_RECORD,
+        )
+        .and_then(nv_stx_metadata::key::KeyBuf::finish)
+        .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let end = nv_stx_metadata::key::strinc(&start)
+            .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        let limit = u32::try_from(MAX + 1).unwrap_or(u32::MAX);
+        let rows = PolicySnapshot::scan(&mut snap, start, end, limit).await?;
+        if rows.len() > MAX {
+            return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+        }
+        rows.iter()
+            .map(|(k, v)| {
+                decode_record::<BucketRecord>(k, v)
+                    .map(|r| (r.record.bucket_id.clone(), r.record.versioning))
+            })
+            .collect()
+    }
+
     /// BED ONLY: one fresh TSO (the bound a later [`TikvAuthority::bed_sweep_locks`] scans up to).
     ///
     /// # Errors

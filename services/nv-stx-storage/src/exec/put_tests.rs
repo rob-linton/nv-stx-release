@@ -2029,7 +2029,7 @@ mod bed_rerun {
                     live,
                     // the record path: this test watches the records' staging lease
                     limits: RECORD_PATH,
-                    #[cfg(feature = "bench-ack-before-publish")]
+                    #[cfg(feature = "bed-config-source")]
                     bench: None,
                 },
                 script,
@@ -2208,7 +2208,7 @@ mod bed_rerun {
         }
 
         /// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): the PUT arm under an active bench start.
-        #[cfg(feature = "bench-ack-before-publish")]
+        #[cfg(feature = "bed-config-source")]
         mod bench {
             use super::*;
 
@@ -2426,111 +2426,16 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0, "the normal port published nothing");
             }
 
-            /// BENCH ARM (A): with the start's OBJECT_META gate on, an eligible PUT writes one more record after its
-            /// data record and before its answer: an empty one whose OBJECT_META TLV names the answered generation,
-            /// commit and ETag, the bucket, the key and the data record (ID and locator), with the payload's length.
-            /// The publication is still held when the answer arrives. The paired negative: the ceiling alone (gate
-            /// off) writes only the data record.
-            #[cfg(feature = "bench-object-meta")]
-            #[test]
-            fn with_object_meta_the_commit_record_is_durable_before_the_answer() {
-                use nv_stx_format::object_meta::ObjectMetaV1;
-                for on in [true, false] {
-                    let rt = runtime();
-                    let held = Arc::new(Held::default());
-                    let ack = crate::exec::bench_ack::object_meta_gate(
-                        Some(Arc::new(BenchAck::default())),
-                        on,
-                        false,
-                    )
-                    .unwrap()
-                    .unwrap();
-                    assert_eq!(ack.object_meta(), on);
-                    let sync = Pub::new(Then::Commit);
-                    let store = MemStore::default();
-                    let mut s = Script::default();
-                    three_byte_put(&mut s);
-                    let c = serve_bench_on(
-                        &mut s,
-                        &sync,
-                        Some(bench(&ack, &held, None, &rt)),
-                        &rt,
-                        RECORD_PATH,
-                        &store,
-                    )
-                    .unwrap();
-                    let answered = committed_put(&c).clone();
-                    assert!(held.seen().is_empty(), "answered before the publication");
-                    let written = store.written.lock().unwrap().clone();
-                    let metas = store.metas.lock().unwrap().clone();
-                    if !on {
-                        assert_eq!(written.len(), 1, "the ceiling alone: the data record only");
-                        assert!(metas.is_empty());
-                        held.release();
-                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
-                        continue;
-                    }
-                    assert_eq!(written.len(), 2, "the data record, then the commit record");
-                    assert_eq!(written[0].1, b"abc");
-                    assert!(written[1].1.is_empty(), "the commit record has no payload");
-                    assert_eq!(metas.len(), 1);
-                    assert_eq!(metas[0].0, written[1].0);
-                    let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
-                    let b: BucketId = tid(BUCKET);
-                    assert_eq!(m.bucket, *b.as_bytes());
-                    assert_eq!(
-                        m.generation.as_slice(),
-                        answered.internal_generation.as_slice()
-                    );
-                    assert_eq!(m.commit_id.as_slice(), answered.commit_id.as_slice());
-                    assert_eq!(m.etag, answered.etag);
-                    assert_eq!(m.logical_length, 3);
-                    assert_eq!(m.records.len(), 1);
-                    assert_eq!(m.records[0].record_id, *written[0].0.as_bytes());
-                    held.release();
-                    assert!(ack.wait_bucket(b, READ_BARRIER));
-                }
-            }
-
-            /// The start's second gate: DENY, the OBJECT_META key without an active ceiling refuses the start; ALLOW,
-            /// with one it turns the record on; and without the key an active ceiling stays without it.
-            #[cfg(feature = "bench-object-meta")]
-            #[test]
-            fn the_object_meta_key_needs_an_active_ceiling() {
-                use crate::exec::bench_ack::object_meta_gate;
-                assert!(object_meta_gate(None, true, false).is_err());
-                assert!(object_meta_gate(None, false, false).unwrap().is_none());
-                let on =
-                    object_meta_gate(Some(Arc::new(BenchAck::default())), true, false).unwrap();
-                assert!(on.is_some_and(|a| a.object_meta() && !a.one_sync()));
-                let off =
-                    object_meta_gate(Some(Arc::new(BenchAck::default())), false, false).unwrap();
-                assert!(off.is_some_and(|a| !a.object_meta()));
-                // the 1-sync key needs the 2-sync key (DENY), and with it selects the 1-sync form (ALLOW)
-                assert!(
-                    object_meta_gate(Some(Arc::new(BenchAck::default())), false, true).is_err()
-                );
-                let one =
-                    object_meta_gate(Some(Arc::new(BenchAck::default())), true, true).unwrap();
-                assert!(one.is_some_and(|a| a.object_meta() && a.one_sync()));
-            }
-
-            /// BENCH ARM (A) 1-sync: an eligible one-record PUT writes nothing until its verdict, then exactly one
+            /// Option (A) 1-sync: an eligible one-record PUT writes nothing until its verdict, then exactly one
             /// record, its data, whose header carries the OBJECT_META naming itself as the whole object (no record
             /// list), before the answer; the publication (still held at the answer) gets that record's receipt.
-            #[cfg(feature = "bench-object-meta")]
+            #[cfg(feature = "bed-config-source")]
             #[test]
             fn one_sync_the_data_record_carries_the_mark_under_one_write() {
                 use nv_stx_format::object_meta::ObjectMetaV1;
                 let rt = runtime();
                 let held = Arc::new(Held::default());
-                let ack = crate::exec::bench_ack::object_meta_gate(
-                    Some(Arc::new(BenchAck::default())),
-                    true,
-                    true,
-                )
-                .unwrap()
-                .unwrap();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
                 let sync = Pub::new(Then::Commit);
                 let store = MemStore::default();
                 let mut s = Script::default();
@@ -2567,22 +2472,16 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0);
             }
 
-            /// BENCH ARM (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
+            /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
             /// the synchronous path; its record is written first as a plain data record (no mark: nothing early was
             /// answered), and the normal port publishes it with that record before the answer.
-            #[cfg(feature = "bench-object-meta")]
+            #[cfg(feature = "bed-config-source")]
             #[test]
             fn one_sync_a_held_put_without_an_early_place_writes_a_plain_record_then_publishes() {
                 let rt = runtime();
                 let held = Arc::new(Held::default());
                 held.release();
-                let ack = crate::exec::bench_ack::object_meta_gate(
-                    Some(Arc::new(BenchAck::default())),
-                    true,
-                    true,
-                )
-                .unwrap()
-                .unwrap();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
                 let b: BucketId = tid(BUCKET);
                 let full: Vec<_> = (0..crate::exec::bench_ack::MAX_PENDING)
                     .map(|_| ack.admit(b, b"another-key").expect("harness: a place"))

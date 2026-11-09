@@ -39,10 +39,9 @@ tracing = { workspace = true }
 md-5 = { workspace = true }
 
 [features]
-# BENCH ARM ONLY (small-put-parity.md option (A), XO 8 November 2026): `PutSession::finish_keeping_lane` and
-# `CommitLane`, which write a PUT's OBJECT_META record (its commit mark) after the verdict. Never in a dist build
-# (`nv_stx_build::graph::forbidden_feature`).
-bench-object-meta = ["nv-stx-format/bench-object-meta"]
+# Option (A) (small-put-parity.md; XO 8 and 9 November 2026): `PutSession::finish_keeping_lane` and `CommitLane`,
+# which write a PUT's OBJECT_META record (its commit mark) after the verdict. Enabled by nv-stx-storage's data path.
+object-meta = ["nv-stx-format/object-meta"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }
