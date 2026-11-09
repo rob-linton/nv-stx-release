@@ -210,7 +210,12 @@ fn pd_ns(ts: u64) -> i64 {
 struct Entry {
     floor: u64,
     ts: Option<u64>,
+    /// A guarded (writing) transaction, which can publish; a read-only snapshot never can.
+    writer: bool,
 }
+
+/// How often [`BrokerLease::drain_writers_before`] looks at the active set again.
+const DRAIN_POLL: Duration = Duration::from_millis(2);
 
 #[derive(Default)]
 struct ActiveInner {
@@ -247,6 +252,23 @@ impl ActiveSet {
             .fold(now_ts, u64::min)
     }
 
+    /// The open writing transactions that may read below `ts`: started at a timestamp below it, or not yet started
+    /// with a floor below it (its timestamp, once it arrives, may still be below `ts`).
+    fn writers_before(&self, ts: u64) -> Vec<u64> {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(_, e)| e.writer && e.ts.unwrap_or(e.floor) < ts)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// How many of `ids` are still open.
+    fn still_open(&self, ids: &[u64]) -> usize {
+        let g = self.lock();
+        ids.iter().filter(|id| g.entries.contains_key(id)).count()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().entries.len()
@@ -266,6 +288,13 @@ impl ActiveGuard {
         g.last_seen = g.last_seen.max(ts);
         if let Some(e) = g.entries.get_mut(&self.id) {
             e.ts = Some(ts);
+        }
+    }
+
+    /// Marks the entry a guarded (writing) transaction, one a policy writer's drain waits for (SEAM-05 G2).
+    pub(crate) fn writes(&self) {
+        if let Some(e) = self.lease.active.lock().entries.get_mut(&self.id) {
+            e.writer = true;
         }
     }
 }
@@ -408,7 +437,14 @@ impl BrokerLease {
         let id = g.next;
         g.next += 1;
         let floor = g.last_seen;
-        g.entries.insert(id, Entry { floor, ts: None });
+        g.entries.insert(
+            id,
+            Entry {
+                floor,
+                ts: None,
+                writer: false,
+            },
+        );
         drop(g);
         Ok(ActiveGuard {
             lease: self.clone(),
@@ -425,6 +461,41 @@ impl BrokerLease {
             return Err(too_old());
         }
         Ok(())
+    }
+
+    /// SEAM-05 G2, OD-IO-05 option 2 (the writer-side drain, XO ruling of 9 November 2026): returns once every
+    /// guarded transaction of this broker that may have read below `commit_ts` has ended (committed, refused or rolled
+    /// back). A policy writer calls it after its commit at `commit_ts` and answers only then: a publication that read
+    /// the old generation at an earlier start timestamp is durable before the change is acknowledged, and every
+    /// transaction this broker starts later reads the new one. Read-only snapshots are not waited for (they never
+    /// publish). This process only: another broker's transactions are not drained.
+    ///
+    /// # Errors
+    /// `MD_DEADLINE` when one is still open at `deadline` (the change is committed; the writer must not report it in
+    /// effect, and a retry drains again).
+    pub async fn drain_writers_before(
+        &self,
+        commit_ts: u64,
+        deadline: Instant,
+    ) -> Result<(), MdError> {
+        let ids = self.active.writers_before(commit_ts);
+        loop {
+            let open = self.active.still_open(&ids);
+            if open == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // SEAM-05 G2: never acknowledge a policy change while an old-generation publication may still commit
+                tracing::warn!(
+                    open,
+                    waited = ids.len(),
+                    "cp-019: a policy change committed, but publications started before it are still open at its deadline"
+                );
+                return Err(NvStxError::builder(md::MD_DEADLINE).build());
+            }
+            tokio::time::sleep(DRAIN_POLL.min(deadline - now)).await;
+        }
     }
 
     /// The SafePoint this broker last read (0 before the first renewal).

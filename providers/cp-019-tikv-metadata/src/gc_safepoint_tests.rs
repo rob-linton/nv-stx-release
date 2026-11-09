@@ -229,3 +229,97 @@ fn a_history_inside_the_snapshot_hold_bound_is_refused() {
     let short = GcConfig::for_test(Duration::from_secs(2), Duration::from_secs(6));
     assert!(short.check().is_ok());
 }
+
+// ---- SEAM-05 G2, OD-IO-05 option 2: the writer-side drain ----
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+fn writer(l: &Arc<BrokerLease>, ts: Option<u64>) -> ActiveGuard {
+    let g = l.enter().unwrap();
+    g.writes();
+    if let Some(ts) = ts {
+        g.started(ts);
+    }
+    g
+}
+
+#[test]
+fn g2_deny_a_policy_change_waits_for_a_publication_that_started_before_it() {
+    let l = lease();
+    current(&l);
+    // a publication started at 300, then the policy change committed at 400
+    let publication = writer(&l, Some(300));
+    let rt = rt();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l2 = l.clone();
+    rt.spawn(async move {
+        let r = l2
+            .drain_writers_before(400, Instant::now() + Duration::from_secs(10))
+            .await;
+        tx.send(r.is_ok()).unwrap();
+    });
+    // the drain does not answer while the old-generation publication is open
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(publication);
+    // and answers once it ended
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+fn g2_deny_a_writer_whose_timestamp_is_not_back_yet_is_waited_for() {
+    let l = lease();
+    current(&l);
+    l.active.note_seen(100);
+    // registered before the change (floor 100), its TSO answer still pending: it may read below 400
+    let pending = writer(&l, None);
+    let r = rt().block_on(l.drain_writers_before(400, Instant::now() + Duration::from_millis(30)));
+    assert_eq!(r.unwrap_err().code(), md::MD_DEADLINE);
+    drop(pending);
+}
+
+#[test]
+fn g2_deny_a_publication_still_open_at_the_deadline_is_never_answered_as_drained() {
+    let l = lease();
+    current(&l);
+    let publication = writer(&l, Some(300));
+    let t = Instant::now();
+    let r = rt().block_on(l.drain_writers_before(400, t + Duration::from_millis(50)));
+    assert_eq!(r.unwrap_err().code(), md::MD_DEADLINE);
+    assert!(t.elapsed() >= Duration::from_millis(50));
+    drop(publication);
+}
+
+#[test]
+fn g2_allow_no_publication_in_flight_answers_at_once() {
+    let l = lease();
+    current(&l);
+    let t = Instant::now();
+    rt().block_on(l.drain_writers_before(400, t + Duration::from_secs(10)))
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn g2_allow_snapshots_and_later_writers_are_not_waited_for() {
+    let l = lease();
+    current(&l);
+    // a read-only snapshot at 300 never publishes
+    let snapshot = l.enter().unwrap();
+    snapshot.started(300);
+    // a writer that started after the change (500) reads the new generation
+    let later = writer(&l, Some(500));
+    // a pending writer registered after 450 was seen: its timestamp will exceed the commit
+    l.active.note_seen(450);
+    let pending_after = writer(&l, None);
+    let t = Instant::now();
+    rt().block_on(l.drain_writers_before(400, t + Duration::from_secs(10)))
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1));
+    drop((snapshot, later, pending_after));
+}

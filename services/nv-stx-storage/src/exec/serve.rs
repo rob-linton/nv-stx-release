@@ -36,7 +36,7 @@ use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -2322,12 +2322,17 @@ impl SessionExec {
             document,
             commit_id,
         };
-        match self
-            .host
-            .rt
-            .block_on(put_bucket_policy(self.host.meta.authority(), &req))
-        {
-            Ok(_) => {
+        let authority = self.host.meta.authority();
+        let outcome = self.host.rt.block_on(async {
+            let CommitOutcome::Committed { commit_ts } = put_bucket_policy(authority, &req).await?;
+            // SEAM-05 G2, OD-IO-05 option 2: the change is answered only after every publication this process started
+            // before its commit has ended, so none that read the old document commits after the answer
+            authority
+                .drain_writers_before(commit_ts, md_scope.deadline())
+                .await
+        });
+        match outcome {
+            Ok(()) => {
                 tracing::info!("exec: bucket policy committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {

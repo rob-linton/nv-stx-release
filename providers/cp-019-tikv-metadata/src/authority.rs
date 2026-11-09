@@ -1594,6 +1594,29 @@ impl TikvAuthority {
         self.gc.as_ref()
     }
 
+    /// SEAM-05 G2, OD-IO-05 option 2: after a policy change committed at `commit_ts`, waits until every guarded
+    /// transaction this broker started before it has ended (`BrokerLease::drain_writers_before`), bounded by
+    /// `deadline`. Call it before answering the change.
+    ///
+    /// # Errors
+    /// `MD_DEADLINE` when one is still open at the deadline; `MD_AUTHORITY_UNAVAILABLE` without a broker lease (no
+    /// active set to drain, so an old-generation publication cannot be excluded: fail closed).
+    pub async fn drain_writers_before(
+        &self,
+        commit_ts: u64,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<(), MdError> {
+        let Some(lease) = &self.gc else {
+            tracing::warn!(
+                "cp-019: a policy change committed on a broker with no MVCC lease; it is not answered"
+            );
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        };
+        let now = Instant::now();
+        let until = now + deadline.remaining(now).unwrap_or(Duration::ZERO);
+        lease.drain_writers_before(commit_ts, until).await
+    }
+
     /// One renewal of this broker's MVCC lease (the first registers it); `None` without one.
     ///
     /// # Errors
@@ -1849,6 +1872,10 @@ impl MetadataAuthority for TikvAuthority {
         let t = Instant::now();
         // SEAM-03 INV-MD-21: in the broker lease's active set before the start timestamp is requested
         let active = self.gc_enter()?;
+        if let Some(a) = &active {
+            // SEAM-05 G2: a guarded transaction can publish, so a policy writer's drain waits for it
+            a.writes();
+        }
         let txn = self
             .client
             .begin_with_options(Self::txn_options(self.one_pc.allows()))
