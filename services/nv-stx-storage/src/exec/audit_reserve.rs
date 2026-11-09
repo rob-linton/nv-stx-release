@@ -483,7 +483,8 @@ impl AuditReserve {
 }
 
 /// The check a one-sync PUT runs before its place (`route_put::bench_permit`) and again before its answer
-/// (`PutExec::early_answer`, after the carrier's flush): the sealer's reserve, with the process's pending places.
+/// (`PutExec::early_answer`, immediately before the carrier's flush, so a refusal leaves no durable carrier): the
+/// sealer's reserve, with the process's pending places.
 #[derive(Clone, Debug)]
 pub(crate) struct ReserveCheck {
     sealer: Arc<AuditSealer>,

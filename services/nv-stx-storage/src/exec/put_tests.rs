@@ -2322,6 +2322,8 @@ mod bed_rerun {
                 /// E3: each publication's T1 `io.object.published` inputs, `(event_id, request_id)` (the event's
                 /// `trace_id` is its request ID, `published_audit::event`).
                 events: Mutex<Vec<(AuditEventId, RequestId)>>,
+                /// S6.20 E3b-3: each publication's kernel-minted context (a test builds a restart's live view from it).
+                ctxs: Mutex<Vec<RequestContext>>,
             }
 
             impl Held {
@@ -2362,6 +2364,7 @@ mod bed_rerun {
                         .lock()
                         .unwrap()
                         .push((req.audit_event_id, req.ctx.request_id()));
+                    self.ctxs.lock().unwrap().push(req.ctx.clone());
                     Ok(PublishOutcome {
                         generation: req.put.generation,
                         version_seq: 1,
@@ -3122,7 +3125,6 @@ mod bed_rerun {
             }
 
             /// E3a: the carriers `store` holds, decoded, with their receipts (what the CP-014 scan lists).
-            #[cfg(feature = "dev-failpoints")]
             fn carriers_of(
                 store: &MemStore,
             ) -> Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)> {
@@ -3142,7 +3144,6 @@ mod bed_rerun {
             }
 
             /// E3a: the start's replay of `metas` into `md` (fresh IDs per run, as a start mints them).
-            #[cfg(feature = "dev-failpoints")]
             fn replay_into(
                 md: &Outbox,
                 live: &crate::exec::bench_replay::RecoveryLive,
@@ -4455,7 +4456,6 @@ mod bed_rerun {
                 }
 
                 /// (version rows, markers, E11 rows) the store holds
-                #[cfg(feature = "dev-failpoints")]
                 fn counts(&self) -> (usize, usize, usize) {
                     (
                         self.mem
@@ -4518,7 +4518,6 @@ mod bed_rerun {
                 }
             }
 
-            #[cfg(feature = "dev-failpoints")]
             impl crate::exec::bench_replay::ReplayPort for Outbox {
                 /// The stored head of (`bucket`, `key`) and its current version's commit time, as the product's
                 /// `resolve` reads them.
@@ -6130,14 +6129,84 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0);
             }
 
-            /// E3b-3 test 5 (re-check): the reserve is below the floor at the check before the place (8) and crosses it
-            /// (9) between the permit view and the answer. The re-check after the carrier's flush refuses the PUT with
-            /// `TEL_AUDIT_RESERVE_FULL` and abandons the carrier as a failed flush does: never acked, its background
-            /// publication never runs, its place is released. Residual (reported): the flushed carrier's mark stays on
-            /// disk, as a failed flush's may.
+            /// S6.20 E3b-3: a restarted node's live view of `ctx`'s namespace and bucket (its own admission), as the
+            /// E3a crash tests build it.
+            fn live_of(ctx: &RequestContext) -> crate::exec::bench_replay::RecoveryLive {
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+                let issuer = ServiceInstanceRef {
+                    node: ctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let bucket = ctx.bucket().cloned().unwrap();
+                crate::exec::bench_replay::RecoveryLive {
+                    local: LocalService {
+                        issuer,
+                        admission: AdmissionRef {
+                            service: issuer,
+                            ..*ctx.admission()
+                        },
+                    },
+                    scope: *ctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *ctx.profile(),
+                        policy_generation: ctx.policy_generation(),
+                        storage_format: ctx.storage_format(),
+                        namespace_epoch: ctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                }
+            }
+
+            /// E3b-3 test 5 (re-check, false-safe fix): the reserve is below the floor at the check before the place (8)
+            /// and crosses it (9) between the permit (its view read) and the re-check, which runs IMMEDIATELY BEFORE the
+            /// carrier's flush. DENY: the PUT is refused `TEL_AUDIT_RESERVE_FULL` (`Effect::None`), and that claim is
+            /// true: no record and no OBJECT_META carrier was written for it, no marker, version or E11 row exists, its
+            /// place is released, and a restart's replay (the E3a harness: `carriers_of` + `replay_into` over the real
+            /// publication port) publishes nothing. Oracle (positive control): the same fixture's PUT with nothing
+            /// crossing is acked one-sync, and that replay publishes its carrier (one version, marker and E11 row), so
+            /// the empty DENY replay is not a harness that cannot publish.
             #[test]
             fn e3b3_a_floor_crossed_before_the_answer_refuses_and_abandons_the_carrier() {
                 let rt = runtime();
+                // the oracle: 8 unsealed, nothing crosses; acked one-sync, its carrier on disk, its context recorded
+                let (oracle_store, live) = {
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let (ack, _sealer) = reserved(Some(8));
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .expect("harness: the oracle PUT is acked");
+                    assert!(c.audit.clone().unwrap().required, "harness: one-sync");
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let ctx = held
+                        .ctxs
+                        .lock()
+                        .unwrap()
+                        .pop()
+                        .expect("harness: its background publication ran");
+                    (store, live_of(&ctx))
+                };
+                let oracle_md = Outbox::default();
+                let oracle = replay_into(&oracle_md, &live, carriers_of(&oracle_store)).unwrap();
+                assert_eq!(
+                    (oracle.published, oracle_md.counts()),
+                    (1, (1, 1, 1)),
+                    "harness: the replay publishes a carrier of this fixture"
+                );
+
+                // the DENY: 8 at the check before the place, 9 at the re-check
                 let held = Arc::new(Held::default());
                 let (ack, sealer) = reserved(Some(8));
                 let sync = Pub::new(Then::Commit);
@@ -6158,18 +6227,32 @@ mod bed_rerun {
                 )
                 .expect_err("DENY: the re-check refuses, never an ack");
                 assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                assert_eq!(f.error.effect(), Effect::None);
                 assert_eq!(ack.pending(tid(BUCKET)), 0, "the place is released");
                 held.release();
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
-                assert!(
-                    held.seen().is_empty(),
-                    "the carrier is abandoned: nothing published"
-                );
-                assert_eq!(sync.count(), 0);
+                assert!(held.seen().is_empty(), "no background publication");
                 assert_eq!(
-                    store.metas.lock().unwrap().len(),
-                    1,
-                    "the re-check runs after the flush (the residual)"
+                    sync.count(),
+                    0,
+                    "no publication: no marker, version or E11 row"
+                );
+                assert!(
+                    store.metas.lock().unwrap().is_empty()
+                        && store.meta_receipts.lock().unwrap().is_empty(),
+                    "a refused PUT left a durable carrier (the re-check ran after the flush)"
+                );
+                assert!(
+                    store.written.lock().unwrap().is_empty(),
+                    "a refused PUT left a durable record"
+                );
+                // the restart: the replay over every carrier the store holds publishes nothing for it
+                let md = Outbox::default();
+                let replayed = replay_into(&md, &live, carriers_of(&store)).unwrap();
+                assert_eq!(
+                    (replayed.published, md.counts()),
+                    (0, (0, 0, 0)),
+                    "the replay published it: told nothing happened, and it happened"
                 );
             }
 
