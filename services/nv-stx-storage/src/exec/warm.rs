@@ -28,6 +28,9 @@ use tokio::sync::Notify;
 
 /// The most one wait spins before the spinner parks (a safety ceiling, well above the 6 ms publication wait).
 pub(crate) const SPIN_CEILING: Duration = Duration::from_millis(50);
+/// The bed's tail switch (D36 q66 A/B): microseconds the spinner keeps spinning after the last awaited reply; unset or
+/// unparsable is 0 (it parks at once).
+pub(crate) const TAIL_ENV: &str = "NVSTX_BED_WARM_TAIL_US";
 
 struct Inner {
     /// Metadata replies awaited now, over every armed session.
@@ -36,6 +39,10 @@ struct Inner {
     wait_start_ns: AtomicU64,
     /// How long one wait may spin, in nanoseconds ([`SPIN_CEILING`]; shorter in tests).
     ceiling_ns: u64,
+    /// When the last awaited reply arrived, in nanoseconds since `base`.
+    last_end_ns: AtomicU64,
+    /// How long the spinner keeps spinning after the last awaited reply ([`TAIL_ENV`]; 0 by default).
+    tail_ns: u64,
     base: Instant,
     wake: Notify,
     /// The spinner is parked on `wake` (read by the tests).
@@ -47,13 +54,15 @@ impl Inner {
         u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Whether the spinner should yield now (else park): exactly one reply awaited, for less than the ceiling.
+    /// Whether the spinner should yield now (else park): exactly one reply awaited, for less than the ceiling, or
+    /// none awaited within the tail after the last.
     fn spin_now(&self) -> bool {
-        self.awaiting.load(Ordering::Acquire) == 1
-            && self
-                .now_ns()
-                .saturating_sub(self.wait_start_ns.load(Ordering::Acquire))
-                < self.ceiling_ns
+        let now = self.now_ns();
+        match self.awaiting.load(Ordering::Acquire) {
+            0 => now.saturating_sub(self.last_end_ns.load(Ordering::Acquire)) < self.tail_ns,
+            1 => now.saturating_sub(self.wait_start_ns.load(Ordering::Acquire)) < self.ceiling_ns,
+            _ => false,
+        }
     }
 }
 
@@ -95,15 +104,29 @@ impl WarmWorker {
             );
             return None;
         }
-        Some(Self::start(rt, SPIN_CEILING))
+        let tail = std::env::var(TAIL_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(Duration::ZERO, Duration::from_micros);
+        if !tail.is_zero() {
+            tracing::warn!(
+                tail_us = tail.as_micros(),
+                "exec: the warm worker spins on after each wait ({TAIL_ENV})"
+            );
+        }
+        Some(Self::start(rt, SPIN_CEILING, tail))
     }
 
-    /// Spawns the spinner on `rt`, spinning at most `ceiling` per wait; it runs until the runtime shuts down.
-    pub(crate) fn start(rt: &Handle, ceiling: Duration) -> Self {
+    /// Spawns the spinner on `rt`, spinning at most `ceiling` per wait and `tail` after the last; it runs until the
+    /// runtime shuts down.
+    pub(crate) fn start(rt: &Handle, ceiling: Duration, tail: Duration) -> Self {
+        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
         let inner = Arc::new(Inner {
             awaiting: AtomicUsize::new(0),
             wait_start_ns: AtomicU64::new(0),
-            ceiling_ns: u64::try_from(ceiling.as_nanos()).unwrap_or(u64::MAX),
+            ceiling_ns: ns(ceiling),
+            last_end_ns: AtomicU64::new(0),
+            tail_ns: ns(tail),
             base: Instant::now(),
             wake: Notify::new(),
             parked: AtomicBool::new(false),
@@ -154,6 +177,8 @@ impl Awaiting {
 
 impl Drop for Awaiting {
     fn drop(&mut self) {
+        // the end time is stored before the count falls, so a spinner that reads 0 reads this end
+        self.0.last_end_ns.store(self.0.now_ns(), Ordering::Release);
         self.0.awaiting.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -196,7 +221,7 @@ mod tests {
     #[test]
     fn the_worker_spins_only_while_one_metadata_reply_is_awaited() {
         let rt = rt();
-        let w = WarmWorker::start(rt.handle(), Duration::from_secs(3600));
+        let w = WarmWorker::start(rt.handle(), Duration::from_secs(3600), Duration::ZERO);
         until("idle at start parks", || w.parked());
         // a wait on a thread no write armed counts nothing
         assert!(awaiting().is_none());
@@ -231,7 +256,7 @@ mod tests {
     #[test]
     fn a_reply_that_never_comes_parks_the_spinner_after_the_ceiling() {
         let rt = rt();
-        let w = WarmWorker::start(rt.handle(), SPIN_CEILING);
+        let w = WarmWorker::start(rt.handle(), SPIN_CEILING, Duration::ZERO);
         until("idle at start parks", || w.parked());
         let armed = w.arm();
         let started = Instant::now();
@@ -248,6 +273,30 @@ mod tests {
         let next = awaiting().expect("armed");
         until("the next wait wakes it", || !w.parked());
         drop(next);
+        drop(armed);
+    }
+
+    /// ALLOW: with a tail it keeps spinning after the last reply; DENY: it parks once the tail is spent.
+    #[test]
+    fn with_a_tail_it_spins_on_after_the_last_reply_then_parks() {
+        let rt = rt();
+        let w = WarmWorker::start(rt.handle(), SPIN_CEILING, Duration::from_millis(200));
+        until("idle at start parks", || w.parked());
+        let armed = w.arm();
+        let one = awaiting().expect("armed");
+        until("one awaited reply wakes it", || !w.parked());
+        let ended = Instant::now();
+        drop(one);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            w.parked() == (ended.elapsed() >= Duration::from_millis(200)),
+            "parked inside the tail"
+        );
+        until("it parks once the tail is spent", || w.parked());
+        assert!(
+            ended.elapsed() >= Duration::from_millis(200),
+            "parked before the tail"
+        );
         drop(armed);
     }
 
