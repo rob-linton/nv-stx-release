@@ -48,3 +48,4 @@ pub mod reconcile;
 pub mod stage;
 pub mod tagging;
 pub mod write;
+pub mod writer_lock;

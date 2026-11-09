@@ -999,6 +999,34 @@ fn the_fence_and_lock_keys_are_scoped() {
     assert_ne!(lock.encode(&a).unwrap(), lock.encode(&b).unwrap());
 }
 
+/// S4.6 writer locks: `Guard::NoWriterLock`'s answer for a decoded record (nv-stx5's conditions). PRESERVE: a released
+/// lock admits. DENY: active, orphaned and recovery-blocked refuse by their own codes, and an unknown state, kind or
+/// format is `LK_UNSUPPORTED_RECORD`.
+#[test]
+fn the_writer_lock_guard_answers_by_the_records_state() {
+    use nv_stx_metadata::records::writer_lock::WriterLock;
+    let lock = |format_version, kind, state| WriterLock {
+        format_version,
+        kind,
+        state,
+        ..WriterLock::default()
+    };
+    assert!(super::writer_lock_admits(&lock(1, 1, 4)).is_ok());
+    for (l, code) in [
+        (lock(1, 1, 1), nv_stx_errors::lk::LK_LOCK_HELD),
+        (lock(1, 2, 1), nv_stx_errors::lk::LK_LOCK_HELD),
+        (lock(1, 1, 2), nv_stx_errors::lk::LK_LOCK_ORPHANED),
+        (lock(1, 1, 3), nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED),
+        (lock(1, 1, 0), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+        (lock(1, 1, 5), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+        (lock(1, 3, 4), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+        (lock(2, 1, 4), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+    ] {
+        let e = super::writer_lock_admits(&l).unwrap_err();
+        assert_eq!(e.code(), code, "{l:?}");
+    }
+}
+
 /// D37: a batch read's pairs come back in any order and only for present keys; `get_many` answers one value per key,
 /// in key order, `None` for an absent key and the same value for a key asked twice (never shifted or dropped).
 #[test]

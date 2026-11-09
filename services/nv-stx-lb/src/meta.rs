@@ -378,6 +378,13 @@ impl MetaClient {
         true
     }
 
+    /// q81: whether any place's session is lost and not yet replaced (the lb is re-establishing it).
+    pub(crate) fn any_lost(&self) -> bool {
+        self.lost
+            .iter()
+            .any(|l| l.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Puts `session` in place `i` (a re-established session in a lost one's place). `false` when there is no place
     /// `i`.
     pub(crate) fn replace(&self, i: usize, session: Client) -> bool {

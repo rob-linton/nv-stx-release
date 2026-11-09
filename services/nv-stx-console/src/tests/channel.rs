@@ -80,7 +80,7 @@ use crate::{TLS_CERT_FILE, init, prepare};
 
 /// The injected heartbeat of the session tests: milliseconds, so R-C7 runs in well under a second.
 const HB_MS: u64 = 60;
-const BINDING: [u8; 16] = [0x33; 16];
+pub(super) const BINDING: [u8; 16] = [0x33; 16];
 const OTHER_BINDING: [u8; 16] = [0x34; 16];
 
 /// The card's TLS client identity: its credential chain over `MK` in its key store.
@@ -97,15 +97,15 @@ impl ResolvesClientCert for Credential {
 }
 
 /// A card: its node, `MK` in a temp file key store, and the chain the console issued it.
-struct Card {
-    node: NodeId,
+pub(super) struct Card {
+    pub(super) node: NodeId,
     keys: Arc<dyn ServiceKeyStore + Send + Sync>,
     spki: Vec<u8>,
-    chain: Vec<CertificateDer<'static>>,
+    pub(super) chain: Vec<CertificateDer<'static>>,
 }
 
 impl Card {
-    fn new(console: &Console, tag: u8, g: u64) -> Self {
+    pub(super) fn new(console: &Console, tag: u8, g: u64) -> Self {
         let keys: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(
             FileKeyStore::create(scratch(&format!("chan-mk-{tag}")).join("keys")).unwrap(),
         );
@@ -120,7 +120,10 @@ impl Card {
         }
     }
 
-    fn certified(&self, chain: Vec<CertificateDer<'static>>) -> Option<Arc<CertifiedKey>> {
+    pub(super) fn certified(
+        &self,
+        chain: Vec<CertificateDer<'static>>,
+    ) -> Option<Arc<CertifiedKey>> {
         let key = KeyStoreTlsKey::new(Arc::clone(&self.keys), MK_KEY_NAME).unwrap();
         Some(Arc::new(CertifiedKey::new(chain, Arc::new(key))))
     }
@@ -128,7 +131,10 @@ impl Card {
 
 /// The h2 client config: the console's pinned leaf as the root, ALPN exactly `h2`, no resumption, and `cred` as the
 /// client certificate (none when `None`).
-fn h2_client(server_cert: &[u8], cred: Option<Arc<CertifiedKey>>) -> tokio_rustls::TlsConnector {
+pub(super) fn h2_client(
+    server_cert: &[u8],
+    cred: Option<Arc<CertifiedKey>>,
+) -> tokio_rustls::TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(server_cert.to_vec()))
@@ -149,7 +155,7 @@ fn h2_client(server_cert: &[u8], cred: Option<Arc<CertifiedKey>>) -> tokio_rustl
     tokio_rustls::TlsConnector::from(Arc::new(cfg))
 }
 
-fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16]) -> Hello {
+pub(super) fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16]) -> Hello {
     Hello {
         proto_minor: 0,
         features_required: FeatureSet::EMPTY.with(feature::CHANNEL_CORE),
@@ -198,7 +204,7 @@ fn frame(t: FrameType, body: &[u8]) -> Bytes {
 }
 
 /// The card's open channel: the request body it writes and the response body it reads.
-struct Session {
+pub(super) struct Session {
     send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
     buf: Vec<u8>,
@@ -247,7 +253,12 @@ type Opened = Result<(u16, Option<Session>, String), String>;
 
 /// Opens `POST /v1/system/registered-devices/{device}/channel`; the status, and the session on a 200. `Err` names the
 /// stage when no TLS or h2 session (or no response) was established.
-async fn open(c: &tokio_rustls::TlsConnector, addr: SocketAddr, device: &NodeId, g: u64) -> Opened {
+pub(super) async fn open(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    device: &NodeId,
+    g: u64,
+) -> Opened {
     open_cg(c, addr, device, g, 1).await
 }
 
@@ -342,7 +353,7 @@ fn code_of(code: ErrorCode) -> u32 {
 }
 
 /// HELLO, then the HELLO_ACK.
-async fn handshake(s: &mut Session, h: &Hello) -> HelloAck {
+pub(super) async fn handshake(s: &mut Session, h: &Hello) -> HelloAck {
     s.send(FrameType::Hello, &h.encode().unwrap());
     let (fh, body) = s.next_non_ping().await.expect("HELLO_ACK");
     assert_eq!(fh.frame_type, FrameType::HelloAck);
@@ -2128,6 +2139,298 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
         handshake(&mut s, &h).await;
         s.still_up().await;
         assert_eq!(snap(&b.console, &node), (2, names(&["observe"]), None));
+    });
+}
+
+impl Session {
+    /// The console's next node-route REQUEST (WP-D1-02): its stream and envelope.
+    async fn http_request(&mut self) -> (u64, ChannelRequest) {
+        let (h, body) = tokio::time::timeout(Duration::from_secs(5), self.next_non_ping())
+            .await
+            .expect("a REQUEST in 5 s")
+            .expect("REQUEST");
+        assert_eq!(h.frame_type, FrameType::Request, "{h:?}");
+        assert_eq!(h.stream_id % 2, 1, "console streams are odd");
+        let req = ChannelRequest::decode(&body).unwrap();
+        assert!(matches!(req.op, ChannelOp::Http { .. }), "{:?}", req.op);
+        (h.stream_id, req)
+    }
+
+    /// The card's `status` RESPONSE to `req` with the JSON body `v`.
+    fn json(&mut self, stream: u64, req: &ChannelRequest, status: u16, v: &serde_json::Value) {
+        self.respond(
+            stream,
+            &ChannelResponse {
+                request_id: req.request_id,
+                http_status: status,
+                error: None,
+                headers: Vec::new(),
+                operation_id: None,
+                body: BodyDescriptor::Inline(serde_json::to_vec(v).unwrap()),
+                critical_keys: Vec::new(),
+            },
+        );
+    }
+}
+
+/// WP-D1-02 slice 1 over the live channel (SEAM-23 §3.12 step 10, §3.17, §3.18):
+/// - DENY: a node-route call with no live session is `CON_CHANNEL_DISCONNECTED`, nothing sent.
+/// - ALLOW: a call goes out as one REQUEST, `op = {method, path}` with its group, `operation_key`, allowlisted header,
+///   inline body and target, and the card's RESPONSE reaches the caller unchanged.
+/// - DENY: a call whose answer is lost (the card goes away) reaches its caller as an unknown outcome, never an answer.
+/// - ALLOW, end to end: an administrator's `POST /v1/system/deployment-jobs` (through the router's action gate and its
+///   `Idempotency-Key`) is run by the console's executor over the card's session: reserve, the session read, every
+///   chunk once with its SHA-256, complete, then the verification read, and the job shows the card `staged` and the job
+///   `completed`. Without the key the create is refused, nothing recorded.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
+    use crate::api::channel::HttpOp;
+    use nv_stx_console_proto::envelope::{HttpMethod, RequestHeader};
+    use nv_stx_mgmt_api::package::UPLOADS_PATH;
+
+    rt().block_on(async {
+        let b = bed("chan-deploy").await;
+        b.console.channels.set_heartbeat_ms(2_000);
+        let a = Card::new(&b.console, 0x7A, 1);
+        let node = a.node.to_text();
+        b.console
+            .store()
+            .transact(|e| {
+                let mut d = e.device(&node).unwrap().clone();
+                d.delegated_actions = vec!["observe".to_owned(), "packages".to_owned()];
+                Ok::<_, ()>((vec![crate::store::Rec::Device(d)], ()))
+            })
+            .unwrap();
+        let call = HttpOp {
+            method: HttpMethod::Put,
+            path: format!("{UPLOADS_PATH}/pu_x/chunks/0"),
+            group: ActionGroup::Packages,
+            operation_key: Some("ik_chan_deploy_0000000001".to_owned()),
+            headers: vec![(RequestHeader::ChunkSha256, "ab".repeat(32))],
+            body: b"bytes".to_vec(),
+        };
+        // DENY: no live session
+        assert_eq!(
+            b.console.channels.send_http(&node, call.clone()).err(),
+            Some(con::CON_CHANNEL_DISCONNECTED)
+        );
+
+        // ALLOW: the call and its answer
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&a, b.console_id, 1, BINDING)).await;
+        let rx = b.console.channels.send_http(&node, call.clone()).unwrap();
+        let (stream, req) = s.http_request().await;
+        assert_eq!(
+            req.op,
+            ChannelOp::Http {
+                method: HttpMethod::Put,
+                path: call.path.clone(),
+                query: None
+            }
+        );
+        assert_eq!(
+            (
+                req.action_group,
+                req.operation_key.clone(),
+                req.headers.clone(),
+                req.body.clone(),
+                req.target
+            ),
+            (
+                ActionGroup::Packages,
+                call.operation_key.clone(),
+                call.headers.clone(),
+                BodyDescriptor::Inline(b"bytes".to_vec()),
+                a.node
+            )
+        );
+        s.json(stream, &req, 200, &serde_json::json!({"state": "open"}));
+        let got = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((got.request_id, got.http_status), (req.request_id, 200));
+
+        // DENY: the answer is lost; the caller never sees one
+        let rx = b.console.channels.send_http(&node, call.clone()).unwrap();
+        let _ = s.http_request().await;
+        s.send(
+            FrameType::GoAway,
+            &GoAway {
+                last_accepted_stream: 0,
+                reason: 0,
+                retry_after_ms: 0,
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .is_err(),
+            "a lost answer is an unknown outcome"
+        );
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+
+        // the executor, end to end: a cached package (a verified PDK precheck) and a job created over HTTP
+        let nvx: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        let sha: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &nvx)
+            .as_ref()
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        let artifact = format!("sha256:{sha}");
+        let entry = crate::store::CacheEntry {
+            artifact: artifact.clone(),
+            stream_sha256: sha,
+            size: nvx.len() as u64,
+            kind: "provider".to_owned(),
+            package_id: "demo".to_owned(),
+            release_id: "demo-1".to_owned(),
+            version: "0.1.0".to_owned(),
+            precheck: crate::store::CorePrecheck {
+                signature_status: "not_required_development".to_owned(),
+                provenance_status: "unverified".to_owned(),
+                development_only: true,
+                trust_generation: 0,
+                verified_at_unix_ms: 1,
+                steps: (2..=14)
+                    .map(|n| crate::store::CacheStep {
+                        step: n,
+                        result: if (5..=8).contains(&n) || n == 12 || n == 13 {
+                            "not_evaluated"
+                        } else {
+                            "pass"
+                        }
+                        .to_owned(),
+                        code: None,
+                    })
+                    .collect(),
+            },
+            visibility: "development".to_owned(),
+            pinned_by: Vec::new(),
+            source: "upload".to_owned(),
+            uploaded_by: "pr_x".to_owned(),
+            imported_at_unix_ms: 1,
+            last_used_at_unix_ms: 1,
+        };
+        std::fs::write(b.console.cache_file(&artifact).unwrap(), &nvx).unwrap();
+        b.console
+            .store()
+            .transact(|_| Ok::<_, ()>((vec![crate::store::Rec::Cache(entry)], ())))
+            .unwrap();
+        let body = serde_json::json!({"artifact": artifact, "targets": {"devices": [node]}, "action": "stage"})
+            .to_string();
+        let post = |key: Option<&str>| {
+            let k = key.map_or_else(String::new, |k| format!("idempotency-key: {k}\r\n"));
+            format!(
+                "POST /v1/system/deployment-jobs HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {}\r\n{k}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                b.token,
+                body.len()
+            )
+        };
+        // DENY: no Idempotency-Key, nothing recorded
+        let (st, out) = ask(&b.http, b.addr, post(None)).await.unwrap();
+        assert_eq!(
+            (st, detail_code(&out).as_str()),
+            (400, "ERR_IDEMPOTENCY_KEY_REQUIRED"),
+            "{out}"
+        );
+        assert_eq!(b.console.store().read(|e| e.jobs.len()).unwrap(), 0);
+        let (st, out) = ask(&b.http, b.addr, post(Some("ik_chan_deploy_0000000002")))
+            .await
+            .unwrap();
+        assert_eq!(st, 201, "{out}");
+        let dj = serde_json::from_str::<serde_json::Value>(&out).unwrap()["deployment_job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // the card: one upload session, served from memory until its verification read says verified
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&a, b.console_id, 1, BINDING)).await;
+        let id = nv_stx_types::id::PackageUploadId::from_bytes([0x5A; 16])
+            .unwrap()
+            .to_text();
+        let mut received: Vec<u8> = vec![0; nvx.len()];
+        let mut end = 0u64;
+        let mut state = "open";
+        let mut chunks = Vec::new();
+        loop {
+            let (stream, req) = s.http_request().await;
+            assert_eq!((req.action_group, req.target), (ActionGroup::Packages, a.node));
+            let ChannelOp::Http { method, path, .. } = &req.op else {
+                unreachable!()
+            };
+            let view = |state: &str, end: u64| {
+                serde_json::json!({"upload_id": id, "state": state, "max_chunk_bytes": 262_144,
+                                   "received": if end == 0 { serde_json::json!([]) } else { serde_json::json!([{"start": 0, "end": end}]) }})
+            };
+            let rest = path.strip_prefix(UPLOADS_PATH).unwrap();
+            match (method, rest) {
+                (HttpMethod::Post, "") => {
+                    let r: serde_json::Value = serde_json::from_slice(req.body.bytes()).unwrap();
+                    assert_eq!(r["expected_digest"].as_str(), Some(artifact.as_str()));
+                    assert_eq!(r["total_size"].as_u64(), Some(nvx.len() as u64));
+                    assert!(req.operation_key.is_some());
+                    s.json(stream, &req, 201, &view(state, end));
+                }
+                (HttpMethod::Get, r) if r == format!("/{id}") => {
+                    let done = state == "verified";
+                    s.json(stream, &req, 200, &view(state, end));
+                    if done {
+                        break;
+                    }
+                }
+                (HttpMethod::Put, r) => {
+                    let off: usize = r
+                        .strip_prefix(&format!("/{id}/chunks/"))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let bytes = req.body.bytes();
+                    let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+                    let want: String = sha.as_ref().iter().map(|x| format!("{x:02x}")).collect();
+                    assert_eq!(req.headers, vec![(RequestHeader::ChunkSha256, want)]);
+                    assert!(req.operation_key.is_some());
+                    assert_eq!(off as u64, end, "chunks in order, none resent");
+                    received[off..off + bytes.len()].copy_from_slice(bytes);
+                    end += bytes.len() as u64;
+                    chunks.push(off);
+                    s.json(stream, &req, 200, &view(state, end));
+                }
+                (HttpMethod::Post, r) if r == format!("/{id}/complete") => {
+                    assert_eq!(end, nvx.len() as u64);
+                    state = "verified";
+                    s.json(stream, &req, 202, &view("completing", end));
+                }
+                other => panic!("unexpected call {other:?}"),
+            }
+        }
+        assert_eq!(received, nvx, "the card got the cached bytes unchanged");
+        assert_eq!(chunks.len(), nvx.len().div_ceil(60 * 1024));
+        let until = Instant::now() + Duration::from_secs(5);
+        let get = format!(
+            "GET /v1/system/deployment-jobs/{dj} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {}\r\n\r\n",
+            b.token
+        );
+        loop {
+            let (st, out) = ask(&b.http, b.addr, get.clone()).await.unwrap();
+            assert_eq!(st, 200, "{out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            if v["state"] == "completed" {
+                assert_eq!(v["devices"][0]["state"], "staged", "{out}");
+                assert_eq!(v["devices"][0]["upload_id"].as_str(), Some(id.as_str()));
+                break;
+            }
+            assert!(Instant::now() < until, "never completed: {out}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     });
 }
 
