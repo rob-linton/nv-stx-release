@@ -10,16 +10,19 @@
 # SEAM-01 derived region (schemas/workspace/seam-derived.toml): the stamp PR moves it, and this reference writes the
 # catalogue's value, never a literal of its own.
 # The fixture keys are derived from public seed strings: they are test data, never trusted outside a `fixture` policy.
-import base64, hashlib, json, os, re, struct, sys, unicodedata
+import base64, hashlib, json, math, os, re, struct, sys, unicodedata
 from compression import zstd
+from fractions import Fraction
 
-REFERENCE_VERSION = "12"
+REFERENCE_VERSION = "13"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
 # SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly;
 # reference v11 (PR/plugin-pack-checks): step 8 runs V9, V10's authority half and V11 too, so a plugin is admitted.
 # reference v12 (PR/staging-platform-abi, nv-stx ruling R2; ADMIN §5.2 L196, L200): step 6 reads the inventory of the
 # run's ABI basis, the installed host's (the platform file's installed_abis, the default) or the platform release's
 # (abis-platform-release.json, a run's "abi_basis": "platform_release").
+# reference v13 (PR/mgt-19-exact-wiring, SEAM-17 §3.16.4): V9 admits x-nv-stx-exact-number on a string field and
+# x-nv-stx-step on an integer field, checked with exact rational arithmetic (fractions), never float.
 # The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -401,7 +404,8 @@ def v12_declared_text(ext):
     return None
 
 
-# ---------------------------------------------------------------- SEAM-16 V9 (step 8, plugin/provider; reference v11)
+# ---------------------------------------------------------------- SEAM-16 V9 (step 8, plugin/provider; reference v11,
+# exact numbers v13)
 # The packed ReleaseDescriptor (SEAM-17 §3.16.2) against the accepted subset the SEAM-17 owner ruled for admission
 # (7 November 2026), written from that ruling and SEAM-17 §3.16.2/§3.16.8, never from nv_stx_mgmt_api::pcfg (the code
 # under test). Subcodes (SEAM-16 §3.6 V9): `descriptor_invalid` and `schema_digest_mismatch`. SEAM-19 §3.14 `config`:
@@ -427,6 +431,53 @@ INVISIBLE = [(0x00AD, 0x00AD), (0x061C, 0x061C), (0x180E, 0x180E), (0x200B, 0x20
 
 class DescInvalid(Exception):
     pass
+
+
+# v13: exact numbers (SEAM-17 §3.16.4; PCFG §2 L44-L50; the exact-number.v1 and descriptor-profile.v1 schema files).
+# A string field carries x-nv-stx-exact-number {kind, minimum?, maximum?, step?, step_base?}: the bound names and their
+# inclusivity are the SEAM-17 owner's queued row for this slice (both bounds inclusive); any other member is refused,
+# never ignored (SEAM-16 INV-EXT-08), although the schema file leaves the object open. An integer field may carry
+# x-nv-stx-step {size, base} (descriptor-profile.v1 additionalProperties false). Every number is a canonical string.
+# `type: "number"`, multipleOf and exclusiveMinimum/exclusiveMaximum stay outside the subset.
+EXACT_RE = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]*[1-9])?")  # §3.16.4 parse_canonical, and not "-0"
+EXACT_MAX_CHARS = 64                 # §3.16.4 MAX_NUMERIC_TOKEN_CHARS (exact-number.v1 canonical maxLength 64)
+EXACT_MAX_SCALE = 38                 # §3.16.4 MAX_SCALE
+EXACT_MEMBERS = ("kind", "minimum", "maximum", "step", "step_base")
+
+
+def exact_canonical(s, at):
+    """The exact value of a canonical exact-number string (a Fraction), or DescInvalid: no exponent, leading plus,
+    redundant leading or trailing zero or negative zero, at most 64 characters and 38 fractional digits."""
+    if not isinstance(s, str) or len(s) > EXACT_MAX_CHARS or s == "-0" or not EXACT_RE.fullmatch(s):
+        raise DescInvalid(f"{at}: not a canonical exact-number string of at most {EXACT_MAX_CHARS} characters")
+    whole, _, frac = s.lstrip("-").partition(".")
+    if len(frac) > EXACT_MAX_SCALE: raise DescInvalid(f"{at}: more than {EXACT_MAX_SCALE} fractional digits")
+    x = Fraction(int(whole + frac), 10 ** len(frac))
+    return -x if s.startswith("-") else x
+
+
+def exact_step_usable(at, size, base, lo, hi, integral):
+    """§3.16.4: size > 0, integral size and base on a whole-number field, and (contradictory or unusable controls are
+    rejected at admission) at least one value base + k*size inside the inclusive bounds when both are declared."""
+    if size <= 0: raise DescInvalid(f"{at}: the step size is not greater than zero")
+    if integral and (size.denominator != 1 or base.denominator != 1):
+        raise DescInvalid(f"{at}: a fractional step size or base on a whole-number field")
+    if lo is not None and hi is not None and base + math.ceil((lo - base) / size) * size > hi:
+        raise DescInvalid(f"{at}: no value on the step lies between the bounds")
+
+
+def exact_number_keyword(k, at):
+    if not isinstance(k, dict): raise DescInvalid(f"{at}: not an object")
+    _desc_keys(k, EXACT_MEMBERS, ["kind"], at)
+    if k["kind"] not in ("integer", "decimal"): raise DescInvalid(f"{at}.kind: not integer or decimal")
+    integral = k["kind"] == "integer"
+    vals = {m: exact_canonical(k[m], f"{at}.{m}") for m in EXACT_MEMBERS[1:] if m in k}
+    lo, hi = vals.get("minimum"), vals.get("maximum")
+    if integral and any(vals[m].denominator != 1 for m in ("minimum", "maximum") if m in vals):
+        raise DescInvalid(f"{at}: kind integer with a fractional bound")
+    if lo is not None and hi is not None and lo > hi: raise DescInvalid(f"{at}: minimum above maximum")
+    if ("step" in k) != ("step_base" in k): raise DescInvalid(f"{at}: step and step_base are declared together")
+    if "step" in k: exact_step_usable(at, vals["step"], vals["step_base"], lo, hi, integral)
 
 
 def packed_descriptor(schema=None, configless=True, package_id="nv-stx-fixture", schema_digest=None):
@@ -492,6 +543,14 @@ def _desc_node(v, at, depth, root, count):
             for i, n in enumerate(req):
                 if not isinstance(n, str) or n not in props: raise DescInvalid(f"{at}.required: names no property")
                 if n in req[:i]: raise DescInvalid(f"{at}.required: a duplicate entry")
+    elif ty == "string" and "x-nv-stx-exact-number" in v:
+        # v13: an exact number travels as a canonical string (descriptor-profile.v1: type const "string"); its
+        # maxLength is the field's token limit, 1..MAX_NUMERIC_TOKEN_CHARS ("a descriptor may lower it"); the value's
+        # constraints are the keyword's, so no other string assertion sits beside it
+        _desc_keys(v, common + ["maxLength", "x-nv-stx-exact-number"], ["maxLength"], at)
+        mx = uint_of("maxLength")
+        if not 1 <= mx <= EXACT_MAX_CHARS: raise DescInvalid(f"{at}.maxLength: not 1-{EXACT_MAX_CHARS} (token limit)")
+        exact_number_keyword(v["x-nv-stx-exact-number"], f"{at}.x-nv-stx-exact-number")
     elif ty == "string":
         _desc_keys(v, common + ["maxLength", "minLength", "enum"], ["maxLength"], at)
         mx = uint_of("maxLength")
@@ -500,10 +559,16 @@ def _desc_node(v, at, depth, root, count):
         if mn is not None and mn > mx: raise DescInvalid(f"{at}.minLength: above maxLength")
         enum_of(lambda x: isinstance(x, str))
     elif ty == "integer":
-        _desc_keys(v, common + ["minimum", "maximum", "enum"], [], at)
+        _desc_keys(v, common + ["minimum", "maximum", "enum", "x-nv-stx-step"], [], at)
         lo, hi = uint_of("minimum"), uint_of("maximum")
         if lo is not None and hi is not None and lo > hi: raise DescInvalid(f"{at}: minimum above maximum")
         enum_of(_uint)
+        if "x-nv-stx-step" in v:  # v13: {size, base}, both canonical strings, integral on an integer field
+            s, sat = v["x-nv-stx-step"], f"{at}.x-nv-stx-step"
+            if not isinstance(s, dict): raise DescInvalid(f"{sat}: not an object")
+            _desc_keys(s, ["size", "base"], ["size", "base"], sat)
+            exact_step_usable(sat, exact_canonical(s["size"], f"{sat}.size"), exact_canonical(s["base"], f"{sat}.base"),
+                              lo, hi, True)
     elif ty == "boolean":
         _desc_keys(v, common, [], at)
     elif ty == "array":
@@ -2045,6 +2110,12 @@ def cases():
     def string_field(**extra):
         return {"type": "object", "additionalProperties": False,
                 "properties": {"label": dict({"type": "string", "maxLength": 64}, **extra)}}
+    def exact_fields(**over):  # v13: `over` replaces members of the decimal field's x-nv-stx-exact-number
+        kw = dict({"kind": "decimal", "minimum": "0", "maximum": "1", "step": "0.05", "step_base": "0"}, **over)
+        return {"type": "object", "additionalProperties": False,
+                "properties": {"ratio": {"type": "string", "maxLength": 16, "x-nv-stx-exact-number": kw},
+                               "batch": {"type": "integer", "minimum": 2, "maximum": 4096,
+                                         "x-nv-stx-step": {"size": "2", "base": "0"}}}}
     def native(name, soname):
         return lambda e: e.update(native_dependencies=[{"name": name, "soname": soname, "version": "1.0.0",
                                                         "sha256": "ab" * 32, "qualification_ref": "fixture-qualification"}])
@@ -2073,8 +2144,21 @@ def cases():
              plugin(desc=packed_descriptor(string_field(pattern="^a+$"), configless=False)), D9),
             ("plugin-v9-ref", "the same descriptor with a `$ref`",
              plugin(desc=packed_descriptor(string_field(**{"$ref": "#/x"}), configless=False)), D9),
-            ("plugin-v9-unknown-keyword", "the same descriptor with an unknown keyword",
+            ("plugin-v9-unknown-keyword", "the same descriptor with an unknown keyword (v13: x-nv-stx-step belongs to "
+             "integer fields, never a string)",
              plugin(desc=packed_descriptor(string_field(**{"x-nv-stx-step": 1}), configless=False)), D9),
+            # v13: exact numbers (SEAM-17 §3.16.4): a canonical-string decimal field and an integer x-nv-stx-step
+            ("plugin-v9-exact-number-pass", "a decimal exact-number string field (canonical inclusive bounds 0..1, step "
+             "0.05 from 0) and an integer field with x-nv-stx-step {size 2, base 0} inside 2..4096: passes V9",
+             plugin(desc=packed_descriptor(exact_fields(), configless=False)), PASS8),
+            ("plugin-v9-exact-number-bounds-order", "the same descriptor with the decimal field's minimum \"2\" above "
+             "its maximum \"1\"", plugin(desc=packed_descriptor(exact_fields(minimum="2"), configless=False)), D9),
+            ("plugin-v9-exact-number-unknown-member", "the same descriptor with a member the keyword does not name "
+             "(exclusive_maximum): refused, never ignored",
+             plugin(desc=packed_descriptor(exact_fields(exclusive_maximum="1"), configless=False)), D9),
+            ("plugin-v9-exact-number-non-canonical", "the same descriptor with the non-canonical bound \"1.50\" (a "
+             "redundant trailing zero)", plugin(desc=packed_descriptor(exact_fields(maximum="1.50"), configless=False)),
+             D9),
             ("plugin-v9-not-a-descriptor", "the configless schema itself where the packed descriptor belongs",
              plugin(art={"config": jcs({"type": "object", "additionalProperties": False})}, desc=packed_descriptor()), D9),
             # v11: V11, the capability and resource ceilings (registry §3.14.1; interim maxima §3.30, OD-EXT-34 (a))
@@ -2441,6 +2525,72 @@ def selftest():
                        (dict(packed_descriptor(), release_id="r"), "descriptor_invalid"),
                        (packed_descriptor(schema_digest="sha256:" + "0" * 64), "schema_digest_mismatch")]:
         if v9(desc) != want: errs.append(f"v9 {jcs(desc)[:120]!r}: {v9(desc)}, want {want}")
+    # v13: exact numbers, from SEAM-17 §3.16.4 and the exact-number.v1 / descriptor-profile.v1 schema files
+    xn = lambda **k: {"type": "string", "maxLength": 64, "x-nv-stx-exact-number": k}  # noqa: E731
+    ist = lambda size, base, **b: dict({"type": "integer", "x-nv-stx-step": {"size": size, "base": base}}, **b)  # noqa: E731
+    no = "descriptor_invalid"
+    for schema, want in [
+            # ALLOW
+            (xn(kind="decimal", minimum="0", maximum="1", step="0.05", step_base="0"), "ok"),
+            (xn(kind="decimal", minimum="0.3", maximum="0.3", step="0.2", step_base="0.1"), "ok"),  # §3.16.4 golden
+            (xn(kind="integer", minimum="-18446744073709551617", maximum="18446744073709551617"), "ok"),
+            (xn(kind="decimal", minimum="-1.5", maximum="-0.25"), "ok"),
+            (xn(kind="integer"), "ok"),
+            (xn(kind="decimal", minimum="0." + "0" * 37 + "1"), "ok"),  # 38 fractional digits
+            (dict(xn(kind="decimal"), maxLength=1), "ok"),
+            (ist("2", "0", minimum=1, maximum=4096), "ok"),
+            (ist("3", "-1"), "ok"),
+            (ist("10", "5", minimum=6, maximum=15), "ok"),
+            # DENY: bounds and kind
+            (xn(kind="decimal", minimum="2", maximum="1"), no),
+            (xn(kind="integer", minimum="0.5"), no),
+            (xn(kind="integer", step="2", step_base="0.5"), no),
+            (xn(kind="integer", step="0.5", step_base="0"), no),
+            (xn(kind="number"), no),
+            (xn(), no),
+            # DENY: members (unknown, pairing)
+            (xn(kind="decimal", exclusive_maximum="1"), no),
+            (xn(kind="decimal", inclusive=True), no),
+            (xn(kind="decimal", step="0.1"), no),
+            (xn(kind="decimal", step_base="0"), no),
+            (xn(kind="decimal", step="0", step_base="0"), no),
+            (xn(kind="decimal", step="-0.1", step_base="0"), no),
+            (xn(kind="decimal", minimum="0.11", maximum="0.19", step="0.1", step_base="0"), no),  # no value on the step
+            # DENY: non-canonical numbers
+            (xn(kind="decimal", minimum="1.50"), no),
+            (xn(kind="integer", minimum="01"), no),
+            (xn(kind="integer", maximum="-0"), no),
+            (xn(kind="integer", maximum="1e3"), no),
+            (xn(kind="integer", maximum="+1"), no),
+            (xn(kind="decimal", maximum="1."), no),
+            (xn(kind="decimal", maximum=".5"), no),
+            (xn(kind="decimal", minimum=0), no),  # a JSON number, not a string
+            (xn(kind="integer", minimum="1" * 65), no),
+            (xn(kind="decimal", minimum="0." + "0" * 38 + "1"), no),  # 39 fractional digits
+            # DENY: maxLength and the keywords beside it
+            (dict(xn(kind="decimal"), maxLength=0), no),
+            (dict(xn(kind="decimal"), maxLength=65), no),
+            ({"type": "string", "x-nv-stx-exact-number": {"kind": "decimal"}}, no),
+            (dict(xn(kind="decimal"), minLength=1), no),
+            (dict(xn(kind="decimal"), enum=["1"]), no),
+            ({"type": "integer", "x-nv-stx-exact-number": {"kind": "integer"}}, no),
+            ({"type": "string", "maxLength": 8, "x-nv-stx-step": {"size": "1", "base": "0"}}, no),
+            # DENY: x-nv-stx-step on an integer field
+            (ist("0.5", "0"), no),
+            (ist("1", "0.5"), no),
+            (ist("0", "0"), no),
+            (ist("1", 0), no),
+            (ist("1", "00"), no),
+            ({"type": "integer", "x-nv-stx-step": {"size": "1"}}, no),
+            ({"type": "integer", "x-nv-stx-step": {"size": "1", "base": "0", "origin": "0"}}, no),
+            (ist("10", "5", minimum=6, maximum=14), no),  # 5, 15: no value on the step between the bounds
+            # DENY: still outside the subset in v13
+            ({"type": "integer", "multipleOf": 2}, no),
+            ({"type": "integer", "exclusiveMinimum": 0}, no),
+            ({"type": "integer", "exclusiveMaximum": 10}, no),
+            ({"type": "number", "x-nv-stx-step": {"size": "0.2", "base": "0.1"}}, no)]:
+        desc = packed_descriptor(obj(a=schema), configless=False)
+        if v9(desc) != want: errs.append(f"v9 exact {jcs(schema)[:120]!r}: {v9(desc)}, want {want}")
     deep = {"type": "boolean"}
     for _ in range(16): deep = obj(a=deep)
     if v9(packed_descriptor(deep, configless=False)) != "descriptor_invalid": errs.append("v9 depth 17 accepted")
