@@ -2066,6 +2066,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "serde_json",
  "zeroize",
 ]
 
