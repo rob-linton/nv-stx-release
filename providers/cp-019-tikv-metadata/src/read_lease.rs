@@ -1486,6 +1486,11 @@ impl TikvAuthority {
         //   that read). Its `evict_written` runs after its commit returned, or when its commit is dropped
         //   (`PendingRevoke`), on every outcome, so its mark is above this start, and `insert` refuses the entry. If its
         //   eviction runs after the insert, `by_key` evicts the entry instead.
+        // - Known gap (pilot review MED-1, not new here): a commit whose outcome this process never learns (dropped, or
+        //   undetermined with a prewrite still in flight) is marked when it is given up, and a populate that STARTS after
+        //   that mark can still read the old value if the prewrite lands later. That write rewrote this node's lease
+        //   rows with its token revoked, so the next renewal evicts the entry: it is served at most `LEASE_TTL` past the
+        //   write. Before this change such a commit evicted nothing at all.
         // - A write of ANOTHER process or node is not covered by the marks. It rewrites the lease row of every leased
         //   key it writes in its own commit (`TikvTxn::apply`): a fresh token this populate puts conflicts with it (the
         //   populate's commit fails), and a token this populate only read is revoked, so the writer waits out
