@@ -158,14 +158,17 @@ impl Body for DestinationGrant {
         }
         let mut seen = BTreeSet::new();
         for a in &self.actions {
-            if nv_stx_types::action::ActionId::new(a).is_err() || !seen.insert(a.as_str()) {
+            if a.parse::<nv_stx_types::action::ActionId>().is_err() || !seen.insert(a.as_str()) {
                 return Err(bad("grant action is not a distinct ActionId"));
             }
         }
         if !seen.contains(ACTION_DERIVED_CREATE) {
             return Err(bad("grant actions lack nvstx:derived.create"));
         }
-        id(&self.granted_by, "grant granted_by is not a 16-byte non-zero id")?;
+        id(
+            &self.granted_by,
+            "grant granted_by is not a 16-byte non-zero id",
+        )?;
         if self.created_ms == 0 {
             return Err(bad("grant created_ms is 0"));
         }
@@ -250,18 +253,24 @@ mod tests {
     #[test]
     fn the_body_round_trips_and_refuses_anything_outside_its_rules() {
         let g = active();
-        assert_eq!(decode_body::<DestinationGrant>(&encode_body(&g).unwrap()).unwrap(), g);
+        assert_eq!(
+            decode_body::<DestinationGrant>(&encode_body(&g).unwrap()).unwrap(),
+            g
+        );
         let mut bound = active();
         bound.binding_id = vec![0x43; 16];
         bound.binding_generation = 3;
         bound.expires_at_ms = 9_000;
         assert!(encode_body(&bound).is_ok());
-        let cases: Vec<(&str, fn(&mut DestinationGrant))> = vec![
+        type Break = fn(&mut DestinationGrant);
+        let cases: Vec<(&str, Break)> = vec![
             ("zero grant id", |g| g.grant_id = vec![0; 16]),
             ("short bucket", |g| g.bucket = vec![1; 15]),
             ("short release", |g| g.release_digest = vec![1; 31]),
             ("zero release", |g| g.release_digest = vec![0; 32]),
-            ("binding without generation", |g| g.binding_id = vec![0x43; 16]),
+            ("binding without generation", |g| {
+                g.binding_id = vec![0x43; 16]
+            }),
             ("generation without binding", |g| g.binding_generation = 1),
             ("no actions", |g| g.actions.clear()),
             ("nine actions", |g| {
@@ -270,7 +279,9 @@ mod tests {
             ("duplicate action", |g| {
                 g.actions = vec![ACTION_DERIVED_CREATE.into(), ACTION_DERIVED_CREATE.into()];
             }),
-            ("no derived.create", |g| g.actions = vec!["s3:PutObject".into()]),
+            ("no derived.create", |g| {
+                g.actions = vec!["s3:PutObject".into()]
+            }),
             ("bad action text", |g| {
                 g.actions = vec![ACTION_DERIVED_CREATE.into(), "not an action".into()];
             }),

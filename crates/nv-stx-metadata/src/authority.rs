@@ -1507,8 +1507,7 @@ impl Record for crate::records::destination_grant::DestinationGrant {
     const DOMAIN: DomainClass = DomainClass::Namespace;
     const FAMILY: u8 = FAMILY_DESTINATION_GRANT;
     const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
-    const SCHEMA_VERSION: u16 =
-        crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION;
+    const SCHEMA_VERSION: u16 = crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION;
     type Key = DestinationGrantKey;
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
         out.extend_from_slice(&bodies::encode_body(self)?);
