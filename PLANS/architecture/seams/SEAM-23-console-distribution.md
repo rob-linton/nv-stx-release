@@ -2387,8 +2387,12 @@ the answer.
   payload. The chain is unsigned until anchored (SEAM-18 OD-TEL-22 (a) interim).
 - **Refusals.** A batch carrying a record out of chain is refused before anything is written. The open refuses a
   broken chain, a v2 frame of another family and a v2 payload that is not a C1 event.
-- **Payload v1**, the interim JSON of WP-D1-01 task 4 (a development bed only), is read explicitly as legacy and never
-  written again: a batch carrying one is refused, and it is never a C1 event.
+- **Payload v1**, the interim JSON of WP-D1-01 task 4 (a development bed only), is read explicitly as legacy and is
+  never a C1 event. A batch that carries one through `transact` is refused. One writer is an exception on main: the
+  store's `change_admin` (console-administrator create and role change, `con.admin.role_changed`) still writes its
+  audit record as a v1 JSON `0xC00C` frame, outside the hash chain, because the kind has no registered C1 code yet
+  (owed: `0x000B000E`). That exception ends when SEAM-18 registers the kind and the record moves onto the C1 path; until
+  then administrator privilege changes are audited but not chained.
 
 ### 3.25 Audit and telemetry obligations
 
