@@ -40,6 +40,8 @@
 //!   SHA-256 of the previous payload; a broken chain fails the open). Payload v1 is the legacy interim JSON of WP-D1-01
 //!   task 4 (a development bed only): read explicitly as legacy, never written again, never a C1 event. Every other
 //!   family is payload v1. No secret, grant bytes or credential.
+//! - `0xC012` `package_source` (upsert by `po`, tombstone on delete; WP-D3-29 task 2): a package source, JSON
+//!   ([`sources`]).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -67,6 +69,7 @@ use nv_stx_types::principal::AuthorityScope;
 
 mod enrollment;
 pub(crate) mod groups;
+pub(crate) mod sources;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
     CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
@@ -113,6 +116,8 @@ pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
 pub(crate) const REC_DEPLOYMENT_JOB: u16 = 0xC00E;
 /// One card's rollout in a job (SEAM-23 §3.18.2 `device_rollout`, upsert by (`dj`, `node_id`); JSON payload).
 pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
+/// A package source (SEAM-23 §3.16.1, upsert by `po`; JSON payload, WP-D3-29 task 2).
+pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
 /// The only payload version slice 1 writes or reads.
 use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
 /// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
@@ -503,7 +508,8 @@ impl ConsoleStore {
                             | REC_DEV_RUN
                             | REC_PACKAGE_CACHE
                             | REC_DEPLOYMENT_JOB
-                            | REC_DEVICE_ROLLOUT,
+                            | REC_DEVICE_ROLLOUT
+                            | REC_PACKAGE_SOURCE,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, f.payload_version, &f.payload)
@@ -637,6 +643,13 @@ impl ConsoleStore {
         s.file.write_all(&bytes).unwrap();
         s.file.sync_data().unwrap();
         s.next_seq += 1;
+    }
+
+    /// Swaps the journal's handle for a read-only one on `journal`, so the next batch's write fails as a disk would:
+    /// how a test fails a batch (the store is then broken until it is reopened).
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&self, journal: &std::path::Path) {
+        self.state.lock().unwrap().file = File::open(journal).unwrap();
     }
 
     pub(crate) const fn console_id_bytes(&self) -> [u8; 16] {

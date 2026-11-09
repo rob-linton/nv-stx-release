@@ -39,8 +39,11 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
-# "-" prefix: /var/lib/nv-stx/dev exists only in development mode; without it the unit would fail to start in production
-ReadWritePaths=/var/lib/nv-stx/packages /var/lib/nv-stx/services -/var/lib/nv-stx/dev /var/cache/nv-stx /run/nv-stx/helper/queue /run/nv-stx/updater/queue
+# "-" prefix: /var/lib/nv-stx/dev exists only in development mode; without it the unit would fail to start in production.
+# "-" prefix on the /run queues: /run is empty at every boot and systemd sets up the namespace before ExecStartPre's
+# `prepare` can create them, so a required /run entry fails every cold start with 226/NAMESPACE (fsp01-bf3, 9 Nov 2026);
+# `prepare` creates both before ExecStart, whose namespace then makes them writable
+ReadWritePaths=/var/lib/nv-stx/packages /var/lib/nv-stx/services -/var/lib/nv-stx/dev /var/cache/nv-stx -/run/nv-stx/helper/queue -/run/nv-stx/updater/queue
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
