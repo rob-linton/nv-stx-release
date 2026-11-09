@@ -1726,6 +1726,21 @@ A compromised package can be suspended centrally without erasing the owner's des
 the suspension reason in the device's `effective` entry and never re-delivers that digest until the desired state
 is changed.
 
+[PROPOSED] As built (#1287, WP-D1-01 T5, lane nv-stx4; on main through #1316 at 6685fa674;
+`services/nv-stx-console/src/api/desired.rs`), `GET` and `PUT /v1/system/registered-devices/{device_id}/desired-state`
+(`console:devices.admin`):
+- **View.** `{node_id, revision, source, core?, staged, installations, node_config?, receipt?,
+  desired_state_revision_seen?}`. A device never `PUT` answers revision 0 and no items, and `source` is `manual` (a
+  job's write is a later slice). `receipt` and `desired_state_revision_seen` are §3.15.3's.
+- **PUT.** `If-Match: "r<revision>"` is required: missing is 428 `ERR_PRECONDITION_REQUIRED`, any other value 412
+  `ERR_REVISION_CONFLICT`. The body replaces the whole document and unknown fields are refused. Digests are `sha256:`
+  plus 64 lowercase hex, `package_id` is a package manifest name, and there are at most 64 `staged` and 64
+  `installations`, one per package. An installation is `{package_id, artifact_digest, desired_state}`: its `config`
+  is not accepted until `ConfigDocRef` is defined. A revoked or removed device is 409 `CON_CREDENTIAL_REVOKED`. A
+  re-registration of the node keeps the document at its revision.
+- **Durability and audit.** The record at revision + 1 and its C1 record `con.desired_state.updated` (SEAM-17 audit
+  code 21, details `from_revision`/`to_revision`) are one durable batch before the answer.
+
 #### 3.15.3 Desired-state receipts [PROPOSED] (OD-CON-10)
 
 [ARCH] After enrollment the agent receives signed, versioned desired state (MVP §15 L1027). Each accepted
@@ -2361,6 +2376,19 @@ fingerprints, delegated actions by name, issuer, `issued_unix_ms`, `not_after_un
 `consumed` or `revoked`), `consumed_by` (`dz`), `revoked_by` and the SHA-256 of the signed COSE bytes, by which a
 create's grant is found (§3.4.5). The signed bytes are never stored. Expiry is read from `not_after` and never
 written as a state.
+
+[PROPOSED] (#1254, WP-D1-01 C1a, lane nv-stx4; on main through #1316 at 6685fa674; nv-stx3's rulings of
+8 November 2026) Console store family `0xC00C` `audit` (append; `services/nv-stx-console/src/store.rs`) is the
+console's C1 audit stream (SEAM-18 §3.7). Each record is written in the same batch as the change it records, before
+the answer.
+- **Payload v2** is `index u64 (BE) ‖ prev [32] ‖ event`: one canonical SEAM-18 `AuditEvent` on stream C1, whose
+  source is the console's `console_id` with service `console`, scope System and an empty partition. The index is
+  assigned at write (from 1, the highest stored + 1, never reused), and `prev` is the SHA-256 of the previous
+  payload. The chain is unsigned until anchored (SEAM-18 OD-TEL-22 (a) interim).
+- **Refusals.** A batch carrying a record out of chain is refused before anything is written. The open refuses a
+  broken chain, a v2 frame of another family and a v2 payload that is not a C1 event.
+- **Payload v1**, the interim JSON of WP-D1-01 task 4 (a development bed only), is read explicitly as legacy and never
+  written again: a batch carrying one is refused, and it is never a C1 event.
 
 ### 3.25 Audit and telemetry obligations
 

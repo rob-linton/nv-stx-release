@@ -1505,9 +1505,10 @@ longer the only reader.
   no management-API export route.
 
 **Startup refusals** [PROPOSED] (#1641 item 4): product builds of `nv-stx-kms` install no tracing subscriber until the
-SEAM-18 `nv-stx-runtime` sink exists (ruling of 6 November 2026). So every startup refusal of `serve`, and an unknown
-subcommand, also writes one stderr line, `nv-stx-kms <subcommand>: <usage|config|internal>: <reason>`, beside its
-`tracing::` event, and keeps its exit code (64, 78 or 70). The reason never carries a key or share byte. `backup`
+SEAM-18 `nv-stx-runtime` sink exists (ruling of 6 November 2026). So every startup refusal writes one stderr line
+`<who>: <usage|config|internal>: <reason>`, where who is `nv-stx-kms <subcommand>`, or `nv-stx-kms` for an unknown
+subcommand, whose word is never echoed (`services/nv-stx-kms/src/main.rs` `refusal_line`). The line sits beside the
+refusal's `tracing::` event, and the refusal keeps its exit code (64, 78 or 70). The reason never carries a key or share byte. `backup`
 writes its own diagnostics to stderr and its one result line to stdout.
 
 **Destinations** [PROPOSED] (OD-KMS-09): (a) mandatory in M1: export to the operator through `ExportBackup`

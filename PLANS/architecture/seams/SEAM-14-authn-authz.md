@@ -1441,7 +1441,13 @@ implemented, safe direction is that every condition of the granter's covering bi
 (`b.conditions.iter().all(|c| new.conditions.contains(c))`). The new binding may add conditions, but it may never drop
 one. A delegable binding that covers the scope and the actions but whose conditions are not all carried over refuses
 with `Escalation::ConditionsDropped`. Every refusal is `AUZ_ESCALATION_REJECTED` (HTTP 403) and is audited, and the
-first refusal in rule order wins. Still owed (#1545 review M1): the role's bindable scope kind (`system_only`, or a
+first refusal in rule order wins. The code numbers the rules 1-6 (`Escalation`): 1 an unknown field
+(`RoleBindingSpec::check_fields`), 2 a self-grant or a group holding the granter, 3 a nested ID outside the chain, 4 a
+tenant-home subject outside its tenant, 5 an unknown role, 6 the covering-binding check. Within rule 6 one refusal is
+chosen by precedence, over all the granter's active bindings whose role covers the new role's actions:
+`NonDelegableSource` (a binding covers scope and conditions, but none is delegable) > `WiderScope` (a delegable binding
+holds the actions only on a narrower scope) > `ConditionsDropped` > `ActionsNotCovered` (none of these, so a
+non-delegable binding on a narrower scope also answers it). Still owed (#1545 review M1): the role's bindable scope kind (`system_only`, or a
 data role bindable only at `Prefix`). `may_grant` does not check it yet.
 
 ### 3.10 Data-plane decision composition and the S3 action map

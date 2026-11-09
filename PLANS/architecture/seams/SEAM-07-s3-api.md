@@ -1288,7 +1288,7 @@ Request headers recognised in v1 [PROPOSED unless tagged]. Header handling outsi
 success [ARCH] explicit unsupported result (MVP §20 L1420); any other unrecognised header is ignored for
 semantics, still covered by SigV4 if signed, and counted in the bounded metric
 `nvstx_s3_ignored_headers_total{op}` (SEAM-18 `op` label; no header-name label), registered as a row of
-SEAM-18's `schemas/telemetry/metrics.v1.yaml` with `owner_seam = SEAM-07` (SEAM-18 §3.11, INV-TEL-47).
+SEAM-18's `schemas/telemetry/metrics.v1.toml` with `owner_seam = SEAM-07` (SEAM-18 §3.11, INV-TEL-47).
 
 | Header | Operations | Semantics |
 |---|---|---|
@@ -2318,7 +2318,7 @@ reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1
 | SEAM-15 key-provider (KEY) | Not on the raw path; future SSE | TLS group pins for the manifest |
 | SEAM-16 plugin-extension (EXT) | Hooks after verification; lists the `ProtocolAdapter` extension point `nv-stx.protocol.s3.v1` (trait owned here, §3.9); CP-021 package | `put.admit`, `head.admit`, `list.admit`, `get.admit`, `mutation.admit` positions |
 | SEAM-17 management-api (MGT) | Publishes `N/s3-capabilities`, `N/endpoints`, `/s3-credentials`, `N/writer-locks` | `s3-capabilities` body schema, manifest publication; management `OperationCode` range `0x8000`-`0xFFFF` (reserved by §3.8) |
-| SEAM-18 telemetry-audit (TEL) | Request IDs, audit of S3 access, LB metrics | `x-amz-request-id` = canonical `rq_` text of the `RequestId`, whose bytes are the root trace ID (SEAM-18 §3.13); redaction rules; S3 metric rows in `metrics.v1.yaml` with `owner_seam = SEAM-07` and the `op` label (e.g. `nvstx_s3_ignored_headers_total`) |
+| SEAM-18 telemetry-audit (TEL) | Request IDs, audit of S3 access, LB metrics | `x-amz-request-id` = canonical `rq_` text of the `RequestId`, whose bytes are the root trace ID (SEAM-18 §3.13); redaction rules; S3 metric rows in `metrics.v1.toml` with `owner_seam = SEAM-07` and the `op` label (e.g. `nvstx_s3_ignored_headers_total`) |
 | SEAM-19 deployment-runtime (DEP) | Configuration of budgets, listeners, packaging of CP-021 | Config keys for §3.3 |
 | SEAM-20 errors-retries (ERR) | Taxonomy and retry classes | §3.23 "SEAM-20 kind" column (from SEAM-20 §3.20), S3-domain fragment `schemas/errors/s3.v1.toml` (domain `0x07`), `Deadline` / `budget_ms` (OD-ERR-07 decided (a)) |
 | SEAM-21 admission-quotas (ADM) | Post-auth admission, quotas, `SlowDown`; quota reservation at W1 in nv-stx-storage (SEAM-21 §3.7), never at nv-stx-lb; owns the pre-authentication budget model, this seam owns the S3 listener's values (§3.3; SEAM-21 §1, §3.16) | `QuotaExceeded`, `TooManyBuckets`, `Retry-After`; `ADM_PREAUTH_BUDGET` → `503 SlowDown` (§3.23; S3-domain ordinal 31 retired) |
@@ -2384,7 +2384,7 @@ A change to this seam updates, in the same change set (see router skill `nv-stx-
    (mirrored by `CredentialRestrictionView`) and the operation-to-rights table, SEAM-01 for `nv-stx-s3` crate
    edges, SEAM-02 for the `OperationCode` range, `RequestId` text form and `PublicVersionId` format,
    SEAM-02/SEAM-03 for continuation-token requirements (OD-S3-30), SEAM-18 for S3 metric rows in
-   `metrics.v1.yaml` (`owner_seam = SEAM-07`), SEAM-21 for pre-authentication budget values and
+   `metrics.v1.toml` (`owner_seam = SEAM-07`), SEAM-21 for pre-authentication budget values and
    `ADM_PREAUTH_BUDGET`.
 5. Conformance tests `CT-S3-*` and `tests/scenarios/s3/`; rerun real consumers (CP-007/CP-008 and the S3
    conformance suite are standing regression consumers [ARCH] (MVP §18 L1270)).

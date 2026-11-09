@@ -1623,7 +1623,7 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   - Operator visibility (the SEAM-08 owner's condition): on the refusal the lb logs one `tracing::warn!` and
     increments one metric. Both carry the encoded sizes (the request target within `op`, `op` as a whole, signed
     headers, `policy_guards` and the total envelope) and the pair count, never a folder name, prefix, key or ID. No metric fits in `schemas/telemetry/` today
-    (`metrics.v1.yaml` is not yet created), so the metric's row is owed to SEAM-18's owner, lane nv-stx3; this seam
+    (`metrics.v1.toml`, created by #1396, has no row for it), so the metric's row is owed to SEAM-18's owner, lane nv-stx3; this seam
     names no metric.
   - The receiver path stays as it is: an over-bound frame is §6.1 row 21 `PROTOCOL_VIOLATION`, which closes the
     session of a non-compliant sender.

@@ -2250,6 +2250,13 @@ append-only and never reused. The next free code is the register's (22 at 8 Nov 
 13-18 console bindings and grants, 19 auth.sessions.expire, 20 me.login_credentials.change, 21
 system.registered_devices.desired_state.update).
 
+[PROPOSED] (#1254, WP-D1-01 C1a; #1287, T5; on main through #1316 at 6685fa674) The console's audit codes as built
+(`services/nv-stx-console/src/api/audit.rs`): 13 `system.console_bindings.revoke` (`con.binding.revoked`), 14
+`system.console_bindings.delete` (`con.binding.admin_removed`), 15 `console.enrollment_grants.create`, 16
+`console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem` (both `grant_consumed` and
+`grant_mismatch`), 18 `system.console_bindings.update_delegation` (`con.delegation.updated`, which used 10 before) and
+21 `system.registered_devices.desired_state.update` (`con.desired_state.updated`).
+
 [PROPOSED] (#1103, lane nv-stx3) **§3.17.2, slice-1 interim (R2).**
 
 - The batch is 0x8021 + 0x8023 + 0x0100 only. There is no 0x0040 Operation and no 0x0042 IdempotencyRecord until
@@ -3021,7 +3028,8 @@ fields [PROPOSED]:
 | `mgt.local_only.refused` | 0x00070003 | every local-only refusal, folded per key: peer uid, TCP `SourceKey` or console binding (§3.10.4) | `MgtLocalOnlyRefused` {1 `common`, 2 `route`, 3 `transport`, 4 `suppressed`} |
 
 - **`MgtCommon`.** This seam owns it, and every `mgt.*` member carries it as field 1. Its fields are 1 `origin`
-  (`MgtOrigin`: `http_node` 1, `http_cluster` 2, `local_socket` 3, `console_channel` 4, `recovery` 5), 2
+  (`MgtOrigin`: `http_node` 1, `http_cluster` 2, `local_socket` 3, `console_channel` 4, `recovery` 5,
+  `http_console` 6, the console's own `console.api` on its C1 store (#1254)), 2
   `operation_name` (1-64 bytes, the §3.2 name), 3 `route_registry_version` and 4 `accepted_async`.
 - **Where the bytes live.** The members' bytes are SEAM-18 0.10's, held in `schemas/telemetry/audit-event.v1.proto`.
   S4c-2 moves them to this seam's `schemas/telemetry/mgt-audit-details.v1.proto` (header `x-nv-stx-seam: SEAM-17`)

@@ -367,7 +367,7 @@ Sub-message layouts (field numbers as in the `.proto`; every message keeps its u
 | Fields 16-18, 20 (stubs) | `Revisions {1 old_revision, 2 new_revision}`, `RedactedDiff {1 redacted_json}`, `PermissionSummary {1 action, 2 policy_generation, 3 decision}`, `ExtensionProvenance {1 package_digest, 2 provider_digest, 3 binding_generation, 4 pipeline_generation, 5 hook, 6 lease_or_job_id}` |
 | Field 19 | `ClaimClass` enum with the `nv_stx_types::ClaimClass` codes (1-3); 0 = not an admission or evidence event |
 | `ModeStamp` (field 21) | oneof, exactly the field-21 forms [ARCH]: 1 `production {}`, 2 `development {1 epoch (≥ 1), 2 signature_policy: enforced 1 \| bypassed 2}` |
-| `MgtCommon` (SEAM-17 §3.23) | 1 `origin: MgtOrigin` (http_node 1, http_cluster 2, local_socket 3, console_channel 4, recovery 5), 2 `operation_name` (1-64 bytes), 3 `route_registry_version`, 4 `accepted_async` |
+| `MgtCommon` (SEAM-17 §3.23) | 1 `origin: MgtOrigin` (http_node 1, http_cluster 2, local_socket 3, console_channel 4, recovery 5, http_console 6 (#1254)), 2 `operation_name` (1-64 bytes), 3 `route_registry_version`, 4 `accepted_async` |
 | `MgtClaimRenewed` (member 458754) | 1 `common`, 2 `claim_id` (16 bytes), 3 `secret_generation` (≥ 1; the secret itself is never recorded) |
 | `MgtLocalOnlyRefused` (member 458755) | 1 `common`, 2 `route` (1-128 bytes: the route registry's path template, e.g. `/local/v1/node/claim`, never the raw request path or query; a request that matched no route records the fixed token `unrouted`; the route side is SEAM-17's, requested in §13), 3 `transport: LocalOnlyTransport` (local_socket 1, tcp_listener 2, console_channel 3), 4 `suppressed` (refusals from the same uid folded into this record, §3.7) |
 | `TelAuditReserveTierChanged` (member 786433) | 1 `from_tier`, 2 `to_tier` (`ReserveTier`: normal 1, warn 2, mutation-floor 3, recovery-floor 4; different), 3 `reserve: AuditReserve` (node spool 1, host-journal share 2, namespace outbox 3, R1 store 4, K1 5, V1 6, C1 7; §3.9) |
@@ -533,6 +533,22 @@ are in §3.7 "Integrity alarms".
 [PROPOSED] (#1156, lane nv-stx3) **SEAM-18** (`audit-event.v1.proto`, the member table): `ConBindingActivated` gains 13 `alg_credential` and 14 `alg_desired_state`, each 1-64 ASCII graphic bytes, holding the success body's `alg` names.
 
 [PROPOSED] (#1183, lane nv-stx3) **SEAM-18:** owed, a `con.binding.renewed` audit kind (follow-up).
+
+[PROPOSED] (#1254, WP-D1-01 C1a, and #1287, T5; both on main through #1316 at 6685fa674; nv-stx3's rulings as owner
+of SEAM-18 and SEAM-23, 8 November 2026) **Console kinds and stream sets, as built:**
+
+- **Stream sets.** A registry row's `stream` is one class or a non-empty set of classes. Codegen emits
+  `KindRow.streams`, and the envelope codec and `audit_ref.py` refuse a registered kind on a stream outside its set.
+  `mgt.session.created`, `revoked`, `login_failed`, `login_throttled` and `expired` are `["node", "console"]`.
+- **Console kinds** (stream `console`, A1, owner SEAM-23): `con.binding.revoked` 0x000B0005,
+  `con.binding.admin_removed` 0x000B0006, `con.enrollment.grant_created` 0x000B0007, `grant_revoked` 0x000B0008,
+  `grant_consumed` 0x000B0009 and `grant_mismatch` 0x000B000A, each with details `none`; and
+  `con.desired_state.updated` 0x000B000B, details `ConDesiredStateUpdated` {1 `from_revision` (0 = absent, the first
+  `PUT`), 2 `to_revision` (≥ 1, greater than `from_revision`)}.
+- **The producer.** `LiveSource.console_id` is field 4. Exactly one of `node_id` and `console_id` is present: a C1
+  event's producer is the console (`console_id`, no `node_id`), and every other stream's is a node. Both codecs refuse
+  a C1 source with a `node_id` or with both IDs, and a J1 source with a `console_id`.
+- `MgtOrigin` 6 is `http_console`, the console's own `console.api` (C1).
 
 ### 3.7 Audit admission paths and ordering
 
@@ -2510,7 +2526,7 @@ Any change to this seam updates, in the same change set (see router skill `nv-st
      administrative domain `0x20 AuditEvent`, `0x21 AuditHead`, `0x22 AuditBatch` (`0x0C`/`0x0D` are taken
      by IdentityBinding/PluginPackage and `0x10`-`0x1F` by billing); reuse of SEAM-03's existing
      infrastructure family `0x11 TelemetryAssignment` for the assignment record with `shard_id` widened to the
-     16-byte SEAM-02 kind `0x00A2` (§3.19, OD-TEL-20); `nvstx_md_*` metrics as rows of `metrics.v1.yaml` (§3.11); outbox
+     16-byte SEAM-02 kind `0x00A2` (§3.19, OD-TEL-20); `nvstx_md_*` metrics as rows of `metrics.v1.toml` (§3.11); outbox
      consumer `audit-sealer` (mandatory).
    - SEAM-05: an `IoStep` enum (`W1`..`W7`, `R1`..`R7`, its §3.7 and §3.21 phases) used as the `phase` attribute
      of the `io.*` spans (§3.14).
@@ -2519,7 +2535,7 @@ Any change to this seam updates, in the same change set (see router skill `nv-st
      SEAM-10 (correlation map), SEAM-12 (keep listeners 0x0004 `cp020.telemetry.checkpoint`, 0x00A0 `tel.collector.local`, 0x00A1 `tel.baseline.view` and 0x0007 `agent.mgmt.cluster` for the racks routes aligned with §3.22; keep `nvtel/1` and `nvtel-ckpt/1` aligned), SEAM-13 (signature algorithm), SEAM-14 (action
      names of §7 in `actions.v1.json`), SEAM-17 (routes), SEAM-19 (budget split, processes), SEAM-20 (codes, §3.27 log
      fields, `err` metric rows), SEAM-21 (reserves, `nvstx_adm_*` rows), SEAM-22 (K1 reserve follows §3.9 and raises
-     `TEL_AUDIT_RESERVE_FULL`), SEAM-03/09/12/15/21 (metric rows in `metrics.v1.yaml` instead of per-seam files, §3.11),
+     `TEL_AUDIT_RESERVE_FULL`), SEAM-03/09/12/15/21 (metric rows in `metrics.v1.toml` instead of per-seam files, §3.11),
      SEAM-15 and SEAM-16 (a `TraceContext` field in the KEY protocol and the worker RPC), SEAM-22/23/24/26
      (audit kinds, contributed as rows of `schemas/telemetry/audit-kinds.v1.toml`), SEAM-26 (vendor adapters, `nvp.*` kinds), SEAM-19 (`dep.helper.*` kinds for nv-stx-helper/nv-stx-updater outcomes).
    - Owed by SEAM-18 itself, before or with S4c (the J1 writer's tier check, §3.7 "Tier first"): a registered

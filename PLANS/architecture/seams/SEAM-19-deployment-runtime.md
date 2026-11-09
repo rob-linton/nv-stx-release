@@ -1750,8 +1750,10 @@ streamed artifact with no target.
   production), trusted time, the reservation's expected digest and a byte bound (`max_bytes`; one more byte is
   `DEP_ARTIFACT_LAYOUT_INVALID`).
 - **Steps.** Steps 5-8, which read the node's platform facts, ABI basis, ceilings and install authority, are skipped
-  and reported `NotEvaluated`, never a pass. Every step that runs keeps its order and its DEP code (the same
-  `evaluate` as the card's `verify_stream`, with `target = false`).
+  and reported `NotEvaluated`, never a pass. Steps 12-13 (revocation and freshness, anti-rollback) are also reported
+  `NotEvaluated` when `policy.trust` is `None` (a development console with no `TrustPolicy`): their checks read the
+  trust policy, so they never ran. Every step that runs keeps its order and its DEP code (the same `evaluate` as the
+  card's `verify_stream`, with `target = false`).
 - **Use.** The console runs it at upload completion (`services/nv-stx-console/src/api/packages.rs`, SEAM-23
   §3.16.3, nv-stx3's C-PRE-1..4). `Production` refuses an unsigned or `development_only` artifact, and a production
   precheck without trusted time fails closed at step 12.
