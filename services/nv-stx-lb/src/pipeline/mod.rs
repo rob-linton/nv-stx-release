@@ -981,6 +981,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 source,
+                now,
             };
             return match self.copy(c).await {
                 Ok(response) => Answer {
@@ -1006,6 +1007,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 source: &pc.source,
+                now,
             };
             return match self.part_copy(c, pc).await {
                 Ok(response) => Answer {
