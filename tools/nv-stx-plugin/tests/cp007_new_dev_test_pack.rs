@@ -112,6 +112,65 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert!(!Path::new(CP007).join("target").exists());
 }
 
+/// DENY (slice 3 review H1): a workspace member that is a git repository of its own cannot describe the workspace's
+/// manifest, lock and pin it is built with, so `pack --build-only` refuses it (exit 2) before anything is built or
+/// written. Paired with the aarch64 PRESERVE below, where workspace and member share one repository.
+#[test]
+fn deny_a_member_whose_workspace_is_outside_its_git_repository() {
+    let w = std::env::temp_dir().join(format!("nvstx-cp007-own-repo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&w);
+    let m = w.join("member");
+    std::fs::create_dir_all(m.join("src")).unwrap();
+    let pkg = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    std::fs::write(m.join("Cargo.toml"), pkg).unwrap();
+    std::fs::write(m.join("nv-stx-plugin.toml"), pkg).unwrap();
+    std::fs::write(
+        m.join("src/main.rs"),
+        "#![forbid(unsafe_code)]\nfn main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\n",
+    )
+    .unwrap();
+    std::fs::write(w.join("Cargo.lock"), "version = 4\n").unwrap();
+    std::fs::write(
+        w.join("rust-toolchain.toml"),
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../rust-toolchain.toml"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&m)
+            .args(["-c", "user.name=test", "-c", "user.email=test@invalid"])
+            .args(args)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(
+        git(&["init", "-q"]) && git(&["add", "-A"]) && git(&["commit", "-q", "-m", "member"]),
+        "harness: could not commit the member (NO DATA)"
+    );
+    let (code, out, err) = tool(&[
+        "pack",
+        "--dir",
+        m.to_str().unwrap(),
+        "--target",
+        "aarch64-unknown-linux-gnu",
+        "--build-only",
+    ]);
+    assert_eq!(code, 2, "{err}\n{out}");
+    assert!(err.contains("outside its git repository"), "{err}");
+    assert!(!m.join("target").exists() && !w.join("target").exists());
+    std::fs::remove_dir_all(&w).ok();
+}
+
 /// Copies `from` into `to`, leaving out `target/` and `.git`.
 #[cfg(target_arch = "aarch64")]
 fn copy_tree(from: &Path, to: &Path) {

@@ -647,6 +647,22 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
     // WP-D2-01 slice 3: the pipeline builds in the cargo workspace (its lock, pin and `target/`), which is the project
     // itself or, for a nested workspace's member, the workspace root; the plugin's own gates stay on the project
     let workspace = lock_root(&root);
+    // Q3 for a member: the workspace's manifest, lock and pin shape the build, so they must be in the git repository
+    // whose HEAD the record names and whose `git status` check_git reads (a member that is a repository of its own
+    // would leave them undescribed)
+    if workspace != root {
+        let top = git(&root, &["rev-parse", "--show-toplevel"])
+            .and_then(|s| std::fs::canonicalize(s.trim()).ok());
+        if !top.as_ref().is_some_and(|t| workspace.starts_with(t)) {
+            return Err(Failure::invalid(format!(
+                "{} builds in the workspace at {}, which is outside its git repository; the build record's source \
+                 revision must describe the workspace's Cargo.toml, Cargo.lock and rust-toolchain.toml too: commit \
+                 the workspace and the member in one repository",
+                root.display(),
+                workspace.display()
+            )));
+        }
+    }
     let head = check_git(&root)?;
     let spec = BuildSpec {
         root: workspace.clone(),
