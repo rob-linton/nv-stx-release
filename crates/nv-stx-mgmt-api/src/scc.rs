@@ -286,6 +286,23 @@ pub fn check_hello(hello: &Hello) -> Result<(), SccRefusal> {
     Ok(())
 }
 
+/// A `HelloAck` that [`check_hello_ack`] accepted: the role the agent launched behind the socket and whether that
+/// role offered [`CAP_KMS_ADMIN_V1`]. Its fields are private and `check_hello_ack` is its only constructor, so a
+/// relay decision can never rest on an unchecked ack's claimed role (SEAM-17 §3.21.1). It holds no token bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckedHelloAck {
+    role: Role,
+    kms_admin_v1: bool,
+}
+
+impl CheckedHelloAck {
+    /// The role the agent expected and the ack confirmed.
+    #[must_use]
+    pub fn role(&self) -> Role {
+        self.role
+    }
+}
+
 /// The agent's check of a role's `HelloAck` (SEAM-17 §3.21.1; SEAM-19 §3.7 peer check): it manages the role only if
 /// this passes. `expected` is the token the agent generated for the current launch of the unit behind this socket and
 /// `expected_role` the role it launched there.
@@ -297,7 +314,7 @@ pub fn check_hello_ack(
     expected: &InstanceToken,
     expected_role: Role,
     ack: &HelloAck,
-) -> Result<(), SccRefusal> {
+) -> Result<CheckedHelloAck, SccRefusal> {
     if ack.protocol_major != SCC_PROTOCOL_MAJOR {
         return Err(SccRefusal::ProtocolMajor {
             got: ack.protocol_major,
@@ -342,14 +359,18 @@ pub fn check_hello_ack(
     {
         return Err(SccRefusal::CapabilitiesMalformed);
     }
-    Ok(())
+    Ok(CheckedHelloAck {
+        role,
+        kms_admin_v1: ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1),
+    })
 }
 
 /// Whether the agent may relay `KmsAdmin` to the role behind `ack`: only a KMS role that offered exactly
-/// [`CAP_KMS_ADMIN_V1`]. Other capability strings are ignored; without it there is no relay. Use it on an ack that
-/// [`check_hello_ack`] accepted.
-pub fn may_relay_kms_admin(ack: &HelloAck) -> bool {
-    ack.role == i32::from(Role::Kms) && ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1)
+/// [`CAP_KMS_ADMIN_V1`]. Other capability strings are ignored; without it there is no relay. It takes only a
+/// [`CheckedHelloAck`], so the role is the one the agent launched, never one the peer merely claimed.
+#[must_use]
+pub fn may_relay_kms_admin(ack: &CheckedHelloAck) -> bool {
+    ack.role == Role::Kms && ack.kms_admin_v1
 }
 
 fn all_zero(bytes: &[u8]) -> bool {

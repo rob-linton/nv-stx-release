@@ -210,9 +210,15 @@ fn ct_mgt_64_golden_fixtures() {
 #[test]
 fn ct_mgt_64_hello_ack_allow_current_launch() {
     let a = ack(Role::Kms, &[CAP_KMS_ADMIN_V1]);
-    assert_eq!(check_hello_ack(&expected_token(), Role::Kms, &a), Ok(()));
+    assert_eq!(
+        check_hello_ack(&expected_token(), Role::Kms, &a).map(|c| c.role()),
+        Ok(Role::Kms)
+    );
     let lb = ack(Role::Lb, &["mgmt-handler.v1:s3_adapter"]);
-    assert_eq!(check_hello_ack(&expected_token(), Role::Lb, &lb), Ok(()));
+    assert_eq!(
+        check_hello_ack(&expected_token(), Role::Lb, &lb).map(|c| c.role()),
+        Ok(Role::Lb)
+    );
 }
 
 #[test]
@@ -229,7 +235,10 @@ fn ct_mgt_64_hello_ack_deny_stale_token() {
         instance_token: current.wire_bytes().to_vec(),
         ..ack(Role::Storage, &[])
     };
-    assert_eq!(check_hello_ack(&current, Role::Storage, &fresh), Ok(()));
+    assert_eq!(
+        check_hello_ack(&current, Role::Storage, &fresh).map(|c| c.role()),
+        Ok(Role::Storage)
+    );
 }
 
 #[test]
@@ -384,16 +393,21 @@ fn ct_mgt_64_oversize_refused_without_decoding() {
     );
 }
 
+/// The relay decision over an ack the agent checked against the role it launched there.
+fn relay(launched: Role, a: &HelloAck) -> bool {
+    may_relay_kms_admin(&check_hello_ack(&expected_token(), launched, a).expect("ack accepted"))
+}
+
 #[test]
 fn ct_mgt_64_kms_admin_relay_capability() {
     // Allow: kms with exactly "kms-admin.v1", unknown capabilities beside it ignored.
-    assert!(may_relay_kms_admin(&ack(Role::Kms, &[CAP_KMS_ADMIN_V1])));
-    assert!(may_relay_kms_admin(&ack(
+    assert!(relay(Role::Kms, &ack(Role::Kms, &[CAP_KMS_ADMIN_V1])));
+    assert!(relay(
         Role::Kms,
-        &["future.v7", CAP_KMS_ADMIN_V1]
-    )));
+        &ack(Role::Kms, &["future.v7", CAP_KMS_ADMIN_V1])
+    ));
     // Deny: missing.
-    assert!(!may_relay_kms_admin(&ack(Role::Kms, &[])));
+    assert!(!relay(Role::Kms, &ack(Role::Kms, &[])));
     // Deny: only other strings (near misses included).
     for other in [
         "kms-admin.v2",
@@ -402,16 +416,35 @@ fn ct_mgt_64_kms_admin_relay_capability() {
         "kms-admin.v1x",
         "future.v7",
     ] {
-        assert!(!may_relay_kms_admin(&ack(Role::Kms, &[other])), "{other}");
+        assert!(!relay(Role::Kms, &ack(Role::Kms, &[other])), "{other}");
     }
     // Deny: not the kms role, even when it offers the capability.
-    for role in [Role::Lb, Role::Storage, Role::Unspecified] {
-        assert!(
-            !may_relay_kms_admin(&ack(role, &[CAP_KMS_ADMIN_V1])),
-            "{role:?}"
-        );
+    for role in [Role::Lb, Role::Storage] {
+        assert!(!relay(role, &ack(role, &[CAP_KMS_ADMIN_V1])), "{role:?}");
     }
     assert_eq!(CAP_KMS_ADMIN_V1, "kms-admin.v1");
+}
+
+#[test]
+fn ct_mgt_64_kms_admin_relay_needs_the_launched_role() {
+    // Deny: a peer behind an lb or storage socket that claims to be kms and offers the capability never yields a
+    // checked ack, so there is nothing `may_relay_kms_admin` could accept (it takes only a `CheckedHelloAck`).
+    let forged = ack(Role::Kms, &[CAP_KMS_ADMIN_V1]);
+    for launched in [Role::Lb, Role::Storage, Role::Unspecified] {
+        assert_eq!(
+            check_hello_ack(&expected_token(), launched, &forged),
+            Err(SccRefusal::RoleMismatch),
+            "{launched:?}"
+        );
+    }
+    // Deny: the right role with a stale token is refused before any relay decision.
+    let stale = InstanceToken::generate().unwrap();
+    assert_eq!(
+        check_hello_ack(&stale, Role::Kms, &forged),
+        Err(SccRefusal::TokenMismatch)
+    );
+    // Allow: the same ack behind the kms socket it was launched on, with the current token.
+    assert!(relay(Role::Kms, &forged));
 }
 
 #[test]
