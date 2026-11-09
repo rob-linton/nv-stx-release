@@ -53,9 +53,14 @@ struct Ca {
 }
 
 fn ca(name: &str) -> Ca {
+    ca_valid(name, NOW_S - DAY, NOW_S + 365 * DAY)
+}
+
+/// A CA valid from `nb` to `na` (Unix seconds).
+fn ca_valid(name: &str, nb: u64, na: u64) -> Ca {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
-    validity(&mut params, NOW_S - DAY, NOW_S + 365 * DAY);
+    validity(&mut params, nb, na);
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, name);
     params.distinguished_name = dn;
@@ -516,6 +521,63 @@ fn ct_id_52_deny_an_assertion_that_outlives_its_leaf() {
     let v = verify_authz_assertion(&assertion(&l, &fx.ca), &fx.env(), SignerAuthority::Cluster)
         .unwrap();
     // PRESERVE: an expiry at the leaf's notAfter
+    assert_eq!(v.check_lifetime(&fx.env(), (NOW_S + 30) * 1000), Ok(()));
+    // DENY: one millisecond past it
+    assert_eq!(
+        v.check_lifetime(&fx.env(), (NOW_S + 30) * 1000 + 1),
+        Err(SignerRefusal::Id(IdCode::CertExpired))
+    );
+    assert_eq!(v.not_after_ms(), (NOW_S + 30) * 1000);
+}
+
+/// A fixture whose only svc issuing CA is valid from `nb` to `na`.
+fn fx_with_ca(nb: u64, na: u64) -> Fx {
+    let ca = ca_valid("svc issuing CA", nb, na);
+    let cas = vec![CertificateDer::from(ca.der.clone())];
+    Fx {
+        ca,
+        cas,
+        feed: view(vec![], NOW_MS - 1_000),
+    }
+}
+
+#[test]
+fn ct_id_52_deny_an_expired_or_not_yet_valid_issuing_ca_still_in_the_bundle() {
+    let expired = SignerRefusal::Id(IdCode::CertExpired);
+    // DENY: the CA expired a second ago (the leaf itself is inside its own window)
+    let fx = fx_with_ca(NOW_S - 365 * DAY, NOW_S - 1);
+    let b = assertion(&fx.storage(), &fx.ca);
+    assert_eq!(refused(&b, &fx.env()), expired);
+    // DENY: the CA is valid only from a minute from now
+    let fx = fx_with_ca(NOW_S + 60, NOW_S + 365 * DAY);
+    let b = assertion(&fx.storage(), &fx.ca);
+    assert_eq!(refused(&b, &fx.env()), expired);
+    // PRESERVE: the CA's window edges are inclusive, as webpki's are for the leaf
+    for (nb, na) in [(NOW_S, NOW_S + 365 * DAY), (NOW_S - DAY, NOW_S)] {
+        let fx = fx_with_ca(nb, na);
+        assert!(
+            verify_authz_assertion(
+                &assertion(&fx.storage(), &fx.ca),
+                &fx.env(),
+                SignerAuthority::Cluster
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn ct_id_52_deny_an_assertion_that_outlives_its_issuing_ca() {
+    // the CA ends 30 s from now, the leaf a day from now
+    let fx = fx_with_ca(NOW_S - DAY, NOW_S + 30);
+    let v = verify_authz_assertion(
+        &assertion(&fx.storage(), &fx.ca),
+        &fx.env(),
+        SignerAuthority::Cluster,
+    )
+    .unwrap();
+    assert_eq!(v.not_after_ms(), (NOW_S + 30) * 1000);
+    // PRESERVE: an expiry at the CA's notAfter
     assert_eq!(v.check_lifetime(&fx.env(), (NOW_S + 30) * 1000), Ok(()));
     // DENY: one millisecond past it
     assert_eq!(

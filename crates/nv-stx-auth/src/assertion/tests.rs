@@ -443,6 +443,53 @@ fn a_nonce_is_accepted_once_within_its_lifetime() {
 }
 
 #[test]
+fn a_step_back_in_trusted_time_never_reopens_a_pruned_nonce() {
+    let id = authority_id();
+    let exp = expected(&id);
+    let mut cache = ReplayCache::new(16);
+    // nonce N recorded at NOW (its assertion lives until NOW + 60000)
+    assert_eq!(check_payload(&valid(), &exp, Some(NOW), &mut cache), Ok(()));
+    // a fresh assertion M at N's expiry: accepted, and the cache prunes N (its lifetime is over)
+    let mut m = valid();
+    m.nonce = [0x90; 16];
+    m.issued_at_ms = NOW + 60_000;
+    assert_eq!(
+        check_payload(&m, &exp, Some(NOW + 60_000), &mut cache),
+        Ok(())
+    );
+    assert_eq!(cache.len(), 1, "N was pruned");
+    // DENY: trusted time steps back below N's expiry and N is presented again. The cache judges by its high-water
+    // time (NOW + 60000), at which N's own window [NOW, NOW + 60000) is closed, so the window check (step 4) refuses
+    // it as expired before the nonce step: it cannot be accepted, because the time it is judged at never moves back
+    denied(
+        check_payload(&valid(), &exp, Some(NOW + 10), &mut cache),
+        AssertionRefusal::Expired,
+        "AUZ_TOKEN_EXPIRED",
+    );
+    // the cache's own expiry judgement uses the high-water time too, whatever the caller's
+    denied(
+        cache.check_and_record([0x88; 16], NOW + 60_000, NOW + 10),
+        AssertionRefusal::Expired,
+        "AUZ_TOKEN_EXPIRED",
+    );
+    assert_eq!(cache.now_ms(NOW + 10), NOW + 60_000);
+    // ALLOW: a fresh nonce after the step back, whose own window is valid at the high-water time
+    let mut fresh = valid();
+    fresh.nonce = [0x91; 16];
+    fresh.issued_at_ms = NOW + 60_000;
+    assert_eq!(
+        check_payload(&fresh, &exp, Some(NOW + 10), &mut cache),
+        Ok(())
+    );
+    // and M, still live, is still a replay at the stepped-back time
+    denied(
+        check_payload(&m, &exp, Some(NOW + 10), &mut cache),
+        AssertionRefusal::Replay,
+        "AUZ_REPLAY",
+    );
+}
+
+#[test]
 fn a_full_cache_refuses_rather_than_forgetting_a_live_nonce() {
     let id = authority_id();
     let exp = expected(&id);

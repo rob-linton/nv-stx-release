@@ -70,10 +70,10 @@ impl AdminRole {
 /// §3.19; SEAM-13 §3.19.1 `authz-assertion` signer check), done by
 /// [`verify_admin_request`](crate::admin::verify_admin_request) (slice 3a).
 ///
-/// **Unforgeable outside this crate.** Every field is crate-private and the type has no public constructor, so the
-/// only way another crate (the `nv-stx-kms` binary, its SCC listener) obtains one is a successful
-/// `verify_admin_request`; [`handle_destroy`] takes nothing else, so no request reaches the handler unless its
-/// assertion verified. This crate's own unit tests build contexts directly to exercise the handler.
+/// **Unforgeable outside this crate.** Every field is crate-private, the type has no public constructor and is not
+/// `Clone` outside this crate's tests. Another crate (the `nv-stx-kms` binary, its SCC listener) only ever sees one
+/// inside a [`VerifiedAdminRequest`] from a successful `verify_admin_request`, sealed to its op and expiry. This
+/// crate's own unit tests build contexts directly to exercise the handler.
 ///
 /// ```compile_fail,E0451
 /// use nv_stx_kms_core::admin::AdminContext;
@@ -81,7 +81,8 @@ impl AdminRole {
 ///     AdminContext { retention_strict: false, ..c }
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub struct AdminContext {
     /// The authenticated principal.
     pub(crate) principal: PrincipalId,
@@ -123,6 +124,73 @@ impl AdminContext {
     /// The verified namespace scope.
     pub fn scope(&self) -> &NamespaceScope {
         &self.scope
+    }
+}
+
+/// One verified op `0x0225` request: the caller's [`AdminContext`], the exact [`DestroyOp`] its assertion bound, and
+/// the instant it expires. Made only by [`verify_admin_request`](crate::admin::verify_admin_request) (and this crate's
+/// tests); [`handle_destroy`] consumes it by value, so a verified context can never be paired with another op, used
+/// twice or kept past its expiry.
+///
+/// Its fields are private, it has no public constructor and it is neither `Clone` nor `Copy`:
+///
+/// ```compile_fail,E0451
+/// use nv_stx_kms_core::admin::{AdminContext, DestroyOp, VerifiedAdminRequest, handle_destroy};
+/// use nv_stx_kms_core::state::Store;
+/// // a context and an op from anywhere cannot be sealed into a request outside this crate
+/// fn forge(store: &mut Store, ctx: AdminContext, op: DestroyOp) {
+///     let _ = handle_destroy(store, VerifiedAdminRequest { ctx, op, expires_ms: u64::MAX });
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use nv_stx_kms_core::admin::{VerifiedAdminRequest, handle_destroy};
+/// use nv_stx_kms_core::state::Store;
+/// // one verification, one handling: the request is moved into the first call
+/// fn twice(store: &mut Store, v: VerifiedAdminRequest) {
+///     let _ = handle_destroy(store, v);
+///     let _ = handle_destroy(store, v);
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kms_core::admin::VerifiedAdminRequest;
+/// fn cloneable<T: Clone>() {}
+/// fn check() {
+///     cloneable::<VerifiedAdminRequest>();
+/// }
+/// ```
+#[derive(Debug)]
+pub struct VerifiedAdminRequest {
+    ctx: AdminContext,
+    op: DestroyOp,
+    expires_ms: u64,
+}
+
+impl VerifiedAdminRequest {
+    /// Seals a context to its op and expiry (crate-private: `verify_admin_request` and tests only).
+    pub(crate) fn seal(ctx: AdminContext, op: DestroyOp, expires_ms: u64) -> Self {
+        Self {
+            ctx,
+            op,
+            expires_ms,
+        }
+    }
+
+    /// The verified caller.
+    pub fn ctx(&self) -> &AdminContext {
+        &self.ctx
+    }
+
+    /// The op its assertion bound.
+    pub fn op(&self) -> &DestroyOp {
+        &self.op
+    }
+
+    /// Unix milliseconds at which it expires: the assertion's `issued_at_ms + ttl_ms`, never later than the signer
+    /// leaf's or its issuing CA's `notAfter`.
+    pub fn expires_ms(&self) -> u64 {
+        self.expires_ms
     }
 }
 
@@ -328,16 +396,30 @@ impl AdminRefusal {
     }
 }
 
-/// Handles one op `0x0225` request in one store transaction (see the module documentation for the flow). The store is
-/// taken `&mut` because a completion then compacts it, which needs no transaction open.
+/// Handles one verified op `0x0225` request in one store transaction (see the module documentation for the flow),
+/// consuming it. The store is taken `&mut` because a completion then compacts it, which needs no transaction open.
+///
+/// A request whose expiry has been reached at the entry's trusted time (its `QualifiedNow` upper bound, the latest
+/// the present can be) is refused `AUZ_TOKEN_EXPIRED` before the store is read.
 ///
 /// # Errors
 /// [`AdminRefusal`]; the store record is unchanged for every refusal.
 pub fn handle_destroy(
     store: &mut Store,
-    ctx: &AdminContext,
-    op: &DestroyOp,
+    verified: VerifiedAdminRequest,
 ) -> Result<DestroyOutcome, AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+    } = verified;
+    // SEAM-14 OD-AUZ-05: a verification is good only until its assertion expires, judged on trusted time before any
+    // store access (an instant before the epoch is not a time this check accepts)
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(AdminRefusal::Assertion(AssertionRefusal::Expired));
+    }
+    let (ctx, op) = (&ctx, &op);
     let key = op.key();
     let authority = store.authority();
     let outcome = store.destroy_step(&ctx.entry, &ctx.scope, &key.key_id, key.version, |read| {

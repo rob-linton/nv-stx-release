@@ -2,7 +2,8 @@
 //! `0x0225` `RequestKeyDestruction` / `CancelKeyDestruction` with its approvals, through
 //! [`handle_destroy`](handlers::handle_destroy).
 //!
-//! The handler takes an already-authenticated caller ([`AdminContext`](handlers::AdminContext)), resolves the key
+//! The handler takes an already-authenticated caller ([`AdminContext`](handlers::AdminContext), inside a
+//! [`VerifiedAdminRequest`](handlers::VerifiedAdminRequest) with its op), resolves the key
 //! version only under the caller's namespace scope, checks the `namespace.key-admin` role, builds the §3.20
 //! [`DestroyFacts`](crate::destroy::DestroyFacts) from the store and the caller, runs
 //! [`destroy::evaluate`](crate::destroy::evaluate) for the phase, and only then writes, all inside one store
@@ -10,9 +11,10 @@
 //!
 //! Slice 3a adds [`verify_admin_request`](verify::verify_admin_request): the strict `KmsAdminRequest` decode
 //! (`schemas/rpc/kms/v1/admin.proto`), the SEAM-13 §3.19.1 signer check (CT-ID-52), the SEAM-14 §3.20.1 payload checks
-//! and the op `0x0225` body, producing the [`AdminContext`] and [`DestroyOp`]. [`AdminContext`] has no public
-//! constructor, so outside this crate `verify_admin_request` is the only way to one, and the SCC listener (slice 3b)
-//! must call it before [`handle_destroy`].
+//! and the op `0x0225` body, producing one sealed [`VerifiedAdminRequest`] (the [`AdminContext`], the [`DestroyOp`] its
+//! assertion bound, and its expiry). It has no public constructor and is not `Clone`, so outside this crate
+//! `verify_admin_request` is the only way to one; [`handle_destroy`] consumes it by value and refuses it once expired.
+//! The SCC listener (slice 3b) must call `verify_admin_request` on every request before [`handle_destroy`].
 //!
 //! Not in this slice:
 //! - the SCC transport and any `nv-stx-kms` wiring (slice 3b: the binary's `serve` does not link this module yet);
@@ -27,11 +29,11 @@
 //! stage but not the guards, is crate-private. From outside the crate the public items of `state::store` are reachable:
 //!
 //! ```
-//! use nv_stx_kms_core::admin::{AdminContext, AdminRefusal, DestroyOp, DestroyOutcome, handle_destroy};
+//! use nv_stx_kms_core::admin::{AdminRefusal, DestroyOutcome, VerifiedAdminRequest, handle_destroy};
 //! use nv_stx_kms_core::state::Store;
 //! use nv_stx_kms_core::state::store::EntryContext;
 //!
-//! let _public: fn(&mut Store, &AdminContext, &DestroyOp) -> Result<DestroyOutcome, AdminRefusal> =
+//! let _public: fn(&mut Store, VerifiedAdminRequest) -> Result<DestroyOutcome, AdminRefusal> =
 //!     handle_destroy;
 //! let _method = Store::authority;
 //! let _entry: Option<EntryContext> = None;
@@ -59,7 +61,7 @@ pub mod verify;
 
 pub use handlers::{
     AdminContext, AdminRefusal, AdminRole, DestroyOp, DestroyOutcome, ErasureState,
-    KeyVersionTarget, OP_KEY_DESTRUCTION, handle_destroy,
+    KeyVersionTarget, OP_KEY_DESTRUCTION, VerifiedAdminRequest, handle_destroy,
 };
 pub use verify::{DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, verify_admin_request};
 

@@ -18,7 +18,8 @@
 //! 2. `op` is the request's op, then `op_digest` is SHA-256 of the request's `op_body` (§3.20.1);
 //! 3. the binding to this exact request: `authority`, `scope` and `approval_id` equal the request's;
 //! 4. trusted time: none is [`AssertionRefusal::TimeUntrusted`] (`AUZ_TIME_UNTRUSTED`, §3.20.1); then
-//!    `issued_at_ms ≤ now` and `now < issued_at_ms + ttl_ms`;
+//!    `issued_at_ms ≤ now` and `now < issued_at_ms + ttl_ms`, where `now` is the later of the caller's time and the
+//!    replay cache's high-water time ([`ReplayCache::now_ms`]), so a step back in trusted time never reopens a window;
 //! 5. the `nonce` is unseen within the assertion's lifetime ([`ReplayCache`], caller-held and bounded);
 //! 6. `roles` include the op's required role (§3.20.1 "Roles"; SEAM-22 §3.19 op table).
 //!
@@ -494,10 +495,15 @@ pub struct Expected<'a> {
 /// caller holds one per KMS process and passes it to every check. An entry is forgotten only once its assertion has
 /// expired, so a replay inside the lifetime is always caught; when the set is full of live nonces a new assertion is
 /// refused ([`AssertionRefusal::ReplayCacheFull`]) rather than a live nonce forgotten.
+///
+/// The cache keeps a monotonic high-water time, the latest `now` it has been given. Pruning and every expiry judgement
+/// use it, never a smaller caller `now`: once a nonce has been pruned as expired, a later call whose trusted time
+/// stepped back (a new leader, a narrower interval) cannot find the nonce's assertion live again.
 #[derive(Debug)]
 pub struct ReplayCache {
     capacity: usize,
     seen: BTreeMap<[u8; NONCE_LEN], u64>,
+    high_water_ms: u64,
 }
 
 impl ReplayCache {
@@ -506,7 +512,13 @@ impl ReplayCache {
         Self {
             capacity: capacity.max(1),
             seen: BTreeMap::new(),
+            high_water_ms: 0,
         }
+    }
+
+    /// The time this cache judges by at a caller's `now_ms`: the later of the two (it never moves back).
+    pub fn now_ms(&self, now_ms: u64) -> u64 {
+        now_ms.max(self.high_water_ms)
     }
 
     /// Live nonces held.
@@ -519,19 +531,26 @@ impl ReplayCache {
         self.seen.is_empty()
     }
 
-    /// Records `nonce`, live until `expires_at_ms`, at `now_ms`.
+    /// Records `nonce`, live until `expires_at_ms`, at `now_ms` (raised to the high-water time first).
     ///
     /// # Errors
-    /// [`AssertionRefusal::Replay`] when it is held and live; [`AssertionRefusal::ReplayCacheFull`] when the cache
-    /// is full of live nonces.
+    /// [`AssertionRefusal::Expired`] when `expires_at_ms` is not after the high-water time;
+    /// [`AssertionRefusal::Replay`] when the nonce is held and live; [`AssertionRefusal::ReplayCacheFull`] when the
+    /// cache is full of live nonces.
     pub fn check_and_record(
         &mut self,
         nonce: [u8; NONCE_LEN],
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<(), AssertionRefusal> {
-        // an expired assertion is refused by the time check, so its nonce can no longer be replayed
-        self.seen.retain(|_, exp| *exp > now_ms);
+        // SEAM-14 OD-AUZ-27: the cache's clock never moves back, so a nonce pruned as expired stays unacceptable
+        let now = self.now_ms(now_ms);
+        self.high_water_ms = now;
+        if expires_at_ms <= now {
+            return Err(AssertionRefusal::Expired);
+        }
+        // an expired assertion is refused above, so its nonce can no longer be replayed
+        self.seen.retain(|_, exp| *exp > now);
         // SEAM-14 OD-AUZ-27: a nonce is accepted once within its assertion's lifetime
         if self.seen.contains_key(&nonce) {
             return Err(AssertionRefusal::Replay);
@@ -579,7 +598,8 @@ pub fn check_payload(
         return Err(AssertionRefusal::ApprovalMismatch);
     }
     // SEAM-14 OD-AUZ-05: step 4, expiry needs trusted time, never the local wall clock
-    let now = now_ms.ok_or(AssertionRefusal::TimeUntrusted)?;
+    // judged on the replay cache's high-water time when the caller's time stepped back (see [`ReplayCache`])
+    let now = replay.now_ms(now_ms.ok_or(AssertionRefusal::TimeUntrusted)?);
     if a.issued_at_ms > now {
         return Err(AssertionRefusal::NotYetValid);
     }

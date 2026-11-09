@@ -2,10 +2,11 @@
 //! (SEAM-22 §3.19 "Transport": the KMS verifies the SEAM-14 assertion itself and never accepts a role from the relay;
 //! SEAM-14 §3.20.1; SEAM-13 §3.19.1, INV-ID-49; WP-D3-14 task 6 slice 3a).
 //!
-//! **This is the only way to an [`AdminContext`] outside this crate's tests, and `handle_destroy` takes nothing else.**
-//! The SCC listener of slice 3b must call it on every request and pass its result, and only its result, to
+//! **This is the only way to a [`VerifiedAdminRequest`] outside this crate's tests, and `handle_destroy` takes nothing
+//! else.** The SCC listener of slice 3b must call it on every request and pass its result, and only its result, to
 //! [`handle_destroy`](crate::admin::handle_destroy): a request whose assertion did not verify yields no context, so
-//! it cannot reach the handler.
+//! it cannot reach the handler. The result seals the context to the op its assertion bound and to its expiry
+//! (`issued_at_ms + ttl_ms`, never past the signer leaf's or CA's `notAfter`), and the handler consumes it.
 //!
 //! Order (the first refusal wins, and nothing is returned for any refusal):
 //! 1. strict decode of the request (`nv_stx_kms_proto::admin::decode_request`): size cap, canonical protobuf, every
@@ -42,6 +43,7 @@ use nv_stx_types::principal::AuthorityScope;
 
 use crate::admin::handlers::{
     AdminContext, AdminRefusal, AdminRole, DestroyOp, KeyVersionTarget, OP_KEY_DESTRUCTION,
+    VerifiedAdminRequest,
 };
 use crate::destroy::{DestroyReason, KeyRetentionClearanceView};
 use crate::state::EntryContext;
@@ -128,7 +130,7 @@ fn role(name: &str) -> Option<AdminRole> {
     .find(|r| r.name() == name)
 }
 
-/// Verifies one `KmsAdminRequest` (module docs, steps 1-5) and returns the context and op `handle_destroy` takes.
+/// Verifies one `KmsAdminRequest` (module docs, steps 1-5) and returns the sealed request `handle_destroy` consumes.
 ///
 /// `replay` is the process's one replay cache (SEAM-14 §3.20.1 "`nonce` unseen within the TTL").
 ///
@@ -138,7 +140,7 @@ pub fn verify_admin_request(
     bytes: &[u8],
     env: &VerifyEnv<'_>,
     replay: &mut ReplayCache,
-) -> Result<(AdminContext, DestroyOp), AdminRefusal> {
+) -> Result<VerifiedAdminRequest, AdminRefusal> {
     // Step 1. SEAM-22 INV-KMS-34: unknown versions, ops and fields are rejected before anything else
     let req = decode_request(bytes).map_err(request)?;
     let AdminScope::Namespace(ns) = req.scope_typed().map_err(request)? else {
@@ -231,5 +233,8 @@ pub fn verify_admin_request(
         leader_change_lease_floor: f.leader_change_lease_floor,
         retention_strict: f.retention_strict,
     };
-    Ok((ctx, op))
+    // SEAM-13 INV-ID-49: what the assertion authorizes ends with it, and never outlives its signer's leaf or CA
+    // (check_lifetime above already refused an expiry past them; the minimum keeps the bound explicit)
+    let expires_ms = expires.min(verified.not_after_ms());
+    Ok(VerifiedAdminRequest::seal(ctx, op, expires_ms))
 }

@@ -254,7 +254,7 @@ fn allow_a_verified_request_gives_the_context_and_op_and_reaches_the_handler() {
     let mut replay = ReplayCache::new(64);
     let bytes = valid(&pki);
 
-    let (ctx, op) = verify_admin_request(&bytes, &e, &mut replay).unwrap();
+    let verified = verify_admin_request(&bytes, &e, &mut replay).unwrap();
     // the principal, roles and namespace come from the verified assertion, never the relay's `principal` field
     let expected = AdminContext {
         principal: requester(),
@@ -267,13 +267,15 @@ fn allow_a_verified_request_gives_the_context_and_op_and_reaches_the_handler() {
         leader_change_lease_floor: None,
         retention_strict: false,
     };
-    assert_eq!(ctx, expected);
-    assert_eq!(op, request_op(1, COOLING_DAYS_DEFAULT));
+    assert_eq!(verified.ctx(), &expected);
+    assert_eq!(verified.op(), &request_op(1, COOLING_DAYS_DEFAULT));
+    // the assertion's issued_at + ttl (the leaf and the dev root end later)
+    assert_eq!(verified.expires_ms(), NOW_MS + auz::MAX_TTL_MS);
     assert_eq!(replay.len(), 1);
 
-    // the context is the one the handler takes: request #1 waits for its two approvals
+    // the sealed request is what the handler consumes: request #1 waits for its two approvals
     assert_eq!(
-        bed.run(&ctx, op).unwrap(),
+        handle_destroy(bed.store.as_mut().unwrap(), verified).unwrap(),
         DestroyOutcome::ApprovalPending {
             counted: 0,
             required: 2
@@ -290,10 +292,42 @@ fn allow_a_verified_request_gives_the_context_and_op_and_reaches_the_handler() {
 
 /// A DENY: exactly `want` with its code, and no context.
 #[track_caller]
-fn refused_as(r: Result<(AdminContext, DestroyOp), AdminRefusal>, want: AdminRefusal, code: &str) {
+fn refused_as(r: Result<VerifiedAdminRequest, AdminRefusal>, want: AdminRefusal, code: &str) {
     let err = r.expect_err("refused");
     assert_eq!(err, want);
     assert_eq!(err.code(), Some(code), "{err:?}");
+}
+
+/// A verified request handled when its entry's trusted time has reached its expiry: refused `AUZ_TOKEN_EXPIRED`
+/// before the store is read, and the store is unchanged. The verification ran at `T0` (the assertion lives
+/// `[T0, T0 + 60000)`); the stand-in facts carry the entry the handler applies in.
+#[test]
+fn deny_a_verified_request_past_its_expiry_and_the_store_is_unchanged() {
+    let mut bed = Bed::new("wire-expiry");
+    let pki = Pki::storage("wire-expiry-pki");
+    let cas = [pki.root.certificate()];
+    let expires = T0 + 60_000;
+    let before: Vec<_> = (1..=3).map(|k| bed.rec(k)).collect();
+    // DENY: the entry's upper bound equals the expiry (now.upper = lower + WIDTH)
+    let mut late = facts(&bed);
+    late.entry = bed.entry(expires - WIDTH);
+    let e = env(&cas, pki.root.trust_domain(), &late);
+    let verified = verify_admin_request(&valid(&pki), &e, &mut ReplayCache::new(64)).unwrap();
+    assert_eq!(verified.expires_ms(), NOW_MS + auz::MAX_TTL_MS);
+    let err = handle_destroy(bed.store.as_mut().unwrap(), verified).unwrap_err();
+    assert_eq!(err, AdminRefusal::Assertion(AssertionRefusal::Expired));
+    assert_eq!(err.code(), Some("AUZ_TOKEN_EXPIRED"));
+    let after: Vec<_> = (1..=3).map(|k| bed.rec(k)).collect();
+    assert_eq!(before, after, "an expired request writes nothing");
+    // PRESERVE: one millisecond earlier the same request is handled
+    let mut in_time = facts(&bed);
+    in_time.entry = bed.entry(expires - WIDTH - 1);
+    let e = env(&cas, pki.root.trust_domain(), &in_time);
+    let verified = verify_admin_request(&valid(&pki), &e, &mut ReplayCache::new(64)).unwrap();
+    assert!(matches!(
+        handle_destroy(bed.store.as_mut().unwrap(), verified),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
 }
 
 #[test]
