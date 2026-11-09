@@ -696,6 +696,104 @@ fn a_poll_inside_the_interval_is_slow_down_three_expire_it_and_a_denied_poll_is_
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `nvstx_console_enrollment_polls_total{answer}` (nv-stx3's ruling K1; SEAM-23 §3.4.6, SEAM-18 §3.11 and CT-TEL-20)
+/// over the real redeem route:
+/// - a pending poll adds exactly 1 to `answer="pending"` and leaves `slow_down` unchanged; a slow-down poll adds
+///   exactly 1 to `answer="slow_down"` and leaves `pending` unchanged;
+/// - an answer that is neither counts nothing: a refused proof, a replayed `poll_seq`, the third slow_down (expired);
+/// - the family renders through `export::prometheus::render` in the system scope, and is refused in a namespace scope.
+#[test]
+fn redeem_polls_count_pending_and_slow_down_and_render_through_prometheus() {
+    use nv_stx_telemetry::export::prometheus::{
+        ExportScope, Family, Number, RenderError, Sample, Value, render,
+    };
+
+    use crate::metrics::{ENROLLMENT_POLLS, PollAnswer};
+
+    let d = scratch("poll-metrics");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let card = Card::new();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let state = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let polls = &state.enrollment_polls;
+        let counts = || (polls.get(PollAnswer::Pending), polls.get(PollAnswer::SlowDown));
+        let family = || Family {
+            desc: ENROLLMENT_POLLS,
+            samples: PollAnswer::ALL
+                .iter()
+                .map(|a| Sample {
+                    scope: ExportScope::System,
+                    labels: vec![("answer", a.label().to_owned())],
+                    value: Value::Counter(Number::U64(polls.get(*a))),
+                })
+                .collect(),
+        };
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+        let p = Poller::create(&c, addr, &card, &identity).await;
+        let pending = (400, "CON_AUTHORIZATION_PENDING".to_owned());
+        let slow_down = (400, "CON_AUTHORIZATION_SLOW_DOWN".to_owned());
+        let expired = (410, "CON_AUTHORIZATION_EXPIRED".to_owned());
+        // the row's `answer` domain is exactly the two labels the console emits
+        let key = ENROLLMENT_POLLS.label("answer").unwrap();
+        for a in PollAnswer::ALL {
+            assert!(key.admits(a.label()), "{a:?}");
+        }
+        assert!(!key.admits("expired"));
+        assert_eq!(counts(), (0, 0));
+
+        // a pending poll: pending +1, slow_down unchanged
+        assert_eq!(p.poll(1).await, pending);
+        assert_eq!(counts(), (1, 0));
+        // a slow-down poll (inside the interval): slow_down +1, pending unchanged
+        assert_eq!(p.poll(2).await, slow_down);
+        assert_eq!(counts(), (1, 1));
+
+        // the family renders through the Prometheus renderer as one line per answer
+        let text = render(&ExportScope::System, &[family()]).unwrap();
+        assert_eq!(
+            text,
+            "# HELP nvstx_console_enrollment_polls_total Device-authorization redeem polls answered pending or \
+             slow_down (SEAM-23 §3.4.6)\n\
+             # TYPE nvstx_console_enrollment_polls_total counter\n\
+             nvstx_console_enrollment_polls_total{answer=\"pending\"} 1\n\
+             nvstx_console_enrollment_polls_total{answer=\"slow_down\"} 1\n"
+        );
+        // a system-scope row never renders in a namespace's exposition
+        assert_eq!(
+            render(&ExportScope::Namespace("ns_x".to_owned()), &[family()]),
+            Err(RenderError::ScopeNotExported {
+                metric: "nvstx_console_enrollment_polls_total"
+            })
+        );
+
+        // neither answer counts: a refused proof, a replayed poll_seq
+        assert_eq!(p.forged(3).await, "ID_KEY_POSSESSION_FAILED");
+        assert_eq!(p.poll(2).await.1, "CON_REPLAY_REJECTED");
+        assert_eq!(counts(), (1, 1));
+        // the second slow_down counts; the third expires the authorization and counts nothing
+        assert_eq!(p.poll(3).await, slow_down);
+        assert_eq!(counts(), (1, 2));
+        assert_eq!(p.poll(4).await, expired);
+        assert_eq!(counts(), (1, 2));
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn only_the_pdk_role_byte_is_presented_as_pdk() {
     use crate::store::{ROLE_PDK, role_name};

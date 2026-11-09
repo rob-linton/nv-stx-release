@@ -41,6 +41,7 @@
 
 mod api;
 mod log_sink;
+mod metrics;
 mod store;
 
 use std::io::{BufRead, Write};
