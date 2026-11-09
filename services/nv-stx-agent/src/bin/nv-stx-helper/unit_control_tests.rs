@@ -15,6 +15,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::release::tests::{D, lay_out};
+use nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS;
+
+/// CP-023's row of the compiled table.
+const CP: &InterimProviderUnit = &INTERIM_PROVIDER_UNITS[0];
 
 const OP: &str = "op_01h00000000000000000000000";
 const ND: &str = "nd_01h00000000000000000000000";
@@ -190,7 +194,7 @@ struct Rec {
 impl Systemctl for Rec {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         self.calls.push(call);
-        if call == Call::StartSocket {
+        if matches!(call, Call::StartSocket(_)) {
             self.service_dropin_at_start
                 .push(std::fs::read_to_string(&self.service_dropin).ok());
         }
@@ -279,13 +283,13 @@ fn ct_dep_40_allow_start_reloads_then_starts_with_drop_ins_the_helper_derived() 
     put(&b, &start());
     let mut r = rec(&b);
     assert_eq!(run(&b, &mut r), Ok(Done::Executed));
-    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket]);
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(CP)]);
     assert_eq!(
         Call::DaemonReload.argv(),
         ["/usr/bin/systemctl", "daemon-reload"]
     );
     assert_eq!(
-        Call::StartSocket.argv(),
+        Call::StartSocket(CP).argv(),
         [
             "/usr/bin/systemctl",
             "start",
@@ -336,9 +340,9 @@ fn ct_dep_40_stop_only_stops_and_writes_no_drop_in() {
     );
     let mut r = rec(&b);
     assert_eq!(run(&b, &mut r), Ok(Done::Executed));
-    assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
+    assert_eq!(r.calls, [Call::StopSocket(CP), Call::StopService(CP)]);
     assert_eq!(
-        Call::StopSocket.argv(),
+        Call::StopSocket(CP).argv(),
         [
             "/usr/bin/systemctl",
             "stop",
@@ -346,7 +350,7 @@ fn ct_dep_40_stop_only_stops_and_writes_no_drop_in() {
         ]
     );
     assert_eq!(
-        Call::StopService.argv(),
+        Call::StopService(CP).argv(),
         [
             "/usr/bin/systemctl",
             "stop",
@@ -381,7 +385,7 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
             drain_queue(&b.host, &mut r, &mut JournalEpoch),
             Ok(Done::Executed)
         );
-        assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
+        assert_eq!(r.calls, [Call::StopSocket(CP), Call::StopService(CP)]);
         assert!(!dropin(&b, CP023_SERVICE).exists());
         assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
         assert_eq!(result(&b)["outcome"], "executed");
@@ -407,7 +411,7 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
         drain_queue(&b.host, &mut r, &mut JournalEpoch),
         Ok(Done::Executed)
     );
-    assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
+    assert_eq!(r.calls, [Call::StopSocket(CP), Call::StopService(CP)]);
     let after: Vec<Vec<u8>> = [CP023_SERVICE, "nv-stx-provider@cp-023.socket"]
         .iter()
         .map(|u| std::fs::read(dropin(&b, u)).unwrap())
@@ -424,7 +428,7 @@ fn ct_dep_40_stop_of_another_unit_is_refused() {
     ] {
         let b = bed();
         put(&b, &request(unit, "stop", &admitted(), 3));
-        denied(&b, "is not nv-stx-provider@cp-023.socket");
+        denied(&b, "is not a provider socket the helper may control");
         assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
     }
 }
@@ -518,7 +522,7 @@ fn ct_dep_40_another_unit_or_op_is_refused() {
     ] {
         let b = bed();
         put(&b, &request(unit, "start", &admitted(), 3));
-        denied(&b, "is not nv-stx-provider@cp-023.socket");
+        denied(&b, "is not a provider socket the helper may control");
     }
     for op in ["restart", "reload", "reload_dropins"] {
         let b = bed();
@@ -703,7 +707,7 @@ fn ct_dep_40_a_duplicate_request_id_returns_the_recorded_result_and_acts_zero_ti
         &b,
         &request("nv-stx-agent.service", "start", &admitted(), 3),
     );
-    denied(&b, "is not nv-stx-provider@cp-023.socket");
+    denied(&b, "is not a provider socket the helper may control");
     put(
         &b,
         &request("nv-stx-agent.service", "start", &admitted(), 3),
@@ -776,4 +780,130 @@ fn ct_dep_40_the_host_uid_comes_from_etc_passwd() {
     // DENY: a group-writable passwd is not trusted
     mode(&b.dir.join("etc/passwd"), 0o664);
     assert!(agent_ids(&b.host.root, uid).is_err());
+}
+
+/// WP-D3-07 slice 4c: the reference AuthenticationProvider's service account (§3.2 account rule:
+/// `nvstx-authnreference`, no supplementary group).
+const AUTHN_PW: &str =
+    "nvstx-authnreference:x:988:988:nv-stx authn-reference:/nonexistent:/usr/sbin/nologin";
+const AUTHN_GR: &str = "nvstx-authnreference:x:988:";
+
+/// The reference AuthenticationProvider's row of the compiled table.
+const AUTHN: &InterimProviderUnit = &INTERIM_PROVIDER_UNITS[1];
+
+/// A bed hosting `hosted`, with both accounts and authn-reference's release beside CP-023's: its entrypoint in
+/// `releases/<D>/bin/` and `installations/authn-reference/active -> ../../releases/<D>`.
+fn authn_bed(hosted: &str) -> Bed {
+    let b = bed_with(Some(hosted));
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{AUTHN_PW}\n"),
+        &format!("{CP023_GR}\n{AUTHN_GR}\n"),
+    );
+    let exe = b
+        .state
+        .join(format!("releases/{D}/bin/{}", AUTHN.entrypoint));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/authn-reference");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), inst.join("active")).unwrap();
+    b
+}
+
+/// ALLOW (WP-D3-07 slice 4c): authn-reference hosted, with its admitted release and account, gives exactly
+/// `[daemon-reload, start nv-stx-provider@authn-reference.socket]`. Its service drop-in carries its account, the
+/// release, the host uid and the compiled issuer and key-file path (nv-stx4's condition (c): set only here); its
+/// socket drop-in its account and `nvstx-agent`. CP-023's drop-ins are not touched.
+#[test]
+fn ct_dep_40_authn_reference_start_writes_its_drop_ins_and_starts_its_socket() {
+    let b = authn_bed("[\"authn-reference\"]");
+    put(&b, &request(AUTHN.socket, "start", &admitted(), 3));
+    let mut r = Rec {
+        service_dropin: dropin(&b, AUTHN.service),
+        ..rec(&b)
+    };
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(AUTHN)]);
+    assert_eq!(
+        Call::StartSocket(AUTHN).argv(),
+        [
+            "/usr/bin/systemctl",
+            "start",
+            "nv-stx-provider@authn-reference.socket"
+        ]
+    );
+    let uid = b.host.agent.clone().unwrap().uid;
+    let want = format!(
+        "[Service]\nUser=nvstx-authnreference\nGroup=nvstx-authnreference\n\
+         Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n\
+         Environment=NVSTX_AUTHN_REF_ISSUER=nv-stx-authn-reference\n\
+         Environment=NVSTX_AUTHN_REF_KEYS=/etc/nv-stx/providers/authn-reference/keys\n"
+    );
+    assert_eq!(r.service_dropin_at_start, [Some(want)]);
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, AUTHN.socket)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-authnreference\nSocketGroup=nvstx-agent\n"
+    );
+    assert!(!dropin(&b, CP023_SERVICE).exists());
+    assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
+    assert_eq!(result(&b)["outcome"], "executed");
+}
+
+/// ALLOW: authn-reference's Stop stops its own socket, then its own service.
+#[test]
+fn ct_dep_40_authn_reference_stop_stops_its_own_units() {
+    let b = authn_bed("[]");
+    put(&b, &request(AUTHN.socket, "stop", &admitted(), 3));
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::StopSocket(AUTHN), Call::StopService(AUTHN)]);
+    assert_eq!(
+        Call::StopService(AUTHN).argv(),
+        [
+            "/usr/bin/systemctl",
+            "stop",
+            "nv-stx-provider@authn-reference.service"
+        ]
+    );
+}
+
+/// DENY (WP-D3-07 slice 4c): hosted is checked for the instance the request names. authn-reference's Start with only
+/// CP-023 hosted, CP-023's with only authn-reference hosted, and authn-reference's without its account are each
+/// refused with no systemctl call and no drop-in.
+#[test]
+fn ct_dep_40_each_instance_needs_its_own_hosted_entry_and_account() {
+    let b = authn_bed("[\"cp-023\"]");
+    put(&b, &request(AUTHN.socket, "start", &admitted(), 3));
+    denied(&b, "authn-reference is not in [providers] hosted");
+    assert!(!dropin(&b, AUTHN.service).exists());
+    let b = authn_bed("[\"authn-reference\"]");
+    put(&b, &start());
+    denied(&b, "cp-023 is not in [providers] hosted");
+    let b = authn_bed("[\"authn-reference\"]");
+    accounts(&b.dir, &format!("{CP023_PW}\n"), &format!("{CP023_GR}\n"));
+    put(&b, &request(AUTHN.socket, "start", &admitted(), 3));
+    denied(
+        &b,
+        "service account nvstx-authnreference:nvstx-authnreference",
+    );
+    assert!(!dropin(&b, AUTHN.service).exists());
+}
+
+/// The compiled table's CP-023 row keys the admitted-release rule exactly as the agent's supervisor does
+/// (`release::CP023`), and every row's units are its own instance's.
+#[test]
+fn ct_dep_40_the_compiled_rows_match_the_release_keys_and_their_instances() {
+    assert_eq!((CP.instance, CP.entrypoint), crate::release::CP023);
+    for u in &INTERIM_PROVIDER_UNITS {
+        assert_eq!(u.socket, format!("nv-stx-provider@{}.socket", u.instance));
+        assert_eq!(u.service, format!("nv-stx-provider@{}.service", u.instance));
+        assert!(
+            nv_stx_config::bootstrap::HOSTABLE_PROVIDERS.contains(&u.instance),
+            "{}",
+            u.instance
+        );
+    }
+    assert_eq!(AUTHN.instance, "authn-reference");
 }

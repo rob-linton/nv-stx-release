@@ -111,8 +111,113 @@ pub const INTERIM_CP023_SOCKET_GROUP: &str = "nvstx-agent";
 /// The service drop-in's `User=` and `Group=` per provider instance, as `(instance, user, group)` (interim, S1.18
 /// slice 2a, nv-stx-59's ruling (a)). Keyed on the exact instance name: the account is never formatted from `%i` and
 /// never taken from a request, and an instance not listed here is refused. The template unit carries no `User=`.
-pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 1] =
-    [(INTERIM_UNIT_CONTROL_INSTANCE, "nvstx-cp023", "nvstx-cp023")];
+pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 2] = [
+    (INTERIM_UNIT_CONTROL_INSTANCE, "nvstx-cp023", "nvstx-cp023"),
+    // WP-D3-07 slice 4c: the reference AuthenticationProvider's §3.2 account, no supplementary group (nv-stx4's OK)
+    (
+        INTERIM_AUTHN_REF_INSTANCE,
+        "nvstx-authnreference",
+        "nvstx-authnreference",
+    ),
+];
+
+/// The reference `AuthenticationProvider`'s instance (WP-D3-07 slice 4c).
+pub const INTERIM_AUTHN_REF_INSTANCE: &str = "authn-reference";
+
+/// The issuer its service drop-in sets (`NVSTX_AUTHN_REF_ISSUER`; interim, fixed, never from a request). The account
+/// mapping file names it in its issuer column.
+pub const INTERIM_AUTHN_REF_ISSUER: &str = "nv-stx-authn-reference";
+
+/// The subjects' key file its service drop-in names (`NVSTX_AUTHN_REF_KEYS`; nv-stx4's SEAM-19 conditions: root:root
+/// 0644 under root 0755 directories, set only by this helper-rendered drop-in).
+pub const INTERIM_AUTHN_REF_KEYS: &str = "/etc/nv-stx/providers/authn-reference/keys";
+
+/// One provider instance the helper's `UnitControl` may act on (interim, S1.18 slice 2a; WP-D3-07 slice 4c adds the
+/// reference `AuthenticationProvider`). Every value is compiled in: the request names only the socket unit, and an
+/// instance not in [`INTERIM_PROVIDER_UNITS`] is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InterimProviderUnit {
+    /// The instance, as `[providers] hosted` names it.
+    pub instance: &'static str,
+    /// `nv-stx-provider@<instance>.socket`, the one unit a request may name.
+    pub socket: &'static str,
+    /// `nv-stx-provider@<instance>.service`, stopped after the socket.
+    pub service: &'static str,
+    /// The entrypoint below `releases/<d>/bin/` (the admitted-release rule's key).
+    pub entrypoint: &'static str,
+    /// The socket drop-in's `SocketUser=`: the instance's §3.2 account.
+    pub socket_user: &'static str,
+    /// The socket drop-in's `SocketGroup=`: its host's group (§3.9).
+    pub socket_group: &'static str,
+    /// The service drop-in's further `Environment=` lines, after the release digest and the host uid.
+    pub environment: &'static [(&'static str, &'static str)],
+}
+
+/// Every provider instance the helper's `UnitControl` may act on.
+pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 2] = [
+    InterimProviderUnit {
+        instance: INTERIM_UNIT_CONTROL_INSTANCE,
+        socket: INTERIM_UNIT_CONTROL_UNIT,
+        service: "nv-stx-provider@cp-023.service",
+        entrypoint: "nv-stx-cp-023-admin",
+        socket_user: INTERIM_CP023_SOCKET_USER,
+        socket_group: INTERIM_CP023_SOCKET_GROUP,
+        environment: &[],
+    },
+    InterimProviderUnit {
+        instance: INTERIM_AUTHN_REF_INSTANCE,
+        socket: "nv-stx-provider@authn-reference.socket",
+        service: "nv-stx-provider@authn-reference.service",
+        entrypoint: "nv-stx-authn-reference",
+        socket_user: "nvstx-authnreference",
+        socket_group: "nvstx-agent",
+        environment: &[
+            ("NVSTX_AUTHN_REF_ISSUER", INTERIM_AUTHN_REF_ISSUER),
+            ("NVSTX_AUTHN_REF_KEYS", INTERIM_AUTHN_REF_KEYS),
+        ],
+    },
+];
+
+impl InterimProviderUnit {
+    /// The service drop-in's exact text (§3.9 `<service>.d/50-nv-stx.conf`): `User=` and `Group=` from the compiled
+    /// account table, the admitted release as 64 lowercase hex, the host account's uid, then the row's fixed
+    /// environment. Nothing comes from a request.
+    #[must_use]
+    pub fn service_dropin(
+        &self,
+        release_hex: &str,
+        host_uid: u32,
+        user: &str,
+        group: &str,
+    ) -> String {
+        let mut text = format!(
+            "[Service]\nUser={user}\nGroup={group}\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={release_hex}\nEnvironment=NVSTX_PROVIDER_HOST_UID={host_uid}\n"
+        );
+        for (k, v) in self.environment {
+            text.push_str("Environment=");
+            text.push_str(k);
+            text.push('=');
+            text.push_str(v);
+            text.push('\n');
+        }
+        text
+    }
+
+    /// The socket drop-in's exact text (§3.9 `<socket>.d/50-nv-stx.conf`): the row's fixed constants.
+    #[must_use]
+    pub fn socket_dropin(&self) -> String {
+        format!(
+            "[Socket]\nSocketUser={}\nSocketGroup={}\n",
+            self.socket_user, self.socket_group
+        )
+    }
+}
+
+/// The [`INTERIM_PROVIDER_UNITS`] row whose socket unit is exactly `socket`, or `None`.
+#[must_use]
+pub fn interim_provider_unit(socket: &str) -> Option<&'static InterimProviderUnit> {
+    INTERIM_PROVIDER_UNITS.iter().find(|u| u.socket == socket)
+}
 
 /// The `(user, group)` [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] lists for exactly `instance`, or `None`.
 #[must_use]

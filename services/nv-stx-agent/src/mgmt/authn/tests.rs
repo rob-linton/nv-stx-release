@@ -740,3 +740,103 @@ fn only_the_two_exact_paths_are_challenge_routes() {
         assert_eq!(kind(not), None, "{not}");
     }
 }
+
+/// The `Environment=` lines of a rendered service drop-in, as systemd hands them to the process.
+fn dropin_env(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("Environment="))
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+/// The reference provider as `nv-stx-provider@authn-reference` would run it: its configuration from `env` (a
+/// rendered service drop-in) through the provider's own `ProviderConfig::from_env`, its key file at the absolute path
+/// the drop-in names (read beneath the bed), serving at the socket unit's `ListenStream` (beneath the bed's run
+/// directory). `None` when the provider refuses that configuration (its `main` exits 78).
+fn provider_from_unit(b: &Bed, env: &BTreeMap<String, String>) -> Option<Provider> {
+    let root = b.0.clone();
+    let cfg = ProviderConfig::from_env(
+        |k| env.get(k).cloned(),
+        |p| std::fs::read_to_string(root.join(p.strip_prefix("/").ok()?)).ok(),
+    )
+    .ok()?;
+    // the real socket unit's path, %i expanded, must be where the broker dials
+    let unit = include_str!("../../../../../packaging/core/systemd/nv-stx-provider@.socket");
+    let listen = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("ListenStream="))
+        .unwrap()
+        .replace("%i", AUTHN_REF.instance);
+    let rel = listen.strip_prefix("/run/nv-stx/").unwrap();
+    assert_eq!(rel, AUTHN_REF.socket, "the unit's socket is the broker's");
+    let path = b.0.join("run").join(rel);
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || authn_ref::serve_listener(&listener, &cfg, &s));
+    Some(Provider {
+        path,
+        stop,
+        thread: Some(thread),
+    })
+}
+
+/// WP-D3-07 slice 4c, the unit path end to end. The helper's compiled row for `nv-stx-provider@authn-reference`
+/// renders the service drop-in (`InterimProviderUnit::service_dropin`, the bytes `drain-queue` writes) for the admitted
+/// release and this host's uid; the provider is configured from exactly its `Environment=` lines and serves at the
+/// socket unit's `ListenStream`; the subject's key is in the key file the drop-in names, and the account mapping names
+/// the drop-in's issuer. ALLOW: a ref-keypair login through the agent's routes gets a `NodeMgmt` session that serves
+/// `GET /v1/me`. DENY: a drop-in rendered for another release is refused at the broker's HELLO admission (503
+/// `AUZ_PROVIDER_UNAVAILABLE`, no session), and CP-023's row's drop-in (no issuer, no key file) configures no
+/// authentication provider at all.
+#[test]
+fn the_unit_path_starts_a_provider_that_completes_a_login() {
+    use nv_stx_config::bootstrap::{
+        INTERIM_AUTHN_REF_ISSUER, interim_provider_service_account, interim_provider_unit,
+    };
+    let b = bed("unit");
+    let alice = key();
+    let row = interim_provider_unit("nv-stx-provider@authn-reference.socket").unwrap();
+    let (user, group) = interim_provider_service_account(row.instance).unwrap();
+    // the key file and the mapping, at the paths and issuer the drop-in names
+    let keys = b.0.join("etc/nv-stx/providers/authn-reference/keys");
+    std::fs::create_dir_all(keys.parent().unwrap()).unwrap();
+    std::fs::write(&keys, format!("alice {}\n", hex(&public(&alice)))).unwrap();
+    write_mappings(
+        &b,
+        &format!("authn-reference {INTERIM_AUTHN_REF_ISSUER} alice admin\n"),
+        0o644,
+    );
+    let n = node_host(&b, true);
+    // DENY: a drop-in for a release other than the admitted one
+    let stale = dropin_env(&row.service_dropin(&"ab".repeat(32), uid(&b), user, group));
+    {
+        let _p = provider_from_unit(&b, &stale).expect("a well-formed drop-in configures it");
+        let (status, _, out) = n.begin_from(&SOURCE);
+        assert_eq!(
+            (status, detail(&out).as_str()),
+            (503, "AUZ_PROVIDER_UNAVAILABLE"),
+            "{out}"
+        );
+    }
+    // DENY: CP-023's row's drop-in configures no authentication provider
+    let cp023 = interim_provider_unit("nv-stx-provider@cp-023.socket").unwrap();
+    let other = dropin_env(&cp023.service_dropin(D, uid(&b), "nvstx-cp023", "nvstx-cp023"));
+    assert!(provider_from_unit(&b, &other).is_none());
+    // ALLOW: the admitted release's drop-in
+    let env = dropin_env(&row.service_dropin(D, uid(&b), user, group));
+    assert_eq!(env["NVSTX_AUTHN_REF_ISSUER"], INTERIM_AUTHN_REF_ISSUER);
+    let p = provider_from_unit(&b, &env).expect("the drop-in configures the provider");
+    let (status, out) = n.login("alice", &alice);
+    assert_eq!(status, 201, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["session"]["principal"]["login"], "admin");
+    assert_eq!(v["session"]["assurance"], serde_json::json!(["public_key"]));
+    let token = v["access_token"].as_str().unwrap();
+    let req = format!("GET /v1/me HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {token}\r\n\r\n");
+    assert_eq!(n.ask_from(&SOURCE, Authority::Node, req.as_bytes()).0, 200);
+    drop(n);
+    drop(p);
+}

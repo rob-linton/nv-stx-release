@@ -71,6 +71,10 @@ pub(crate) const TXN_TTL_MS: u64 = 120_000;
 pub(crate) const MAX_OUTSTANDING: usize = 256;
 /// The most transactions one source holds at once.
 pub(crate) const MAX_PER_SOURCE: usize = 8;
+/// One refused-creation warning per source per this window (nv-stx3's SEAM-18 ruling).
+const CREATE_WARN_WINDOW_MS: u64 = 60_000;
+/// The most sources whose refused creations are counted at once.
+const MAX_CREATE_WARN_SOURCES: usize = 1024;
 /// A dispatch's deadline.
 const DISPATCH_DEADLINE: Duration = Duration::from_secs(5);
 /// Interim: no provider configuration record exists, so the generations the invocation pins are fixed.
@@ -130,6 +134,8 @@ pub(crate) struct AuthnBroker {
     instance: [u8; 16],
     session: Mutex<Option<HostSession>>,
     txns: Mutex<HashMap<[u8; 16], Txn>>,
+    /// Refused creations per source since its last warning: (when it last warned, how many since).
+    create_refusals: Mutex<HashMap<Vec<u8>, (u64, u32)>>,
 }
 
 impl std::fmt::Debug for AuthnBroker {
@@ -180,6 +186,7 @@ impl AuthnBroker {
             instance: instance_id(AUTHN_REF.instance),
             session: Mutex::new(None),
             txns: Mutex::new(HashMap::new()),
+            create_refusals: Mutex::new(HashMap::new()),
         }
     }
 
@@ -273,6 +280,35 @@ impl AuthnBroker {
         }
         txns.insert(id, txn);
         Ok(())
+    }
+
+    /// A refused creation from `source` (nv-stx3's SEAM-18 ruling for WP-D3-07: creation is a pre-authentication
+    /// transient, never audited): one `tracing::warn!` per source per [`CREATE_WARN_WINDOW_MS`], with the count since
+    /// the last and the reason code, never the challenge or the verifier hash. Past [`MAX_CREATE_WARN_SOURCES`]
+    /// sources inside one window, a new source is not counted.
+    fn note_create_refusal(&self, source: &[u8], code: &'static str, now: u64) {
+        let mut m = self
+            .create_refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !m.contains_key(source) && m.len() >= MAX_CREATE_WARN_SOURCES {
+            m.retain(|_, (at, _)| now.saturating_sub(*at) < CREATE_WARN_WINDOW_MS);
+            if m.len() >= MAX_CREATE_WARN_SOURCES {
+                return;
+            }
+        }
+        let (at, count) = m.entry(source.to_vec()).or_insert((0, 0));
+        *count = count.saturating_add(1);
+        if *at == 0 || now.saturating_sub(*at) >= CREATE_WARN_WINDOW_MS {
+            tracing::warn!(
+                f.source = %hex(source),
+                f.code = code,
+                f.count = *count,
+                "login broker: challenge creation refused (not audited: a pre-authentication transient)"
+            );
+            *at = now.max(1);
+            *count = 0;
+        }
     }
 
     /// Marks the transaction consumed; it stays counted until it expires.
@@ -467,10 +503,15 @@ async fn create(body: &[u8], source: Vec<u8>, host: &Arc<ClaimHost>) -> Answer {
         Audience::NodeMgmt(host.node).text(),
         host.now_ms(),
     );
-    let begun =
-        tokio::task::spawn_blocking(move || broker.begin(source, binding, realm, &audience, now))
-            .await
-            .unwrap_or(Begun::Dependency);
+    let (b, src) = (Arc::clone(&broker), source.clone());
+    let begun = tokio::task::spawn_blocking(move || b.begin(src, binding, realm, &audience, now))
+        .await
+        .unwrap_or(Begun::Dependency);
+    match &begun {
+        Begun::Busy(_) => broker.note_create_refusal(&source, "AUZ_RATE_LIMITED", now),
+        Begun::Unavailable => broker.note_create_refusal(&source, "AUZ_PROVIDER_UNAVAILABLE", now),
+        _ => {}
+    }
     match begun {
         Begun::Ok(r) => serde_json::to_vec(&r).map_or_else(
             |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
