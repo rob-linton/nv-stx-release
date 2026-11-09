@@ -162,6 +162,7 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             size: 5,
             content_type: Vec::new(),
             user_metadata: Vec::new(),
+            generation: [0x31; 16],
         }
     );
     // the next pass (no new PUT), once k2's `ext.job` backoff (at most 1.2 s) is due: k2 again, now taken; k1 is
@@ -342,6 +343,18 @@ mod jobs {
             .expect("the job row")
     }
 
+    /// The idempotency key the feed computes for `one_event`'s k1 (generation `[0x31; 16]`, `committed(.., 0x21, ..)`).
+    fn k1_key(c: &RequestContext) -> [u8; 32] {
+        crate::exec::jobs::idempotency_key(
+            &ns_of(c).1,
+            None,
+            Some(&[0x31; 16]),
+            0,
+            "object.committed",
+        )
+        .unwrap()
+    }
+
     fn one_event(mem: &Mem) {
         emitted(
             mem,
@@ -496,6 +509,7 @@ mod jobs {
             partition: P,
             order: 1,
             commit_id: Some([0x21; 16]),
+            idempotency: k1_key(&c),
         };
         let j = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), j)).unwrap();
@@ -567,6 +581,7 @@ mod jobs {
             partition: P,
             order: 1,
             commit_id: Some([0x21; 16]),
+            idempotency: k1_key(&c),
         };
         let jid = block_on(dead.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(dead.claim(&mem, &sc, bucket(), jid)).unwrap();
@@ -725,7 +740,8 @@ mod jobs {
             [vec![b"k1".to_vec(); 5], vec![b"k2".to_vec()]].concat(),
             "k1 five times, never a sixth; k2 once"
         );
-        NOW.fetch_add(LEASE_MS, Ordering::SeqCst);
+        // later passes before its revive time (slice 5 replays it a minute after it was dead-lettered) never call it
+        NOW.fetch_add(crate::exec::jobs::REVIVE_BASE_MS - 1, Ordering::SeqCst);
         f.committed(&c, bucket(), P);
         assert_eq!(block_on(f.run_once(&mem)), FeedRun::default());
         assert_eq!(keys(&s).len(), 6);
@@ -793,6 +809,7 @@ mod jobs {
             partition: P,
             order: 1,
             commit_id: Some([0x21; 16]),
+            idempotency: k1_key(&c),
         };
         let jid = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), jid)).unwrap();
@@ -864,6 +881,7 @@ mod jobs {
             partition: P,
             order: 1,
             commit_id: Some([0x21; 16]),
+            idempotency: k1_key(&c),
         };
         let refused = block_on(jobs.enqueue(&*mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&*mem, &sc, bucket(), refused)).unwrap();
@@ -899,5 +917,152 @@ mod jobs {
         assert_eq!(acked(&mem, &c), 2);
         assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
         assert_eq!(f.pending_job(ns_of(&c), P, 2), None);
+    }
+    /// Slice 5 (nv-stx5, one-sync crash replay): two outbox events with different event IDs and commit orders but the
+    /// same version (source generation) are one delivery. ALLOW: the first is delivered as its job. DENY: the second
+    /// resolves by its idempotency key to that job: no second job, and the observer is not called again.
+    #[test]
+    fn two_events_of_one_version_resolve_to_one_job_and_one_delivery() {
+        static NOW: AtomicU64 = AtomicU64::new(140_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        for order in [1, 2] {
+            emitted(
+                &mem,
+                P,
+                order,
+                EventClass::ObjectCommitted,
+                committed(b"k1", 0x21, 5).encode().unwrap(),
+            );
+        }
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (2, 0, 0));
+        assert_eq!(enqueued(&f).len(), 1, "one job for the version");
+        assert_eq!(keys(&s), vec![b"k1".to_vec()], "delivered once");
+        let j = job(&mem, &c, enqueued(&f)[0]);
+        assert_eq!(j.idempotency_key, k1_key(&c).to_vec());
+        assert_eq!(acked(&mem, &c), 2);
+    }
+
+    /// Slice 5 (slice 4's M4, the crash half): a process refused an event's job after the ack and stopped before its
+    /// cursor moved. DENY: a new process (nothing in memory) reads the event again, and its enqueue resolves by the
+    /// key to the refused job: no second job, and the refused event never reaches the observer. ALLOW: it is recorded
+    /// and the cursor moves past it.
+    #[test]
+    fn after_a_restart_a_refused_event_resolves_to_its_job_and_is_never_delivered() {
+        static NOW: AtomicU64 = AtomicU64::new(150_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        let dead = Jobs::with_holder(A, now);
+        let sc = scope(&c);
+        let input = crate::exec::jobs::JobInput {
+            hook: "object.committed",
+            partition: P,
+            order: 1,
+            commit_id: Some([0x21; 16]),
+            idempotency: k1_key(&c),
+        };
+        let jid = block_on(dead.enqueue(&mem, &sc, bucket(), input)).unwrap();
+        let l = block_on(dead.claim(&mem, &sc, bucket(), jid)).unwrap();
+        block_on(dead.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
+        block_on(dead.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED"))).unwrap();
+        let (b, sb) = feed();
+        let b = b.with_jobs(Jobs::with_holder(B, now));
+        b.committed(&c, bucket(), P);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (0, 0, 1));
+        assert!(
+            enqueued(&b).is_empty(),
+            "the key resolves to the refused job"
+        );
+        assert!(keys(&sb).is_empty(), "the refused event is never delivered");
+        assert_eq!(acked(&mem, &c), 1);
+        // DENY: a refusal is never replayed automatically, however long it waits
+        NOW.fetch_add(48 * 3_600_000, Ordering::SeqCst);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!(run.revived, 0);
+        b.committed(&c, bucket(), P);
+        assert_eq!(block_on(b.run_once(&mem)).revived, 0);
+        assert!(keys(&sb).is_empty());
+        assert_eq!(job(&mem, &c, jid).job_state(), Some(JobState::DeadLetter));
+    }
+
+    /// Slice 5 (XO, slice 4's M1): an event dead-lettered while its provider was down is replayed once the provider is
+    /// back. DENY: nothing is replayed before its revive time (a minute after it was dead-lettered). ALLOW: then its
+    /// partition's cursor moves back to it and its job is queued again; the next pass delivers it once, and the event
+    /// after it, already delivered, resolves by its key and is not delivered again.
+    #[test]
+    fn a_dead_lettered_event_is_replayed_after_its_revive_time_and_delivered_once() {
+        static NOW: AtomicU64 = AtomicU64::new(160_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers.lock().unwrap().extend([RETRY; 5]);
+        f.committed(&c, bucket(), P);
+        for _ in 1..=4u32 {
+            assert_eq!(block_on(f.run_once(&mem)).retried, 1);
+            let j = job(&mem, &c, enqueued(&f)[0]);
+            NOW.store(j.next_due_ms, Ordering::SeqCst);
+        }
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.recorded), (1, 1));
+        let k1 = enqueued(&f)[0];
+        let dead_at = job(&mem, &c, k1).next_due_ms;
+        assert_eq!(job(&mem, &c, k1).job_state(), Some(JobState::DeadLetter));
+        // DENY: not yet
+        NOW.store(
+            dead_at + crate::exec::jobs::REVIVE_BASE_MS - 1,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.revived, 0);
+        assert_eq!(job(&mem, &c, k1).job_state(), Some(JobState::DeadLetter));
+        // ALLOW: due: replayed, then delivered on the next pass
+        NOW.store(
+            dead_at + crate::exec::jobs::REVIVE_BASE_MS,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.revived, 1);
+        assert_eq!(
+            acked(&mem, &c),
+            0,
+            "the cursor moved back to the replayed event"
+        );
+        let j = job(&mem, &c, k1);
+        assert_eq!(
+            (j.job_state(), j.attempts, j.replays),
+            (Some(JobState::Queued), 0, 1)
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (2, 0, 0));
+        assert_eq!(
+            keys(&s),
+            [
+                vec![b"k1".to_vec(); 5],
+                vec![b"k2".to_vec(), b"k1".to_vec()]
+            ]
+            .concat(),
+            "k1 once more, k2 not again"
+        );
+        assert_eq!(enqueued(&f).len(), 2, "no new job for either event");
+        let j = job(&mem, &c, k1);
+        assert_eq!(
+            (j.job_state(), j.attempts, j.replays),
+            (Some(JobState::Succeeded), 1, 1)
+        );
+        assert_eq!(acked(&mem, &c), 2);
     }
 }

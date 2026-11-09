@@ -32,7 +32,7 @@
 //! skipped and logged. Residuals, as the sealer's: a namespace is drained again only after a PUT notes it in this
 //! process (the first note of a namespace queues all its partitions, the resume after a restart); the cursor commit's
 //! PublicationMarker names the noting PUT's bucket, the key [`MARKER_KEY`] and a fresh generation.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,8 @@ const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
 const MARKER_KEY: &[u8] = b"object-committed-feed";
 /// The most events whose job this process remembers until it succeeds (one page per partition in flight is far less).
 const PENDING_CAP: usize = 4_096;
+/// (Slice 5) The most dead-letter jobs one look replays.
+const REVIVE_CAP: usize = 64;
 /// The hook a delivery job delivers.
 const HOOK: &str = "object.committed";
 
@@ -86,6 +88,8 @@ pub(crate) struct CommittedEvent {
     pub(crate) content_type: Vec<u8>,
     /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
     pub(crate) user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    /// (Slice 5) The version's InternalGenerationId: the source of the job's idempotency key.
+    pub(crate) generation: [u8; 16],
 }
 
 /// What one delivery came to.
@@ -122,6 +126,8 @@ struct Space {
     dirty: BTreeSet<u16>,
     /// (WP-D2-04 task 2, slice 2) Whether this process has loaded the namespace's unfinished jobs into `pending`.
     resumed: bool,
+    /// (Slice 5) When to look for dead-letter jobs to replay (Unix ms); `None` when none is known.
+    revive_at: Option<u64>,
 }
 
 /// What one [`CommittedFeed::run_once`] did.
@@ -130,6 +136,8 @@ pub(crate) struct FeedRun {
     pub(crate) delivered: usize,
     pub(crate) retried: usize,
     pub(crate) failed: usize,
+    /// (Slice 5) Dead-letter jobs replayed (their partition's cursor moved back to them).
+    pub(crate) revived: usize,
     /// (Slice 4) Events whose job ended with a recorded outcome other than success (dead-letter, cancelled): consumed
     /// and accounted for by the job, not delivered.
     pub(crate) recorded: usize,
@@ -253,11 +261,18 @@ impl CommittedFeed {
         let job = match known {
             Some(j) => j,
             None => {
+                // slice 5: the §3.18.3 key of this version's delivery; never the event's ID or order
+                let Some(idempotency) =
+                    super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
+                else {
+                    return Settled::Retry;
+                };
                 let input = JobInput {
                     hook: HOOK,
                     partition,
                     order,
                     commit_id: Some(ev.operation_id.to_be_bytes()),
+                    idempotency,
                 };
                 match jobs.enqueue(md, scope, bucket, input).await {
                     Ok(j) => {
@@ -349,6 +364,8 @@ impl CommittedFeed {
                     bucket,
                     dirty: (0..PARTITIONS).collect(),
                     resumed: false,
+                    // a dead-letter a previous process left is looked for on the first pass
+                    revive_at: Some(0),
                 },
             );
         } else {
@@ -377,25 +394,29 @@ impl CommittedFeed {
     /// Drains every queued partition once (page after page while a partition has more), and re-queues one that
     /// stopped at an undelivered event or failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
-        let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>, bool)> = match self.spaces.lock()
-        {
+        let now = self.jobs.as_ref().map_or(0, Jobs::clock);
+        let revive_due = |s: &Space| self.jobs.is_some() && s.revive_at.is_some_and(|t| now >= t);
+        type Work = (NsKey, RequestContext, BucketId, Vec<u16>, bool, bool);
+        let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
                 .iter_mut()
-                .filter(|(_, s)| !s.dirty.is_empty())
+                .filter(|(_, s)| !s.dirty.is_empty() || revive_due(s))
                 .map(|(ns, s)| {
+                    let revive = revive_due(s);
                     (
                         *ns,
                         s.ctx.clone(),
                         s.bucket,
                         std::mem::take(&mut s.dirty).into_iter().collect(),
                         s.resumed,
+                        revive,
                     )
                 })
                 .collect(),
             Err(_) => return FeedRun::default(),
         };
         let mut run = FeedRun::default();
-        for (ns, ctx, bucket, partitions, resumed) in work {
+        for (ns, ctx, bucket, partitions, resumed, revive) in work {
             // slice 2: before this process first drains a namespace, the jobs a restart left unfinished are taken up
             // again, so their events are delivered as those jobs, never enqueued a second time
             if !resumed && !self.resume(md, ns, &ctx).await {
@@ -428,8 +449,142 @@ impl CommittedFeed {
                     }
                 }
             }
+            if revive {
+                self.revive(md, ns, &ctx, bucket, &mut run).await;
+            }
         }
         run
+    }
+
+    /// (Slice 5) The automatic dead-letter replay (XO, M1 of slice 4): the namespace's replayable dead-letter jobs
+    /// (spent attempts on an availability failure, never a refusal) whose [`super::jobs::revive_due_ms`] passed are
+    /// queued again, after each one's partition cursor is moved back to just before its event. The partition is then
+    /// drained again from there: the replayed job delivers on the normal claim path (backoff, attempts, dead-letter),
+    /// and every event between that already settled resolves by its idempotency key to its ended job, so the observer
+    /// never sees it twice. The cursor moves back first: if the process stops between the two writes, the events are
+    /// read again and settle as recorded, and the next look replays them. Until a look finds none, the namespace is
+    /// looked at again at the earliest due time, or [`super::jobs::REVIVE_BASE_MS`] after a failed look.
+    async fn revive<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ns: NsKey,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        run: &mut FeedRun,
+    ) {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return;
+        };
+        let now = jobs.clock();
+        let retry_at = now.saturating_add(super::jobs::REVIVE_BASE_MS);
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        let found = match jobs.replayable(md, &scope, REVIVE_CAP).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "object.committed feed: dead-letters not read; retried later");
+                self.set_revive(ns, Some(retry_at));
+                return;
+            }
+        };
+        let (due, later): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .filter(|(_, j)| j.hook == HOOK)
+            .partition(|(_, j)| super::jobs::revive_due_ms(j) <= now);
+        let next = later
+            .iter()
+            .map(|(_, j)| super::jobs::revive_due_ms(j))
+            .min();
+        if due.is_empty() {
+            self.set_revive(ns, next);
+            return;
+        }
+        // each partition's cursor goes back to just before its earliest replayed event, before any job is queued
+        let mut back: BTreeMap<u16, u64> = BTreeMap::new();
+        for (_, j) in &due {
+            let Ok(p) = u16::try_from(j.input_partition) else {
+                continue;
+            };
+            let to = j.input_order.saturating_sub(1);
+            back.entry(p)
+                .and_modify(|o| *o = (*o).min(to))
+                .or_insert(to);
+        }
+        for (&p, &to) in &back {
+            if let Err(e) = self.rewind(md, &scope, bucket, p, to).await {
+                tracing::warn!(partition = p, code = %e.code(), "object.committed feed: no dead-letter replayed");
+                self.set_revive(ns, Some(retry_at));
+                return;
+            }
+        }
+        let mut revived = 0usize;
+        for (job, j) in &due {
+            if u16::try_from(j.input_partition).is_ok_and(|p| back.contains_key(&p))
+                && jobs.replay(md, &scope, bucket, *job).await.is_ok()
+            {
+                revived = revived.saturating_add(1);
+            }
+        }
+        for &p in back.keys() {
+            self.requeue(ns, p);
+        }
+        run.revived = run.revived.saturating_add(revived);
+        tracing::info!(
+            jobs = revived,
+            "object.committed feed: dead-letter jobs replayed"
+        );
+        // look again: more may be beyond the cap, and a replayed job may dead-letter again
+        self.set_revive(ns, Some(next.map_or(retry_at, |n| n.min(retry_at))));
+    }
+
+    fn set_revive(&self, ns: NsKey, at: Option<u64>) {
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            s.revive_at = at;
+        }
+    }
+
+    /// (Slice 5) A job of `ns` ended dead-letter or cancelled: look for replayable dead-letters once the first could be
+    /// due.
+    fn note_recorded(&self, ns: NsKey) {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return;
+        };
+        let at = jobs.clock().saturating_add(super::jobs::REVIVE_BASE_MS);
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            s.revive_at = Some(s.revive_at.map_or(at, |t| t.min(at)));
+        }
+    }
+
+    /// (Slice 5) Moves `partition`'s cursor back to `to` when it is past it (a cursor at or before `to` stays).
+    async fn rewind<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        partition: u16,
+        to: u64,
+    ) -> Result<(), NvStxError> {
+        let ck = OutboxConsumerKey {
+            consumer_id: CONSUMER.into(),
+            partition,
+        };
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let acked = t
+            .get::<OutboxConsumer>(&ck)
+            .await
+            .map(|c| c.map_or(0, |c| c.record.acked_order));
+        let _ = t.rollback().await;
+        let acked = acked?;
+        if acked > to {
+            self.advance(md, scope, bucket, &ck, acked, to).await?;
+        }
+        Ok(())
     }
 
     /// Loads `ns`'s unfinished jobs into `pending` by their event's partition and commit order (the first one found
@@ -524,7 +679,10 @@ impl CommittedFeed {
                     .await
                 {
                     Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
-                    Settled::Recorded => run.recorded = run.recorded.saturating_add(1),
+                    Settled::Recorded => {
+                        run.recorded = run.recorded.saturating_add(1);
+                        self.note_recorded(ns);
+                    }
                     Settled::Retry => {
                         stopped = true;
                         break;
@@ -697,6 +855,7 @@ async fn read_page<T: GuardedTxn + Send>(
                 size: c.length,
                 content_type,
                 user_metadata,
+                generation: *c.generation.as_bytes(),
             }),
         ));
     }
