@@ -49,6 +49,11 @@ pub enum Op {
     PutObjectTagging,
     /// (S4.6 tagging slice 2) `DELETE /{bucket}/{key}?tagging`: remove the current version's tag set.
     DeleteObjectTagging,
+    /// (S4.6 Object Lock slice 1) `PUT /{bucket}/{key}?legal-hold[&versionId=]`: set the named or current version's
+    /// legal hold from the `LegalHold` document in the body (`S3OperationId::PutObjectLegalHold`, 44).
+    PutObjectLegalHold,
+    /// (S4.6 Object Lock slice 1) `GET /{bucket}/{key}?legal-hold[&versionId=]`: that version's legal hold (45).
+    GetObjectLegalHold,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
@@ -393,7 +398,13 @@ mod tests {
             ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
             ("PUT", "/b/k", Some("tagging"), false, Op::PutObjectTagging),
             // S4.6 Object Lock slice 1: `legal-hold`, alone or with one `versionId`
-            ("PUT", "/b/k", Some("legal-hold"), false, Op::PutObjectLegalHold),
+            (
+                "PUT",
+                "/b/k",
+                Some("legal-hold"),
+                false,
+                Op::PutObjectLegalHold,
+            ),
             (
                 "PUT",
                 "/b/k",
@@ -401,7 +412,13 @@ mod tests {
                 false,
                 Op::PutObjectLegalHold,
             ),
-            ("GET", "/b/k", Some("legal-hold="), false, Op::GetObjectLegalHold),
+            (
+                "GET",
+                "/b/k",
+                Some("legal-hold="),
+                false,
+                Op::GetObjectLegalHold,
+            ),
             (
                 "GET",
                 "/b/k",
@@ -744,11 +761,16 @@ mod tests {
             ("PUT", "/b/k", Some("tagging"), true), // a copy source on PutObjectTagging
             ("PUT", "/b", Some("tagging"), false), // PutBucketTagging
             ("PUT", "/b/k", Some("legal-hold=x"), false), // PutObjectLegalHold takes no value
-            ("PUT", "/b/k", Some("legal-hold"), true),   // nor a copy source
-            ("GET", "/b", Some("legal-hold"), false),    // nor a bucket
+            ("PUT", "/b/k", Some("legal-hold"), true), // nor a copy source
+            ("GET", "/b", Some("legal-hold"), false), // nor a bucket
             ("GET", "/b/k", Some("legal-hold&acl"), false), // nor another parameter
             ("GET", "/b/k", Some("legal-hold&legal-hold"), false), // nor the flag twice
-            ("PUT", "/b/k", Some("legal-hold&versionId=a&versionId=b"), false), // nor two versions
+            (
+                "PUT",
+                "/b/k",
+                Some("legal-hold&versionId=a&versionId=b"),
+                false,
+            ), // nor two versions
             ("DELETE", "/b/k", Some("tagging&versionId=1abc"), false), // a version's DeleteObjectTagging
             ("DELETE", "/b/k", Some("tagging=x"), false), // DeleteObjectTagging takes no value
             ("GET", "/b/k", Some("versionId=null&acl"), false), // a version and anything else

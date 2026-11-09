@@ -322,9 +322,15 @@ impl OwnerOnlyEvaluator {
         "nvstx:WriterLockAcquire",
         "nvstx:WriterLockHeartbeat",
         "nvstx:WriterLockRelease",
+        // S4.6 Object Lock slice 1 (the SEAM-14 owner's OK of 10 November 2026, condition 4): the owner places and
+        // reads a version's legal hold; a tagging grant never authorizes one (its own action), and the provider decides
+        // the state (storage answers 501 with none installed)
+        "s3:PutObjectLegalHold",
+        "s3:GetObjectLegalHold",
     ];
 
-    /// The Object Lock actions. They are on neither owner list. Object Lock is the versioning/lock provider's
+    /// The Object Lock actions not yet served (S4.6 Object Lock slice 1 moved the legal-hold pair to
+    /// [`Self::OWNER_OBJECT_ACTIONS`]). They are on neither owner list. Object Lock is the versioning/lock provider's
     /// (operator answer 13:3x, 3 November 2026), so with no such provider the request pipeline answers 501
     /// `ERR_FEATURE_NOT_INSTALLED` before authorization, and this evaluator denies them if asked (§3.11.1 rule 2).
     pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] = &[
@@ -332,8 +338,6 @@ impl OwnerOnlyEvaluator {
         "s3:GetBucketObjectLockConfiguration",
         "s3:PutObjectRetention",
         "s3:GetObjectRetention",
-        "s3:PutObjectLegalHold",
-        "s3:GetObjectLegalHold",
     ];
 
     /// The guard pairs this evaluator consumes for `req`, taken from `snap.guards` (SEAM-14 §3.12):

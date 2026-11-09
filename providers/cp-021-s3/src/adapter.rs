@@ -371,6 +371,8 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::WriterLockAcquire => S3OperationId::WriterLockAcquire,
         Op::WriterLockHeartbeat => S3OperationId::WriterLockHeartbeat,
         Op::WriterLockRelease => S3OperationId::WriterLockRelease,
+        Op::PutObjectLegalHold => S3OperationId::PutObjectLegalHold,
+        Op::GetObjectLegalHold => S3OperationId::GetObjectLegalHold,
     }
 }
 

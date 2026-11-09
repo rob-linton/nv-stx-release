@@ -1389,8 +1389,8 @@ async fn attempt<T: GuardedTxn + Send>(
     } else {
         None
     };
-    // SEAM-05 INV-IO-33 (S4.6 Object Lock slice 1, SEAM-03 R5 condition 3): a Suspended publication displaces the key's
-    // null version, which passes the destructive gate in this transaction first (a held one refuses the PUT). An
+    // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, SEAM-03 R5 condition 3) a Suspended publication displaces the
+    // key's null version, which passes the destructive gate in this transaction first (a held one refuses the PUT). An
     // unversioned overwrite (`Previous`) is not gated: a hold is admitted only in an Enabled bucket, which never
     // returns to unversioned, and CP-017's recheck is the backstop
     if let (Some(prior), Supersede::NullOnly) = (superseded, disposition.supersede) {

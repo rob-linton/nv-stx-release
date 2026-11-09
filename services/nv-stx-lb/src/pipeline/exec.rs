@@ -1675,7 +1675,32 @@ impl ExecClient {
             .await?
         {
             px::outcome::Kind::Committed(_) => Ok(()),
-            _ => Err(internal("a tag write Completed outside its shape")),
+            // a write's answer is Committed only; a LegalHoldDone never stands in for it
+            _ => Err(internal("a metadata write Completed outside its shape")),
+        }
+    }
+
+    /// (S4.6 Object Lock slice 1) One GetObjectLegalHold of `target.generation`: reserve (read), then a unary
+    /// `Dispatch` whose only answer is `LegalHoldDone` naming that generation; `true` for a hold ON.
+    pub(crate) async fn legal_hold_read(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<bool, ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::LegalHold(done) => Ok(done.status == px::LEGAL_HOLD_ON),
+            _ => Err(internal("a legal-hold read Completed outside its shape")),
         }
     }
 
@@ -1781,7 +1806,14 @@ impl ExecClient {
         let h = &held.header;
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
-        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
+        // S4.6 Object Lock slice 1: a GetObjectLegalHold is a read, paid from a Read grant (storage refuses a Write one)
+        let class = match &target {
+            px::target_identity::Kind::Metadata(m) if m.op == px::METADATA_OP_GET_LEGAL_HOLD => {
+                OP_CLASS_READ
+            }
+            _ => OP_CLASS_WRITE,
+        };
+        let grant = self.reserve(h, &mut op, class, 0).await?;
         let mut stream = Owned(
             self.dispatch(h, parts, target, grant, false, 0).await?,
             None,
