@@ -382,6 +382,8 @@ pub struct CatalogPoolRow {
 /// The stand-ins one document states, every row checked at load (see the module note). Built only by
 /// [`Catalog::from_signed`] / [`Catalog::load_signed`] (product) or by the bed source.
 pub struct Catalog {
+    /// The signed generation (product door); `None` for the bed's unsigned file.
+    generation: Option<u64>,
     trust_domain: String,
     cluster: ClusterId,
     endpoints: Vec<(EndpointId, EndpointGeneration, NamespaceScope)>,
@@ -669,29 +671,38 @@ impl Catalog {
     /// [`SourceError`]: `File` for an unreadable or oversized file, then as [`from_signed`](Self::from_signed).
     pub fn load_signed(
         path: &Path,
-        root_spki_sha256: &[u8; 32],
         bundle: &VerifiedTrustBundle,
+        floor: u64,
     ) -> Result<Self, SourceError> {
-        Self::from_signed(&read_bounded(path)?, root_spki_sha256, bundle)
+        Self::from_signed(&read_bounded(path)?, bundle, floor)
     }
 
     /// The catalog in `signed`, a v1 metadata catalog the cluster identity root signed, for a node whose trust bundle
-    /// `bundle` verified under `root_spki_sha256`.
+    /// `bundle` verified under its root pin, at a catalog generation not below `floor` (the highest generation the node
+    /// has accepted, at least 1; the caller keeps it durable).
     ///
     /// # Errors
-    /// [`SourceError::Identity`]: `ID_CERT_CHAIN_INVALID` when `signed` is not a catalog signed by the pinned root
-    /// (unsigned, bad signature, tampered byte, another root, another content type); `ID_TRUST_DOMAIN_MISMATCH` when
-    /// its `trust_domain` is not the bundle's. [`SourceError::Field`] for a `cluster` other than the bundle's, for any
-    /// ring row, and for every document rule; [`SourceError::Shape`] for the schema. Never a value.
+    /// [`SourceError::Identity`]: `ID_CERT_CHAIN_INVALID` when `signed` is not a catalog signed by the bundle's pinned
+    /// root (unsigned, bad signature, tampered byte, another root, another content type, a malformed payload);
+    /// `ID_FLOOR_ROLLBACK` for a generation below `floor` (a `floor` of 0 too: it is never a default);
+    /// `ID_TRUST_DOMAIN_MISMATCH` when its `trust_domain` is not the bundle's. [`SourceError::Field`] for a `cluster`
+    /// other than the bundle's, for any ring row, and for every document rule; [`SourceError::Shape`] for the schema.
+    /// Never a value.
     pub fn from_signed(
         signed: &[u8],
-        root_spki_sha256: &[u8; 32],
         bundle: &VerifiedTrustBundle,
+        floor: u64,
     ) -> Result<Self, SourceError> {
-        // SEAM-13 INV-ID-57: the catalog counts only under the pinned cluster root, with the catalog's own content type
-        let doc = verify_catalog(signed, root_spki_sha256)
+        // SEAM-13 INV-ID-57: the catalog counts only under the root pin its own bundle verified under, with the
+        // catalog's own content type; the caller cannot pair another pin
+        let verified = verify_catalog(signed, bundle.root_pin())
             .map_err(|e| SourceError::Identity(e.id_code()))?;
-        let (catalog, rings) = Self::parse(&doc, |td| {
+        // SEAM-13 INV-ID-12: an older catalog signed by the same root never replays; a floor of 0 is refused, never read
+        // as "no floor"
+        if floor == 0 || verified.generation < floor {
+            return Err(SourceError::Identity(IdCode::FloorRollback));
+        }
+        let (mut catalog, rings) = Self::parse(&verified.document, |td| {
             // SEAM-13 INV-ID-17: a catalog of another trust domain never loads, whoever signed it
             if td == bundle.trust_domain() {
                 Ok(())
@@ -709,7 +720,13 @@ impl Catalog {
                 "ring members are not read from a signed catalog (SEAM-13 §3.19 delivery)",
             ));
         }
+        catalog.generation = Some(verified.generation);
         Ok(catalog)
+    }
+
+    /// The signed catalog generation (the value a caller raises its floor to), or `None` for the bed's unsigned file.
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
     }
 
     /// Parses `bytes` as a v1 document: the schema, then `domain` on its `trust_domain` (the caller's gate), then every
@@ -844,6 +861,7 @@ impl Catalog {
         };
         Ok((
             Self {
+                generation: None,
                 trust_domain: file.trust_domain,
                 cluster,
                 endpoints,
@@ -989,6 +1007,80 @@ impl HolderDirectory for Catalog {
             .iter()
             .find(|(n, _)| n == node)
             .map(|(_, i)| *i)
+    }
+}
+
+/// A product build's stand-in source (S1.23 P6; lane nv-stx8's OD-MD-36 conditions): either no catalog, which is
+/// exactly [`NoStandIns`](crate::lb_adapter::NoStandIns) (every port answers "not held", so the adapter refuses before
+/// any read), or one catalog that [`Catalog::from_signed`] accepted. There is no third source and no fallback: a
+/// catalog that fails to load is `None` too (logged by the caller), never a partly served catalog or another source.
+#[derive(Clone, Debug, Default)]
+pub enum ProductStandIns {
+    /// No `[metadata] catalog`: the product path of SEAM-03 OD-MD-36 C1.
+    #[default]
+    None,
+    /// A root-signed catalog at a generation not below its floor.
+    Catalog(std::sync::Arc<Catalog>),
+}
+
+impl ProductStandIns {
+    fn catalog(&self) -> Option<&Catalog> {
+        match self {
+            Self::None => None,
+            Self::Catalog(c) => Some(c),
+        }
+    }
+}
+
+impl EndpointDirectory for ProductStandIns {
+    fn namespace_of(&self, e: &EndpointId, g: EndpointGeneration) -> Option<NamespaceScope> {
+        self.catalog()?.namespace_of(e, g)
+    }
+}
+
+impl ServiceAssignments for ProductStandIns {
+    fn is_assigned(&self, peer: &ServiceInstanceRef, scope: &NamespaceScope) -> bool {
+        self.catalog().is_some_and(|c| c.is_assigned(peer, scope))
+    }
+}
+
+// SEAM-03 INV-MD-61 OD-MD-36: (S1.23 P6) sealed here; `None` serves exactly what `NoStandIns` serves
+impl crate::lb_adapter::seal::Sealed for ProductStandIns {}
+
+impl GuardStandIns for ProductStandIns {
+    fn principal_mirror(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<NonZeroU64> {
+        self.catalog()?.principal_mirror(scope, principal)
+    }
+    fn principal_facts(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<FencedFacts> {
+        self.catalog()?.principal_facts(scope, principal)
+    }
+    fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
+        self.catalog()?.tenant_mirror(scope)
+    }
+    fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId> {
+        self.catalog()?.namespace_owner(scope)
+    }
+    fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        self.catalog()?.namespace_authority(scope)
+    }
+    fn endpoints_of(&self, scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        self.catalog()
+            .map(|c| c.endpoints_of(scope))
+            .unwrap_or_default()
+    }
+}
+
+impl HolderDirectory for ProductStandIns {
+    fn instance_of(&self, node: &NodeId) -> Option<InstanceRef> {
+        self.catalog()?.instance_of(node)
     }
 }
 

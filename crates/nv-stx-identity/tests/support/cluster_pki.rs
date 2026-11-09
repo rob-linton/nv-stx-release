@@ -233,12 +233,16 @@ impl Ca {
         })
     }
 
-    /// `document` signed by this root as a v1 metadata catalog (S1.23 P6; `trust::sign_catalog`).
-    pub(crate) fn sign_catalog(&self, document: &[u8]) -> Result<Vec<u8>, TrustBundleError> {
+    /// `document` signed by this root as a v1 metadata catalog at `generation` (S1.23 P6; `trust::sign_catalog`).
+    pub(crate) fn sign_catalog(
+        &self,
+        generation: u64,
+        document: &[u8],
+    ) -> Result<Vec<u8>, TrustBundleError> {
         let pkcs8 = self.pkcs8();
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &pkcs8)
             .map_err(|_| TrustBundleError::Malformed("root key is not P-384"))?;
-        sign_catalog(document, &self.der, |tbs| {
+        sign_catalog(generation, document, &self.der, |tbs| {
             pair.sign(&SystemRandom::new(), tbs)
                 .ok()
                 .map(|s| s.as_ref().to_vec())

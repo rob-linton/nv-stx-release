@@ -33,8 +33,8 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn sign_catalog(&self, document: &[u8]) -> Vec<u8> {
-        sign_catalog(document, &self.root_der, |tbs| {
+    fn sign_catalog(&self, generation: u64, document: &[u8]) -> Vec<u8> {
+        sign_catalog(generation, document, &self.root_der, |tbs| {
             self.root_key
                 .sign(&SystemRandom::new(), tbs)
                 .ok()
@@ -163,12 +163,15 @@ fn bytes(v: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap()
 }
 
+/// The generation every test catalog is signed at, and the floor the tests load under unless they test the floor.
+const GENERATION: u64 = 5;
+
 fn signed(c: &Cluster, v: &serde_json::Value) -> Vec<u8> {
-    c.sign_catalog(&bytes(v))
+    c.sign_catalog(GENERATION, &bytes(v))
 }
 
 fn refused(c: &Cluster, signed: &[u8]) -> SourceError {
-    Catalog::from_signed(signed, &c.pin, &c.bundle).unwrap_err()
+    Catalog::from_signed(signed, &c.bundle, GENERATION).unwrap_err()
 }
 
 /// ALLOW: the root-signed catalog of the bundle's domain and cluster loads (from bytes and from a file), and CP-019's
@@ -176,7 +179,9 @@ fn refused(c: &Cluster, signed: &[u8]) -> SourceError {
 #[test]
 fn allow_the_signed_catalog_loads_and_resolves_an_endpoint_row() {
     let c = cluster("prod");
-    let cat = Catalog::from_signed(&signed(&c, &doc("prod", CLUSTER)), &c.pin, &c.bundle).unwrap();
+    let cat =
+        Catalog::from_signed(&signed(&c, &doc("prod", CLUSTER)), &c.bundle, GENERATION).unwrap();
+    assert_eq!(cat.generation(), Some(GENERATION));
     let g7 = EndpointGeneration::new(7).unwrap();
     assert_eq!(cat.namespace_of(&endpoint(), g7), Some(scope()));
     // PRESERVE pair: another generation of the same endpoint resolves to nothing
@@ -195,7 +200,7 @@ fn allow_the_signed_catalog_loads_and_resolves_an_endpoint_row() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("catalog.cbor");
     std::fs::write(&path, signed(&c, &doc("prod", CLUSTER))).unwrap();
-    let from_file = Catalog::load_signed(&path, &c.pin, &c.bundle).unwrap();
+    let from_file = Catalog::load_signed(&path, &c.bundle, GENERATION).unwrap();
     assert_eq!(from_file.namespace_of(&endpoint(), g7), Some(scope()));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -220,7 +225,7 @@ fn deny_a_tampered_byte() {
         let mut t = good.clone();
         t[i] ^= 0x01;
         assert!(
-            Catalog::from_signed(&t, &c.pin, &c.bundle).is_err(),
+            Catalog::from_signed(&t, &c.bundle, GENERATION).is_err(),
             "byte {i}"
         );
     }
@@ -295,4 +300,74 @@ fn deny_ring_rows_in_a_signed_catalog() {
             ..
         }
     ));
+}
+
+/// (slice 2, nv-stx's M2 and nv-stx8's condition 2) DENY: a catalog signed by the same root at a generation below the
+/// floor is a rollback, and a floor of 0 is refused, never read as "no floor". ALLOW: the generation equal to the floor
+/// (a restart reloading the accepted catalog) and above it.
+#[test]
+fn deny_an_older_generation_below_the_floor() {
+    let c = cluster("prod");
+    let v = bytes(&doc("prod", CLUSTER));
+    let at = |g| c.sign_catalog(g, &v);
+    assert_eq!(
+        Catalog::from_signed(&at(4), &c.bundle, 5).unwrap_err(),
+        SourceError::Identity(IdCode::FloorRollback)
+    );
+    assert_eq!(
+        Catalog::from_signed(&at(4), &c.bundle, 0).unwrap_err(),
+        SourceError::Identity(IdCode::FloorRollback)
+    );
+    assert_eq!(
+        Catalog::from_signed(&at(5), &c.bundle, 5)
+            .unwrap()
+            .generation(),
+        Some(5)
+    );
+    assert_eq!(
+        Catalog::from_signed(&at(9), &c.bundle, 5)
+            .unwrap()
+            .generation(),
+        Some(9)
+    );
+}
+
+/// (slice 2, nv-stx's M1) The pin is the bundle's own: a catalog signed by another root never loads under this
+/// bundle, while the same document signed by this bundle's root does.
+#[test]
+fn the_pin_is_the_bundles_own() {
+    let c = cluster("prod");
+    let other = cluster("prod");
+    let v = bytes(&doc("prod", CLUSTER));
+    assert_eq!(c.bundle.root_pin(), &c.pin);
+    assert_eq!(
+        Catalog::from_signed(&other.sign_catalog(GENERATION, &v), &c.bundle, GENERATION)
+            .unwrap_err(),
+        SourceError::Identity(IdCode::CertChainInvalid)
+    );
+    assert!(
+        Catalog::from_signed(
+            &other.sign_catalog(GENERATION, &v),
+            &other.bundle,
+            GENERATION
+        )
+        .is_ok()
+    );
+}
+
+/// (nv-stx8's condition 1) `ProductStandIns::None` holds nothing on any port, as `NoStandIns`; a loaded catalog answers.
+#[test]
+fn product_stand_ins_none_holds_nothing_and_a_catalog_answers() {
+    let c = cluster("prod");
+    let g7 = EndpointGeneration::new(7).unwrap();
+    let none = ProductStandIns::None;
+    assert_eq!(none.namespace_of(&endpoint(), g7), None);
+    assert!(none.namespace_authority(&scope()).is_none());
+    assert!(none.tenant_mirror(&scope()).is_none());
+    assert!(none.endpoints_of(&scope()).is_empty());
+    let cat =
+        Catalog::from_signed(&signed(&c, &doc("prod", CLUSTER)), &c.bundle, GENERATION).unwrap();
+    let some = ProductStandIns::Catalog(std::sync::Arc::new(cat));
+    assert_eq!(some.namespace_of(&endpoint(), g7), Some(scope()));
+    assert!(some.namespace_authority(&scope()).is_some());
 }

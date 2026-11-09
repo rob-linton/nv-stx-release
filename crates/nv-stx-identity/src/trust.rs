@@ -163,6 +163,9 @@ pub struct VerifiedTrustBundle {
     member_spki: Vec<[u8; 32]>,
     /// Each member's ES256 public key (uncompressed P-256 point), in member order.
     member_points: Vec<Vec<u8>>,
+    /// (S1.23 P6) The root pin the bundle verified under, so a document signed by the root (a catalog) is checked
+    /// under this same pin and never under one the caller pairs separately.
+    root_pin: [u8; 32],
 }
 
 /// Why a bundle was refused or could not be built.
@@ -352,6 +355,7 @@ pub fn verify_trust_bundle(
         content,
         member_spki,
         member_points,
+        root_pin: *root_spki_sha256,
     })
 }
 
@@ -359,45 +363,72 @@ pub fn verify_trust_bundle(
 /// OD-MD-29 stand-ins from. Its own type, so a bundle is never read as a catalog nor a catalog as a bundle.
 pub const CATALOG_CONTENT_TYPE: &str = "application/nvstx-metadata-catalog+cbor;v=1";
 
-/// Signs `document` (the catalog's bytes, opaque here) as a v1 metadata catalog under the cluster identity root, as
-/// [`sign_trust_bundle`] does for a bundle, and verifies the output under the root's own pin before returning it.
+/// A catalog that verified under the bundle's root (see [`verify_catalog`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedCatalog {
+    /// The signed catalog generation, at least 1. The reader refuses one below its floor (rollback).
+    pub generation: u64,
+    /// The signed document, opaque here.
+    pub document: Vec<u8>,
+}
+
+/// Signs `document` (the catalog's bytes, opaque here) at catalog `generation` (at least 1) as a v1 metadata catalog
+/// under the cluster identity root, as [`sign_trust_bundle`] does for a bundle, and verifies the output under the
+/// root's own pin before returning it. The payload is the map `{1: generation, 2: document}`.
 ///
 /// # Errors
-/// [`TrustBundleError`]: the signer fails, or the self-check refuses.
+/// [`TrustBundleError`]: generation 0, the signer fails, or the self-check refuses.
 pub fn sign_catalog(
+    generation: u64,
     document: &[u8],
     root_cert_der: &[u8],
     sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<Vec<u8>, TrustBundleError> {
+    if generation == 0 {
+        return Err(TrustBundleError::Malformed("catalog generation is 0"));
+    }
     let header = Sign1Header {
         alg: CoseAlg::Es384,
         content_type: Some(CATALOG_CONTENT_TYPE.to_owned()),
         x5chain: vec![root_cert_der.to_vec()],
     };
-    let out =
-        sign1(&header, &bytes(document), EXTERNAL_AAD, sign).map_err(TrustBundleError::Cose)?;
+    let payload = DValue::Map(vec![
+        (uint(1), uint(generation)),
+        (uint(2), bytes(document)),
+    ]);
+    let out = sign1(&header, &payload, EXTERNAL_AAD, sign).map_err(TrustBundleError::Cose)?;
     let pin = cert_spki_sha256(root_cert_der).ok_or(TrustBundleError::NotPinned)?;
     verify_catalog(&out, &pin)?;
     Ok(out)
 }
 
-/// Verifies `signed` as a v1 metadata catalog signed by the root whose SPKI digest is `root_spki_sha256` (the same pin
-/// the node's trust bundle verifies under) and returns the signed document's bytes. Only the signature and the root
-/// are checked here; the document's own rules, and that its trust domain and cluster are the bundle's, are the
-/// reader's (CP-019's `catalog`).
+/// Verifies `signed` as a v1 metadata catalog signed by the root whose SPKI digest is `root_spki_sha256` and returns
+/// its generation and document. A reader passes the pin its trust bundle verified under
+/// ([`VerifiedTrustBundle::root_pin`]), never a second one. Only the signature, the root and the payload shape are
+/// checked here; the document's rules, its trust domain and cluster against the bundle's, and the generation floor are
+/// the reader's (CP-019's `catalog`).
 ///
 /// # Errors
 /// [`TrustBundleError`], in order: COSE shape and size, header (ES384 and [`CATALOG_CONTENT_TYPE`]), pin, signature,
-/// and a payload that is not one byte string.
+/// and a payload that is not exactly `{1: generation >= 1, 2: document}`.
 pub fn verify_catalog(
     signed: &[u8],
     root_spki_sha256: &[u8; 32],
-) -> Result<Vec<u8>, TrustBundleError> {
-    match verify_root_signed(signed, root_spki_sha256, CATALOG_CONTENT_TYPE)? {
-        DValue::Bytes(b) => Ok(b),
-        _ => Err(TrustBundleError::Malformed(
-            "catalog payload is not a byte string",
-        )),
+) -> Result<VerifiedCatalog, TrustBundleError> {
+    let bad = TrustBundleError::Malformed("catalog payload is not {1: generation, 2: document}");
+    let DValue::Map(entries) = verify_root_signed(signed, root_spki_sha256, CATALOG_CONTENT_TYPE)?
+    else {
+        return Err(bad);
+    };
+    match entries.as_slice() {
+        [
+            (DValue::Uint(1), DValue::Uint(generation)),
+            (DValue::Uint(2), DValue::Bytes(document)),
+        ] if *generation >= 1 => Ok(VerifiedCatalog {
+            generation: *generation,
+            document: document.clone(),
+        }),
+        _ => Err(bad),
     }
 }
 
@@ -643,6 +674,10 @@ impl VerifiedTrustBundle {
     /// The generation.
     pub fn generation(&self) -> u64 {
         self.content.generation
+    }
+    /// The root pin this bundle verified under (S1.23 P6): the pin a root-signed catalog is verified under.
+    pub fn root_pin(&self) -> &[u8; 32] {
+        &self.root_pin
     }
     /// The DER issuing-CA certificates of `plane` (empty when the bundle lists none).
     pub fn plane(&self, plane: Plane) -> &[Vec<u8>] {

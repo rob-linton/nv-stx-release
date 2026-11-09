@@ -267,6 +267,15 @@ struct Metadata {
     /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
     #[serde(default)]
     tikv_link: Option<String>,
+    /// S1.23 P6: [`CATALOG_KEY`], every build.
+    #[serde(default)]
+    catalog: Option<String>,
+    /// S1.23 P6: [`CATALOG_MIN_GENERATION_KEY`].
+    #[serde(default)]
+    catalog_min_generation: Option<u64>,
+    /// S1.23 P6: [`CATALOG_FLOOR_KEY`].
+    #[serde(default)]
+    catalog_floor: Option<String>,
     /// Q8: the path of CP-019's `nv-stx.bed-metadata-source.v1` file ([`BED_SOURCE_KEY`]). Accepted only in a
     /// `bed-config-source` build; every other build refuses it as an unknown key (SEAM-19 INV-DEP-41, exit 78). Absent
     /// in a bed build: no META host is built, as in a product build.
@@ -492,9 +501,38 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
+    /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "P5b's product META host reads it at start with the service identity's bundle"
+        )
+    )]
+    pub(crate) catalog: Option<CatalogConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
+
+/// S1.23 P6 (the keys told to nv-stx8 for P10): `[metadata] catalog`, `catalog_min_generation` and `catalog_floor`,
+/// all three or none. The floor in force is max(`min_generation`, the floor file); the file holds the highest
+/// generation storage has accepted, so a restart never lowers it (SEAM-13 INV-ID-12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogConfig {
+    /// The signed catalog file (`provision-identity sign-catalog`), absolute and normalized.
+    pub(crate) path: PathBuf,
+    /// The configured minimum generation, at least 1: never defaulted.
+    pub(crate) min_generation: std::num::NonZeroU64,
+    /// The floor file storage writes, absolute and normalized, never the catalog's own path.
+    pub(crate) floor: PathBuf,
+}
+
+/// S1.23 P6: the key path of the signed metadata catalog ([`CatalogConfig`]).
+pub(crate) const CATALOG_KEY: &str = "metadata.catalog";
+/// S1.23 P6: the key path of the catalog's configured minimum generation.
+pub(crate) const CATALOG_MIN_GENERATION_KEY: &str = "metadata.catalog_min_generation";
+/// S1.23 P6: the key path of the catalog floor file.
+pub(crate) const CATALOG_FLOOR_KEY: &str = "metadata.catalog_floor";
 
 impl StorageConfig {
     /// `<runtime_dir>/storage/rpc.sock` (SEAM-12 0x0021).
@@ -815,6 +853,15 @@ fn parse_inner(
         .as_deref()
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
+    // S1.23 P6: one stand-in source; a bed source and a signed catalog together are refused, never merged
+    let catalog = catalog_config(&v.metadata)?;
+    #[cfg(feature = "bed-config-source")]
+    if catalog.is_some() && bed_source.is_some() {
+        return Err(field(
+            CATALOG_KEY,
+            "must not be set with metadata.bed_source",
+        ));
+    }
     #[cfg(feature = "bed-config-source")]
     let get_whole_digest_on = {
         let on = &v.namespace_profiles.get_whole_digest_on;
@@ -881,8 +928,38 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
+        catalog,
         generation: eff.generation,
     })
+}
+
+/// S1.23 P6: the three catalog keys, all or none; the floor is never defaulted to 0 and never the catalog file.
+fn catalog_config(m: &Metadata) -> Result<Option<CatalogConfig>, StorageConfigError> {
+    match (
+        m.catalog.as_deref(),
+        m.catalog_min_generation,
+        m.catalog_floor.as_deref(),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(p), Some(min), Some(f)) => {
+            let path = normalized_absolute(p, CATALOG_KEY)?;
+            let floor = normalized_absolute(f, CATALOG_FLOOR_KEY)?;
+            let min_generation = std::num::NonZeroU64::new(min)
+                .ok_or_else(|| field(CATALOG_MIN_GENERATION_KEY, "must be at least 1"))?;
+            if floor == path {
+                return Err(field(CATALOG_FLOOR_KEY, "must not be the catalog file"));
+            }
+            Ok(Some(CatalogConfig {
+                path,
+                min_generation,
+                floor,
+            }))
+        }
+        _ => Err(field(
+            CATALOG_KEY,
+            "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+        )),
+    }
 }
 
 /// Reads the file at `path`, bounded (SEAM-19 §3.10), then [`parse`].

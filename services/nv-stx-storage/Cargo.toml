@@ -152,6 +152,9 @@ nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
 # (the MK and agent sessions, a blocking rustls client) before storage reads its feed; dev edge only, [library], the
 # TLS stack nv-stx-identity already carries
 rustls = { workspace = true }
+# S1.23 P6 slice 2: src/catalog_source/tests.rs builds a run-scoped P-384 cluster root and its signed trust bundle (the
+# bed CA is P-256 and cannot sign a bundle); dev edge only, [library], already in nv-stx-identity's graph
+rcgen = { workspace = true }
 
 [lints]
 workspace = true
