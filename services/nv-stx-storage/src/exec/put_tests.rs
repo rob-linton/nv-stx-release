@@ -1941,11 +1941,22 @@ mod bed_rerun {
         struct Script {
             inbox: VecDeque<px::StreamEvent>,
             sent: Vec<px::StreamEvent>,
+            /// (D36 (c)) The Dispatch's `early_windows`, and the window sequences the session read before `Accepted`.
+            early: u32,
+            held: Vec<u32>,
+            /// How many events were read after the first sent event (`Accepted`), and before it.
+            read_before_sent: usize,
         }
 
         impl StreamIo for Script {
             fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+                if self.sent.is_empty() {
+                    self.read_before_sent += 1;
+                }
                 self.inbox.pop_front().ok_or(StreamClosed)
+            }
+            fn held_windows(&self) -> Vec<u32> {
+                self.held.clone()
             }
             fn send_event(&mut self, ev: px::StreamEvent) -> bool {
                 self.sent.push(ev);
@@ -2031,6 +2042,7 @@ mod bed_rerun {
                     limits: RECORD_PATH,
                     #[cfg(feature = "bed-config-source")]
                     bench: None,
+                    early_windows: script.early,
                 },
                 script,
                 Seq(0xC1),
@@ -2044,6 +2056,57 @@ mod bed_rerun {
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
                 ev(Event::FinalValidationPermit(permit_abc())),
             ]);
+        }
+
+        /// D36 (c), nv-stx8 C3/C6 and nv-stx's item 4. ALLOW: a PUT that declared one early window, held by the
+        /// session before `Accepted`, is read only after `Accepted`, ingested byte-exact and matched by the permit,
+        /// and commits; `Accepted` names `first_granted_seq` 1 and grants 1..CREDITS (the early window holds the first
+        /// credit). Bitless (k = 0, nothing held) is unchanged: `first_granted_seq` 0 and grants 0..CREDITS.
+        #[test]
+        fn an_early_window_is_read_after_accepted_and_accepted_grants_from_k() {
+            for k in [0, 1] {
+                let mut s = Script {
+                    early: k,
+                    held: (0..k).collect(),
+                    ..Script::default()
+                };
+                three_byte_put(&mut s);
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve(&mut s, &publisher);
+                assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"), "k = {k}");
+                assert_eq!(s.read_before_sent, 0, "nothing read before Accepted");
+                let Some(Event::Accepted(a)) = s.sent.first().and_then(|e| e.event.clone()) else {
+                    panic!("Accepted first");
+                };
+                assert_eq!(a.first_granted_seq, k);
+                let seqs: Vec<u32> = a.windows.iter().map(|w| w.window_seq).collect();
+                assert_eq!(seqs, (k..CREDITS).collect::<Vec<_>>());
+            }
+        }
+
+        /// D36 (c), nv-stx8 C6. DENY (PROTOCOL_VIOLATION, no Accepted, nothing published): more windows held before
+        /// `Accepted` than the Dispatch declared, one at a sequence >= k, and one on a Dispatch that declared none.
+        #[test]
+        fn deny_early_windows_beyond_k_or_undeclared_are_protocol_violations() {
+            for (k, held) in [(1, vec![0, 1]), (1, vec![1]), (0, vec![0])] {
+                let mut s = Script {
+                    early: k,
+                    held: held.clone(),
+                    ..Script::default()
+                };
+                three_byte_put(&mut s);
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve(&mut s, &publisher);
+                let f = r.expect_err("refused");
+                assert_eq!(
+                    f.status,
+                    RpcStatus::ProtocolViolation,
+                    "k {k} held {held:?}"
+                );
+                assert!(s.sent.is_empty(), "no Accepted");
+                assert!(publisher.seen.borrow().is_empty(), "nothing published");
+                assert_eq!(s.inbox.len(), 3, "no window read");
+            }
         }
 
         /// WP-D0-13 task 6 PR-2 (SEAM-05 INV-IO-23): the request holds its staging lease live while it writes and
@@ -2356,6 +2419,7 @@ mod bed_rerun {
                         live: None,
                         limits,
                         bench,
+                        early_windows: 0,
                     },
                     script,
                     Seq(0xC1),

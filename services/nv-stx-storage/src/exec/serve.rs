@@ -1485,6 +1485,7 @@ impl ExecServe for ExecHost {
             lb_admission: lb.admission,
             instance_id,
             instance_generation,
+            early_cap: crate::acceptor::early_windows_cap(),
         }))
     }
 }
@@ -1499,6 +1500,8 @@ struct SessionExec {
     lb_admission: AdmissionRef,
     instance_id: [u8; 16],
     instance_generation: u64,
+    /// (D36 (c)) The HELLO's `max_early_windows`: the most early windows a Dispatch of this session may declare.
+    early_cap: u32,
 }
 
 fn ok_with(body: proto::response_envelope::Body) -> proto::ResponseEnvelope {
@@ -1855,6 +1858,8 @@ impl SessionExec {
                 ttl_ms: PAYLOAD_TTL_MS,
             }),
             served_inline,
+            // D36 (c): a GET's Accepted names no early windows
+            first_granted_seq: 0,
         };
         // (after the head's last borrow of `get`: binding the slots needs it mutably)
         // R-E read-into-slot (XO, 8 November 2026; SEAM-09 :345 ownership handoff): a relayed whole-object GET whose every
@@ -2055,6 +2060,7 @@ impl SessionExec {
         &mut self,
         a: Admitted,
         scope: NamespaceScope,
+        early_windows: u32,
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
@@ -2117,6 +2123,7 @@ impl SessionExec {
                     live: Some(Arc::clone(&self.host.reclaim)),
                     rt: self.host.rt.clone(),
                 }),
+            early_windows,
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -3023,6 +3030,10 @@ impl SessionExec {
         let Some(scope) = env.scope.as_ref().and_then(envelope_scope) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
+        // D36 (c): never more early windows than this worker's HELLO named (nv-stx-rpc held k to the plan's credits)
+        if d.early_windows > self.early_cap {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        }
         let target = d.target.as_ref().and_then(|t| t.kind.as_ref());
         // residual (b), option (A) promotion: no write is served before the start's crash replay ended (retryable)
         if let Err(e) = super::bench_ack::replay_write_gate(
@@ -3205,17 +3216,22 @@ impl SessionExec {
                 )
             }
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
-                // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted
-                if let Err((status, c)) = super::put_admit::run(
-                    &*self.host.gate,
-                    self.host.gate_package,
-                    &admitted.ctx,
-                    t,
-                ) {
-                    tracing::info!(code = %c, "exec: PUT refused by put.admit");
-                    return code(status, c);
+                // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
+                // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
+                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped
+                let gate = Arc::clone(&self.host.gate);
+                let package = self.host.gate_package;
+                let ctx = Arc::clone(&admitted.ctx);
+                let early = d.early_windows;
+                match super::put_admit::then_put(&*gate, package, &ctx, t, || {
+                    self.put(admitted, scope, early, io)
+                }) {
+                    Ok(answer) => answer,
+                    Err((status, c)) => {
+                        tracing::info!(code = %c, "exec: PUT refused by put.admit");
+                        code(status, c)
+                    }
                 }
-                self.put(admitted, scope, io)
             }
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
@@ -3226,7 +3242,8 @@ impl SessionExec {
             ) => self.tag_write(&admitted, t, generation),
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
-                self.put(admitted, scope, io)
+                // a part never posts early (nv-stx-rpc refuses early_windows on it)
+                self.put(admitted, scope, 0, io)
             }
             (
                 Some(px::target_identity::Kind::Upload(t)),

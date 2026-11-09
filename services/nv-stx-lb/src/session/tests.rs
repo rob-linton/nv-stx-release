@@ -847,6 +847,16 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::EXEC_RESERVE_INLINE)
             // operator q44 R-E: an exec session offers the relay (NVSTX_IPC_RELAY unset in the test environment)
             .with(Feature::TRANSPORT_LOCAL_RELAY)
+            // D36 (c): an exec session posts early windows when storage offers bit 20 and a cap
+            .with(Feature::EXEC_EARLY_WINDOWS)
+    );
+    // a META session sends no PUT: it never offers early windows
+    assert!(
+        !local_hello(SessionKind::Meta)
+            .expect("offer")
+            .offer
+            .supported()
+            .contains(Feature::EXEC_EARLY_WINDOWS)
     );
     // a META session binds no pool: it never offers the relay
     assert!(
