@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03", "SEAM-04", "SEAM-12", "SEAM-13", "SEAM-14"]
+seams-consumed = ["SEAM-03", "SEAM-04", "SEAM-12", "SEAM-13", "SEAM-14", "SEAM-21"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
@@ -30,6 +30,9 @@ link-mode      = "static"
 # SEAM-01 0.45 / SEAM-03 §3.10: HKDF-SHA-256 and AES-256-GCM of the sealed token envelope (token_seal), and the
 # test-doubles fixture's credential sealing (OS RNG)
 aws-lc-rs     = { workspace = true }
+# SEAM-21 slice 1: the dimension registry and the LimitTerms record forms of the bucket limits document (L5 -> L2;
+# nv-stx-metadata itself never depends on nv-stx-admission, SEAM-03 OD-MD-25)
+nv-stx-admission = { workspace = true }
 nv-stx-auth   = { workspace = true }   # SEAM-14 CredentialAuthority behind C2 LookupCredential (SEAM-03 §3.16)
 nv-stx-errors = { workspace = true }
 # SEAM-03 0.22 §3.16 (f), R12 (D36 D12 part 4b): ResolveRead verifies the one inline manifest page with SEAM-04's
