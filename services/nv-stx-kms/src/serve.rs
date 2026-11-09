@@ -25,7 +25,9 @@
 //! - **The state** (SEAM-22 §3.12, §3.14): the SEAM-22 state store under `<state-dir>/state`, which only
 //!   `kms-feasibility genesis` creates (`Store::genesis`), and the unseal manifest `<state-dir>/unseal/manifest.v1`.
 //!   `--ausk-public` is the operator's pinned AuSK public key (SEC1 P-384); `--share-fd` names an inherited descriptor
-//!   holding one officer share (`x ‖ y`, 33 bytes), once per share, k in all; a share is never an argument. Before
+//!   holding one officer share (`x ‖ y`, 33 bytes), once per share, k in all; a share is never an argument. Each
+//!   descriptor is read as it is, before the runtime starts, straight into a locked arena slot (kms-core
+//!   `read_share_fds`, which owns the exec protocol; never a reopen of `/dev/fd/N`). Before
 //!   anything listens, `nv_stx_kms_core::seal::unseal::open_store` runs: the store's Meta is authenticated by the
 //!   pinned AuSK and its release floor checked (pre-unseal), the manifest's signature verified (its release floor was
 //!   checked first, as below), the shares combined into ARR, the SEK unwrapped from its escrow, the sealed AuSK
@@ -70,9 +72,11 @@ use std::time::Duration;
 use nv_stx_identity::cert;
 use nv_stx_identity::keystore;
 use nv_stx_identity::tls::kms_server_config;
+use nv_stx_kms_core::backup::export::{read_share_fds, share_arena};
 use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
 use nv_stx_kms_core::seal::shamir::{SHARE_LEN, Share};
 use nv_stx_kms_core::seal::unseal::{UnsealError, open_store};
+use nv_stx_kms_core::secret_memory::SecretSlot;
 use nv_stx_kms_core::state::{OpenOptions, Store, StoreError};
 use nv_stx_kms_proto::lease_types::Separation;
 use nv_stx_kms_proto::registry::SigAlg;
@@ -406,22 +410,34 @@ pub(crate) fn load_tls(
     kms_server_config(chain, key, Arc::new(roots)).map_err(|e| format!("TLS: {e:?}"))
 }
 
-/// Reads one officer share from inherited descriptor `fd` through `/dev/fd/N`: exactly [`SHARE_LEN`] bytes into a
-/// zeroizing buffer that never reallocates (SEAM-22 INV-KMS-13: never an argument, never logged).
-pub(crate) fn read_share(fd: u32) -> Result<Share, String> {
-    let mut f = File::open(format!("/dev/fd/{fd}")).map_err(|e| format!("descriptor {fd}: {e}"))?;
-    let mut buf = Zeroizing::new(Vec::with_capacity(SHARE_LEN + 1));
-    (&mut f)
-        .take(SHARE_LEN as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("descriptor {fd}: {e}"))?;
-    if buf.len() != SHARE_LEN {
-        return Err(format!(
-            "descriptor {fd}: a share is {SHARE_LEN} bytes, not {}",
-            buf.len()
-        ));
-    }
-    Share::decode(&buf).map_err(|e| format!("share on descriptor {fd}: {e:?}"))
+/// Reads the officer shares from the inherited descriptors `fds` through kms-core `read_share_fds`, each exactly
+/// [`SHARE_LEN`] bytes straight into a locked arena slot (SEAM-22 INV-KMS-13: never an argument, never logged; each
+/// descriptor is read as it is, never reopened through `/dev/fd/N`, so a share file or pipe of an officer's uid, or a
+/// socket, reads). `read_share_fds` owns the exec protocol: [`serve_main`] calls this before it builds the runtime,
+/// starts a thread or holds a descriptor of its own. Descriptors 0-2, a repeated number and a share of another length
+/// are refused.
+pub(crate) fn read_shares(fds: &[u32]) -> Result<Vec<SecretSlot>, String> {
+    let fds = fds
+        .iter()
+        .map(|&fd| {
+            i32::try_from(fd).map_err(|_| format!("descriptor {fd}: not a descriptor number"))
+        })
+        .collect::<Result<Vec<i32>, String>>()?;
+    let arena = share_arena().map_err(|e| format!("share arena: {e}"))?;
+    read_share_fds(&arena, &fds).map_err(|e| format!("shares: {e}"))
+}
+
+/// Decodes the shares [`read_shares`] holds into kms-core [`Share`]s for unseal, as the ceremony does with its slots.
+fn decode_shares(fds: &[u32], slots: &[SecretSlot]) -> Result<Vec<Share>, String> {
+    fds.iter()
+        .zip(slots)
+        .map(|(fd, slot)| {
+            slot.expose(|b| b.get(..SHARE_LEN).map(Share::decode))
+                .flatten()
+                .ok_or_else(|| format!("share on descriptor {fd}: slot unavailable"))?
+                .map_err(|e| format!("share on descriptor {fd}: {e:?}"))
+        })
+        .collect()
 }
 
 /// What a sealed member knows of its manifest after the pre-unseal checks ([`check_sealed`]).
@@ -842,14 +858,31 @@ fn etc_group_gid(name: &str) -> Result<u32, String> {
     read_group_gid(name).map_err(|e| format!("group {name}: {e:?}"))
 }
 
-/// Loads every input and binds the sockets; `Err` is a refusal (exit 78). With shares the store is unsealed and opened
-/// before anything listens; without, the pre-unseal checks run ([`check_sealed`]) and the member starts sealed.
-pub(crate) fn start(
-    args: &ServeArgs,
-    ids: ProcessIds,
-    gid_of: GidOf<'_>,
-    notifier: Notifier,
-) -> Result<Started, String> {
+/// What [`load_inputs`] read before the runtime exists: the pinned AuSK public key, the pre-unseal facts and the
+/// officer shares in locked slots (none for a sealed start).
+pub(crate) struct Inputs {
+    ausk_public: Vec<u8>,
+    facts: SealedFacts,
+    shares: Vec<SecretSlot>,
+}
+
+impl std::fmt::Debug for Inputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEAM-22 INV-KMS-13: the share count only, never a share byte
+        f.debug_struct("Inputs")
+            .field("facts", &self.facts)
+            .field("shares", &self.shares.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: holds the officer shares (S5)
+impl nv_stx_telemetry::scope::NeverEmit for Inputs {}
+
+/// The inputs `serve` reads before it builds its runtime, in this order: the state directory's place, the pinned AuSK
+/// public key, the pre-unseal checks ([`check_sealed`]), then the `--share-fd` descriptors ([`read_shares`], whose
+/// exec protocol needs a single-threaded process holding no descriptor of its own). `Err` is a refusal (exit 78).
+pub(crate) fn load_inputs(args: &ServeArgs) -> Result<Inputs, String> {
     // SEAM-19 INV-DEP-35: the development KMS state never lives on the shared data disk
     if args.state_dir.starts_with(FORBIDDEN_STATE_ROOT) {
         return Err(format!(
@@ -859,15 +892,41 @@ pub(crate) fn start(
     let ausk_public = read_input(&args.ausk_public, AUSK_PUBLIC_MAX, false)?.to_vec();
     // the store must verify (and, with shares, unseal and open) before anything listens
     let facts = check_sealed(&args.state_dir, &ausk_public)?;
+    let shares = if args.share_fds.is_empty() {
+        Vec::new()
+    } else {
+        read_shares(&args.share_fds)?
+    };
+    Ok(Inputs {
+        ausk_public,
+        facts,
+        shares,
+    })
+}
+
+/// Binds the sockets over the [`load_inputs`] result; `Err` is a refusal (exit 78). With shares the store is unsealed
+/// and opened before anything listens; without, the member starts sealed.
+pub(crate) fn start(
+    args: &ServeArgs,
+    inputs: Inputs,
+    ids: ProcessIds,
+    gid_of: GidOf<'_>,
+    notifier: Notifier,
+) -> Result<Started, String> {
+    let Inputs {
+        ausk_public,
+        facts,
+        shares,
+    } = inputs;
+    if shares.len() != args.share_fds.len() {
+        return Err("one share per --share-fd descriptor".to_owned());
+    }
     let authority = if args.share_fds.is_empty() {
         None
     } else {
-        let shares = args
-            .share_fds
-            .iter()
-            .map(|&fd| read_share(fd))
-            .collect::<Result<Vec<_>, _>>()?;
-        let a = open_authority(&args.state_dir, &ausk_public, &shares, args.separation)?;
+        let decoded = decode_shares(&args.share_fds, &shares)?;
+        let a = open_authority(&args.state_dir, &ausk_public, &decoded, args.separation)?;
+        drop(decoded);
         drop(shares);
         Some(a)
     };
@@ -980,6 +1039,17 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             return ExitCode::from(exit::CONFIG);
         }
     };
+    // SEAM-22 INV-KMS-13: the inputs, the share descriptors last, are read before the runtime exists, under kms-core's
+    // exec protocol: single-threaded and holding no descriptor of this process's own, so no number named on argv can
+    // be one of ours
+    let inputs = match load_inputs(&args) {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::error!(reason = %e, "nv-stx-kms serve refused to start");
+            refusal_line(WHO, "config", &format!("refused to start: {e}"));
+            return ExitCode::from(exit::CONFIG);
+        }
+    };
     let rt = match nv_stx_runtime::service::build_runtime(
         &nv_stx_runtime::service::RuntimeSpec::new("nv-stx-kms"),
     ) {
@@ -1011,7 +1081,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             svc,
             listener,
             supervisor,
-        } = match start(&args, ids, &etc_group_gid, notifier.clone()) {
+        } = match start(&args, inputs, ids, &etc_group_gid, notifier.clone()) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(reason = %e, "nv-stx-kms serve refused to start");
