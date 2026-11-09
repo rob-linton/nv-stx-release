@@ -193,6 +193,11 @@ impl ReplayPort for Port<'_> {
         crate::exec::bench_ack::publish_settled(self, rt.handle(), job)
     }
 
+    /// S6.25 (P): the product's hand-off, as `MdReplay` makes it (the committed feed; no index feed here).
+    fn seen(&self, ctx: &RequestContext, bucket: BucketId, key: &ObjectKey) {
+        crate::exec::bench_replay::queue_settled(Some(self.feed), None, ctx, bucket, key);
+    }
+
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
         block_on(<Self as Publish>::marker(
             self,
@@ -357,6 +362,86 @@ fn a_retried_publication_of_a_committed_put_commits_no_second_event() {
     assert_eq!(n1.drain(&mem), 1);
     assert_eq!(jobs(&mem), (1, 1));
     assert_eq!(n1.observed(), 1);
+}
+
+/// The most feed passes a restarted feed gets to deliver what it owes: [`FEED_PASSES`] x
+/// [`crate::exec::committed_feed::FEED_TICK`] (1 s) of simulated time after the restart.
+const FEED_PASSES: usize = 5;
+
+/// MASTER_PLAN S6.25 (§9.12.4 item 1, XO order 9 November 2026: the idle-namespace delivery gap): the process crashes
+/// after the publication commit and before the feed delivered the event. The start replay publishes nothing (the
+/// marker is `Committed`), and NO new commit lands in the namespace afterwards. The restarted feed delivers the event
+/// within [`FEED_PASSES`] passes anyway: one job, the observer called once.
+#[test]
+fn an_undelivered_event_in_an_idle_namespace_is_delivered_after_restart() {
+    let mem = Mem::default();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    {
+        let n1 = node(0xA1);
+        ReplayPort::publish(&n1.port(&mem), &job).unwrap();
+        // crash: the feed never ran
+    }
+    assert_eq!(events_of(&mem, job.commit_id), 1);
+    assert_eq!(jobs(&mem), (0, 0));
+
+    // restart: the start replay, then the feed's passes; nothing else is committed in the namespace
+    let n2 = node(0xA2);
+    let port = n2.port(&mem);
+    assert_eq!(
+        ReplayPort::marker(&port, &job).unwrap(),
+        MarkerState::Committed
+    );
+    let r = replay(&port, vec![meta(BUCKET, b"k", 1, 100)], 10);
+    assert_eq!((r.published, r.current), (0, 1), "nothing republished");
+    let mut delivered = 0;
+    for _ in 0..FEED_PASSES {
+        delivered += n2.drain(&mem);
+    }
+    assert_eq!(
+        delivered, 1,
+        "the undelivered event is delivered within {FEED_PASSES} feed passes of the restart"
+    );
+    assert_eq!(n2.observed(), 1);
+    assert_eq!(jobs(&mem), (1, 1));
+    assert_eq!(jobs_of(&mem, 1), 1);
+    assert_eq!(events(&mem), 1);
+}
+
+/// MASTER_PLAN S6.25 (P) PRESERVE (XO order, 9 November 2026): the start replay's hand-off never redelivers what a
+/// feed's cursor has passed. The idle-namespace event is delivered after the first restart; two more restarts replay
+/// the same carrier (its marker `Committed`, the head current) and hand the namespace to a fresh feed each time: no
+/// delivery, the observer never called, still one event and one job.
+#[test]
+fn the_replay_hand_off_never_redelivers_what_the_cursor_passed() {
+    let mem = Mem::default();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    {
+        let n1 = node(0xA1);
+        ReplayPort::publish(&n1.port(&mem), &job).unwrap();
+    }
+    let n2 = node(0xA2);
+    let r = replay(&n2.port(&mem), vec![meta(BUCKET, b"k", 1, 100)], 10);
+    assert_eq!((r.published, r.current), (0, 1));
+    let delivered: usize = (0..FEED_PASSES).map(|_| n2.drain(&mem)).sum();
+    assert_eq!(delivered, 1, "the first restart delivers it");
+    assert_eq!(n2.observed(), 1);
+    for (base, id) in [(20, 0xA3), (30, 0xA4)] {
+        let n = node(id);
+        let port = n.port(&mem);
+        assert_eq!(
+            ReplayPort::marker(&port, &job).unwrap(),
+            MarkerState::Committed
+        );
+        let r = replay(&port, vec![meta(BUCKET, b"k", 1, 100)], base);
+        assert_eq!((r.published, r.current), (0, 1), "nothing republished");
+        let again: usize = (0..FEED_PASSES).map(|_| n.drain(&mem)).sum();
+        assert_eq!(again, 0, "the cursor passed it: nothing is delivered again");
+        assert_eq!(n.observed(), 0);
+    }
+    assert_eq!(events_of(&mem, job.commit_id), 1);
+    assert_eq!(events(&mem), 1);
+    assert_eq!(jobs(&mem), (1, 1));
+    assert_eq!(jobs_of(&mem, 1), 1);
 }
 
 /// MASTER_PLAN S6.25 item 3 (DENY; §9.12.4 items 1 and 8): the process crashes after the answer, before the
