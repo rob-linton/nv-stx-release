@@ -734,6 +734,8 @@ impl GuardedTxn for MemTxn<'_> {
     {
         let got = (|| {
             check_scan_limit(limit)?;
+            // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
+            self.gate.scan_of::<R>()?;
             let b = r.bounds(&self.scope)?;
             let rows = self.mem.rows.lock().unwrap();
             rows.range(b.start..b.end)
@@ -2135,6 +2137,17 @@ fn t11_scan_answers_only_the_scope_and_the_lead() {
     prefix.id(&[0x30; 16]).unwrap();
     assert_eq!(r.start, prefix.as_bytes());
     assert_eq!(r.end, crate::key::strinc(prefix.as_bytes()).unwrap());
+    // DENY (S6.25 (F) D3, SEAM-03 INV-MD-02): under either outbox-grant purpose of A's own namespace the same range read
+    // is refused by the family gate with A's rows present (ObjectHead 0x10 is in neither ruled set); the ALLOW above,
+    // A's ObjectIo scope, is the PRESERVE half
+    for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
+        let g = s625f_grant_scope(0x2A, purpose);
+        assert_eq!(
+            code(&scan(&g, ScopedRange::family(), 10).unwrap_err()),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?}"
+        );
+    }
 }
 
 /// The class filter keeps only its registered class (an unregistered or differently versioned type never matches)

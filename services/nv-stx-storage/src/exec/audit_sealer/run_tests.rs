@@ -366,6 +366,8 @@ impl GuardedTxn for MemTxn<'_> {
     {
         let got = (|| {
             check_scan_limit(limit)?;
+            // S6.25 (F) D3: the purpose's family gate, as CP-019 asks it
+            self.gate.scan_of::<R>()?;
             let b = r.bounds(&self.scope)?;
             let rows = self.mem.rows.lock().unwrap();
             rows.range(b.start..b.end)
