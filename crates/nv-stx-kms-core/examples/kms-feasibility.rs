@@ -95,10 +95,10 @@ use nv_stx_identity::tls::{
     NegotiatedSecurity, PeerAuthAlg, TlsProfile, kms_client_config, kms_server_config,
     verify_negotiated,
 };
+use nv_stx_kms_core::backup::layout::{InfraLayoutV1, LineageV1, NamespaceLayoutV1};
 use nv_stx_kms_core::backup::{
     BUNDLE_MAX, BundleEncodeError, BundleHeader, SCOPE_AUTHORITY, SCOPE_NAMESPACE, SECTION_ESCROW,
-    SECTION_INFRA, SECTION_LAYOUT_V1, SECTION_NAMESPACE, SectionEntry, assemble_bundle,
-    seal_section, verify_bundle,
+    SECTION_INFRA, SECTION_NAMESPACE, SectionEntry, assemble_bundle, seal_section, verify_bundle,
 };
 use nv_stx_kms_core::hierarchy::{
     ArrCommitContext, BackupSectionContext, EscrowContext, EscrowSecret, Id16, KEY_LEN,
@@ -3219,11 +3219,7 @@ fn seal_section_slots(
     })
 }
 
-fn ids_u32(n: usize) -> Result<u32, String> {
-    u32::try_from(n).map_err(|_| "count out of range".to_owned())
-}
-
-/// Infrastructure plaintext, layout 1 (`backup-bundle.v1.md` §4.1).
+/// Infrastructure plaintext, layout 1 (`backup-bundle.v1.md` §4.1), through kms-core's one layout codec.
 fn infra_plaintext(
     m: &UnsealManifest,
     ks: &KeyState,
@@ -3232,49 +3228,44 @@ fn infra_plaintext(
     ausk_public: &[u8],
 ) -> Result<Vec<u8>, String> {
     let [_, member, node, ..] = ks.ids;
-    let mut w = Writer::new();
-    w.u16(SECTION_LAYOUT_V1);
-    w.raw(&m.authority_id.0);
-    w.u32(m.epoch);
-    w.u64(m.recovery_generation);
-    w.u32(sek_generation.get());
-    w.u16(SigAlg::EcdsaP384Sha384.code());
-    w.raw(&ausk_key_id.0);
-    w.bytes16(ausk_public)
-        .map_err(|_| "AuSK public key too long".to_owned())?;
-    w.u8(m.threshold);
-    w.u8(m.share_count);
-    w.u32(ids_u32(m.officers.len())?);
-    for o in &m.officers {
-        w.raw(&o.officer_id.0);
-        w.raw(&o.principal_id.0);
-        w.u8(o.share_x);
+    InfraLayoutV1 {
+        authority_id: m.authority_id,
+        epoch: m.epoch,
+        recovery_generation: m.recovery_generation,
+        sek_generation: sek_generation.get(),
+        ausk_key_id,
+        ausk_public: ausk_public.to_vec(),
+        threshold: m.threshold,
+        share_count: m.share_count,
+        officers: m.officers.clone(),
+        // Members, history only: this single-member tool has one.
+        members: vec![(member, node)],
+        revocation_seq: ks.revocation_seq,
     }
-    // Members, history only: this single-member tool has one.
-    w.u32(1);
-    w.raw(&member.0);
-    w.raw(&node.0);
-    w.u64(ks.revocation_seq);
-    Ok(w.into_bytes())
+    .encode()
+    .map_err(|e| e.to_string())
 }
 
 /// Namespace plaintext, layout 1 (`backup-bundle.v1.md` §4.2): one lineage, its versions' states.
 fn namespace_plaintext(ks: &KeyState) -> Result<Vec<u8>, String> {
     let [_, _, _, _, _, tenant, namespace, sd, key] = ks.ids;
-    let mut w = Writer::new();
-    w.u16(SECTION_LAYOUT_V1);
-    w.raw(&tenant.0);
-    w.raw(&namespace.0);
-    w.raw(&sd.0);
-    w.u32(1);
-    w.raw(&key.0);
-    w.u16(KeyPurpose::ObjectRecord.code());
-    w.u32(ids_u32(ks.versions.len())?);
+    let mut versions = Vec::with_capacity(ks.versions.len());
     for (i, st) in ks.versions.iter().enumerate() {
-        w.u64(u64::try_from(i + 1).map_err(|_| "too many key versions".to_owned())?);
-        w.u16(*st as u16);
+        let n = u64::try_from(i + 1).map_err(|_| "too many key versions".to_owned())?;
+        versions.push((n, *st as u16));
     }
-    Ok(w.into_bytes())
+    NamespaceLayoutV1 {
+        tenant_id: tenant,
+        namespace_id: namespace,
+        security_domain_id: sd,
+        lineages: vec![LineageV1 {
+            key_id: key,
+            purpose: KeyPurpose::ObjectRecord.code(),
+            versions,
+        }],
+    }
+    .encode()
+    .map_err(|e| e.to_string())
 }
 
 /// What export reports (no secret).
