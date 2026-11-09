@@ -8379,6 +8379,40 @@ fn one_served_get(
     (a, d, written)
 }
 
+/// The warp-mixed fix, end to end through capability issuance and the EXEC read (pilot review HIGH-1: the kernel mints a
+/// resolved-generation read only under a `Current` context, so a `Null` context refused every such GET as 403).
+/// ALLOW: the owner's `GET ?versionId=null` resolves once with `Null`, gets its capability, and is served 200 with the
+/// object's bytes inline. PRESERVE: a plain GET takes the unresolved read (no ResolveRead).
+#[test]
+fn a_get_of_the_null_version_is_served_through_its_capability() {
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let head = signed_query_at(
+        "GET",
+        NAME,
+        "/own/k",
+        "versionId=null",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d, written) = one_served_get("get-null", w.clone(), head);
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(
+        written.ends_with(SERVED_BYTES),
+        "the body inline: {written:?}"
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 1);
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Null]
+    );
+    assert!(w.0.lock().unwrap().is_empty(), "no RDMA write");
+    let (a, d, _) = one_served_get("get-current", w, get_own());
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
 #[test]
 fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     // WP RDMA R1 after B3 (main, 8 November 2026): the unresolved-GET branch ran before the cuObject check, so a signed

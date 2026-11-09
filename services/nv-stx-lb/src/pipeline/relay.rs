@@ -644,8 +644,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }),
                 object: Some(ObjectTarget::Unresolved {
                     key: key.clone(),
-                    // `Null` only for a GET of `versionId=null`; every other relayed operation names the current one
-                    selector,
+                    // the current version, also for a GET of `versionId=null`: CP-019 resolves `Null` to the current
+                    // version only on a never-versioned bucket (`resolve_selected` below), and the token binds the
+                    // generation it named (SEAM-07 INV-S3-32). The kernel mints a read for a resolved generation only
+                    // under `Current` (SEAM-14 `read_from_unresolved`), so `Null` here refused every such GET (pilot
+                    // review HIGH-1)
+                    selector: PublicVersionSelector::Current,
                 }),
                 authorized_range: None,
                 writer: None,
