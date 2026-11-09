@@ -258,7 +258,7 @@
         "type": "object",
         "required": ["development_epoch", "node_id"],
         "properties": {
-          "development_epoch": {"description": "SEAM-02 DevelopmentEpoch; a JSON integer as served", "type": "integer", "minimum": 0},
+          "development_epoch": {"description": "SEAM-02 DevelopmentEpoch, a u64 starting at 1, as a canonical decimal string (SEAM-17 §3.4; SEAM-17 owner ruling, 10 November 2026). Served today as a JSON integer: a defect, fixed in nv-stx-console dev.rs", "type": "string", "pattern": "^[1-9][0-9]{0,19}$", "x-nv-stx-served-deviation": "number until fixed"},
           "node_id": {"description": "SEAM-02 NodeId text form", "type": "string"}
         }
       },
@@ -1003,23 +1003,6 @@
       "get": {
         "operationId": "dev.sessions.debug_sessions.get",
         "summary": "One debug session (SEAM-17 §3.18.5 D/debug-sessions detail)",
-        "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        },
-        "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
-      }
-    },
-    "/dev/v1/sessions/{session_id}/debug-sessions/{debug_session_id}/attach": {
-      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/debug_session_id"}],
-      "post": {
-        "operationId": "dev.sessions.debug_sessions.attach",
-        "summary": "Attach to a debug session (SEAM-17 §3.18.5 D/debug-sessions attach)",
         "responses": {
           "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
           "401": {"$ref": "#/components/responses/Problem"},

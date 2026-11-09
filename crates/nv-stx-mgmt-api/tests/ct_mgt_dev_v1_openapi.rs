@@ -76,11 +76,11 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
         ("GET", d("/traces"), None),
         ("GET", d("/logs"), None),
         ("GET", d("/events"), None),
-        // L2591 debug sessions: create/list/detail/attach/stop
+        // L2591 debug sessions: create/list/detail/stop. The text's `attach` is dropped: operator ruling q78 removed the
+        // live debugger (SEAM-17 owner ruling, 10 November 2026; the docs PR marks it "Retired (q78)")
         ("POST", d("/debug-sessions"), None),
         ("GET", d("/debug-sessions"), None),
         ("GET", d("/debug-sessions/{debug_session_id}"), None),
-        ("POST", d("/debug-sessions/{debug_session_id}/attach"), None),
         ("POST", d("/debug-sessions/{debug_session_id}/stop"), None),
         // L2592 failure control: `D/faults` create/list/detail/remove
         ("POST", d("/faults"), None),
@@ -214,7 +214,8 @@ fn planned_operations_carry_the_management_marker_and_no_body() {
             }
         }
     }
-    assert_eq!(planned, 30);
+    // 29: debug-session `attach` dropped (q78; SEAM-17 owner ruling, 10 November 2026)
+    assert_eq!(planned, 29);
     // the reader drops a planned feature's operations too, the same as the management document's
     let none = nv_stx_mgmt_api::discovery::served_document_of(
         DOC,

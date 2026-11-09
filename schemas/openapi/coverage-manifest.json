@@ -469,7 +469,7 @@
         "dev.sessions.runs.create", "dev.sessions.runs.list", "dev.sessions.runs.get", "dev.sessions.runs.cancel",
         "dev.sessions.requests.explanation.get", "dev.sessions.jobs.explanation.get", "dev.sessions.traces.query",
         "dev.sessions.logs.query", "dev.sessions.events.query", "dev.sessions.debug_sessions.create",
-        "dev.sessions.debug_sessions.list", "dev.sessions.debug_sessions.get", "dev.sessions.debug_sessions.attach",
+        "dev.sessions.debug_sessions.list", "dev.sessions.debug_sessions.get",
         "dev.sessions.debug_sessions.stop", "dev.sessions.faults.create", "dev.sessions.faults.list",
         "dev.sessions.faults.get", "dev.sessions.faults.remove", "dev.sessions.checkpoints.create",
         "dev.sessions.checkpoints.list", "dev.sessions.checkpoints.get", "dev.sessions.checkpoints.restore",
