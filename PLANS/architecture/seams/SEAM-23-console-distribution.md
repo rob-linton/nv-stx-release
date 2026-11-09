@@ -1350,6 +1350,10 @@ sequenceDiagram
 
 [PROPOSED] (#1160, lane nv-stx3) HELLO key 12 uses SEAM-19 `NodeMode` wire codes; HELLO_ACK key 4 is `ConsoleRole`.
 
+[PROPOSED] (#1296 T6a, carried by #1316; lane nv-stx4) Keys 12 and 13 come from the node's development-mode state,
+read again before every connection attempt, never from a value cached at agent start. Key 13 is 1 when the node has
+never entered development. A card without development-mode state reports `Production`.
+
 #### 3.10.2 `HELLO_ACK` (console → card)
 
 | Key | Field | Type | Rule |
@@ -1365,6 +1369,7 @@ sequenceDiagram
 | 9 | `heartbeat_ms` | uint | default 30 000 |
 | 10 | `renew_nonce` | `bstr .size 32` | fresh per session |
 | 11 | `console_time_ms` | uint | informational only; never used for authorization (SEAM-06 owns trusted time) |
+| 12 | `features_enabled` | `? bstr .size 16` | (#1296 T6a, nv-stx3's ruling of 8 November 2026) [PROPOSED] the card's `features_supported` ∩ the console's own. Absent (an older console) means nothing beyond `features_required` is enabled. A bit the card did not offer, a `console_role` other than the role the card bound, or `channel.dev` enabled on a non-`pdk` binding ⇒ the card refuses with `ERR_MALFORMED_MESSAGE` |
 
 #### 3.10.3 Feature bits (`schemas/rpc/console/v1/features.toml`) [PROPOSED]
 
@@ -1385,6 +1390,9 @@ sequenceDiagram
 A message whose required feature is unknown is rejected, never stripped [ARCH] (MVP §4 L333).
 
 [PROPOSED] (#1160, lane nv-stx3) `FeatureSet` is a big-endian u128 in its 16 bytes: bit n = 1 << n.
+
+[PROPOSED] (#1296 T6a) Only a console of role `pdk` enables bit 4 `channel.dev`, and only when the card offered it.
+The card enables `dev.*` handling for the session only when HELLO_ACK key 12 contains the bit.
 
 ### 3.11 Request and response envelopes
 
@@ -1410,6 +1418,13 @@ A message whose required feature is unknown is rejected, never stripped [ARCH] (
 | 16 | `body` | `{1: inline bstr ≤ 65 536}` or `{2: length uint, 3: ? sha256 bstr .size 32}` | streamed bodies follow as `DATA` | [PROPOSED] |
 
 [PROPOSED] (#1160, lane nv-stx3) `pending_operations` idempotency keys are 16-128 bytes (§3.11.1).
+
+[PROPOSED] (#1296 T6a; keys by nv-stx3's ruling, 8 November 2026) Key 14 `DevBinding` is `{1: node_id id128, 2:
+binding_generation uint ≥ 1, 3: principal id128, 4: dev_session_id id128, 5: development_epoch uint ≥ 1, ? 6:
+grant_id id128 (non-zero; required by process-affecting operations only), 7: ttl_ms 1 000-900 000}`. Key 14 is
+present exactly when key 8 is a named `dev.*` operation; otherwise the request is malformed. An unknown key inside it
+is refused, never ignored: it carries authority, so a new key comes with a new feature bit
+(`nv_stx_console_proto::envelope::DevBinding`).
 
 #### 3.11.2 `channel-response`
 

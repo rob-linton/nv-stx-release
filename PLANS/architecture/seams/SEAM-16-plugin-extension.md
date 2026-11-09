@@ -1317,6 +1317,20 @@ The worker never creates a receipt: the broker converts a `CoverageReport` into 
 (§3.16.1) and records authorship from the session it arrived on [PROPOSED] (implements [ARCH] core services
 validate receipt authorship and scope, MKT §7 L263).
 
+`object.pre-publish` as built (WP-D2-02 slice 1, #1585) [PROPOSED]:
+
+- **Result.** `hook.proto` carries `PrePublish { repeated MetadataProposal metadata = 1 }` and `MetadataProposal { string
+  name = 1; string value = 2 }`. The name is the author's suffix, never a full header name; the kernel prefixes it
+  with `x-nvstx-plugin-<binding>-` and rechecks it before the commit (WP-D2-03). Entries are repeated, not a map, so
+  the broker sees a duplicate name, and a second `prepublish` merges by appending its entries. The hook's DENY and
+  INDETERMINATE answers are a `Decision`.
+- **SDK bounds.** The SDK refuses, as a `WorkerError`, a proposal outside its bounds: at most 16 entries; distinct
+  names of 1-64 bytes matching `[a-z0-9][a-z0-9-]*` and not starting `x-amz-` or `x-nvstx-`; values of at most 256
+  printable ASCII bytes; at most 2,048 bytes in all (SEAM-07 INV-S3-36).
+- **Input.** `worker.proto` `HookInput.candidate = 3` is `CandidateInput { bucket = 1, key = 2, size = 3, content_type
+  = 4, user_metadata = 5 }`. There is no body handle (byte access none, INV-EXT-32). The candidate's validation
+  receipts arrive with WP-D2-03 as a later field.
+
 #### 3.12.6 Remote and external workers
 
 [ARCH] External SDKs add claim/heartbeat/checkpoint/complete with idempotency and lease generations; large
@@ -1381,6 +1395,12 @@ pub trait Host {
     async fn request_native_operation(&self, op: ApprovedOperation, handles: &[OpaqueHandle]) -> Result<TaskHandle>;
 }
 ```
+
+Handler shape as built (#1585) [PROPOSED]: `nv_stx_plugin_sdk::CandidateFn` is `fn(&CandidateContext) ->
+Result<PrePublish, Reason>`. It is synchronous, takes the context by reference and has no `Settings` parameter yet.
+`CandidateContext` holds bucket, key, size, content type and user metadata. The sketch's `CandidateContext<Settings>`
+by value, with binding state (`state_get`, §3.12.4 0x0006) and the candidate's validation receipts, arrives with the
+host-call runtime and WP-D2-03.
 
 | SDK element | Rule | Tag |
 |---|---|---|

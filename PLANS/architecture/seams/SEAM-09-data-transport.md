@@ -399,6 +399,20 @@ ownership generation → issue a new lifetime-bound capability.
 | Unloading a worker fences outstanding work, terminates it and clears its buffers; allocation reuse requires relabelling and a fresh capability | [ARCH] (MKT §16 L714) |
 | Cancellation stops future work and lets current transfers finish or drain through their real completion contracts; it never claims to undo an issued transfer | [ARCH] (DIST §5 L138) |
 
+**Read into the relay slot as built** (R-E K1, #1393; the SEAM-09 owner's ruling of 8 November 2026) [PROPOSED]:
+
+- **Ledger.** `HostPool::over_slots` (kernel-buffers feature `relay-slots`) builds a kernel pool whose memory is a
+  session's relay slots: a sealed `SlotMemory`, so the mapping and its `unsafe` stay in the transport. nv-stx-storage
+  builds this ledger only on a session whose slot size equals the engine's read window (1 MiB), so every
+  whole-object read fits one slot. A session without the ledger copies every relayed GET as before.
+- **Hand-off.** The lb names the slot. `HostPool::grant_slot` leases it (the ownership generation is still the
+  ledger's), the read lands in it, and the sealed verifier checks it there. `VerifiedLease::hand_off` consumes the
+  lease and gives the slot to the lb unzeroed. The slot is then `HandedOff`: the pool never writes, clears or grants
+  it until the lb's next grant of it, and `RelayPool::write` refuses a handed-off slot.
+- **INV-TR-05 still holds.** The next grant gives the slot back to the same namespace with its bytes, or to another
+  owner only after `Clearing` → `Zeroed`. A lease dropped or discarded before its hand-off zeroes as usual.
+  `grant_slot` and `hand_off` also work on a heap pool.
+
 ### 3.6 `RegisteredBufferLease` and `TransferBroker`
 
 `RegisteredBufferLease`/`TransferBroker` are proposed greenfield contracts (CHECK L172-L173) named by MVP §20
