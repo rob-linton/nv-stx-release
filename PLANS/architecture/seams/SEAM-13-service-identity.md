@@ -1965,6 +1965,16 @@ decision, §3.12) or to a `planes["frontend"]` anchor (customer-managed HAProxy)
 `frontends[].identity_ref` of an approved frontend (SEAM-12); its EKU is clientAuth. The resulting peer authorizes only `GET` readiness reads. Every other listener rejects a `frontend`
 certificate at check 4 (`ID_ROLE_MISMATCH`) or check 1 (`ID_CERT_CHAIN_INVALID`) (INV-ID-48).
 
+**Consumer API `nv_stx_identity::service_peer` (S4.17, #1594)** [PROPOSED]. `ServicePeerVerifier` (the rustls
+client-certificate verifier of a `tls.service` acceptor) covers checks 1-4; passing it yields a TLS session and no
+admission. `admit_service_peer(conn, decision_bytes, now_ms, &RevocationView, policy) -> Result<AdmittedService,
+IdCode>` runs after the handshake on the chain taken from the completed connection, re-runs checks 1-4 at the
+caller's trusted time, then the feed and decision checks; only it returns an `AdmittedService`. The policy's
+`feed_cluster_id` is separate from the peer's `cluster_id`. A missing, mismatched or stale feed is
+`ID_REVOCATION_FEED_STALE` (§3.16 rule 3, fail closed). The one-call check from `(chain, decision)` bytes stays
+crate-private (INV-ID-08). Its first consumer is SEAM-12 0x0004 `cp020.telemetry.checkpoint`, which accepts
+`plugin-worker/q/cp-020`.
+
 Per-stream checks of namespace scope remain in the consuming seam (SEAM-08 §3.8, SEAM-15, SEAM-09). Identity
 rules those checks rely on [ARCH]:
 
