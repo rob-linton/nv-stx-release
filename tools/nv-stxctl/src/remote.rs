@@ -12,6 +12,14 @@
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `node reservations show [--node <node_id>]` (G1-R2): the staging budget the agent enforces and what upload sessions
+//!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
+//! - `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]` (G1-R4): the agent's own
+//!   log records, `GET /v1/system/logs`; the table is TIME SEV SVC MESSAGE, `--output json` the body; the next cursor
+//!   and a non-zero `skipped` go to stderr;
+//! - `events watch [--last-event-id <n>] [--max-seconds <s>]` (G1-R6, G1-R7): `GET /v1/events`, one line per event
+//!   (`<id> <event> <data>`, `-` for no ID) as it arrives; exit 0 when the node ends the stream or after `<s>` seconds
+//!   (1..=300, default 300), 13 when the connection fails or stays silent for twice the heartbeat interval;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
@@ -93,12 +101,15 @@ use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{
     CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
 };
+use nv_stx_mgmt_api::events::{HEARTBEAT_SECONDS, MAX_STREAM_SECONDS, SseParser, events_request};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
+use nv_stx_mgmt_api::logs::{LOGS_PATH, LogListView, MinLevel, PARAM_MIN_LEVEL};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::operation::OperationState;
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
+use nv_stx_mgmt_api::reservations::{NodeReservationsView, reservations_path};
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
@@ -123,8 +134,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node ownership list [--node <node_id>]\n          \
      node topology show [--node <node_id>]\n          \
      node resource-policy get [--node <node_id>]\n          \
+     node reservations show [--node <node_id>]\n          \
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
+     system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]\n          \
+     events watch [--last-event-id <n>] [--max-seconds <s>]   (one line per event; 1..=300 s, default 300)\n          \
      config show\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
@@ -184,8 +198,12 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "node resource-policy get",
         "system.nodes.resource_policy.get",
     ),
+    ("node reservations show", "discovery.readiness.get"),
+    ("node reservations show", "system.nodes.reservations.get"),
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
+    ("system logs list", "system.logs.list"),
+    ("events watch", "events.subscribe"),
     ("config show", "system.config.get"),
     ("me show", "me.get"),
     ("search", "search.query"),
@@ -267,6 +285,26 @@ pub(crate) enum Command {
     /// `None` reads the ID from readiness. The table is key/value rows: NODE, SOURCE, REVISION, PRESET, STATE-BUDGET
     /// and STAGING-BUDGET.
     NodeResourcePolicy(Option<String>),
+    /// `node reservations show [--node <node_id>]` (G1-R2): `GET /v1/system/nodes/{node_id}/reservations`; `None` reads
+    /// the ID from readiness. The table is key/value rows NODE, BUDGET, RESERVED and SESSIONS.
+    NodeReservations(Option<String>),
+    /// `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]` (G1-R4): `GET /v1/system/logs`
+    /// with the query words given. The table is TIME SEV SVC MESSAGE; the next cursor goes to stderr.
+    SystemLogsList {
+        /// `page_size`, decimal digits as given (the server refuses a value outside `1..=500`).
+        page_size: Option<String>,
+        /// `cursor`, the opaque `next_cursor` of an earlier page.
+        cursor: Option<String>,
+        /// `min_level`.
+        min_level: Option<MinLevel>,
+    },
+    /// `events watch [--last-event-id <n>] [--max-seconds <s>]` (G1-R6, G1-R7): `GET /v1/events`, printed as it arrives.
+    EventsWatch {
+        /// `Last-Event-ID`, decimal digits as given (the node resets on a position it does not hold).
+        last_event_id: Option<String>,
+        /// How long the watch runs at most, `1..=`[`MAX_STREAM_SECONDS`].
+        max_seconds: u64,
+    },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8): `GET /v1/system/audit` with the query words
@@ -325,6 +363,7 @@ impl Command {
             Command::NodeOwnership(None) => Some(Command::NodeOwnership(Some(id))),
             Command::NodeTopology(None) => Some(Command::NodeTopology(Some(id))),
             Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
+            Command::NodeReservations(None) => Some(Command::NodeReservations(Some(id))),
             _ => None,
         }
     }
@@ -574,6 +613,75 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `node reservations show` table (G1-R2, view v1): key/value rows NODE, BUDGET (the staging budget the agent
+/// enforces), RESERVED (what open upload sessions hold of it) and SESSIONS, the byte counts as the exact integers the
+/// body carries. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
+/// printed instead.
+pub(crate) fn reservations_table(body: &[u8]) -> Option<String> {
+    let v: NodeReservationsView = serde_json::from_slice(body).ok()?;
+    let rows = [
+        ("NODE", v.node_id),
+        ("BUDGET", v.staging.budget_bytes),
+        ("RESERVED", v.staging.reserved_bytes),
+        ("SESSIONS", v.staging.sessions.to_string()),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The `system logs list` table (G1-R5): columns TIME SEV SVC MESSAGE, one row per record in the body's order (oldest
+/// first), from each record's `ts`, `sev`, `svc` and `msg`; `-` for a member a record lacks. MESSAGE ends the line and
+/// is not padded; a control character in any cell (a newline, an escape sequence) prints as `?`, so a record can
+/// neither add a row nor drive the terminal. `None` when the body is not the list, and the raw body is printed instead
+/// (`--output json` always prints the records as stored).
+pub(crate) fn logs_table(body: &[u8]) -> Option<String> {
+    let v: LogListView = serde_json::from_slice(body).ok()?;
+    let field = |r: &serde_json::Value, k: &str| {
+        r[k].as_str()
+            .unwrap_or("-")
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect::<String>()
+    };
+    let mut rows = vec![[
+        "TIME".to_owned(),
+        "SEV".to_owned(),
+        "SVC".to_owned(),
+        "MESSAGE".to_owned(),
+    ]];
+    for r in &v.items {
+        rows.push([
+            field(r, "ts"),
+            field(r, "sev"),
+            field(r, "svc"),
+            field(r, "msg"),
+        ]);
+    }
+    let mut w = [0usize; 3];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for [t, sev, svc, msg] in rows {
+        let line = format!(
+            "{t:<w0$}  {sev:<w1$}  {svc:<w2$}  {msg}",
+            w0 = w[0],
+            w1 = w[1],
+            w2 = w[2]
+        );
+        s.push_str(line.trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `me show` table (S0.7 WP-M0-07 task 7; SEAM-17 §3.10.2): the caller's own row of the role matrix, as key/value
 /// rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` when the principal holds no node role), RESTRICTED
 /// (`host_maintenance` for the claim's restricted session, else `-`), SESSION and EXPIRES (the access token's expiry). `None` when the body is not a `MeView`, and the raw body is printed instead.
@@ -669,6 +777,19 @@ fn api_path(s: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
+/// `path`, then the query words that have a value, in the order given (`path` alone when none has).
+fn with_query(path: &str, words: &[(&str, Option<&str>)]) -> String {
+    let q: Vec<String> = words
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
+        .collect();
+    if q.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", q.join("&"))
+    }
+}
+
 /// The target of a single-`GET` command; `None` for the commands that build their own requests.
 pub(crate) fn get_target(c: &Command) -> Option<String> {
     match c {
@@ -685,17 +806,26 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeTopology(Some(id)) => Some(topology_path(id)),
         Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
-        Command::SystemAuditList { page_size, cursor } => {
-            let q: Vec<String> = [(PARAM_PAGE_SIZE, page_size), (PARAM_CURSOR, cursor)]
-                .into_iter()
-                .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}")))
-                .collect();
-            Some(if q.is_empty() {
-                AUDIT_PATH.to_owned()
-            } else {
-                format!("{AUDIT_PATH}?{}", q.join("&"))
-            })
-        }
+        Command::NodeReservations(Some(id)) => Some(reservations_path(id)),
+        Command::SystemAuditList { page_size, cursor } => Some(with_query(
+            AUDIT_PATH,
+            &[
+                (PARAM_PAGE_SIZE, page_size.as_deref()),
+                (PARAM_CURSOR, cursor.as_deref()),
+            ],
+        )),
+        Command::SystemLogsList {
+            page_size,
+            cursor,
+            min_level,
+        } => Some(with_query(
+            LOGS_PATH,
+            &[
+                (PARAM_PAGE_SIZE, page_size.as_deref()),
+                (PARAM_CURSOR, cursor.as_deref()),
+                (PARAM_MIN_LEVEL, min_level.map(MinLevel::as_str)),
+            ],
+        )),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::MeShow => Some(ME_PATH.to_owned()),
@@ -707,6 +837,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeOwnership(None)
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
+        | Command::NodeReservations(None)
+        | Command::EventsWatch { .. }
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
         | Command::UploadShow(_)
@@ -790,6 +922,29 @@ fn wait_limit(a: &str) -> Result<Duration, String> {
         .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
         .map(Duration::from_secs)
         .ok_or_else(|| format!("--wait={n}: the limit is whole seconds, 1..={WAIT_MAX_S}"))
+}
+
+/// A list's `--page-size`: decimal digits only, at most 10. The server owns the `1..=500` range (it refuses, never
+/// clamps); the CLI checks only the characters, so the value cannot reshape the query.
+///
+/// # Errors
+/// A usage message.
+fn page_size_word(n: &str) -> Result<String, String> {
+    (n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| n.to_owned())
+        .ok_or_else(|| format!("--page-size {n} is not a decimal"))
+}
+
+/// A list's `--cursor`: at most 256 of `[A-Za-z0-9_-]`, so the value cannot reshape the query.
+///
+/// # Errors
+/// A usage message.
+fn cursor_word(c: &str) -> Result<String, String> {
+    (c.len() <= 256
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| c.to_owned())
+    .ok_or_else(|| "--cursor is not a cursor this command printed".to_owned())
 }
 
 /// `https://host[:port][/]` into host and port (443 when absent). IPv6 literals are bracketed.
@@ -880,8 +1035,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D1-14: `trust update`'s `--retry`, a bare flag
     let mut retry = false;
     let mut node_flag = None;
-    // S6m-R8: `system audit list`'s own options
+    // S6m-R8: `system audit list`'s own options (G1-R4: and `system logs list`'s, with --min-level)
     let (mut page_size, mut cursor) = (None, None);
+    let mut min_level = None;
+    // G1-R7: `events watch`'s own options
+    let (mut last_event_id, mut max_seconds) = (None, None);
     // S4.2 c: `search`'s own options (with --page-size and --cursor)
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
@@ -921,6 +1079,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--node" => &mut node_flag,
             "--page-size" => &mut page_size,
             "--cursor" => &mut cursor,
+            "--min-level" => &mut min_level,
+            "--last-event-id" => &mut last_event_id,
+            "--max-seconds" => &mut max_seconds,
             "--tenant" => &mut tenant,
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
@@ -1003,26 +1164,48 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "resource-policy", "get"], None) => {
             Command::NodeResourcePolicy(node_flag.map(node_id).transpose()?)
         }
+        (["node", "reservations", "show"], None) => {
+            Command::NodeReservations(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
         (["system", "audit", "list"], None) => Command::SystemAuditList {
-            // the server owns the 1..=500 range (it refuses, never clamps); here only the characters, so neither value
-            // can reshape the query
-            page_size: page_size
+            page_size: page_size.map(page_size_word).transpose()?,
+            cursor: cursor.map(cursor_word).transpose()?,
+        },
+        (["system", "logs", "list"], None) => Command::SystemLogsList {
+            page_size: page_size.map(page_size_word).transpose()?,
+            cursor: cursor.map(cursor_word).transpose()?,
+            min_level: min_level
+                .map(|l| {
+                    MinLevel::parse(l)
+                        .ok_or_else(|| format!("--min-level {l} is not error, warn or info"))
+                })
+                .transpose()?,
+        },
+        (["events", "watch"], None) => Command::EventsWatch {
+            // the node resets on a position it does not hold; here only the characters, so the value cannot reshape
+            // the header
+            last_event_id: last_event_id
                 .map(|n| {
-                    (n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
+                    (n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
                         .then(|| n.to_owned())
-                        .ok_or_else(|| format!("--page-size {n} is not a decimal"))
+                        .ok_or_else(|| format!("--last-event-id {n} is not a decimal event ID"))
                 })
                 .transpose()?,
-            cursor: cursor
-                .map(|c| {
-                    (c.len() <= 256
-                        && c.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-                    .then(|| c.to_owned())
-                    .ok_or_else(|| "--cursor is not a cursor this command printed".to_owned())
+            max_seconds: max_seconds
+                .map(|s| {
+                    s.parse::<u64>()
+                        .ok()
+                        .filter(|v| {
+                            s.bytes().all(|b| b.is_ascii_digit())
+                                && (1..=MAX_STREAM_SECONDS).contains(v)
+                        })
+                        .ok_or_else(|| {
+                            format!("--max-seconds {s}: whole seconds, 1..={MAX_STREAM_SECONDS}")
+                        })
                 })
-                .transpose()?,
+                .transpose()?
+                .unwrap_or(MAX_STREAM_SECONDS),
         },
         (["search"], None) => {
             let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
@@ -1086,7 +1269,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
+                 `node reservations show [--node <node_id>]`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
+                 `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
+                 `events watch [--last-event-id <n>] [--max-seconds <s>]`, `config show`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -1097,12 +1283,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if (page_size.is_some() || cursor.is_some())
         && !matches!(
             command,
-            Command::SystemAuditList { .. } | Command::Search(_)
+            Command::SystemAuditList { .. } | Command::SystemLogsList { .. } | Command::Search(_)
         )
     {
         return Err(
-            "--page-size and --cursor belong to `system audit list` and `search` only".to_owned(),
+            "--page-size and --cursor belong to `system audit list`, `system logs list` and `search` only"
+                .to_owned(),
         );
+    }
+    if min_level.is_some() && !matches!(command, Command::SystemLogsList { .. }) {
+        return Err("--min-level belongs to `system logs list` only".to_owned());
+    }
+    if (last_event_id.is_some() || max_seconds.is_some())
+        && !matches!(command, Command::EventsWatch { .. })
+    {
+        return Err("--last-event-id and --max-seconds belong to `events watch` only".to_owned());
     }
     if (tenant.is_some()
         || namespace.is_some()
@@ -1123,12 +1318,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if node_flag.is_some()
         && !matches!(
             command,
-            Command::NodeOwnership(_) | Command::NodeTopology(_) | Command::NodeResourcePolicy(_)
+            Command::NodeOwnership(_)
+                | Command::NodeTopology(_)
+                | Command::NodeResourcePolicy(_)
+                | Command::NodeReservations(_)
         )
     {
         return Err(
-            "--node belongs to `node ownership list`, `node topology show` and \
-                    `node resource-policy get` only"
+            "--node belongs to `node ownership list`, `node topology show`, \
+                    `node resource-policy get` and `node reservations show` only"
                 .to_owned(),
         );
     }
@@ -1321,28 +1519,8 @@ pub(crate) fn exchange_over(
     cfg: rustls::ClientConfig,
     parts: &[&[u8]],
 ) -> Result<(u16, Vec<u8>), Failure> {
-    let unsent = |msg: String| Failure { msg, sent: false };
     let lost = |msg: String| Failure { msg, sent: true };
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| unsent(format!("{host}: {e}")))?
-        .next()
-        .ok_or_else(|| unsent(format!("{host}: no address")))?;
-    let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
-        .map_err(|e| unsent(format!("{addr}: {e}")))?;
-    tcp.set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|e| unsent(e.to_string()))?;
-    tcp.set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(|e| unsent(e.to_string()))?;
-    let name = ServerName::try_from(host.to_owned()).map_err(|e| unsent(format!("{host}: {e}")))?;
-    let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| unsent(e.to_string()))?;
-    let mut tls = StreamOwned::new(conn, tcp);
-    // the handshake first, so a refused pin is told apart from a request that may have reached the node
-    while tls.conn.is_handshaking() {
-        tls.conn
-            .complete_io(&mut tls.sock)
-            .map_err(|e| unsent(e.to_string()))?;
-    }
+    let mut tls = connect_over(host, port, cfg)?;
     for part in parts {
         tls.write_all(part).map_err(|e| lost(e.to_string()))?;
     }
@@ -1363,24 +1541,238 @@ pub(crate) fn exchange_over(
             Err(e) => return Err(lost(e.to_string())),
         }
     }
-    let at = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| lost("no complete HTTP response".to_owned()))?;
+    let (status, at) =
+        response_head(&resp)?.ok_or_else(|| lost("no complete HTTP response".to_owned()))?;
+    Ok((status, resp.get(at..).unwrap_or_default().to_vec()))
+}
+
+/// The status of a response that starts `resp`, and where its body starts; `None` while the head is incomplete.
+///
+/// # Errors
+/// A head that is not an HTTP/1 status line in UTF-8.
+fn response_head(resp: &[u8]) -> Result<Option<(u16, usize)>, Failure> {
+    let lost = |msg: &str| Failure {
+        msg: msg.to_owned(),
+        sent: true,
+    };
+    let Some(at) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
     let head = std::str::from_utf8(resp.get(..at).unwrap_or_default())
-        .map_err(|_| lost("response head is not UTF-8".to_owned()))?;
+        .map_err(|_| lost("response head is not UTF-8"))?;
     let status = head
         .split(' ')
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|_| head.starts_with("HTTP/1."))
-        .ok_or_else(|| lost("no HTTP status line".to_owned()))?;
-    Ok((
-        status,
-        resp.get(at.saturating_add(4)..)
-            .unwrap_or_default()
-            .to_vec(),
-    ))
+        .ok_or_else(|| lost("no HTTP status line"))?;
+    Ok(Some((status, at.saturating_add(4))))
+}
+
+/// One verified connection to `host:port` under `cfg`, its handshake completed before any request byte is written,
+/// with [`IO_TIMEOUT`] on reads and writes.
+///
+/// # Errors
+/// A [`Failure`] with nothing sent.
+fn connect_over(
+    host: &str,
+    port: u16,
+    cfg: rustls::ClientConfig,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, Failure> {
+    let unsent = |msg: String| Failure { msg, sent: false };
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| unsent(format!("{host}: {e}")))?
+        .next()
+        .ok_or_else(|| unsent(format!("{host}: no address")))?;
+    let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
+        .map_err(|e| unsent(format!("{addr}: {e}")))?;
+    tcp.set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|e| unsent(e.to_string()))?;
+    tcp.set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|e| unsent(e.to_string()))?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| unsent(format!("{host}: {e}")))?;
+    let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| unsent(e.to_string()))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+    // the handshake first, so a refused pin is told apart from a request that may have reached the node
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| unsent(e.to_string()))?;
+    }
+    Ok(tls)
+}
+
+/// `events watch` (G1-R6, G1-R7): `GET /v1/events` with `Last-Event-ID` when given, over one verified connection. A
+/// 200 prints each event as it arrives, one line `<id> <event> <data>` (`-` for no ID; a control character prints as
+/// `?`), and exits 0 when the node ends the stream or when `max` has passed. Any other status prints its body and exits
+/// by its problem, as every verb does. A read that sees no byte (event or heartbeat) for twice the node's heartbeat
+/// interval, or a connection that fails, is a transport failure (13); nothing was changed, so never "outcome unknown".
+#[allow(clippy::too_many_arguments)]
+fn events_watch(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    last_event_id: Option<&str>,
+    max: Duration,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let req = match events_request(host, token, USER_AGENT, last_event_id) {
+        Ok(q) => q,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+            return EXIT_USAGE;
+        }
+    };
+    let mut cfg = match mgmt_client_config(pin) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return EXIT_TRANSPORT;
+        }
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let deadline = Instant::now() + max;
+    // the node writes at least a heartbeat every HEARTBEAT_SECONDS while the stream is open
+    let silence = Duration::from_secs(HEARTBEAT_SECONDS.saturating_mul(2));
+    let mut tls = match connect_over(&r.host, r.port, cfg) {
+        Ok(t) => t,
+        Err(f) => return fail(r, f, err),
+    };
+    if let Err(e) = tls.write_all(req.as_bytes()).and_then(|()| tls.flush()) {
+        return fail(
+            r,
+            Failure {
+                msg: e.to_string(),
+                sent: true,
+            },
+            err,
+        );
+    }
+    let mut resp = Vec::new();
+    let mut head: Option<(u16, usize)> = None;
+    let mut parser = SseParser::default();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Err(e) = tls.sock.set_read_timeout(Some(left.min(silence))) {
+            return fail(
+                r,
+                Failure {
+                    msg: e.to_string(),
+                    sent: true,
+                },
+                err,
+            );
+        }
+        let n = match tls.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && head.is_some() => break,
+            // the watch's own bound passed while the node was quiet: a clean end
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && Instant::now() >= deadline =>
+            {
+                break;
+            }
+            Err(e) => {
+                return fail(
+                    r,
+                    Failure {
+                        msg: e.to_string(),
+                        sent: true,
+                    },
+                    err,
+                );
+            }
+        };
+        let bytes = chunk.get(..n).unwrap_or_default();
+        match head {
+            Some((200, _)) => print_events(&mut parser, bytes, out),
+            Some(_) => {
+                resp.extend_from_slice(bytes);
+                if resp.len() > MAX_RESPONSE {
+                    return fail(
+                        r,
+                        Failure {
+                            msg: "response larger than 1 MiB".to_owned(),
+                            sent: true,
+                        },
+                        err,
+                    );
+                }
+            }
+            None => {
+                resp.extend_from_slice(bytes);
+                match response_head(&resp) {
+                    Ok(Some((status, at))) => {
+                        head = Some((status, at));
+                        print_identity(r, pin, err);
+                        if status == 200 {
+                            let rest = resp.split_off(at);
+                            print_events(&mut parser, &rest, out);
+                        }
+                    }
+                    Ok(None) if resp.len() > MAX_RESPONSE => {
+                        return fail(
+                            r,
+                            Failure {
+                                msg: "no complete HTTP response".to_owned(),
+                                sent: true,
+                            },
+                            err,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(f) => return fail(r, f, err),
+                }
+            }
+        }
+    }
+    match head {
+        Some((200, _)) => 0,
+        Some((status, at)) => {
+            print_body(r, resp.get(at..).unwrap_or_default(), out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(resp.get(at..).unwrap_or_default())
+        }
+        None => fail(
+            r,
+            Failure {
+                msg: "no complete HTTP response".to_owned(),
+                sent: true,
+            },
+            err,
+        ),
+    }
+}
+
+/// Reports a failed watch: a watch changes nothing, so every failure is a transport failure, never "outcome unknown".
+fn fail(r: &Remote, f: Failure, err: &mut impl Write) -> u8 {
+    report_failure(r, &f, err);
+    EXIT_TRANSPORT
+}
+
+/// Feeds `bytes` of an event stream to `parser` and prints each complete event as one line.
+fn print_events(parser: &mut SseParser, bytes: &[u8], out: &mut impl Write) {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    for e in parser.push(bytes) {
+        let id = e.id.as_deref().map_or_else(|| "-".to_owned(), clean);
+        let _ = writeln!(out, "{id} {} {}", clean(&e.event), clean(&e.data));
+    }
+    let _ = out.flush();
 }
 
 /// The exit code of a non-2xx response: its problem's kind and effect, else 1.
@@ -1670,7 +2062,8 @@ pub(crate) fn run_paced(
         | Command::NodeServices(None)
         | Command::NodeOwnership(None)
         | Command::NodeTopology(None)
-        | Command::NodeResourcePolicy(None) => {
+        | Command::NodeResourcePolicy(None)
+        | Command::NodeReservations(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -1741,6 +2134,22 @@ pub(crate) fn run_paced(
         Command::FamilyStatus(f) => {
             return family::run(r, pin, &host, token.as_deref(), f, out, err);
         }
+        Command::EventsWatch {
+            last_event_id,
+            max_seconds,
+        } => {
+            let max = Duration::from_secs(*max_seconds);
+            return events_watch(
+                r,
+                pin,
+                &host,
+                token.as_deref(),
+                last_event_id.as_deref(),
+                max,
+                out,
+                err,
+            );
+        }
         c => match get_target(c) {
             Some(target) => (
                 get_request(&target, &host, token.as_deref(), USER_AGENT),
@@ -1766,6 +2175,8 @@ pub(crate) fn run_paced(
                     Command::NodeTopology(_) => topology_table(&body),
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     Command::SystemAuditList { .. } => audit_table(&body),
+                    Command::NodeReservations(_) => reservations_table(&body),
+                    Command::SystemLogsList { .. } => logs_table(&body),
                     Command::ConfigShow => config_table(&body),
                     Command::MeShow => me_table(&body),
                     Command::Search(_) => search_table(&body),
@@ -1790,6 +2201,18 @@ pub(crate) fn run_paced(
                     .and_then(|v| v.next_cursor)
             {
                 let _ = writeln!(err, "next cursor: {c}");
+            }
+            // G1-R5: as the audit list, the cursor and a count of unreadable lines go to stderr
+            if matches!(command, Command::SystemLogsList { .. })
+                && (200..300).contains(&status)
+                && let Ok(v) = serde_json::from_slice::<LogListView>(&body)
+            {
+                if v.skipped > 0 {
+                    let _ = writeln!(err, "skipped: {} unreadable line(s)", v.skipped);
+                }
+                if let Some(c) = v.next_cursor {
+                    let _ = writeln!(err, "next cursor: {c}");
+                }
             }
             match table {
                 Some(t) => {

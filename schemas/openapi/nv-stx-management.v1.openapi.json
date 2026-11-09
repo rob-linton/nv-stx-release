@@ -305,6 +305,27 @@
         "required": ["key_id", "alg", "fingerprint"],
         "type": "object"
       },
+      "LogRecordList": {
+        "description": "GET /v1/system/logs (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1): nv-stx-mgmt-api `logs::LogListView`. One page of the node agent's own nvstx.log.v1 records, oldest first (the rotated file, then the current one). Each item is a stored record exactly as the agent's sink wrote it (already through SEAM-18's encoder and its deny-by-default sensitivity filter): never re-rendered, no member added. next_cursor is null when no further record matched at the time of reading; skipped counts the stored lines in the page's range that are not nvstx.log.v1 JSON objects (never served). A response view: clients ignore members they do not know",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "items": {
+            "items": {
+              "description": "A stored SEAM-18 nvstx.log.v1 record (schema, ts, clk, mono_ns, sev, scope, svc, boot, msg, f, origin, ...), as written",
+              "properties": { "schema": { "enum": ["nvstx.log.v1"], "type": "string" } },
+              "required": ["schema"],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "next_cursor": { "type": ["string", "null"] },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "skipped": { "minimum": 0, "type": "integer" }
+        },
+        "required": ["node_id", "authority_scope", "items", "next_cursor", "skipped"],
+        "type": "object"
+      },
       "LoginRequest": {
         "additionalProperties": false,
         "properties": {
@@ -384,6 +405,24 @@
           "verification_policy",
           "footprint"
         ],
+        "type": "object"
+      },
+      "NodeReservations": {
+        "description": "GET /v1/system/nodes/{node_id}/reservations (SEAM-17 §3.12 node routes, self only; view v1): nv-stx-mgmt-api `reservations::NodeReservationsView`. staging.budget_bytes is the staging budget the agent enforces (resource-policy's enforced.staging_budget_bytes); staging.reserved_bytes is the sum of total_size over the upload sessions the reserve check counts (the same sum it enforces), staging.sessions how many sessions that is. Byte counts are decimal strings. Node-wide: no upload ID, principal or name. A response view: clients ignore members they do not know",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "staging": {
+            "properties": {
+              "budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+              "reserved_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "sessions": { "minimum": 0, "type": "integer" }
+            },
+            "required": ["budget_bytes", "reserved_bytes", "sessions"],
+            "type": "object"
+          }
+        },
+        "required": ["node_id", "authority_scope", "staging"],
         "type": "object"
       },
       "NodeResourceOwnership": {
@@ -1382,6 +1421,37 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/events": {
+      "get": {
+        "operationId": "events.subscribe",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "The event stream (text/event-stream)" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Server-sent events of the node's administrative events (SEAM-17 §3.12 Evidence row, L3081; owner rulings G1-R6..R9), text/event-stream: each event is one J1 audit record /v1/system/audit serves, in the same projection: id the record's audit position (decimal), event audit, data the same JSON item the audit list serves. Last-Event-ID resumes after that position; absent, the stream starts from now (new records only). A position the node does not hold, or a malformed one, gets exactly one event reset with data {} first, then the stream from the oldest retained record. The node polls at most once per second, sends a ': hb' comment every 15 s and closes the stream after at most 300 s (reconnect with Last-Event-ID). Authorization is re-evaluated before every write: an expired or revoked session or a lost node.admin ends the stream. At most 4 streams per agent; another is 503 ERR_RESERVE_EXHAUSTED. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:events.subscribe",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/health": {
       "get": {
         "operationId": "discovery.health.get",
@@ -1783,6 +1853,50 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/logs": {
+      "get": {
+        "operationId": "system.logs.list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": { "default": 100, "maximum": 500, "minimum": 1, "type": "integer" }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LogRecordList" } }
+            },
+            "description": "One page of the node agent's log records"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node agent's own nvstx.log.v1 records (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1, owner rulings G1-R3..R5), oldest first: the rotated file, then the current one (at most 4 MiB together). Each item is a stored record exactly as written, already through SEAM-18's encoder and its deny-by-default sensitivity filter: never re-rendered, no member added. A stored line that is not a nvstx.log.v1 JSON object is never served, only counted in skipped. Query: page_size 1..=500 (default 100) and cursor as for /v1/system/audit, plus min_level (error, warn or info; absent serves every record); any other parameter or value is 422 validation_failed, never clamped. A cursor that does not decode, has the wrong version, is bound to another principal, node, filter or file, or names a position rotated away is 400 MGT_INVALID_CURSOR, identically, never a silent skip. Needs an unrestricted node.admin session; an unreadable log directory is 503, never an empty list",
+        "x-nv-stx-action": "mgmt:system.logs.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/nodes/{node_id}": {
       "get": {
         "operationId": "system.nodes.get",
@@ -1801,6 +1915,43 @@
         "security": [{ "session": [] }],
         "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/reservations": {
+      "get": {
+        "operationId": "system.nodes.reservations.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeReservations" } }
+            },
+            "description": "The node's staging budget and reservations"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's package staging reservations (SEAM-17 §3.12 node routes, self only; view v1, owner rulings G1-R1/R2): staging.budget_bytes is the staging budget the agent enforces (the value resource-policy shows under enforced.staging_budget_bytes), staging.reserved_bytes the sum of total_size over the upload sessions the reserve check counts (the same sum it enforces) and staging.sessions how many sessions that sum covers; byte counts are decimal strings. Node-wide: no upload ID, principal or name. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never zeros. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.reservations.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

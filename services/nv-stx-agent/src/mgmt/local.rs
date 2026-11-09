@@ -141,6 +141,11 @@ pub(crate) struct ClaimHost {
     /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
     /// attached, and the route answers 503.
     pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
+    /// The agent's log directory ([`crate::log_sink`]) behind `GET /v1/system/logs`; `None` until attached, and the
+    /// route answers 503, never an empty list.
+    pub(crate) log_dir: Option<std::path::PathBuf>,
+    /// The open `GET /v1/events` streams and their clocks (SEAM-17 owner rulings G1-R7, G1-R8).
+    pub(crate) event_streams: super::events::EventStreams,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -259,6 +264,10 @@ impl ClaimHost {
                 devmode: None,
                 console: None,
                 broker: None,
+                log_dir: None,
+                event_streams: super::events::EventStreams::new(
+                    super::events::StreamTiming::PRODUCTION,
+                ),
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
@@ -337,6 +346,19 @@ impl ClaimHost {
         resources: Option<nv_stx_config::bootstrap::Resources>,
     ) -> Self {
         self.resource_policy = resources;
+        self
+    }
+
+    /// The host serving the agent's log directory at `GET /v1/system/logs` (SEAM-17 owner ruling G1-R3).
+    pub(crate) fn with_log_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.log_dir = dir;
+        self
+    }
+
+    /// The host with `GET /v1/events` streams on other clocks (a test shortens them).
+    #[cfg(test)]
+    pub(crate) fn with_event_timing(mut self, timing: super::events::StreamTiming) -> Self {
+        self.event_streams = super::events::EventStreams::new(timing);
         self
     }
 

@@ -506,6 +506,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
         // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
         .with_resource_policy(Some(resources))
+        // the log directory the sink writes (attached above), served read-only at GET /v1/system/logs
+        .with_log_dir(Some(root.join(crate::log_sink::LOG_SUBDIR)))
         .with_packages(packages.clone())
         .with_footprint(footprint)
         .with_devmode(devmode.clone())

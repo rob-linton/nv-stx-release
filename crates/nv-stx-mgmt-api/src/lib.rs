@@ -20,9 +20,13 @@ pub mod console;
 pub mod dev;
 /// Discovery bodies (SEAM-17 §3.11, §3.25): capabilities, readiness and the served OpenAPI document.
 pub mod discovery;
+/// The node's administrative event stream (SEAM-17 §3.12 Evidence row): `GET /v1/events`, `text/event-stream`.
+pub mod events;
 pub mod footprint;
 pub mod generated;
 pub mod health;
+/// The node agent's own `nvstx.log.v1` log (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4): `GET /v1/system/logs`.
+pub mod logs;
 pub mod meta;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;
@@ -34,6 +38,9 @@ pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+/// The node's package staging reservations (SEAM-17 §3.12 node routes):
+/// `GET /v1/system/nodes/{node_id}/reservations`.
+pub mod reservations;
 /// The node's resource policy view (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`):
 /// `GET /v1/system/nodes/{node_id}/resource-policy`.
 pub mod resource_policy;

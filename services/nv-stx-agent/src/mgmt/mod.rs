@@ -14,9 +14,13 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+// GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
+pub(crate) mod events;
 pub(crate) mod identity;
 pub(crate) mod listener;
 pub(crate) mod local;
+// GET /v1/system/logs: the agent's own nvstx.log.v1 file (SEAM-17 owner rulings G1-R3..R5)
+pub(crate) mod log_read;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;

@@ -547,6 +547,24 @@
           }
         }
       },
+      "NodeReservations": {
+        "type": "object",
+        "description": "GET /v1/system/nodes/{node_id}/reservations (SEAM-17 §3.12 node routes, self only; view v1): nv-stx-mgmt-api `reservations::NodeReservationsView`. staging.budget_bytes is the staging budget the agent enforces (resource-policy's enforced.staging_budget_bytes); staging.reserved_bytes is the sum of total_size over the upload sessions the reserve check counts (the same sum it enforces), staging.sessions how many sessions that is. Byte counts are decimal strings. Node-wide: no upload ID, principal or name. A response view: clients ignore members they do not know",
+        "required": ["node_id", "authority_scope", "staging"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "staging": {
+            "type": "object",
+            "required": ["budget_bytes", "reserved_bytes", "sessions"],
+            "properties": {
+              "budget_bytes": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+              "reserved_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+              "sessions": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      },
       "AuditEventList": {
         "type": "object",
         "description": "GET /v1/system/audit (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1): nv-stx-mgmt-api `audit::AuditListView`. One page of this node's SEAM-18 audit events from its host journal, in ascending journal position (the record's sequence number, a decimal string); time is advisory. next_cursor is null when nothing followed at the time of reading; truncated_before is the first retained position when records before the page's start were removed, else null; independent_copy is none (the host journal has no R2 copy). An item is an event or, for a record that does not decode, {position, unreadable: true}. Every u64 is a decimal string. A response view: clients ignore members they do not know",
@@ -635,6 +653,27 @@
           "next_cursor": { "type": ["string", "null"] },
           "truncated_before": { "type": ["string", "null"], "pattern": "^[1-9][0-9]{0,19}$" },
           "independent_copy": { "type": "string", "enum": ["none"] }
+        }
+      },
+      "LogRecordList": {
+        "type": "object",
+        "description": "GET /v1/system/logs (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1): nv-stx-mgmt-api `logs::LogListView`. One page of the node agent's own nvstx.log.v1 records, oldest first (the rotated file, then the current one). Each item is a stored record exactly as the agent's sink wrote it (already through SEAM-18's encoder and its deny-by-default sensitivity filter): never re-rendered, no member added. next_cursor is null when no further record matched at the time of reading; skipped counts the stored lines in the page's range that are not nvstx.log.v1 JSON objects (never served). A response view: clients ignore members they do not know",
+        "required": ["node_id", "authority_scope", "items", "next_cursor", "skipped"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "items": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "type": "object",
+              "description": "A stored SEAM-18 nvstx.log.v1 record (schema, ts, clk, mono_ns, sev, scope, svc, boot, msg, f, origin, ...), as written",
+              "required": ["schema"],
+              "properties": { "schema": { "type": "string", "enum": ["nvstx.log.v1"] } }
+            }
+          },
+          "next_cursor": { "type": ["string", "null"] },
+          "skipped": { "type": "integer", "minimum": 0 }
         }
       },
       "SystemHealth": {

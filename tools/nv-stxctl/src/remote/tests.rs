@@ -787,6 +787,28 @@ fn cli_calls_resolve_to_their_operations() {
                 cursor: None,
             }),
         ),
+        // G1-R2: node reservations show without --node reads readiness first, then the item
+        (
+            "node reservations show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node reservations show",
+            get(Command::NodeReservations(Some(ND.to_owned()))),
+        ),
+        (
+            "system logs list",
+            get(Command::SystemLogsList {
+                page_size: None,
+                cursor: None,
+                min_level: None,
+            }),
+        ),
+        // G1-R6: the watch builds its own head (Last-Event-ID), the same one events_watch sends
+        (
+            "events watch",
+            events_request("h:1", None, "t", Some("7")).unwrap(),
+        ),
         ("system health show", get(Command::SystemHealthShow)),
         ("config show", get(Command::ConfigShow)),
         ("me show", get(Command::MeShow)),
@@ -3316,4 +3338,292 @@ fn the_me_show_verb() {
     for bad in [extra.as_str(), r#"{"node_id":"nd_x"}"#, "not json"] {
         assert_eq!(me_table(bad.as_bytes()), None, "{bad}");
     }
+}
+
+/// A node reservations view v1 body (G1-R2).
+const RESV: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","staging":{"budget_bytes":"2147483648","reserved_bytes":"12","sessions":2}}"#;
+
+/// `node reservations show [--node <node_id>]` (G1-R2). ALLOW: it parses with and without `--node`; without it the run
+/// sends readiness, then the item under readiness's `node_id`, and prints NODE, BUDGET, RESERVED and SESSIONS with the
+/// exact integers; `--output json` prints the body unchanged. DENY: a bad `--node`, an extra word or another verb's
+/// option is a usage error; a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_reservations_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "reservations", "show"]),
+        Ok(Command::NodeReservations(None))
+    );
+    assert_eq!(
+        parse(&["node", "reservations", "show", "--node", ND]),
+        Ok(Command::NodeReservations(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "reservations", "show", "--node", "x"][..],
+        &["node", "reservations", "show", ND],
+        &["node", "reservations"],
+        &["node", "reservations", "show", "--page-size", "1"],
+        &["node", "reservations", "show", "--min-level", "warn"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node reservations show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeReservations(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/reservations"))
+    );
+    assert_eq!(get_target(&Command::NodeReservations(None)), None);
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = reservations_table(RESV.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("BUDGET", "2147483648"),
+            row("RESERVED", "12"),
+            row("SESSIONS", "2"),
+        ]
+    );
+    assert_eq!(reservations_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/reservations HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeReservations(None),
+        Output::Table,
+        vec![(200, ready), (200, RESV.to_owned())],
+        "resv-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeReservations(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, RESV.to_owned())],
+        "resv-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, RESV.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeReservations(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "resv-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A log list body (G1-R5): two records as the agent's sink writes them, one with a newline and an escape in its
+/// message.
+const LOGS: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","items":[{"schema":"nvstx.log.v1","ts":"2026-11-10T01:00:00.000000001Z","sev":"WARN","svc":"agent","msg":"journal share low"},{"schema":"nvstx.log.v1","ts":"2026-11-10T01:00:01.000000001Z","sev":"ERROR","svc":"agent","msg":"line\nforged \u001b[2J"}],"next_cursor":"01ab","skipped":1}"#;
+
+/// `system logs list` (G1-R4, G1-R5). ALLOW: the query words parse into `page_size`, `cursor` and `min_level` in that
+/// order; the table is TIME SEV SVC MESSAGE with control characters shown as `?` (a record cannot add a row); the
+/// cursor and the skipped count go to stderr, never stdout; `--output json` is the body unchanged. DENY: a level
+/// outside error|warn|info, a query-shaping value, `--min-level` on another verb, and `--page-size` on `events watch`
+/// are usage errors.
+#[test]
+fn the_logs_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let list = |p: Option<&str>, c: Option<&str>, l: Option<MinLevel>| Command::SystemLogsList {
+        page_size: p.map(str::to_owned),
+        cursor: c.map(str::to_owned),
+        min_level: l,
+    };
+    assert_eq!(
+        parse(&["system", "logs", "list"]),
+        Ok(list(None, None, None))
+    );
+    assert_eq!(
+        parse(&[
+            "system",
+            "logs",
+            "list",
+            "--min-level",
+            "error",
+            "--cursor",
+            "01ab",
+            "--page-size",
+            "2"
+        ]),
+        Ok(list(Some("2"), Some("01ab"), Some(MinLevel::Error)))
+    );
+    for bad in [
+        &["system", "logs", "list", "--min-level", "debug"][..],
+        &["system", "logs", "list", "--min-level", "WARN"],
+        &["system", "logs", "list", "--page-size", "2&x=1"],
+        &["system", "logs", "list", "--cursor", "a&kind=x"],
+        &["system", "logs", "list", "extra"],
+        &["system", "audit", "list", "--min-level", "warn"],
+        &["events", "watch", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains(
+        "system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]"
+    ));
+    assert_eq!(
+        get_target(&list(None, None, None)),
+        Some("/v1/system/logs".to_owned())
+    );
+    assert_eq!(
+        get_target(&list(Some("0"), Some("01ab"), Some(MinLevel::Info))),
+        Some("/v1/system/logs?page_size=0&cursor=01ab&min_level=info".to_owned()),
+        "the server, not the CLI, refuses a page size outside 1..=500"
+    );
+    let t = logs_table(LOGS.as_bytes()).unwrap();
+    assert_eq!(
+        t,
+        "TIME                            SEV    SVC    MESSAGE\n\
+         2026-11-10T01:00:00.000000001Z  WARN   agent  journal share low\n\
+         2026-11-10T01:00:01.000000001Z  ERROR  agent  line?forged ?[2J\n"
+    );
+    assert_eq!(logs_table(br#"{"x":1}"#), None);
+
+    let cmd = || list(Some("2"), None, Some(MinLevel::Warn));
+    let (code, out, lines, err) =
+        run_seq_err(cmd(), Output::Table, vec![(200, LOGS.to_owned())], "logs-t");
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/system/logs?page_size=2&min_level=warn HTTP/1.1".to_owned()]
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), t);
+    assert!(err.contains("next cursor: 01ab\n"), "{err}");
+    assert!(err.contains("skipped: 1 unreadable line(s)\n"), "{err}");
+    let (code, out, _, err) =
+        run_seq_err(cmd(), Output::Json, vec![(200, LOGS.to_owned())], "logs-j");
+    assert_eq!(code, 0);
+    assert_eq!(out, LOGS.as_bytes(), "json is the body unchanged");
+    assert!(err.contains("next cursor: 01ab\n"), "{err}");
+    let (code, out, _, err) = run_seq_err(
+        cmd(),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "logs-401",
+    );
+    assert_eq!(code, 3);
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+    assert!(!err.contains("next cursor"), "{err}");
+}
+
+/// An event stream body: an audit event, a heartbeat, a reset, and an event whose data carries an escape sequence.
+const SSE: &str = "id: 7\nevent: audit\ndata: {\"position\":\"7\"}\n\n: hb\n\nevent: reset\ndata: {}\n\nid: 9\nevent: audit\ndata: x\u{1b}[2Jy\n\n";
+
+/// `events watch` (G1-R6, G1-R7). ALLOW: it parses (`--max-seconds` defaults to 300); against the double it sends
+/// `GET /v1/events` with the session and prints one line per event, heartbeats dropped and control characters shown as
+/// `?`, exiting 0 when the node ends the stream; with `--last-event-id` the head carries `Last-Event-ID`, and against a
+/// node that keeps the stream open it stops at `--max-seconds` and exits 0. DENY: a non-decimal or oversized ID, a
+/// `--max-seconds` outside 1..=300, the options on another verb, a 401 (the raw problem, exit 3, no event lines).
+#[test]
+fn the_events_watch_verb_parses_prints_and_stops() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let watch = |l: Option<&str>, s: u64| Command::EventsWatch {
+        last_event_id: l.map(str::to_owned),
+        max_seconds: s,
+    };
+    assert_eq!(parse(&["events", "watch"]), Ok(watch(None, 300)));
+    assert_eq!(
+        parse(&[
+            "events",
+            "watch",
+            "--last-event-id",
+            "42",
+            "--max-seconds",
+            "5"
+        ]),
+        Ok(watch(Some("42"), 5))
+    );
+    for bad in [
+        &["events", "watch", "--last-event-id", "4 2"][..],
+        &["events", "watch", "--last-event-id", "-1"],
+        &[
+            "events",
+            "watch",
+            "--last-event-id",
+            "123456789012345678901",
+        ],
+        &["events", "watch", "--max-seconds", "0"],
+        &["events", "watch", "--max-seconds", "301"],
+        &["events", "watch", "--max-seconds", "+5"],
+        &["events", "watch", "extra"],
+        &["system", "audit", "list", "--last-event-id", "1"],
+        &["health", "show", "--max-seconds", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("events watch [--last-event-id <n>] [--max-seconds <s>]"));
+    assert_eq!(get_target(&watch(None, 300)), None);
+
+    let (code, out, lines) = run_seq(
+        watch(None, 300),
+        Output::Table,
+        vec![(200, SSE.to_owned())],
+        "watch-end",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(lines, vec!["GET /v1/events HTTP/1.1".to_owned()]);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "7 audit {\"position\":\"7\"}\n- reset {}\n9 audit x?[2Jy\n"
+    );
+    let (code, out, _) = run_seq(
+        watch(None, 300),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "watch-401",
+    );
+    assert_eq!(code, 3);
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+
+    // a node that keeps the stream open: the watch ends itself at --max-seconds
+    let d = tmp("watch-open");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if tls.read(&mut b).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(b[0]);
+        }
+        let _ = tx.send(String::from_utf8(head).unwrap());
+        let _ = tls.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+              id: 3\nevent: audit\ndata: {}\n\n",
+        );
+        let _ = tls.flush();
+        std::thread::sleep(Duration::from_secs(4));
+    });
+    let mut r = remote(port, ca);
+    r.command = watch(Some("2"), 1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let started = Instant::now();
+    let code = run_paced(&r, &process_owns, Pace::REAL, &mut out, &mut err);
+    let took = started.elapsed();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(String::from_utf8(out).unwrap(), "3 audit {}\n");
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(3_000),
+        "{took:?}"
+    );
+    let head = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(head.starts_with("GET /v1/events HTTP/1.1\r\n"), "{head}");
+    assert!(head.contains("\r\nLast-Event-ID: 2\r\n"), "{head}");
+    let _ = std::fs::remove_dir_all(d);
 }

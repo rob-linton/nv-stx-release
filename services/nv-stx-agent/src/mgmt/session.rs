@@ -242,25 +242,53 @@ pub(crate) enum Answer {
     Throttled(u32),
     /// The §3.8 401 with `www-authenticate: Bearer`.
     Unauthenticated(ErrorCode),
+    /// An accepted `GET /v1/events` (SEAM-17 owner ruling G1-R9): [`super::events::run`] writes the head and the
+    /// events once the request's deadline is over.
+    Stream(super::events::EventStream),
 }
 
-/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it.
+/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it. The
+/// request and its answer run under the listener's request deadline ([`super::listener::HEAD_TIMEOUT`]); an accepted
+/// event stream then runs to its own bounds (G1-R7, G1-R9), every other answer is unchanged.
 pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) {
+    let Ok(Some(stream)) = tokio::time::timeout(
+        super::listener::HEAD_TIMEOUT,
+        respond_once(s, source, host, authority),
+    )
+    .await
+    else {
+        return;
+    };
+    super::events::run(s, stream, host).await;
+    let _ = s.shutdown().await;
+}
+
+/// One request and its answer; an accepted event stream is returned unanswered, for [`respond`] to run.
+async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    host: &Arc<ClaimHost>,
+    authority: Authority,
+) -> Option<super::events::EventStream> {
     let src = source.clone();
     // minted before the route, so a batch's audit record and the answer's problem carry the one request ID; no ID
     // from the CSPRNG: closed, nothing run or rendered
     let Some(request) = super::listener::mint_request_id() else {
         let _ = s.shutdown().await;
-        return;
+        return None;
     };
     let answer = match read_head(s).await {
         Ok(head) => route(s, head, source, host, authority, &request).await,
         Err(r) => Answer::Refused(r),
+    };
+    let answer = match answer {
+        Answer::Stream(stream) => return Some(stream),
+        a => a,
     };
     // only the login route answers these two (SEAM-14 §3.5.1, INV-AUZ-41)
     let refused_login = match &answer {
@@ -304,7 +332,8 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             &body,
         )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
-        Answer::Refused(Refusal::Close) => None,
+        // returned to `respond` above, never rendered here
+        Answer::Refused(Refusal::Close) | Answer::Stream(_) => None,
         Answer::Refused(Refusal::Problem {
             code,
             status,
@@ -355,6 +384,7 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         let h = Arc::clone(host);
         let _ = tokio::task::spawn_blocking(move || h.login_refused(r, &src)).await;
     }
+    None
 }
 
 /// Reads one request head (a malformed request line closes with nothing rendered, as before PR-3) and its framing.
@@ -489,6 +519,9 @@ async fn route<S: AsyncRead + Unpin>(
     if super::upgrades::is_route(&head.method, &head.target) {
         return super::upgrades::route(s, head, &session, host, request).await;
     }
+    // G1-R8: an event stream verifies the request's bearer again before every write, so it keeps the headers
+    let mut head = head;
+    let headers = std::mem::replace(&mut head.headers, Headers::from_pairs(Vec::new()));
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -546,10 +579,18 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.topology.get" => node_topology(&params, &session, host),
         // node.toml's effective [resources] (SEAM-19 §3.10), self only, for node.admin only
         "system.nodes.resource_policy.get" => node_resource_policy(&params, &session, host),
+        // G1-R1/R2: the staging budget and the reserved bytes, self only, for node.admin only
+        "system.nodes.reservations.get" => node_reservations(&params, &session, host),
         // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
         "system.audit.list" => {
             system_audit(rq.target.split_once('?').map(|(_, q)| q), &session, host)
         }
+        // G1-R3..R5: the agent's own nvstx.log.v1 records, for node.admin only
+        "system.logs.list" => {
+            system_logs(rq.target.split_once('?').map(|(_, q)| q), &session, host)
+        }
+        // G1-R6..R9: the audit records as server-sent events, for node.admin only
+        "events.subscribe" => super::events::subscribe(headers, &session, host),
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
         // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
@@ -776,6 +817,68 @@ fn node_resource_policy(params: &[(&str, &str)], v: &VerifiedSession, host: &Cla
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
     json_200(&resource_policy_view(own, resources))
+}
+
+/// `GET /v1/system/nodes/{node_id}/reservations` (SEAM-17 §3.12; owner rulings G1-R1, G1-R2; view v1): the staging
+/// budget the packages store enforces and what the open upload sessions reserve against it, self only at node.admin,
+/// the guards before the source as for resource-policy. No packages store is 503, never zeros (SEAM-17 INV-MGT-04).
+fn node_reservations(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(packages) = host.packages.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    // G1-R2: the one sum the reserve check enforces, never a second computation
+    let (budget, reserved, sessions) = packages.reservations();
+    json_200(&nv_stx_mgmt_api::reservations::NodeReservationsView::new(
+        own,
+        budget.get(),
+        reserved,
+        u32::try_from(sessions).unwrap_or(u32::MAX),
+    ))
+}
+
+/// `GET /v1/system/logs` (SEAM-17 §3.12 Evidence row; owner rulings G1-R3..R5): one page of the agent's own
+/// `nvstx.log.v1` records, oldest first, each served as stored. Guard order as the audit list's: the session (401),
+/// node.admin (403), the query (422, then 400 for a cursor), then the log directory; an unreadable directory is 503,
+/// never an empty list (SEAM-17 INV-MGT-04).
+fn system_logs(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    use super::log_read::{QueryError, page, parse_query, snapshot};
+    // SEAM-14 INV-AUZ-13: the node's log is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    // SEAM-17 INV-MGT-09: every bad cursor is the one refusal
+    let cursor_refused =
+        || Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_INVALID_CURSOR));
+    let q = match parse_query(query) {
+        Ok(q) => q,
+        Err(QueryError::Field(f)) => return Answer::Refused(Refusal::field(f)),
+        Err(QueryError::Cursor) => return cursor_refused(),
+    };
+    let unavailable = || Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    let Some(dir) = host.log_dir.as_deref() else {
+        return unavailable();
+    };
+    let files = match snapshot(dir) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(error = %e, "system logs: the log directory cannot be read");
+            return unavailable();
+        }
+    };
+    let principal = *v.principal_id.as_bytes();
+    let (items, next, skipped) = match page(&files, q, &principal, host.node.as_bytes()) {
+        Ok(p) => p,
+        Err(_) => return cursor_refused(),
+    };
+    nv_stx_mgmt_api::logs::write_list(&host.node.to_text(), &items, next.as_deref(), skipped)
+        .map_or_else(
+            |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+            |b| Answer::Json(200, b),
+        )
 }
 
 /// `GET /v1/system/audit` (S6m; SEAM-17 §3.12 Evidence row, SEAM-18 §3.10): one page of this node's audit events,
@@ -1097,8 +1200,9 @@ fn session_refusal(e: AuthError) -> ErrorCode {
     }
 }
 
-/// The verified session of the request's one `Authorization: Bearer` header.
-fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSession, ErrorCode> {
+/// The verified session of the request's one `Authorization: Bearer` header (also re-run by an event stream before
+/// each write, G1-R8).
+pub(super) fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSession, ErrorCode> {
     // SEAM-14 INV-AUZ-14: only a management bearer token is a management credential; a SigV4 or any other scheme is
     // refused like a missing one (CT-AUZ-12)
     let token = match headers.all("authorization").as_slice() {
