@@ -24,6 +24,10 @@ use super::gc_handoff::{Reader, partition};
 
 /// The payload's version byte.
 pub const PAYLOAD_VERSION: u8 = 1;
+/// (WP-D2-05 slice 1) The version byte of a derived output's event: v1's layout, then [`ORIGIN_DERIVED`].
+pub const PAYLOAD_VERSION_DERIVED: u8 = 2;
+/// v2's trailing origin byte: a derived-output publication.
+pub const ORIGIN_DERIVED: u8 = 1;
 
 /// One committed version, as its `object.committed` event names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,14 +63,39 @@ impl Committed {
         (out.len() <= MAX_OUTBOX_DATA_LEN).then_some(out)
     }
 
-    /// Payload v1 back; `None` for any byte outside the layout (an unknown version, a zero ID, a key out of bounds, a
-    /// short or long payload).
+    /// (WP-D2-05 slice 1) Payload v2 ([`PAYLOAD_VERSION_DERIVED`]): v1's fields then the origin byte
+    /// [`ORIGIN_DERIVED`]. Written only by a derived-output publication (the publication sets it from its job alone),
+    /// so nothing a client sends can produce it; `None` as [`Committed::encode`].
+    #[must_use]
+    pub fn encode_derived(&self) -> Option<Vec<u8>> {
+        let mut out = self.encode()?;
+        *out.first_mut()? = PAYLOAD_VERSION_DERIVED;
+        out.push(ORIGIN_DERIVED);
+        (out.len() <= MAX_OUTBOX_DATA_LEN).then_some(out)
+    }
+
+    /// Whether `bytes` is a well-formed v2 payload: an event a derived-output publication wrote. The `object.committed`
+    /// feed never dispatches one (SEAM-16 INV-EXT-35: an extension's own outputs never re-trigger it); every other
+    /// consumer reads it as any committed version.
+    #[must_use]
+    pub fn is_derived(bytes: &[u8]) -> bool {
+        bytes.first() == Some(&PAYLOAD_VERSION_DERIVED) && Self::decode(bytes).is_some()
+    }
+
+    /// Payload v1 or v2 back (v2's origin byte is [`Self::is_derived`]'s); `None` for any byte outside the layout (an
+    /// unknown version or origin, a zero ID, a key out of bounds, a short or long payload).
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes = match bytes.first()? {
+            &PAYLOAD_VERSION => bytes,
+            &PAYLOAD_VERSION_DERIVED => match bytes.split_last()? {
+                (&ORIGIN_DERIVED, rest) => rest,
+                _ => return None,
+            },
+            _ => return None,
+        };
         let mut r = Reader(bytes);
-        if r.u8()? != PAYLOAD_VERSION {
-            return None;
-        }
+        r.u8()?;
         let bucket = BucketId::from_bytes(r.id()?).ok()?;
         let generation = InternalGenerationId::from_bytes(r.id()?).ok()?;
         let commit_id = CommitId::from_bytes(r.id()?).ok()?;
@@ -102,6 +131,7 @@ pub(crate) fn draft(
     event_id: OutboxEventId,
     time_ns: i64,
     c: &Committed,
+    derived: bool,
 ) -> Option<OutboxEventDraft> {
     Some(OutboxEventDraft {
         event_id,
@@ -111,7 +141,11 @@ pub(crate) fn draft(
         commit_id: Some(c.commit_id),
         policy_generation: ctx.policy_generation().get(),
         trace_id: Some(*ctx.request_id().as_bytes()),
-        data: c.encode()?,
+        data: if derived {
+            c.encode_derived()?
+        } else {
+            c.encode()?
+        },
     })
 }
 
@@ -151,6 +185,38 @@ mod tests {
         assert_eq!(Committed::decode(&b), Some(c));
         let longest = sample(&[b'a'; ObjectKey::MAX_BYTES]);
         assert_eq!(Committed::decode(&longest.encode().unwrap()), Some(longest));
+    }
+
+    /// WP-D2-05 slice 1, the origin marker. ALLOW: a v2 payload is v1's bytes with version 2 and the trailing origin
+    /// byte; it decodes to the same version and is derived. DENY: a v1 payload is never derived, whatever its key (a
+    /// client's object under `.nvstx-derived/` included), and a v2 payload with any other origin byte or none decodes
+    /// as nothing.
+    #[test]
+    fn only_a_v2_payload_is_derived() {
+        let c = sample(b".nvstx-derived/k/1.txt");
+        let v1 = c.encode().unwrap();
+        let v2 = c.encode_derived().unwrap();
+        assert_eq!((v2[0], v2.len()), (PAYLOAD_VERSION_DERIVED, v1.len() + 1));
+        assert_eq!(&v2[1..v1.len()], &v1[1..]);
+        assert_eq!(v2.last(), Some(&ORIGIN_DERIVED));
+        assert_eq!(Committed::decode(&v2), Some(c.clone()));
+        assert!(Committed::is_derived(&v2));
+        assert!(
+            !Committed::is_derived(&v1),
+            "a client's v1 event under the prefix"
+        );
+        let mut forged = v1.clone();
+        forged[0] = PAYLOAD_VERSION_DERIVED;
+        assert_eq!(
+            Committed::decode(&forged),
+            None,
+            "v2 without its origin byte"
+        );
+        assert!(!Committed::is_derived(&forged));
+        let mut other = v2.clone();
+        *other.last_mut().unwrap() = 2;
+        assert_eq!(Committed::decode(&other), None);
+        assert!(!Committed::is_derived(&other));
     }
 
     #[test]

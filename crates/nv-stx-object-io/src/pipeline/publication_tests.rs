@@ -762,6 +762,7 @@ impl Case {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            job: None,
         }
     }
 }
@@ -2300,4 +2301,210 @@ fn a_present_owner_refuses_the_publication_and_nothing_commits() {
     let md = Mem::default();
     assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
     assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
+}
+
+// ---------------------------------------------------------------- WP-D2-05 slice 1: the job hook
+
+const JOB: [u8; 16] = [0x77; 16];
+
+/// A leased job row as a derived publication finds it (fence 3).
+fn job_row() -> nv_stx_metadata::records::job::Job {
+    use nv_stx_metadata::records::job::{JOB_KIND_HOOK_DELIVERY, Job, JobState};
+    Job {
+        job_id: JOB.to_vec(),
+        kind: JOB_KIND_HOOK_DELIVERY,
+        hook: "object.committed".into(),
+        state: u32::from(JobState::Running.code()),
+        fence: 3,
+        lease_holder: vec![0xA1; 16],
+        lease_expires_ms: 1,
+        attempts: 1,
+        next_due_ms: 0,
+        progress: Vec::new(),
+        input_partition: 1,
+        input_order: 1,
+        input_commit_id: vec![0x21; 16],
+        updated_ns: 1,
+        outcome: String::new(),
+        idempotency_key: vec![0x1D; 32],
+        exhausted: false,
+        replays: 0,
+        output_generation: Vec::new(),
+    }
+}
+
+fn job_key() -> nv_stx_metadata::authority::JobKey {
+    nv_stx_metadata::authority::JobKey {
+        job: nv_stx_types::id::JobId::from_bytes(JOB).unwrap(),
+    }
+}
+
+fn seed_job(md: &Mem, ctx: &RequestContext) {
+    let mut body = Vec::new();
+    job_row().encode_body(&mut body).unwrap();
+    let key = job_key().encode(&scope(ctx)).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+fn read_job(md: &Mem, ctx: &RequestContext) -> nv_stx_metadata::records::job::Job {
+    let key = job_key().encode(&scope(ctx)).unwrap();
+    let s = md.0.lock().unwrap();
+    nv_stx_metadata::records::job::Job::decode_body(&s.rows[&key].0, 1).unwrap()
+}
+
+/// The storage kernel's job check, scripted: the fence it expects, and a refusal from the n-th run (0: never).
+#[derive(Debug)]
+struct ScriptJob {
+    fence: u64,
+    refuse_on: usize,
+    runs: Mutex<usize>,
+}
+
+impl PublishJob for ScriptJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        job_key()
+    }
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError> {
+        let mut n = self.runs.lock().unwrap();
+        *n += 1;
+        let Some(row) = row.filter(|r| r.fence == self.fence && *n != self.refuse_on) else {
+            return Err(refuse(nv_stx_errors::ext::EXT_CAPABILITY_DENIED));
+        };
+        let mut next = row.clone();
+        next.output_generation = generation.as_bytes().to_vec();
+        Ok(next)
+    }
+}
+
+fn derived_case() -> Case {
+    let mut c = Case::new(0x11, 0x61, &[10]);
+    c.verdict = PermitVerdict::for_test_kernel(c.commit, c.put.len);
+    c
+}
+
+/// The raw payload of every `object.committed` event in the outbox.
+fn committed_payloads(md: &Mem, ctx: &RequestContext) -> Vec<Vec<u8>> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope(ctx), p, 0).unwrap();
+        for (_, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            if ev.r#type == "nvstx.object.committed.v1" {
+                out.push(ev.data);
+            }
+        }
+    }
+    out
+}
+
+/// ALLOW (SEAM-16 INV-EXT-33): a derived publication under its job commits the version and the job row, with the
+/// output's generation recorded on it, in one transaction; its `object.committed` event is the derived v2 payload.
+/// The job check runs again on a conflict retry.
+#[test]
+fn a_derived_publication_records_its_output_on_the_job_in_the_same_commit() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let c = derived_case();
+    let job = ScriptJob {
+        fence: 3,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    req.committed_event_id = Some(nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap());
+    let out = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(*job.runs.lock().unwrap(), 2, "checked again on the retry");
+    assert_eq!(
+        read_job(&md, &ctx).output_generation,
+        c.put.generation.as_bytes().to_vec()
+    );
+    let events = committed_payloads(&md, &ctx);
+    assert_eq!(events.len(), 1);
+    assert!(crate::pipeline::committed_event::Committed::is_derived(
+        &events[0]
+    ));
+}
+
+/// DENY: a fence that moved (a cancelled or taken-over job) refuses the publication before any write: no version, no
+/// marker, and the job row as it was.
+#[test]
+fn deny_a_moved_fence_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    let c = derived_case();
+    let job = ScriptJob {
+        fence: 4,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
+    assert_eq!(counts(&md), (1, 0, 0, 1), "only the seeded job row");
+    assert_eq!(read_job(&md, &ctx), job_row());
+}
+
+/// DENY (the per-attempt revocation point, nv-stx7's condition): the first attempt is admitted and conflicts; the
+/// grant is gone by the retry, which refuses: nothing is published.
+#[test]
+fn deny_a_job_refused_on_the_retry_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let c = derived_case();
+    let job = ScriptJob {
+        fence: 3,
+        refuse_on: 2,
+        runs: Mutex::new(0),
+    };
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
+    assert_eq!(counts(&md).2, 0, "no marker");
+    assert_eq!(read_job(&md, &ctx), job_row());
+}
+
+/// DENY: a kernel verdict never publishes without a job (a client PUT cannot skip its permit), and a job never
+/// publishes with a client's permit verdict; both are refused before any transaction.
+#[test]
+fn deny_a_kernel_verdict_and_a_job_only_come_together() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = derived_case();
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    let plain = Case::new(0x11, 0x61, &[10]);
+    let job = ScriptJob {
+        fence: 3,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    let mut req = plain.req(&ctx);
+    req.job = Some(&job);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+    // PRESERVE: a client publication's event stays v1, never derived
+    let md = Mem::default();
+    let mut req = plain.req(&ctx);
+    req.committed_event_id = Some(nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap());
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    let events = committed_payloads(&md, &ctx);
+    assert!(!crate::pipeline::committed_event::Committed::is_derived(
+        &events[0]
+    ));
 }

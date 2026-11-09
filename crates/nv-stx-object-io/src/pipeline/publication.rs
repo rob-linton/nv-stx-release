@@ -140,6 +140,32 @@ pub struct PublishRequest<'a> {
     /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
     /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
     pub gate: Option<&'a dyn PublishGate>,
+    /// (WP-D2-05 slice 1; SEAM-16 INV-EXT-33) The extension job a derived-output publication (`PublishDerivedOutput`)
+    /// runs under: its row joins the attempt's lock request, is checked by [`PublishJob::admit`] before the first
+    /// write, and is rewritten in the same transaction. Required exactly when `verdict` is a
+    /// [`super::put::PutReady::kernel_verdict`] (`ERR_INTERNAL` otherwise, before any transaction); `None` for every
+    /// client publication. It also marks the version's `object.committed` event as derived.
+    pub job: Option<&'a dyn PublishJob>,
+}
+
+/// (WP-D2-05 slice 1) The job a derived-output publication runs under (SEAM-16 §3.18.2: the job fence is checked in
+/// the publication's own transaction). Kernel code under SEAM-05 INV-IO-05: [`PublishJob::admit`] reads nothing and
+/// does bounded CPU work; it runs on every attempt, conflict retries included, so a fence that moved or a grant that
+/// was removed refuses the attempt it is seen in.
+pub trait PublishJob: Send + Sync + core::fmt::Debug {
+    /// The job's row key.
+    fn key(&self) -> nv_stx_metadata::authority::JobKey;
+
+    /// Admits this attempt for the job row as the attempt read it (locked; `None` when absent) and returns the row to
+    /// write in its place: the caller's fence and grant checks, and the output `generation` recorded on the job.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written and the publication ends with it (never `MD_CONFLICT`).
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError>;
 }
 
 /// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
@@ -397,6 +423,15 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     }
     // SEAM-05 INV-IO-19: G12, the verdict matched for this commit covers exactly the declared length
     if req.verdict.commit_id() != req.commit_id || req.verdict.actual_len() != req.put.len {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // WP-D2-05 slice 1: a kernel verdict (bytes no permit covered) publishes only under a job, and a job only with one,
+    // so a client PUT can never skip its permit match, and a derived output never borrows a client's permit
+    if req.verdict.is_kernel() != req.job.is_some() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // a derived publication writes no chunk sub-manifest (its output is at most one inline page) and runs no gate
+    if req.job.is_some() && (!req.chunks.is_empty() || req.gate.is_some()) {
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-02 INV-DM-22: a generation is never 0
@@ -1228,6 +1263,11 @@ async fn attempt<T: GuardedTxn + Send>(
                 .map(|(k, _)| k as &dyn nv_stx_metadata::authority::RecordKey),
         );
     }
+    // WP-D2-05 slice 1 (SEAM-16 INV-EXT-33): a derived publication's job row joins the same lock request
+    let job_key = req.job.map(|j| j.key());
+    if let Some(k) = &job_key {
+        ahead.push(k);
+    }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
@@ -1273,6 +1313,17 @@ async fn attempt<T: GuardedTxn + Send>(
         }
     };
     bucket_accepts_writes(bucket.as_ref())?;
+    // WP-D2-05 slice 1 (SEAM-16 §3.18.2, INV-EXT-33): the job fence (and the caller's grant) is checked on the locked
+    // job row inside this transaction, before the first write, and the row commits with the version or not at all
+    if let (Some(job), Some(k)) = (req.job, &job_key) {
+        let row = txn
+            .get_for_update::<nv_stx_metadata::records::job::Job>(k)
+            .await?;
+        let next = job
+            .admit(row.as_ref().map(|r| &r.record), req.put.generation)
+            .map_err(gate_refused)?;
+        txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
+    }
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
@@ -1349,8 +1400,15 @@ async fn attempt<T: GuardedTxn + Send>(
             length: req.put.len,
         };
         events.push(
-            super::committed_event::draft(req.ctx, event_id, req.committed_at_ns, &c)
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            super::committed_event::draft(
+                req.ctx,
+                event_id,
+                req.committed_at_ns,
+                &c,
+                // WP-D2-05 slice 1: the origin marker is set from the job alone, which only the derived path presents
+                req.job.is_some(),
+            )
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
     }
     let mut at = txn.emit_all(events).await?;

@@ -1138,7 +1138,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 length: a.total,
             };
             events.push(
-                super::committed_event::draft(ctx, event_id, req.committed_at_ns, &c)
+                super::committed_event::draft(ctx, event_id, req.committed_at_ns, &c, false)
                     .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
             );
         }

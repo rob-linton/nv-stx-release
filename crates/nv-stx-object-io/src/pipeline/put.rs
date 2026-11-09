@@ -236,16 +236,22 @@ fn inline_eligible(len: u64, records: usize) -> bool {
 
 /// SEAM-05 §3.12 `PermitVerdict`: the values the worker matched against the permit (INV-IO-19, INV-IO-20). Built only
 /// by [`PutReady::verdict`], so `digest` is the engine's own SHA-256 and `actual_len` its own count, never a value the
-/// caller or the permit supplied.
+/// caller or the permit supplied. (WP-D2-05 slice 1) [`PutReady::kernel_verdict`] builds the one verdict no permit
+/// covers, for bytes the storage kernel itself produced, which publishes only under a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PermitVerdict {
     commit_id: CommitId,
     permit_id: [u8; 16],
     actual_len: u64,
     digest: [u8; 32],
+    kernel: bool,
 }
 
 impl PermitVerdict {
+    /// Whether this is a [`PutReady::kernel_verdict`]: no permit was matched (its `permit_id` is zeros).
+    pub fn is_kernel(&self) -> bool {
+        self.kernel
+    }
     /// The commit this verdict is for.
     pub fn commit_id(&self) -> CommitId {
         self.commit_id
@@ -271,6 +277,17 @@ impl PermitVerdict {
             permit_id: [0x5A; 16],
             actual_len,
             digest: [0xAB; 32],
+            kernel: false,
+        }
+    }
+
+    /// [`Self::for_test`] as a [`PutReady::kernel_verdict`] (this crate's tests only).
+    #[cfg(test)]
+    pub(crate) fn for_test_kernel(commit_id: CommitId, actual_len: u64) -> Self {
+        Self {
+            permit_id: [0; 16],
+            kernel: true,
+            ..Self::for_test(commit_id, actual_len)
         }
     }
 }
@@ -310,8 +327,23 @@ impl PutReady {
                 permit_id,
                 actual_len: self.logical_length,
                 digest: self.sha256,
+                kernel: false,
             },
         )
+    }
+
+    /// (WP-D2-05 slice 1; SEAM-05 `PublishDerivedOutput`) The verdict of bytes the storage kernel itself holds, a
+    /// derived output: no nv-stx-lb permit exists, so nothing is matched, and the length and SHA-256 are the engine's own
+    /// count of what it ingested (INV-IO-19: never a caller's word). The publication accepts it only under a
+    /// [`super::publication::PublishJob`], and refuses a job without it, so no client PUT can use it.
+    pub fn kernel_verdict(&self, commit_id: CommitId) -> PermitVerdict {
+        PermitVerdict {
+            commit_id,
+            permit_id: [0; 16],
+            actual_len: self.logical_length,
+            digest: self.sha256,
+            kernel: true,
+        }
     }
 
     /// Guard G12 for a CRC-32C permit (SEAM-08 §3.14 rule 14, bit 18): the permit's `actual_len` must equal the
@@ -335,6 +367,7 @@ impl PutReady {
                 permit_id,
                 actual_len: self.logical_length,
                 digest: self.sha256,
+                kernel: false,
             },
         )
     }

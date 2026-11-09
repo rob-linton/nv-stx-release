@@ -1305,6 +1305,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 committed_event_id: None,
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
+                job: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1368,6 +1369,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
             gate: gate.as_ref().map(|g| g as &dyn PublishGate),
+            job: None,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;

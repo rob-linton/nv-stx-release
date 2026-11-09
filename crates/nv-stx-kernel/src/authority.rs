@@ -364,14 +364,21 @@ pub fn mint_request_context(
 // A derived output skips nv-stx-lb, so nothing authenticated it there: the job's authority is its grant alone, and
 // none of the requester's is inherited. From the source event's kernel-minted context only the tenant, the namespace
 // and its epoch carry over; the profile, policy generation, storage format and bucket context come from the caller's
-// fresh read, and the principal is the extension job's own. Interim until SEAM-14 (nv-stx7) confirms the shape.
+// fresh read, and the principal is the extension job's own. SEAM-14 (nv-stx7, 9 November 2026): a PrincipalKind is the
+// actor; the permission is the grant, a bed-config stand-in until InvocationGrant (PluginInvocation ∩ DestinationGrant).
+//
+// Revocation: the job principal's pseudo-credential is generation 1 forever and cannot be revoked as a credential. Its
+// revocation point is the grant check the caller makes inside every publication attempt (never only at job start), so
+// removing the grant or binding refuses the next attempt; a job context is built per publication and never cached
+// beyond it.
 
 /// The extension a job runs for, as the job principal is keyed (SEAM-02 `PrincipalKind::ExtensionJob`, interim). The
-/// caller derives `principal` from the extension's release digest, account and binding (it holds the hash; the kernel
-/// takes no crypto edge) and checks the grant; the kernel only builds the context around it.
+/// caller derives `principal` (it holds the hash; the kernel takes no crypto edge) as the first 16 bytes of
+/// SHA-256("nvstx-ext-job-principal-v1" ‖ tenant ‖ namespace ‖ release digest ‖ provider uid u32be ‖ binding), every
+/// field fixed-width, so the same release in two tenants is two principals; the kernel only builds the context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtensionJobPrincipal {
-    /// The job principal's ID: derived from the release digest, the provider account and the binding.
+    /// The job principal's ID, derived as above.
     pub principal: PrincipalId,
 }
 
