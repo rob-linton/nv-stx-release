@@ -550,6 +550,10 @@ impl fmt::Debug for Store {
     }
 }
 
+// SEAM-18 INV-TEL-07: the store holds the SEK source and the AuSK signer (S5); Debug shows the authority and the lease
+// bound only
+impl nv_stx_telemetry::scope::NeverEmit for Store {}
+
 fn read_raw(rtx: &ReadTransaction, f: Family, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
     let t = match rtx.open_table(table(f)) {
         Ok(t) => t,

@@ -63,6 +63,9 @@ impl fmt::Debug for SekKeys {
     }
 }
 
+// SEAM-18 INV-TEL-07: the SEK slots are S5; no telemetry field path, Debug shows generations only
+impl nv_stx_telemetry::scope::NeverEmit for SekKeys {}
+
 /// Why [`SekKeys::generate`] failed. Carries no secret byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -209,6 +212,9 @@ pub struct UnsealedSek {
     pub rejected: Vec<u8>,
 }
 
+// SEAM-18 INV-TEL-07: holds the SEK slots (S5); the derived Debug shows `SekKeys`'s redacted form and public x values
+impl nv_stx_telemetry::scope::NeverEmit for UnsealedSek {}
+
 /// Reconstructs ARR from `shares` (checked against the manifest's `arr_commitment`) into a locked slot, unwraps every
 /// SEK escrow straight into a slot of the SEK arena and the canary escrow into a slot beside ARR (each checked against
 /// its commitment), drops ARR and the canary, and returns the SEK generations. The manifest's signature is the
@@ -298,6 +304,10 @@ pub struct UnsealedStore {
     /// x values of submitted shares that took part in no passing subset.
     pub rejected: Vec<u8>,
 }
+
+// SEAM-18 INV-TEL-07: holds the store (its SEK source and AuSK signer, S5); the derived Debug shows `Store`'s redacted
+// form, the public stamp and public x values
+impl nv_stx_telemetry::scope::NeverEmit for UnsealedStore {}
 
 /// Opens the state store in `dir` after unseal (module docs for the order). `pinned` holds the operator's trust
 /// anchor for the AuSK; `manifest` is the decoded unseal manifest, whose release floor the caller has checked.

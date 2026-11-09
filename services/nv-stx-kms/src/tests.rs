@@ -32,9 +32,12 @@ use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::tls::{TlsProfile, kms_client_config, verify_negotiated};
 use nv_stx_kms_core::hierarchy::KEY_LEN;
 use nv_stx_kms_core::policy::KeyVersionState;
+use nv_stx_kms_core::seal::manifest::UnsealManifest;
 use nv_stx_kms_core::seal::shamir::Share;
+use nv_stx_kms_core::seal::unseal::unseal_sek;
 use nv_stx_kms_core::state::records::RevocationReason;
 use nv_stx_kms_core::state::store::STORE_FILE;
+use nv_stx_kms_core::state::with_current_sek;
 use nv_stx_kms_proto::frame::{
     DEFAULT_MAX_BODY, Flags, FrameHeader, HEADER_LEN, decode_body, encode_frame,
 };
@@ -50,7 +53,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use zeroize::Zeroizing;
 
-use crate::serve::{self, Served, Service, store_dir};
+use crate::serve::{self, Served, Service, manifest_path, store_dir};
 use crate::session::{Authority, Ended, wall_clock_ms};
 // the scratch directories, the store genesis and PEM writing, shared with tests/client_e2e.rs
 use crate::test_fixtures::{
@@ -444,6 +447,37 @@ fn startup_refuses_a_missing_store_and_creates_none() {
     assert_eq!(a.authority_id().as_bytes(), &ok.authority);
     assert_eq!(*a.applied.lock().unwrap(), 8, "genesis wrote eight entries");
     assert_eq!(a.store.lease_count().unwrap(), 0);
+}
+
+/// SEAM-18 INV-TEL-07 (XO): `Authority` holds the unsealed store (its SEK source and AuSK signer), so it is `NeverEmit`
+/// (this fails to compile without the impl) and its `Debug` names no byte of the SEK it holds, nor of the shares that
+/// unsealed it.
+#[test]
+fn authority_is_never_emit_and_its_debug_names_no_secret() {
+    fn never_emit<T: nv_stx_telemetry::scope::NeverEmit + ?Sized>() {}
+    never_emit::<Authority>();
+    let (_s, state_dir, f) = state_only("never-emit", DEV);
+    let a = serve::open_authority(&state_dir, &f.ausk_public, &f.all_shares(), Separation::Dpu)
+        .unwrap();
+    // the store's SEK, unsealed a second time from the same manifest and shares
+    let m = UnsealManifest::from_cbe_bytes(&fs::read(manifest_path(&state_dir)).unwrap()).unwrap();
+    let again = unseal_sek(&m, &f.all_shares()).unwrap();
+    let sek = Zeroizing::new(with_current_sek(&again.sek, |_, k| *k).unwrap());
+    assert!(sek.iter().any(|b| *b != sek[0]), "the SEK is non-trivial");
+    let shown = format!("{a:?}");
+    assert!(shown.starts_with("Authority"), "{shown}");
+    assert!(
+        nv_stx_telemetry::scope::debug_names_none_of(&a, sek.as_slice()),
+        "Authority's Debug names the SEK"
+    );
+    for s in &f.shares {
+        let y = &s[1..];
+        assert!(y.iter().any(|b| *b != y[0]), "the share is non-trivial");
+        assert!(
+            nv_stx_telemetry::scope::debug_names_none_of(&a, y),
+            "Authority's Debug names a share"
+        );
+    }
 }
 
 /// DENY: a store emptied in place (every table dropped, Meta included) and a deleted store file are refused with

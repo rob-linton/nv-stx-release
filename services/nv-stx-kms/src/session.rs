@@ -110,6 +110,21 @@ pub(crate) struct Authority {
     pub(crate) applied: Mutex<u64>,
 }
 
+impl core::fmt::Debug for Authority {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-22 INV-KMS-30: the store's own redacted form and the entry facts; no key byte, and no lock is taken
+        f.debug_struct("Authority")
+            .field("store", &self.store)
+            .field("term", &self.term)
+            .field("member", &self.member)
+            .field("separation", &self.separation)
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: holds the unsealed store (its SEK source and AuSK signer, S5)
+impl nv_stx_telemetry::scope::NeverEmit for Authority {}
+
 impl Authority {
     /// The authority of an unsealed store.
     pub(crate) fn new(opened: UnsealedStore, separation: Separation) -> Authority {

@@ -45,7 +45,8 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    SekKeys, SekKeysError, UnsealError, UnsealedStore, open_store, open_store_keys, unseal_sek,
+    SekKeys, SekKeysError, UnsealError, UnsealedSek, UnsealedStore, open_store, open_store_keys,
+    unseal_sek,
 };
 use crate::hierarchy::derive_probe;
 use crate::hierarchy::{
@@ -1122,4 +1123,46 @@ fn sek_keys_lend_only_held_generations() {
     assert!(!keys.with_generation(6, &mut |_| calls += 1));
     assert_eq!(calls, 2);
     assert_eq!(keys.arena().slot_len(), KEY_LEN);
+}
+
+/// SEAM-18 INV-TEL-07 (XO): the SEK-holding types are `NeverEmit`; this fails to compile without each impl.
+#[test]
+fn sek_and_store_types_are_never_emit() {
+    fn never_emit<T: nv_stx_telemetry::scope::NeverEmit + ?Sized>() {}
+    never_emit::<SekKeys>();
+    never_emit::<UnsealedSek>();
+    never_emit::<UnsealedStore>();
+    never_emit::<Store>();
+}
+
+/// A copy of the current SEK of `keys`, for a Debug check (the memory scans look only for their own SEKs).
+fn sek_copy(keys: &dyn SekSource) -> Zeroizing<[u8; KEY_LEN]> {
+    let sek = Zeroizing::new(with_current_sek(keys, |_, k| *k).unwrap());
+    assert!(sek.iter().any(|b| *b != sek[0]), "the SEK is non-trivial");
+    sek
+}
+
+/// SEAM-18 INV-TEL-07 (XO): the `Debug` of `SekKeys`, `UnsealedSek`, `UnsealedStore` and `Store` names no byte of the
+/// SEK each holds.
+#[test]
+fn sek_and_store_debug_names_no_sek_byte() {
+    use nv_stx_telemetry::scope::debug_names_none_of;
+    let keys = SekKeys::generate(NonZeroU32::new(3).unwrap(), &SystemRandom::new()).unwrap();
+    let sek = sek_copy(&keys);
+    assert!(debug_names_none_of(&keys, sek.as_slice()), "{keys:?}");
+    let g = genesis("never-emit");
+    let unsealed = unseal_sek(&g.manifest, &g.shares).unwrap();
+    let sek = sek_copy(&unsealed.sek);
+    assert!(
+        debug_names_none_of(&unsealed, sek.as_slice()),
+        "{unsealed:?}"
+    );
+    let (opened, keys) = g.open_keys().unwrap();
+    let sek = sek_copy(keys.as_ref());
+    assert!(debug_names_none_of(&opened, sek.as_slice()), "{opened:?}");
+    assert!(
+        debug_names_none_of(&opened.store, sek.as_slice()),
+        "{:?}",
+        opened.store
+    );
 }
