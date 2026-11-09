@@ -491,3 +491,306 @@ fn the_start_switch_warns_once_when_on_and_is_silent_when_off() {
     assert_eq!(off, Metering::Disabled);
     assert!(text.is_empty(), "{text}");
 }
+
+// ---------------------------------------------------------------- the exec host's wiring (review MED-1)
+
+/// `src` with every comment removed (string and char literals copied whole, so a `//` inside one is kept), whitespace
+/// kept.
+fn strip_comments(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
+    let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < c.len() {
+        let at = |k: usize| c.get(i + k).copied();
+        if at(0) == Some('/') && at(1) == Some('/') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if at(0) == Some('/') && at(1) == Some('*') {
+            // block comments nest in Rust
+            let mut depth = 0usize;
+            while i < c.len() {
+                if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+        } else if at(0) == Some('\'') && (at(1) == Some('\\') || at(2) == Some('\'')) {
+            // a char literal ('x', '"', '\n', '\''); anything else after a quote is a lifetime
+            let end = (i + 2..c.len())
+                .find(|&k| c[k] == '\'' && (c[k - 1] != '\\' || c[k - 2] == '\\'))
+                .unwrap();
+            out.extend(&c[i..=end]);
+            i = end + 1;
+        } else if at(0) == Some('r')
+            && matches!(at(1), Some('"' | '#'))
+            && (i == 0 || !ident(c[i - 1]))
+            && c[i + 1..].iter().find(|&&h| h != '#') == Some(&'"')
+        {
+            // a raw string: r"…", r#"…"# (a raw identifier, r#type, is copied as ordinary text)
+            let hashes = c[i + 1..].iter().take_while(|&&h| h == '#').count();
+            let body = i + 1 + hashes;
+            let close = format!("\"{}", "#".repeat(hashes));
+            let rest: String = c[body + 1..].iter().collect();
+            let end = body + 1 + rest[..rest.find(&close).unwrap()].chars().count() + close.len();
+            out.extend(&c[i..end]);
+            i = end;
+        } else if at(0) == Some('"') {
+            let mut k = i + 1;
+            while c[k] != '"' {
+                k += if c[k] == '\\' { 2 } else { 1 };
+            }
+            out.extend(&c[i..=k]);
+            i = k + 1;
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The product functions of the Rust file `src` (its trailing cfg(test) `mod tests { … }` cut off): each `fn`'s
+/// name and its text up to the next `fn`, comments removed and every whitespace character dropped, so a needle
+/// matches across rustfmt's line breaks and no comment can supply one.
+fn product_fns(src: &str) -> Vec<(String, String)> {
+    let cut = src.rfind("\nmod tests {").map_or(src.len(), |m| {
+        // `#[cfg(test)]` or `#[cfg(all(test, …))]`, possibly followed by more attributes
+        let attr = src[..m].rfind("\n#[cfg(").unwrap() + 1;
+        assert!(
+            m - attr < 200 && src[attr..m].contains("test"),
+            "a trailing tests module is cfg(test): {}",
+            &src[attr..m]
+        );
+        attr
+    });
+    let s = strip_comments(&src[..cut]);
+    let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let starts: Vec<usize> = s
+        .match_indices("fn ")
+        .map(|(k, _)| k)
+        .filter(|&k| k == 0 || !s[..k].chars().next_back().is_some_and(ident))
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &k)| {
+            let end = starts.get(n + 1).copied().unwrap_or(s.len());
+            let name: String = s[k + 3..].chars().take_while(|&ch| ident(ch)).collect();
+            let code: String = s[k..end].chars().filter(|ch| !ch.is_whitespace()).collect();
+            (name, code)
+        })
+        .collect()
+}
+
+/// The text between the bracket at `open` in `code` and its match.
+fn bracketed(code: &str, open: usize) -> &str {
+    let b = code.as_bytes();
+    let close = match b[open] {
+        b'(' => b')',
+        b'{' => b'}',
+        other => panic!("not an opening bracket: {}", other as char),
+    };
+    let mut depth = 0usize;
+    for (k, &ch) in b.iter().enumerate().skip(open) {
+        if ch == b[open] {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return &code[open + 1..k];
+            }
+        }
+    }
+    panic!("unbalanced at {open}")
+}
+
+/// `args` split at its top-level commas (an empty trailing item dropped).
+fn top_level(args: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut from) = (0i32, 0usize);
+    for (k, ch) in args.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&args[from..k]);
+                from = k + 1;
+            }
+            _ => {}
+        }
+    }
+    if from < args.len() {
+        out.push(&args[from..]);
+    }
+    out
+}
+
+/// Every PUT publisher the storage product code constructs, as (file, enclosing fn, the publisher's argument list or
+/// field list), over every non-test source file under `src/`.
+fn publisher_sites() -> Vec<(String, String, &'static str, String)> {
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rs_files(&root, &mut files);
+    files.sort();
+    let mut sites = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // a test file: `tests.rs`, `*_tests.rs`, or anything under a `*_tests/` directory
+        if rel.split('/').any(|p| {
+            let p = p.trim_end_matches(".rs");
+            p == "tests" || p.ends_with("_tests")
+        }) {
+            continue;
+        }
+        for (name, code) in product_fns(&std::fs::read_to_string(&f).unwrap()) {
+            for (needle, kind) in [
+                ("MdPublisher(", "MdPublisher"),
+                ("MdBackground{", "MdBackground"),
+            ] {
+                for (k, _) in code.match_indices(needle) {
+                    let open = k + needle.len() - 1;
+                    sites.push((
+                        rel.clone(),
+                        name.clone(),
+                        kind,
+                        bracketed(&code, open).to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    sites
+}
+
+/// Review MED-1 (S6.25 item 1(b)): the exec host's own wiring of the metering switch. An `ExecHost` cannot be built in a
+/// unit test: it is concrete over `SharedAuthority(Arc<TikvAuthority>)`, whose `TransactionClient` connects to a live
+/// PD, and `ExecHost::new` spawns its sealer, lease keeper and GC over it; making it generic is a product change. So
+/// this test READS the host's source: it proves that the switch `with_metering` stores is the one value every PUT
+/// publisher the host builds carries, and `metering_at_start(cfg.metering_enabled)` is what the start stores. The
+/// behaviour of each publisher under that value is the tests above (an independent oracle: the double's committed
+/// rows). A reading check, not a run: it is green only while each site names the host's field in these spellings.
+///
+/// Sites: `ExecHost::bench_replay`'s `MdBackground` (the start's crash replay), `SessionExec::put`'s two-sync
+/// `MdPublisher` and its bench `MdBackground` (the one-sync background publication), and `MdBackground::port`'s
+/// `MdPublisher` (route_put.rs). A new site fails the count until it is added here. PRESERVE: `ExecHost::new` stores
+/// `Disabled`, the only `Metering::` constant in the host, so a host built without `with_metering` meters nothing.
+#[test]
+fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
+    let sites = publisher_sites();
+    let at: Vec<(&str, &str, &str)> = sites
+        .iter()
+        .map(|(f, n, k, _)| (f.as_str(), n.as_str(), *k))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("exec/route_put.rs", "port", "MdPublisher"),
+            ("exec/serve.rs", "bench_replay", "MdBackground"),
+            ("exec/serve.rs", "put", "MdPublisher"),
+            ("exec/serve.rs", "put", "MdBackground"),
+        ],
+        "every PUT publisher the product builds, in file order"
+    );
+    let metering_field = |body: &str| -> String {
+        top_level(body)
+            .into_iter()
+            .find(|f| f.starts_with("metering:"))
+            .unwrap_or("<no metering field>")
+            .to_owned()
+    };
+    // (c) the start's crash replay
+    assert_eq!(
+        metering_field(&sites[1].3),
+        "metering:self.metering",
+        "ExecHost::bench_replay's MdBackground (the start's replay) must carry the host's switch"
+    );
+    // (a) the two-sync PUT
+    let two_sync = top_level(&sites[2].3);
+    assert_eq!(two_sync.len(), 7, "{two_sync:?}");
+    assert_eq!(
+        two_sync[6], "self.host.metering",
+        "SessionExec::put's two-sync MdPublisher must carry the host's switch"
+    );
+    // (b) the one-sync background publication
+    assert_eq!(
+        metering_field(&sites[3].3),
+        "metering:self.host.metering",
+        "SessionExec::put's bench MdBackground (one-sync) must carry the host's switch"
+    );
+    // the background port hands its own switch on (the tests above drive it with each value)
+    let port = top_level(&sites[0].3);
+    assert_eq!(port.len(), 7, "{port:?}");
+    assert_eq!(
+        port[6], "self.metering",
+        "MdBackground::port must carry its switch"
+    );
+
+    // the host's field: Disabled when built, written only by with_metering, never a constant at a site
+    fn code_of<'h>(host: &'h [(String, String)], name: &str) -> &'h str {
+        let found: Vec<&(String, String)> = host.iter().filter(|(n, _)| n == name).collect();
+        assert_eq!(found.len(), 1, "one fn {name} in exec/serve.rs");
+        &found[0].1
+    }
+    let host = product_fns(include_str!("../serve.rs"));
+    let all: String = host.iter().map(|(_, c)| c.as_str()).collect();
+    assert!(
+        code_of(&host, "new")
+            .contains("metering:nv_stx_kernel::resources::metering::Metering::Disabled,"),
+        "PRESERVE: ExecHost::new must store Disabled"
+    );
+    assert_eq!(
+        all.matches("Metering::").count(),
+        1,
+        "no site names a Metering constant"
+    );
+    assert!(
+        code_of(&host, "with_metering").contains("self.metering=metering;"),
+        "with_metering must store its argument"
+    );
+    assert_eq!(
+        all.matches(".metering=").count(),
+        1,
+        "only with_metering writes the field"
+    );
+
+    // the start: the host is built with `[billing] metering_enabled` through `metering_at_start`
+    let start: String = product_fns(include_str!("../../serve.rs"))
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
+    let new = start
+        .find("crate::exec::serve::ExecHost::new(")
+        .expect("the start builds the exec host");
+    let chain = &start[new..new + start[new..].find(';').unwrap()];
+    assert!(
+        chain.contains(
+            ".with_metering(crate::exec::route_put::metering_at_start(cfg.metering_enabled"
+        ),
+        "the start must build the host with metering_at_start(cfg.metering_enabled): {chain}"
+    );
+}

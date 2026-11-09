@@ -1401,6 +1401,14 @@ fn partition_of_audit(req: &PublishRequest<'_>) -> u16 {
 
 /// What a metered publication takes from the BucketRecord its attempt read with the namespace fence: the owner and
 /// whether a superseded current version stays retained (versioning Enabled).
+///
+/// That read (`get_fenced_lock_ahead`, `_also`) is an unlocked read at the attempt's snapshot: the record is not
+/// locked and joins no write set, so a concurrent change to it does NOT conflict with this publication. The owner and
+/// versioning are therefore the ones at the attempt's snapshot. Nothing writes them today (no ownership transfer
+/// exists, and PutBucketVersioning is refused before any write while no build installs a version-lifecycle
+/// provider). A future transfer or versioning slice must lock the BucketRecord here (`lock_ahead` /
+/// `get_for_update`) or bump a guard this publication holds, so that attribution moves at one instant (SEAM-25
+/// INV-BIL-22).
 #[derive(Clone, Copy, Debug)]
 struct MeteredBucket<'a> {
     owner: &'a [u8],
@@ -1420,7 +1428,9 @@ fn metered_bucket<'a>(
         return Ok(None);
     }
     let record = &bucket.ok_or_else(|| refuse(err::ERR_INTERNAL))?.record;
-    // SEAM-25 INV-BIL-23: the bucket owner at commit pays; a record that names no principal is never billed to a guess
+    // SEAM-25 INV-BIL-23: the bucket owner pays, as read at this attempt's snapshot (an unlocked read: see
+    // `MeteredBucket` for why that holds only while nothing writes the owner, INV-BIL-22); a record that names no
+    // principal is never billed to a guess
     <[u8; 16]>::try_from(record.owner_principal.as_slice())
         .ok()
         .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
@@ -1451,7 +1461,8 @@ fn metered_bucket<'a>(
 
 /// SEAM-25 §3.8: the metering capture point of this publication transaction. Disabled (the default), it captures
 /// nothing. Enabled, it copies only values the attempt holds: the owner from the BucketRecord the attempt already read
-/// with its fence ([`metered_bucket`]; no second read), the head read for update, the request. Versioning-aware: a
+/// with its fence, at its snapshot and unlocked ([`metered_bucket`], [`MeteredBucket`]; no second read), the head read
+/// for update, the request. Versioning-aware: a
 /// versioning-Enabled bucket, or a key with no current version, publishes a new version (`+L`, versions `+1`); an
 /// unversioned overwrite replaces the null version (`+L_new − L_old`, a delete marker counting `L_old = 0`).
 fn capture(
