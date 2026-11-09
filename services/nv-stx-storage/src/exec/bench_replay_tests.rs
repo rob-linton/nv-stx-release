@@ -785,6 +785,9 @@ struct Guarded {
     flaky: std::sync::atomic::AtomicU32,
     /// Every publication fails with a failure retrying cannot fix (`IO_GENERATION_EXISTS`, retry class `no`).
     fatal: std::sync::atomic::AtomicBool,
+    /// Publications still to refuse with `MD_LEASE_FENCED` (the broker's lapsed MVCC lease after a long quorum loss,
+    /// until its renewal re-registers it).
+    fenced: std::sync::atomic::AtomicU32,
 }
 
 impl super::put::Publish for Guarded {
@@ -796,6 +799,13 @@ impl super::put::Publish for Guarded {
         use std::sync::atomic::Ordering;
         if self.fatal.load(Ordering::SeqCst) {
             return Err(NvStxError::builder(io::IO_GENERATION_EXISTS).build());
+        }
+        if self
+            .fenced
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(NvStxError::builder(md::MD_LEASE_FENCED).build());
         }
         if self
             .flaky
@@ -908,6 +918,38 @@ fn a_long_quorum_loss_stalls_the_publication_and_never_ends_it() {
     assert!(!transient(
         &NvStxError::builder(io::IO_GENERATION_EXISTS).build()
     ));
+}
+
+/// Promotion review H1: after a quorum loss long enough to lapse the broker's MVCC lease, the coordinator fences it
+/// and publications answer `MD_LEASE_FENCED` (retry class `after_change`) until the broker's renewal re-registers it.
+/// That window, reached well past the settle budget, never ends the publication (the process would have aborted):
+/// 400 fenced rounds over a 5 ms budget still commit exactly once.
+#[test]
+fn a_fenced_broker_lease_after_the_budget_never_ends_the_publication() {
+    use super::bench_ack::{publish_settled_with, transient};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    let md = Guarded::default();
+    md.fenced.store(400, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    publish_settled_with(&md, rt.handle(), &job, Duration::from_millis(5), |_| {
+        Duration::from_micros(50)
+    })
+    .expect("a fenced lease is waited out, never given up");
+    assert!(
+        started.elapsed() > Duration::from_millis(5),
+        "outlasted the budget"
+    );
+    assert_eq!(md.fenced.load(Ordering::SeqCst), 0, "every refusal retried");
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "exactly once");
+    for code in [md::MD_LEASE_FENCED, md::MD_SNAPSHOT_TOO_OLD] {
+        assert!(transient(&NvStxError::builder(code).build()));
+    }
 }
 
 /// #94 lockwait run (XO, 9 November 2026): the crashed process's locks are settled once, before anything is read or

@@ -748,13 +748,19 @@ pub(crate) fn settle_pause(attempt: u32) -> Duration {
 
 /// Whether `e` is a failure retrying can fix (a lost quorum, an unavailable authority, an ambiguous commit): it is
 /// retried without end by [`publish_settled`].
+///
+/// The broker's own MVCC lease is also transient here, though its codes are `after_change`: after a long quorum loss
+/// the coordinator fences the lapsed lease (`MD_LEASE_FENCED`, or `MD_SNAPSHOT_TOO_OLD` for a snapshot taken under
+/// it), and the broker's renewal thread re-registers it by itself within one renewal period. No operator change is
+/// needed, so a recovered quorum never ends the publication (XO: storage never exits on a long quorum loss).
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn transient(e: &NvStxError) -> bool {
-    use nv_stx_errors::RetryClass;
+    use nv_stx_errors::{RetryClass, md};
     matches!(
         e.retry(),
         RetryClass::Backoff | RetryClass::Reconcile | RetryClass::Reselect
-    )
+    ) || e.code() == md::MD_LEASE_FENCED
+        || e.code() == md::MD_SNAPSHOT_TOO_OLD
 }
 
 /// Option (A): publishes `job` until its own commit is settled, never withdrawing it, and only over an older
