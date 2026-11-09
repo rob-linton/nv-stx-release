@@ -121,7 +121,7 @@ use nv_stx_kms_core::seal::manifest::{
     UnsealManifest, WRAPPED_LEN,
 };
 use nv_stx_kms_core::seal::shamir::{self, SECRET_LEN, ShamirError, ShamirParams, Share};
-use nv_stx_kms_core::seal::unseal::{SekKeys, UnsealedStore, open_store, unseal_sek};
+use nv_stx_kms_core::seal::unseal::{SekKeys, UnsealedStore, open_store};
 use nv_stx_kms_core::secret_memory::{SecretArena, SecretSlot};
 use nv_stx_kms_core::state::ausk::AUSK_SLOT_LEN;
 use nv_stx_kms_core::state::records::{
@@ -1787,16 +1787,13 @@ fn unseal_to_arena(
         recovery_generation: m.recovery_generation,
     };
     let check = |cand: &[u8; SECRET_LEN]| verify_commitment(cand, &arr_ctx, &m.arr_commitment);
-    let combined = shamir::combine_verified(shares, m.threshold, check)
-        .map_err(|e| format!("shares refused: {e:?}"))?;
-    // SEAM-22 INV-KMS-31: ARR moves into the locked arena at once; the Zeroizing candidate is dropped (plan M2).
+    // SEAM-22 INV-KMS-31: ARR's slot is locked before any ARR byte exists; `shamir::combine_verified` reconstructs and
+    // checks each candidate inside it, as `unseal_sek` does on the serve path (no ARR value outside the slot).
     let arena =
         SecretArena::new(rustix::param::page_size(), SECRET_LEN).map_err(|e| e.to_string())?;
     let mut arr = arena.alloc().map_err(|e| e.to_string())?;
-    arr.fill(|b| b.copy_from_slice(combined.secret.as_slice()))
-        .ok_or("arena slot unavailable")?;
-    let rejected = combined.rejected.clone();
-    drop(combined);
+    let rejected = shamir::combine_verified(shares, m.threshold, &mut arr, check)
+        .map_err(|e| format!("shares refused: {e:?}"))?;
     // SEAM-22 INV-KMS-31: the SEK lives in a locked arena of its own, as `SekKeys` holds it on the serve path; when that
     // arena cannot be created or locked, unseal refuses (the slot keeps the mapping alive)
     let mut sek = SecretArena::new(KEY_LEN, KEY_LEN)
@@ -5217,12 +5214,14 @@ mod tests {
             authority_epoch: m.epoch,
             recovery_generation: m.recovery_generation,
         };
-        let c = shamir::combine_verified(&shares_of(a, idx), m.threshold, |x| {
+        let arena = SecretArena::new(rustix::param::page_size(), SECRET_LEN).unwrap();
+        let mut slot = arena.alloc().unwrap();
+        shamir::combine_verified(&shares_of(a, idx), m.threshold, &mut slot, |x| {
             verify_commitment(x, &ctx, &m.arr_commitment)
         })
         .unwrap();
         let mut k = Zeroizing::new([0u8; KEY_LEN]);
-        k.copy_from_slice(c.secret.as_slice());
+        slot.expose(|b| k.copy_from_slice(b)).unwrap();
         k
     }
 

@@ -338,9 +338,6 @@ fn candidate_passes(
     .ok_or(ShamirError::Slot)
 }
 
-// SEAM-18 INV-TEL-07: the recombined secret has no telemetry form
-impl nv_stx_telemetry::scope::NeverEmit for Combined {}
-
 /// Every k-subset of `0..m` as index vectors (m ≤ 16, so at most C(16, 8) = 12870 subsets).
 fn subsets(m: usize, k: usize) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
