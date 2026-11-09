@@ -12,9 +12,10 @@
 //! against 4.21 for no throughput (nv-stx5's A/B, booking #83). The spin now runs only while a metadata reply is
 //! awaited ([`awaiting`], taken around the write's CP-019 `block_on` calls on its session thread, [`WarmWorker::arm`]):
 //! - exactly one reply awaited: with two or more, other sessions already keep the workers awake;
-//! - for at most the wait's budget: the running mean of reply times, capped at [`BUDGET_CAP`]; a reply that came
-//!   after its budget ran out halves the next one (down to [`BUDGET_FLOOR`]), one inside it restores it. The bed's
-//!   [`BUDGET_ENV`] `=0` drops the budget (the whole wait spins), for the A/B;
+//! - for the whole wait, up to [`SPIN_CEILING`]: a reply that never comes (a hung TiKV) cannot hold a core. A budget
+//!   of about the mean reply time capped at 1 ms lost the c1 gain on the bed (the waits are about 2 ms for the view and
+//!   6 ms for the publication, so every one ran out: 80.1 obj/s against 86.4, warm110 round 1), so the ceiling sits
+//!   well above them instead (XO ruling, 9 November 2026);
 //! - no tail: with no reply awaited the spinner parks at once, and the next wait wakes it.
 
 use std::cell::RefCell;
@@ -25,28 +26,16 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
-/// The most one wait spins.
-pub(crate) const BUDGET_CAP: Duration = Duration::from_millis(1);
-/// The least a wait's budget falls to after misses.
-pub(crate) const BUDGET_FLOOR: Duration = Duration::from_micros(50);
-/// The bed's budget switch: `0` spins for the whole wait (no budget); any other value keeps the adaptive budget.
-pub(crate) const BUDGET_ENV: &str = "NVSTX_BED_WARM_BUDGET";
-
-fn ns(d: Duration) -> u64 {
-    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
-}
+/// The most one wait spins before the spinner parks (a safety ceiling, well above the 6 ms publication wait).
+pub(crate) const SPIN_CEILING: Duration = Duration::from_millis(50);
 
 struct Inner {
     /// Metadata replies awaited now, over every armed session.
     awaiting: AtomicUsize,
     /// When the wait that took `awaiting` from 0 to 1 began, in nanoseconds since `base`.
     wait_start_ns: AtomicU64,
-    /// The current wait's spin budget (ns); `u64::MAX` with the budget off.
-    budget_ns: AtomicU64,
-    /// The running mean of reply times (ns), 1/8 weight per reply; 0 before the first.
-    mean_ns: AtomicU64,
-    /// The adaptive budget is on.
-    bounded: bool,
+    /// How long one wait may spin, in nanoseconds ([`SPIN_CEILING`]; shorter in tests).
+    ceiling_ns: u64,
     base: Instant,
     wake: Notify,
     /// The spinner is parked on `wake` (read by the tests).
@@ -58,34 +47,13 @@ impl Inner {
         u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Whether the spinner should yield now (else park): exactly one reply awaited, inside its budget.
+    /// Whether the spinner should yield now (else park): exactly one reply awaited, for less than the ceiling.
     fn spin_now(&self) -> bool {
         self.awaiting.load(Ordering::Acquire) == 1
             && self
                 .now_ns()
                 .saturating_sub(self.wait_start_ns.load(Ordering::Acquire))
-                < self.budget_ns.load(Ordering::Acquire)
-    }
-
-    /// A reply that took `took_ns` arrived: the mean moves, and the budget is restored (a hit) or halved (a miss).
-    fn replied(&self, took_ns: u64) {
-        let old = self.mean_ns.load(Ordering::Relaxed);
-        let mean = if old == 0 {
-            took_ns
-        } else {
-            old - old / 8 + took_ns / 8
-        };
-        self.mean_ns.store(mean, Ordering::Relaxed);
-        if !self.bounded {
-            return;
-        }
-        let budget = self.budget_ns.load(Ordering::Relaxed);
-        let next = if took_ns <= budget {
-            mean.clamp(ns(BUDGET_FLOOR), ns(BUDGET_CAP))
-        } else {
-            (budget / 2).max(ns(BUDGET_FLOOR))
-        };
-        self.budget_ns.store(next, Ordering::Release);
+                < self.ceiling_ns
     }
 }
 
@@ -116,7 +84,7 @@ thread_local! {
 }
 
 impl WarmWorker {
-    /// [`Self::start`] when [`OFF_ENV`] asks for it, else as [`DEFAULT_ON`] says; bounded unless [`BUDGET_ENV`] is `0`.
+    /// [`Self::start`] when [`OFF_ENV`] asks for it, else as [`DEFAULT_ON`] says.
     pub(crate) fn from_env(rt: &Handle) -> Option<Self> {
         let value = std::env::var(OFF_ENV).ok();
         if !wanted(value.as_deref(), DEFAULT_ON) {
@@ -127,23 +95,15 @@ impl WarmWorker {
             );
             return None;
         }
-        let bounded = std::env::var(BUDGET_ENV).ok().as_deref() != Some("0");
-        if !bounded {
-            tracing::warn!(
-                "exec: the warm worker spins for each whole metadata wait ({BUDGET_ENV}=0)"
-            );
-        }
-        Some(Self::start(rt, bounded))
+        Some(Self::start(rt, SPIN_CEILING))
     }
 
-    /// Spawns the spinner on `rt`; it runs until the runtime shuts down.
-    pub(crate) fn start(rt: &Handle, bounded: bool) -> Self {
+    /// Spawns the spinner on `rt`, spinning at most `ceiling` per wait; it runs until the runtime shuts down.
+    pub(crate) fn start(rt: &Handle, ceiling: Duration) -> Self {
         let inner = Arc::new(Inner {
             awaiting: AtomicUsize::new(0),
             wait_start_ns: AtomicU64::new(0),
-            budget_ns: AtomicU64::new(if bounded { ns(BUDGET_CAP) } else { u64::MAX }),
-            mean_ns: AtomicU64::new(0),
-            bounded,
+            ceiling_ns: u64::try_from(ceiling.as_nanos()).unwrap_or(u64::MAX),
             base: Instant::now(),
             wake: Notify::new(),
             parked: AtomicBool::new(false),
@@ -160,11 +120,6 @@ impl WarmWorker {
     #[cfg(test)]
     fn parked(&self) -> bool {
         self.0.parked.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn budget(&self) -> Duration {
-        Duration::from_nanos(self.0.budget_ns.load(Ordering::Acquire))
     }
 }
 
@@ -184,28 +139,22 @@ pub(crate) fn awaiting() -> Option<Awaiting> {
 }
 
 /// One awaited metadata reply.
-pub(crate) struct Awaiting {
-    inner: Arc<Inner>,
-    start_ns: u64,
-}
+pub(crate) struct Awaiting(Arc<Inner>);
 
 impl Awaiting {
     fn begin(inner: Arc<Inner>) -> Self {
-        let start_ns = inner.now_ns();
         if inner.awaiting.fetch_add(1, Ordering::AcqRel) == 0 {
-            inner.wait_start_ns.store(start_ns, Ordering::Release);
+            inner.wait_start_ns.store(inner.now_ns(), Ordering::Release);
             // with no waiter this stores the one permit, so a spinner about to park returns at once
             inner.wake.notify_one();
         }
-        Self { inner, start_ns }
+        Self(inner)
     }
 }
 
 impl Drop for Awaiting {
     fn drop(&mut self) {
-        self.inner
-            .replied(self.inner.now_ns().saturating_sub(self.start_ns));
-        self.inner.awaiting.fetch_sub(1, Ordering::AcqRel);
+        self.0.awaiting.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -243,12 +192,11 @@ mod tests {
     }
 
     /// DENY: no spin outside a metadata wait (an armed write between waits, or a wait on a thread no write armed),
-    /// none while two replies are awaited, none past the budget. ALLOW: one awaited reply wakes it.
+    /// none while two replies are awaited. ALLOW: one awaited reply wakes it, and it spins through the whole wait.
     #[test]
-    fn the_worker_spins_only_while_one_metadata_reply_is_awaited_within_its_budget() {
+    fn the_worker_spins_only_while_one_metadata_reply_is_awaited() {
         let rt = rt();
-        // no budget here, so a spin lasts as long as its wait and the checks below cannot race it
-        let w = WarmWorker::start(rt.handle(), false);
+        let w = WarmWorker::start(rt.handle(), Duration::from_secs(3600));
         until("idle at start parks", || w.parked());
         // a wait on a thread no write armed counts nothing
         assert!(awaiting().is_none());
@@ -258,45 +206,49 @@ mod tests {
         assert!(w.parked(), "spun with no reply awaited");
         let one = awaiting().expect("armed");
         until("one awaited reply wakes it", || !w.parked());
-        std::thread::sleep(Duration::from_millis(5));
+        // past a 6 ms publication wait it still spins: no per-wait budget below the ceiling
+        std::thread::sleep(Duration::from_millis(10));
         assert!(!w.parked(), "parked while its one reply is awaited");
         // a second awaited reply (another session): it parks
         let two = awaiting().expect("armed");
         until("two awaited replies park it", || w.parked());
+        // only a wait that takes the count from 0 to 1 wakes it (the form the bed measured): with one left after
+        // two, the spinner stays parked until the next first wait
         drop(two);
         drop(one);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(w.parked(), "spun with no reply awaited");
+        let again = awaiting().expect("armed");
+        until("the next first wait wakes it", || !w.parked());
+        drop(again);
+        until("no reply awaited parks it", || w.parked());
         drop(armed);
         assert!(awaiting().is_none(), "disarmed at the Dispatch's end");
-        // the budget (1 ms at first) runs out within one long wait: it parks while the reply is still awaited
-        let b = WarmWorker::start(rt.handle(), true);
-        until("idle at start parks", || b.parked());
-        let armed = b.arm();
-        let long = awaiting().expect("armed");
-        until("it parks once the budget is spent", || b.parked());
-        std::thread::sleep(Duration::from_millis(2));
-        drop(long);
-        // the reply came after the budget: the next is halved
-        assert_eq!(b.budget(), BUDGET_CAP / 2);
-        drop(armed);
     }
 
-    /// A miss halves the budget down to the floor; a reply inside it restores it to the running mean, capped.
+    /// DENY: a reply that never comes (a hung TiKV) spins only up to the ceiling, then the spinner parks while it is
+    /// still awaited; ALLOW: the next wait wakes it again.
     #[test]
-    fn the_budget_halves_on_a_miss_and_comes_back_on_a_hit() {
+    fn a_reply_that_never_comes_parks_the_spinner_after_the_ceiling() {
         let rt = rt();
-        let w = WarmWorker::start(rt.handle(), true);
-        let inner = &w.0;
-        for _ in 0..10 {
-            inner.replied(ns(Duration::from_millis(5)));
-        }
-        assert_eq!(w.budget(), BUDGET_FLOOR);
-        inner.replied(ns(Duration::from_micros(20)));
-        let mean = Duration::from_nanos(inner.mean_ns.load(Ordering::Relaxed));
-        assert_eq!(w.budget(), mean.clamp(BUDGET_FLOOR, BUDGET_CAP));
-        // the budget switch off: the whole wait spins, whatever the replies took
-        let open = WarmWorker::start(rt.handle(), false);
-        open.0.replied(ns(Duration::from_millis(5)));
-        assert_eq!(open.0.budget_ns.load(Ordering::Acquire), u64::MAX);
+        let w = WarmWorker::start(rt.handle(), SPIN_CEILING);
+        until("idle at start parks", || w.parked());
+        let armed = w.arm();
+        let started = Instant::now();
+        let hung = awaiting().expect("armed");
+        until("one awaited reply wakes it", || !w.parked());
+        until("it parks once the ceiling is spent", || w.parked());
+        assert!(
+            started.elapsed() >= SPIN_CEILING,
+            "parked before the ceiling"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(w.parked(), "spun again on the same hung wait");
+        drop(hung);
+        let next = awaiting().expect("armed");
+        until("the next wait wakes it", || !w.parked());
+        drop(next);
+        drop(armed);
     }
 
     /// The per-arch default (XO ruling of 7 November 2026): on for x86_64, off for aarch64; `0` and `1` override it
