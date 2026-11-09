@@ -1240,6 +1240,16 @@ orphan proposed to CP-017. Abandoned staging recovery stays
 active when no lifecycle binding exists [ARCH] (MVP §10 L746; CPD §3 L117). Core cleanup never depends
 on a plugin callback [ARCH] (MKT §6 L211).
 
+One-sync crash replay [PROPOSED] (S6.20 E3a + S4.6 tags, #1661, lane nv-stx3):
+
+- One-sync crash replay publishes with the carried `request_id` and `audit_event_id` (`OBJECT_META` v2, SEAM-04):
+  the same T1 event, never a fresh one. A v1 carrier is reminted, logs one WARN and never refuses start.
+- A tagged PUT is one-sync eligible: its tag set is durable in the carrier before the 200, and the replay publishes it
+  (ObjectTags via `version_rows`). A carried tag set that `tag_set_rule` refuses is `IO_INTEGRITY_FAILURE`
+  (INV-IO-22), quarantined after 3 attempts, never published without its tags.
+- Owed (E3b), a forward note and not yet a rule: the one-sync ack `AuditRef` `required:true` with a carried position
+  (INV-IO-48); lane nv-stx3 brings the rule text first.
+
 ### 3.26 Maintenance plan/apply protocol (CP-016, CP-017)
 
 This seam owns the plan/apply/receipt protocol between `MaintenancePlanner` providers and kernel
@@ -1394,7 +1404,7 @@ development session owns [ARCH] (MVP §20 L1536; PDE §6 L131). Names are stable
 | `io.w5.after_validate` | receipts collected, transaction not opened |
 | `io.w6.before_commit` | transaction built, not committed |
 | `io.w6.after_commit_before_reply` | committed, no response sent |
-| `io.w7.after_ack` | response sent |
+| `io.w7.after_ack` | response sent. On the one-sync path it fires after the 200 and before the background publication, so it precedes W6 there. Armed per key prefix: `NVSTX_BED_FAILPOINTS=io.w7.after_ack=<prefix>`; an armed key's publication is held and never sent. Compiled only with storage `dev-failpoints` + `bed-config-source`; unarmed behaviour unchanged; E11 unchanged [PROPOSED] (#1661) |
 | `io.r6.after_first_byte` | first response bytes emitted |
 | `io.mpu.complete.after_commit` | Complete committed, no response |
 | `io.reuse.after_pin_before_commit` | reuse pin held |

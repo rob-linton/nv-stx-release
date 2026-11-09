@@ -587,6 +587,8 @@ pub trait AuditTxn { fn emit_audit(&mut self, bytes: &[u8], scope: &TelemetrySco
 | Security-policy changes are recorded independently of the requesting worker (by the kernel or authority that commits them) | [ARCH] (MVP §16 L1095) |
 | SSH/OS actions taken while the core was unavailable are imported after reconnect as `dev.os_action.reconciled` events with original source and timestamps; their journal sequence is the import order and is never backdated | [ARCH] reconcile with original source/timestamps (ADMIN §3 L106; ADMIN §9.5 L340); sequencing [PROPOSED] |
 | Disabling a binding, provider or package never erases completed audit | [ARCH] (MVP §20 L1511; MKT §4 L165) |
+| T1 carried: on one-sync, the carrier's `fdatasync` holding `request_id` and `audit_event_id` is the durable admission of the PUT's T1 `io.object.published` event (INV-TEL-02). Its sequence stays the outbox (`partition`, `commit_order`). Kernel order unchanged (INV-TEL-01) | [PROPOSED] (#1661, S6.20 E3a; lane nv-stx3, owner) |
+| Replay re-drives an already-admitted event with source `Live`, not `Reconciled`. No envelope marker yet for a v1 replay with a reminted event ID (owed) | [PROPOSED] (#1661; lane nv-stx3, owner) |
 
 **Interim J1 admission (0.10, OD-TEL-23)** [PROPOSED]. Until the kernel `AuditAdmission` runs in nv-stx-agent, the
 agent's journal writer admits the built-in management host's J1 events itself, under these rules, with the bytes of
