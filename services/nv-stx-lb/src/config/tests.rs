@@ -307,6 +307,58 @@ fn a_production_build_takes_the_identity_store_and_still_refuses_to_start() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// P4b, the `identity.store.endpoint_*` keys in a product build. ALLOW: all five parse into the endpoint (the key store is
+/// the store's). DENY: any four of the five, a pin that is not 64 lowercase hex digits, a relative CA path.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_takes_the_endpoint_keys_all_or_none() {
+    let endpoint = |st: &mut Value| {
+        st["endpoint_ca_spki_sha256"] = json!("cd".repeat(32));
+        st["endpoint_ca"] = json!("/etc/nv-stx/endpoint/ca.pem");
+        st["endpoint_cert_chain"] = json!("/etc/nv-stx/endpoint/chain.pem");
+        st["endpoint_key_name"] = json!("endpoint");
+        st["endpoint_alias"] = json!("ns-a.s3.example.test");
+    };
+    let mut st = store_values();
+    endpoint(&mut st);
+    let mut v = values("endpoint");
+    v["identity"] = json!({ "store": st });
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    let ep = c
+        .identity_store
+        .and_then(|s| s.endpoint)
+        .expect("an endpoint");
+    assert_eq!(ep.ca_spki_sha256, [0xCD; 32]);
+    assert_eq!(ep.alias, "ns-a.s3.example.test");
+    assert_eq!(ep.key_name, "endpoint");
+
+    for key in [
+        "endpoint_ca_spki_sha256",
+        "endpoint_ca",
+        "endpoint_cert_chain",
+        "endpoint_key_name",
+        "endpoint_alias",
+    ] {
+        let mut st = store_values();
+        endpoint(&mut st);
+        st.as_object_mut().expect("an object").remove(key);
+        let mut v = values("endpoint-partial");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "without {key}");
+    }
+    for (key, bad) in [
+        ("endpoint_ca_spki_sha256", json!("CD".repeat(32))),
+        ("endpoint_ca", json!("etc/ca.pem")),
+    ] {
+        let mut st = store_values();
+        endpoint(&mut st);
+        st[key] = bad;
+        let mut v = values("endpoint-bad");
+        v["identity"] = json!({ "store": st });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{key}");
+    }
+}
+
 /// P3a: DENY, `[identity.store]` beside the bed's `identity.files` (two identity sources) refuses (78). ALLOW is the bed
 /// config without it.
 #[cfg(feature = "bed-file-identity")]

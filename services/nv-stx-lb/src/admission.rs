@@ -30,6 +30,7 @@ use nv_stx_identity::decision::signers::{
 };
 use nv_stx_identity::decision::{DecisionError, MemberKey};
 use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+use nv_stx_identity::endpoint::{EndpointResolver, EndpointSource};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::keystore::Pkcs8KeyStore;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
@@ -448,8 +449,49 @@ fn store_key(input: &str) -> &'static str {
         "service_cert_chain" => "identity.store.service_cert_chain",
         "key_store" => "identity.store.key_store",
         "admission_result" => "identity.store.admission_result",
+        "endpoint_ca" => "identity.store.endpoint_ca",
+        "endpoint_cert_chain" => "identity.store.endpoint_cert_chain",
+        "endpoint_alias" => "identity.store.endpoint_alias",
         _ => "identity.store",
     }
+}
+
+/// P4b of the product data path: the `lb.s3` endpoint certificate from `[identity.store]`'s `endpoint_*` keys at
+/// `clock`'s time (SEAM-13 §3.18, the interim `EndpointIdentity`; `nv_stx_identity::endpoint`, refusal-only): the CA
+/// under its pin, the leaf to that CA for serverAuth and covering the alias, the key store's named key the leaf's.
+/// `None` when the store names no endpoint. The resolver answers only its alias (SEAM-12 INV-NET-25) and goes into
+/// nv-stx-net's `tls.s3` configuration unchanged. `clock` is SEAM-06 trusted time (P8); until P8 only tests call this,
+/// and a product start refuses (78, OD-LK-25).
+///
+/// # Errors
+/// [`LbConfigError::Store`] naming the refused `identity.store.*` key; a field error without trusted time.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "a product start serves no lb.s3 until P8")
+)]
+pub(crate) fn load_endpoint(
+    store: &IdentityStore,
+    clock: Clock,
+) -> Result<Option<EndpointResolver>, LbConfigError> {
+    let Some(ep) = &store.endpoint else {
+        return Ok(None);
+    };
+    let (now_ms, _) = clock().ok_or(field("identity.store", "no trusted time"))?;
+    let src = EndpointSource {
+        endpoint_ca_spki_sha256: ep.ca_spki_sha256,
+        endpoint_ca: ep.ca.clone(),
+        endpoint_cert_chain: ep.cert_chain.clone(),
+        key_store: store.key_store.clone(),
+        endpoint_key_name: ep.key_name.clone(),
+        endpoint_alias: ep.alias.clone(),
+    };
+    EndpointResolver::load(&src, now_ms)
+        .map(Some)
+        .map_err(|e| LbConfigError::Store {
+            key: store_key(e.input),
+            reason: e.reason,
+            id_code: e.code.as_str(),
+        })
 }
 
 /// P3a of the product data path: loads and checks the lb's own product identity from `[identity.store]` at `clock`'s

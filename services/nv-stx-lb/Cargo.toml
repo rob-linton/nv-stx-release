@@ -71,7 +71,9 @@ nv-stx-rpc = { workspace = true }
 nv-stx-mgmt-api = { workspace = true }
 nv-stx-s3 = { workspace = true }
 nv-stx-auth = { workspace = true }
-nv-stx-identity = { workspace = true }
+# P4b of the product data path: `endpoint`, the interim SEAM-13 §3.18 `EndpointIdentity` (the lb.s3 certificate from a
+# pinned endpoint CA); nv-stx-lb is its only linker
+nv-stx-identity = { workspace = true, features = ["endpoint"] }
 nv-stx-net = { workspace = true }
 # operator q44 R-E: `ipc-relay`, the GET relay pool this lb creates per exec session and binds to storage (SEAM-09 TL-01)
 nv-stx-transport = { workspace = true, features = ["ipc-relay"] }
@@ -151,6 +153,9 @@ nv-stx-scenarios = { workspace = true }
 # P3a of the product data path: the product-identity tests build a cluster PKI (a P-384 root signing the SEAM-13 §3.4
 # trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; dev edge only, [library]
 rcgen = { workspace = true }
+# P4b: the endpoint-certificate test's TLS client (a handshake against nv-stx-net's tls.s3 configuration in every build;
+# the lb's own rustls edge is optional and bed-only); dev edge only, [library]
+rustls = { workspace = true }
 
 [lints]
 workspace = true

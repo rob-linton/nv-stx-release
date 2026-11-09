@@ -152,6 +152,34 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// P4b: the `lb.s3` endpoint certificate keys, all five or none.
+    #[serde(default)]
+    endpoint_ca_spki_sha256: Option<String>,
+    #[serde(default)]
+    endpoint_ca: Option<String>,
+    #[serde(default)]
+    endpoint_cert_chain: Option<String>,
+    #[serde(default)]
+    endpoint_key_name: Option<String>,
+    #[serde(default)]
+    endpoint_alias: Option<String>,
+}
+
+/// P4b of the product data path (SEAM-13 §3.18; `nv_stx_identity::endpoint`, the interim `EndpointIdentity`): the one
+/// namespace endpoint certificate `lb.s3` serves, issued by a separately pinned endpoint CA (customer PKI, never a
+/// trust-bundle plane), its key in `identity.store.key_store`. Checked at load by [`crate::admission::load_endpoint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EndpointStore {
+    /// `identity.store.endpoint_ca_spki_sha256` (64 lowercase hex digits): SHA-256 of the endpoint CA's DER SPKI.
+    pub(crate) ca_spki_sha256: [u8; 32],
+    /// `identity.store.endpoint_ca`: the endpoint CA certificate, PEM.
+    pub(crate) ca: PathBuf,
+    /// `identity.store.endpoint_cert_chain`: PEM, leaf first.
+    pub(crate) cert_chain: PathBuf,
+    /// `identity.store.endpoint_key_name`: the endpoint key's name in the key store.
+    pub(crate) key_name: String,
+    /// `identity.store.endpoint_alias`: the alias (SNI) served, a lowercase DNS name.
+    pub(crate) alias: String,
 }
 
 /// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): the lb's product identity source.
@@ -170,6 +198,8 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: the lb's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// P4b: the `lb.s3` endpoint certificate; `None` when no `identity.store.endpoint_*` key is set.
+    pub(crate) endpoint: Option<EndpointStore>,
 }
 
 #[cfg_attr(
@@ -187,12 +217,38 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, LbConfigError> {
         }
         absolute(p, key)
     };
+    let endpoint = match (
+        &v.endpoint_ca_spki_sha256,
+        &v.endpoint_ca,
+        &v.endpoint_cert_chain,
+        &v.endpoint_key_name,
+        &v.endpoint_alias,
+    ) {
+        (None, None, None, None, None) => None,
+        (Some(pin), Some(ca), Some(chain), Some(key_name), Some(alias)) => Some(EndpointStore {
+            ca_spki_sha256: hex32(pin).ok_or(field(
+                "identity.store.endpoint_ca_spki_sha256",
+                "must be 64 lowercase hex digits",
+            ))?,
+            ca: path(ca, "identity.store.endpoint_ca")?,
+            cert_chain: path(chain, "identity.store.endpoint_cert_chain")?,
+            key_name: key_name.clone(),
+            alias: alias.clone(),
+        }),
+        _ => {
+            return Err(field(
+                "identity.store",
+                "the five identity.store.endpoint_* keys go together: name all of them or none",
+            ));
+        }
+    };
     Ok(IdentityStore {
         root_spki_sha256,
         trust_bundle: path(&v.trust_bundle, "identity.store.trust_bundle")?,
         service_cert_chain: path(&v.service_cert_chain, "identity.store.service_cert_chain")?,
         key_store: path(&v.key_store, "identity.store.key_store")?,
         admission_result: path(&v.admission_result, "identity.store.admission_result")?,
+        endpoint,
     })
 }
 
