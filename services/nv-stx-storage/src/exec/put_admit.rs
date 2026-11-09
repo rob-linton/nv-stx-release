@@ -7,6 +7,8 @@
 //! (INV-EXT-22): a veto, a missing or failed provider, or an outcome this PUT cannot apply refuses the PUT before any
 //! byte is staged, and none of them is ever a pass (INV-EXT-18).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -111,6 +113,32 @@ fn gate_answer(
         // SEAM-16 INV-EXT-39: a missing or failed provider is an explicit error, never a fallback to no gate
         Err(e) => Err((RpcStatus::Failed, gate_failure(e))),
     }
+}
+
+/// A gate step's answer: `Err` is the refusal's status and registered code.
+pub(crate) type GateAnswer = Result<(), (RpcStatus, ErrorCode)>;
+
+/// `put.admit`, then the PUT arm `put`, which is the first to read the Dispatch stream (D36 (c): its early windows
+/// included). A Deny or a failed gate answers without calling `put`, so no held window ever reaches a hook, worker or
+/// transform before Continue (nv-stx6's SEAM-16 condition); the refused stream's held windows are wiped when it drops.
+///
+/// The gate step follows the bed's bucket list (WP-D1-07 task 3, interim): with `list`, [`admit`] (the bucket's name
+/// is read from `md` under the PUT's scope, driven to completion by `block_on`, and only a listed bucket's PUT reaches
+/// the gate); without one, [`run`] for every PUT. Either way `put` runs only after the step answered `Ok`.
+pub(crate) fn then_put<M: MetadataAuthority, R>(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    list: Option<(&GateBuckets, &M)>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce() -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    match list {
+        None => run(gate, package, ctx, t)?,
+        Some((list, md)) => block_on(std::pin::pin!(admit(gate, package, list, md, ctx, t)))?,
+    }
+    Ok(put())
 }
 
 /// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed

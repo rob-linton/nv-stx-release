@@ -97,6 +97,9 @@ pub struct Dispatch {
     /// (0.14) The decision's `PolicyGuardSet` DM-CBE (SEAM-02 §3.13b), the bytes the token's `guard_digest` hashes.
     #[prost(bytes = "vec", tag = "13")]
     pub policy_guards: Vec<u8>,
+    /// (D36 (c), feature bit 20) The windows (seq 0..k) a single-shot PutObject posts before `Accepted`; 0 = none.
+    #[prost(uint32, tag = "14")]
+    pub early_windows: u32,
 }
 
 /// The original request, byte-exact (§3.10).
@@ -259,6 +262,12 @@ pub struct BucketTarget {
     /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub document: Vec<u8>,
+    /// CREATE_GRANT (WP-D2-05 task 2 PR-2): the extension release's 32-byte digest; empty otherwise.
+    #[prost(bytes = "vec", tag = "5")]
+    pub release_digest: Vec<u8>,
+    /// REVOKE_GRANT (WP-D2-05 task 2 PR-2): the 16-byte `DestinationGrantId`; empty otherwise.
+    #[prost(bytes = "vec", tag = "6")]
+    pub grant_id: Vec<u8>,
 }
 
 /// `BucketTarget.op`: CreateBucket.
@@ -272,6 +281,11 @@ pub const BUCKET_OP_DELETE_POLICY: u32 = 4;
 /// `BucketTarget.op`: PutBucketVersioning (S4.6 slice 1): the bucket and a one-byte `document`, the requested state's
 /// `BucketRecord` code (2 Enabled, 3 Suspended).
 pub const BUCKET_OP_PUT_VERSIONING: u32 = 5;
+/// `BucketTarget.op`: CreateDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the release's 32-byte
+/// `release_digest`; storage mints the grant ID.
+pub const BUCKET_OP_CREATE_GRANT: u32 = 6;
+/// `BucketTarget.op`: RevokeDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the 16-byte `grant_id`.
+pub const BUCKET_OP_REVOKE_GRANT: u32 = 7;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -761,6 +775,9 @@ pub struct BucketDone {
     /// 16-byte storage-minted `CommitId`.
     #[prost(bytes = "vec", tag = "2")]
     pub commit_id: Vec<u8>,
+    /// (WP-D2-05 task 2 PR-2) CREATE_GRANT: the storage-minted 16-byte `DestinationGrantId`; empty for every other op.
+    #[prost(bytes = "vec", tag = "3")]
+    pub grant_id: Vec<u8>,
 }
 
 /// A committed multipart part record (pilot).
@@ -903,6 +920,10 @@ pub struct Accepted {
     /// [`crate::exec::RELAY_BAND`].
     #[prost(bool, tag = "6")]
     pub served_inline: bool,
+    /// (D36 (c), feature bit 20) A PUT dispatched with `early_windows` k: k, the first sequence `windows` grants (the
+    /// lb held 0..k); 0 on every other `Accepted`.
+    #[prost(uint32, tag = "7")]
+    pub first_granted_seq: u32,
 }
 
 /// The GET head.

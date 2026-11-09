@@ -665,6 +665,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // S1.6 S6-R27: agent.admin.local's trust reprovision replaces the same store's policy
     let admin_packages = claim_host.packages.clone();
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
+    // WP-D3-17 B3 (operator ruling q74 (c)): agent.svcadmit.local, a supervised unit's development leaf issued here from
+    // the held root (refused outside Development). Bound only with the state machine open and a supervised unit's
+    // account installed; a missing group or a refused bind leaves it absent, the safe side
+    let svcadmit_path = devmode
+        .clone()
+        .and_then(|dev| crate::service_admission::start(&runtime_dir, dev, node.node_id));
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
     // change, which is the safe side (the socket's directory must be closed to group writes; a bed's umask may not be)
@@ -697,6 +703,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 // only this process's own socket is removed (SEAM-19 §3.9)
                 let _ = std::fs::remove_file(&local_path);
                 if let Some(p) = &admin_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &svcadmit_path {
                     let _ = std::fs::remove_file(p);
                 }
                 // a clean stop writes the refusal fold's outstanding counts (SEAM-18 §3.7)

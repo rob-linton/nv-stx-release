@@ -324,6 +324,10 @@ fn required_features(body: &proto::envelope::Body) -> FeatureSet {
     {
         required = required.with(Feature::EXEC_RESERVE_INLINE);
     }
+    // D36 (c), SEAM-08 INV-RPC-05: early windows require bit 20, so a worker that cannot hold them refuses the Dispatch
+    if matches!(body, proto::envelope::Body::Dispatch(d) if d.early_windows > 0) {
+        required = required.with(Feature::EXEC_EARLY_WINDOWS);
+    }
     required
 }
 
@@ -687,6 +691,13 @@ impl<T> ExecPool<T> {
         true
     }
 
+    /// q81: whether any place's session is lost and not yet replaced (the lb is re-establishing it).
+    pub(crate) fn any_lost(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.lost.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// How many sessions the pool holds.
     pub(crate) fn len(&self) -> usize {
         self.members.len()
@@ -939,6 +950,7 @@ impl ExecClient {
         target: px::target_identity::Kind,
         credit: px::credit_ref::Kind,
         relay: bool,
+        early: u32,
     ) -> Result<Stream, ExecFail> {
         // a GET's plan carries its release token; a PUT's and a DELETE's carry none (SEAM-08 validate_plan)
         let read = matches!(target, px::target_identity::Kind::Read(_));
@@ -999,6 +1011,7 @@ impl ExecClient {
                 fallback: 0,
             }),
             policy_guards: parts.policy_guards,
+            early_windows: early,
         };
         let (envelope, _) = self.envelope(
             h,
@@ -1108,8 +1121,17 @@ impl ExecClient {
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, declared_len).await;
         timer.end("exec.reserve", grant.is_ok());
         let grant = grant?;
+        // D36 (c): a single-shot PutObject posts its first windows with the Dispatch when storage named a cap; they
+        // hold the first k of the plan's credits, and Accepted grants from k
+        let early = if part.is_none() {
+            early_windows(self.peer.early_windows, declared_len)
+        } else {
+            0
+        };
+        op.early_windows(early)
+            .map_err(|_| internal("early windows outside a single-shot PUT"))?;
         let timer = crate::bed_spans::Timer::start();
-        let dispatched = self.dispatch(h, parts, target, grant, false).await;
+        let dispatched = self.dispatch(h, parts, target, grant, false, early).await;
         timer.end("exec.dispatch", dispatched.is_ok());
         let stream = Owned(dispatched?, None);
         let until = until(h.deadline);
@@ -1117,7 +1139,7 @@ impl ExecClient {
         let mut put = PutStream {
             stream,
             op,
-            grants: VecDeque::new(),
+            grants: (0..early).collect(),
             until,
             scope,
             exec: None,
@@ -1126,11 +1148,11 @@ impl ExecClient {
             part,
             held,
             checksum: None,
+            accepted: false,
         };
-        let timer = crate::bed_spans::Timer::start();
-        let accepted = put.accepted().await;
-        timer.end("exec.accepted", accepted.is_ok());
-        accepted?;
+        if early == 0 {
+            put.take_accepted().await?;
+        }
         Ok(put)
     }
 
@@ -1246,6 +1268,7 @@ impl ExecClient {
                 px::target_identity::Kind::Read(target),
                 grant,
                 relay,
+                0,
             )
             .await;
         timer.end("exec.dispatch", dispatched.is_ok());
@@ -1575,6 +1598,7 @@ impl ExecClient {
                 px::target_identity::Kind::Bucket(target),
                 grant,
                 false,
+                0,
             )
             .await?,
             None,
@@ -1727,7 +1751,10 @@ impl ExecClient {
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
-        let mut stream = Owned(self.dispatch(h, parts, target, grant, false).await?, None);
+        let mut stream = Owned(
+            self.dispatch(h, parts, target, grant, false, 0).await?,
+            None,
+        );
         let n = trailer.len();
         for (i, ev) in trailer.into_iter().enumerate() {
             send(&stream.0, ev, i + 1 == n, until).await?;
@@ -1828,6 +1855,19 @@ pub(crate) struct PutStream {
     /// The trailer checksum CP-021's validator matched over the body (set by the relay at the body's end); it goes
     /// into the permit's `checksums`, so storage keeps it with a part (SEAM-07 INV-S3-22).
     pub(crate) checksum: Option<nv_stx_s3::adapter::VerifiedChecksum>,
+    /// `Accepted` arrived. With early windows (D36 (c)) the stream starts without it, holding grants 0..k, and takes it
+    /// when those run out or at the body's end.
+    accepted: bool,
+}
+
+/// (D36 (c)) The windows a single-shot PutObject of `declared_len` bytes posts before `Accepted`: none without the
+/// session's cap, else as many as its body needs, within the plan's credits and the cap.
+fn early_windows(cap: u32, declared_len: u64) -> u32 {
+    let needed = declared_len.div_ceil(INLINE_WINDOW as u64);
+    u32::try_from(needed)
+        .unwrap_or(u32::MAX)
+        .min(PLAN_CREDITS)
+        .min(cap)
 }
 
 impl core::fmt::Debug for PutStream {
@@ -1841,6 +1881,14 @@ impl core::fmt::Debug for PutStream {
 }
 
 impl PutStream {
+    /// Waits for `Accepted`, as the `exec.accepted` child span (D37 item C).
+    async fn take_accepted(&mut self) -> Result<(), ExecFail> {
+        let timer = crate::bed_spans::Timer::start();
+        let accepted = self.accepted().await;
+        timer.end("exec.accepted", accepted.is_ok());
+        accepted
+    }
+
     /// Waits for `Accepted` (the commit ID and the first window grants).
     async fn accepted(&mut self) -> Result<(), ExecFail> {
         match recv_until(&mut self.stream, self.until).await? {
@@ -1851,6 +1899,7 @@ impl PutStream {
                         .map_err(|_| internal("an Accepted outside its shape or order"))?;
                     self.grants.extend(a.windows.iter().map(|w| w.window_seq));
                     self.exec = a.exec;
+                    self.accepted = true;
                     Ok(())
                 }
                 _ => Err(internal("a PUT event before Accepted")),
@@ -1906,6 +1955,10 @@ impl PutStream {
         // one window in flight: the previous one is confirmed before this one is queued, so windows go out in order
         // and a failure is the window's own
         self.settle().await?;
+        // D36 (c): the early windows' grants are spent; Accepted (or storage's refusal) comes before any other grant
+        if self.grants.is_empty() && !self.accepted {
+            self.take_accepted().await?;
+        }
         while self.grants.is_empty() {
             // body phase: each grant wait has BODY_IDLE (no total limit while storage keeps granting)
             let frame = recv_until(&mut self.stream, idle()).await?;
@@ -2023,6 +2076,10 @@ impl PutStream {
         let settled = self.settle().await;
         timer.end("exec.settle", settled.is_ok());
         settled?;
+        // D36 (c): a body of k early windows or fewer ends before Accepted; the permit needs its commit ID
+        if !self.accepted {
+            self.take_accepted().await?;
+        }
         let key = peer
             .permit_key
             .as_ref()
@@ -2842,6 +2899,26 @@ mod get_out_tests {
             HalfEnd::StreamEnd
         );
         assert_eq!(half_end(false, false), HalfEnd::Dispatch);
+    }
+
+    /// D36 (c): k is the windows the body needs, within the plan's credits and storage's cap; no cap (bit 20 not
+    /// negotiated) or an empty body posts nothing early.
+    #[test]
+    fn early_windows_are_what_the_body_needs_within_the_credits_and_the_cap() {
+        let w = INLINE_WINDOW as u64;
+        assert_eq!(early_windows(0, 1 << 20), 0, "no cap: bitless");
+        assert_eq!(early_windows(4, 0), 0, "an empty body");
+        assert_eq!(early_windows(4, 1), 1);
+        assert_eq!(early_windows(4, w), 1);
+        assert_eq!(early_windows(4, w + 1), 2);
+        assert_eq!(early_windows(4, 1 << 20), PLAN_CREDITS.min(4));
+        assert_eq!(early_windows(2, 1 << 20), 2, "the cap");
+        assert_eq!(
+            early_windows(16, 1 << 30),
+            PLAN_CREDITS,
+            "the plan's credits"
+        );
+        assert_eq!(early_windows(16, u64::MAX), PLAN_CREDITS);
     }
 
     /// The borrowed decode against the oracle, prost's own: for every body storage's encoder (prost's) writes, the borrowed

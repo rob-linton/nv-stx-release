@@ -502,6 +502,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
         )])
         .expect("one pair")
         .to_cbe_vec(),
+        early_windows: 0,
     }
 }
 
@@ -4057,5 +4058,94 @@ mod put_admit_gate {
             );
             assert_eq!(calls(&g), 2);
         }
+
+        /// The list-aware `then_put` (the merge of #1353's bucket list with D36 (c)): the PUT arm runs only after the
+        /// listed gate step answered `Ok`. DENY: a listed bucket's refused PUT, and a PUT whose name lookup finds
+        /// nothing (gated, fail closed), never call the arm. PRESERVE: an unlisted bucket's PUT calls it once with no
+        /// provider call, and a listed bucket's PUT that the provider lets through calls it once.
+        #[test]
+        fn then_put_with_the_list_runs_the_put_arm_only_after_the_listed_gate_step() {
+            let ctx = put_ctx();
+            let then_put = |g: &Fixed, mem: &Mem| {
+                let read = std::cell::Cell::new(0);
+                let r = crate::exec::put_admit::then_put(
+                    g,
+                    None,
+                    Some((&list(), mem)),
+                    |f| block_on(f),
+                    &ctx,
+                    &target(true),
+                    || read.set(read.get() + 1),
+                );
+                (r, read.get())
+            };
+            let denied = Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED));
+            // DENY: listed and refused; and nothing stored, so gated and refused
+            let g = deny();
+            assert_eq!(then_put(&g, &stored("gated-bucket")), (denied, 0));
+            assert_eq!(then_put(&g, &Mem::default()), (denied, 0));
+            assert_eq!(calls(&g), 2);
+            // PRESERVE: unlisted, so the empty plan and the arm runs; listed and let through, the arm runs
+            let g = deny();
+            assert_eq!(then_put(&g, &stored("plain-bucket")), (Ok(()), 1));
+            assert_eq!(calls(&g), 0, "the empty plan: no provider call");
+            let ok = fixed(Ok(GateOutcome::Continue));
+            assert_eq!(then_put(&ok, &stored("gated-bucket")), (Ok(()), 1));
+            assert_eq!(calls(&ok), 1);
+        }
+    }
+
+    /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
+    /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
+    /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
+    #[test]
+    fn the_put_arm_reads_its_early_windows_only_after_put_admit_continue() {
+        use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+        use crate::exec::gate_buckets::GateBuckets;
+        // no bucket list: every PUT goes through the gate
+        let no_list = None::<(&GateBuckets, &Mem)>;
+        let ctx = put_ctx();
+        for (gate, want) in [
+            (
+                fixed(Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("dataset-id metadata is required"),
+                })),
+                nv_stx_errors::ext::EXT_HOOK_DENIED,
+            ),
+            (
+                fixed(Err(ExtError::HookTimeout)),
+                nv_stx_errors::ext::EXT_HOOK_TIMEOUT,
+            ),
+            (
+                fixed(Err(ExtError::ProviderUnavailable)),
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+        ] {
+            let read = std::cell::Cell::new(0);
+            let r = crate::exec::put_admit::then_put(
+                &gate,
+                None,
+                no_list,
+                |f| block_on(f),
+                &ctx,
+                &target(false),
+                || read.set(read.get() + 1),
+            );
+            assert_eq!(r, Err((RpcStatus::Failed, want)));
+            assert_eq!(read.get(), 0, "no window read before Continue");
+        }
+        let read = std::cell::Cell::new(0);
+        let allow = fixed(Ok(GateOutcome::Continue));
+        let r = crate::exec::put_admit::then_put(
+            &allow,
+            None,
+            no_list,
+            |f| block_on(f),
+            &ctx,
+            &target(true),
+            || read.set(read.get() + 1),
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(read.get(), 1);
     }
 }

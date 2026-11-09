@@ -1,17 +1,20 @@
 //! The bench ceiling's gate, order and read barrier (`exec::bench_ack`). Every DENY has its PRESERVE on the same state.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MARKER, MARKER_ENV, MAX_PENDING, READ_BARRIER, Ticket, gate, meta_bucket,
-    read_barrier,
+    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
+    single_node_fallback, versioned_buckets,
 };
+#[cfg(feature = "bench-ack-before-publish")]
+use super::bench_ack::{MARKER, MARKER_ENV, gate};
 
 fn bucket(b: u8) -> BucketId {
     BucketId::from_bytes([b; 16]).unwrap()
@@ -22,6 +25,7 @@ const STILL: Duration = Duration::from_millis(200);
 
 /// DENY: the config key without the marker, or with another value, refuses the start with a message naming the key and
 /// the marker. PRESERVE: the key with the marker starts it; no key is no ceiling, whatever the environment says.
+#[cfg(feature = "bench-ack-before-publish")]
 #[test]
 fn the_key_without_the_marker_refuses_the_start() {
     for marker in [
@@ -41,6 +45,41 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(true, Some(MARKER)).unwrap().is_some());
     assert!(gate(false, None).unwrap().is_none());
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
+}
+
+/// Option (A)'s single-node rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: the switch on with more
+/// than one storage node in the bed source sends every PUT of the process to two-sync (no early place, for any bucket);
+/// the start is never refused.
+#[test]
+fn option_a_on_a_multi_node_bed_falls_back_to_two_sync() {
+    for holders in [2, 3, 16] {
+        assert!(single_node_fallback(true, holders));
+    }
+    let ack = object_meta_gate(None, true).expect("on");
+    ack.two_sync_process("test: 2 storage nodes");
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    assert!(ack.admit(bucket(2), b"other").is_none());
+}
+
+/// ALLOW: the switch on with one storage node (or none named) needs no fallback, and `object_meta_gate` then sets the
+/// 1-sync form with no ceiling and no marker: an eligible PUT takes an early place.
+#[test]
+fn option_a_on_a_single_node_bed_starts() {
+    for holders in [0, 1] {
+        assert!(!single_node_fallback(true, holders));
+    }
+    let ack = object_meta_gate(None, true).expect("on");
+    assert!(ack.object_meta() && ack.one_sync());
+    assert!(ack.admit(bucket(1), b"k").is_some());
+}
+
+/// ALLOW: the switch off needs no fallback on a multi-node bed, and `object_meta_gate` leaves no early answer.
+#[test]
+fn option_a_off_on_a_multi_node_bed_starts() {
+    for holders in [2, 16] {
+        assert!(!single_node_fallback(false, holders));
+    }
+    assert!(object_meta_gate(None, false).is_none());
 }
 
 /// The read barrier waits for the bucket's pending publication and ends when it finishes; another bucket never waits;
@@ -169,13 +208,29 @@ fn held_back(k: &px::target_identity::Kind) -> bool {
 #[test]
 fn the_exec_barrier_holds_reads_deletes_and_completes_only() {
     use px::target_identity::Kind;
+    // the pending publication is of key "k" (held_back): a Dispatch of that key waits
+    let key = b"k".to_vec();
     for k in [
-        Kind::Read(px::ReadTarget::default()),
-        Kind::Delete(px::DeleteTarget::default()),
-        Kind::Complete(px::CompleteTarget::default()),
+        Kind::Read(px::ReadTarget {
+            key: key.clone(),
+            ..Default::default()
+        }),
+        Kind::Delete(px::DeleteTarget {
+            key: key.clone(),
+            ..Default::default()
+        }),
+        Kind::Complete(px::CompleteTarget {
+            key: key.clone(),
+            ..Default::default()
+        }),
     ] {
         assert!(held_back(&k), "{k:?} went ahead of the publication");
     }
+    // E4 PRESERVE: a GET of another key of the bucket does not wait for "k"
+    assert!(!held_back(&Kind::Read(px::ReadTarget {
+        key: b"other".to_vec(),
+        ..Default::default()
+    })));
     for k in [
         Kind::Put(px::PutTarget::default()),
         Kind::Part(px::PartTarget::default()),
@@ -190,6 +245,112 @@ fn the_exec_barrier_holds_reads_deletes_and_completes_only() {
         Some(&Kind::Read(px::ReadTarget::default())),
         None
     ));
+}
+
+/// E4 DENY of starvation: under steady ingest (a new PUT of the bucket and of the key answered every few ms, so neither
+/// ever drains to zero) the bucket barrier and the key barrier still return, once the publications answered before
+/// them finished. ALLOW: the reader still waited for those earlier publications.
+#[test]
+fn e4_steady_ingest_never_starves_a_reader() {
+    /// On any exit (a failed assert included) the ingest stops and the held tickets finish, so the scope never hangs.
+    struct Cleanup<'a> {
+        ack: &'a BenchAck,
+        stop: &'a AtomicBool,
+        held: std::sync::Mutex<Vec<Ticket>>,
+    }
+    impl Cleanup<'_> {
+        fn release(&self) {
+            for t in self.held.lock().unwrap().drain(..) {
+                self.ack.finish(&t);
+            }
+        }
+    }
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.release();
+        }
+    }
+    let ack = BenchAck::default();
+    let first_b = ack.admit(bucket(4), b"x").unwrap();
+    let first_k = ack.admit(bucket(4), b"k").unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let cleanup = Cleanup {
+            ack: &ack,
+            stop: &stop,
+            held: std::sync::Mutex::new(vec![first_b, first_k]),
+        };
+        // the ingest: every 2 ms one more PUT of the key and one of another key, each finishing 20 ms later
+        let ingest = s.spawn(|| {
+            let mut live = VecDeque::new();
+            while !stop.load(Ordering::Relaxed) {
+                live.push_back((Instant::now(), ack.admit(bucket(4), b"k").unwrap()));
+                live.push_back((Instant::now(), ack.admit(bucket(4), b"y").unwrap()));
+                while live
+                    .front()
+                    .is_some_and(|(at, _)| at.elapsed() >= Duration::from_millis(20))
+                {
+                    let (_, t) = live.pop_front().unwrap();
+                    ack.wait_turn(&t);
+                    ack.finish(&t);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            for (_, t) in live {
+                ack.wait_turn(&t);
+                ack.finish(&t);
+            }
+        });
+        let bucket_reader = s.spawn(|| ack.wait_bucket(bucket(4), Duration::from_secs(10)));
+        let key_reader = s.spawn(|| ack.wait_key(bucket(4), b"k", Duration::from_secs(10)));
+        std::thread::sleep(STILL);
+        // ALLOW half: both still wait for the publications answered before them
+        assert!(!bucket_reader.is_finished());
+        assert!(!key_reader.is_finished());
+        assert!(ack.pending(bucket(4)) > 2, "the ingest is running");
+        cleanup.release();
+        let t = Instant::now();
+        assert!(
+            bucket_reader.join().unwrap(),
+            "the bucket reader was starved"
+        );
+        assert!(key_reader.join().unwrap(), "the key reader was starved");
+        // bounded by the ingest's 20 ms publications, never by the 10 s bound
+        assert!(t.elapsed() < Duration::from_secs(2));
+        drop(cleanup);
+        ingest.join().unwrap();
+    });
+}
+
+/// E4: the async (META) barrier is epoch-bound too: a publication answered after the read arrived is not waited for.
+#[test]
+fn e4_the_meta_barrier_does_not_wait_for_later_puts() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let ack = Arc::new(BenchAck::default());
+    let earlier = ack.admit(bucket(5), b"a").unwrap();
+    // DENY: the earlier publication is still pending, so the bound runs out
+    assert!(!rt.block_on(ack.wait_bucket_async(bucket(5), Duration::from_millis(50))));
+    // a reader arrives while `earlier` is pending ...
+    let a2 = ack.clone();
+    let reader = rt.spawn(async move {
+        a2.wait_bucket_async(bucket(5), Duration::from_secs(10))
+            .await
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    // ... then a later PUT is answered, and `earlier` finishes
+    let later = ack.admit(bucket(5), b"b").unwrap();
+    ack.finish(&earlier);
+    // ALLOW: the reader goes on, though `later` is still pending
+    let t = Instant::now();
+    assert!(rt.block_on(reader).unwrap());
+    assert!(t.elapsed() < Duration::from_secs(2));
+    assert_eq!(ack.pending(bucket(5)), 1);
+    ack.finish(&later);
 }
 
 /// `meta_bucket` has no bucket for a method that reads no object of one (ListBuckets, LookupCredential) or for a body
@@ -208,4 +369,171 @@ fn the_meta_barrier_ignores_other_methods_and_garbage() {
     ] {
         assert_eq!(meta_bucket(method, b"\xff\xff\xff"), None, "{method}");
     }
+}
+
+/// Option (A)'s versioning rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: with any bucket Enabled,
+/// Suspended or of an unknown state, that bucket's PUTs take two-sync (no early place). ALLOW: an Unversioned bucket's
+/// PUTs keep one-sync; the start is never refused.
+#[test]
+fn option_a_sends_a_versioned_buckets_puts_to_two_sync_and_keeps_unversioned_ones() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let un = (vec![1u8; 16], Versioning::Unversioned as i32);
+    for v in [
+        Versioning::Enabled as i32,
+        Versioning::Suspended as i32,
+        Versioning::Unspecified as i32,
+        9,
+    ] {
+        let states = [un.clone(), (vec![2u8; 16], v)];
+        // S6.19: the versioned bucket is named for two-sync, the unversioned one is not; nothing refuses the start
+        assert_eq!(versioned_buckets(&states), Some(vec![bucket(2)]));
+        let ack = BenchAck::default();
+        for b in versioned_buckets(&states).unwrap() {
+            ack.two_sync_bucket(b);
+        }
+        // DENY: a PUT of the versioned bucket takes no early place (two-sync)
+        assert!(ack.admit(bucket(2), b"k").is_none());
+        // ALLOW: a PUT of the unversioned bucket still does (one-sync)
+        assert!(ack.admit(bucket(1), b"k").is_some());
+    }
+    assert_eq!(
+        versioned_buckets(&[un.clone(), (vec![3u8; 16], Versioning::Unversioned as i32)]),
+        Some(vec![])
+    );
+    assert_eq!(versioned_buckets(&[]), Some(vec![]));
+    // a bucket ID that does not parse: `None` (the caller turns one-sync off for the whole process, fail-safe)
+    assert_eq!(
+        versioned_buckets(&[(vec![2u8; 3], Versioning::Enabled as i32)]),
+        None
+    );
+}
+
+/// E1 (promotion, XO HIGH): while a DeleteBucket of a bucket is in flight (its fence held), DENY: no PUT of that bucket
+/// takes an early place (it takes the normal path, answered only after its own publication), so nothing can be answered
+/// between the gate's pending check and CP-019's commit. PRESERVE: another bucket's PUTs still do, and the bucket's own
+/// do again once every fence of it has ended (two DeleteBuckets of one bucket each hold one).
+#[test]
+fn a_delete_bucket_in_flight_closes_its_buckets_early_places_only() {
+    use super::bench_ack::delete_bucket_gate;
+    let ack = Arc::new(BenchAck::default());
+    let first = delete_bucket_gate(Some(&ack), true, bucket(1))
+        .unwrap()
+        .expect("a fence");
+    let second = delete_bucket_gate(Some(&ack), true, bucket(1))
+        .unwrap()
+        .expect("a fence");
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    let other = ack.admit(bucket(2), b"k").expect("another bucket's place");
+    drop(first);
+    assert!(
+        ack.admit(bucket(1), b"k").is_none(),
+        "the second DeleteBucket still holds it"
+    );
+    drop(second);
+    let own = ack.admit(bucket(1), b"k").expect("open again");
+    // and a pending publication of the bucket refuses the next DeleteBucket (bucket 2's does not touch bucket 3)
+    assert_eq!(
+        delete_bucket_gate(Some(&ack), true, bucket(1))
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::md::MD_BUCKET_NOT_EMPTY
+    );
+    assert!(delete_bucket_gate(Some(&ack), true, bucket(3)).is_ok());
+    ack.finish(&own);
+    ack.finish(&other);
+    assert_eq!(ack.pending(bucket(1)), 0);
+}
+
+/// S6.22 slice A (XO MED 7: the skew guard retired). A commit time is the PUT's order TSO (`route_put::tso_ns`): strictly
+/// increasing with the TSO, its milliseconds PD's physical time (`Last-Modified`), whatever this host's wall clock says.
+/// DENY (the inversion the skew guard used to cover): a PUT answered first, ordered at TSO A, and a later one at TSO B,
+/// with the host clock stepped back between them: B's commit time is still later, and the replay's §3 rule keeps B
+/// (A's late publication is superseded, never resurrected over B). PRESERVE: no clock reading turns one-sync off; every
+/// eligible PUT still takes an early place.
+#[test]
+fn order_and_last_modified_come_from_the_tso_never_the_wall_clock() {
+    use super::bench_replay::{Decision, Head, decide};
+    use super::route_put::{CommitClock, tso_ns};
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{physical_ms, ts_at_ms};
+    const PD_MS: u64 = 1_762_646_400_000;
+    let a = ts_at_ms(PD_MS) + 7;
+    // the same millisecond, a later logical count: still strictly later
+    let b = ts_at_ms(PD_MS) + 8;
+    let c = ts_at_ms(PD_MS + 1);
+    assert!(tso_ns(a) < tso_ns(b) && tso_ns(b) < tso_ns(c));
+    for ts in [a, b, c] {
+        let ms = u64::try_from(tso_ns(ts) / 1_000_000).unwrap();
+        assert_eq!(
+            ms,
+            physical_ms(ts),
+            "Last-Modified is the TSO's physical time"
+        );
+    }
+    let clock = CommitClock::new();
+    // the host clock is irrelevant: the clock is fed TSOs only, so a wall step (back or forward) has no input
+    let at_a = clock.issue(tso_ns(a));
+    let at_b = clock.issue(tso_ns(b));
+    assert!(at_a < at_b);
+    let gen_a = [0xA; 16];
+    let gen_b = [0xB; 16];
+    // B published; A's (earlier-ordered) late publication is not resurrected over it
+    let head_b = Head {
+        generation: gen_b,
+        committed_at_ns: Some(at_b),
+    };
+    assert_eq!(decide(gen_a, at_a, Some(head_b)), Decision::Superseded);
+    // and the converse: A's head is older than B's meta, so B publishes over it
+    let head_a = Head {
+        generation: gen_a,
+        committed_at_ns: Some(at_a),
+    };
+    assert_eq!(decide(gen_b, at_b, Some(head_a)), Decision::Publish);
+    // PRESERVE: one-sync stays on; a PUT takes its early place
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let t = ack.admit(bucket(1), b"k").expect("an early place");
+    ack.finish(&t);
+}
+
+/// Option (A), S6.20 E5: the replay floor's settle barrier. DENY: a publication whose ticket was taken before the
+/// floor's epoch (its record may sit in a segment the floor would list) holds the barrier, whatever its bucket, until it
+/// finishes; a bound that runs out answers `false` (the pass lists nothing). PRESERVE: a ticket taken after the epoch
+/// (its record is written after the segments the pass took) never holds it, and with nothing earlier pending it passes
+/// at once.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
+    let ack = BenchAck::default();
+    // PRESERVE: nothing pending
+    assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+    let early = ack.admit(bucket(1), b"k").unwrap();
+    let early_other = ack.admit(bucket(2), b"j").unwrap();
+    let epoch = ack.floor_epoch();
+    let later = ack.admit(bucket(1), b"k2").unwrap();
+    // DENY: the earlier tickets hold it (both buckets)
+    assert!(!ack.settled_before(epoch, Duration::from_millis(20)));
+    ack.finish(&early);
+    assert!(
+        !ack.settled_before(epoch, Duration::from_millis(20)),
+        "another bucket's earlier publication still holds it"
+    );
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let ok = ack.settled_before(epoch, READ_BARRIER);
+            done.store(true, Ordering::SeqCst);
+            ok
+        });
+        std::thread::sleep(STILL);
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the floor went ahead of a publication"
+        );
+        ack.finish(&early_other);
+        assert!(waiter.join().unwrap(), "the floor went on once it settled");
+    });
+    // PRESERVE: the later ticket (still pending) never holds this epoch, only a later one
+    assert!(ack.settled_before(epoch, Duration::ZERO));
+    assert!(!ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+    ack.finish(&later);
+    assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
 }

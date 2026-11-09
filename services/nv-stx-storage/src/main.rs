@@ -318,28 +318,18 @@ mod bed_config_source_feature_is_bed_only {
             .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
         // it is a bed build: it carries bed-config-source (so its code sits behind the bed's own gates too)
         assert!(own.1.contains("\"bed-config-source\""), "{}", own.1);
-        // option (A)'s bench arm, the one entry built on it (itself named by no other entry)
-        const ARM: &str = "bench-object-meta";
-        // DENY: neither release set reaches either, and no other entry names them
+        // DENY: neither release set reaches it, and no other entry names it (option (A) left the bench flag and is on
+        // the data path, `bed-config-source`; its old `bench-object-meta` entry is gone)
+        assert!(!f.iter().any(|(k, _)| k == "bench-object-meta"), "{f:?}");
         for set in ["default", "generic"] {
             let c = closure(&f, set);
-            assert!(
-                !c.contains(BENCH) && !c.contains(ARM),
-                "{set} reaches {BENCH} or {ARM}: {c:?}"
-            );
+            assert!(!c.contains(BENCH), "{set} reaches {BENCH}: {c:?}");
         }
         for (k, v) in &f {
-            if k != BENCH && k != ARM {
+            if k != BENCH {
                 assert!(!members(v).iter().any(|m| m == BENCH), "{k} = {v}");
             }
-            if k != ARM {
-                assert!(!members(v).iter().any(|m| m == ARM), "{k} = {v}");
-            }
         }
-        assert!(
-            closure(&f, ARM).contains(BENCH),
-            "the arm is built on the ceiling"
-        );
         // PRESERVE pair (the closure is not vacuous): the bench feature's own closure reaches the bed build and CP-019,
         // and `generic`'s reaches CP-019
         let own = closure(&f, BENCH);
@@ -348,6 +338,30 @@ mod bed_config_source_feature_is_bed_only {
             "{own:?}"
         );
         assert!(closure(&f, "generic").contains("provider-cp-019"));
+    }
+
+    /// S6.20 E3 (SEAM-05 owner condition (a)): the `io.w7.after_ack` failpoint's feature never reaches a release set.
+    /// DENY: neither `default` nor `generic` reaches `dev-failpoints`, and no other entry names it. PRESERVE pair: the
+    /// feature is declared (so the closure check can see it) and names nothing, so it pulls in no other code either.
+    #[test]
+    fn dev_failpoints_is_never_in_a_release_set() {
+        const FP: &str = "dev-failpoints";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == FP)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert!(members(&own.1).is_empty(), "{}", own.1);
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(FP), "{set} reaches {FP}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != FP {
+                assert!(!members(v).iter().any(|m| m == FP), "{k} = {v}");
+            }
+        }
+        assert!(closure(&f, "default").contains("provider-cp-019"));
     }
 }
 

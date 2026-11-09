@@ -73,6 +73,9 @@ message Dispatch {
   RouteDecisionRecord route = 10;             // required
   reserved 11;                                // hooks: HookCorrelation (SEAM-16 wire form)
   reserved 12;                                // direct: DirectClientTransfer (M2, feature bit 8)
+  uint32 early_windows = 14;                  // D36 (c), feature bit 20: windows seq 0..k posted before Accepted; a
+                                              // single-shot PutObject on the local_ipc plan only, k <= the plan's
+                                              // initial_window_credits and the storage HELLO's max_early_windows
 }
 
 // The original request (§3.10, INV-RPC-19/-20): byte-exact, never normalized; no Authorization header value and no
@@ -143,11 +146,15 @@ message PrincipalTarget {
 // same target; storage mints the BucketId of a created bucket (SEAM-02 §3.2 BucketKind is storage-issued).
 message BucketTarget {
   uint32 op = 1;                              // BucketOp: 1 CREATE, 2 DELETE, 3 PUT_POLICY, 4 DELETE_POLICY,
-                                              // 5 PUT_VERSIONING; others refused
+                                              // 5 PUT_VERSIONING, 6 CREATE_GRANT, 7 REVOKE_GRANT; others refused
   bytes name = 2;                             // CREATE: the bucket name, 3..=63 bytes exactly as signed; empty otherwise
   bytes bucket = 3;                           // every op but CREATE: 16-byte BucketId; empty for CREATE
   bytes document = 4;                         // PUT_POLICY: the SEAM-14 §3.13 document, 1..=20,480 bytes;
                                               // PUT_VERSIONING: 1 byte, 2 Enabled or 3 Suspended; empty otherwise
+  // WP-D2-05 task 2 PR-2 (pilot; the SEAM-08 §3.10 rows are owed in lane nv-stx's docs PR): the destination-grant
+  // writes of SEAM-14 §3.16. The Dispatch's op is S3OperationId 56 (CREATE_GRANT) or 57 (REVOKE_GRANT).
+  bytes release_digest = 5;                   // CREATE_GRANT: the extension release's 32-byte digest; empty otherwise
+  bytes grant_id = 6;                         // REVOKE_GRANT: the 16-byte DestinationGrantId; empty otherwise
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot
@@ -357,6 +364,8 @@ message PrincipalDone {
 message BucketDone {
   bytes bucket = 1;                           // 16-byte BucketId: the one storage minted (CREATE) or the target's (DELETE)
   bytes commit_id = 2;                        // 16-byte CommitId, storage-minted for this transaction
+  bytes grant_id = 3;                         // WP-D2-05 task 2 PR-2: CREATE_GRANT's storage-minted 16-byte
+                                              // DestinationGrantId; empty for every other op
 }
 
 message PartStaged {
@@ -424,6 +433,9 @@ message Accepted {
   // this GET's windows inline instead (its served length is outside RELAY_BAND). Announced here, before any window, so
   // the choice is never silent (INV-RPC-04). False on every other Accepted.
   bool served_inline = 6;
+  // D36 (c), feature bit 20: a PUT dispatched with early_windows k carries k, the first sequence `windows` grants (the
+  // lb held 0..k); any other value is a PROTOCOL_VIOLATION at the lb. 0 on every other Accepted.
+  uint32 first_granted_seq = 7;
 }
 
 // GET: the version the worker will serve; the LB sends HTTP headers only when it matches the resolved head (§3.13).

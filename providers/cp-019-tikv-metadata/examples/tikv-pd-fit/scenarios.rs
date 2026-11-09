@@ -3839,7 +3839,8 @@ async fn s30_metadata_layout_refusals(
 /// - DENY (lost epoch): a second instance takes the coordinator lease after the first one's lapses; the first one's
 ///   advancement at its old epoch writes nothing (the SafePoint revision is unchanged).
 /// - DENY (expiry): the first broker's lease, left unrenewed past expiry + grace, is fenced by the new coordinator; its
-///   next renewal is `MD_LEASE_FENCED` and the broker refuses new transactions.
+///   next renewal is `MD_LEASE_FENCED`, and a new transaction meanwhile is refused retryably (`MD_AUTHORITY_UNAVAILABLE`,
+///   never the fenced holder's `MD_LEASE_FENCED`).
 /// - ALLOW (recovery): the broker's following renewal registers a fresh lease (new `MvccLeaseId`, generation 2)
 ///   through the SafePoint check, and it serves again without a restart.
 #[cfg(feature = "test-doubles")]
@@ -4070,16 +4071,17 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
         ));
     }
     let fenced_id = lease.lease_id();
-    expect_code(
-        auth.renew_gc_lease().await.ok_or("no lease")?.map(|_| ()),
-        md::MD_LEASE_FENCED,
-    )?;
+    // the bare lease's renewal finds the fence (MD_LEASE_FENCED) and rotates the lease away
+    expect_code(lease.renew(raw).await.map(|_| ()), md::MD_LEASE_FENCED)?;
+    // XO defect (nv-stx8's M1 c32-major, 9 November 2026): a NEW transaction meanwhile waits for the fresh lease's
+    // registration, retryably (MD_AUTHORITY_UNAVAILABLE, a 503), never the fenced holder's MD_LEASE_FENCED (a 409)
     expect_code(
         auth.read_snapshot(a, None).await.map(|_| ()),
-        md::MD_LEASE_FENCED,
+        md::MD_AUTHORITY_UNAVAILABLE,
     )?;
     // ALLOW (recovery, pilot review H1): the broker re-registers a fresh lease through the SafePoint check and serves
-    // again without a restart; the fenced lease is never continued
+    // again without a restart; the fenced lease is never continued. The authority's renewal registers at once after a
+    // fence (`renew_gc_lease`), not at the next renewal period
     match auth.renew_gc_lease().await {
         Some(Ok(Renewed::Registered { protected_ts })) if protected_ts > sp2 => {}
         r => {
@@ -5012,6 +5014,23 @@ async fn s12_bed_seed_bucket_policy_state(
                 other.map_err(|e| e.code())
             ));
         }
+    }
+    // option (A)'s versioning gate (XO, 9 November 2026) reads E's BucketRecord range: exactly the one bucket the seed
+    // wrote, with the seed's (unversioned) state; M, where every seed was refused, holds none
+    let states = auth
+        .bed_bucket_versioning(&e)
+        .await
+        .map_err(|x| format!("versioning of E: {:?}", x.code()))?;
+    let unversioned = nv_stx_metadata::records::policy_state::Versioning::Unversioned as i32;
+    if states != vec![(bucket.as_bytes().to_vec(), unversioned)] {
+        return Err(format!("versioning of E: {states:?}"));
+    }
+    let none = auth
+        .bed_bucket_versioning(&m)
+        .await
+        .map_err(|x| format!("versioning of M: {:?}", x.code()))?;
+    if !none.is_empty() {
+        return Err(format!("versioning of M: {none:?}"));
     }
     let adapter = LbAdapter::new(AdapterPorts {
         endpoints: S9Endpoints {

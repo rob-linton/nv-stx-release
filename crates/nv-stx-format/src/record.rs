@@ -306,8 +306,8 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             TLV_DEDUP_FINGERPRINT => (false, false, (8..=72).contains(&t.value.len())),
             TLV_MANIFEST_BINDING => (true, true, t.value.len() == 32),
             TLV_WRAPPED_DEK => (true, false, t.value.len() >= 32),
-            // BENCH ARM ONLY (small-put-parity.md option (A)): without the feature this is an unknown critical TLV
-            #[cfg(feature = "bench-object-meta")]
+            // option (A) (small-put-parity.md): without the feature this is an unknown critical TLV
+            #[cfg(feature = "object-meta")]
             crate::object_meta::TLV_OBJECT_META => (
                 true,
                 true,
@@ -343,8 +343,8 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             return Err(malformed("duplicate TLV"));
         }
     }
-    // BENCH ARM ONLY: at most one OBJECT_META, and only on a data record
-    #[cfg(feature = "bench-object-meta")]
+    // option (A): at most one OBJECT_META, and only on a data record
+    #[cfg(feature = "object-meta")]
     if first(h, crate::object_meta::TLV_OBJECT_META).is_some()
         && (count(h, crate::object_meta::TLV_OBJECT_META) > 1 || h.kind != RecordKind::DataChunk)
     {

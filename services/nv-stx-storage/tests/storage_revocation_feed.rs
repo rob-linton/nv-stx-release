@@ -114,9 +114,23 @@ fn tail(path: &Path) -> String {
 
 // ---- the verifier binary and its run file
 
+/// The nested build's own target directory, beside this test binary's (`<target>/debug/deps/<test>` → `<target>`).
+/// It is never the shared one: in ci's all-features step the shared `<target>/debug/nv-stx-verifier` is the verifier
+/// that `nv-stx-verifier`'s own tests spawn (`CARGO_BIN_EXE_nv-stx-verifier`, built with that step's features), and a
+/// nested build with other features there would overwrite it mid-run (the batch-19 failure of #1606).
+fn nested_target_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("harness: no current_exe");
+    let target = exe
+        .ancestors()
+        .nth(3)
+        .expect("harness: test binary is not under <target>/<profile>/deps");
+    target.join("nvstx-nested-dev-host-verifier")
+}
+
 fn build_verifier() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target_dir = nested_target_dir();
     let started = Instant::now();
     let mut child = Command::new(&cargo)
         .current_dir(&root)
@@ -128,8 +142,14 @@ fn build_verifier() -> PathBuf {
             "nv-stx-verifier",
             "--bin",
             "nv-stx-verifier",
+            // operator ruling q74 (c): `serve` (the host development verifier this harness runs) is compiled only
+            // with this feature; a test-harness build only, never an artifact (nv-stx-build's `forbidden_feature`)
+            "--features",
+            "dev-host-verifier",
             "--message-format=json-render-diagnostics",
         ])
+        .arg("--target-dir")
+        .arg(&target_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

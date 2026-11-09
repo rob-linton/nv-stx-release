@@ -2,11 +2,24 @@
 //! (SEAM-12 0x0032).
 //!
 //! ```text
-//! nv-stx-kms serve --state-dir D --ausk-public P --separation dpu|host
+//! nv-stx-kms serve --state-dir D --ausk-public P --share-fd F [--share-fd F ...] --separation dpu|host
 //!                  --cert-chain F --key-file F --client-ca F
 //!                  --client-uid U [--client-uid U ...] [--client-group G] [--socket S]
 //! ```
 //!
+//! - **The state** (SEAM-22 §3.12, §3.14): the SEAM-22 state store under `<state-dir>/state`, which only
+//!   `kms-feasibility genesis` creates (`Store::genesis`), and the unseal manifest `<state-dir>/unseal/manifest.v1`.
+//!   `--ausk-public` is the operator's pinned AuSK public key (SEC1 P-384); `--share-fd` names an inherited descriptor
+//!   holding one officer share (`x ‖ y`, 33 bytes), once per share, k in all; a share is never an argument. Before
+//!   anything listens, `nv_stx_kms_core::seal::unseal::open_store` runs: the store's Meta is authenticated by the
+//!   pinned AuSK and its release floor checked (pre-unseal), the manifest's signature verified (its release floor was
+//!   checked first, as below), the shares combined into ARR, the SEK unwrapped from its escrow, the sealed AuSK
+//!   opened into a locked arena slot, then the store opened and every value checked. An absent or empty store is
+//!   refused (`KMS_STATE_CORRUPT`, exit 78) and never created; so are fewer than k shares, a foreign AuSK key, a
+//!   tampered Meta or manifest, and a floor above this binary. ARR, the SEK and the AuSK live only in locked,
+//!   non-dumpable arena slots (SEAM-22 INV-KMS-31): when an arena cannot be created or locked (`RLIMIT_MEMLOCK` too
+//!   low for the unit, `ENOMEM`, `MADV_DONTDUMP` refused) unseal refuses with exit 78 and the arena error in the log,
+//!   and no secret is ever held in pageable memory instead.
 //! - **The socket** (SEAM-19 §3.9; SEAM-12 0x0032): `--socket` (default `/run/nv-stx/kms/local.sock`) must be
 //!   `<runtime>/kms/local.sock`. The runtime directory must be a real directory (`lstat`); `kms/` is created there with
 //!   mode 0750 and group `--client-group` (default `nvstx-kmsclient`, resolved from `/etc/group` by
@@ -18,11 +31,14 @@
 //!   connection is closed unread.
 //! - **TLS**: `kms_server_config` over the PEM chain, key and client CA (no KMS certificate profile exists yet; the
 //!   product profile is owed). The key file is refused unless it is a regular file owned by this process
-//!   (`keystore::check_owned_by_process`) with no group or other permission bits.
-//! - **The session** is [`crate::session`]; the state is the stand-in [`crate::dev_state`].
+//!   (`keystore::check_owned_by_process`) with no group or other permission bits. The development root's `kms` leaf
+//!   cannot replace these inputs yet: it carries only a URI SAN, and `kms_client_config` verifies the server by the
+//!   DNS name `kms.local`.
+//! - **The session** is [`crate::session`]: decisions over the store's view, grants recorded in the store.
 //!
-//! Exits (`nv_stx_runtime::exit`): 64 usage, 78 an input or the bind refused, 70 a local failure, 0 after a stop
-//! signal (SIGTERM/SIGINT). `READY=1` follows the bind; `STOPPING=1` the stop signal.
+//! Exits (`nv_stx_runtime::exit`): 64 usage, 78 an input, the state store (unseal included, an unlockable secret
+//! arena among them) or the bind refused (the log names the SEAM-22 code or the arena error), 70 a local failure, 0 after a stop signal (SIGTERM/SIGINT). `READY=1` follows the bind;
+//! `STOPPING=1` the stop signal.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -31,14 +47,18 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nv_stx_identity::cert;
 use nv_stx_identity::keystore;
 use nv_stx_identity::tls::kms_server_config;
+use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
+use nv_stx_kms_core::seal::shamir::{SHARE_LEN, Share};
+use nv_stx_kms_core::seal::unseal::open_store;
+use nv_stx_kms_core::state::OpenOptions;
 use nv_stx_kms_proto::lease_types::Separation;
+use nv_stx_kms_proto::registry::SigAlg;
 use nv_stx_net::bind::{BindPlan, PeerCred, UnixListenerHandle, bind_unix, read_group_gid};
 use nv_stx_net::plane::NetworkPlane;
 use nv_stx_net::proc_ids::{self, ProcessIds};
@@ -46,13 +66,17 @@ use nv_stx_net::registry::{
     EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
 };
 use nv_stx_runtime::exit;
+use nv_stx_types::id::KeyAuthorityId;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::{RootCertStore, ServerConfig};
 use zeroize::Zeroizing;
 
-use crate::dev_state::DevState;
+use crate::refusal_line;
 use crate::session::{self, Authority, CUSTODY_DEV, Ended};
+
+/// Who a startup refusal line names ([`refusal_line`]).
+const WHO: &str = "nv-stx-kms serve";
 
 /// The socket's file name and directory (SEAM-12 0x0032 `kms/local.sock`, SEAM-19 §3.9).
 const KMS_LOCAL_FILE: &str = "local.sock";
@@ -75,6 +99,25 @@ const PEM_MAX: u64 = 64 * 1024;
 const AUSK_PUBLIC_MAX: u64 = 1024;
 /// The development KMS state never lives on the card's shared data disk (plan WP-D3-14 task 0).
 const FORBIDDEN_STATE_ROOT: &str = "/mnt/kingston1tb";
+/// Largest manifest read.
+const MANIFEST_MAX: u64 = 1 << 20;
+/// This binary's SEAM-19 artifact name: the state store's release floor names it.
+const ARTIFACT: &str = "nv-stx-kms";
+/// The manifest release-floor artifacts this binary accepts: its own, and the development genesis tool that writes the
+/// manifest (`kms-feasibility`, #1429).
+const FLOOR_ARTIFACTS: [&str; 2] = [ARTIFACT, "kms-feasibility"];
+/// This build's SEAM-19 `security_version`; a manifest or store whose floor is higher is refused (INV-KMS-29).
+pub(crate) const SECURITY_VERSION: u32 = 1;
+
+/// The unseal manifest under the state directory.
+pub(crate) fn manifest_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("unseal").join("manifest.v1")
+}
+
+/// The state store's directory under the state directory (`kms-feasibility genesis` creates it).
+pub(crate) fn store_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("state")
+}
 
 /// The `kms.local` registry row (SEAM-12 §3.3 0x0032) as this service binds it. The generated `LISTENERS` table does
 /// not exist yet, and §3.3.1 states no mode for 0x0032: the mode is SEAM-19 §3.9's (`nvstx-kmsclient` clients).
@@ -102,6 +145,8 @@ fn kms_local_spec() -> ListenerSpec {
 pub(crate) struct ServeArgs {
     pub(crate) state_dir: PathBuf,
     pub(crate) ausk_public: PathBuf,
+    /// Inherited descriptors, one officer share each.
+    pub(crate) share_fds: Vec<u32>,
     pub(crate) socket: PathBuf,
     pub(crate) client_uids: Vec<u32>,
     pub(crate) client_group: String,
@@ -123,9 +168,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
         opts.push((name, value));
     }
-    const KNOWN: [&str; 9] = [
+    const KNOWN: [&str; 10] = [
         "state-dir",
         "ausk-public",
+        "share-fd",
         "socket",
         "client-uid",
         "client-group",
@@ -152,15 +198,32 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             .map(PathBuf::from)
             .ok_or_else(|| format!("--{name} is required"))
     };
-    let mut client_uids = Vec::new();
-    for (_, v) in opts.iter().filter(|(n, _)| *n == "client-uid") {
+    let decimal = |v: &str| -> Option<u32> {
         let canonical = !v.is_empty()
             && v.bytes().all(|b| b.is_ascii_digit())
-            && (*v == "0" || !v.starts_with('0'));
-        let uid: u32 = canonical
-            .then(|| v.parse().ok())
-            .flatten()
-            .ok_or_else(|| format!("--client-uid {v}: not a decimal uid"))?;
+            && (v == "0" || !v.starts_with('0'));
+        canonical.then(|| v.parse().ok()).flatten()
+    };
+    let mut share_fds = Vec::new();
+    for (_, v) in opts.iter().filter(|(n, _)| *n == "share-fd") {
+        let fd = decimal(v).ok_or_else(|| format!("--share-fd {v}: not a descriptor number"))?;
+        // SEAM-22 INV-KMS-13: a share is read from a descriptor only, never from the terminal's standard streams
+        if fd <= 2 {
+            return Err(format!(
+                "--share-fd {fd}: a share is never read from stdin, stdout or stderr"
+            ));
+        }
+        if share_fds.contains(&fd) {
+            return Err(format!("--share-fd {fd} given twice"));
+        }
+        share_fds.push(fd);
+    }
+    if share_fds.is_empty() {
+        return Err("--share-fd is required (one per officer share, k in all)".to_owned());
+    }
+    let mut client_uids = Vec::new();
+    for (_, v) in opts.iter().filter(|(n, _)| *n == "client-uid") {
+        let uid = decimal(v).ok_or_else(|| format!("--client-uid {v}: not a decimal uid"))?;
         // root is never an admitted lb or storage account (SEAM-19 §3.3)
         if uid == 0 {
             return Err("--client-uid 0 is refused: root is not a key client account".to_owned());
@@ -181,6 +244,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
     Ok(ServeArgs {
         state_dir: need("state-dir")?,
         ausk_public: need("ausk-public")?,
+        share_fds,
         socket: PathBuf::from(one("socket")?.unwrap_or(KMS_LOCAL_DEFAULT)),
         client_uids,
         client_group: one("client-group")?
@@ -251,6 +315,75 @@ pub(crate) fn load_tls(
     let key = PrivateKeyDer::from_pem_slice(&pem).map_err(|_| "--key-file: no PEM private key")?;
     drop(pem);
     kms_server_config(chain, key, Arc::new(roots)).map_err(|e| format!("TLS: {e:?}"))
+}
+
+/// Reads one officer share from inherited descriptor `fd` through `/dev/fd/N`: exactly [`SHARE_LEN`] bytes into a
+/// zeroizing buffer that never reallocates (SEAM-22 INV-KMS-13: never an argument, never logged).
+pub(crate) fn read_share(fd: u32) -> Result<Share, String> {
+    let mut f = File::open(format!("/dev/fd/{fd}")).map_err(|e| format!("descriptor {fd}: {e}"))?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(SHARE_LEN + 1));
+    (&mut f)
+        .take(SHARE_LEN as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("descriptor {fd}: {e}"))?;
+    if buf.len() != SHARE_LEN {
+        return Err(format!(
+            "descriptor {fd}: a share is {SHARE_LEN} bytes, not {}",
+            buf.len()
+        ));
+    }
+    Share::decode(&buf).map_err(|e| format!("share on descriptor {fd}: {e:?}"))
+}
+
+/// Opens the authority's state (module docs "The state"): the manifest's release floor, then
+/// `nv_stx_kms_core::seal::unseal::open_store` over `<state-dir>/state` with `shares`. `Err` is a refusal; it names the
+/// SEAM-22 code where one applies.
+pub(crate) fn open_authority(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+    separation: Separation,
+) -> Result<Authority, String> {
+    let raw = read_input(&manifest_path(state_dir), MANIFEST_MAX, false)?;
+    // SEAM-22 INV-KMS-29: an unknown struct code, schema version or malformed manifest is refused
+    let m = UnsealManifest::from_cbe_bytes(&raw).map_err(|e| format!("manifest refused: {e}"))?;
+    // SEAM-22 INV-KMS-29: a floor above this binary refuses (it can only refuse: the signature is checked next)
+    if !FLOOR_ARTIFACTS.contains(&m.min_software.artifact_name.as_str())
+        || m.min_software.security_version > SECURITY_VERSION
+    {
+        return Err(format!(
+            "release floor {}@{} is above this binary ({ARTIFACT}@{SECURITY_VERSION})",
+            m.min_software.artifact_name, m.min_software.security_version
+        ));
+    }
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .map(|s| s.signer_key_id)
+        .ok_or("manifest has no ecdsa-p384-sha384 signature")?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    let authority = KeyAuthorityId::from_bytes(m.authority_id.0)
+        .map_err(|e| format!("manifest authority: {e:?}"))?;
+    let opts = OpenOptions::new(
+        authority,
+        ReleaseFloor {
+            artifact_name: ARTIFACT.to_owned(),
+            security_version: SECURITY_VERSION,
+        },
+    );
+    // SEAM-22 INV-KMS-06: serve opens only a store genesis created; an absent or empty one is refused, never created
+    // SEAM-22 INV-KMS-31: an arena that cannot be locked refuses unseal here (exit 78), never a pageable fallback
+    let opened = open_store(&store_dir(state_dir), &opts, &pinned, &m, shares)
+        .map_err(|e| format!("state store refused: {e}"))?;
+    if !opened.rejected.is_empty() {
+        tracing::warn!(rejected_x = ?opened.rejected, "unseal: shares that took part in no passing subset");
+    }
+    Ok(Authority::new(opened, separation))
 }
 
 /// Prepares the socket's directory (module docs) and returns the runtime directory `bind_unix` starts from.
@@ -414,28 +547,30 @@ fn start(args: &ServeArgs, ids: ProcessIds) -> Result<(Arc<Service>, UnixListene
         ));
     }
     let ausk_public = read_input(&args.ausk_public, AUSK_PUBLIC_MAX, false)?.to_vec();
-    // the stand-in state must load and verify before anything listens
-    let state = DevState::load(&args.state_dir, &ausk_public)?;
+    let shares = args
+        .share_fds
+        .iter()
+        .map(|&fd| read_share(fd))
+        .collect::<Result<Vec<_>, _>>()?;
+    // the store must unseal, open and verify before anything listens
+    let authority = open_authority(&args.state_dir, &ausk_public, &shares, args.separation)?;
+    drop(shares);
     let tls = load_tls(&args.cert_chain, &args.key_file, &args.client_ca)?;
     let gid = read_group_gid(&args.client_group)
         .map_err(|e| format!("--client-group {}: {e:?}", args.client_group))?;
     let listener = bind_listener(&args.socket, gid, ids)?;
+    let applied = authority.applied.lock().map_or(0, |a| *a);
     tracing::info!(
-        authority = %state.authority,
-        epoch = state.term,
-        revocation_seq = state.revocation_seq.0,
+        authority = %authority.authority_id(),
+        epoch = authority.term,
+        applied,
         socket = %listener.path().display(),
         client_uids = ?args.client_uids,
-        "kms.local bound (colocated development KMS, decision only)"
+        "kms.local bound (colocated development KMS over the state store, decision only)"
     );
     let svc = Arc::new(Service {
         tls: Arc::new(tls),
-        authority: Authority {
-            state_dir: args.state_dir.clone(),
-            ausk_public,
-            separation: args.separation,
-            leases: Mutex::new(Vec::new()),
-        },
+        authority,
         client_uids: args.client_uids.clone(),
         ids,
         active: AtomicUsize::new(0),
@@ -449,6 +584,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(e) => {
             tracing::error!(reason = %e, "nv-stx-kms serve: usage");
+            refusal_line(WHO, "usage", &e);
             return ExitCode::from(exit::USAGE);
         }
     };
@@ -456,6 +592,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(ids) => ids,
         Err(e) => {
             tracing::error!(error = %e, "this process's uids cannot be read");
+            refusal_line(
+                WHO,
+                "config",
+                &format!("this process's uids cannot be read: {e}"),
+            );
             return ExitCode::from(exit::CONFIG);
         }
     };
@@ -463,6 +604,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(n) => n,
         Err(e) => {
             tracing::error!(rule = "NOTIFY_SOCKET", error = %e, "the notification socket is unusable");
+            refusal_line(WHO, "config", &format!("NOTIFY_SOCKET is unusable: {e}"));
             return ExitCode::from(exit::CONFIG);
         }
     };
@@ -472,6 +614,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!(error = %e, "the service runtime cannot be built");
+            refusal_line(
+                WHO,
+                "internal",
+                &format!("the service runtime cannot be built: {e}"),
+            );
             return ExitCode::from(exit::INTERNAL);
         }
     };
@@ -480,6 +627,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(error = %e, "the stop signals cannot be installed");
+                refusal_line(
+                    WHO,
+                    "internal",
+                    &format!("the stop signals cannot be installed: {e}"),
+                );
                 return ExitCode::from(exit::INTERNAL);
             }
         };
@@ -487,6 +639,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(reason = %e, "nv-stx-kms serve refused to start");
+                refusal_line(WHO, "config", &format!("refused to start: {e}"));
                 return ExitCode::from(exit::CONFIG);
             }
         };
@@ -496,6 +649,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             .spawn(move || accept_loop(&listener, &svc));
         if let Err(e) = acceptor {
             tracing::error!(error = %e, "the accept thread could not start");
+            refusal_line(
+                WHO,
+                "internal",
+                &format!("the accept thread could not start: {e}"),
+            );
             let _ = fs::remove_file(&path);
             return ExitCode::from(exit::INTERNAL);
         }

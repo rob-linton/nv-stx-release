@@ -78,28 +78,30 @@ pub(crate) struct Values {
     #[cfg(feature = "bench-ack-before-publish")]
     #[serde(default)]
     bench_ack_before_publish: bool,
-    /// BENCH ARM (A) ONLY ([`BENCH_OBJECT_META_KEY`]): only a `bench-object-meta` build accepts it (every other build:
-    /// unknown key, exit 78); the start also refuses it without an active ceiling (`exec::bench_ack::object_meta_gate`).
-    #[cfg(feature = "bench-object-meta")]
-    #[serde(default)]
-    bench_object_meta: bool,
-    /// BENCH ARM (A) 1-sync ONLY ([`BENCH_OBJECT_META_ONE_SYNC_KEY`]): needs `bench_object_meta` (else exit 78).
-    #[cfg(feature = "bench-object-meta")]
-    #[serde(default)]
-    bench_object_meta_one_sync: bool,
+    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
+    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
+    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
+    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default = "object_meta_one_sync_default")]
+    object_meta_one_sync: bool,
+}
+
+/// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
+#[cfg(feature = "bed-config-source")]
+fn object_meta_one_sync_default() -> bool {
+    true
 }
 
 /// The key of the bench ceiling switch (XO GO 8 November 2026).
 #[cfg(feature = "bench-ack-before-publish")]
 pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 
-/// The key of option (A)'s bench arm: the OBJECT_META record before the early answer (XO, 8 November 2026).
-#[cfg(feature = "bench-object-meta")]
-pub(crate) const BENCH_OBJECT_META_KEY: &str = "bench_object_meta";
-
-/// The key of option (A)'s 1-sync form: the data record itself carries the OBJECT_META, written after the verdict.
-#[cfg(feature = "bench-object-meta")]
-pub(crate) const BENCH_OBJECT_META_ONE_SYNC_KEY: &str = "bench_object_meta_one_sync";
+/// The key of option (A)'s 1-sync form (XO, 9 November 2026): an eligible PUT's data record carries its OBJECT_META
+/// and is answered after that record's one fdatasync; its publication runs in the background, and every start replays
+/// the unpublished ones before serving.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -474,12 +476,9 @@ pub(crate) struct StorageConfig {
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
-    /// Option (A)'s bench arm ([`BENCH_OBJECT_META_KEY`]); the start refuses it without an active ceiling.
-    #[cfg(feature = "bench-object-meta")]
-    pub(crate) bench_object_meta: bool,
-    /// Option (A)'s 1-sync form ([`BENCH_OBJECT_META_ONE_SYNC_KEY`]); the start refuses it without the key above.
-    #[cfg(feature = "bench-object-meta")]
-    pub(crate) bench_object_meta_one_sync: bool,
+    /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) object_meta_one_sync: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -865,10 +864,8 @@ fn parse_inner(
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
-        #[cfg(feature = "bench-object-meta")]
-        bench_object_meta: v.bench_object_meta,
-        #[cfg(feature = "bench-object-meta")]
-        bench_object_meta_one_sync: v.bench_object_meta_one_sync,
+        #[cfg(feature = "bed-config-source")]
+        object_meta_one_sync: v.object_meta_one_sync,
         generation: eff.generation,
     })
 }
