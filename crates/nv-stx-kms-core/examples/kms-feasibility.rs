@@ -79,13 +79,11 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
-use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_ASN1_SIGNING,
-    EcdsaKeyPair, KeyPair, UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
 };
 use nv_stx_identity::cert::{
     CredentialRequest, IssueTime, MgmtSan, issue_device_mgmt_ca, issue_mgmt_chain,
@@ -97,8 +95,13 @@ use nv_stx_identity::tls::{
     NegotiatedSecurity, PeerAuthAlg, TlsProfile, kms_client_config, kms_server_config,
     verify_negotiated,
 };
+use nv_stx_kms_core::backup::{
+    BUNDLE_MAX, BundleEncodeError, BundleHeader, SCOPE_AUTHORITY, SCOPE_NAMESPACE, SECTION_ESCROW,
+    SECTION_INFRA, SECTION_LAYOUT_V1, SECTION_NAMESPACE, SectionEntry, assemble_bundle,
+    seal_section, verify_bundle,
+};
 use nv_stx_kms_core::hierarchy::{
-    ArrCommitContext, BackupSectionContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, NxkContext,
+    ArrCommitContext, BackupSectionContext, EscrowContext, EscrowSecret, Id16, KEY_LEN,
     SealContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap, verify_commitment,
 };
 use nv_stx_kms_core::policy::{
@@ -107,8 +110,8 @@ use nv_stx_kms_core::policy::{
     SessionFacts, StateView, VersionView, decide_lease,
 };
 use nv_stx_kms_core::seal::manifest::{
-    EscrowRecord, EscrowScope, OfficerEntry, P384_SEC1_LEN, PinnedKey, RecordSignature,
-    ReleaseFloor, SecretKind, UnsealManifest, WRAPPED_LEN,
+    EscrowRecord, EscrowScope, OfficerEntry, PinnedKey, RecordSignature, ReleaseFloor, SecretKind,
+    UnsealManifest, WRAPPED_LEN,
 };
 use nv_stx_kms_core::seal::shamir::{self, SECRET_LEN, ShamirError, ShamirParams, Share};
 use nv_stx_kms_core::secret_memory::{SecretArena, SecretSlot};
@@ -3198,348 +3201,22 @@ fn cmd_key_revoke(args: &[String]) -> u8 {
 //   key-version states of `feasibility/keys.v1` (namespace). Leases, request dedup, sessions (the development
 //   recipient's instance and admission IDs) and every unwrapped key are excluded.
 // - `verify-bundle` needs the bundle and the pinned AuSK public key only (method F35, off card): no share, no ARR.
+// - The format (header, table, sections, signature block), its one encoder and the verification live in
+//   `nv-stx-kms-core::backup` (S4.14 slice 1); this tool builds the plaintexts from its persisted state and calls it.
 
-const BUNDLE_MAGIC: [u8; 8] = *b"NVKMSBK1";
-const BUNDLE_FORMAT_VERSION: u16 = 1;
-/// Domain separation of the bundle signature from every other AuSK signature.
-const BUNDLE_SIGNING_PREFIX: &[u8] = b"nvstx-kms-backup-bundle-v1";
-/// Largest bundle this tool reads.
-const BUNDLE_MAX: u64 = 16 << 20;
-const SECTION_ESCROW: u16 = 0x0001;
-const SECTION_INFRA: u16 = 0x0002;
-const SECTION_NAMESPACE: u16 = 0x0003;
-const SCOPE_AUTHORITY: u16 = 0x0001;
-const SCOPE_NAMESPACE: u16 = 0x0002;
-/// kind ‖ scope ‖ tenant ‖ namespace ‖ offset ‖ len ‖ sha256.
-const TABLE_ENTRY_LEN: usize = 2 + 2 + 16 + 16 + 8 + 8 + 32;
-const MAX_SECTIONS: u16 = 1025;
-const SECTION_LAYOUT_V1: u16 = 1;
-const GCM_NONCE_LEN: usize = 12;
-const GCM_TAG_LEN: usize = 16;
-const MAX_BUNDLE_SIGNATURES: u32 = 2;
-
-/// One section-table entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SectionEntry {
-    kind: u16,
-    scope: u16,
-    tenant: Id16,
-    namespace: Id16,
-    offset: u64,
-    len: u64,
-    sha256: [u8; 32],
-}
-
-/// The bundle header (plaintext, signed).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BundleHeader {
-    authority_id: Id16,
-    epoch: u32,
-    backup_id: Id16,
-    snapshot_term: u64,
-    snapshot_index: u64,
-    created_at: i64,
-    time_quality: u8,
-    recovery_generation: u64,
-    sek_generation: u32,
-    min_software: ReleaseFloor,
-    /// last `AuditIndex`, last sealed `batch_seq`, its `batch_digest`.
-    audit_anchor: Option<(u64, u64, [u8; 32])>,
-    signatures_offset: u64,
-    sections: Vec<SectionEntry>,
-}
-
-fn section_name(kind: u16) -> &'static str {
-    match kind {
-        SECTION_ESCROW => "escrow",
-        SECTION_INFRA => "infrastructure",
-        SECTION_NAMESPACE => "namespace",
-        _ => "unknown",
-    }
-}
-
-impl BundleHeader {
-    fn encode(&self) -> Result<Vec<u8>, String> {
-        let mut w = Writer::new();
-        w.raw(&BUNDLE_MAGIC);
-        w.u16(BUNDLE_FORMAT_VERSION);
-        w.raw(&self.authority_id.0);
-        w.u32(self.epoch);
-        w.raw(&self.backup_id.0);
-        w.u64(self.snapshot_term);
-        w.u64(self.snapshot_index);
-        w.i64(self.created_at);
-        w.u8(self.time_quality);
-        w.u64(self.recovery_generation);
-        w.u32(self.sek_generation);
-        w.name8(self.min_software.artifact_name.as_bytes())
-            .map_err(|_| "min_software artifact name too long".to_owned())?;
-        w.u32(self.min_software.security_version);
-        match &self.audit_anchor {
-            None => w.u8(0),
-            Some((index, seq, digest)) => {
-                w.u8(1);
-                w.u64(*index);
-                w.u64(*seq);
-                w.raw(digest);
-            }
-        }
-        w.u64(self.signatures_offset);
-        w.u16(u16::try_from(self.sections.len()).map_err(|_| "too many sections".to_owned())?);
-        for e in &self.sections {
-            w.u16(e.kind);
-            w.u16(e.scope);
-            w.raw(&e.tenant.0);
-            w.raw(&e.namespace.0);
-            w.u64(e.offset);
-            w.u64(e.len);
-            w.raw(&e.sha256);
-        }
-        Ok(w.into_bytes())
-    }
-
-    /// Strict decode of the header at the start of `bytes`; returns it and its length.
-    fn decode(bytes: &[u8]) -> Result<(BundleHeader, usize), String> {
-        let bad = |what: &str| format!("bundle header refused: {what}");
-        let cbe = |_| bad("truncated or malformed");
-        let mut r = Reader::new(bytes);
-        if r.array::<8>().map_err(cbe)? != BUNDLE_MAGIC {
-            return Err(bad("magic is not NVKMSBK1"));
-        }
-        // SEAM-22 INV-KMS-34: an unknown format version is refused before any field is read.
-        let version = r.u16().map_err(cbe)?;
-        if version != BUNDLE_FORMAT_VERSION {
-            return Err(bad(&format!("format_version {version}")));
-        }
-        let authority_id = Id16(r.array().map_err(cbe)?);
-        let epoch = r.u32().map_err(cbe)?;
-        let backup_id = Id16(r.array().map_err(cbe)?);
-        if authority_id == Id16::ZERO || backup_id == Id16::ZERO {
-            return Err(bad("zero authority_id or backup_id"));
-        }
-        let snapshot_term = r.u64().map_err(cbe)?;
-        let snapshot_index = r.u64().map_err(cbe)?;
-        let created_at = r.i64().map_err(cbe)?;
-        let time_quality = r.u8().map_err(cbe)?;
-        if TimeQuality::from_code(time_quality).is_none() {
-            return Err(bad("unknown time_quality"));
-        }
-        let recovery_generation = r.u64().map_err(cbe)?;
-        let sek_generation = r.u32().map_err(cbe)?;
-        if recovery_generation == 0 || sek_generation == 0 {
-            return Err(bad("zero recovery or SEK generation"));
-        }
-        let name = r.name8().map_err(cbe)?;
-        let artifact_name = String::from_utf8(name.to_vec())
-            .ok()
-            .filter(|n| {
-                !n.is_empty()
-                    && n.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
-            .ok_or_else(|| bad("min_software artifact name"))?;
-        let min_software = ReleaseFloor {
-            artifact_name,
-            security_version: r.u32().map_err(cbe)?,
-        };
-        let audit_anchor = match r.u8().map_err(cbe)? {
-            0 => None,
-            1 => Some((
-                r.u64().map_err(cbe)?,
-                r.u64().map_err(cbe)?,
-                r.array().map_err(cbe)?,
-            )),
-            _ => return Err(bad("audit_anchor tag")),
-        };
-        let signatures_offset = r.u64().map_err(cbe)?;
-        let count = r.u16().map_err(cbe)?;
-        if !(2..=MAX_SECTIONS).contains(&count)
-            || usize::from(count).saturating_mul(TABLE_ENTRY_LEN) > r.remaining()
-        {
-            return Err(bad("section_count"));
-        }
-        let mut sections = Vec::with_capacity(usize::from(count));
-        for i in 0..count {
-            let e = SectionEntry {
-                kind: r.u16().map_err(cbe)?,
-                scope: r.u16().map_err(cbe)?,
-                tenant: Id16(r.array().map_err(cbe)?),
-                namespace: Id16(r.array().map_err(cbe)?),
-                offset: r.u64().map_err(cbe)?,
-                len: r.u64().map_err(cbe)?,
-                sha256: r.array().map_err(cbe)?,
-            };
-            // Entry 1 is the escrow block, entry 2 the infrastructure section, the rest namespace sections; an
-            // unknown kind is refused (INV-KMS-34).
-            let (kind, scope) = match i {
-                0 => (SECTION_ESCROW, SCOPE_AUTHORITY),
-                1 => (SECTION_INFRA, SCOPE_AUTHORITY),
-                _ => (SECTION_NAMESPACE, SCOPE_NAMESPACE),
-            };
-            if e.kind != kind || e.scope != scope {
-                return Err(bad(&format!("section {} kind or scope", i + 1)));
-            }
-            let zero = e.tenant == Id16::ZERO && e.namespace == Id16::ZERO;
-            let named = e.tenant != Id16::ZERO && e.namespace != Id16::ZERO;
-            if (scope == SCOPE_AUTHORITY && !zero) || (scope == SCOPE_NAMESPACE && !named) {
-                return Err(bad(&format!("section {} scope IDs", i + 1)));
-            }
-            // A wrapped section holds at least the wrapped key, the nonce and the tag.
-            let min = if kind == SECTION_ESCROW {
-                1
-            } else {
-                WRAPPED_LEN + GCM_NONCE_LEN + GCM_TAG_LEN
-            };
-            if e.len < min as u64 {
-                return Err(bad(&format!("section {} is too short", i + 1)));
-            }
-            let prev_ns = sections
-                .last()
-                .filter(|p: &&SectionEntry| p.scope == SCOPE_NAMESPACE);
-            if prev_ns.is_some_and(|p| (p.tenant.0, p.namespace.0) >= (e.tenant.0, e.namespace.0)) {
-                return Err(bad("namespace sections are not strictly ascending"));
-            }
-            sections.push(e);
-        }
-        let len = bytes.len().saturating_sub(r.remaining());
-        Ok((
-            BundleHeader {
-                authority_id,
-                epoch,
-                backup_id,
-                snapshot_term,
-                snapshot_index,
-                created_at,
-                time_quality,
-                recovery_generation,
-                sek_generation,
-                min_software,
-                audit_anchor,
-                signatures_offset,
-                sections,
-            },
-            len,
-        ))
-    }
-
-    /// The `BackupSectionContext` of one wrapped section.
-    fn section_context(&self, e: &SectionEntry) -> BackupSectionContext {
-        BackupSectionContext {
-            authority_id: self.authority_id,
-            backup_id: self.backup_id,
-            section_kind: e.kind,
-            tenant_id: e.tenant,
-            namespace_id: e.namespace,
-            recovery_generation: self.recovery_generation,
-        }
-    }
-}
-
-/// `"nvstx-kms-backup-bundle-v1"` ‖ header ‖ the section digests in table order.
-fn bundle_signing_input(header_bytes: &[u8], sections: &[SectionEntry]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(
-        BUNDLE_SIGNING_PREFIX
-            .len()
-            .saturating_add(header_bytes.len())
-            .saturating_add(sections.len().saturating_mul(32)),
-    );
-    v.extend_from_slice(BUNDLE_SIGNING_PREFIX);
-    v.extend_from_slice(header_bytes);
-    for e in sections {
-        v.extend_from_slice(&e.sha256);
-    }
-    v
-}
-
-fn encode_signature_block(sigs: &[RecordSignature]) -> Result<Vec<u8>, String> {
-    let mut w = Writer::new();
-    w.u32(u32::try_from(sigs.len()).map_err(|_| "too many signatures".to_owned())?);
-    for s in sigs {
-        w.u16(s.sig_alg.code());
-        w.raw(&s.signer_key_id.0);
-        w.bytes16(&s.signature)
-            .map_err(|_| "signature too long".to_owned())?;
-    }
-    Ok(w.into_bytes())
-}
-
-/// Strict decode of the signature block, which must end the file: 1..=2 entries, strictly ascending by algorithm.
-fn decode_signature_block(bytes: &[u8]) -> Result<Vec<RecordSignature>, String> {
-    let bad = |what: &str| format!("bundle signature block refused: {what}");
-    let cbe = |_| bad("truncated or malformed");
-    let mut r = Reader::new(bytes);
-    let count = r.u32().map_err(cbe)?;
-    if count == 0 {
-        return Err(bad("no signature"));
-    }
-    if count > MAX_BUNDLE_SIGNATURES {
-        return Err(bad("more than two signatures"));
-    }
-    let mut sigs: Vec<RecordSignature> = Vec::new();
-    for _ in 0..count {
-        let code = r.u16().map_err(cbe)?;
-        let sig_alg =
-            SigAlg::from_code(code).map_err(|_| bad(&format!("unknown sig_alg {code:#06x}")))?;
-        if sigs.last().is_some_and(|p| p.sig_alg.code() >= code) {
-            return Err(bad("entries are not strictly ascending by sig_alg"));
-        }
-        sigs.push(RecordSignature {
-            sig_alg,
-            signer_key_id: Id16(r.array().map_err(cbe)?),
-            signature: r.bytes16().map_err(cbe)?.to_vec(),
-        });
-    }
-    r.finish()
-        .map_err(|_| bad("trailing bytes after the signatures"))?;
-    Ok(sigs)
-}
-
-/// One wrapped section: `kms-kwp-ctx-v1(ARR, ctx, BK) ‖ nonce ‖ AES-256-GCM(BK, nonce, aad = ctx, plaintext)`.
-fn seal_section(
+/// One wrapped section with ARR and `BK` exposed from their arena slots only for the call.
+fn seal_section_slots(
     arr: &SecretSlot,
     bk: &SecretSlot,
     ctx: &BackupSectionContext,
     plaintext: &[u8],
     rng: &SystemRandom,
 ) -> Result<Vec<u8>, String> {
-    // SEAM-22 INV-KMS-41: ARR wraps only a backup section key here, bound to this bundle, section and scope.
-    let wrapped = with_key(arr, |a| {
+    with_key(arr, |a| {
         with_key(bk, |k| {
-            kwp_ctx_v1_wrap(a, ctx, k).map_err(|e| format!("section key wrap: {e:?}"))
+            seal_section(a, k, ctx, plaintext, rng).map_err(|e| e.to_string())
         })
-    })?;
-    if wrapped.len() != WRAPPED_LEN {
-        return Err("wrapped section key is not 40 bytes".to_owned());
-    }
-    let mut nonce = [0u8; GCM_NONCE_LEN];
-    rng.fill(&mut nonce)
-        .map_err(|_| "system random failed".to_owned())?;
-    let aad = ctx.encode();
-    let mut body = plaintext.to_vec();
-    with_key(bk, |k| {
-        // SEAM-15 OD-KEY-23: the AES-256-GCM key schedule lives in aws-lc's heap, outside the locked arena.
-        let key = LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, k).map_err(|_| "section cipher key".to_owned())?,
-        );
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad.as_slice()),
-            &mut body,
-        )
-        .map_err(|_| "section encryption failed".to_owned())
-    })?;
-    if body.len() != plaintext.len().saturating_add(GCM_TAG_LEN) {
-        return Err("section ciphertext has an unexpected length".to_owned());
-    }
-    let mut out = Vec::with_capacity(
-        WRAPPED_LEN
-            .saturating_add(GCM_NONCE_LEN)
-            .saturating_add(body.len()),
-    );
-    out.extend_from_slice(&wrapped);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&body);
-    Ok(out)
+    })
 }
 
 fn ids_u32(n: usize) -> Result<u32, String> {
@@ -3675,7 +3352,7 @@ fn export_core(
         bk.fill(|b| rng.fill(b))
             .ok_or("arena slot unavailable")?
             .map_err(|_| "system random failed".to_owned())?;
-        bodies.push(seal_section(
+        bodies.push(seal_section_slots(
             &u.arr,
             &bk,
             &header.section_context(e),
@@ -3683,35 +3360,19 @@ fn export_core(
             &rng,
         )?);
     }
-    let header_len = header.encode()?.len();
-    let mut offset = u64::try_from(header_len).map_err(|_| "header too large".to_owned())?;
-    for (e, body) in header.sections.iter_mut().zip(&bodies) {
-        e.offset = offset;
-        e.len = u64::try_from(body.len()).map_err(|_| "section too large".to_owned())?;
-        e.sha256.copy_from_slice(digest(&SHA256, body).as_ref());
-        offset = offset.checked_add(e.len).ok_or("bundle offsets overflow")?;
-    }
-    header.signatures_offset = offset;
-    let header_bytes = header.encode()?;
-    if header_bytes.len() != header_len {
-        return Err("header length moved while filling offsets".to_owned());
-    }
-    let input = bundle_signing_input(&header_bytes, &header.sections);
-    // SEAM-15 OD-KEY-23: the AuSK signing key's state lives in aws-lc's heap; it is dropped right after signing.
-    let sig = ausk
-        .sign(&rng, &input)
-        .map_err(|_| "bundle signing failed".to_owned())?;
-    drop(ausk);
-    let sig_block = encode_signature_block(&[RecordSignature {
-        sig_alg: SigAlg::EcdsaP384Sha384,
-        signer_key_id: ausk_key_id,
-        signature: sig.as_ref().to_vec(),
-    }])?;
-    let mut bundle = header_bytes;
-    for b in &bodies {
-        bundle.extend_from_slice(b);
-    }
-    bundle.extend_from_slice(&sig_block);
+    // SEAM-15 OD-KEY-23: the AuSK signing key's state lives in aws-lc's heap; the signer owns it, so it is dropped
+    // right after signing.
+    let bundle = assemble_bundle(&mut header, &bodies, move |input| {
+        let sig = ausk
+            .sign(&rng, input)
+            .map_err(|_| BundleEncodeError::new("bundle signing failed"))?;
+        Ok(vec![RecordSignature {
+            sig_alg: SigAlg::EcdsaP384Sha384,
+            signer_key_id: ausk_key_id,
+            signature: sig.as_ref().to_vec(),
+        }])
+    })
+    .map_err(|e| e.to_string())?;
     publish_no_clobber(out, &bundle, 0o600)?;
     Ok(ExportReport {
         authority_id: header.authority_id,
@@ -3741,96 +3402,15 @@ fn read_bundle(path: &Path) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// verify-bundle proper: the bundle bytes and the pinned AuSK public key only (no share, no ARR).
+/// verify-bundle proper: the bundle bytes and the pinned AuSK public key only (no share, no ARR), through
+/// `nv-stx-kms-core::backup::verify_bundle`.
 fn verify_bundle_core(bytes: &[u8], ausk_public: &[u8]) -> Result<VerifyReport, String> {
-    let (header, header_len) = BundleHeader::decode(bytes)?;
-    // The sections tile the file from the end of the header to the signature block.
-    let mut expect = u64::try_from(header_len).map_err(|_| "header too large".to_owned())?;
-    for (i, e) in header.sections.iter().enumerate() {
-        if e.offset != expect {
-            return Err(format!(
-                "section {} does not start where the previous ends",
-                i + 1
-            ));
-        }
-        expect = e
-            .offset
-            .checked_add(e.len)
-            .ok_or("section offsets overflow")?;
-    }
-    if expect != header.signatures_offset {
-        return Err("the signature block does not follow the last section".to_owned());
-    }
-    let slice = |off: u64, len: u64| -> Result<&[u8], String> {
-        let start = usize::try_from(off).map_err(|_| "offset out of range".to_owned())?;
-        let len = usize::try_from(len).map_err(|_| "length out of range".to_owned())?;
-        start
-            .checked_add(len)
-            .and_then(|end| bytes.get(start..end))
-            .ok_or_else(|| "a section lies outside the file".to_owned())
-    };
-    for (i, e) in header.sections.iter().enumerate() {
-        let body = slice(e.offset, e.len)?;
-        if digest(&SHA256, body).as_ref() != e.sha256 {
-            return Err(format!(
-                "section {} ({}) does not match its SHA-256",
-                i + 1,
-                section_name(e.kind)
-            ));
-        }
-    }
-    let sig_start =
-        usize::try_from(header.signatures_offset).map_err(|_| "offset out of range".to_owned())?;
-    let sigs = decode_signature_block(
-        bytes
-            .get(sig_start..)
-            .ok_or("the signature block lies outside the file")?,
-    )?;
-    if ausk_public.len() != P384_SEC1_LEN || ausk_public.first() != Some(&0x04) {
-        return Err("the pinned AuSK key is not a SEC1 P-384 point".to_owned());
-    }
-    let header_bytes = bytes.get(..header_len).ok_or("header outside the file")?;
-    let input = bundle_signing_input(header_bytes, &header.sections);
-    let mut signer = None;
-    for s in &sigs {
-        match s.sig_alg {
-            SigAlg::EcdsaP384Sha384 => {
-                UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, ausk_public)
-                    .verify(&input, &s.signature)
-                    .map_err(|_| "the AuSK signature does not verify".to_owned())?;
-                signer = Some(s.signer_key_id);
-            }
-            // M2: ML-DSA-65 is not implemented; an entry fails closed rather than being skipped.
-            SigAlg::MlDsa65 => {
-                return Err("an ml-dsa-65 signature cannot be verified before M2".to_owned());
-            }
-        }
-    }
-    let signer = signer.ok_or("the bundle has no ecdsa-p384-sha384 signature")?;
-    // The escrow block is the authority's manifest of this recovery generation, signed by the same AuSK.
-    let escrow = header
-        .sections
-        .first()
-        .ok_or("no escrow block")
-        .and_then(|e| slice(e.offset, e.len).map_err(|_| "escrow block outside the file"))?;
-    let m =
-        UnsealManifest::from_cbe_bytes(escrow).map_err(|e| format!("escrow block refused: {e}"))?;
-    if m.authority_id != header.authority_id || m.recovery_generation != header.recovery_generation
-    {
-        return Err("the escrow block is another authority's or generation's manifest".to_owned());
-    }
-    let pinned = [PinnedKey {
-        sig_alg: SigAlg::EcdsaP384Sha384,
-        signer_key_id: signer,
-        public_key: ausk_public,
-    }];
-    m.verify_signatures(&pinned)
-        .map_err(|e| format!("escrow block signature refused: {e}"))?;
+    let v = verify_bundle(bytes, ausk_public).map_err(|e| e.to_string())?;
     Ok(VerifyReport {
-        authority_id: header.authority_id,
-        backup_id: header.backup_id,
-        recovery_generation: header.recovery_generation,
-        sections: header.sections.len(),
+        authority_id: v.header.authority_id,
+        backup_id: v.header.backup_id,
+        recovery_generation: v.header.recovery_generation,
+        sections: v.header.sections.len(),
     })
 }
 
@@ -3930,6 +3510,11 @@ fn cmd_verify_bundle(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use nv_stx_kms_core::backup::{
+        GCM_NONCE_LEN, decode_signature_block, encode_signature_block, section_name,
+    };
+    use nv_stx_kms_core::hierarchy::NxkContext;
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
