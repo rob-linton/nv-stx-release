@@ -170,6 +170,16 @@ pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
+/// S6.25 interim (XO ruling, 9 November 2026; MASTER_PLAN §9.12.4 items 1 and 2): one-sync acks a PUT before its
+/// publication and only the publication checks the key's writer lock, so with writer-lock acquire on
+/// (`namespace_profiles.writer_lock_acquire`) every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]):
+/// no acknowledged write can meet a lock, and the start is never refused. `true` means that fallback applies. S6.25
+/// slice 1 (the pre-ack lock read) narrows it to the locked keys.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn writer_lock_fallback(one_sync: bool, writer_lock_acquire: bool) -> bool {
+    one_sync && writer_lock_acquire
+}
+
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
