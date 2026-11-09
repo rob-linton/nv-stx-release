@@ -147,7 +147,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             .state
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?;
-        // SEAM-16 INV-EXT-29, INV-EXT-59: a worker serves one (binding, generation, release); another key ends it
+        // SEAM-16 INV-EXT-29: a worker serves one (binding, generation, release), and INV-EXT-59; another key ends it
         if s.key != Some(*key) {
             s.end_worker();
             s.key = Some(*key);
