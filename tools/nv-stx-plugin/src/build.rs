@@ -165,16 +165,31 @@ fn package_str(v: &toml::Value, key: &str, path: &Path) -> Result<String, Failur
 
 /// The directory that holds the project's `Cargo.lock` and `rust-toolchain.toml` (WP-D2-01 slice 2). It is the project
 /// itself, or, for a member of a nested workspace with no lock of its own (nv-stx's `plugins/`, OD-WS-05 (a)), the
-/// nearest ancestor whose `Cargo.toml` declares `[workspace]`: the root cargo and rustup resolve the member against.
+/// workspace root cargo itself resolves the member against (`cargo locate-project --workspace`, so `members`, `exclude`
+/// and `package.workspace` count as cargo counts them). Where cargo names no other root, the project itself.
 pub(crate) fn lock_root(dir: &Path) -> PathBuf {
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if dir.join("Cargo.lock").is_file() {
         return dir;
     }
-    dir.ancestors()
-        .skip(1)
-        .find(|a| read_toml(&a.join("Cargo.toml")).is_ok_and(|v| v.get("workspace").is_some()))
-        .map_or_else(|| dir.clone(), Path::to_path_buf)
+    Command::new("cargo")
+        .args([
+            "locate-project",
+            "--workspace",
+            "--message-format",
+            "plain",
+            "--offline",
+        ])
+        .current_dir(&dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let manifest = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+            manifest.parent().map(Path::to_path_buf)
+        })
+        .and_then(|r| std::fs::canonicalize(r).ok())
+        .unwrap_or(dir)
 }
 
 /// Q4 (SEAM-16): name and version come from `nv-stx-plugin.toml`; `Cargo.toml` must agree.
@@ -556,7 +571,7 @@ impl Gates for PluginGates {
     fn toolchain_pin(&mut self, rustc_v: &str) -> anyhow::Result<Vec<Check>> {
         // CT-WS-14 parity: the project's pin is the PDK's template pin, and the toolchain that builds is that pin
         let mut errors = Vec::new();
-        let project = std::fs::read_to_string(self.root.join("rust-toolchain.toml"))?;
+        let project = std::fs::read_to_string(lock_root(&self.root).join("rust-toolchain.toml"))?;
         let pdk = channel(&String::from_utf8_lossy(crate::scaffold::TOOLCHAIN));
         match (channel(&project), pdk) {
             (Some(p), Some(want)) if p == want => {
@@ -629,22 +644,12 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
     check_target(&a.target)?;
     let root = std::fs::canonicalize(&a.dir).map_err(|e| Failure::io(&a.dir, &e))?;
     let (name, version) = identity(&root)?;
-    // WP-D2-01 slice 2: the build path reads the pin, the lock and cargo's output under the project itself, which a
-    // nested workspace's member does not have; refuse it plainly before anything is built or written
-    if lock_root(&root) != root {
-        return Err(Failure::new(
-            ErrorKind::UnsupportedFeature,
-            format!(
-                "{} is a member of the workspace at {}: pack --build-only and pack build only a standalone project \
-                 so far (pack --check, dev and test serve a member)",
-                root.display(),
-                lock_root(&root).display()
-            ),
-        ));
-    }
+    // WP-D2-01 slice 3: the pipeline builds in the cargo workspace (its lock, pin and `target/`), which is the project
+    // itself or, for a nested workspace's member, the workspace root; the plugin's own gates stay on the project
+    let workspace = lock_root(&root);
     let head = check_git(&root)?;
     let spec = BuildSpec {
-        root: root.clone(),
+        root: workspace.clone(),
         package: name.clone(),
         version,
         artifact: name.clone(),
@@ -679,7 +684,7 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
     match built {
         // #294 review R1: every project source the build read is tracked by git (an ignored file passes `git status`)
         Ok(true) => {
-            let dep_info = root
+            let dep_info = workspace
                 .join("target")
                 .join(&a.target)
                 .join("release")
@@ -844,7 +849,9 @@ mod tests {
     fn q4_a_nested_workspace_member_uses_the_workspace_lock_and_pin() {
         let w = tmp("ws");
         let m = w.join("member");
-        std::fs::create_dir_all(&m).unwrap();
+        // a target, so cargo reads the member manifest as a package (lock_root asks cargo)
+        std::fs::create_dir_all(m.join("src")).unwrap();
+        std::fs::write(m.join("src/main.rs"), "fn main() {}\n").unwrap();
         let pkg = "[package]\nname = \"demo\"\nversion = \"0.3.1\"\n";
         std::fs::write(m.join("nv-stx-plugin.toml"), pkg).unwrap();
         std::fs::write(m.join("Cargo.toml"), pkg).unwrap();
