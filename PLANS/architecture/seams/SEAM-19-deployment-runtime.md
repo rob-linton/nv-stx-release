@@ -1875,6 +1875,7 @@ sequenceDiagram
 | Older `security_version` is refused (anti-rollback). A new core that never reaches readiness is reported as explicit failure/recovery status; it is never reverted automatically. Reinstalling the uncommitted `from_artifact` is a separate, explicitly requested and audited recovery operation, refused if that digest is below the current anti-rollback floor; because the failed core's APIs may be unavailable, it runs through the supported bootstrap/provisioning path (operator-authorized SSH or out-of-band provisioning installing the previously verified core package, §3.16), and the restarted core reconciles the updater step journal (§6) | [ARCH] rollback/freeze protection (MKT §13 L667) and revocation floors preserved across core upgrade (ADMIN §1.1 L38); failure after an authorized activation follows explicit failure/recovery status, not an invented rollback (DIST §5 L140; CPD §6 L255); explicit revert operation [PROPOSED] (OD-DEP-03) |
 | The built-in core-upgrade path is separate from CP-023 cluster rollout | [ARCH] (ADMIN §1.1 L38) |
 | Console interruption during a core update is expected; reconcile the same operation and loaded digest after reconnect | [ARCH] (DIST §2.2 L71) |
+| The agent's start is `PackageHost::start_core_update` (WP-D1-03, #1473): the staged record must be served and eligible and of kind core; one unsettled `0x8041` at a time; a plan with any Fail check is journalled `failed_before_boundary` (the first failing check's code) and nothing is queued; all-pass → `started`, and the updater request names its seq. Checks with no source yet (`cpu_bsp_abi`, generations, resources, drain) fail `DEP_NOT_READY`. The local entry is SEAM-17's `POST /local/v1/core/update` on `agent.admin.local` | [PROPOSED] (#1473) |
 
 #### 3.18.1 The `0x8041 CoreUpgrade` payload, version 1
 
@@ -1901,7 +1902,7 @@ nv-stx-agent.)
 |---|---|---|---|
 | 1 | `upgrade_id` | bstr, 16 bytes | a SEAM-02 `OperationId`, decoded through `OperationId::from_bytes`: all-zero is refused (SEAM-02 §3.2, INV-DM-24) |
 | 2 | `to_digest` | bstr, 32 bytes | the staged core's `ArtifactDigest` (SEAM-02 §3.7b) |
-| 3 | `from_digest` | bstr, 32 bytes | the loaded core's `ArtifactDigest` when the plan was made |
+| 3 | `from_digest` | bstr, 32 bytes | the loaded core's `ArtifactDigest` when the plan was made. All-zero = "bootstrap core, digest unknown"; after the first completed upgrade it is the previous completed `0x8041`'s `to_digest`; the sentinel never matches or satisfies a digest comparison (owner ruling (a), 8 November 2026, XO approved; #1473) [PROPOSED] |
 | 4 | `expected_core_generation` | uint | the journal `core_generation`; 0 allowed |
 | 5 | `expected_config_generation` | uint ≥ 1 | SEAM-02 `ConfigGeneration` |
 | 6 | `expected_development_epoch` | uint ≥ 1 | `DevelopmentEpoch` |

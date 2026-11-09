@@ -1048,7 +1048,7 @@ rules as remote operations (MVP §15 L1071; ADMIN §3 L106).
 | Socket | Who can connect | Authentication | Serves |
 |---|---|---|---|
 | `agent.mgmt.local` (`agent/mgmt.sock`, `nvstx-agent:nvstx-admin` 0660) | root and members of `nvstx-admin` | (1) a normal access token from local login (same rules as remote; group membership alone authenticates nothing, SEAM-19 §3.4); (2) `SO_PEERCRED` uid 0 maps to `node-root` | Node routes; `LocalOnly` routes for `node-root` only |
-| `agent.admin.local` (`agent/admin.sock`, owner `nvstx-agent`, 0600) | root | `SO_PEERCRED` uid 0 only | Only `POST /local/v1/development/enable` and `/disable` (SEAM-19 §3.21, OD-DEP-13) |
+| `agent.admin.local` (`agent/admin.sock`, owner `nvstx-agent`, 0600) | root | `SO_PEERCRED` uid 0 only | Only `POST /local/v1/development/enable` and `/disable` (SEAM-19 §3.21, OD-DEP-13); since #1473 also `POST /local/v1/core/update` (§3.15 "Local start") |
 | `agent.recovery.local` (`agent/recovery.sock`, `nvstx-agent:nvstx-recovery` 0660, SEAM-19 §3.9) | root and members of `nvstx-recovery`; group membership authenticates nothing | Recovery session (§3.19) only; the peer uid confers nothing | Only the `Recovery` route class |
 
 `node-root` is the built-in principal with the node-administrator role at node authority only. The audit record
@@ -1864,6 +1864,11 @@ which follows SEAM-19 §3.18.2's gate rule (INV-DEP-64):
 - no start, a clock that ran backwards, or the deadline passed gives `Expired`;
 - readiness within the gate gives `Ready`;
 - otherwise the gate is `Pending`.
+
+**Local start (WP-D1-03, #1473)** [PROPOSED]. `agent.admin.local` serves `POST /local/v1/core/update`
+`{"artifact"}`, root-only (uid 0 in the initial pid namespace), answering 202
+`{upgrade_id, journal_seq, state, request}`; the CLI is `nv-stxctl core update --artifact`. It runs SEAM-19 §3.18's
+`PackageHost::start_core_update`. Its `audit_code` is owed: a refused peer is audited `unrouted` (1).
 
 ### 3.16 Configuration engine (PCFG)
 
