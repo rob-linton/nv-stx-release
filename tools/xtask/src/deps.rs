@@ -2214,6 +2214,10 @@ mod tests {
             identity_dev("rcgen"),
             (vec!["nv-stx-identity".to_owned()], true)
         );
+        // P3a: storage and lb are rcgen dev users; a crate on neither list still is not
+        let dev_users = &policy.confined()["rcgen"];
+        assert!(dev_users.allows_dev("nv-stx-storage") && dev_users.allows_dev("nv-stx-lb"));
+        assert!(!dev_users.allows_dev("nv-stx-kms-core"));
         // yasna and time are confined on the built graph (deny.toml wrappers: only their third-party parents), not
         // here: first-party crates have local `time` modules (nv-stx-locks, CP-021 sigv4), so a `time::` source scan
         // cannot tell them from the crate
@@ -2272,6 +2276,17 @@ mod tests {
                     "tests/scenarios/Cargo.toml",
                     "[target.'cfg(unix)'.dev-dependencies]\nrcgen = { workspace = true }\n",
                 ),
+                // P3a: the storage acceptor's and lb session's product-identity tests
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/Cargo.toml",
+                    "[dev-dependencies]\nrcgen = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/Cargo.toml",
+                    "[dev-dependencies]\nrcgen = { workspace = true }\n",
+                ),
             ],
             &[
                 owned(
@@ -2283,6 +2298,11 @@ mod tests {
                     Some("nv-stx-cp-020-rack-telemetry"),
                     "providers/cp-020-rack-telemetry/tests/t.rs",
                     "let c = rcgen::generate_simple_self_signed(n);",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/t.rs",
+                    "let c = rcgen::CertificateParams::default();",
                 ),
             ],
             confined,
@@ -2327,8 +2347,8 @@ mod tests {
                     "let h = argon2::Argon2::default();",
                 ),
                 owned(
-                    Some("nv-stx-lb"),
-                    "services/nv-stx-lb/src/t.rs",
+                    Some("nv-stx-kms-core"),
+                    "crates/nv-stx-kms-core/src/t.rs",
                     "let c = rcgen::CertificateParams::default();",
                 ),
             ],
@@ -2342,7 +2362,7 @@ mod tests {
             "crates/nv-stx-kms-core/Cargo.toml names `password-hash`",
             "services/nv-stx-lb/Cargo.toml names `argon2`",
             "services/nv-stx-storage/src/x.rs calls the `argon2` API",
-            "services/nv-stx-lb/src/t.rs calls the `rcgen` API",
+            "crates/nv-stx-kms-core/src/t.rs calls the `rcgen` API",
         ] {
             assert!(f.has(want), "missing `{want}` in {f:?}");
         }

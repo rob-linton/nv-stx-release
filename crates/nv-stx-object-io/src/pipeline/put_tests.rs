@@ -520,6 +520,7 @@ fn publish_req<'a>(
     v: &'a PermitVerdict,
 ) -> PublishRequest<'a> {
     PublishRequest {
+        tso_ordered: false,
         ctx,
         put,
         verdict: v,
@@ -1228,6 +1229,7 @@ async fn preserve_complete_then_get_round_trip() {
             .unwrap();
         let etag = format!("\"{}\"", hex(Md5::digest(p).as_slice())).into_bytes();
         let staged = PublishRequest {
+            tso_ordered: false,
             ctx: &ctx,
             put: &put,
             verdict: &v,
@@ -1457,6 +1459,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
     let out = publish(
         &md,
         &PublishRequest {
+            tso_ordered: false,
             ctx: &ctx,
             put: &put,
             verdict: &v,
@@ -1622,6 +1625,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     assert_eq!(chunks.len(), 2);
     let req = || PublishRequest {
+        tso_ordered: false,
         ctx: &ctx,
         put: &put,
         verdict: &v,
@@ -1740,6 +1744,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     let out = block_on(publish(
         &md,
         &PublishRequest {
+            tso_ordered: false,
             ctx: &ctx,
             put: &put,
             verdict: &v2,
@@ -1814,6 +1819,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
     let e = publish(
         &md,
         &PublishRequest {
+            tso_ordered: false,
             chunks: &chunks,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
@@ -1847,6 +1853,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
     let out = publish(
         &md,
         &PublishRequest {
+            tso_ordered: false,
             ctx: &ctx,
             put: &put2,
             verdict: &v2,
@@ -1949,6 +1956,7 @@ fn deny_chunk_identities_that_do_not_fit() {
         let e = block_on(publish(
             &md,
             &PublishRequest {
+                tso_ordered: false,
                 chunks: &chunks,
                 audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
                 outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
@@ -1968,6 +1976,7 @@ fn deny_chunk_identities_that_do_not_fit() {
     block_on(publish(
         &md,
         &PublishRequest {
+            tso_ordered: false,
             chunks: &two,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
@@ -1990,6 +1999,7 @@ fn deny_chunk_identities_that_do_not_fit() {
     let e = block_on(publish(
         &Mem::default(),
         &PublishRequest {
+            tso_ordered: false,
             chunks: &two,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
@@ -2083,6 +2093,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     let req = || PublishRequest {
+        tso_ordered: false,
         ctx: &ctx,
         put: &put,
         verdict: &v,
@@ -2206,6 +2217,7 @@ fn an_overwrite_frees_the_old_inline_value() {
         let digest = *ready.sha256();
         let v = ready.verdict(id, [0x5A; 16], put.len, &digest).unwrap();
         let req = PublishRequest {
+            tso_ordered: false,
             commit_id: id,
             manifest_id: ManifestId::from_bytes([n.wrapping_add(0x10); 16]).unwrap(),
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([n.wrapping_add(0x20); 16])
