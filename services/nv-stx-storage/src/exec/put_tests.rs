@@ -3327,7 +3327,7 @@ mod bed_rerun {
             /// domain, representation and TLVs the one-sync PUT wrote (its PROFILE_CONTEXT included), once per entry of
             /// `carriers`, in order, each with its own record ID and its value as the OBJECT_META. The store frames and
             /// checksums each, so every record is CRC-valid whatever its value holds. Returns the pool, the store, its
-            /// READ scope and each carrier's offset.
+            /// READ scope and each carrier's (segment, offset), the record name a replay refusal and a quarantine carry.
             #[cfg(feature = "dev-failpoints")]
             fn real_carriers(
                 product: &MemStore,
@@ -3337,7 +3337,7 @@ mod bed_rerun {
                 RealPool,
                 nv_stx_cp_014_xfs_store::store::XfsStore,
                 StoreScope,
-                Vec<u64>,
+                Vec<crate::exec::bench_replay::RecordAt>,
             ) {
                 use nv_stx_cp_014_xfs_store::lane::allocation_dir;
                 use nv_stx_cp_014_xfs_store::store::{BaselineRepr, XfsStore, XfsStoreConfig};
@@ -3451,7 +3451,7 @@ mod bed_rerun {
                         },
                     ))
                     .unwrap();
-                    offsets.push(written[0].locator.offset);
+                    offsets.push((written[0].locator.segment_id, written[0].locator.offset));
                 }
                 let read = StoreScope {
                     ops: StoreOps::READ,
@@ -3461,18 +3461,59 @@ mod bed_rerun {
                 (pool, st, read, offsets)
             }
 
-            /// E3a: the start's replay of one allocation, the two steps `ExecHost::bench_replay` runs, in its order:
-            /// `serve::scan_replay` (the CP-014 bounded scan, its report on the log), then `replay_namespace` over what
-            /// it listed.
+            /// One start attempt's result: the replay's counts, and from the scan the quarantined regions, the carriers
+            /// it listed (by segment and offset) and the segments it would settle on the replay floor.
+            #[cfg(feature = "dev-failpoints")]
+            struct StartAttempt {
+                replayed: crate::exec::bench_replay::Replayed,
+                quarantined: Vec<nv_stx_cp_014_xfs_store::store::ScanRegion>,
+                listed: Vec<crate::exec::bench_replay::RecordAt>,
+                scanned: Vec<[u8; 16]>,
+            }
+
+            /// E3a: one attempt of the start's replay of one allocation, the two steps `ExecHost::bench_replay` runs,
+            /// in its order, with the records quarantined so far: `serve::scan_replay` (the CP-014 bounded quarantining
+            /// scan, its report on the log), then `replay_namespace_quarantining` over what it listed (fresh IDs per
+            /// attempt, as a start mints them). The start runs it under `bench_ack::replay_until_done`.
             #[cfg(feature = "dev-failpoints")]
             fn start_replay(
                 st: &nv_stx_cp_014_xfs_store::store::XfsStore,
                 read: &StoreScope,
                 md: &Outbox,
                 live: &crate::exec::bench_replay::RecoveryLive,
-            ) -> Result<crate::exec::bench_replay::Replayed, NvStxError> {
-                let scan = crate::exec::serve::scan_replay(st, read, &live.scope)?;
-                replay_into(md, live, scan.metas)
+                quarantine: &std::collections::BTreeSet<crate::exec::bench_replay::RecordAt>,
+            ) -> Result<StartAttempt, crate::exec::bench_replay::ReplayFailure> {
+                let scan = crate::exec::serve::scan_replay(st, read, &live.scope, quarantine)?;
+                let listed = scan
+                    .metas
+                    .iter()
+                    .map(|(_, r)| (r.locator.segment_id, r.locator.offset))
+                    .collect();
+                let mut n = 0u8;
+                let replayed = crate::exec::bench_replay::replay_namespace_quarantining(
+                    md,
+                    live,
+                    scan.metas,
+                    &crate::exec::bench_replay::deadline,
+                    &mut || {
+                        n = n.wrapping_add(1);
+                        Ok((
+                            AuditEventId::from_bytes([0xE0 | (n & 0x0F); 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xB0 | (n & 0x0F); 16])
+                                .unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xC0 | (n & 0x0F); 16])
+                                .unwrap(),
+                        ))
+                    },
+                    &mut |_| false,
+                    quarantine,
+                )?;
+                Ok(StartAttempt {
+                    replayed,
+                    quarantined: scan.quarantined,
+                    listed,
+                    scanned: scan.scanned,
+                })
             }
 
             /// `f`'s result and every line it logged at WARN or above, as plain text.
@@ -3503,19 +3544,28 @@ mod bed_rerun {
 
             /// E3a, DENY (fail closed): a CRC-valid carrier on a REAL CP-014 store whose v2 tag section is out of its
             /// bounds (11 tags, key_len 0, key_len 129, value_len 257, a section cut short) never publishes the object,
-            /// with or without its tags. The start's replay stops at the scan: CP-014 refuses the OBJECT_META
-            /// (`store.rs` `scan_object_meta`, `ObjectMetaV1::decode(..).map_err(|_| malformed())`) with
-            /// `PF_FORMAT_UNSUPPORTED` and the record's segment and offset, `scan_replay` logs that report and the
-            /// start fails (the existing path for an undecodable OBJECT_META; never skipped, never cut). Zero
-            /// versions, markers, E11 and tag rows. Each forged value is the product's own value from a tagged one-sync
-            /// PUT, patched at the field with every length kept consistent, so only the broken bound refuses it. A
-            /// healthy carrier of another key sits before it in the same segment (XO addition); on this base the
-            /// refusal holds the whole allocation, so that key is not published either (asserted as the current
-            /// behaviour, reported). PRESERVE: the neighbour next to the unpatched value, through the same harness:
-            /// both publish, each with its tag set.
+            /// with or without its tags. Each forged value is the product's own value from a tagged one-sync PUT,
+            /// patched at the field with every length kept consistent, so only the broken bound refuses it. A healthy
+            /// carrier of another key sits before it in the same segment (XO addition). The start runs as the product
+            /// runs it: attempts of `scan_replay` + `replay_namespace_quarantining` under
+            /// `bench_ack::replay_until_done` (the poison-record quarantine, option (A)).
+            /// - Attempts 1..`POISON_ATTEMPTS`: CP-014 refuses the OBJECT_META (`store.rs`, the decode's
+            ///   `malformed()`) with `PF_FORMAT_UNSUPPORTED`, the failure names the record's (segment, offset), the
+            ///   stop is logged with them, and nothing is published for either key (the scan fails the attempt before
+            ///   any replay).
+            /// - Then the record is quarantined (one ERROR naming its segment, offset and attempts): the next attempt's
+            ///   scan reports it in `quarantined` (its own span and record ID: CP-014's undecodable-carrier branch),
+            ///   never lists it, and keeps its segment off the replay floor. The damaged key has no head, version, marker, E11 row or tag row: never
+            ///   published with its tags dropped.
+            /// - The neighbour publishes with its tag set: one version, marker, E11 row and tag row.
+            ///
+            /// The base raises no audit event for a quarantine; the ERROR log lines name the record, never the key.
+            /// PRESERVE: the neighbour next to the unpatched value, through the same harness: both publish, each with
+            /// its tag set, nothing quarantined.
             #[cfg(feature = "dev-failpoints")]
             #[test]
-            fn e3a_a_carrier_with_an_out_of_bounds_tag_section_fails_the_start_closed() {
+            fn e3a_an_out_of_bounds_tag_section_is_quarantined_and_its_neighbour_publishes() {
+                use crate::exec::bench_ack::{POISON_ATTEMPTS, replay_until_done};
                 use nv_stx_format::object_meta::{FIXED, ObjectMetaV1};
                 use nv_stx_metadata::records::object_tags::ObjectTags;
 
@@ -3597,9 +3647,12 @@ mod bed_rerun {
                     "ok",
                 );
                 let md = Outbox::default();
-                let out = start_replay(&st, &read, &md, &crash.live).unwrap();
+                let out = start_replay(&st, &read, &md, &crash.live, &Default::default())
+                    .map_err(|f| f.error)
+                    .unwrap();
+                assert!(out.quarantined.is_empty(), "nothing quarantined");
                 assert_eq!(
-                    out.published, 2,
+                    out.replayed.published, 2,
                     "both well-formed tagged carriers are published"
                 );
                 assert_eq!(
@@ -3624,41 +3677,187 @@ mod bed_rerun {
                     // the product's only from the tag section on
                     assert_eq!(forged[..FIXED - 2], v[..FIXED - 2], "harness: {name}");
                     assert_ne!(forged, v, "harness: {name}");
-                    let (_pool, st, read, offsets) = real_carriers(
+                    let (_pool, st, read, at) = real_carriers(
                         &crash.store,
                         &[(neighbour_id, &neighbour[..]), (main_id, &forged[..])],
                         name,
                     );
-                    let offset = offsets[1];
-                    let md = Outbox::default();
-                    let (out, log) = logged(|| start_replay(&st, &read, &md, &crash.live));
-                    let e = out.expect_err(name);
+                    let (neighbour_at, damaged_at) = (at[0], at[1]);
                     assert_eq!(
-                        e.code(),
-                        nv_stx_errors::pf::PF_FORMAT_UNSUPPORTED,
-                        "{name}: refused as unsupported"
+                        neighbour_at.0, damaged_at.0,
+                        "harness: {name}: one segment, the neighbour first"
                     );
-                    // the report the start leaves: the record's segment and offset, never silent
+                    let md = Outbox::default();
+                    let mut attempts = 0u32;
+                    let mut seen: Vec<usize> = Vec::new();
+                    let (done, log) = logged(|| {
+                        replay_until_done(
+                            |q| {
+                                attempts += 1;
+                                seen.push(q.len());
+                                let r = start_replay(&st, &read, &md, &crash.live, q);
+                                if let Err(f) = &r {
+                                    // 1. before the quarantine: refused, naming that record; nothing published for
+                                    // either key
+                                    assert_eq!(
+                                        f.error.code(),
+                                        nv_stx_errors::pf::PF_FORMAT_UNSUPPORTED,
+                                        "{name}: attempt {attempts}: refused as unsupported"
+                                    );
+                                    assert_eq!(
+                                        f.record,
+                                        Some(damaged_at),
+                                        "{name}: attempt {attempts}: the refusal names the damaged carrier"
+                                    );
+                                    assert_eq!(
+                                        md.counts(),
+                                        (0, 0, 0),
+                                        "{name}: attempt {attempts}: nothing published"
+                                    );
+                                    assert!(md.mem.rows_of::<ObjectTags>().is_empty(), "{name}");
+                                    assert!(md.outcomes.lock().unwrap().is_empty(), "{name}");
+                                    assert_eq!(stored_tags(&md, &reader, bucket, &key), None);
+                                    assert_eq!(
+                                        stored_tags(&md, &reader, bucket, &neighbour_key),
+                                        None,
+                                        "{name}: attempt {attempts}: the neighbour waits for the attempt"
+                                    );
+                                }
+                                r
+                            },
+                            |_| std::time::Duration::from_micros(50),
+                        )
+                    });
+                    // 2. quarantined after three refusals in a row; the fourth attempt answers
+                    assert_eq!(attempts, POISON_ATTEMPTS + 1, "{name}");
+                    assert_eq!(
+                        seen,
+                        vec![0, 0, 0, 1],
+                        "{name}: quarantined after three refusals in a row"
+                    );
+                    // CP-014's carrier branch (`store.rs` `scan_object_meta`): an OBJECT_META that does not decode
+                    // quarantines only its own span, with the record ID its verified prefix carries
+                    assert_eq!(
+                        done.quarantined
+                            .iter()
+                            .map(|q| (q.segment_id, q.offset, q.record_id))
+                            .collect::<Vec<_>>(),
+                        vec![(damaged_at.0, damaged_at.1, Some(*main_id.as_bytes()))],
+                        "{name}: reported as quarantined"
+                    );
                     assert!(
-                        log.contains("a record whose framing verified cannot be accepted"),
-                        "{name}: the stop is logged: {log}"
+                        done.quarantined[0].len > 0,
+                        "{name}: only its span is quarantined"
                     );
-                    assert!(log.contains(&format!("offset={offset}")), "{name}: {log}");
-                    assert!(log.contains("PF_FORMAT_UNSUPPORTED"), "{name}: {log}");
-                    // the damaged key: never published, with or without its tags
-                    assert_eq!(stored_tags(&md, &reader, bucket, &key), None, "{name}");
-                    // CURRENT BASE (reported to the coordinator, not changed here): the scan's first undecodable
-                    // carrier fails the whole allocation (`store.rs` `scan_object_meta`, the decode's `?`), and the
-                    // start returns before `replay_namespace` (`serve.rs` `bench_replay`, `scan_replay(..)?`), so the
-                    // healthy neighbour is not published either. The XO's target is one version, marker and E11 row
-                    // for the neighbour; that assertion is the coordinator's after the rebase onto the retrying base.
-                    assert_eq!(md.counts(), (0, 0, 0), "{name}: nothing published");
-                    assert!(md.mem.rows_of::<ObjectTags>().is_empty(), "{name}");
-                    assert!(md.outcomes.lock().unwrap().is_empty(), "{name}");
+                    assert_eq!(
+                        done.listed,
+                        vec![neighbour_at],
+                        "{name}: the damaged carrier is never listed for the replay"
+                    );
+                    assert!(
+                        !done.scanned.contains(&damaged_at.0),
+                        "{name}: its segment stays off the replay floor"
+                    );
+                    // the damaged key: no head, so never published, with or without its tags
+                    let scope = nv_stx_metadata::authority::MetadataScope::from_verified(
+                        &reader,
+                        nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                    )
+                    .unwrap();
+                    assert!(
+                        md.mem
+                            .get::<nv_stx_metadata::records::publication::ObjectHead>(
+                                &scope,
+                                &nv_stx_metadata::authority::ObjectHeadKey {
+                                    bucket,
+                                    key: key.clone(),
+                                },
+                            )
+                            .is_none(),
+                        "{name}: the damaged key is never published (no head)"
+                    );
+                    // 3. the neighbour publishes with its tag set; every row the store holds is the neighbour's, so
+                    // the damaged key has zero versions, markers, E11 rows and tag rows
+                    assert_eq!(done.replayed.published, 1, "{name}");
+                    assert_eq!(
+                        md.counts(),
+                        (1, 1, 1),
+                        "{name}: one version, marker and E11 row"
+                    );
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectTags>().len(),
+                        1,
+                        "{name}: one tag row"
+                    );
+                    assert_eq!(
+                        md.outcomes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|o| *o.generation.as_bytes())
+                            .collect::<Vec<_>>(),
+                        vec![n.generation],
+                        "{name}: the one publication is the neighbour's"
+                    );
                     assert_eq!(
                         stored_tags(&md, &reader, bucket, &neighbour_key),
-                        None,
-                        "{name}: the neighbour waits with the whole allocation (current base)"
+                        Some(side.clone()),
+                        "{name}: the neighbour's tag set"
+                    );
+                    // 4. the reports the start leaves (the base raises no audit event for a quarantine; its ERROR
+                    // lines name the record by segment and offset, never the key)
+                    let seg = damaged_at
+                        .0
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    let stops: Vec<&str> = log
+                        .lines()
+                        .filter(|l| {
+                            l.contains("a record whose framing verified cannot be accepted")
+                        })
+                        .collect();
+                    assert_eq!(
+                        stops.len(),
+                        3,
+                        "{name}: one stop report per refused attempt: {log}"
+                    );
+                    for l in &stops {
+                        assert!(l.contains("ERROR"), "{name}: {l}");
+                        assert!(l.contains(&format!("segment={seg}")), "{name}: {l}");
+                        assert!(
+                            l.contains(&format!("offset={}", damaged_at.1)),
+                            "{name}: {l}"
+                        );
+                        assert!(l.contains("PF_FORMAT_UNSUPPORTED"), "{name}: {l}");
+                    }
+                    let quarantine_line = log
+                        .lines()
+                        .find(|l| {
+                            l.contains(
+                                "refused permanently on consecutive start attempts is quarantined",
+                            )
+                        })
+                        .unwrap_or_else(|| panic!("{name}: the quarantine is logged: {log}"));
+                    assert!(
+                        quarantine_line.contains("ERROR"),
+                        "{name}: {quarantine_line}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("segment={seg}")),
+                        "{name}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("offset={}", damaged_at.1)),
+                        "{name}"
+                    );
+                    assert!(quarantine_line.contains("attempts=3"), "{name}");
+                    assert!(quarantine_line.contains("PF_FORMAT_UNSUPPORTED"), "{name}");
+                    assert!(
+                        log.lines().any(|l| l.contains("BENCH REPLAY: quarantined:")
+                            && l.contains(&format!("segment={seg}"))
+                            && l.contains(&format!("offset={}", damaged_at.1))),
+                        "{name}: the attempt that goes on reports the quarantined record: {log}"
                     );
                 }
             }
