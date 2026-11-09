@@ -395,6 +395,7 @@ fn a_console_double_drives_an_upload_over_the_card_channel() {
         delegation_revision: 1,
         delegated_actions: vec![ActionGroup::Observe, ActionGroup::Packages],
         revoked_credential_floor: None,
+        desired_state_revision: None,
         key_epoch: 1,
         chain: Vec::new(),
         journal_high_seq: 0,
