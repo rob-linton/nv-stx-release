@@ -29,7 +29,7 @@
 //!   capability check runs as before; a key outside the entry fails the GET closed and evicts the entry, never mixing
 //!   in a value read at another timestamp (SEAM-03 INV-MD-62).
 //! - **This process's own writes (D36 pg profile, pp44/pp45):** a writer in this process never waits out its own
-//!   holders, so its commit evicts this process's entries over the keys it wrote ([`ReadLeases::evict_written`]), and a
+//!   holders, so its commit evicts this process's entries over the keys it wrote ([`ReadLeases::evict_attempted`]), and a
 //!   populate in flight inserts nothing a write after its start touched. That check is per key: the write marks every
 //!   key it attempted (its whole mutation set, whatever the commit's outcome, [`PendingRevoke`]), and a populate is
 //!   refused only when a key its entry would be indexed under carries a mark newer than its start. It was one
@@ -37,6 +37,10 @@
 //!   entry was ever cached under PUT load (pp45: `refused_epoch` = every refusal; GET 64 KiB c32 5,004 → 874 MiB/s).
 //!   The marks are bounded ([`MARKS_MAX`]); past the bound a floor refuses every populate that began below it (the old
 //!   global rule, fail closed), and they are kept only while a populate is in flight.
+//! - **A local write whose outcome is unknown** (its commit future dropped, or the commit undetermined) may still land
+//!   after this process gave it up, so an epoch mark does not cover a populate that starts after the give-up and reads
+//!   before the late prewrite (pilot review of #1716, MED-1). Its keys also take a sticky mark: every populate over one
+//!   that begins before [`UNKNOWN_OUTCOME_HOLD`] has passed on the monotonic clock inserts nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -64,6 +68,12 @@ pub const LEASE_TTL: Duration = Duration::from_secs(2);
 pub const WRITER_WAIT: Duration = Duration::from_millis(2_300);
 /// The local-write marks kept at most while populates are in flight; one more raises the floor (module doc).
 pub const MARKS_MAX: usize = 65_536;
+/// How long a key of a local write whose outcome is unknown refuses every populate that begins over it (module doc).
+/// It covers the write's pessimistic locks: the vendored client takes them with a TTL of `MAX_TTL` (20 s) past its last
+/// heartbeat, and nothing heartbeats a transaction this process gave up, so its prewrite, which needs those locks, can
+/// no longer be accepted once they are resolved. A prewrite RPC that TiKV executes later than this is not covered
+/// (qualify in M0).
+pub const UNKNOWN_OUTCOME_HOLD: Duration = Duration::from_secs(20);
 /// Holders one lease row lists at most (revoked ones included); a populate that would exceed it caches nothing.
 pub const MAX_HOLDERS: usize = 16;
 /// An entry is read again from TiKV after this age even while it is renewed (bounds the age of its timestamp).
@@ -375,6 +385,8 @@ pub(crate) struct Revoke {
     pub(crate) wait: bool,
     /// The rows and the other processes' holders waited out, removed after the wait.
     pub(crate) waited: Vec<(Vec<u8>, Vec<Holder>)>,
+    /// The commit's outcome is unknown (undetermined): `written` also takes the sticky mark (module doc).
+    pub(crate) unknown: bool,
 }
 
 /// Settles `r` after the commit returned (whatever it returned: an ambiguous commit may have committed): evicts this
@@ -382,7 +394,7 @@ pub(crate) struct Revoke {
 /// out (best effort: a failure only makes a later write wait once more).
 pub(crate) async fn settle(r: Revoke, authority: Option<&TikvAuthority>, wait: Duration) {
     if let Some(l) = authority.and_then(TikvAuthority::read_leases) {
-        l.evict_written(&r.written);
+        l.evict_attempted(&r.written, r.unknown);
     }
     if r.wait {
         tokio::time::sleep(wait).await;
@@ -417,18 +429,20 @@ impl<'a> PendingRevoke<'a> {
 
 impl Drop for PendingRevoke<'_> {
     fn drop(&mut self) {
+        // dropped before it settled: TiKV may still commit it, so its outcome is unknown (the sticky mark too)
         if let (Some(l), Some(r)) = (self.leases, self.revoke.take()) {
-            l.evict_written(&r.written);
+            l.evict_attempted(&r.written, true);
         }
     }
 }
 
-/// A populate in flight, begun at `start` ([`ReadLeases::populate_start`]). Its drop takes it out of the in-flight set
-/// and drops the marks no populate still in flight can need.
+/// A populate in flight, begun at `start` ([`ReadLeases::populate_start`]) and at `at` on the monotonic clock. Its drop
+/// takes it out of the in-flight set and drops the marks no populate still in flight can need.
 #[derive(Debug)]
 struct PopulateStart<'a> {
     leases: &'a ReadLeases,
     start: u64,
+    at: Instant,
 }
 
 impl Drop for PopulateStart<'_> {
@@ -436,14 +450,15 @@ impl Drop for PopulateStart<'_> {
         let Ok(mut c) = self.leases.cache.lock() else {
             return;
         };
-        if let Some(i) = c.inflight.iter().position(|s| *s == self.start) {
+        if let Some(i) = c.inflight.iter().position(|s| *s == (self.start, self.at)) {
             c.inflight.swap_remove(i);
         }
         // a mark at or below every remaining start is older than each of them: none refuses on it (nv-stx5's step 5)
-        match c.inflight.iter().min().copied() {
+        match c.inflight.iter().map(|s| s.0).min() {
             None => c.marks.clear(),
             Some(min) => c.marks.retain(|_, m| *m > min),
         }
+        c.prune_sticky(Instant::now());
     }
 }
 
@@ -550,15 +565,51 @@ struct Cache {
     /// key → the `epoch` of the last local write that attempted it, kept only while a populate is in flight (a
     /// populate that began later has a start at or above every mark, so it never needs one)
     marks: HashMap<Vec<u8>, u64>,
-    /// the starts of the populates in flight (one per [`PopulateStart`])
-    inflight: Vec<u64>,
+    /// the starts of the populates in flight, epoch and monotonic instant (one per [`PopulateStart`])
+    inflight: Vec<(u64, Instant)>,
     /// a populate that began below this inserts nothing: the marks overflowed [`MARKS_MAX`] and were dropped
     floor: u64,
+    /// key → until when a populate that begins over it inserts nothing: a local write whose outcome is unknown
+    /// attempted it ([`UNKNOWN_OUTCOME_HOLD`]); kept while a populate could still begin, or has begun, before then
+    sticky: HashMap<Vec<u8>, Instant>,
+    /// every populate that begins before this inserts nothing: the sticky marks overflowed [`MARKS_MAX`]
+    sticky_all: Option<Instant>,
     /// `(row, token)` holders of this node to take out of their rows
     dead: Vec<(Vec<u8>, u64)>,
 }
 
 impl Cache {
+    /// Drops the sticky marks no populate can need any more: past their deadline, with no populate in flight that began
+    /// before it.
+    fn prune_sticky(&mut self, now: Instant) {
+        let oldest = self.inflight.iter().map(|s| s.1).min();
+        let needed = |d: Instant| d > now || oldest.is_some_and(|o| o < d);
+        self.sticky.retain(|_, d| needed(*d));
+        if self.sticky_all.is_some_and(|d| !needed(d)) {
+            self.sticky_all = None;
+        }
+    }
+
+    /// Sticky-marks `written` until `until` (an unknown-outcome write); past [`MARKS_MAX`] marks, every populate that
+    /// begins before `until` is refused over any key instead (never dropped silently).
+    fn stick(&mut self, written: &[Vec<u8>], until: Instant) {
+        if self.sticky.len().saturating_add(written.len()) > MARKS_MAX {
+            self.sticky_all = Some(self.sticky_all.map_or(until, |d| d.max(until)));
+            self.sticky.clear();
+        } else {
+            for k in written {
+                let d = self.sticky.entry(k.clone()).or_insert(until);
+                *d = (*d).max(until);
+            }
+        }
+    }
+
+    /// Whether a populate that began at `t0` inserts nothing over `keys` because of an unknown-outcome write.
+    fn sticky_refuses<'k>(&self, mut keys: impl Iterator<Item = &'k Vec<u8>>, t0: Instant) -> bool {
+        self.sticky_all.is_some_and(|d| d > t0)
+            || keys.any(|k| self.sticky.get(k).is_some_and(|d| *d > t0))
+    }
+
     fn remove(&mut self, entry_key: &[u8]) {
         let Some(e) = self.entries.remove(entry_key) else {
             return;
@@ -671,6 +722,9 @@ pub(crate) enum Stat {
     RefusedBudget,
     /// of `RefusedInsert`: a row the entry reuses no longer holds this node's token
     RefusedStaleRow,
+    /// of `RefusedInsert`: a local write whose outcome is unknown attempted one of the entry's keys within
+    /// [`UNKNOWN_OUTCOME_HOLD`] before the populate began
+    RefusedUnknown,
     Failed,
     /// a full row's holders revoked by a compaction
     Compacted,
@@ -702,6 +756,7 @@ const STAT_NAMES: [&str; N_STATS] = [
     "refused_floor",
     "refused_budget",
     "refused_stale_row",
+    "refused_unknown",
     "failed",
     "compacted",
     "compact_removed",
@@ -721,6 +776,8 @@ pub struct ReadLeases {
     ttl: Duration,
     /// [`IDLE_RENEW`] (a test may shorten it)
     idle: Duration,
+    /// [`UNKNOWN_OUTCOME_HOLD`] (a test may shorten it)
+    unknown_hold: Duration,
     cache: Mutex<Cache>,
     queue: Mutex<Queue>,
     compact: Mutex<Compact>,
@@ -778,11 +835,19 @@ impl ReadLeases {
             node,
             ttl,
             idle,
+            unknown_hold: UNKNOWN_OUTCOME_HOLD,
             cache: Mutex::new(Cache::default()),
             queue: Mutex::new(Queue::default()),
             compact: Mutex::new(Compact::default()),
             stats: Stats::default(),
         }
+    }
+
+    /// These leases with an unknown-outcome hold of `hold` instead of [`UNKNOWN_OUTCOME_HOLD`] (tests).
+    #[cfg(test)]
+    pub(crate) fn with_unknown_hold(mut self, hold: Duration) -> Self {
+        self.unknown_hold = hold;
+        self
     }
 
     /// Queues `row`, which a populate refused full, for a compaction (unless it is already waiting one out).
@@ -933,11 +998,30 @@ impl ReadLeases {
     }
 
     /// A local write attempted `written` (its whole mutation set, on every outcome of its commit): every entry holding
-    /// one of them goes, and a populate in flight inserts no entry over one of them (module doc).
+    /// one of them goes, and a populate in flight inserts no entry over one of them (module doc). The product path is
+    /// [`Self::evict_attempted`], which knows whether the outcome is known.
+    #[cfg(test)]
     pub(crate) fn evict_written(&self, written: &[Vec<u8>]) {
+        self.evict_attempted(written, false);
+    }
+
+    /// A local write attempted `written` (its whole mutation set, on every outcome of its commit): every entry holding
+    /// one of them goes, and a populate in flight inserts no entry over one of them (module doc). With `unknown` (the
+    /// write's outcome is unknown: it may still land), a populate over one of them that begins within
+    /// [`UNKNOWN_OUTCOME_HOLD`] from now inserts nothing either (MED-1 of #1716).
+    pub(crate) fn evict_attempted(&self, written: &[Vec<u8>], unknown: bool) {
+        let now = Instant::now();
         let Ok(mut c) = self.cache.lock() else {
             return;
         };
+        if unknown {
+            c.prune_sticky(now);
+            match now.checked_add(self.unknown_hold) {
+                // never reached in practice; fail closed: the cache inserts nothing again (`insert`)
+                None => c.floor = u64::MAX,
+                Some(until) => c.stick(written, until),
+            }
+        }
         // the mark and the removal under one lock, so no insert falls between them (nv-stx5's condition 3)
         if c.epoch == u64::MAX {
             // never reached in practice; fail closed: no populate begun so far inserts again
@@ -970,12 +1054,13 @@ impl ReadLeases {
     /// A populate begins: its start is the current `epoch`, and it stays in flight (its marks kept) until the returned
     /// guard drops. Take it before the populate's transaction asks for its timestamp (`populate`).
     fn populate_start(&self) -> PopulateStart<'_> {
+        let at = Instant::now();
         let start = self
             .cache
             .lock()
             .map(|mut c| {
                 let s = c.epoch;
-                c.inflight.push(s);
+                c.inflight.push((s, at));
                 s
             })
             // a poisoned cache inserts nothing anyway (`insert`)
@@ -983,6 +1068,7 @@ impl ReadLeases {
         PopulateStart {
             leases: self,
             start,
+            at,
         }
     }
 
@@ -1034,6 +1120,9 @@ impl ReadLeases {
         // the entry depends on (head, version, bucket record, policy stripe, tags) refuses it (nv-stx5's condition 1)
         let refused = if start < c.floor || c.floor == u64::MAX {
             Some(Stat::RefusedFloor)
+        } else if c.sticky_refuses(values.map.keys(), t0) {
+            // MED-1 of #1716: a write whose outcome is unknown may land after this populate read, whenever it began
+            Some(Stat::RefusedUnknown)
         } else if values
             .map
             .keys()
@@ -1483,14 +1572,17 @@ impl TikvAuthority {
         //   `ts`: the value differs from what the GET read, and the entry is refused (`RefusedValues`).
         // - One whose commit_ts > ts committed after `ts` was issued, so after this start (with async commit and 1PC
         //   too: commit_ts comes from TiKV's max_ts, which the read at `ts` raised, so its prewrite reached TiKV after
-        //   that read). Its `evict_written` runs after its commit returned, or when its commit is dropped
+        //   that read). Its `evict_attempted` runs after its commit returned, or when its commit is dropped
         //   (`PendingRevoke`), on every outcome, so its mark is above this start, and `insert` refuses the entry. If its
         //   eviction runs after the insert, `by_key` evicts the entry instead.
-        // - Known gap (pilot review MED-1, not new here): a commit whose outcome this process never learns (dropped, or
-        //   undetermined with a prewrite still in flight) is marked when it is given up, and a populate that STARTS after
-        //   that mark can still read the old value if the prewrite lands later. That write rewrote this node's lease
-        //   rows with its token revoked, so the next renewal evicts the entry: it is served at most `LEASE_TTL` past the
-        //   write. Before this change such a commit evicted nothing at all.
+        // - A commit whose outcome this process never learns (dropped, or undetermined with a prewrite still in flight)
+        //   is marked when it is given up, and a populate that STARTS after that mark could still read the old value if
+        //   the prewrite lands later (pilot review MED-1 of #1716). Its keys therefore also take a sticky mark: a
+        //   populate over one that begins within `UNKNOWN_OUTCOME_HOLD` of the give-up inserts nothing
+        //   (`RefusedUnknown`). The hold covers the write's pessimistic locks (20 s TTL past its last heartbeat), which
+        //   its prewrite needs; a prewrite RPC that TiKV executes later still is the residual (qualify in M0), and then
+        //   the next renewal evicts the entry, at most `LEASE_TTL` past the write, because that write revoked this
+        //   node's token.
         // - A write of ANOTHER process or node is not covered by the marks. It rewrites the lease row of every leased
         //   key it writes in its own commit (`TikvTxn::apply`): a fresh token this populate puts conflicts with it (the
         //   populate's commit fails), and a token this populate only read is revoked, so the writer waits out

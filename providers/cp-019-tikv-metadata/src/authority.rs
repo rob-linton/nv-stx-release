@@ -2727,6 +2727,8 @@ impl GuardedTxn for TikvTxn<'_> {
             }
             return Err(conflict());
         }
+        // MED-1 of #1716: an undetermined commit may still land after this returns; its keys take the sticky mark
+        let undetermined = matches!(r, Err(tikv_client::Error::UndeterminedError(_)));
         let out = match r {
             Ok(ts) => Ok(CommitOutcome::Committed {
                 commit_ts: ts.map_or(0, |t| t.version()),
@@ -2746,7 +2748,8 @@ impl GuardedTxn for TikvTxn<'_> {
         // S6 B1 (q40 B; XO ruling (1)): after the commit returned and its locks are gone (never inside the open
         // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then
         // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock
-        if let Some(r) = pending.take() {
+        if let Some(mut r) = pending.take() {
+            r.unknown = undetermined;
             crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
         }
         out
