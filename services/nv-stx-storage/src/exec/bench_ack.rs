@@ -20,9 +20,12 @@
 //! A crash, or a lost metadata store, before it commits loses the PUT as well.
 //!
 //! Order: the publications of one key run in the order their permits took a place, which is never later than their
-//! answers (so a PUT answered after another was answered publishes after it); a key's PUT on the normal path waits for
-//! the key's earlier places too. Different keys of a bucket publish concurrently; behind the read barrier no reader of
-//! this process can tell that from bucket order.
+//! answers (so a PUT answered after another was answered publishes after it), and their commit times are issued in
+//! that order ([`BenchAck::admit_ordered`]). A key writer that takes a commit time of its own (a PUT on the normal path,
+//! a CompleteMultipartUpload) first fences the key ([`fence_key_writer`]): no new early place for the key, then the
+//! key's earlier places settle, then its time is issued, so an answered PUT is never superseded before its publication
+//! (E3b-2 HIGH fix). Different keys of a bucket publish concurrently; behind the read barrier no reader of this
+//! process can tell that from bucket order.
 //!
 //! Read barrier: a per-bucket count of background publications not yet finished. A GET, DELETE or Complete of the
 //! bucket on this process's exec server ([`read_barrier`]) and the lb's `ResolveRead` and listing META calls
@@ -106,6 +109,9 @@ struct State {
     /// S6.19 (automatic fallback, §9.12.4 item 2): the buckets whose PUTs take two-sync (versioned at the start's read;
     /// option (A)'s replay rule serves unversioned buckets only until S6.24).
     two_sync_buckets: HashSet<BucketId>,
+    /// E3b-2 HIGH fix: the key writers ([`fence_key_writer`]) in flight, per key; while a key has one, a PUT of it takes
+    /// no early place ([`BenchAck::admit`] answers `None`), as E1's [`DeleteFence`] does for a bucket.
+    writers: HashMap<KeyRef, usize>,
     total: usize,
     next: u64,
 }
@@ -121,6 +127,11 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
+    /// E3b-2 HIGH safety net: answered PUTs whose live publication found a newer version current (superseded after
+    /// their answer). On a single node each is also an integrity alarm ([`publish_answered`]), unreachable while every
+    /// key writer takes [`fence_key_writer`]; the name stays generic because a cluster build (S6.23) makes it a
+    /// counted normal outcome. Never counted for the crash replay's Superseded.
+    answered_publications_superseded: AtomicU64,
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
@@ -215,12 +226,37 @@ impl BenchAck {
     }
 
     /// Takes the next place in `(bucket, key)`'s order and counts it against the bucket's barrier; `None` at
-    /// [`MAX_PENDING`], while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]), and under an automatic
-    /// two-sync fallback (S6.19). No clock turns it off (S6.22 slice A: order and `Last-Modified` come from the TSO).
+    /// [`MAX_PENDING`], while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]), while a key writer of
+    /// `(bucket, key)` is in flight ([`fence_key_writer`]), and under an automatic two-sync fallback (S6.19). No clock
+    /// turns it off (S6.22 slice A: order and `Last-Modified` come from the TSO). The place takes no commit time
+    /// ([`Self::admit_ordered`] does).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
         let mut s = self.lock();
+        self.place(&mut s, bucket, key)
+    }
+
+    /// [`Self::admit`] for a one-sync PUT whose permit view read TSO `order_ts` before this call: the place and the
+    /// PUT's commit time (`COMMIT_CLOCK.issue(tso_ns(order_ts))`) are taken under one hold of the state lock, so a
+    /// key's places are in commit-time order (issue order is the order), and no key writer can take its time between
+    /// them. Only the issue runs under the lock, never the TSO read (an RPC).
+    pub(crate) fn admit_ordered(
+        &self,
+        bucket: BucketId,
+        key: &[u8],
+        order_ts: u64,
+    ) -> Option<(Ticket, i64)> {
+        let mut s = self.lock();
+        let ticket = self.place(&mut s, bucket, key)?;
+        // SEAM-05 INV-IO-45: a key's answered versions are ordered by the commit times issued here, in place order
+        let at = super::route_put::COMMIT_CLOCK.issue(super::route_put::tso_ns(order_ts));
+        Some((ticket, at))
+    }
+
+    fn place(&self, s: &mut State, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
+        let k = (bucket, key.to_vec());
         if s.total >= MAX_PENDING
             || s.deleting.contains_key(&bucket)
+            || s.writers.contains_key(&k)
             || self.process_two_sync.load(Ordering::Acquire)
             || s.two_sync_buckets.contains(&bucket)
         {
@@ -230,10 +266,7 @@ impl BenchAck {
         s.next = s.next.wrapping_add(1);
         s.total = s.total.saturating_add(1);
         s.buckets.entry(bucket).or_default().insert(seq);
-        s.keys
-            .entry((bucket, key.to_vec()))
-            .or_default()
-            .push_back(seq);
+        s.keys.entry(k).or_default().push_back(seq);
         Some(Ticket {
             bucket,
             key: key.to_vec(),
@@ -323,14 +356,25 @@ impl BenchAck {
         }
     }
 
-    /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path).
+    /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path, superseded
+    /// after the answer).
     pub(crate) fn log_counts(&self) {
         tracing::info!(
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
+            answered_publications_superseded = self
+                .answered_publications_superseded
+                .load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
+    }
+
+    /// E3b-2 HIGH safety net: the answered PUTs whose live publication was superseded after their answer (on a single
+    /// node each is an integrity alarm, [`publish_answered`]).
+    pub(crate) fn answered_publications_superseded(&self) -> u64 {
+        self.answered_publications_superseded
+            .load(Ordering::Relaxed)
     }
 
     /// Option (A): whether the start passed [`object_meta_gate`] with the key set.
@@ -543,6 +587,103 @@ pub(crate) fn delete_bucket_gate(
         ack: Arc::clone(ack),
         bucket,
     }))
+}
+
+/// E3b-2 HIGH fix (option (b), SEAM-05 owner nv-stx, 9 November 2026): a key writer's hold on `(bucket, key)`, from
+/// [`fence_key_writer`] until the writer's commit has ended (committed, refused, failed or panicked: it is a Drop
+/// guard). While it lives no PUT of the key takes an early place ([`BenchAck::admit`] answers `None`, so such a PUT
+/// takes the normal path and fences the key itself), and the writer's commit time is issued through it
+/// ([`Self::issue`]), under the state lock that also issues a one-sync PUT's ([`BenchAck::admit_ordered`]).
+#[derive(Debug)]
+pub(crate) struct KeyWriterFence {
+    ack: Arc<BenchAck>,
+    key: KeyRef,
+}
+
+impl KeyWriterFence {
+    /// The writer's commit time for `at_ns` (its TSO's [`super::route_put::tso_ns`], or the wall clock with option (A)
+    /// off): `COMMIT_CLOCK.issue(at_ns)` under the state lock, so it is later than every answered PUT of the key (each
+    /// issued under the same lock and settled before the fence was granted) and no one-sync PUT of the key takes a time
+    /// after it while the fence lives. The caller reads `at_ns` (an RPC) before, outside the lock.
+    pub(crate) fn issue(&self, at_ns: i64) -> i64 {
+        let _held = self.ack.lock();
+        super::route_put::COMMIT_CLOCK.issue(at_ns)
+    }
+}
+
+impl Drop for KeyWriterFence {
+    fn drop(&mut self) {
+        let mut s = self.ack.lock();
+        let gone = s.writers.get_mut(&self.key).is_some_and(|n| {
+            *n = n.saturating_sub(1);
+            *n == 0
+        });
+        if gone {
+            s.writers.remove(&self.key);
+        }
+    }
+}
+
+/// E3b-2 HIGH fix (option (b)): the one gate every writer of an object key calls before it takes a commit time.
+///
+/// Why: an answered one-sync PUT A is published in the background under the head-age guard
+/// (`HeadOlderThan(T_A)`, [`publish_settled`]). A writer C of the same key that takes a later commit time T_C and
+/// commits first would make A's publication find a newer head: A superseded after its 200, never audited (SEAM-18
+/// INV-TEL-02) and its carried `AuditRef` Pending for ever. So, in order:
+/// 1. the key is marked under the state lock: from now on a PUT of it takes no early place (it takes the normal path
+///    and calls this gate itself), so the wait below never starves under a hot key (never "wait until the queue is
+///    empty" while new places keep arriving);
+/// 2. the writer waits until every place the key already holds has settled (its publication committed, superseded or
+///    given up), at most `min(READ_BARRIER, the request's remaining deadline)`;
+/// 3. only then does the writer take its commit time, through the returned fence ([`KeyWriterFence::issue`]); the
+///    mark lives until the fence is dropped, after the writer's commit ended.
+///
+/// Callers today: the normal-path PUT (`route_put::bench_permit`) and CompleteMultipartUpload (`ExecHost`'s Complete
+/// arm). Every future key writer that takes a commit time must call it too: a DELETE once S6.23 gives it one (its
+/// `Deleted{order_ts}` tombstone; DELETE takes none today, so it is out of this race), a CopyObject destination, a
+/// WP-D2-05 derived-output publication, and a restore promotion.
+///
+/// Scope: one storage node. One-sync runs on a single storage node only (more than one falls back to two-sync for the
+/// whole process, q76, [`single_node_fallback`]), so the marks, places and commit clock this gate orders are this
+/// process's. The start's crash replay runs before anything is served ([`replay_write_gate`]), so no writer races it.
+///
+/// `Ok(None)` with no `ack` (no early answers: nothing to order against).
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` (retryable 503, effect none: nothing was written) when the key's places did not settle
+/// within the bound; the mark is cleared then.
+pub(crate) fn fence_key_writer(
+    ack: Option<&Arc<BenchAck>>,
+    bucket: BucketId,
+    key: &[u8],
+    deadline: nv_stx_errors::Deadline,
+) -> Result<Option<KeyWriterFence>, NvStxError> {
+    let Some(ack) = ack else {
+        return Ok(None);
+    };
+    let bound = deadline
+        .remaining(Instant::now())
+        .map_or(Duration::ZERO, |left| left.min(READ_BARRIER));
+    let k: KeyRef = (bucket, key.to_vec());
+    {
+        let mut s = ack.lock();
+        let n = s.writers.entry(k.clone()).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+    // from here the Drop guard clears the mark on every exit, the timeout below included
+    let fence = KeyWriterFence {
+        ack: Arc::clone(ack),
+        key: k,
+    };
+    // SEAM-05 INV-IO-45: the writer's commit time is taken only after every answered PUT of the key settled
+    if ack.wait_until(bound, |s| !s.keys.contains_key(&fence.key)) {
+        return Ok(Some(fence));
+    }
+    tracing::warn!(
+        bound_ms = bound.as_millis(),
+        "OPTION (A): a key writer waited out the key's answered publications; refused as unavailable (retryable)"
+    );
+    Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build())
 }
 
 /// Residual (b) (option (A) promotion, XO HIGH): the exec server's gate in front of every Dispatch that writes. Exec
@@ -868,6 +1009,28 @@ pub(crate) fn publish_settled_with(
     budget: Duration,
     pause: impl Fn(u32) -> Duration,
 ) -> Result<(), NvStxError> {
+    settle_with(publisher, rt, job, budget, pause).map(|_| ())
+}
+
+/// How [`settle_with`] settled a job.
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// This job's own commit landed (or its marker says it did).
+    Committed,
+    /// A newer version of the key was current: nothing was written.
+    Superseded,
+}
+
+/// [`publish_settled_with`], answering whether the job committed or was superseded.
+#[cfg(feature = "bed-config-source")]
+fn settle_with(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    budget: Duration,
+    pause: impl Fn(u32) -> Duration,
+) -> Result<Settled, NvStxError> {
     use nv_stx_object_io::pipeline::engine::PutCondition;
     use nv_stx_object_io::pipeline::reconcile::MarkerState;
     // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
@@ -898,7 +1061,7 @@ pub(crate) fn publish_settled_with(
         match publisher.publish_on(rt, &req) {
             Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
                 settled(stalled, attempt);
-                return Ok(());
+                return Ok(Settled::Committed);
             }
             Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
             // a newer version of the key is current: this answer was superseded, and nothing was written
@@ -907,7 +1070,7 @@ pub(crate) fn publish_settled_with(
                     "OPTION (A): a late publication found a newer version current; superseded"
                 );
                 settled(stalled, attempt);
-                return Ok(());
+                return Ok(Settled::Superseded);
             }
             Err(e) => last = e,
         }
@@ -915,7 +1078,7 @@ pub(crate) fn publish_settled_with(
         match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
             Ok(MarkerState::Committed) => {
                 settled(stalled, attempt);
-                return Ok(());
+                return Ok(Settled::Committed);
             }
             Ok(MarkerState::Abandoned) => {
                 return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
@@ -967,11 +1130,42 @@ pub(crate) fn publish_answered(
     // SEAM-05 INV-IO-44: an answer carrying a T1 carried ref is never withdrawn (C1): the marker is only read, never CASed
     #[cfg(feature = "bed-config-source")]
     if ack.settles().is_some() {
-        return publish_settled(publisher, rt, job);
+        return match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
+            Settled::Committed => Ok(()),
+            Settled::Superseded => {
+                superseded_alarm(ack, job);
+                Ok(())
+            }
+        };
     }
     #[cfg(not(feature = "bed-config-source"))]
     let _ = ack;
     publish_job(publisher, rt, job)
+}
+
+/// E3b-2 HIGH safety net, live path only (never the crash replay, whose Superseded is its own decision): an answered
+/// PUT's publication found a newer version of its key current, so it was superseded after its 200 and its T1 event
+/// will never commit (its carried `AuditRef` stays Pending). Every key writer fences the key before it takes a commit
+/// time ([`fence_key_writer`]), so this is unreachable; reaching it is an integrity alarm: one ERROR with the code
+/// `IO_INTEGRITY_FAILURE` and a count ([`BenchAck::answered_publications_superseded`]). The job is terminal: it is not
+/// retried and nothing is withdrawn ([`settle_with`] already returned, and it never CASes the marker). The caller still
+/// gets `Ok`: the client has its answer, and an `Err` would be counted as the ceiling's named loss or, under option (A),
+/// stop the process.
+#[cfg(feature = "bed-config-source")]
+fn superseded_alarm(ack: &BenchAck, job: &Job) {
+    let n = ack
+        .answered_publications_superseded
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    tracing::error!(
+        code = %io::IO_INTEGRITY_FAILURE,
+        bucket = ?job.put.bucket,
+        generation = ?job.put.generation,
+        committed_at_ns = job.committed_at_ns,
+        answered_publications_superseded = n,
+        "OPTION (A) INTEGRITY ALARM: an answered PUT's publication was superseded after its answer; its audit event \
+         never commits (a key writer took a later commit time without the key fence)"
+    );
 }
 
 /// Publishes `job` once, on the calling thread: `Ok` only when this job's commit is the one that committed. An
@@ -1051,24 +1245,58 @@ impl core::fmt::Debug for BenchPut {
     }
 }
 
-/// A started background publication waiting for its [`Job`]. Dropped without one, its thread publishes nothing and
-/// releases its place.
+/// A started background publication waiting for its [`Job`], holding the PUT's place. Dropped without one, its thread
+/// publishes nothing and the place is released.
 #[derive(Debug)]
 pub(crate) struct Slot {
-    jobs: mpsc::SyncSender<Box<Job>>,
+    jobs: mpsc::SyncSender<(Box<Job>, Pending)>,
+    /// E3b-2 HIGH fix: the request holds its key's place until the job is handed to the thread, so a dead thread
+    /// never lets the place go before the inline fallback has published ([`Unsent`]).
+    place: Pending,
 }
 
 impl Slot {
-    /// Hands `job` to its thread.
+    /// Hands `job` and the place to its thread.
     ///
     /// # Errors
-    /// The job back when the thread is gone (it never is unless it panicked); the caller then publishes it itself.
-    pub(crate) fn send(self, job: Box<Job>) -> Result<(), Box<Job>> {
-        self.jobs.send(job).map_err(|mpsc::SendError(job)| job)
+    /// The job back, its place still held, when the thread is gone (it never is unless it panicked); the caller then
+    /// publishes it itself ([`Unsent::publish_inline`]).
+    pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
+        self.jobs
+            .send((job, self.place))
+            .map_err(|mpsc::SendError((job, place))| Unsent { job, place })
     }
 }
 
-/// Releases a ticket however its thread ends (a panic included), so no barrier waits on a dead publication.
+/// A job its thread could not take, with the PUT's place still held.
+#[derive(Debug)]
+pub(crate) struct Unsent {
+    job: Box<Job>,
+    place: Pending,
+}
+
+impl Unsent {
+    /// The inline fallback: publishes the job on the calling thread as its thread would have (its key's turn first,
+    /// then [`publish_answered`]), holding the place until the publication returned, so no key writer
+    /// ([`fence_key_writer`]) takes a commit time meanwhile.
+    ///
+    /// # Errors
+    /// [`publish_answered`]'s.
+    pub(crate) fn publish_inline(
+        self,
+        publisher: &dyn BgPublish,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<(), NvStxError> {
+        self.place.ack.wait_turn(&self.place.ticket);
+        let out = publish_answered(publisher, rt, &self.job, &self.place.ack);
+        // the place is released only now (Pending's Drop)
+        drop(self.place);
+        out
+    }
+}
+
+/// Releases a ticket however its holder ends (a panic included), so no barrier waits on a dead publication.
+#[derive(Debug)]
 struct Pending {
     ack: Arc<BenchAck>,
     ticket: Ticket,
@@ -1081,33 +1309,36 @@ impl Drop for Pending {
 }
 
 impl BenchPut {
-    /// Takes `(bucket, key)`'s next place (answer order) and starts the publication's thread, which holds `lease` live
-    /// before this returns, so CP-017 never takes the records as orphans between the request's return and the commit.
-    /// `None` (nothing started, nothing counted): [`MAX_PENDING`] reached or no thread; the PUT takes the normal path.
+    /// Takes `(bucket, key)`'s next place (answer order) with the PUT's commit time, issued from `order_ts` (its permit
+    /// view's TSO, read before this call) under the same lock ([`BenchAck::admit_ordered`]), and starts the
+    /// publication's thread, which holds `lease` live before this returns, so CP-017 never takes the records as orphans
+    /// between the request's return and the commit. `None` (nothing started, nothing counted): no early place
+    /// ([`BenchAck::admit`]'s reasons) or no thread; the PUT takes the normal path.
     pub(crate) fn start(
         &self,
         bucket: BucketId,
         key: &[u8],
         lease: StagingLeaseId,
-    ) -> Option<Slot> {
-        let ticket = self.ack.admit(bucket, key)?;
-        let pending = Pending {
+        order_ts: u64,
+    ) -> Option<(Slot, i64)> {
+        let (ticket, committed_at_ns) = self.ack.admit_ordered(bucket, key, order_ts)?;
+        let place = Pending {
             ack: Arc::clone(&self.ack),
             ticket,
         };
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
-        let (jobs, rx) = mpsc::sync_channel::<Box<Job>>(1);
+        let (jobs, rx) = mpsc::sync_channel::<(Box<Job>, Pending)>(1);
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
         let spawned = std::thread::Builder::new()
             .name("bench-publish".into())
             .spawn(move || {
-                let pending = pending;
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
                 let _hold = live.as_ref().map(|r| r.live().hold(lease));
                 let _ = held_tx.send(());
-                let Ok(job) = rx.recv() else {
+                // the place arrives with the job; a slot dropped without one released it already
+                let Ok((job, pending)) = rx.recv() else {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
@@ -1163,11 +1394,12 @@ impl BenchPut {
                 }
             });
         match spawned {
-            // the thread holds the lease (or ended, its place released)
+            // the thread holds the lease (or ended); the request holds the place until it hands the job over
             Ok(_) => {
                 let _ = held_rx.recv();
-                Some(Slot { jobs })
+                Some((Slot { jobs, place }, committed_at_ns))
             }
+            // the place is released here (its commit time is never used)
             Err(_) => {
                 tracing::warn!(
                     "BENCH CEILING: no background publication thread; the PUT takes the normal path"

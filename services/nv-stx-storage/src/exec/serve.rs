@@ -2813,6 +2813,11 @@ impl SessionExec {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // E3b-2 HIGH fix: a DELETE takes no commit time today (`now_ns` is advisory), so an answered one-sync PUT's
+        // head-age guard never compares against it and it needs no key writer fence: a DELETE that commits first leaves
+        // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
+        // Once S6.23's `Deleted{order_ts}` tombstone gives it a commit time, it calls `bench_ack::fence_key_writer`
+        // before taking it, as the normal-path PUT and the Complete do.
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -3082,9 +3087,26 @@ impl SessionExec {
         let ordered = self.host.bench.as_ref().is_some_and(|b| b.object_meta());
         #[cfg(not(feature = "bed-config-source"))]
         let ordered = false;
-        let Some(committed_at_ns) =
-            super::route_put::commit_time(&self.host.reads, &self.host.rt, a.ctx.scope(), ordered)
-        else {
+        // E3b-2 HIGH fix: a Complete is a key writer. Its dispatch's read barrier ran long before this point (the part
+        // list was read since), so an answered PUT of the key may have arrived meanwhile: the key is fenced here, just
+        // before the commit time, and the fence is held until this function returns (the commit ended). SEAM-05
+        // INV-IO-45: no answered PUT of the key is superseded by this Complete before its publication
+        let fence = match super::bench_ack::fence_key_writer(
+            self.host.bench.as_ref(),
+            bucket,
+            key.as_bytes(),
+            a.ctx.deadline(),
+        ) {
+            Ok(fence) => fence,
+            Err(e) => return code(RpcStatus::AuthorityUnavailable, e.code()),
+        };
+        let Some(committed_at_ns) = super::route_put::commit_time_under(
+            &self.host.reads,
+            &self.host.rt,
+            a.ctx.scope(),
+            ordered,
+            fence.as_ref(),
+        ) else {
             return code(
                 RpcStatus::AuthorityUnavailable,
                 nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
