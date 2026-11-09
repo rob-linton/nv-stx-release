@@ -302,6 +302,15 @@ message AuditDetails {
     ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
     ConAdminRoleChanged con_admin_role_changed = 720910;              // 0x000B000E, SEAM-23
     ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
+    ConEnrollmentRequested con_enrollment_requested = 720919;         // 0x000B0017, SEAM-23
+    ConEnrollmentApproved con_enrollment_approved = 720920;           // 0x000B0018, SEAM-23
+    ConEnrollmentDenied con_enrollment_denied = 720921;               // 0x000B0019, SEAM-23
+    ConEnrollmentRedeemed con_enrollment_redeemed = 720922;           // 0x000B001A, SEAM-23
+    ConDeviceUpdated con_device_updated = 720923;                     // 0x000B001B, SEAM-23
+    ConJobCreated con_job_created = 720924;                           // 0x000B001C, SEAM-23
+    ConDevSessionCreated con_dev_session_created = 720925;            // 0x000B001D, SEAM-23
+    ConDevSessionOperation con_dev_session_operation = 720926;        // 0x000B001E, SEAM-23
+    ConStoreRecovered con_store_recovered = 720927;                   // 0x000B001F, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -470,6 +479,74 @@ message ConAdminRoleChanged {
   optional uint32 from_role = 3;                // 1-255, the stored role code before; absent on a create
   optional uint32 to_role = 4;                  // 1-2, the role set, never from_role; absent only on a remove (none
                                                 // yet), so never both absent
+}
+
+// The console's remaining C1 writes (SEAM-23; nv-stx3's shapes, 9 November 2026). IDs, codes and counts only: never a
+// user_code, a device_code, a secret, a payload or a path.
+
+// con.enrollment.requested: a card's device-authorization create the pre-authentication budget admitted (§3.4.2).
+message ConEnrollmentRequested {
+  bytes authorization_id = 1;                   // 16 B, the DeviceAuthorizationId (dz)
+  bytes node_id = 2;                            // 16 B, the card
+  bytes key_fingerprint = 3;                    // 32 B, the card's v1 NodeFingerprint (MK)
+}
+
+// con.enrollment.approved: an administrator approved a pending authorization (§3.4.3).
+message ConEnrollmentApproved {
+  bytes authorization_id = 1;                   // 16 B (dz)
+  bytes node_id = 2;                            // 16 B
+  bytes action_groups = 3;                      // 0-8 B, the delegated groups, one byte per SEAM-23 §3.5.3 code (1-8),
+                                                // strictly ascending
+}
+
+// con.enrollment.denied: an administrator denied a pending authorization (§3.4.3).
+message ConEnrollmentDenied {
+  bytes authorization_id = 1;                   // 16 B (dz)
+  bytes node_id = 2;                            // 16 B
+}
+
+// con.enrollment.redeemed: the card redeemed its approved authorization and the console registered it (§3.4.4).
+message ConEnrollmentRedeemed {
+  bytes authorization_id = 1;                   // 16 B (dz)
+  bytes node_id = 2;                            // 16 B
+  bytes binding_id = 3;                         // 0 or 16 B, the ConsoleBindingId the console knows; empty until the
+                                                // card's HELLO names it
+}
+
+// con.device.updated: an administrator changed a registered card (§11 S/registered-devices PATCH).
+message ConDeviceUpdated {
+  bytes node_id = 1;                            // 16 B
+  bytes changed_fields = 2;                     // 1-3 B, strictly ascending: 1 labels, 2 groups, 3 delegated_actions
+}
+
+// con.job.created: an administrator created a deployment job (§3.18).
+message ConJobCreated {
+  bytes job_id = 1;                             // 16 B, the DeploymentJobId (dj)
+  uint32 job_kind = 2;                          // 1 stage (the job's action; later actions append codes)
+  uint32 device_count = 3;                      // >= 1, the job's target cards
+}
+
+// con.dev_session.created: a PDK development session was created (§3.20.1).
+message ConDevSessionCreated {
+  bytes session_id = 1;                         // 16 B, the DevSessionId (ds)
+  bytes node_ids = 2;                           // 16 B per pinned card, 1-16 cards, in the session's order
+}
+
+// con.dev_session.operation: a development session's other writes, one audit code per route (§3.19, §3.20).
+message ConDevSessionOperation {
+  bytes session_id = 1;                         // 16 B (ds)
+  uint32 op = 2;                                // 1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle,
+                                                // 7 core_bootstrap
+  optional uint64 seq = 3;                      // >= 1 when present, the record's seq in the session
+  bytes digest = 4;                             // 0 or 32 B, the SHA-256 artifact digest the record names
+}
+
+// con.store.recovered: the console store replayed after a reboot under an earlier boot's poison marker and wrote this
+// record first, in its own batch, before removing the marker (system-originated).
+message ConStoreRecovered {
+  bytes poisoned_boot_id = 1;                   // 16 B, the marker's boot_id
+  bytes current_boot_id = 2;                    // 16 B, the running boot's boot_id, never poisoned_boot_id
+  uint64 chain_index = 3;                       // the last C1 index replayed; 0 when none
 }
 
 // --- SEAM-18 members ---

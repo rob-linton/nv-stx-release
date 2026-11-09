@@ -576,6 +576,43 @@ def validate_member(name, m):
         need(f is None or 1 <= f <= 255, "details.from_role")
         need((t is None or t in (1, 2)) and (f is not None or t is not None) and (t is None or t != f),
              "details.to_role")
+    elif name in ("con_enrollment_requested", "con_enrollment_approved", "con_enrollment_denied",
+                  "con_enrollment_redeemed"):
+        need(id16(m.get("authorization_id", b"")), "details.authorization_id")
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        if name == "con_enrollment_requested":
+            need(len(m.get("key_fingerprint", b"")) == 32, "details.key_fingerprint")
+        elif name == "con_enrollment_approved":
+            g = m.get("action_groups", b"")
+            need(len(g) <= 8 and all(1 <= c <= 8 for c in g) and all(a < b for a, b in zip(g, g[1:])),
+                 "details.action_groups")
+        elif name == "con_enrollment_redeemed":
+            b = m.get("binding_id", b"")
+            need(len(b) == 0 or id16(b), "details.binding_id")
+    elif name == "con_device_updated":
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        c = m.get("changed_fields", b"")
+        need(len(c) >= 1 and all(1 <= x <= 3 for x in c) and all(a < b for a, b in zip(c, c[1:])),
+             "details.changed_fields")
+    elif name == "con_job_created":
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(m.get("job_kind", 0) == 1, "details.job_kind")
+        need(m.get("device_count", 0) >= 1, "details.device_count")
+    elif name == "con_dev_session_created":
+        need(id16(m.get("session_id", b"")), "details.session_id")
+        n = m.get("node_ids", b"")
+        need(1 <= len(n) <= 256 and len(n) % 16 == 0 and all(id16(n[i:i + 16]) for i in range(0, len(n), 16)),
+             "details.node_ids")
+    elif name == "con_dev_session_operation":
+        need(id16(m.get("session_id", b"")), "details.session_id")
+        need(m.get("op", 0) in range(1, 8), "details.op")
+        s = m.get("seq")
+        need(s is None or s >= 1, "details.seq")
+        need(opt_len(m.get("digest", b""), 32), "details.digest")
+    elif name == "con_store_recovered":
+        p, c = m.get("poisoned_boot_id", b""), m.get("current_boot_id", b"")
+        need(id16(p), "details.poisoned_boot_id")
+        need(id16(c) and c != p, "details.current_boot_id")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -731,6 +768,21 @@ DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
 # administrator as the target and the role codes before (absent on a create) and after
 K_ADMIN_ROLE_CHANGED, ADMINISTRATORS_ROLE_CHANGE = 0x000B000E, 25
 ROLE_TARGET = bytes.fromhex("70720000000000000000000000000016")
+# The console's remaining C1 writes (nv-stx3's rulings, 9 November 2026): SEAM-17 audit codes 40-54
+K_ENROLLMENT_REQUESTED, K_ENROLLMENT_APPROVED = 0x000B0017, 0x000B0018
+K_ENROLLMENT_DENIED, K_ENROLLMENT_REDEEMED = 0x000B0019, 0x000B001A
+K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
+K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
+DEVICE_AUTHORIZATIONS_CREATE, DEVICE_AUTHORIZATIONS_APPROVE = 40, 41
+DEVICE_AUTHORIZATIONS_DENY, DEVICE_AUTHORIZATIONS_REDEEM = 42, 43
+REGISTERED_DEVICES_UPDATE, DEPLOYMENT_JOBS_CREATE, DEV_SESSIONS_CREATE = 44, 45, 46
+DEV_SESSIONS_STOP, DEV_SESSIONS_BUILDS_CREATE, DEV_SESSIONS_CORE_BOOTSTRAPS_CREATE = 47, 49, 53
+CONSOLE_STORE_RECOVER = 54
+AUTHORIZATION = bytes.fromhex("647a0000000000000000000000000017")
+DEPLOYMENT_JOB = bytes.fromhex("646a0000000000000000000000000018")
+FINGERPRINT = bytes(range(32))
+BOOT_POISONED = bytes.fromhex("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+BOOT_CURRENT = bytes.fromhex("00112233445566778899aabbccddeeff")
 SYSTEM_SCOPE = {"kind": 1}
 CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
 C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
@@ -1113,6 +1165,54 @@ def goldens():
                           "resource_id": ROLE_TARGET},
                   details={"con_admin_role_changed": {"actor": PRINCIPAL, "target": ROLE_TARGET, **roles}})
         g[name] = ev
+    # ... and its remaining store writes (nv-stx3's rulings, 9 November 2026): the enrollment ceremony (the card's
+    # create and redeem anonymous, approve and deny by the administrator), a device PATCH, a deployment job, a
+    # development session's create and operations, and the store's own recovery (actor system)
+    device = {"scope": dict(NODE_SCOPE), "resource_kind": "registered_device"}
+    ids = {"authorization_id": AUTHORIZATION, "node_id": NODE}
+    for n, kind, name, action, actor, details in (
+            (63, K_ENROLLMENT_REQUESTED, "kind-con-enrollment-requested", DEVICE_AUTHORIZATIONS_CREATE,
+             {"anonymous": {}}, {"con_enrollment_requested": {**ids, "key_fingerprint": FINGERPRINT}}),
+            (64, K_ENROLLMENT_APPROVED, "kind-con-enrollment-approved", DEVICE_AUTHORIZATIONS_APPROVE, admin,
+             {"con_enrollment_approved": {**ids, "action_groups": bytes([1, 5])}}),
+            (65, K_ENROLLMENT_DENIED, "kind-con-enrollment-denied", DEVICE_AUTHORIZATIONS_DENY, admin,
+             {"con_enrollment_denied": dict(ids)}),
+            (66, K_ENROLLMENT_REDEEMED, "kind-con-enrollment-redeemed", DEVICE_AUTHORIZATIONS_REDEEM,
+             {"anonymous": {}}, {"con_enrollment_redeemed": dict(ids)}),
+            (67, K_DEVICE_UPDATED, "kind-con-device-updated", REGISTERED_DEVICES_UPDATE, admin,
+             {"con_device_updated": {"node_id": NODE, "changed_fields": bytes([1, 3])}})):
+        ev = base(n, kind)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(actor), action=action,
+                  request_id=REQ, claim_class=3, target=dict(device), details=details)
+        g[name] = ev
+    ev = base(68, K_JOB_CREATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DEPLOYMENT_JOBS_CREATE,
+              request_id=REQ, claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "deployment_job", "resource_id": DEPLOYMENT_JOB},
+              details={"con_job_created": {"job_id": DEPLOYMENT_JOB, "job_kind": 1, "device_count": 1}})
+    g["kind-con-job-created"] = ev
+    ev = base(69, K_DEV_SESSION_CREATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DEV_SESSIONS_CREATE,
+              request_id=REQ, claim_class=3, target=dict(dev_session),
+              details={"con_dev_session_created": {"session_id": DEV_SESSION, "node_ids": NODE + CON_BINDING}})
+    g["kind-con-dev-session-created"] = ev
+    for n, name, action, op in ((70, "kind-con-dev-session-operation-stop", DEV_SESSIONS_STOP, {"op": 1}),
+                                (71, "kind-con-dev-session-operation-build", DEV_SESSIONS_BUILDS_CREATE,
+                                 {"op": 3, "seq": 2}),
+                                (72, "kind-con-dev-session-operation-core-bootstrap",
+                                 DEV_SESSIONS_CORE_BOOTSTRAPS_CREATE, {"op": 7, "seq": 1, "digest": FINGERPRINT})):
+        ev = base(n, K_DEV_SESSION_OPERATION)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=action,
+                  request_id=REQ, claim_class=3, target=dict(dev_session),
+                  details={"con_dev_session_operation": {"session_id": DEV_SESSION, **op}})
+        g[name] = ev
+    ev = base(73, K_STORE_RECOVERED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=CONSOLE_STORE_RECOVER, request_id=b"", claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE)},
+              details={"con_store_recovered": {"poisoned_boot_id": BOOT_POISONED, "current_boot_id": BOOT_CURRENT,
+                                                "chain_index": 7}})
+    g["kind-con-store-recovered"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1260,6 +1360,36 @@ def refusals(g):
     for f in ("actor", "target"):
         mutate(f"refuse-admin-role-{f}-short", "kind-con-admin-role-changed", f"Invalid(details.{f})",
                lambda e, f=f: e["details"]["con_admin_role_changed"].update({f: b"\x01" * 15}))
+    # the remaining console C1 kinds (nv-stx3's rulings, 9 November 2026)
+    for n, pair, member, field, value in (
+            ("requested-dz-short", "kind-con-enrollment-requested", "con_enrollment_requested", "authorization_id",
+             b"\x01" * 15),
+            ("requested-fingerprint-short", "kind-con-enrollment-requested", "con_enrollment_requested",
+             "key_fingerprint", b"\x01" * 31),
+            ("approved-groups-unordered", "kind-con-enrollment-approved", "con_enrollment_approved",
+             "action_groups", bytes([5, 1])),
+            ("approved-groups-nine", "kind-con-enrollment-approved", "con_enrollment_approved", "action_groups",
+             bytes([9])),
+            ("denied-node-zero", "kind-con-enrollment-denied", "con_enrollment_denied", "node_id", bytes(16)),
+            ("redeemed-binding-short", "kind-con-enrollment-redeemed", "con_enrollment_redeemed", "binding_id",
+             b"\x01" * 8),
+            ("device-fields-none", "kind-con-device-updated", "con_device_updated", "changed_fields", b""),
+            ("device-fields-four", "kind-con-device-updated", "con_device_updated", "changed_fields", bytes([4])),
+            ("job-kind-zero", "kind-con-job-created", "con_job_created", "job_kind", 0),
+            ("job-devices-zero", "kind-con-job-created", "con_job_created", "device_count", 0),
+            ("dev-created-cards-none", "kind-con-dev-session-created", "con_dev_session_created", "node_ids", b""),
+            ("dev-created-cards-ragged", "kind-con-dev-session-created", "con_dev_session_created", "node_ids",
+             NODE + b"\x01"),
+            ("dev-op-zero", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 0),
+            ("dev-op-eight", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 8),
+            ("dev-op-seq-zero", "kind-con-dev-session-operation-build", "con_dev_session_operation", "seq", 0),
+            ("dev-op-digest-short", "kind-con-dev-session-operation-core-bootstrap", "con_dev_session_operation",
+             "digest", b"\x01" * 31),
+            ("store-boot-same", "kind-con-store-recovered", "con_store_recovered", "current_boot_id", BOOT_POISONED),
+            ("store-boot-short", "kind-con-store-recovered", "con_store_recovered", "poisoned_boot_id",
+             b"\x01" * 15)):
+        mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
+               lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
