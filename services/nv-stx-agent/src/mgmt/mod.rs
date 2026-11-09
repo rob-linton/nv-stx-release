@@ -19,6 +19,8 @@ pub(crate) mod events;
 pub(crate) mod identity;
 pub(crate) mod listener;
 pub(crate) mod local;
+// GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
+pub(crate) mod inventory;
 // GET /v1/system/logs: the agent's own nvstx.log.v1 file (SEAM-17 owner rulings G1-R3..R5)
 pub(crate) mod log_read;
 pub(crate) mod operations;

@@ -14,6 +14,12 @@
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
 //! - `node reservations show [--node <node_id>]` (G1-R2): the staging budget the agent enforces and what upload sessions
 //!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
+//! - `node inventory show [--node <node_id>]` (G2-R1): the node's inventory report,
+//!   `GET /v1/system/nodes/{node_id}/inventory`, the ID taken from readiness when absent;
+//! - `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles`; the bundle goes
+//!   to stdout, or with `--output-file` into a new file of mode 0600 (an existing path is refused before anything is
+//!   sent, and the file is written only after a 2xx). `--output` already names the table|json rendering, so the
+//!   file takes its own flag;
 //! - `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]` (G1-R4): the agent's own
 //!   log records, `GET /v1/system/logs`; the table is TIME SEV SVC MESSAGE, `--output json` the body; the next cursor
 //!   and a non-zero `skipped` go to stderr;
@@ -135,7 +141,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node topology show [--node <node_id>]\n          \
      node resource-policy get [--node <node_id>]\n          \
      node reservations show [--node <node_id>]\n          \
+     node inventory show [--node <node_id>]\n          \
      system health show\n          \
+     system support-bundle create [--output-file <path>]   (stdout, or a new 0600 file; an existing path is refused)\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]\n          \
      events watch [--last-event-id <n>] [--max-seconds <s>]   (one line per event; 1..=300 s, default 300)\n          \
@@ -200,7 +208,13 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("node reservations show", "discovery.readiness.get"),
     ("node reservations show", "system.nodes.reservations.get"),
+    ("node inventory show", "discovery.readiness.get"),
+    ("node inventory show", "system.nodes.inventory.get"),
     ("system health show", "discovery.system_health.get"),
+    (
+        "system support-bundle create",
+        "system.support_bundles.create",
+    ),
     ("system audit list", "system.audit.list"),
     ("system logs list", "system.logs.list"),
     ("events watch", "events.subscribe"),
@@ -236,8 +250,8 @@ pub(crate) const EXIT_INTERNAL: u8 = 1;
 const EXIT_TRANSPORT: u8 = 13;
 /// Connect, read and write deadline.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-/// The response byte cap.
-const MAX_RESPONSE: usize = 1 << 20;
+/// The response byte cap: a 1 MiB body (the support bundle's bound, G2-R5) plus its head.
+const MAX_RESPONSE: usize = (1 << 20) + (16 << 10);
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 
@@ -288,6 +302,15 @@ pub(crate) enum Command {
     /// `node reservations show [--node <node_id>]` (G1-R2): `GET /v1/system/nodes/{node_id}/reservations`; `None` reads
     /// the ID from readiness. The table is key/value rows NODE, BUDGET, RESERVED and SESSIONS.
     NodeReservations(Option<String>),
+    /// `node inventory show [--node <node_id>]` (G2-R1): `GET /v1/system/nodes/{node_id}/inventory`; `None` reads the
+    /// ID from readiness. The table is [`inventory_table`]'s key/value rows.
+    NodeInventory(Option<String>),
+    /// `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles` with an empty
+    /// body; the bundle to stdout, or into the new 0600 file `output_file`.
+    SupportBundleCreate {
+        /// The file to create; `None` prints the bundle.
+        output_file: Option<PathBuf>,
+    },
     /// `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]` (G1-R4): `GET /v1/system/logs`
     /// with the query words given. The table is TIME SEV SVC MESSAGE; the next cursor goes to stderr.
     SystemLogsList {
@@ -364,6 +387,7 @@ impl Command {
             Command::NodeTopology(None) => Some(Command::NodeTopology(Some(id))),
             Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
             Command::NodeReservations(None) => Some(Command::NodeReservations(Some(id))),
+            Command::NodeInventory(None) => Some(Command::NodeInventory(Some(id))),
             _ => None,
         }
     }
@@ -613,6 +637,62 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `node inventory show` table (owner ruling G2-R2, view v1): key/value rows NODE, SCHEMA, REPORT-SEQ, AGENT-BUILD,
+/// OS, KERNEL, BSP, CPU, MACHINE, MEMORY (the exact byte integer), DPU (`<part number> <class> <mode> <firmware>`, `-`
+/// on a generic host), HOST-CLASS (`-` on a card), NICS (`name:kind`, comma-joined) and DIGEST; an empty value is `-`
+/// and a control character is shown as `?`, so a value cannot add a row. Members the view does not know are ignored;
+/// `None` when the body is not the view, and the raw body is printed instead.
+pub(crate) fn inventory_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::inventory::NodeInventoryView = serde_json::from_slice(body).ok()?;
+    let dpu = v.dpu.map_or_else(
+        || "-".to_owned(),
+        |d| {
+            format!(
+                "{} {} {} {}",
+                d.part_number, d.dpu_class, d.execution_mode, d.firmware
+            )
+        },
+    );
+    let nics: Vec<String> = v
+        .nics
+        .iter()
+        .map(|n| format!("{}:{}", n.name, n.kind))
+        .collect();
+    let rows = [
+        ("NODE", v.node_id),
+        ("SCHEMA", v.schema),
+        ("REPORT-SEQ", v.report_seq),
+        ("AGENT-BUILD", v.agent_build),
+        ("OS", v.host.os),
+        ("KERNEL", v.host.kernel),
+        ("BSP", v.host.bsp_release),
+        ("CPU", v.host.cpu),
+        ("MACHINE", v.host.machine),
+        ("MEMORY", v.host.memory_bytes),
+        ("DPU", dpu),
+        (
+            "HOST-CLASS",
+            v.host_class.map(|c| c.value).unwrap_or_default(),
+        ),
+        ("NICS", nics.join(",")),
+        ("DIGEST", v.content_digest),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        let val: String = if val.is_empty() {
+            "-".to_owned()
+        } else {
+            val.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        };
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `node reservations show` table (G1-R2, view v1): key/value rows NODE, BUDGET (the staging budget the agent
 /// enforces), RESERVED (what open upload sessions hold of it) and SESSIONS, the byte counts as the exact integers the
 /// body carries. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
@@ -807,6 +887,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
         Command::NodeReservations(Some(id)) => Some(reservations_path(id)),
+        Command::NodeInventory(Some(id)) => Some(nv_stx_mgmt_api::inventory::inventory_path(id)),
         Command::SystemAuditList { page_size, cursor } => Some(with_query(
             AUDIT_PATH,
             &[
@@ -838,6 +919,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
+        | Command::NodeInventory(None)
+        | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
@@ -1045,6 +1128,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
     let mut wait_flag = None;
     let mut content_type = None;
+    // G2-R4: `system support-bundle create`'s file
+    let mut output_file = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -1095,6 +1180,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 continue;
             }
             "--content-type" => &mut content_type,
+            "--output-file" => &mut output_file,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1167,7 +1253,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "reservations", "show"], None) => {
             Command::NodeReservations(node_flag.map(node_id).transpose()?)
         }
+        (["node", "inventory", "show"], None) => {
+            Command::NodeInventory(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
+        (["system", "support-bundle", "create"], None) => Command::SupportBundleCreate {
+            output_file: output_file.map(PathBuf::from),
+        },
         (["system", "audit", "list"], None) => Command::SystemAuditList {
             page_size: page_size.map(page_size_word).transpose()?,
             cursor: cursor.map(cursor_word).transpose()?,
@@ -1269,8 +1361,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `node reservations show [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
+                 `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
+                 `system health show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `config show`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
@@ -1322,13 +1414,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::NodeTopology(_)
                 | Command::NodeResourcePolicy(_)
                 | Command::NodeReservations(_)
+                | Command::NodeInventory(_)
         )
     {
         return Err(
             "--node belongs to `node ownership list`, `node topology show`, \
-                    `node resource-policy get` and `node reservations show` only"
+                    `node resource-policy get`, `node reservations show` and `node inventory show` only"
                 .to_owned(),
         );
+    }
+    if output_file.is_some() && !matches!(command, Command::SupportBundleCreate { .. }) {
+        return Err("--output-file belongs to `system support-bundle create` only".to_owned());
     }
     if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) {
         return Err("--wait belongs to `operations show <op_id>` only".to_owned());
@@ -2063,7 +2159,8 @@ pub(crate) fn run_paced(
         | Command::NodeOwnership(None)
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
-        | Command::NodeReservations(None) => {
+        | Command::NodeReservations(None)
+        | Command::NodeInventory(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -2126,6 +2223,21 @@ pub(crate) fn run_paced(
             };
             (client.search_head(payload.len()), false)
         }
+        // G2-R4: an empty body and no Idempotency-Key (the bundle changes no state); an existing output path is
+        // refused before anything is sent
+        Command::SupportBundleCreate { output_file } => {
+            if let Some(p) = output_file
+                && std::fs::symlink_metadata(p).is_ok()
+            {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} exists: the bundle is written only to a new file",
+                    p.display()
+                );
+                return EXIT_USAGE;
+            }
+            (client.support_bundle_head(), false)
+        }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {
@@ -2176,6 +2288,7 @@ pub(crate) fn run_paced(
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::NodeReservations(_) => reservations_table(&body),
+                    Command::NodeInventory(_) => inventory_table(&body),
                     Command::SystemLogsList { .. } => logs_table(&body),
                     Command::ConfigShow => config_table(&body),
                     Command::MeShow => me_table(&body),
@@ -2214,6 +2327,20 @@ pub(crate) fn run_paced(
                     let _ = writeln!(err, "next cursor: {c}");
                 }
             }
+            // G2-R4: a 2xx bundle with --output-file goes into a new 0600 file, never over an existing one
+            if let Command::SupportBundleCreate {
+                output_file: Some(p),
+            } = &command
+                && (200..300).contains(&status)
+            {
+                return match write_new_private(p, &body) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        let _ = writeln!(err, "nv-stxctl: cannot write {}: {e}", p.display());
+                        EXIT_INTERNAL
+                    }
+                };
+            }
             match table {
                 Some(t) => {
                     let _ = out.write_all(t.as_bytes());
@@ -2239,6 +2366,22 @@ pub(crate) fn run_paced(
             transport_exit(&f, mutation)
         }
     }
+}
+
+/// Writes `bytes` to the new file `path`, mode 0600 from its creation (`O_CREAT | O_EXCL`, so an existing path,
+/// a symlink included, is refused and never followed or truncated), then syncs it. A failed write removes the file.
+pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// The stderr line a failed `trust update` ends with (WP-D1-14): per SEAM-20 §3.26, how to reconcile, by replaying the

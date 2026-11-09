@@ -275,6 +275,19 @@ impl UploadClient<'_> {
             ],
         )
     }
+
+    /// The head of `POST /v1/system/support-bundles` (owner ruling G2-R4) with an empty body: no Idempotency-Key, since
+    /// the bundle changes no state.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn support_bundle_head(&self) -> Result<String, RequestError> {
+        self.head(
+            "POST",
+            crate::support_bundle::SUPPORT_BUNDLES_PATH,
+            &[("Content-Length", "0")],
+        )
+    }
 }
 
 /// `UPLOADS_PATH/{upload_id}`, for the canonical SEAM-02 text of a `PackageUploadId` only (nothing else reaches a

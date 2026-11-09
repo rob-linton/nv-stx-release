@@ -27,6 +27,8 @@ use crate::mgmt::local;
 
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
 mod g1;
+/// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
+mod g2;
 
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
@@ -916,11 +918,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 36 = S1.6 task 5 group 1's reservations, logs and events (33 + 3) beside WP-D1-03 T6a's core-upgrade plan, view
+    // 38 = S1.6 task 5 group 2's inventory and support bundle (36 + 2) beside group 1's reservations, logs and events
+    // (33 + 3), WP-D1-03 T6a's core-upgrade plan, view
     // and start (30 + 3), S4.2 c's POST /v1/search (30), S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit
     // (28), S6l's resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT
     // /v1/system/trust (24)
-    assert_eq!(ops.len(), 36, "the routes this host serves: {ops:?}");
+    assert_eq!(ops.len(), 38, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last

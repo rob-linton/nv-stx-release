@@ -13,15 +13,16 @@ use crate::mgmt::session_audit::SessionEvent;
 
 /// The hosts and sessions of one gated route: `first` holds the claim's restricted session; `h` is the same journal
 /// after a restart that folded a `node.read-only` account, with the administrator's and the reader's full sessions.
-struct Gated {
-    first: Arc<ClaimHost>,
-    restricted: String,
-    h: Arc<ClaimHost>,
-    admin: String,
-    reader: String,
+/// Shared with group 2 (`g2.rs`).
+pub(super) struct Gated {
+    pub(super) first: Arc<ClaimHost>,
+    pub(super) restricted: String,
+    pub(super) h: Arc<ClaimHost>,
+    pub(super) admin: String,
+    pub(super) reader: String,
 }
 
-fn gated(j: &Arc<Mutex<dyn Journal>>, open: &dyn Fn() -> Arc<ClaimHost>) -> Gated {
+pub(super) fn gated(j: &Arc<Mutex<dyn Journal>>, open: &dyn Fn() -> Arc<ClaimHost>) -> Gated {
     let first = open();
     let restricted = claim(&first, "admin");
     seed_account(j, "reader", &["node.read-only"], 0x61);
@@ -37,7 +38,7 @@ fn gated(j: &Arc<Mutex<dyn Journal>>, open: &dyn Fn() -> Arc<ClaimHost>) -> Gate
     }
 }
 
-fn ctl(target: &str, t: Option<&str>) -> Vec<u8> {
+pub(super) fn ctl(target: &str, t: Option<&str>) -> Vec<u8> {
     get_request(target, "node:7443", t, "nv-stxctl/test")
         .unwrap()
         .into_bytes()
@@ -45,7 +46,7 @@ fn ctl(target: &str, t: Option<&str>) -> Vec<u8> {
 
 /// The three DENY halves every route of the group shares: no session 401, the restricted claim session and a
 /// `node.read-only` session 403 `AUZ_DENIED`, none with a body word `leak` of the route's view.
-fn assert_denied(g: &Gated, target: &str, leak: &str) {
+pub(super) fn assert_denied(g: &Gated, target: &str, leak: &str) {
     let (status, _, body) = ask(&g.h, &ctl(target, None));
     assert_eq!(
         (status, detail(&body)),
@@ -246,7 +247,7 @@ fn logs_get(h: &Arc<ClaimHost>, query: &str, t: &str) -> (u16, String, String) {
 }
 
 /// The records of the files `dir` holds, oldest first, as stored (lines the encoder wrote, without their newline).
-fn stored_records(dir: &Path) -> Vec<String> {
+pub(super) fn stored_records(dir: &Path) -> Vec<String> {
     use crate::log_sink::LOG_FILE;
     let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
     let text = read(dir.join(format!("{LOG_FILE}.1"))) + &read(dir.join(LOG_FILE));

@@ -25,6 +25,9 @@ pub mod events;
 pub mod footprint;
 pub mod generated;
 pub mod health;
+/// The node's inventory view (SEAM-17 §3.12; SEAM-11 §3.5 `NodeInventoryReport`):
+/// `GET /v1/system/nodes/{node_id}/inventory`.
+pub mod inventory;
 /// The node agent's own `nvstx.log.v1` log (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4): `GET /v1/system/logs`.
 pub mod logs;
 pub mod meta;
@@ -48,6 +51,8 @@ pub mod resource_policy;
 pub mod route;
 /// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
 pub mod search;
+/// The node-local support bundle (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21): `POST /v1/system/support-bundles`.
+pub mod support_bundle;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.
 pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.

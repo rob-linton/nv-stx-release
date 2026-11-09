@@ -796,6 +796,20 @@ fn cli_calls_resolve_to_their_operations() {
             "node reservations show",
             get(Command::NodeReservations(Some(ND.to_owned()))),
         ),
+        // G2-R1: node inventory show without --node reads readiness first, then the item
+        (
+            "node inventory show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node inventory show",
+            get(Command::NodeInventory(Some(ND.to_owned()))),
+        ),
+        // G2-R4: the bundle's POST, the head run_with sends
+        (
+            "system support-bundle create",
+            client.support_bundle_head().unwrap(),
+        ),
         (
             "system logs list",
             get(Command::SystemLogsList {
@@ -3625,5 +3639,209 @@ fn the_events_watch_verb_parses_prints_and_stops() {
     let head = rx.recv_timeout(Duration::from_secs(1)).unwrap();
     assert!(head.starts_with("GET /v1/events HTTP/1.1\r\n"), "{head}");
     assert!(head.contains("\r\nLast-Event-ID: 2\r\n"), "{head}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A node inventory view v1 body (G2-R2), with a control character in the OS name.
+const INV: &str = r#"{"schema":"nv-stx.top.node-inventory-report/1","node_id":"nd_00000000000000000000000001","report_seq":"42","agent_build":"0.1.0+abc","host":{"os":"ubuntu\u001b[2J","kernel":"6.8.0-1030-bluefield","bsp_release":"4.16.0","cpu":"","memory_bytes":"17179869184","machine":"aarch64"},"dpu":{"part_number":"900-9D3B6-00CV-AA0","psid":"MT_0000000884","firmware":"32.50.1002","execution_mode":"dpu","dpu_class":"bf3_dpu","claim":{"class":"runtime_observed","source":"agent_probe:mlxconfig-flint","observed_at":{"boot_id":"00000000000000000000000000000000","monotonic_ns":"0","wall_clock_advisory":null}}},"host_class":null,"nics":[{"name":"p0","kind":"uplink","claim":{"class":"runtime_observed","source":"agent_probe:netlink-links","observed_at":{"boot_id":"00000000000000000000000000000000","monotonic_ns":"0","wall_clock_advisory":null}}}],"content_digest":"sha256:00","later":1}"#;
+
+/// `node inventory show [--node <node_id>]` (G2-R1). ALLOW: it parses with and without `--node`; without it the run
+/// sends readiness, then the item under readiness's `node_id`, and prints the key/value rows with the exact byte count,
+/// an empty CPU as `-`, a null host class as `-` and a control character as `?` (an unknown member is ignored);
+/// `--output json` prints the body unchanged. DENY: a bad `--node`, an extra word or another verb's option is a usage
+/// error; a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_inventory_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "inventory", "show"]),
+        Ok(Command::NodeInventory(None))
+    );
+    assert_eq!(
+        parse(&["node", "inventory", "show", "--node", ND]),
+        Ok(Command::NodeInventory(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "inventory", "show", "--node", "x"][..],
+        &["node", "inventory", "show", ND],
+        &["node", "inventory"],
+        &["node", "inventory", "show", "--output-file", "/tmp/x"],
+        &["node", "inventory", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node inventory show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeInventory(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/inventory"))
+    );
+    assert_eq!(get_target(&Command::NodeInventory(None)), None);
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = inventory_table(INV.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("SCHEMA", "nv-stx.top.node-inventory-report/1"),
+            row("REPORT-SEQ", "42"),
+            row("AGENT-BUILD", "0.1.0+abc"),
+            row("OS", "ubuntu?[2J"),
+            row("KERNEL", "6.8.0-1030-bluefield"),
+            row("BSP", "4.16.0"),
+            row("CPU", "-"),
+            row("MACHINE", "aarch64"),
+            row("MEMORY", "17179869184"),
+            row("DPU", "900-9D3B6-00CV-AA0 bf3_dpu dpu 32.50.1002"),
+            row("HOST-CLASS", "-"),
+            row("NICS", "p0:uplink"),
+            row("DIGEST", "sha256:00"),
+        ]
+    );
+    assert_eq!(inventory_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/inventory HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeInventory(None),
+        Output::Table,
+        vec![(200, ready), (200, INV.to_owned())],
+        "inv-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeInventory(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, INV.to_owned())],
+        "inv-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, INV.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeInventory(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "inv-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// `system support-bundle create [--output-file <path>]` (G2-R4). ALLOW: it parses with and without the file; it
+/// sends `POST /v1/system/support-bundles` with `Content-Length: 0`, the session's token and no Idempotency-Key; the
+/// bundle goes to stdout (byte-equal with `--output json`), or into a new file of mode 0600 holding exactly the body,
+/// with nothing on stdout. DENY: `--output-file` on another verb and an extra word are usage errors; an existing path
+/// (a regular file or a symlink) is refused with exit 2 before anything is sent and is left unchanged; a 403 writes no
+/// file and exits by its kind.
+#[test]
+fn the_support_bundle_verb_writes_stdout_or_a_new_private_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let create = |p: Option<&str>| Command::SupportBundleCreate {
+        output_file: p.map(PathBuf::from),
+    };
+    assert_eq!(
+        parse(&["system", "support-bundle", "create"]),
+        Ok(create(None))
+    );
+    assert_eq!(
+        parse(&[
+            "system",
+            "support-bundle",
+            "create",
+            "--output-file",
+            "/b.json"
+        ]),
+        Ok(create(Some("/b.json")))
+    );
+    for bad in [
+        &["system", "support-bundle", "create", "extra"][..],
+        &["system", "support-bundle"],
+        &["system", "logs", "list", "--output-file", "/b.json"],
+        &["system", "support-bundle", "create", "--node", ND],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("system support-bundle create [--output-file <path>]"));
+    assert_eq!(get_target(&create(None)), None);
+
+    let bundle = r#"{"node_id":"nd_00000000000000000000000001","created_at":"2026-11-10T00:00:00.000Z","manifest":[],"files":{}}"#;
+    let (code, out, lines, _) = run_seq_err(
+        create(None),
+        Output::Json,
+        vec![(200, bundle.to_owned())],
+        "bundle-stdout",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["POST /v1/system/support-bundles HTTP/1.1".to_owned()]
+    );
+    assert_eq!(out, bundle.as_bytes());
+    let head = UploadClient {
+        host_header: "h:1",
+        bearer: Some("t"),
+        user_agent: "u",
+    }
+    .support_bundle_head()
+    .unwrap();
+    assert!(head.contains("\r\nContent-Length: 0\r\n"), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("idempotency-key"),
+        "{head}"
+    );
+
+    let d = tmp("bundle-file");
+    std::fs::create_dir_all(&d).unwrap();
+    let target = d.join("bundle.json");
+    let (code, out, lines, _) = run_seq_err(
+        create(Some(target.to_str().unwrap())),
+        Output::Table,
+        vec![(200, bundle.to_owned())],
+        "bundle-file-run",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert!(out.is_empty(), "the bundle goes to the file only");
+    assert_eq!(std::fs::read(&target).unwrap(), bundle.as_bytes());
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // an existing file, then a symlink: refused before any request, left unchanged
+    let link = d.join("link.json");
+    std::os::unix::fs::symlink(d.join("elsewhere.json"), &link).unwrap();
+    for existing in [&target, &link] {
+        let (code, out, lines, err) = run_seq_err(
+            create(Some(existing.to_str().unwrap())),
+            Output::Table,
+            vec![(200, bundle.to_owned())],
+            "bundle-exists",
+        );
+        assert_eq!(code, 2, "{err}");
+        assert!(lines.is_empty(), "nothing is sent: {lines:?}");
+        assert!(out.is_empty());
+        assert!(err.contains("exists"), "{err}");
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), bundle.as_bytes());
+    assert!(
+        !d.join("elsewhere.json").exists(),
+        "the symlink is never followed"
+    );
+
+    // a refusal writes no file
+    let fresh = d.join("refused.json");
+    let (code, _, lines, _) = run_seq_err(
+        create(Some(fresh.to_str().unwrap())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "bundle-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
+    assert!(!fresh.exists());
     let _ = std::fs::remove_dir_all(d);
 }

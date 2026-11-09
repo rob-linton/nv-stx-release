@@ -411,6 +411,31 @@
       }
     },
     {
+      "operation": "system.nodes.inventory.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/inventory",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.inventory.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeInventory",
+      "openapi": {
+        "summary": "This node's inventory report (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner rulings G2-R1..R3): built only by the topology crate's report builder (bluefield) or generic-host builder from the agent's one startup probe snapshot and its startup MemTotal and interface-name probes (nothing is probed at request time, SEAM-11 INV-TOP-43), and passing the report's own validation. schema, node_id, report_seq (the host journal's committed head at startup, a decimal string), agent_build, host, dpu (bluefield) or host_class (generic-host), the other null, nics, each claimed value with its claim {class, source, observed_at}, and content_digest sha256:<hex> of the report's canonical body. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no startup facts held, or a report that fails validation, is 503, never a partial report. No ETag",
+        "success": { "status": 200, "description": "The node's inventory report" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.audit.list",
       "method": "GET",
       "path_template": "/v1/system/audit",
@@ -458,6 +483,32 @@
         "summary": "This node agent's own nvstx.log.v1 records (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1, owner rulings G1-R3..R5), oldest first: the rotated file, then the current one (at most 4 MiB together). Each item is a stored record exactly as written, already through SEAM-18's encoder and its deny-by-default sensitivity filter: never re-rendered, no member added. A stored line that is not a nvstx.log.v1 JSON object is never served, only counted in skipped. Query: page_size 1..=500 (default 100) and cursor as for /v1/system/audit, plus min_level (error, warn or info; absent serves every record); any other parameter or value is 422 validation_failed, never clamped. A cursor that does not decode, has the wrong version, is bound to another principal, node, filter or file, or names a position rotated away is 400 MGT_INVALID_CURSOR, identically, never a silent skip. Needs an unrestricted node.admin session; an unreadable log directory is 503, never an empty list",
         "success": { "status": 200, "description": "One page of the node agent's log records" },
         "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.support_bundles.create",
+      "method": "POST",
+      "path_template": "/v1/system/support-bundles",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.support_bundles.create" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "SupportBundleRequest",
+      "response_schema": "SupportBundle",
+      "openapi": {
+        "summary": "A node-local support bundle, built now and answered synchronously (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21 Support bundles; SupportBundle v1, owner rulings G2-R4/R5; interim deviation from §3.6's asynchronous OperationKind::SupportBundle: the node-local bundle is small and bounded, the asynchronous form and SupportBundleId minting come with larger content). It changes no state: no Idempotency-Key, no audit record. The request body is empty or exactly {}; anything else is 422 validation_failed. The bundle is {node_id, created_at, manifest, files}: files node.json (the GET node view), readiness.json (the node readiness), inventory.json (the inventory view; when that route would answer 503 the file is absent and its manifest entry says unavailable true, bytes 0, no sha256) and logs.json (the newest stored nvstx.log.v1 records the logs route serves, oldest first, at most 500, trimmed oldest-first so the bundle stays at most 1 MiB). Every manifest entry is sensitivity system (SEAM-18 §3.2 S1) with bytes and sha256 over the file's compact JSON exactly as emitted under files. No audit records, configuration, secrets or namespace data. Needs an unrestricted node.admin session; an unreadable log directory is 503",
+        "success": { "status": 200, "description": "The support bundle" },
+        "problems": [401, 403, 422, 500, 503]
       }
     },
     {

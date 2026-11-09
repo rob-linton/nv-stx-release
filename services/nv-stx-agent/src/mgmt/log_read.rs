@@ -263,6 +263,20 @@ pub(crate) fn snapshot(dir: &Path) -> io::Result<Vec<LogFile>> {
     Err(io::Error::other("the log rotated twice during the read"))
 }
 
+/// The newest `max` records of `files`, oldest first: the lines the logs route serves as items with no filter (each a
+/// `nvstx.log.v1` record by [`classify`], exactly as stored); every other line is skipped, as the route skips it. The
+/// support bundle's `logs.json` (owner ruling G2-R5).
+pub(crate) fn newest(files: &[LogFile], max: usize) -> Vec<&[u8]> {
+    let mut items: Vec<&[u8]> = files
+        .iter()
+        .flat_map(|f| f.bytes.split(|b| *b == b'\n'))
+        .filter(|line| matches!(classify(line), LineKind::Record(_)))
+        .collect();
+    let drop = items.len().saturating_sub(max);
+    items.drain(..drop);
+    items
+}
+
 /// One page: the stored records (each a slice of the files read), the next cursor and the skipped count.
 pub(crate) type Page<'a> = (Vec<&'a [u8]>, Option<String>, u32);
 

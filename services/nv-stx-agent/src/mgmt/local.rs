@@ -127,6 +127,10 @@ pub(crate) struct ClaimHost {
     /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-19 §3.10); `None` until attached, and the route answers
     /// 503, never invented values.
     pub(crate) resource_policy: Option<nv_stx_config::bootstrap::Resources>,
+    /// The startup facts behind `GET /v1/system/nodes/{node_id}/inventory` (owner ruling G2-R3): the one probe
+    /// snapshot plus its MemTotal and interface-name probes and the journal head, taken once at startup and held;
+    /// nothing is probed at request time (SEAM-11 INV-TOP-43). `None` until attached, and the route answers 503.
+    pub(crate) inventory: Option<super::inventory::InventoryFacts>,
     /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
     /// a supervisor is attached.
     pub(crate) provider: super::providers::ProviderStatus,
@@ -259,6 +263,7 @@ impl ClaimHost {
                 ownership: None,
                 topology: None,
                 resource_policy: None,
+                inventory: None,
                 provider: super::providers::ProviderStatus::not_installed(),
                 cp020: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
@@ -346,6 +351,16 @@ impl ClaimHost {
         resources: Option<nv_stx_config::bootstrap::Resources>,
     ) -> Self {
         self.resource_policy = resources;
+        self
+    }
+
+    /// The host with the startup inventory facts behind `GET /v1/system/nodes/{node_id}/inventory` (owner ruling
+    /// G2-R3).
+    pub(crate) fn with_inventory(
+        mut self,
+        facts: Option<super::inventory::InventoryFacts>,
+    ) -> Self {
+        self.inventory = facts;
         self
     }
 

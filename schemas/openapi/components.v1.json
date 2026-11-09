@@ -676,6 +676,130 @@
           "skipped": { "type": "integer", "minimum": 0 }
         }
       },
+      "InventoryClaim": {
+        "type": "object",
+        "description": "A claimed inventory value's claim (SEAM-11 §3.5; SEAM-02 §3.7 ClaimClass text form): source is agent_probe:<probe> or operator_inventory:<import id>; observed_at carries the observing boot's 16-byte identity as hex, monotonic nanoseconds and an advisory wall clock in Unix milliseconds (null when not recorded), each u64 a decimal string",
+        "required": ["class", "source", "observed_at"],
+        "properties": {
+          "class": { "type": "string", "enum": ["hardware_measured", "administrator_authorized", "runtime_observed"] },
+          "source": { "type": "string", "pattern": "^(agent_probe:[a-z0-9-]+|operator_inventory:(0|[1-9][0-9]{0,19}))$" },
+          "observed_at": {
+            "type": "object",
+            "required": ["boot_id", "monotonic_ns", "wall_clock_advisory"],
+            "properties": {
+              "boot_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+              "monotonic_ns": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+              "wall_clock_advisory": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+            }
+          }
+        }
+      },
+      "NodeInventory": {
+        "type": "object",
+        "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",
+        "required": ["schema", "node_id", "report_seq", "agent_build", "host", "dpu", "host_class", "nics", "content_digest"],
+        "properties": {
+          "schema": { "type": "string", "enum": ["nv-stx.top.node-inventory-report/1"] },
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "report_seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "agent_build": { "type": "string" },
+          "host": {
+            "type": "object",
+            "required": ["os", "kernel", "bsp_release", "cpu", "memory_bytes", "machine"],
+            "properties": {
+              "os": { "type": "string" },
+              "kernel": { "type": "string" },
+              "bsp_release": { "type": "string" },
+              "cpu": { "type": "string" },
+              "memory_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+              "machine": { "type": "string" }
+            }
+          },
+          "dpu": {
+            "type": ["object", "null"],
+            "required": ["part_number", "psid", "firmware", "execution_mode", "dpu_class", "claim"],
+            "properties": {
+              "part_number": { "type": "string" },
+              "psid": { "type": "string" },
+              "firmware": { "type": "string" },
+              "execution_mode": { "type": "string", "enum": ["dpu", "nic_mode", "unknown"] },
+              "dpu_class": { "type": "string", "enum": ["bf3_dpu", "bf4_dpu", "vera_bf4_stx_processor", "unknown"] },
+              "claim": { "$ref": "#/components/schemas/InventoryClaim" }
+            }
+          },
+          "host_class": {
+            "type": ["object", "null"],
+            "required": ["value", "claim"],
+            "properties": {
+              "value": { "type": "string", "enum": ["generic-x86_64-nvme", "generic-aarch64-nvme"] },
+              "claim": { "$ref": "#/components/schemas/InventoryClaim" }
+            }
+          },
+          "nics": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "claim"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "kind": { "type": "string", "enum": ["uplink", "host_pf", "sub_function", "management", "rshim", "other"] },
+                "claim": { "$ref": "#/components/schemas/InventoryClaim" }
+              }
+            }
+          },
+          "content_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "SupportBundleRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "maxProperties": 0,
+        "description": "POST /v1/system/support-bundles (owner ruling G2-R4): the body is empty or exactly {}; any member is 422 validation_failed"
+      },
+      "SupportBundle": {
+        "type": "object",
+        "description": "POST /v1/system/support-bundles (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21 Support bundles; SupportBundle v1, owner ruling G2-R5): nv-stx-mgmt-api `support_bundle::SupportBundleView`. manifest has one entry per file, in the order node.json, readiness.json, inventory.json, logs.json; files holds the present ones. bytes and sha256 (64 lowercase hex) are over the file's compact JSON exactly as emitted under files. A file whose source is unavailable is absent from files, and its entry has unavailable true, bytes 0 and no sha256. logs.json is an array of at most 500 stored nvstx.log.v1 records, oldest first; the whole body is at most 1 MiB. No audit records, configuration, secrets or namespace data. A response view: clients ignore members they do not know",
+        "required": ["node_id", "created_at", "manifest", "files"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "manifest": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "required": ["name", "sensitivity", "bytes"],
+              "properties": {
+                "name": { "type": "string", "enum": ["node.json", "readiness.json", "inventory.json", "logs.json"] },
+                "sensitivity": { "type": "string", "enum": ["system"] },
+                "bytes": { "type": "integer", "minimum": 0, "maximum": 1048576 },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "unavailable": { "type": "boolean", "enum": [true] }
+              }
+            }
+          },
+          "files": {
+            "type": "object",
+            "properties": {
+              "node.json": { "$ref": "#/components/schemas/NodeView" },
+              "readiness.json": { "type": "object", "description": "The GET /v1/readiness body (schemas/openapi/readiness.v1.schema.json)" },
+              "inventory.json": { "$ref": "#/components/schemas/NodeInventory" },
+              "logs.json": {
+                "type": "array",
+                "maxItems": 500,
+                "items": {
+                  "type": "object",
+                  "required": ["schema"],
+                  "properties": { "schema": { "type": "string", "enum": ["nvstx.log.v1"] } }
+                }
+              }
+            }
+          }
+        }
+      },
       "SystemHealth": {
         "type": "object",
         "additionalProperties": false,

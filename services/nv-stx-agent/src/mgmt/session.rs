@@ -583,6 +583,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.resource_policy.get" => node_resource_policy(&params, &session, host),
         // G1-R1/R2: the staging budget and the reserved bytes, self only, for node.admin only
         "system.nodes.reservations.get" => node_reservations(&params, &session, host),
+        // G2-R1..R3: the startup inventory report (SEAM-11 §3.5), self only, for node.admin only
+        "system.nodes.inventory.get" => node_inventory(&params, &session, host),
+        // G2-R4/R5: the node-local support bundle, for node.admin only
+        "system.support_bundles.create" => support_bundle(&rq.body, &session, host),
         // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
         "system.audit.list" => {
             system_audit(rq.target.split_once('?').map(|(_, q)| q), &session, host)
@@ -694,16 +698,27 @@ fn capabilities(host: &ClaimHost) -> Answer {
 /// (INV-MGT-02). Mode and epoch come from the development state machine, and read `production`/`1` without one.
 fn readiness(host: &ClaimHost) -> Answer {
     let internal = || Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    let Some(body) = readiness_body(host) else {
+        return internal();
+    };
+    serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
+}
+
+/// The readiness body, the one builder `GET /v1/readiness` and the support bundle's `readiness.json` use; `None` when
+/// the wall clock has no RFC 3339 form.
+fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
     let development = development_summary(host);
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {
         listeners.push("agent.admin.local".to_owned());
     }
-    let Ok(as_of) = host.wall(host.now_ms()) else {
-        return internal();
-    };
-    let body = discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development);
-    serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
+    let as_of = host.wall(host.now_ms()).ok()?;
+    Some(discovery::Readiness::empty_host(
+        host.node.to_text(),
+        as_of,
+        listeners,
+        development,
+    ))
 }
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.
@@ -712,6 +727,12 @@ fn node_view(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> 
         Ok(own) => own,
         Err(a) => return a,
     };
+    json_200(&node_body(own, host))
+}
+
+/// The node view of `own` (this node's ID text), the one builder `GET /v1/system/nodes/{node_id}` and the support
+/// bundle's `node.json` use.
+fn node_body(own: String, host: &ClaimHost) -> node::NodeView {
     let core = node::CoreBuild {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         source_revision: crate::build_info::SOURCE_REVISION.to_owned(),
@@ -733,11 +754,82 @@ fn node_view(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> 
             doca: f.doca.clone(),
         }
     });
-    let body = node::NodeView::empty_host(own, core, platform, development_summary(host));
-    serde_json::to_vec(&body).map_or_else(
-        |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
-        |b| Answer::Json(200, b),
-    )
+    node::NodeView::empty_host(own, core, platform, development_summary(host))
+}
+
+/// `GET /v1/system/nodes/{node_id}/inventory` (SEAM-17 §3.12; SEAM-11 §3.5, view v1; owner rulings G2-R1..R3): the
+/// node's inventory report, self only at node.admin, the guards before the source as for resource-policy. No startup
+/// facts held, or a report the topology builder or its validation refuses, is 503, never a partial report (SEAM-17
+/// INV-MGT-04). No entity tag.
+fn node_inventory(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    // SEAM-11 INV-TOP-43: the facts were taken at startup; nothing is probed here
+    match super::inventory::inventory_view(host.inventory.as_ref(), *host.node.as_bytes(), own) {
+        Some(view) => json_200(&view),
+        None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// `POST /v1/system/support-bundles` (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21; owner rulings G2-R4, G2-R5): the
+/// node-local bundle, answered synchronously. Guard order: the session (checked by the caller, 401), node.admin (403),
+/// then the body (empty or exactly `{}`, else 422), then the sources. It changes no state, so it takes no
+/// Idempotency-Key and writes no audit record. Every file is one of the bodies the routes themselves build: the node
+/// view, the readiness, the inventory view (absent and marked unavailable when that route would answer 503) and the
+/// newest log records the logs route serves. An unreadable log directory is 503, never a bundle without its log.
+fn support_bundle(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    use nv_stx_mgmt_api::support_bundle::MAX_LOG_RECORDS;
+    // SEAM-14 INV-AUZ-13: the node's evidence is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    if !(body.is_empty() || body == b"{}") {
+        return Answer::Refused(Refusal::field("body"));
+    }
+    let internal = || Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    let unavailable = || Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    let own = host.node.to_text();
+    let Some(dir) = host.log_dir.as_deref() else {
+        return unavailable();
+    };
+    let files = match super::log_read::snapshot(dir) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(error = %e, "support bundle: the log directory cannot be read");
+            return unavailable();
+        }
+    };
+    let records = super::log_read::newest(&files, MAX_LOG_RECORDS);
+    let (Some(readiness), Ok(created_at)) = (readiness_body(host), host.wall(host.now_ms())) else {
+        return internal();
+    };
+    let inventory = super::inventory::inventory_view(
+        host.inventory.as_ref(),
+        *host.node.as_bytes(),
+        own.clone(),
+    );
+    // SEAM-18 INV-TEL-09: (§3.21) only the S1 system bodies below; no audit record, configuration or namespace data
+    // SEAM-18 INV-TEL-07: no S5 value: none of the four bodies carries a secret
+    let (Ok(node), Ok(readiness), Ok(inventory)) = (
+        serde_json::to_vec(&node_body(own.clone(), host)),
+        serde_json::to_vec(&readiness),
+        inventory.as_ref().map(serde_json::to_vec).transpose(),
+    ) else {
+        return internal();
+    };
+    match super::inventory::bundle(
+        &own,
+        &created_at,
+        &node,
+        &readiness,
+        inventory.as_deref(),
+        &records,
+    ) {
+        Some(b) => Answer::Json(200, b),
+        None => internal(),
+    }
 }
 
 /// The node routes' gate (S6-R7, S6-R11): this node's own ID text when `params` names it and `v` is node.admin.
