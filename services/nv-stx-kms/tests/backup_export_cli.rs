@@ -937,10 +937,10 @@ fn restore_rebuilds_the_member_and_its_bundle_verifies_under_the_new_ausk() {
     assert_eq!(field(&line, "verdict"), "RESTORED\n");
     assert_eq!(field(&line, "authority"), hex(&a.m.authority_id.0));
     assert_eq!(field(&line, "epoch"), (a.m.epoch + 1).to_string());
-    let versions: usize = a.namespaces.iter().map(|n| n.states.len()).sum();
-    assert_eq!(field(&line, "lost_versions"), versions.to_string());
+    // S4.14 slice 4: the export writes layout 2, whose records restore every version
+    assert_eq!(field(&line, "lost_versions"), "0");
     let stderr = String::from_utf8_lossy(&o.stderr);
-    assert_eq!(stderr.matches("lost_version tenant=").count(), versions);
+    assert_eq!(stderr.matches("lost_version tenant=").count(), 0);
     let new_public = fs::read(&public).unwrap();
     assert_eq!(new_public.len(), 97);
     assert_ne!(new_public, a.ausk_public);

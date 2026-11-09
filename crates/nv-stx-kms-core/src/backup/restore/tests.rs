@@ -66,6 +66,25 @@ fn bundle_of(p: &Product) -> Vec<u8> {
         .bytes
 }
 
+/// The namespace plaintexts of a verified bundle, opened under ARR (section-table order).
+fn namespace_layouts(bytes: &[u8], ausk_public: &[u8], arr: &[u8; 32]) -> Vec<NamespaceLayoutV1> {
+    let v = verify_bundle(bytes, ausk_public).unwrap();
+    v.header
+        .sections
+        .iter()
+        .filter(|e| e.kind == SECTION_NAMESPACE)
+        .map(|e| {
+            let plain = open_section(
+                arr,
+                &v.header.section_context(e),
+                section_body(bytes, e).unwrap(),
+            )
+            .unwrap();
+            NamespaceLayoutV1::decode(&plain).unwrap()
+        })
+        .collect()
+}
+
 fn entries(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()
@@ -98,8 +117,8 @@ fn restore_rebuilds_the_authority_at_the_next_epoch_under_a_new_member() {
     assert_ne!(&r.member_id.0, p.applied.member_id().as_bytes());
     assert_ne!(r.ausk_public, p.ausk_public);
     assert_eq!(r.namespaces, p.namespaces.len());
-    let versions: usize = p.namespaces.iter().map(|n| n.states.len()).sum();
-    assert_eq!(r.lost_versions.len(), versions);
+    // S4.14 slice 4: a layout-2 bundle restores every version (its records are re-sealed), so none is lost
+    assert!(r.lost_versions.is_empty(), "{:?}", r.lost_versions);
     assert!(r.revocation_floor > REVOCATION_JUMP);
     assert_eq!(entries(fresh.path()), ["state", "unseal"]);
     assert_eq!(entries(&fresh.path().join("unseal")), ["manifest.v1"]);
@@ -198,6 +217,135 @@ fn restore_rebuilds_the_authority_at_the_next_epoch_under_a_new_member() {
     assert_eq!(infra.revocation_seq, r.revocation_floor + 1);
     assert_eq!(infra.epoch, r.epoch);
     assert_eq!(infra.ausk_public, r.ausk_public);
+    // layout 2: the authority's trust domain, custody and transport are the source's, not development stand-ins
+    let restored_authority = AuthorityRecord::from_record_bytes(&infra.records[0].value).unwrap();
+    let source = InfraLayoutV1::decode(&{
+        let v0 = verify_bundle(&bundle, &p.ausk_public).unwrap();
+        let e0 = v0
+            .header
+            .sections
+            .iter()
+            .find(|e| e.kind == SECTION_INFRA)
+            .unwrap()
+            .clone();
+        open_section(
+            &arr,
+            &v0.header.section_context(&e0),
+            section_body(&bundle, &e0).unwrap(),
+        )
+        .unwrap()
+    })
+    .unwrap();
+    let source_authority = AuthorityRecord::from_record_bytes(&source.records[0].value).unwrap();
+    assert_eq!(
+        (
+            &restored_authority.trust_domain,
+            &restored_authority.custody,
+            &restored_authority.admitted_transport
+        ),
+        (
+            &source_authority.trust_domain,
+            &source_authority.custody,
+            &source_authority.admitted_transport
+        )
+    );
+    // independent oracle: every namespace record of the source comes back byte-identical (domains, policies, lineages,
+    // versions with their states and wrapped material, bucket profiles, assignments)
+    let before = namespace_layouts(&bundle, &p.ausk_public, &arr);
+    let after = namespace_layouts(&again.bytes, &r.ausk_public, &arr);
+    assert_eq!(before.len(), p.namespaces.len());
+    assert_eq!(after, before);
+    let versions: usize = p.namespaces.iter().map(|n| n.states.len()).sum();
+    let restored_versions = after
+        .iter()
+        .flat_map(|n| &n.records)
+        .filter(|rec| rec.family == crate::state::families::Family::Version.code())
+        .count();
+    assert_eq!(restored_versions, versions);
+}
+
+/// DENY: `restore_records` writes nothing it cannot place: a family outside the namespace set (a lease), a record
+/// keyed under another namespace, a version of another authority, and a namespace already restored.
+#[test]
+fn restore_records_refuses_what_it_cannot_place() {
+    use crate::state::families::Family;
+    use crate::state::records::KeyVersionRecord;
+    use nv_stx_kms_proto::keyref::KeyRef;
+    let p = genesis("restore-records", 2, 3);
+    let bundle = bundle_of(&p);
+    let fresh = TempDir::new("restore-records-card");
+    let r = restore_with(
+        &bundle,
+        &p.ausk_public,
+        fresh.path(),
+        &[&p.shares[0][..], &p.shares[1][..]],
+    )
+    .unwrap();
+    let m = UnsealManifest::from_cbe_bytes(&fs::read(fresh.path().join(MANIFEST_REL)).unwrap())
+        .unwrap();
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: r.ausk_key_id,
+        public_key: &r.ausk_public,
+    }];
+    let authority = KeyAuthorityId::from_bytes(r.authority_id.0).unwrap();
+    let shares: Vec<Share> = [&p.shares[0], &p.shares[1]]
+        .iter()
+        .map(|s| Share::decode(&s[..]).unwrap())
+        .collect();
+    let opened = open_store(
+        &fresh.path().join(STATE_SUBDIR),
+        &OpenOptions::new(authority, software()),
+        &pinned,
+        &m,
+        &shares,
+    )
+    .unwrap();
+    let e = EntryContext {
+        stamp: AuthorityStamp::new(
+            opened.applied.term(),
+            opened.applied.commit_index() + 1,
+            opened.applied.member_id(),
+        ),
+        audit: AuditIndex(opened.applied.commit_index() + 1),
+        now: now(),
+    };
+    let layouts = namespace_layouts(&bundle, &p.ausk_public, &p.arr.clone());
+    let (a, b) = (&layouts[0], &layouts[1]);
+    let scope_of = |n: &NamespaceLayoutV1| NamespaceScope {
+        tenant: TenantId::from_bytes(n.tenant_id.0).unwrap(),
+        namespace: NamespaceId::from_bytes(n.namespace_id.0).unwrap(),
+    };
+    let invalid = |res: Result<usize, StoreError>| {
+        assert!(matches!(res, Err(StoreError::Invalid(_))), "{res:?}");
+    };
+    // a lease-family record is never restored
+    let mut lease = a.records[0].clone();
+    lease.family = Family::Lease.code();
+    lease.key[0] = Family::Lease.code();
+    invalid(opened.store.restore_records(&e, &scope_of(a), &[lease]));
+    // namespace b's records offered under namespace a
+    invalid(opened.store.restore_records(&e, &scope_of(a), &b.records));
+    // a version naming another authority, at its own key
+    let mut foreign = a.records.clone();
+    let vi = foreign
+        .iter()
+        .position(|x| x.family == Family::Version.code())
+        .unwrap();
+    let mut v = KeyVersionRecord::from_record_bytes(&foreign[vi].value).unwrap();
+    v.key = KeyRef::new(
+        KeyAuthorityId::from_bytes([0x5a; 16]).unwrap(),
+        *v.key.domain(),
+        *v.key.key_id(),
+        v.key.version(),
+    );
+    foreign[vi].value = zeroize::Zeroizing::new(v.to_record_bytes().unwrap());
+    invalid(opened.store.restore_records(&e, &scope_of(a), &foreign));
+    // PRESERVE (control) of the same namespace: already restored, so its records exist
+    assert!(matches!(
+        opened.store.restore_records(&e, &scope_of(a), &a.records),
+        Err(StoreError::AlreadyExists("restore record"))
+    ));
 }
 
 /// DENY (keys): k - 1 shares are too few, and a share of another authority's officer rebuilds another ARR. Nothing is

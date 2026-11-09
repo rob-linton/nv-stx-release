@@ -62,6 +62,9 @@ pub const TABLE_ENTRY_LEN: usize = 2 + 2 + 16 + 16 + 8 + 8 + 32;
 pub const MAX_SECTIONS: u16 = 1025;
 /// Layout version of the section plaintexts this release writes (`backup-bundle.v1.md` §4.1, §4.2).
 pub const SECTION_LAYOUT_V1: u16 = 1;
+/// Layout 2 (S4.14 slice 4): layout 1's body followed by the store records (`backup-bundle.v1.md` §4.3), which the
+/// product export writes and a restore re-seals, so no version is lost.
+pub const SECTION_LAYOUT_V2: u16 = 2;
 /// AES-256-GCM nonce length of a wrapped section.
 pub const GCM_NONCE_LEN: usize = 12;
 /// AES-256-GCM tag length of a wrapped section.

@@ -124,7 +124,29 @@ material, trust keys, namespace escrow (ARR-wrapped NSK) or rewrap campaigns; th
 none (a namespace-wide purpose, SEAM-15 §3.3, names none, so a restore re-derives each lineage's domain from its
 purpose and this field); one lineage per `KeyLineageRecord` of the namespace (`key_id` ascending) with its purpose and
 `(version, KeyVersionState code)` for versions `1..next_version`. A domain with more than one security domain, or a
-lineage outside the domain's one, cannot be carried and the export is refused (`reason=layout`) until layout 2.
+lineage outside the domain's one, cannot be carried in layout 1.
+
+### 4.3 Layout 2 **(decision, S4.14 slice 4: what the product export writes)**
+
+Layout 2 is `layout_version` u16 = 2, then layout 1's body (§4.1 or §4.2, field for field), then the store records:
+
+| Field | Bytes |
+|---|---|
+| records | count u32 (≥ 1) ‖ count × (`family` u8 ‖ `key` bytes16 (its first byte is `family`) ‖ `value` len u32 ‖ the record's DM-CBE bytes, as the store holds them before the SEK seal) |
+
+- Infrastructure: exactly one record, the `AuthorityRecord` (family `0x01`) at its key. A restore takes its
+  `trust_domain`, custody and admitted transport, and refuses it when it disagrees with the manifest.
+- Namespace: every record of families `0x10` (domain), `0x12` (policy), `0x13` (lineage), `0x14` (version), `0x18`
+  (bucket profile) and `0x19` (assignment) whose key is `family ‖ tenant ‖ namespace ‖ …`, in family and then key
+  order. A version's material is carried as stored: the `kms-kwp-ctx-v1` output under its parent version, or a provider
+  handle. It is never an unwrapped key, so ARR opens the section but never the material (SEAM-22 INV-KMS-41). The
+  layout-1 body's `security_domain_id` is the domain's one security domain, or all zero when it has none or several;
+  a restore never derives a lineage's domain from it.
+- Not carried: the seal-nonce log (`0x1A`, rebuilt by the restore), leases (`0x20`, `0x23`) and everything in §5.
+- A restore (`Store::restore_records`) re-seals each record under the restored member's SEK in one entry per
+  namespace. It refuses a record whose family is outside the set, whose key is outside its namespace or does not
+  match the key its own fields derive, or which names another authority. Every version is restored, so
+  `lost_versions` is empty. A layout-1 section still restores the authority and reports every version lost.
 
 ## 5 Excluded
 

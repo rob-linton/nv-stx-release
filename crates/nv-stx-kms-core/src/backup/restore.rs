@@ -16,17 +16,20 @@
 //!    next epoch (the current SEK and a fresh canary escrowed under ARR with the new epoch's contexts, the new ARR commitment,
 //!    the same officers, threshold, recovery generation and floor), signed by the new AuSK;
 //! 6. the store is created by [`Store::genesis`] under `<state>/state`: the `AuthorityRecord` at epoch + 1, the AuSK
-//!    sealed under the SEK, and the revocation floor `revocation_seq + 2^32` (SEAM-22 §3.11 "Restore jump"); every
-//!    entry is stamped `term = (epoch + 1) << 40 | 1` under the new member;
+//!    sealed under the SEK, the revocation floor `revocation_seq + 2^32` (SEAM-22 §3.11 "Restore jump") and, for a
+//!    layout-2 bundle, each namespace's records ([`Store::restore_records`], one entry per namespace); every entry is
+//!    stamped `term = (epoch + 1) << 40 | 1` under the new member;
 //! 7. the manifest is published at `<state>/unseal/manifest.v1` (a temporary file, fsynced, hard-linked, never
 //!    replacing a file, the directory fsynced).
 //!
-//! **Layout 1** (`backup-bundle.v1.md` §4) carries no version material, no AuSK private key and none of the domain
-//! fields, so this restore rebuilds the authority, never a namespace: every version of every namespace section is
-//! returned in [`Restored::lost_versions`] (R3: "uncovered versions reported, never silently dropped"). The fields
-//! layout 1 lacks (`trust_domain`, custody, admitted transport) take the colocated development values the feasibility
-//! genesis writes; the restored AuSK is new, and its public key is returned for the operator to pin. Layout 2 (slice 4)
-//! carries the domains, the version material and the AuSK.
+//! **Layout 2** (`backup-bundle.v1.md` §4.3, S4.14 slice 4; what `backup export` writes) carries the store's
+//! `AuthorityRecord` and every namespace record (domain, policies, lineages, versions with their states and wrapped
+//! material, bucket profiles, assignments): the authority keeps its trust domain, custody and admitted transport, and
+//! every version is restored, none lost. **Layout 1** (the feasibility tool) carries no version material and none of
+//! the domain fields, so its restore rebuilds the authority, never a namespace: every version of every namespace
+//! section is returned in [`Restored::lost_versions`] (R3: "uncovered versions reported, never silently dropped"), and
+//! the fields it lacks take the colocated development values the feasibility genesis writes. In both, the AuSK private
+//! key is never in a bundle (§5): the restored AuSK is new, and its public key is returned for the operator to pin.
 //!
 //! ARR, the SEK and the AuSK private key live only in [`SecretArena`] slots; no refusal, `Debug` output or log line
 //! carries a secret byte.
@@ -48,7 +51,7 @@ use nv_stx_types::id::{KeyAuthorityId, KmsApprovalId, KmsMemberId};
 use nv_stx_types::profile::ProfileRef;
 
 use super::export::{ExportRefusal, ExportRefusalKind, open_seks, rebuild_arr, with_key};
-use super::layout::{InfraLayoutV1, NamespaceLayoutV1};
+use super::layout::{InfraLayoutV1, NamespaceLayoutV1, RecordBytes};
 use super::{
     SECTION_ESCROW, SECTION_INFRA, SECTION_NAMESPACE, open_section, section_body, verify_bundle,
 };
@@ -62,8 +65,12 @@ use crate::seal::manifest::{
 };
 use crate::secret_memory::{SecretArena, SecretSlot};
 use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
+use crate::state::codec::Record as _;
+use crate::state::families::{Family, authority_key};
 use crate::state::records::{AuthorityRecord, OfficerPolicy, TrustDomain};
 use crate::state::store::{EntryContext, OpenOptions, SekSource, Store, StoreError};
+use nv_stx_types::id::{NamespaceId, TenantId};
+use nv_stx_types::scope::NamespaceScope;
 
 /// The `RevocationSeq` jump of a restored authority (SEAM-22 §3.11: `RevocationSeq = backup_seq + 2^32`).
 pub const REVOCATION_JUMP: u64 = 1 << 32;
@@ -405,6 +412,7 @@ pub fn restore_bundle(
 
     let mut infra: Option<InfraLayoutV1> = None;
     let mut lost_versions = Vec::new();
+    let mut restored_ns: Vec<(NamespaceScope, Vec<RecordBytes>)> = Vec::new();
     let mut namespaces = 0usize;
     for e in &h.sections {
         if e.kind == SECTION_ESCROW {
@@ -427,7 +435,25 @@ pub fn restore_bundle(
             SECTION_NAMESPACE => {
                 let ns = NamespaceLayoutV1::decode(&plain)
                     .map_err(|x| refuse(Section, x.to_string()))?;
+                // the plaintext names the namespace its table entry (and so its section context) names
+                if ns.tenant_id != e.tenant || ns.namespace_id != e.namespace {
+                    return Err(refuse(
+                        Section,
+                        "a namespace section names another namespace",
+                    ));
+                }
                 namespaces = namespaces.saturating_add(1);
+                // layout 2: the records are restored, so no version of this namespace is lost
+                if !ns.records.is_empty() {
+                    let scope = NamespaceScope {
+                        tenant: TenantId::from_bytes(ns.tenant_id.0)
+                            .map_err(|_| refuse(Section, "tenant ID"))?,
+                        namespace: NamespaceId::from_bytes(ns.namespace_id.0)
+                            .map_err(|_| refuse(Section, "namespace ID"))?,
+                    };
+                    restored_ns.push((scope, ns.records));
+                    continue;
+                }
                 for l in &ns.lineages {
                     for (version, state) in &l.versions {
                         lost_versions.push(LostVersion {
@@ -459,6 +485,34 @@ pub fn restore_bundle(
             "the infrastructure section disagrees with the header, the manifest or the pinned AuSK",
         ));
     }
+    // layout 2: the authority's own record, which must agree with the manifest; its trust domain, custody and admitted
+    // transport are restored (layout 1 has none: the colocated development values below)
+    let source_authority = match infra.records.as_slice() {
+        [] => None,
+        [r] if r.family == Family::Authority.code() && r.key == authority_key() => {
+            let a = AuthorityRecord::from_record_bytes(&r.value)
+                .map_err(|_| refuse(Section, "the authority record does not decode"))?;
+            if a.authority_id.as_bytes() != &m.authority_id.0
+                || a.epoch != m.epoch
+                || a.sek_generation != h.sek_generation
+                || a.officers.threshold != m.threshold
+                || a.officers.share_count != m.share_count
+                || a.officers.recovery_generation.get() != m.recovery_generation
+            {
+                return Err(refuse(
+                    Section,
+                    "the authority record disagrees with the manifest",
+                ));
+            }
+            Some(a)
+        }
+        _ => {
+            return Err(refuse(
+                Section,
+                "layout 2's infrastructure records are not one authority record",
+            ));
+        }
+    };
     let revocation_floor = infra
         .revocation_seq
         .checked_add(REVOCATION_JUMP)
@@ -573,17 +627,29 @@ pub fn restore_bundle(
         audit: AuditIndex(index),
         now: req.now,
     };
-    let mut trust = [0u8; 8];
-    rng.fill(&mut trust)
-        .map_err(|_| internal("system random failed"))?;
-    let trust_domain: String = std::iter::once("dev-".to_owned())
-        .chain(trust.iter().map(|b| format!("{b:02x}")))
-        .collect();
     let profile = |id: &str| -> Result<ProfileRef, RestoreRefusal> {
         Ok(ProfileRef {
             id: id.parse().map_err(|_| internal("profile"))?,
             version: 1,
         })
+    };
+    let (trust_domain, custody, admitted_transport) = match source_authority {
+        Some(a) => (a.trust_domain, a.custody, a.admitted_transport),
+        None => {
+            let mut trust = [0u8; 8];
+            rng.fill(&mut trust)
+                .map_err(|_| internal("system random failed"))?;
+            let td: String = std::iter::once("dev-".to_owned())
+                .chain(trust.iter().map(|b| format!("{b:02x}")))
+                .collect();
+            (
+                TrustDomain::new(&td).map_err(|_| internal("trust domain"))?,
+                profile(RESTORE_CUSTODY)?,
+                [profile(RESTORE_TRANSPORT)?]
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+            )
+        }
     };
     let recovery_generation = RecoveryGeneration::new(m.recovery_generation)
         .ok_or_else(|| refuse(Bundle, "recovery generation 0"))?;
@@ -593,12 +659,9 @@ pub fn restore_bundle(
             &AuthorityRecord {
                 authority_id: authority,
                 epoch,
-                trust_domain: TrustDomain::new(&trust_domain)
-                    .map_err(|_| internal("trust domain"))?,
-                custody: profile(RESTORE_CUSTODY)?,
-                admitted_transport: [profile(RESTORE_TRANSPORT)?]
-                    .into_iter()
-                    .collect::<BTreeSet<_>>(),
+                trust_domain,
+                custody,
+                admitted_transport,
                 officers: OfficerPolicy {
                     share_count: m.share_count,
                     threshold: m.threshold,
@@ -619,6 +682,14 @@ pub fn restore_bundle(
     store
         .init_revocation_floor(&entry(3), revocation_floor)
         .map_err(|e| store_refusal("revocation floor", &e))?;
+    // layout 2: each namespace's records, re-sealed under the SEK, one entry per namespace
+    let mut index = 3u64;
+    for (scope, records) in &restored_ns {
+        index = index.saturating_add(1);
+        store
+            .restore_records(&entry(index), scope, records)
+            .map_err(|e| store_refusal("namespace records", &e))?;
+    }
     drop(store);
 
     // Step 7: the manifest, last, so a restore cut short leaves no openable member.

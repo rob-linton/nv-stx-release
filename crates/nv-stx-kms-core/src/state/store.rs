@@ -49,6 +49,7 @@ use redb::{
 };
 use zeroize::Zeroizing;
 
+use crate::backup::layout::RecordBytes;
 use crate::hierarchy::{
     Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal,
     store_value_generation, store_value_nonce,
@@ -1280,6 +1281,139 @@ impl Store {
         })
     }
 
+    /// S4.14 slice 4 (SEAM-22 §3.21 R3, layout 2): writes one namespace's records from a verified bundle section, as
+    /// exported, re-sealed under this store's SEK in one entry. Every record must be of a
+    /// [`BACKUP_NAMESPACE_FAMILIES`] family, keyed under `scope`, decode as its family's record, sit at the key its
+    /// own fields derive (domain, policy, lineage, version) and name this authority in every key reference; exactly
+    /// one is the namespace's domain; none may exist already. A version's seal-nonce log starts afresh. Returns the
+    /// number of versions written.
+    ///
+    /// # Errors
+    /// `Invalid` naming the first record that breaks a rule; `AlreadyExists` for a stored key.
+    pub fn restore_records(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        records: &[RecordBytes],
+    ) -> Result<usize, StoreError> {
+        let mut domains = 0usize;
+        for r in records {
+            let family = BACKUP_NAMESPACE_FAMILIES
+                .iter()
+                .find(|f| f.code() == r.family)
+                .ok_or(StoreError::Invalid("restore record family"))?;
+            if !r.key.starts_with(&scope_prefix(*family, scope)) {
+                return Err(StoreError::Invalid("restore record outside its namespace"));
+            }
+            let ok = match family {
+                Family::Domain => {
+                    let d = NamespaceKeyDomainRecord::from_record_bytes(&r.value)
+                        .map_err(StoreError::Record)?;
+                    domains += 1;
+                    domain_key(&d.scope) == r.key
+                        && *d.nrk.authority() == self.authority
+                        && *d.nrsk.authority() == self.authority
+                }
+                Family::Policy => {
+                    let p =
+                        KeyPolicyRecord::from_record_bytes(&r.value).map_err(StoreError::Record)?;
+                    policy_key(&p.domain) == r.key && p.domain.scope() == scope
+                }
+                Family::Lineage => {
+                    let l = KeyLineageRecord::from_record_bytes(&r.value)
+                        .map_err(StoreError::Record)?;
+                    lineage_key(scope, &l.key_id) == r.key && l.domain.scope() == scope
+                }
+                Family::Version => {
+                    let v = KeyVersionRecord::from_record_bytes(&r.value)
+                        .map_err(StoreError::Record)?;
+                    version_key(scope, v.key.key_id(), v.key.version().get()) == r.key
+                        && v.key.domain().scope() == scope
+                        && *v.key.authority() == self.authority
+                        && v.wrapped_under
+                            .as_ref()
+                            .is_none_or(|w| *w.authority() == self.authority)
+                }
+                Family::BucketProfile => BepRecord::from_record_bytes(&r.value)
+                    .map(|_| true)
+                    .map_err(StoreError::Record)?,
+                Family::Assignment => AssignmentRecord::from_record_bytes(&r.value)
+                    .map(|_| true)
+                    .map_err(StoreError::Record)?,
+                _ => false,
+            };
+            if !ok {
+                return Err(StoreError::Invalid("restore record key or authority"));
+            }
+        }
+        if domains != 1 {
+            return Err(StoreError::Invalid("restore namespace domain"));
+        }
+        self.write(e, |txn| {
+            let mut versions = 0usize;
+            for r in records {
+                let family = BACKUP_NAMESPACE_FAMILIES
+                    .iter()
+                    .find(|f| f.code() == r.family)
+                    .copied()
+                    .ok_or(StoreError::Invalid("restore record family"))?;
+                let mut t = Self::open_table(txn, family)?;
+                if t.get(r.key.as_slice()).map_err(io)?.is_some() {
+                    return Err(StoreError::AlreadyExists("restore record"));
+                }
+                // decoded again inside the entry: the value sealed is the value checked
+                match family {
+                    Family::Domain => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &NamespaceKeyDomainRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::Policy => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &KeyPolicyRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::Lineage => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &KeyLineageRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::Version => {
+                        let v = KeyVersionRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?;
+                        // SEAM-22 INV-KMS-19: the restored copy's seal nonce starts the version's log
+                        self.put_version(
+                            txn,
+                            &mut t,
+                            scope,
+                            v.key.key_id(),
+                            v.key.version().get(),
+                            &v,
+                            true,
+                        )?;
+                        versions += 1;
+                    }
+                    Family::BucketProfile => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &BepRecord::from_record_bytes(&r.value).map_err(StoreError::Record)?,
+                    )?,
+                    Family::Assignment => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &AssignmentRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    _ => return Err(StoreError::Invalid("restore record family")),
+                }
+            }
+            Ok(versions)
+        })
+    }
+
     /// `EnsureKeyDomain`: creates the namespace's key domain (`Active`, or `Restoring`/`Staging`). Idempotent: an
     /// equal record is `Ok(false)`.
     ///
@@ -2158,6 +2292,51 @@ fn get_with<R: Record>(
 }
 
 /// The [`BackupSnapshot`] of one read transaction (`meta` already authenticated by the caller's format guard).
+/// `family ‖ tenant ‖ namespace`: the key prefix of a namespace's records in every namespace-scoped family.
+fn scope_prefix(family: Family, scope: &NamespaceScope) -> Vec<u8> {
+    let mut k = domain_key(scope);
+    if let Some(b) = k.first_mut() {
+        *b = family.code();
+    }
+    k
+}
+
+/// The namespace families a layout-2 section carries and a restore re-seals (S4.14 slice 4). The seal-nonce log
+/// (`0x1A`) is rebuilt by the restore; leases (`0x20`, `0x23`) are never exported (`backup-bundle.v1.md` §5).
+pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 6] = [
+    Family::Domain,
+    Family::Policy,
+    Family::Lineage,
+    Family::Version,
+    Family::BucketProfile,
+    Family::Assignment,
+];
+
+/// Appends every record of `R`'s family under `scope` (key order) as its DM-CBE plaintext: each is opened and decoded
+/// (a value that does not open fails the export), then encoded again, so only a record this release reads leaves.
+fn raw_family<R: Record>(
+    t: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    authority: &KeyAuthorityId,
+    keys: &dyn SekSource,
+    scope: &NamespaceScope,
+    out: &mut Vec<RecordBytes>,
+) -> Result<(), StoreError> {
+    let prefix = scope_prefix(R::FAMILY, scope);
+    for item in t.range(prefix.as_slice()..).map_err(io)? {
+        let (k, v) = item.map_err(io)?;
+        if !k.value().starts_with(&prefix) {
+            break;
+        }
+        let rec: R = open_value_with(authority, keys, k.value(), v.value())?;
+        out.push(RecordBytes {
+            family: R::FAMILY.code(),
+            key: k.value().to_vec(),
+            value: Zeroizing::new(rec.to_record_bytes().map_err(StoreError::Record)?),
+        });
+    }
+    Ok(())
+}
+
 fn snapshot_in(
     rtx: &ReadTransaction,
     authority: &KeyAuthorityId,
@@ -2217,9 +2396,36 @@ fn snapshot_in(
             }
             of_ns.push((lineage, vs));
         }
+        let mut records = Vec::new();
+        let scope = domain.scope;
+        raw_family::<NamespaceKeyDomainRecord>(&domains, authority, keys, &scope, &mut records)?;
+        raw_family::<KeyPolicyRecord>(
+            &open(Family::Policy)?,
+            authority,
+            keys,
+            &scope,
+            &mut records,
+        )?;
+        raw_family::<KeyLineageRecord>(&lineages, authority, keys, &scope, &mut records)?;
+        raw_family::<KeyVersionRecord>(&versions, authority, keys, &scope, &mut records)?;
+        raw_family::<BepRecord>(
+            &open(Family::BucketProfile)?,
+            authority,
+            keys,
+            &scope,
+            &mut records,
+        )?;
+        raw_family::<AssignmentRecord>(
+            &open(Family::Assignment)?,
+            authority,
+            keys,
+            &scope,
+            &mut records,
+        )?;
         namespaces.push(NamespaceSnapshot {
             domain,
             lineages: of_ns,
+            records,
         });
     }
     Ok(BackupSnapshot {
@@ -2254,6 +2460,8 @@ pub struct NamespaceSnapshot {
     pub domain: NamespaceKeyDomainRecord,
     /// Every lineage of the namespace, `key_id` ascending, each with its versions `1..next_version` in order.
     pub lineages: Vec<(KeyLineageRecord, Vec<KeyVersionRecord>)>,
+    /// Every record of the namespace in [`BACKUP_NAMESPACE_FAMILIES`], family then key order (layout 2's tail).
+    pub records: Vec<RecordBytes>,
 }
 
 /// A read snapshot of the store at one entry's log position: [`StateView`] over persisted state.
