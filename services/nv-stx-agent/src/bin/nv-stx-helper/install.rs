@@ -21,8 +21,10 @@
 //!
 //! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
 //! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
-//! 2. the staged manifest as above, which must list the instance's `bin/<entrypoint>` (the one table
-//!    `INTERIM_PROVIDER_ENTRYPOINTS`, which the reader also uses) as a 0555 entrypoint;
+//! 2. the staged manifest as above, which must be kind `provider` with a provider execution class (an installation
+//!    is a provider process; a plugin release is refused, SEAM-16 INV-EXT-01) and must list the instance's
+//!    `bin/<entrypoint>` (the one table `INTERIM_PROVIDER_ENTRYPOINTS`, which the reader also uses) as a 0555
+//!    entrypoint;
 //! 3. `releases/<hex>` must pass InstallRelease's step 3;
 //! 4. `installations/<instance>/` created 0755 when absent, and opened with no symlink;
 //! 5. `generation` (u64 text, root 0444; absent = 0) must equal the request's `generation`, else
@@ -48,7 +50,7 @@ use nv_stx_config::bootstrap::interim_provider_entrypoint;
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_package::ArtifactDigest;
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
-use nv_stx_package::manifest::{ArtifactKind, FileEntry, FileMode};
+use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
 use nv_stx_package::pinned::PinnedManifest;
 use nv_stx_package::verify::MAX_MANIFEST_BYTES;
 use rustix::fs::{
@@ -734,6 +736,22 @@ pub(crate) fn activate_generation(
         .filter(|n| *n <= MAX_GENERATION)
         .ok_or_else(|| Refusal::refused("the next generation is larger than 2^53 - 1"))?;
     let m = pinned(root, artifact, o)?;
+    // SEAM-16 INV-EXT-01: an installation is a provider process; a plugin release (a sandboxed worker) never becomes one
+    if m.kind() != ArtifactKind::Provider
+        || !matches!(
+            m.manifest().execution_class,
+            ExecutionClass::ProductServiceProvider
+                | ExecutionClass::AuthProvider
+                | ExecutionClass::IntegrationAdapter
+                | ExecutionClass::DataPathProvider
+        )
+    {
+        return Err(Refusal::refused(format!(
+            "a {:?} {:?} release is not activated as installation {inst} (provider kind and class only)",
+            m.kind(),
+            m.manifest().execution_class
+        )));
+    }
     let bin = format!("bin/{entrypoint}");
     // the reader admits only releases/<d>/bin/<entrypoint> as a regular file: the manifest must carry it as code
     if !m

@@ -1019,3 +1019,161 @@ fn ct_dep_40_a_planted_active_tmp_or_symlinked_instance_dir_is_not_followed() {
     );
     assert_eq!(reader(&b, CP023), Ok(d));
 }
+
+/// Nothing under `installations/<inst>/` changed: the link text and the generation text are as given.
+fn unchanged(b: &Bed, inst: &str, link: Option<&str>, generation_text: Option<&str>) {
+    assert_eq!(read_link(b, inst).as_deref(), link);
+    assert_eq!(generation(b, inst).as_deref(), generation_text);
+    assert!(
+        !b.state
+            .join(format!("installations/{inst}/active.tmp"))
+            .exists()
+    );
+}
+
+#[test]
+fn ct_dep_40_a_plugin_release_is_never_activated_as_a_provider() {
+    // a plugin (and a provider-kind release with a worker class) carrying bin/nv-stx-cp-023-admin installs (Q7) but
+    // is never linked as installation cp-023 (SEAM-16 INV-EXT-01)
+    for (kind, class) in [
+        ("plugin", "processing-worker"),
+        ("provider", "processing-worker"),
+    ] {
+        let b = bed();
+        let fs = files(CP023.1);
+        let m = manifest(kind, class, CP023.1, &fs);
+        let d = stage_as(&b, &m, &fs);
+        executed(&b, &op(1), run(&b, &op(1), &install(&d)));
+        refused(
+            &b,
+            &op(2),
+            run(&b, &op(2), &activate("cp-023", &d, 0)),
+            "DEP_HELPER_REFUSED",
+            "provider kind and class only",
+        );
+        assert!(
+            !b.state.join("installations/cp-023").exists(),
+            "{kind}/{class}: the installation directory was created"
+        );
+        assert!(reader(&b, CP023).is_err(), "{kind}/{class} was admitted");
+    }
+    // PRESERVE: the provider release of the same files activates
+    let b = bed();
+    let (d, _) = stage(&b, CP023);
+    executed(&b, &op(1), run(&b, &op(1), &install(&d)));
+    executed(&b, &op(2), run(&b, &op(2), &activate("cp-023", &d, 0)));
+    assert_eq!(reader(&b, CP023), Ok(d));
+}
+
+#[test]
+fn ct_dep_40_inconsistent_link_and_generation_states_are_refused_unchanged() {
+    // (i) a link with no generation file, pointing at another release than the request's
+    let (b, a) = installed(false);
+    let bb = second(&b);
+    let inst = b.state.join("installations/cp-023");
+    std::fs::create_dir(&inst).unwrap();
+    mode(&inst, 0o755);
+    let to_a = format!("../../releases/{}", hex(&a.0));
+    symlink(&to_a, inst.join("active")).unwrap();
+    refused(
+        &b,
+        &op(1),
+        run(&b, &op(1), &activate("cp-023", &bb, 0)),
+        "DEP_HELPER_REFUSED",
+        "without its generation file",
+    );
+    unchanged(&b, "cp-023", Some(&to_a), None);
+    // (ii) a link with no generation file at the requested release, but an expected generation other than 0
+    let (b, a) = installed(false);
+    let inst = b.state.join("installations/cp-023");
+    std::fs::create_dir(&inst).unwrap();
+    mode(&inst, 0o755);
+    let to_a = format!("../../releases/{}", hex(&a.0));
+    symlink(&to_a, inst.join("active")).unwrap();
+    for (i, expected) in [1u64, 5].into_iter().enumerate() {
+        let id = op(10 + u32::try_from(i).unwrap());
+        refused(
+            &b,
+            &id,
+            run(&b, &id, &activate("cp-023", &a, expected)),
+            "DEP_HELPER_REFUSED",
+            "without its generation file",
+        );
+        unchanged(&b, "cp-023", Some(&to_a), None);
+    }
+    // PRESERVE: that state with expected 0 is a crashed first activation, which the re-run finishes
+    executed(&b, &op(20), run(&b, &op(20), &activate("cp-023", &a, 0)));
+    unchanged(&b, "cp-023", Some(&to_a), Some("1\n"));
+    // (iii) a generation file with no link
+    let (b, a) = installed(false);
+    let inst = b.state.join("installations/cp-023");
+    std::fs::create_dir(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::fs::write(inst.join("generation"), b"1\n").unwrap();
+    mode(&inst.join("generation"), 0o444);
+    for (i, expected) in [0u64, 1].into_iter().enumerate() {
+        let id = op(30 + u32::try_from(i).unwrap());
+        refused(
+            &b,
+            &id,
+            run(&b, &id, &activate("cp-023", &a, expected)),
+            "DEP_HELPER_REFUSED",
+            "without its active link",
+        );
+        unchanged(&b, "cp-023", None, Some("1\n"));
+    }
+}
+
+#[test]
+fn ct_dep_40_a_release_not_owned_by_root_is_refused() {
+    // The bed's root and agent are one uid, so "not root" is modelled as root = uid + 1 over a tree this uid owns:
+    // a release owned by anyone but root is never verified, whichever check sees it first.
+    let (b, d) = installed(false);
+    let m = std::fs::read(b.state.join(format!("packages/staged/{d}.manifest.json"))).unwrap();
+    let pinned = nv_stx_package::pinned::PinnedManifest::open(&m, &d).unwrap();
+    let exp = super::expect(&pinned).unwrap();
+    let rel = rustix::fs::open(
+        release(&b, &d).as_path(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let own = Owners {
+        root_uid: b.uid,
+        root_gid: b.gid,
+        agent_uid: b.uid,
+    };
+    let other = Owners {
+        root_uid: b.uid.wrapping_add(1),
+        ..own
+    };
+    // the release directory itself (the top check)
+    assert_eq!(
+        super::verify_release(&rel, &exp, &other),
+        Err("the release directory is not root 0755".to_owned())
+    );
+    // every entry below it (the walk's check), seen on its own
+    let mut seen = 0;
+    let e = super::walk(&rel, "", &exp, &other, 0, &mut seen).unwrap_err();
+    assert!(e.contains("is not owned by root"), "{e}");
+    // the independent reader refuses the same tree for another owner
+    let reader_as = |owner: u32| {
+        crate::release::admitted_release(
+            &ReleaseRoot {
+                root: &b.host.root,
+                root_path: &b.dir,
+                state: &CARD_STATE,
+                owner_uid: owner,
+            },
+            CP023,
+        )
+    };
+    executed(&b, &op(1), run(&b, &op(1), &activate("cp-023", &d, 0)));
+    assert!(reader_as(b.uid.wrapping_add(1)).is_err());
+    // PRESERVE: the right owner verifies and is admitted
+    let mut seen = 0;
+    assert_eq!(super::walk(&rel, "", &exp, &own, 0, &mut seen), Ok(()));
+    assert_eq!(seen, exp.files.len());
+    assert_eq!(super::verify_release(&rel, &exp, &own), Ok(()));
+    assert_eq!(reader_as(b.uid), Ok(d));
+}
