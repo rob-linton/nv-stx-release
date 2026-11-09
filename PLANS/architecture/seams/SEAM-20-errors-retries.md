@@ -1076,6 +1076,11 @@ pub struct RetryBudget { /* token bucket: deposit `ratio` per first attempt, spe
 impl RetryBudget { pub fn new(ratio_milli: u32, burst: u32) -> Self; pub fn on_first_attempt(&self); pub fn try_acquire(&self) -> bool; }
 ```
 
+As implemented (#1642, WP-D2-04 task 2) [PROPOSED]: `crates/nv-stx-errors/src/backoff.rs` has `BackoffPolicy {initial,
+multiplier, cap, max_attempts, jitter}`; `max_alternates` and `min_attempt_budget` are not there yet. `delay(attempts,
+draw: u64)` takes one uniform draw from the caller instead of a `rand_core` RNG (the L0 leaf has no dependency). The
+`EXT_JOB` const is the `ext.job` row below; its consumer is nv-stx-storage's `exec::jobs::Jobs::finish`.
+
 Profiles (`schemas/errors/backoff-profiles.v1.toml`; values configurable through SEAM-19 within the bounds). Where
 a neighbour seam owns the retrying component, the row mirrors that seam's values and cites it; changing a value
 changes both documents in one commit. Jitter is `Full` unless the Notes say otherwise:

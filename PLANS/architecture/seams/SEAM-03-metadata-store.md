@@ -959,7 +959,9 @@ empty), and `updated_ns` (14, advisory). The JobQueueIndex entry (`0x031F` v1) h
 entry was written; its key orders due jobs by `(state, due_ns)`. A job and its index entry are written in one
 transaction. Decode rules R1, R2 and R4 apply, and every refusal is `MD_VALUE_MALFORMED`. Ownership is in the §3.5
 header, never in the body (INV-MD-05). The other SEAM-16 `JobRecord` fields are added append-only when their writer
-lands; field numbers are never reused.
+lands; field numbers are never reused. (#1642, slice 4) Job field 15 `outcome` (string, `[A-Z0-9_]{0,64}`,
+append-only): the registered error code of the last failed attempt or of the refusal that ended the job
+(dead-letter); empty when none.
 
 [PROPOSED] (S1.14 task 3, #993; XO rulings of 7 November 2026) The principal mirror row is PolicyStripe `0x05` with
 `scope_kind` `0x03` (Principal), `scope_id` = the principal and stripe 0 (`authority::PrincipalMirrorKey`; OD-MD-24
@@ -1370,6 +1372,12 @@ pub struct BucketVersionCount {
 - `Record::self_key(&self) -> Option<Self::Key>` (0.13), default `None`. A record whose body names its own key
   (RecordDirectoryEntry's `record_id`) returns it, and CP-019 compares its encoding with the stored key on every write
   and read (R9). A mismatch is `MD_VALUE_MALFORMED`.
+- `GuardedTxn::job_queue_after(state, after, limit)` [PROPOSED] (#1642, WP-D2-04 task 2 slice 2; SEAM-16 §3.18.2
+  restart resume): at most `limit` (≤ `MAX_JOB_QUEUE_READ` = 256) JobQueueIndex `0x83` rows of one `state` in the
+  scope's namespace, in `(due_ns, job_id)` order, strictly after `after` when given, read (not locked) at the
+  transaction's read timestamp over the bounded `job_queue_range` only; every row passes the §3.5 owner check. A state
+  that is not a `JobState` code, or a `limit` of 0 or above 256, is `MD_KEY_MALFORMED`; a store failure is its failure
+  class, never a short answer. The default implementation refuses with `ERR_FEATURE_DISABLED`.
 - In the subset, ManifestPage is inline only: `flags` 0 on write, and `external_page` (flags bit 2) refused with
   `ERR_FEATURE_DISABLED` on read (R12).
 - RecordDirectory entries are live only:

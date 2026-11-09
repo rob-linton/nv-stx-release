@@ -1780,6 +1780,20 @@ coded `MD_LEASE_FENCED` (kind `fenced`) until `EXT_LEASE_FENCED` is registered (
 the storage `object.committed` consumer delivers each event as a HookDelivery job. Not yet: the idempotency key,
 binding, dependencies, outputs, authorised replay and a user-facing cancel route.
 
+Slices 2-4 (#1642) [PROPOSED]:
+- **Restart resume (§3.18.2).** A restarted coordinator pages the JobQueueIndex state by state (SEAM-03
+  `GuardedTxn::job_queue_after`) and resumes the namespace's unfinished HookDelivery jobs (queued, leased, running,
+  retryable) instead of enqueuing their events again; a job whose record no longer holds the indexed state is skipped.
+- **Retry (§3.18).** A retryable `finish` sets `next_due_ms` = now + the SEAM-20 §3.12 `ext.job` delay
+  (`nv_stx_errors::backoff::EXT_JOB`), and the index entry follows.
+- **Dead letter and cancel (§3.18.1).** A job ends `dead-letter` after `EXT_JOB.max_attempts` or at once on a
+  definitive refusal (under one-sync, a gate's refusal after the PUT's ack), with the code recorded as its `outcome`
+  (SEAM-03 Job field 15). Cancel is durable and needs no lease: `queued` → `cancelled` with no fence change (as the
+  diagram), `leased`, `running` or `retryable` → `cancelled` with `fence + 1`, so the old holder's checkpoint or finish
+  is refused; an ended job's cancel is refused with nothing written. The feed's `Settled::Recorded` moves the consumer's
+  cursor past an event whose job ended `dead-letter` or `cancelled`: the event is accounted for by that durable job.
+  `EXT_JOB_DEAD_LETTER` and `EXT_LEASE_FENCED` are still to register when first raised.
+
 #### 3.18.3 Idempotency key
 
 [ARCH] Key idempotence by namespace, binding generation, source immutable version, processing revision and
