@@ -1,0 +1,27 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 1.0
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; The first-tenant bootstrap statement, v1 (P9 9a; SEAM-13 §3.4 trust bundle, SEAM-14 bootstrap). The payload of an
+; untagged COSE_Sign1 (SEAM-02 §3.16b `nvstx-dcbor-v1`, at most 4096 bytes) signed ES256 by a trust-bundle member
+; holding the "tenant-bootstrap" capability (never the cluster root), with protected header {1: -7, 3:
+; "application/nvstx-tenant-bootstrap+cbor;v=1"}, no kid, an empty unprotected header and an empty external_aad. The
+; consumer tries every usable tenant-bootstrap member key; exactly one must verify. Every key is required; any other key
+; refuses the statement. trust_domain and cluster_id must equal the bundle's; valid while issued_at_ms <= now <
+; not_after_ms, with not_after_ms - issued_at_ms at most 3,600,000. Codec: crates/nv-stx-identity/src/bootstrap.rs;
+; tests: crates/nv-stx-identity/tests/tenant_bootstrap.rs.
+
+tenant-bootstrap = {
+  1 => 1,                                ; version
+  2 => tstr .size (1..255),              ; trust_domain, the bundle's
+  3 => bstr .size 16,                    ; cluster_id, the bundle's
+  4 => name,                             ; tenant_name (storage applies the SEAM-02 name rules)
+  5 => name,                             ; namespace_name
+  6 => name,                             ; principal_name, the tenant's root principal
+  7 => name,                             ; bucket_name, the first bucket
+  8 => bstr .size 16,                    ; nonce
+  9 => uint,                             ; issued_at_ms
+  10 => uint,                            ; not_after_ms
+}
+
+name = tstr .size (1..255)
