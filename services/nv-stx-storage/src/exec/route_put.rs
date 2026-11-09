@@ -769,7 +769,9 @@ where
                         }
                     }
                 }
-                match a.rt.block_on(put.permit_over_reads(
+                // D36 (q66): the permit's re-run and the publication are the write's other metadata wait
+                let waiting = super::warm::awaiting();
+                let answer = a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
                     a.lb_admission,
@@ -778,7 +780,9 @@ where
                     committed_at_ns(),
                     a.publisher,
                     Instant::now(),
-                )) {
+                ));
+                drop(waiting);
+                match answer {
                     PutAnswer::Completed(c) => {
                         a.meters.publish.record(body_bytes, permit_at.elapsed());
                         return Ok(*c);
