@@ -1871,24 +1871,41 @@ fn a_body_phase_tail_polls_within_its_window_under_the_waiting_bound_and_lets_th
             spent >= TEST_WINDOW / 4 && spent < TEST_WINDOW * 2,
             "a poll of about one window, then a park: {spent:?} on CPU in four windows"
         );
-        // DENY: more sessions waiting than POLL_MAX_WAITING: an armed tail does not poll; and once its window has
-        // passed, the parked session leaves the count (a stalled stream never keeps #1476's spin off for the process)
+        // DENY: with POLL_MAX_WAITING sessions already waiting, a tail is not even armed (no count, no window), and
+        // the receive parks without polling
         waiting.store(POLL_MAX_WAITING, Ordering::Relaxed);
         sock.arm_tail();
-        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING + 1);
+        assert!(!sock.polling(), "over the bound no tail opens");
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
         let spent = idle_receive(&mut sock).await;
         assert!(
             spent < TEST_WINDOW / 4,
             "over the bound a receive parks without polling: {spent:?}"
+        );
+        st.send(b"over").expect("storage sends");
+        assert_eq!(packet(sock.recv().await), b"over");
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
+        // DENY (review MED): a tail whose poll stops because more sessions join parks, and leaves the count when its
+        // window passes, so a stalled stream never keeps #1476's spin off for the process
+        waiting.store(0, Ordering::Relaxed);
+        sock.arm_tail();
+        assert_eq!(waiting.load(Ordering::Relaxed), 1);
+        let joins = Arc::clone(&waiting);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            joins.fetch_add(POLL_MAX_WAITING, Ordering::Relaxed);
+        });
+        let spent = idle_receive(&mut sock).await;
+        late.join().expect("harness: the joining thread");
+        assert!(
+            spent < TEST_WINDOW / 2,
+            "the tail stopped polling when the count rose: {spent:?}"
         );
         assert_eq!(
             waiting.load(Ordering::Relaxed),
             POLL_MAX_WAITING,
             "the parked tail left the count when its window passed"
         );
-        st.send(b"over").expect("storage sends");
-        assert_eq!(packet(sock.recv().await), b"over");
-        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
     });
 }
 

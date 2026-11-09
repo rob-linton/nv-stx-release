@@ -835,6 +835,13 @@ impl Sock {
         if self.tail_window.is_zero() || (self.polling() && !self.tail.load(Ordering::Relaxed)) {
             return;
         }
+        // a tail over the bound would not poll: arm none, so a busy lb pays one load per packet and no count or timer
+        // (ab36: arming every packet at 64 KiB c32 cost 1.5 %)
+        if !self.awaiting.load(Ordering::Relaxed)
+            && self.waiting.load(Ordering::Relaxed) >= POLL_MAX_WAITING
+        {
+            return;
+        }
         self.open_window(self.tail_window, true);
     }
 
