@@ -93,6 +93,10 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
         S3OperationId::CreateDestinationGrant => Some("nvstx:CreateDestinationGrant"),
         S3OperationId::RevokeDestinationGrant => Some("nvstx:RevokeDestinationGrant"),
+        // SEAM-21 slice 1 (pilot): nv-stx actions on the bucket target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
+        S3OperationId::GetBucketLimits => Some("nvstx:GetBucketLimits"),
+        S3OperationId::PutBucketLimits => Some("nvstx:PutBucketLimits"),
         _ => None,
     }
 }
@@ -125,6 +129,8 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::DeleteBucketPolicy
             | S3OperationId::CreateDestinationGrant
             | S3OperationId::RevokeDestinationGrant
+            | S3OperationId::GetBucketLimits
+            | S3OperationId::PutBucketLimits
     )
 }
 
