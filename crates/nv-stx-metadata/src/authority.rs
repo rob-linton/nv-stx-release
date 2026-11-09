@@ -1665,7 +1665,26 @@ impl ReadSetKey for JobQueueIndexKey {
     }
 }
 
-read_set_key!(JobKey, JobQueueIndexKey);
+/// (WP-D2-04 task 2, slice 5) The JobIdempotencyIndex family tag: SEAM-16 §3.18.3, one row per `IdempotencyKey`
+/// naming the job that holds it. Its §3.4.4 row and the regenerated registry are owed with the seam text (the daily
+/// docs PR).
+pub const FAMILY_JOB_IDEMPOTENCY_INDEX: u8 = 0x86;
+
+/// JobIdempotencyIndex `0x86` key: `(idem_key:digest)`, the job's 32-B `IdempotencyKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobIdempotencyKey {
+    pub key: [u8; 32],
+}
+
+impl ReadSetKey for JobIdempotencyKey {
+    const FAMILY: u8 = FAMILY_JOB_IDEMPOTENCY_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.digest_sha256(&self.key);
+        Ok(())
+    }
+}
+
+read_set_key!(JobKey, JobQueueIndexKey, JobIdempotencyKey);
 
 impl JobQueueIndexKey {
     /// The key a JobQueueIndex `0x83` row of `scope`'s namespace was written under (WP-D2-04 task 2, slice 2).
@@ -1748,6 +1767,11 @@ job_record!(
     crate::records::job::JobQueueEntry,
     JobQueueIndexKey,
     FAMILY_JOB_QUEUE_INDEX
+);
+job_record!(
+    crate::records::job::JobIdempotencyEntry,
+    JobIdempotencyKey,
+    FAMILY_JOB_IDEMPOTENCY_INDEX
 );
 
 /// The outbox family tags (§3.4.4; §3.6.6).
@@ -2372,8 +2396,8 @@ impl ReadSetKey for NamespaceFenceKey {
     }
 }
 
-/// WriterLock `0x12` key (§3.4.4): `(bucket_id, key:esc)`, the one lock record of an object key. No body schema exists
-/// yet, so it is read only for presence ([`Guard::NoWriterLock`]).
+/// WriterLock `0x12` key (§3.4.4): `(bucket_id, key:esc)`, the one lock record of an object key. Its body is
+/// [`crate::records::writer_lock::WriterLock`] (S4.6); [`Guard::NoWriterLock`] decodes it when present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterLockKey {
     pub bucket: BucketId,
@@ -2391,7 +2415,77 @@ impl ReadSetKey for WriterLockKey {
     }
 }
 
-read_set_key!(NamespaceFenceKey, WriterLockKey, PrincipalMirrorKey);
+/// The WriterLockStateIndex family tag (§3.4.4; SEAM-06 §3.6).
+pub const FAMILY_WRITER_LOCK_STATE_INDEX: u8 = 0x18;
+
+/// WriterLockStateIndex `0x18` key (§3.4.4): `(state:u8, bucket_id, key:esc)`, one row per lock record, under its
+/// current state (S4.6; nv-stx5's condition (2)): every state change deletes the old row and puts the new one in the
+/// same transaction as the `0x12` write; a heartbeat touches `0x12` only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterLockStateIndexKey {
+    /// The SEAM-06 §3.6 state code, 1..=4.
+    pub state: u8,
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+}
+
+impl ReadSetKey for WriterLockStateIndexKey {
+    const FAMILY: u8 = FAMILY_WRITER_LOCK_STATE_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if !(1..=4).contains(&self.state) {
+            return Err(MdCodecError::KeyMalformed("writer-lock index state is not 1..=4").into());
+        }
+        k.u8(self.state)
+            .id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes());
+        Ok(())
+    }
+}
+
+read_set_key!(
+    NamespaceFenceKey,
+    WriterLockKey,
+    WriterLockStateIndexKey,
+    PrincipalMirrorKey
+);
+
+impl Record for crate::records::writer_lock::WriterLock {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_WRITER_LOCK;
+    const SCHEMA_ID: u16 = crate::records::writer_lock::WRITER_LOCK_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION;
+    type Key = WriterLockKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
+impl Record for crate::records::writer_lock::WriterLockStateIndexEntry {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_WRITER_LOCK_STATE_INDEX;
+    const SCHEMA_ID: u16 = crate::records::writer_lock::WRITER_LOCK_STATE_INDEX_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION;
+    type Key = WriterLockStateIndexKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
 
 /// The namespace's principal mirror row (SEAM-03 OD-MD-24 (a)): PolicyStripe `0x05` with `scope_kind` `0x03`,
 /// `scope_id` = the principal, stripe 0. One row per (namespace, principal); its body is
@@ -2487,9 +2581,11 @@ pub enum Guard {
     NamespaceEpoch {
         expected: NamespaceEpoch,
     },
-    /// No WriterLock `0x12` record exists for this object key (WP-D0-13 task 5: the lock-record family read in the
-    /// guard, empty). Locks are not supported yet, so a present record refuses with `ERR_FEATURE_DISABLED`, never read
-    /// as "no lock". The key enters the write set.
+    /// No writer lock holds this object key (SEAM-06 §3.9 rows 9-13, S4.6). An absent WriterLock `0x12` record, or one
+    /// in state `released`, passes. A present record is decoded in the same read (nv-stx5's condition 1): `active` is
+    /// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`, an unknown state,
+    /// kind or format `LK_UNSUPPORTED_RECORD`; a header, owner or body fault keeps its MD class (condition 2). Until
+    /// slice 3 carries the token, an owner's own PUT is refused under its lock too. The key enters the write set.
     NoWriterLock {
         bucket: BucketId,
         key: ObjectKey,

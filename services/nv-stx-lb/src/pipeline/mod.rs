@@ -76,6 +76,7 @@ pub(crate) mod render;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
+mod writer_lock;
 
 #[cfg(test)]
 pub(crate) mod double;
@@ -131,12 +132,14 @@ pub(crate) use endpoint::EndpointDirectory;
 /// CreateDestinationGrant and RevokeDestinationGrant likewise (WP-D2-05 task 2 PR-2, pilot): their oracles are CP-021's
 /// `create_destination_grant_args` and `revoke_destination_grant_args`, authorized on the bucket target for its owner
 /// alone, and dispatched as `Bucket` targets whose storage mints a create's grant ID.
+/// The three writer-lock operations likewise (S4.6 writer locks): their oracle is CP-021's `writer_lock_args`; each is
+/// dispatched as a `WriterLock` target under a kind 15 `WriterLock` token (`writer_lock`), never normalized.
 /// GetBucketLimits and PutBucketLimits likewise (SEAM-21 slice 1, pilot): their oracles are CP-021's
 /// `get_bucket_limits_args` and `put_bucket_limits_args` (a PUT names exactly one `If-Match`), authorized on the bucket
 /// target for its owner alone, and dispatched as `Bucket` targets: storage renders the view, or checks the change
 /// against its dimension registry and commits it. The production registry enforces no dimension, so every PUT is
 /// storage's 501 `ADM_DIMENSION_UNSUPPORTED` (SEAM-21 INV-ADM-17) until a later slice enforces one.
-pub(crate) const SERVED: [S3OperationId; 34] = [
+pub(crate) const SERVED: [S3OperationId; 37] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -169,6 +172,9 @@ pub(crate) const SERVED: [S3OperationId; 34] = [
     S3OperationId::ListObjectVersions,
     S3OperationId::CreateDestinationGrant,
     S3OperationId::RevokeDestinationGrant,
+    S3OperationId::WriterLockAcquire,
+    S3OperationId::WriterLockHeartbeat,
+    S3OperationId::WriterLockRelease,
     S3OperationId::GetBucketLimits,
     S3OperationId::PutBucketLimits,
 ];
@@ -698,6 +704,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             _ => Ok(()),
         };
         if let Err(e) = tagging_args {
+            return fail(e, Stage::Parse);
+        }
+        // S4.6 writer locks: target, no body, refused headers and the token rule, before any lookup
+        if matches!(
+            p.op(),
+            S3OperationId::WriterLockAcquire
+                | S3OperationId::WriterLockHeartbeat
+                | S3OperationId::WriterLockRelease
+        ) && let Err(e) = nv_stx_cp_021_s3::adapter::writer_lock_args(&p)
+        {
             return fail(e, Stage::Parse);
         }
         // per SEAM-07 §3.8 row 1, ListBuckets has no bucket, no body and no refused header, checked before any lookup
@@ -1435,6 +1451,21 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Box::pin(self.tag_write(&exec, r, body))
                         .await
                         .map(relay::Relayed::Response)
+                } else if matches!(
+                    p.op(),
+                    S3OperationId::WriterLockAcquire
+                        | S3OperationId::WriterLockHeartbeat
+                        | S3OperationId::WriterLockRelease
+                ) {
+                    // S4.6 writer locks: one unary WriterLock dispatch, never relayed
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    Box::pin(self.writer_lock(&exec, r))
+                        .await
+                        .map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
                     if let Err(e) = self.cuobject_precheck(&p) {
@@ -1465,6 +1496,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // `from_cache` is false for it and this arm is never reached; storage re-reads its carried guards
                     // before step 6 (`rereads_carried_guards`), so a revocation after the decision refuses it
                     S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging => false,
+                    // S4.6 writer locks: likewise never decided from the cache (`authz::policy_cacheable`)
+                    S3OperationId::WriterLockAcquire
+                    | S3OperationId::WriterLockHeartbeat
+                    | S3OperationId::WriterLockRelease => false,
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
                 let answered = match answered {

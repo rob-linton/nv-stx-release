@@ -101,6 +101,13 @@ pub mod op {
     pub const CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
     /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57): likewise.
     pub const REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+    /// (S4.6 writer locks, pilot allocation; SEAM-07 row owed in the docs PR) `WriterLockAcquire` (58; 56 and 57 are
+    /// nv-stx's DestinationGrant operations): a kind 15 `WriterLock` token with no token fingerprint.
+    pub const WRITER_LOCK_ACQUIRE: OperationCode = OperationCode(58);
+    /// `WriterLockHeartbeat` (59): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_HEARTBEAT: OperationCode = OperationCode(59);
+    /// `WriterLockRelease` (60): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_RELEASE: OperationCode = OperationCode(60);
     /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; SEAM-07 row owed in nv-stx's docs PR):
     /// a kind 13 `BucketAdmin` token naming its bucket. Equal to nv-stx-metadata's `OP_GET_BUCKET_LIMITS`.
     pub const GET_BUCKET_LIMITS: OperationCode = OperationCode(63);

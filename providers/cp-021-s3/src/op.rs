@@ -69,6 +69,14 @@ pub enum Op {
     /// (WP-D2-05 task 2 PR-2, pilot) `DELETE /{b}?x-nv-stx-destination-grant=<grant ID>`: its revoke
     /// (`S3OperationId::RevokeDestinationGrant`, 57).
     RevokeDestinationGrant,
+    /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-acquire`: acquire the key's writer lock (SEAM-06
+    /// §3.7; `S3OperationId::WriterLockAcquire`, 58). An nv-stx extension of the S3 surface; its SEAM-07 §3.8 row and
+    /// the SEAM-06 §3.13 note (the management route form) are owed in the docs PR.
+    WriterLockAcquire,
+    /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-heartbeat` with a signed `x-nv-stx-lock-token`.
+    WriterLockHeartbeat,
+    /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-release` with a signed `x-nv-stx-lock-token`.
+    WriterLockRelease,
     /// (SEAM-21 slice 1, pilot) `GET /{b}?x-nv-stx-limits`: the bucket's owner reads its SEAM-21 limits
     /// (`S3OperationId::GetBucketLimits`, 63); its SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
     GetBucketLimits,
@@ -286,6 +294,16 @@ pub fn classify<'a>(
             b"POST" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::CompleteMultipartUpload
             }
+            // S4.6 writer locks: exactly one of the three flags, no value; with a copy source it is no operation
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-acquire") && !copy_source => {
+                Op::WriterLockAcquire
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-heartbeat") && !copy_source => {
+                Op::WriterLockHeartbeat
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-release") && !copy_source => {
+                Op::WriterLockRelease
+            }
             _ => return Classified::NotImplemented,
         },
     };
@@ -499,6 +517,60 @@ mod tests {
             op("DELETE", "/b/k", Some("uploadId=u"), false),
             Some(Op::AbortMultipartUpload)
         );
+    }
+
+    /// S4.6 writer locks: an object POST with exactly one of the three lock flags (no value) is that operation, on
+    /// the object's bucket and key; a bucket or service path, another method, a value, an extra parameter, two flags
+    /// or a copy source is not.
+    #[test]
+    fn writer_lock_ops_classify_only_as_the_object_post_flag() {
+        for (q, want) in [
+            ("x-nv-stx-lock-acquire", Op::WriterLockAcquire),
+            ("x-nv-stx-lock-acquire=", Op::WriterLockAcquire),
+            ("x-nv-stx-lock-heartbeat", Op::WriterLockHeartbeat),
+            ("x-nv-stx-lock-release", Op::WriterLockRelease),
+        ] {
+            assert_eq!(
+                classify(b"POST", b"/b/k/x", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: want,
+                    bucket: Some(&b"b"[..]),
+                    key: Some(&b"k/x"[..])
+                },
+                "{q}"
+            );
+        }
+        for (m, p, q, copy) in [
+            ("PUT", "/b/k", "x-nv-stx-lock-acquire", false), // another method
+            ("GET", "/b/k", "x-nv-stx-lock-heartbeat", false),
+            ("DELETE", "/b/k", "x-nv-stx-lock-release", false),
+            ("POST", "/b", "x-nv-stx-lock-acquire", false), // a bucket path
+            ("POST", "/", "x-nv-stx-lock-acquire", false),  // the service
+            ("POST", "/b/k", "x-nv-stx-lock-acquire=1", false), // a value
+            ("POST", "/b/k", "x-nv-stx-lock-acquire&acl", false), // an extra parameter
+            (
+                "POST",
+                "/b/k",
+                "x-nv-stx-lock-acquire&x-nv-stx-lock-release",
+                false,
+            ),
+            ("POST", "/b/k", "x-nv-stx-lock", false), // another name
+            ("POST", "/b/k", "X-NV-STX-LOCK-ACQUIRE", false), // names are case-sensitive
+            ("POST", "/b/k", "x-nv-stx-lock-acquire", true), // a copy source
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), p.as_bytes(), Some(q.as_bytes()), copy),
+                Classified::NotImplemented,
+                "{m} {p}?{q} copy={copy}"
+            );
+        }
+        for (op, code) in [
+            (Op::WriterLockAcquire, 58),
+            (Op::WriterLockHeartbeat, 59),
+            (Op::WriterLockRelease, 60),
+        ] {
+            assert_eq!(crate::adapter::operation_id(op).code(), code);
+        }
     }
 
     /// S1.14 task 3: the service-root POST with exactly the `x-nv-stx-principals` flag is CreateTenantPrincipal, with

@@ -16,6 +16,8 @@ pub mod multipart;
 pub mod object_tags;
 // The NamespaceFence 0x0F body, SEAM-06 §3.17 `namespace-fence.v1` (WP-D0-13 task 5).
 pub mod namespace_fence;
+// The WriterLock 0x12 body (SEAM-06 §3.6 `writer-lock.v1`, 0x0602) and its 0x18 state-index entry (0x0322), S4.6.
+pub mod writer_lock;
 // The outbox bodies: OutboxEvent 0x70 and OutboxPartitionHead 0x71 (SEAM-03 §3.6.6, §3.6.11; WP-D0-11 (e)).
 pub mod outbox;
 // The AuditBatch 0x90 body, SEAM-18's batch stored verbatim (WP-D0-11 (e) slice 2c).

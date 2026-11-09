@@ -108,7 +108,15 @@ pub enum S3OperationId {
     /// 57 (WP-D2-05 task 2 PR-2, pilot allocation): `DELETE /{bucket}?x-nv-stx-destination-grant=<grant ID>`, its
     /// revoke, likewise the bucket owner's alone.
     RevokeDestinationGrant,
-    /// 63 (SEAM-21 slice 1, pilot allocation; 58-62 are held by in-flight pilot operations): `GET
+    /// 58 (S4.6 writer locks, pilot allocation; 56 and 57 are lane nv-stx's DestinationGrant operations): `POST /{bucket}/{key}?x-nv-stx-lock-acquire`, an nv-stx extension of
+    /// the S3 surface that acquires the key's writer lock (SEAM-06 §3.7, `nvstx:WriterLockAcquire`). The SEAM-07
+    /// §3.8/§3.9 rows are owed in the docs PR.
+    WriterLockAcquire,
+    /// 59 (S4.6 writer locks, pilot): `POST /{bucket}/{key}?x-nv-stx-lock-heartbeat` with the lock token.
+    WriterLockHeartbeat,
+    /// 60 (S4.6 writer locks, pilot): `POST /{bucket}/{key}?x-nv-stx-lock-release` with the lock token.
+    WriterLockRelease,
+    /// 63 (SEAM-21 slice 1, pilot allocation; 61 and 62 are held by an in-flight pilot operation): `GET
     /// /{bucket}?x-nv-stx-limits`, an nv-stx extension of the S3 surface: the bucket's owner reads its SEAM-21 limits
     /// (every bucket-scope dimension, configured or default, with the document's ETag). The SEAM-07 §3.8/§3.9 rows are
     /// owed in lane nv-stx's docs PR.
@@ -118,7 +126,7 @@ pub enum S3OperationId {
     PutBucketLimits,
 }
 
-const CODES: [(S3OperationId, u16); 45] = [
+const CODES: [(S3OperationId, u16); 48] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -162,6 +170,9 @@ const CODES: [(S3OperationId, u16); 45] = [
     (S3OperationId::CreateTenantPrincipal, 55),
     (S3OperationId::CreateDestinationGrant, 56),
     (S3OperationId::RevokeDestinationGrant, 57),
+    (S3OperationId::WriterLockAcquire, 58),
+    (S3OperationId::WriterLockHeartbeat, 59),
+    (S3OperationId::WriterLockRelease, 60),
     (S3OperationId::GetBucketLimits, 63),
     (S3OperationId::PutBucketLimits, 64),
 ];
