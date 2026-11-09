@@ -16,7 +16,12 @@
 //!   of about the mean reply time capped at 1 ms lost the c1 gain on the bed (the waits are about 2 ms for the view and
 //!   6 ms for the publication, so every one ran out: 80.1 obj/s against 86.4, warm110 round 1), so the ceiling sits
 //!   well above them instead (XO ruling, 9 November 2026);
-//! - no tail: with no reply awaited the spinner parks at once, and the next wait wakes it.
+//! - then for [`SPIN_TAIL`] after the last reply, with none awaited, so the next wait finds the worker awake (the bed
+//!   put the rest of the c1 gap at the start of each wait: view +0.12 ms and publication +0.13 ms against the always-hot
+//!   worker, warm114 spans). Tails of 0, 1 and 3 ms gave 82.0, 83.1 and 85.5 obj/s at 64 KiB c1 against 85.5 always
+//!   hot and 78.3 off, with 1 MiB c32 storage CPU 4.08, 4.07 and 4.05 CPU-s/GiB against 6.91 always hot and 4.07 off
+//!   (warm116, 3 rounds, MinIO paired; XO ruling, 9 November 2026). With two or more replies awaited it still parks,
+//!   so at depth the tail spends nothing.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -28,9 +33,19 @@ use tokio::sync::Notify;
 
 /// The most one wait spins before the spinner parks (a safety ceiling, well above the 6 ms publication wait).
 pub(crate) const SPIN_CEILING: Duration = Duration::from_millis(50);
-/// The bed's tail switch (D36 q66 A/B): microseconds the spinner keeps spinning after the last awaited reply; unset or
-/// unparsable is 0 (it parks at once).
+/// How long the spinner keeps spinning after the last awaited reply, by default: it bridges a c1 PUT's 2.4 ms body
+/// between the view and the publication, and the gap to the client's next PUT.
+pub(crate) const SPIN_TAIL: Duration = Duration::from_millis(3);
+/// The bed's tail switch: microseconds instead of [`SPIN_TAIL`] (`0` parks at once); unset or unparsable keeps the
+/// default.
 pub(crate) const TAIL_ENV: &str = "NVSTX_BED_WARM_TAIL_US";
+
+/// The tail for [`TAIL_ENV`]'s value `value`.
+fn tail_for(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(SPIN_TAIL, Duration::from_micros)
+}
 
 struct Inner {
     /// Metadata replies awaited now, over every armed session.
@@ -41,7 +56,7 @@ struct Inner {
     ceiling_ns: u64,
     /// When the last awaited reply arrived, in nanoseconds since `base`.
     last_end_ns: AtomicU64,
-    /// How long the spinner keeps spinning after the last awaited reply ([`TAIL_ENV`]; 0 by default).
+    /// How long the spinner keeps spinning after the last awaited reply ([`SPIN_TAIL`], or [`TAIL_ENV`]).
     tail_ns: u64,
     base: Instant,
     wake: Notify,
@@ -104,14 +119,12 @@ impl WarmWorker {
             );
             return None;
         }
-        let tail = std::env::var(TAIL_ENV)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(Duration::ZERO, Duration::from_micros);
-        if !tail.is_zero() {
+        let value = std::env::var(TAIL_ENV).ok();
+        let tail = tail_for(value.as_deref());
+        if tail != SPIN_TAIL {
             tracing::warn!(
                 tail_us = tail.as_micros(),
-                "exec: the warm worker spins on after each wait ({TAIL_ENV})"
+                "exec: the warm worker's tail is not the default ({TAIL_ENV})"
             );
         }
         Some(Self::start(rt, SPIN_CEILING, tail))
@@ -298,6 +311,15 @@ mod tests {
             "parked before the tail"
         );
         drop(armed);
+    }
+
+    /// The tail is [`SPIN_TAIL`] unless [`TAIL_ENV`] names microseconds; `0` parks at once, junk keeps the default.
+    #[test]
+    fn the_tail_defaults_to_3_ms_and_the_bed_switch_overrides_it() {
+        assert_eq!(tail_for(None), Duration::from_millis(3));
+        assert_eq!(tail_for(Some("0")), Duration::ZERO);
+        assert_eq!(tail_for(Some("1000")), Duration::from_millis(1));
+        assert_eq!(tail_for(Some("3ms")), SPIN_TAIL);
     }
 
     /// The per-arch default (XO ruling of 7 November 2026): on for x86_64, off for aarch64; `0` and `1` override it
