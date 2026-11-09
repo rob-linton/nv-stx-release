@@ -1251,13 +1251,13 @@ fn the_node_resource_ownership_is_self_only_and_needs_node_admin() {
         serde_json::json!({
             "node_id": own,
             "registry_generation": "1",
-            "owners": [{"owner_id": "1", "name": "nv-stx"}, {"owner_id": "2", "name": "platform-os"}],
+            "owners": [{"owner_id": "1", "name": "nv-stx"}, {"owner_id": "3", "name": "platform-os"}],
             "records": [{
                 "kind": "clock-servo",
                 "resource": "system",
                 "generation": "1",
                 "state": "assigned",
-                "owner_id": "2",
+                "owner_id": "3",
                 "delegations": [{"delegate_id": "1", "rights": "observe", "active": true}]
             }]
         })

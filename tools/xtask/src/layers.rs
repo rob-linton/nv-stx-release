@@ -7671,15 +7671,8 @@ mod tests {
             }
         }
         // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
-        // vacuously). DebugGrantId is agent-issued in SEAM-02 §3.2 too, but deferred until a slice needs it, so it
-        // stays refused until its own grant.
-        for k in [
-            "TenantId",
-            "BucketId",
-            "AdmissionId",
-            "RequestId",
-            "DebugGrantId",
-        ] {
+        // vacuously).
+        for k in ["TenantId", "BucketId", "AdmissionId", "RequestId"] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
                 assert!(
@@ -7687,6 +7680,14 @@ mod tests {
                     "{k}: {v:?}"
                 );
             }
+        }
+        // DENY: DebugGrantId 0x001E is retired (operator ruling q78), so it is refused as a retired kind
+        for src in forms("DebugGrantId") {
+            let v = mint_call_violations("nv-stx-agent", &src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("a retired DM registry kind")),
+                "DebugGrantId: {v:?}"
+            );
         }
         // DENY: the helper binary and the CLI have no mint-ids grant
         for pkg in ["nv-stx-helper", "nv-stxctl"] {
@@ -8446,13 +8447,16 @@ mod tests {
         ];
         assert_eq!(retired.len(), 32);
         for (n, c) in retired {
-            assert_eq!(l.kinds.alias(n), Some((*c, true)), "{n}");
+            // DebugGrantId 0x001E was retired by operator ruling q78 (it keeps its code and emits no type)
+            let active = *n != "DebugGrantId";
+            assert_eq!(l.kinds.alias(n), Some((*c, active)), "{n}");
             let m = format!("{}Kind", n.strip_suffix("Id").unwrap());
-            assert_eq!(l.kinds.marker(&m), Some((*c, true)), "{m}");
+            assert_eq!(l.kinds.marker(&m), Some((*c, active)), "{m}");
         }
         // the registry knows the kind the excerpt lacked, and a retired kind resolves as retired
         assert_eq!(l.kinds.alias("ScopedCapabilityId"), Some((0x00D6, true)));
         assert_eq!(l.kinds.alias("UpgradeId"), Some((0x001C, false)));
+        assert_eq!(l.kinds.alias("DebugGrantId"), Some((0x001E, false)));
         let text = include_str!("../../../schemas/workspace/layers.toml");
         assert!(!l.mint.contains_key("kind-codes"));
         assert!(

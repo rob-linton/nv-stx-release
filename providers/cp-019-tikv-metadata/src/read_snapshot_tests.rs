@@ -76,6 +76,8 @@ struct Store {
     snapshots: AtomicUsize,
     tso: AtomicUsize,
     reads: AtomicUsize,
+    /// `get_many` calls, each one batch read whatever its key count (a batching store's round trips).
+    batches: AtomicUsize,
     down: AtomicBool,
 }
 
@@ -113,6 +115,29 @@ impl PolicySnapshot for Raw {
                 .find(|(at, _)| *at <= self.ts)
                 .map(|(_, v)| v.clone())
         }))
+    }
+
+    async fn get_many(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        _max_value_len: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+        self.store.batches.fetch_add(1, Ordering::SeqCst);
+        if self.store.down.load(Ordering::SeqCst) {
+            return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
+        }
+        let rows = self.store.rows.lock().unwrap();
+        Ok(keys
+            .iter()
+            .map(|key| {
+                rows.get(key).and_then(|vs| {
+                    vs.iter()
+                        .rev()
+                        .find(|(at, _)| *at <= self.ts)
+                        .map(|(_, v)| v.clone())
+                })
+            })
+            .collect())
     }
 
     async fn scan(
@@ -529,6 +554,90 @@ fn ct_md_66_another_namespace_is_invisible_and_a_misplaced_value_is_refused() {
         block_on(snap_a.get::<RecordDirectoryEntry>(&dir_key(0x61)))
             .unwrap()
             .is_some()
+    );
+}
+
+#[test]
+fn ct_md_66_get_many_answers_as_get_does_in_one_batch() {
+    let src = Source::default();
+    let (a, b) = (scope(1, 2), scope(1, 3));
+    src.0
+        .commit(publication(&a, generation(0x41), 1, b"root page", None));
+    // B's own entry 0x64, at the same typed key A will ask for
+    src.0
+        .commit(vec![row(&b, &dir_key(0x64), &directory_entry(0x64))]);
+    let mut snap = block_on(open(&src, &a, None)).unwrap();
+    // PRESERVE: answers in key order, an absent key `None`, a key asked twice answered twice, B's entry invisible to A
+    let ks = [
+        dir_key(0x62),
+        dir_key(0x70),
+        dir_key(0x61),
+        dir_key(0x64),
+        dir_key(0x62),
+    ];
+    let reads = src.0.reads.load(Ordering::SeqCst);
+    let got: Vec<Option<RecordDirectoryEntry>> =
+        block_on(snap.get_many::<RecordDirectoryEntry>(&ks))
+            .unwrap()
+            .into_iter()
+            .map(|v| v.map(|v| v.record))
+            .collect();
+    assert_eq!(
+        got,
+        vec![
+            Some(directory_entry(0x62)),
+            None,
+            Some(directory_entry(0x61)),
+            None,
+            Some(directory_entry(0x62)),
+        ]
+    );
+    // one batch read, no per-key read
+    assert_eq!(src.0.batches.load(Ordering::SeqCst), 1);
+    assert_eq!(src.0.reads.load(Ordering::SeqCst), reads);
+    // and each answer is what `get` answers for that key
+    for (k, want) in ks.iter().zip(&got) {
+        let one = block_on(snap.get::<RecordDirectoryEntry>(k))
+            .unwrap()
+            .map(|v| v.record);
+        assert_eq!(&one, want);
+    }
+    // PRESERVE: no keys, no read
+    assert!(
+        block_on(snap.get_many::<RecordDirectoryEntry>(&[]))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(src.0.batches.load(Ordering::SeqCst), 1);
+
+    // DENY: an entry stored under another record's key fails the whole batch with R9's MD_VALUE_MALFORMED
+    let wrong_key = dir_key(0x63).encode(&a).unwrap();
+    src.0.commit(vec![(
+        wrong_key.clone(),
+        value(&a, &wrong_key, &directory_entry(0x61)),
+    )]);
+    let mut snap = block_on(open(&src, &a, None)).unwrap();
+    assert_eq!(
+        code(
+            &block_on(snap.get_many::<RecordDirectoryEntry>(&[dir_key(0x61), dir_key(0x63)]))
+                .unwrap_err()
+        ),
+        md::MD_VALUE_MALFORMED
+    );
+    // DENY: B's value planted at A's key is MD_OWNERSHIP_MISMATCH, as `get` answers it
+    let a_key = dir_key(0x64).encode(&a).unwrap();
+    let (_, b_value) = row(&b, &dir_key(0x64), &directory_entry(0x64));
+    src.0.commit(vec![(a_key, b_value)]);
+    let mut snap = block_on(open(&src, &a, None)).unwrap();
+    assert_eq!(
+        code(&block_on(snap.get_many::<RecordDirectoryEntry>(&[dir_key(0x64)])).unwrap_err()),
+        md::MD_OWNERSHIP_MISMATCH
+    );
+    // a store failure keeps its class, never a short or empty answer (INV-MD-19)
+    src.0.down.store(true, Ordering::SeqCst);
+    assert_eq!(
+        code(&block_on(snap.get_many::<RecordDirectoryEntry>(&[dir_key(0x61)])).unwrap_err()),
+        md::MD_QUORUM_UNAVAILABLE
     );
 }
 

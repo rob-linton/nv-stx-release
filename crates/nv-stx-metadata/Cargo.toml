@@ -29,6 +29,8 @@ nv-stx-types  = { workspace = true }
 prost         = { workspace = true }
 # Zeroises the §3.16 `CredentialAnswer` signing key on drop ("zeroised by both ends after use"); policy class [library].
 zeroize       = { workspace = true }
+# SEAM-18 §3.2 (CT-TEL-03): the §3.16 `SigningKey` implements nv_stx_telemetry::scope::NeverEmit; L2 -> L1, downward
+nv-stx-telemetry = { workspace = true }
 
 # SEAM-01 §3.9 (0.30), INV-WS-40: `test-doubles` adds `MetadataScope::for_test`, a scope without a kernel-minted
 # context, for CP-019's real-TiKV test only. Sealed by `layers.toml [mint.dev-only]`: only CP-019's [dev-dependencies]

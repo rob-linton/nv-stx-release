@@ -4,7 +4,8 @@
 //! - **Authority.** Every upload route needs an unrestricted session of a `node.admin` (the claim's restricted
 //!   host-maintenance session is `AUZ_DENIED`, XO ruling Q5). A session belongs to the principal that reserved it; any
 //!   other caller gets the concealed 404.
-//! - **Kinds.** Every `artifact_kind` except `debug-tool`, which needs development mode (`MGT_DEV_MODE_REQUIRED`).
+//! - **Kinds.** Every `artifact_kind`. The retired `debug-tool` (operator ruling q78; never reuse), which an older peer
+//!   may still send, is `ERR_UNSUPPORTED`, never a malformed message.
 //! - **Chunks.** At most [`MAX_CHUNK_BYTES`] each, digest-checked before the range is recorded; identical overlapping
 //!   bytes are idempotent, different bytes `MGT_UPLOAD_RANGE_CONFLICT`; at most four writes per session at once.
 //! - **Complete** answers 202 and verifies in the background (SEAM-19 §3.15 steps 2-14, production mode, the trust
@@ -357,6 +358,7 @@ pub(crate) fn load_trust_with_source(
 ) -> (TrustSource, Option<TrustPolicy>) {
     match journal {
         JournalTrust::Policy { policy, .. } if admissible_policy(policy) => {
+            warn_retired(policy, TrustSource::Journal);
             return (TrustSource::Journal, Some(policy.clone()));
         }
         // SEAM-19 INV-DEP-52: a corrupt or inadmissible latest 0x8011 record fails closed (S6-R23)
@@ -376,8 +378,23 @@ pub(crate) fn load_trust_with_source(
         Err(_) => (TrustSource::None, None),
     };
     match policy {
-        Some(p) => (source, Some(p)),
+        Some(p) => {
+            warn_retired(&p, source);
+            (source, Some(p))
+        }
         None => (TrustSource::None, None),
+    }
+}
+
+/// One WARN per retired `allowed_kinds`/`allowed_classes` entry the effective policy named (operator ruling q78): the
+/// entry was skipped and is never allowed, and the rest of the policy is in force, so no reprovision is needed.
+fn warn_retired(policy: &TrustPolicy, source: TrustSource) {
+    for entry in &policy.retired_skipped {
+        tracing::warn!(
+            entry = %entry,
+            source = ?source,
+            "trust policy names a retired kind or class (operator ruling q78): skipped, never allowed"
+        );
     }
 }
 
@@ -1179,13 +1196,21 @@ impl PackageHost {
         drop(journal);
         for e in fs::read_dir(&self.staged)?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let recorded = ArtifactDigest::from_str(&name).is_ok_and(|d| known.contains(&d.0));
+            // a tree `<digest>`, or its kept manifest `<digest>.manifest.json` (staged_manifest)
+            let recorded = ArtifactDigest::from_str(&name)
+                .ok()
+                .or_else(|| staged_manifest::digest_of_name(&name))
+                .is_some_and(|d| known.contains(&d.0));
             if !recorded {
                 if !name.starts_with(".tmp-") {
-                    tracing::warn!(f.path = %e.path().display(), "package staging: a staged tree no 0x8030 record names is removed");
+                    tracing::warn!(f.path = %e.path().display(), "package staging: a staged entry no 0x8030 record names is removed");
                 }
                 // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never kept staged
-                let _ = fs::remove_dir_all(e.path());
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = fs::remove_dir_all(e.path());
+                } else {
+                    let _ = fs::remove_file(e.path());
+                }
             }
         }
         served.retain(|digest, _| {
@@ -1316,10 +1341,7 @@ impl PackageHost {
         else {
             return Err("the session has expired");
         };
-        // SEAM-17 OD-MGT-05: a debug tool needs development mode, which this host does not serve
-        if rec.artifact_kind == ArtifactKind::DebugTool
-            || rec.total_size.get() > self.staging_budget.get()
-        {
+        if rec.total_size.get() > self.staging_budget.get() {
             return Err("the reservation is not admitted here");
         }
         let dir = self.dir_of(&rec.upload_id.to_text());
@@ -1528,6 +1550,7 @@ impl PackageHost {
             if s.created && !recorded {
                 // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never left staged
                 let _ = fs::remove_dir_all(self.staged.join(digest.to_string()));
+                staged_manifest::remove(&self.staged, &digest);
             }
             UploadFailure {
                 code: name(code),
@@ -1762,6 +1785,16 @@ impl PackageHost {
         }
     }
 
+    /// The `artifact_kind` of `owner`'s session `id`, if it has one: a console channel request's group follows it
+    /// (WP-D1-02 E1; SEAM-17 §3.14 `ByArtifactKind`). Another principal's session is `None`, like an absent one.
+    pub(crate) fn session_kind(&self, owner: PrincipalId, id: &str) -> Option<ArtifactKind> {
+        self.lock()
+            .sessions
+            .get(id)
+            .filter(|u| u.owner == owner)
+            .map(|u| u.reservation.artifact_kind)
+    }
+
     /// `POST .../uploads`.
     fn reserve(&self, owner: PrincipalId, key: &str, body: &[u8]) -> Answer {
         let refuse = |r: Refusal| Answer::Refused(r);
@@ -1771,6 +1804,14 @@ impl PackageHost {
         };
         if !value.is_object() {
             return malformed();
+        }
+        // an older peer's retired `debug-tool` (operator ruling q78; never reuse) is unsupported, not malformed
+        if value
+            .get("artifact_kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(ArtifactKind::is_retired)
+        {
+            return refuse(Refusal::problem(err::ERR_UNSUPPORTED));
         }
         let Ok(r) = serde_json::from_value::<UploadReservation>(value) else {
             return malformed();
@@ -1785,10 +1826,6 @@ impl PackageHost {
         let expires_in_s = r.expires_in_s.unwrap_or(DEFAULT_EXPIRES_IN_S);
         if expires_in_s == 0 || expires_in_s > MAX_EXPIRES_IN_S {
             return refuse(Refusal::field("expires_in_s"));
-        }
-        // SEAM-17 OD-MGT-05: a debug tool is accepted only in development mode, which this host does not serve yet
-        if r.artifact_kind == ArtifactKind::DebugTool {
-            return refuse(Refusal::problem(mgt::MGT_DEV_MODE_REQUIRED));
         }
         // the release identity is journalled with the session, within the 0x0031 payload's text bound
         if ![
@@ -2393,6 +2430,15 @@ impl PackageHost {
         } else {
             true
         };
+        // the SEAM-19 owner ruling Q1 (8 November 2026): the verified manifest bytes beside the tree, for the core updater
+        // and the debug-tool installer to re-check against the digest
+        if staged_manifest::write(&self.staged, &v.artifact_digest, &v.manifest_bytes, id).is_err()
+        {
+            if created {
+                let _ = fs::remove_dir_all(&dest);
+            }
+            return Err(internal("the staged manifest could not be written"));
+        }
         if let Ok(d) = File::open(&self.staged) {
             let _ = d.sync_all();
         }
@@ -2901,7 +2947,19 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
         // SEAM-17 INV-MGT-34: no packages store on this host is an error, never a silent success
         return refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let owner = session.principal_id;
+    serve(s, head, session.principal_id, p).await
+}
+
+/// The upload routes for `owner`, once the caller is authorized: a `node.admin` session ([`route`]) or a console
+/// channel request that passed SEAM-23 §3.12 as the binding's console delegate (WP-D1-02 E1). Each session is
+/// visible to its owner only.
+pub(crate) async fn serve<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    owner: PrincipalId,
+    p: &Arc<PackageHost>,
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
     let rest = head
         .target
         .strip_prefix(UPLOADS_PATH)
@@ -2943,6 +3001,8 @@ pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
         _ => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID)),
     }
 }
+
+pub(crate) mod staged_manifest;
 
 #[cfg(test)]
 mod tests;

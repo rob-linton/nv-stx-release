@@ -34,6 +34,7 @@ use crate::records::audit_batch::{
 use crate::records::credential;
 use crate::records::multipart;
 use crate::records::namespace_fence;
+use crate::records::object_tags;
 use crate::records::outbox;
 use crate::records::policy_state;
 use crate::records::publication::{
@@ -270,6 +271,9 @@ pub const OP_DELETE_BUCKET: OperationCode = OperationCode(3);
 pub const OP_PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
 /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
 pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
+/// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
+/// write, which the versioning provider admits.
+pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -362,12 +366,14 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, and the two policy writes); any other operation's context never opens one
+        // context (create, delete, the two policy writes and the versioning write); any other operation's context
+        // never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
             OP_PUT_BUCKET_POLICY,
             OP_DELETE_BUCKET_POLICY,
+            OP_PUT_BUCKET_VERSIONING,
         ]
         .contains(&op)
         {
@@ -1404,6 +1410,80 @@ multipart_record!(
     FAMILY_MULTIPART_PART
 );
 
+/// The ObjectTags family tag (§3.4.1).
+pub const FAMILY_OBJECT_TAGS: u8 = 0x15;
+
+/// ObjectTags `0x15` key (§3.4.1): `(bucket_id, key:esc, generation)`, one row per tagged version, next to its
+/// ObjectVersion `0x11` row under the same tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectTagsKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+}
+
+impl ReadSetKey for ObjectTagsKey {
+    const FAMILY: u8 = FAMILY_OBJECT_TAGS;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(ObjectTagsKey);
+
+impl Record for object_tags::ObjectTags {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_TAGS;
+    const SCHEMA_ID: u16 = object_tags::OBJECT_TAGS_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = object_tags::OBJECT_TAGS_SCHEMA_VERSION;
+    type Key = ObjectTagsKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, object_tags::OBJECT_TAGS_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<ObjectTagsKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the version it is stored under (R9's rule), never another version's
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl object_tags::ObjectTags {
+    fn own_key(&self) -> Result<ObjectTagsKey, MdError> {
+        let id16 = |v: &[u8]| -> Result<[u8; 16], MdCodecError> {
+            v.try_into()
+                .map_err(|_| MdCodecError::ValueMalformed("an id is not 16 bytes"))
+        };
+        Ok(ObjectTagsKey {
+            bucket: BucketId::from_bytes(id16(&self.bucket)?)
+                .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
+            key: ObjectKey::from_wire_bytes(&self.key)
+                .map_err(|_| MdCodecError::ValueMalformed("key is not an ObjectKey"))?,
+            generation: InternalGenerationId::from_bytes(id16(&self.generation)?)
+                .map_err(|_| MdCodecError::ValueMalformed("generation is not an id"))?,
+        })
+    }
+
+    /// The tag set as `(key, value)` pairs, in stored (ascending) order.
+    #[must_use]
+    pub fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.tags
+            .iter()
+            .map(|t| (t.key.clone(), t.value.clone()))
+            .collect()
+    }
+}
+
 /// The outbox family tags (§3.4.4; §3.6.6).
 pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;
 pub const FAMILY_OUTBOX_PARTITION_HEAD: u8 = 0x71;
@@ -1540,6 +1620,99 @@ impl ReadSetKey for AuditBatchKey {
 }
 
 read_set_key!(OutboxConsumerKey, AuditBatchKey);
+
+/// IndexEntry and IndexDefinition family tags (§3.4.4; §3.6.5, §3.11).
+pub const FAMILY_INDEX_ENTRY: u8 = 0x50;
+pub const FAMILY_INDEX_DEFINITION: u8 = 0x51;
+
+/// IndexEntry `0x50` key (§3.4.4): `(bucket_id, field_id:u32, typed_value, key:esc, generation)`. Ungrouped (not under
+/// the D37 K1 ObjectGroup), so one index's entries for one value are one contiguous range of the bucket.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexEntryKey {
+    pub bucket: BucketId,
+    pub field_id: u32,
+    pub value: crate::key::IndexValue,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+}
+
+impl ReadSetKey for IndexEntryKey {
+    const FAMILY: u8 = FAMILY_INDEX_ENTRY;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: the typed value keeps its order-preserving encoding; the object key is escaped verbatim
+        k.id(self.bucket.as_bytes())?
+            .u32(self.field_id)
+            .typed(self.value.as_typed())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// IndexDefinition `0x51` key (§3.4.4): `(bucket_id, field_id:u32)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexDefinitionKey {
+    pub bucket: BucketId,
+    pub field_id: u32,
+}
+
+impl ReadSetKey for IndexDefinitionKey {
+    const FAMILY: u8 = FAMILY_INDEX_DEFINITION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?.u32(self.field_id);
+        Ok(())
+    }
+}
+
+read_set_key!(IndexEntryKey, IndexDefinitionKey);
+
+impl Record for crate::records::index::IndexDefinition {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_INDEX_DEFINITION;
+    const SCHEMA_ID: u16 = crate::records::index::INDEX_DEFINITION_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::index::INDEX_SCHEMA_VERSION;
+    type Key = IndexDefinitionKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, crate::records::index::INDEX_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<IndexDefinitionKey>, MdError> {
+        // SEAM-03 INV-MD-38: the definition names the (bucket, field) it is stored under (R9's rule)
+        let bucket = BucketId::from_bytes(self.bucket()?)
+            .map_err(|_| MdCodecError::ValueMalformed("bucket_id is not a BucketId"))?;
+        Ok(Some(IndexDefinitionKey {
+            bucket,
+            field_id: self.field_id,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        match self.self_key()? {
+            Some(k) => Ok(Some(k.encode_in(ns)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Record for crate::records::index::IndexEntry {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_INDEX_ENTRY;
+    const SCHEMA_ID: u16 = crate::records::index::INDEX_ENTRY_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::index::INDEX_SCHEMA_VERSION;
+    type Key = IndexEntryKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, crate::records::index::INDEX_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
 outbox_record!(
     outbox::OutboxConsumer,
     OutboxConsumerKey,
@@ -2477,6 +2650,7 @@ snapshot_record!(
     VersionReleaseRow,
     ManifestPageBody,
     RecordDirectoryEntry,
+    object_tags::ObjectTags,
 );
 
 /// §3.7b: the key bytes of `k` under `scope`, for a read snapshot. Every implementor of [`ReadSnapshot::get`] builds its
@@ -2809,6 +2983,27 @@ pub trait ReadSnapshot: Send {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+
+    /// The records at every key of `ks` as of [`ReadSnapshot::read_ts`], one answer per key in `ks` order (`None` for
+    /// a key with no record, a key asked twice answered twice). Each answer is exactly what [`ReadSnapshot::get`] of
+    /// that key would answer, with the same checks; only the round trips differ. An implementor with a batch read
+    /// overrides it (D36: a 64 MiB GET's plan read its 16 RecordDirectory entries one round trip each). The default
+    /// reads one key at a time, in `ks` order.
+    ///
+    /// # Errors
+    /// As [`ReadSnapshot::get`]; the first failure ends the read, never a short answer in place of it (INV-MD-19).
+    fn get_many<R: SnapshotRecord>(
+        &mut self,
+        ks: &[R::Key],
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<R>>>, MdError>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(ks.len());
+            for k in ks {
+                out.push(self.get::<R>(k).await?);
+            }
+            Ok(out)
+        }
+    }
 
     /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and
     /// the directory entries the caller reads next come from the same timestamp (SEAM-05 R1). `Current` and `Null`

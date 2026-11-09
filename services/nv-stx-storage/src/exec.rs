@@ -72,6 +72,9 @@ pub(crate) mod bed_authority;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;
+// S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod index_feed;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
@@ -83,6 +86,9 @@ pub(crate) mod entropy;
 pub(crate) mod failpoint;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod serve;
+// S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
+#[cfg(any(test, feature = "bed-config-source"))]
+pub(crate) mod versioning;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spans;
@@ -1287,6 +1293,13 @@ pub(crate) fn admit(
                             .user_metadata
                             .iter()
                             .map(|e| (e.name.clone(), e.value.clone()))
+                            .collect(),
+                        // S4.6, PutTarget 7, re-checked by validate_envelope's tag rule; the ObjectTags body checks it
+                        // once more at encode
+                        tags: t
+                            .tags
+                            .iter()
+                            .map(|e| (e.key.clone(), e.value.clone()))
                             .collect(),
                     },
                     _ => PutMetadata::default(),

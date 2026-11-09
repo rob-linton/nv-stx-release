@@ -83,9 +83,11 @@ use tokio_rustls::TlsConnector;
 
 use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
 use super::console::dev;
+use super::console::dispatch;
 use super::console::renew::RenewStore;
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
 use super::listener::OsEntropy;
+use super::package::PackageHost;
 use crate::identity_floors::Keys;
 
 /// R-C7: a console silent for this many heartbeats is dead.
@@ -612,6 +614,7 @@ pub(crate) async fn run(
     state: Arc<ChannelState>,
     renew: Arc<RenewStore>,
     devmode: Option<Arc<crate::devmode::DevMode>>,
+    packages: Option<Arc<PackageHost>>,
 ) {
     let mut t = t;
     // RN-7: f is drawn once for this binding generation (the task's)
@@ -623,7 +626,15 @@ pub(crate) async fn run(
         }
         // T6a: every HELLO reports the mode and epoch as they are at this attempt
         t = with_mode(t, devmode.as_deref());
-        let close = attempt(&t, &keys, &state, &mut renewal, devmode.as_ref()).await;
+        let close = attempt(
+            &t,
+            &keys,
+            &state,
+            &mut renewal,
+            devmode.as_ref(),
+            packages.as_ref(),
+        )
+        .await;
         let was_up = state.is_connected();
         state.set(false);
         state.closed(close);
@@ -657,6 +668,7 @@ async fn attempt(
     state: &ChannelState,
     renewal: &mut Renewal,
     devmode: Option<&Arc<crate::devmode::DevMode>>,
+    packages: Option<&Arc<PackageHost>>,
 ) -> Close {
     let Some(origin) = Origin::of(&t.console_url) else {
         return Close::Config;
@@ -699,7 +711,7 @@ async fn attempt(
     };
     let close = tokio::select! {
         _ = &mut conn => return Close::Ended,
-        c = exchange(client, t, &origin, state, keys, renewal, devmode) => c,
+        c = exchange(client, t, &origin, state, keys, renewal, devmode, packages) => c,
     };
     // the session's handles are gone: let a last SESSION_ERROR leave, bounded
     let _ = tokio::time::timeout(FLUSH, &mut conn).await;
@@ -707,6 +719,10 @@ async fn attempt(
 }
 
 /// The POST, then HELLO / HELLO_ACK and the session loop.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the connection's parts, the renewal and the two hosts"
+)]
 async fn exchange(
     client: h2::client::SendRequest<Bytes>,
     t: &ChannelTarget,
@@ -715,6 +731,7 @@ async fn exchange(
     keys: &Keys,
     renewal: &mut Renewal,
     devmode: Option<&Arc<crate::devmode::DevMode>>,
+    packages: Option<&Arc<PackageHost>>,
 ) -> Close {
     let Ok(mut client) = client.ready().await else {
         return Close::H2;
@@ -759,8 +776,38 @@ async fn exchange(
         buf: Vec::new(),
         unsent: 0,
         devmode: devmode.cloned(),
+        packages: packages.cloned(),
     };
     s.run(t, state, handshake, keys, renewal).await
+}
+
+/// WP-D1-02 E1's agent-only e2e: [`exchange`] (the POST, HELLO / HELLO_ACK and the session) over an h2 connection the
+/// test made, with production timing. TCP and the pinned TLS are [`attempt`]'s, tested on their own.
+#[cfg(test)]
+pub(crate) async fn exchange_over(
+    client: h2::client::SendRequest<Bytes>,
+    t: &ChannelTarget,
+    keys: &Keys,
+    renew: Arc<RenewStore>,
+    packages: Option<Arc<PackageHost>>,
+) -> Close {
+    let Some(origin) = Origin::of(&t.console_url) else {
+        return Close::Config;
+    };
+    let state = ChannelState::default();
+    let mut renewal = Renewal::new(renew, ChannelTiming::PRODUCTION);
+    exchange(
+        client,
+        t,
+        &origin,
+        &state,
+        keys,
+        &mut renewal,
+        // E1's e2e serves the upload routes only; no development-mode state (the card is in Production)
+        None,
+        packages.as_ref(),
+    )
+    .await
 }
 
 /// Why the frame reader stopped.
@@ -805,6 +852,8 @@ struct Session {
     unsent: usize,
     /// The node's development-mode state, read at every `dev.*` request (§3.12 check 8, T6c).
     devmode: Option<Arc<crate::devmode::DevMode>>,
+    /// The packages store behind the channel-delegable upload routes (WP-D1-02 E1).
+    packages: Option<Arc<PackageHost>>,
 }
 
 impl Session {
@@ -1132,6 +1181,16 @@ impl Session {
                                         dev::answer(op, req.request_id, &ctx)
                                     }
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
+                                    // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate
+                                    Ok(ConsoleOp::Http(call)) => {
+                                        dispatch::http(
+                                            call,
+                                            req.request_id,
+                                            tt.binding_id,
+                                            self.packages.as_ref(),
+                                        )
+                                        .await
+                                    }
                                     Err(code) => refusal(req.request_id, code),
                                 };
                                 if let Some(e) = &resp.error {

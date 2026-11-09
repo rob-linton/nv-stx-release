@@ -338,6 +338,8 @@ pub(crate) struct ConsoleHost {
     channel_timing: ChannelTiming,
     /// The node's development-mode state, which the channel's HELLO reports (WP-D1-01 T6a).
     devmode: Option<Arc<crate::devmode::DevMode>>,
+    /// The packages store the channel's delegable upload routes are served from (WP-D1-02 E1).
+    packages: Option<Arc<super::package::PackageHost>>,
 }
 
 /// The running channel task of one active binding.
@@ -418,6 +420,7 @@ impl ConsoleHost {
             channel: Mutex::new(None),
             channel_timing: ChannelTiming::PRODUCTION,
             devmode: None,
+            packages: None,
         })
     }
 
@@ -425,6 +428,17 @@ impl ConsoleHost {
     #[must_use]
     pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
         self.devmode = devmode;
+        self
+    }
+
+    /// The host with the packages store its channel serves the delegable upload routes from (WP-D1-02 E1). Set before
+    /// the first channel starts.
+    #[must_use]
+    pub(crate) fn with_packages(
+        mut self,
+        packages: Option<Arc<super::package::PackageHost>>,
+    ) -> Self {
+        self.packages = packages;
         self
     }
 
@@ -477,6 +491,7 @@ impl ConsoleHost {
             Arc::clone(&state),
             renew,
             self.devmode.clone(),
+            self.packages.clone(),
         ));
         *slot = Some(Channel {
             binding_id: b.binding_id,
@@ -1508,6 +1523,7 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
 
 pub(crate) mod delegation;
 pub(crate) mod dev;
+pub(crate) mod dispatch;
 pub(crate) mod renew;
 
 #[cfg(test)]

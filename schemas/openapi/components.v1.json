@@ -721,7 +721,7 @@
         "properties": {
           "artifact_kind": {
             "type": "string",
-            "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "debug-tool", "profile"],
+            "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"],
             "description": "SEAM-02 §3.7c `ArtifactKind`, immutable for the session (OD-MGT-05)"
           },
           "release": { "$ref": "#/components/schemas/ReleaseIdentity" },

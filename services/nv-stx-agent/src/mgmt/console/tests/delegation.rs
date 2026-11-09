@@ -671,3 +671,84 @@ fn the_state_snapshot_reads_the_journal_at_the_request() {
     assert_eq!(second.delegation_revision, 2);
     assert!(second.journal_high_seq > first.journal_high_seq);
 }
+
+/// A console HTTP request `method path` in `group`, request ID byte `id`, with an operation key.
+fn http_req(id: u8, method: HttpMethod, path: &str, group: ActionGroup) -> ChannelRequest {
+    let mut r = update_req(id, 1);
+    r.op = ChannelOp::Http {
+        method,
+        path: path.to_owned(),
+        query: None,
+    };
+    r.action_group = group;
+    r.body = BodyDescriptor::Empty;
+    r
+}
+
+/// WP-D1-02 E1, SEAM-23 §3.12 checks 6, 7 and 9 for a console HTTP op, against the route registry (SEAM-14 deny/allow
+/// pair). DENY: a node route that is not channel-delegable (`GET /v1/capabilities`), a delegable upload route in the
+/// wrong group (`observe`), a delegable route whose group is outside the effective set, a query string, and an upload
+/// mutation without an operation key (`ERR_IDEMPOTENCY_KEY_REQUIRED`). ALLOW: the upload reserve in `packages` with the
+/// group delegated becomes an [`ConsoleOp::Http`] carrying its method, path, group, key and body; a read needs no key.
+#[test]
+fn a_console_http_op_is_served_only_for_a_delegable_route_in_its_delegated_group() {
+    let card = DelegationCard::new("deleg-http");
+    let mut a = card.auth();
+    let uploads = nv_stx_mgmt_api::package::UPLOADS_PATH;
+    let get_one = format!("{uploads}/up_0123456789ABCDEFGHJKMNPQRS");
+
+    // DENY, check 6: a non-delegable node route, and a delegable route in the wrong group
+    let route = http_req(1, HttpMethod::Get, "/v1/capabilities", ActionGroup::Observe);
+    let wrong_group = http_req(2, HttpMethod::Post, uploads, ActionGroup::Observe);
+    let unknown = http_req(
+        3,
+        HttpMethod::Get,
+        "/v1/no-such-route",
+        ActionGroup::Packages,
+    );
+    let mut query = http_req(4, HttpMethod::Get, &get_one, ActionGroup::Packages);
+    query.op = ChannelOp::Http {
+        method: HttpMethod::Get,
+        path: get_one.clone(),
+        query: Some("x=1".to_owned()),
+    };
+    a.effective.push(ActionGroup::Packages);
+    for r in [route, wrong_group, unknown, query] {
+        assert_eq!(
+            check(&mut a, &r),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{:?}",
+            r.op
+        );
+    }
+
+    // DENY, check 7: the right group, but not in the effective set
+    a.effective.retain(|g| *g != ActionGroup::Packages);
+    let r = http_req(5, HttpMethod::Post, uploads, ActionGroup::Packages);
+    assert_eq!(check(&mut a, &r), Err(con::CON_ACTION_NOT_DELEGATED));
+    a.effective.push(ActionGroup::Packages);
+
+    // DENY, check 9: a mutation without an operation key
+    let mut keyless = http_req(6, HttpMethod::Post, uploads, ActionGroup::Packages);
+    keyless.operation_key = None;
+    assert_eq!(
+        check(&mut a, &keyless),
+        Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+
+    // ALLOW: the reserve, with its key and body, and a keyless read
+    let mut reserve = http_req(7, HttpMethod::Post, uploads, ActionGroup::Packages);
+    reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
+    match check(&mut a, &reserve) {
+        Ok(ConsoleOp::Http(c)) => {
+            assert_eq!((c.method, c.path.as_str()), ("POST", uploads));
+            assert_eq!(c.group, ActionGroup::Packages);
+            assert_eq!(c.operation_key, reserve.operation_key);
+            assert_eq!(c.body, b"{}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut read = http_req(8, HttpMethod::Get, &get_one, ActionGroup::Packages);
+    read.operation_key = None;
+    assert!(matches!(check(&mut a, &read), Ok(ConsoleOp::Http(_))));
+}

@@ -23,7 +23,8 @@ use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
-    create_bucket, delete_bucket, put_bucket_policy,
+    PutBucketVersioningRequest, create_bucket, delete_bucket, put_bucket_policy,
+    put_bucket_versioning,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
@@ -69,6 +70,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
+use super::index_feed::{INDEX_TICK, IndexFeed};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -237,10 +239,36 @@ fn take_grants(
 }
 
 fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
-    plan.and_then(|p| usize::try_from(p.window_size).ok())
-        .unwrap_or(WINDOW_BYTES)
-        .min(io.max_window())
-        .max(1)
+    inline_window(
+        plan.and_then(|p| usize::try_from(p.window_size).ok()),
+        io.max_window(),
+        pow2_window(),
+    )
+}
+
+/// (D36) Whether a GET's inline window is rounded down to a power of two ([`inline_window`]): on by default (XO GO,
+/// 9 November 2026, after the x86 A/B); `NVSTX_GET_POW2_WINDOW=0`, read once per process, turns it off.
+fn pow2_window() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("NVSTX_GET_POW2_WINDOW").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+/// The inline window of a GET: the plan's `window_size` (else [`WINDOW_BYTES`]) at most the session's window cap
+/// (`cap`), never 0, and with `pow2` rounded down to a power of two. A record read is a power-of-two lease and every
+/// `check_block_size` is a power of two (SEAM-04 §3.22, 4 KiB..=1 MiB), so a power-of-two window at least the check
+/// block starts and ends each piece of a lease on its check blocks, and the piece's CRC-32C is derived from the
+/// record's table CRCs (`wire_crc32c`) with no second pass over the bytes. The cap is min(agreed body bound, packet
+/// cap) − 64 (425 864 B on a stock host's 212 992 `wmem_max`), so a relay GET outside the band, served inline at its
+/// 1 MiB plan, took that second pass on every piece, and each window waited on more than one packet.
+fn inline_window(plan: Option<usize>, cap: usize, pow2: bool) -> usize {
+    let w = plan.unwrap_or(WINDOW_BYTES).min(cap).max(1);
+    if pow2 {
+        1usize << (usize::BITS - 1 - w.leading_zeros())
+    } else {
+        w
+    }
 }
 /// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
 const PAYLOAD_TTL_MS: u32 = 10_000;
@@ -406,6 +434,9 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
+    /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
+    index: Option<Arc<IndexFeed>>,
 }
 
 impl ExecHost {
@@ -467,7 +498,21 @@ impl ExecHost {
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
             committed: None,
+            index: None,
         }
+    }
+
+    /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
+    /// `object.committed` event with its version, and a background thread writes the built-in content-type index's
+    /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
+    pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
+        if enabled {
+            let index = Arc::new(IndexFeed::default());
+            spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
+            self.index = Some(index);
+            tracing::info!("exec: the content_type index consumer runs");
+        }
+        self
     }
 
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
@@ -713,6 +758,22 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
         tracing::error!(
             "exec: the object.committed feed thread did not start; no event is delivered"
         );
+    }
+}
+
+/// S4.2 slice (d): the content-type index consumer's thread, one pass every [`INDEX_TICK`] for the life of the process.
+/// It blocks this thread only, never a request.
+fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
+    let spawned = std::thread::Builder::new()
+        .name("md-index-ct".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(INDEX_TICK);
+                rt.block_on(index.run_once(meta.authority()));
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!("exec: the content_type index thread did not start; no entry is written");
     }
 }
 
@@ -1214,6 +1275,9 @@ impl SessionExec {
                         value: value.clone(),
                     })
                     .collect(),
+                // S4.6: the version's stored tag count (ObjectTags 0x15), from the same snapshot; the lb renders
+                // x-amz-tagging-count when above 0
+                tag_count: head.tag_count,
                 served: (!whole).then(|| px::ByteRange {
                     start: meta.range.start(),
                     end_exclusive: meta.range.end_exclusive(),
@@ -1451,6 +1515,7 @@ impl SessionExec {
             Some(&self.host.failpoints),
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
+            self.host.index.as_deref(),
         );
         let args = PutArgs {
             session: &self.session,
@@ -1542,6 +1607,13 @@ impl SessionExec {
                     nv_stx_kernel::authority::op::DELETE_BUCKET_POLICY => {
                         self.put_bucket_policy(&md_scope, *bucket, OWNER_ONLY_POLICY)
                     }
+                    nv_stx_kernel::authority::op::PUT_BUCKET_VERSIONING => self
+                        .put_bucket_versioning(
+                            &md_scope,
+                            *bucket,
+                            &t.document,
+                            super::versioning::installed(),
+                        ),
                     _ => self.delete_bucket(&md_scope, *bucket),
                 };
             }
@@ -1721,6 +1793,71 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
+    /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
+    /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
+    /// stores the state the provider admitted against the record read for update. No build installs one yet.
+    fn put_bucket_versioning(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        document: &[u8],
+        provider: Option<&dyn nv_stx_extension_api::version_lifecycle::VersionLifecycleProvider>,
+    ) -> proto::ResponseEnvelope {
+        let decider = match super::versioning::decider(provider) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(code = %e.code(), "exec: bucket versioning refused (provider)");
+                return failure(RpcStatus::Failed, &e);
+            }
+        };
+        // `validate_target` admitted only the two states; anything else here is a structure fault
+        let Some(to) = super::versioning::requested(document) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = PutBucketVersioningRequest {
+            scope: md_scope,
+            bucket,
+            to,
+            commit_id,
+        };
+        let admit = |from, to| {
+            decider.admit_change(
+                super::versioning::state_of(from),
+                super::versioning::state_of(to),
+            )
+        };
+        match self.host.rt.block_on(put_bucket_versioning(
+            self.host.meta.authority(),
+            &req,
+            &admit,
+        )) {
+            Ok(_) => {
+                tracing::info!("exec: bucket versioning committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                            bucket: bucket.as_bytes().to_vec(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused");
                 failure(status, &e)
             }
         }
@@ -1945,11 +2082,16 @@ impl SessionExec {
             .collect();
         let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
-        let committed_event_id = match self.host.committed.as_deref() {
-            Some(feed) => match feed.event_id() {
-                Some(id) => Some(id),
-                None => return code(RpcStatus::Internal, err::ERR_INTERNAL),
-            },
+        // (S4.2 (d): an enabled content-type index consumes the same event)
+        let minted = self
+            .host
+            .committed
+            .as_deref()
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.host.index.as_deref().map(IndexFeed::event_id));
+        let committed_event_id = match minted {
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
             None => None,
         };
         let req = CompleteRequest {
@@ -1992,6 +2134,16 @@ impl SessionExec {
                             nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
                         ),
                         Err(e) => feed.publish_failed(&a.ctx, bucket, e),
+                    }
+                }
+                if let Some(index) = self.host.index.as_deref() {
+                    match &done {
+                        Ok(_) => index.committed(
+                            &a.ctx,
+                            bucket,
+                            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                        ),
+                        Err(e) => index.publish_failed(&a.ctx, bucket, e),
                     }
                 }
                 complete_answer(done)
@@ -2761,6 +2913,51 @@ mod tests {
         }
     }
 
+    /// With `pow2`, the inline window is a power of two at most the plan and the cap, so every piece of a power-of-two
+    /// lease starts and ends on a check block at least as small (the table CRCs derive its CRC-32C). DENY: the stock
+    /// host's cap (425 864 B) and the hard cap's 1 048 512 B are never sent as such; PRESERVE: the inline plan's
+    /// 256 KiB and a power-of-two cap pass through unchanged, and off (the default) the window is unchanged.
+    #[test]
+    fn an_inline_window_is_a_power_of_two_that_tiles_every_lease_on_its_check_blocks() {
+        const KIB: usize = 1024;
+        let p2 = |plan: Option<usize>, cap: usize| inline_window(plan, cap, true);
+        // a declined relay GET's 1 MiB plan on a stock host, and on one whose packet cap admits the hard cap
+        assert_eq!(p2(Some(1024 * KIB), 425_864), 256 * KIB);
+        assert_eq!(p2(Some(1024 * KIB), 1024 * KIB - 64), 512 * KIB);
+        // the inline plan's own window, and a power-of-two cap, unchanged; the plan-less 60 KiB window floors to 32 KiB
+        assert_eq!(p2(Some(256 * KIB), 425_864), 256 * KIB);
+        assert_eq!(p2(Some(1024 * KIB), 1024 * KIB), 1024 * KIB);
+        assert_eq!(p2(None, usize::MAX), 32 * KIB);
+        assert_eq!(p2(Some(0), 425_864), 1);
+        // off: the clamped window as before
+        assert_eq!(inline_window(Some(1024 * KIB), 425_864, false), 425_864);
+        assert_eq!(inline_window(None, usize::MAX, false), WINDOW_BYTES);
+        assert_eq!(inline_window(Some(0), 425_864, false), 1);
+        // every lease (4 KiB..=1 MiB) cut at the window: each piece starts on, and ends on or at the lease's end of,
+        // every check block size up to the window
+        for cap in [425_864, 1024 * KIB - 64, 300 * KIB, 64 * KIB + 1] {
+            let w = p2(Some(1024 * KIB), cap);
+            assert!(w.is_power_of_two() && w <= cap, "{cap}: {w}");
+            let mut lease = 4 * KIB;
+            while lease <= 1024 * KIB {
+                let mut bs = 4 * KIB;
+                while bs <= w.min(lease) {
+                    let mut at = 0;
+                    while at < lease {
+                        let end = (at + w).min(lease);
+                        assert!(
+                            at % bs == 0 && (end % bs == 0 || end == lease),
+                            "{cap} {lease} {bs} {at}"
+                        );
+                        at = end;
+                    }
+                    bs *= 2;
+                }
+                lease *= 2;
+            }
+        }
+    }
+
     #[test]
     fn a_relay_plan_is_relayed_only_inside_the_size_band() {
         use nv_stx_rpc::exec::{RELAY_BAND_MAX, RELAY_BAND_MIN};
@@ -2908,20 +3105,39 @@ mod tests {
     }
 
     /// Stage 1: a GET's window is the plan's `window_size` where the stream can carry it, else the stream's cap; a
-    /// plan-less dispatch and the test doubles keep the 64 KiB frame's window; never 0.
+    /// plan-less dispatch and the test doubles take the 64 KiB frame's window; never 0. `get_window` applies the
+    /// process's power-of-two switch (on unless `NVSTX_GET_POW2_WINDOW=0`) to exactly that rule.
     #[test]
     fn a_get_window_follows_the_plan_up_to_the_streams_cap() {
         let plan = |window_size: u32| px::TransportPlan {
             window_size,
             ..Default::default()
         };
-        let w = |p: Option<&px::TransportPlan>, cap: usize| get_window(p, &Capped(cap));
-        assert_eq!(w(Some(&plan(262_144)), 425_000), 262_144);
-        assert_eq!(w(Some(&plan(262_144)), 212_000), 212_000);
-        assert_eq!(w(Some(&plan(65_536)), 425_000), 65_536);
-        assert_eq!(w(None, 425_000), WINDOW_BYTES);
-        assert_eq!(w(Some(&plan(262_144)), 0), 1);
-        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), WINDOW_BYTES);
+        let off = |p: Option<&px::TransportPlan>, cap: usize| {
+            inline_window(p.map(|p| p.window_size as usize), cap, false)
+        };
+        assert_eq!(off(Some(&plan(262_144)), 425_000), 262_144);
+        assert_eq!(off(Some(&plan(262_144)), 212_000), 212_000);
+        assert_eq!(off(Some(&plan(65_536)), 425_000), 65_536);
+        assert_eq!(off(None, 425_000), WINDOW_BYTES);
+        assert_eq!(off(Some(&plan(262_144)), 0), 1);
+        for (p, cap) in [
+            (Some(plan(262_144)), 425_000),
+            (Some(plan(262_144)), 212_000),
+            (None, 425_000),
+            (Some(plan(262_144)), 0),
+        ] {
+            assert_eq!(
+                get_window(p.as_ref(), &Capped(cap)),
+                inline_window(
+                    p.as_ref().map(|p| p.window_size as usize),
+                    cap,
+                    pow2_window()
+                )
+            );
+        }
+        let slices = if pow2_window() { 32_768 } else { WINDOW_BYTES };
+        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), slices);
     }
 
     /// A session whose keepalive serves for its whole slice, as `ConnStream`'s does, and counts its calls.

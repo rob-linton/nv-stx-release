@@ -51,6 +51,9 @@ struct Observation {
   char vendor_lib_version[32] = {};
   // Task 2b-ii (plan E6): the build implements the EC engine. Not an observation: set by the backend.
   bool ec_engine = false;
+  // WP-M0-09 task 2 (S0.9 PR B): the build implements the decompress engine (LZ4 block and raw DEFLATE). Not an
+  // observation: set by the backend.
+  bool decompress_engine = false;
 };
 
 // Fills one nvstx_engine_caps_t per engine kind 1..8, in kind order. Rules (plan D4):
@@ -65,6 +68,11 @@ struct Observation {
 //    64 bytes (shim choices: DOCA's own alignment and k/m limits have no devinfo query; qualify in M0). PRESENT is
 //    not qualification: vendor-pins.toml keeps matrix_kinds = "qualify-in-M0", so the report says
 //    present_unqualified and production never uses it (SEAM-10 §3.12)
+//  - S0.9 PR B: with `decompress_engine` set and the LZ4 block or the DEFLATE decompress task observed, COMPRESS is
+//    PRESENT with direction DECOMPRESS only (the shim never runs COMPRESS on BF3, §3.7), the algorithm bits of the
+//    observed decompress tasks only (LZ4 = the block task; LZ4 stream sets no bit, OD-FFI-15), max_task_bytes the
+//    smaller of their observed max buffer sizes, and max_sge 1 (the shim submits one source and one destination
+//    buffer). vendor-pins.toml keeps fence_proof qualify-in-M0, so the report says present_unqualified
 void map(const Observation &o, nvstx_engine_caps_t *out8) noexcept;
 
 }  // namespace doca_caps

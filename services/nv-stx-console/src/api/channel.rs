@@ -1818,8 +1818,34 @@ impl Console {
             pending_delegation: None,
             desired: None,
         };
+        // the redeemed authorization the device came from, as a consuming redeem leaves it; it requested every action
+        // group, so these channel tests may delegate any set (the PATCH ceiling reads `requested_actions` from it)
+        let a = crate::store::DeviceAuthorization {
+            id: d.device_authorization_id.clone(),
+            node_id: d.node_id.clone(),
+            mk_spki_hex: d.mk_spki_hex.clone(),
+            request_nonce_hex: String::new(),
+            binding_generation: g,
+            fingerprint: d.fingerprint.clone(),
+            requested_actions: ActionGroup::ALL
+                .iter()
+                .map(|x| x.name().to_owned())
+                .collect(),
+            user_code: String::new(),
+            device_code_sha256_hex: String::new(),
+            created_unix_ms: d.registered_unix_ms,
+            expires_unix_ms: d.registered_unix_ms,
+            state: crate::store::AuthState::Redeemed,
+            delegated_actions: d.delegated_actions.clone(),
+            approved_by: None,
+            failed_approvals: 0,
+            last_poll_seq: 0,
+            last_poll_unix_ms: 0,
+            slow_downs: 0,
+            redeemed_unix_ms: Some(d.registered_unix_ms),
+        };
         self.store
-            .transact(|_| Ok::<_, ()>((vec![Rec::Device(d)], ())))
+            .transact(|_| Ok::<_, ()>((vec![Rec::Authorization(a), Rec::Device(d)], ())))
             .expect("store the device");
         c.chain
     }

@@ -7,6 +7,9 @@
 //! - `console devices list`: `GET /v1/system/registered-devices`, the console's registry.
 //! - `console devices show <node_id>` (slice 3): `GET /v1/system/registered-devices/{node_id}`, one registered card; an
 //!   unknown card is the console's concealed 404, exit 5.
+//! - `console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups]
+//!   [--actions a,b,…]`: `PATCH /v1/system/registered-devices/{node_id}`; each member given replaces that set whole
+//!   ([`devices_set`]).
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
 //!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
 //!   one pending authorization a card displays.
@@ -27,6 +30,10 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console grants list` and `console grants show <eg_id>` (WP-D1-14; SEAM-23 §3.4.5):
+//!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
+//!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
+//!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -49,7 +56,7 @@ use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
-use nv_stx_types::id::DeviceAuthorizationId;
+use nv_stx_types::id::{DeviceAuthorizationId, EnrollmentGrantId};
 
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
@@ -60,6 +67,8 @@ use crate::remote::{
 const REGISTERED_DEVICES_PATH: &str = "/v1/system/registered-devices";
 /// The device authorizations (SEAM-23 §3.4.3).
 const DEVICE_AUTHORIZATIONS_PATH: &str = "/v1/system/device-authorizations";
+/// The unattended enrollment grants (SEAM-23 §3.4.5).
+const ENROLLMENT_GRANTS_PATH: &str = "/v1/system/enrollment-grants";
 /// The seam's default delegation for an enrolled card (SEAM-23 §3.5.3, the PDK-role default column): `standard` (groups
 /// 1-6) plus `dev`, in code order; group 8 `transfer` is never in a default (OD-CON-14).
 const DEFAULT_ACTIONS: [&str; 7] = [
@@ -85,6 +94,8 @@ pub(crate) enum ConsoleCommand {
     DevicesList,
     /// `console devices show <node_id>`: `GET /v1/system/registered-devices/{node_id}`.
     DevicesShow(String),
+    /// `console devices set <node_id> --if-match <rev> …` ([`devices_set`]).
+    DevicesSet(devices_set::SetCommand),
     /// `console authorizations list [--user-code <code>]`.
     AuthorizationsList {
         /// The user code a card displays; `None` lists every pending authorization.
@@ -110,6 +121,10 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console grants list`: `GET /v1/system/enrollment-grants`.
+    GrantsList,
+    /// `console grants show <eg_id>`: `GET /v1/system/enrollment-grants/{eg}`.
+    GrantsShow(String),
 }
 
 impl ConsoleCommand {
@@ -117,7 +132,9 @@ impl ConsoleCommand {
     fn mutation(&self) -> bool {
         matches!(
             self,
-            Self::AuthorizationsApprove { .. } | Self::AuthorizationsDeny { .. }
+            Self::AuthorizationsApprove { .. }
+                | Self::AuthorizationsDeny { .. }
+                | Self::DevicesSet(_)
         )
     }
 }
@@ -212,9 +229,23 @@ pub(crate) fn parse_argv_with(
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
     let mut if_match = None;
+    // `devices set`'s repeated flags and switches, in argv order
+    let mut set_flags = Vec::new();
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if devices_set::SWITCHES.contains(&a) {
+            set_flags.push((a, None));
+            continue;
+        }
+        if devices_set::REPEATED.contains(&a) {
+            let v = it
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{a} needs a value"))?;
+            set_flags.push((a, Some(*v)));
+            continue;
+        }
         let slot = match a {
             "--endpoint" => &mut endpoint,
             "--pin" => &mut pin,
@@ -254,6 +285,12 @@ pub(crate) fn parse_argv_with(
                 .map(|_| (*id).to_owned())
                 .map_err(|_| format!("{id} is not a node ID (nd_…)"))?,
         ),
+        ["console", "devices", "set", id] => ConsoleCommand::DevicesSet(devices_set::parse(
+            id,
+            if_match.take(),
+            actions_flag.take(),
+            &std::mem::take(&mut set_flags),
+        )?),
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
@@ -287,19 +324,36 @@ pub(crate) fn parse_argv_with(
                 reason: reason.to_owned(),
             }
         }
+        ["console", "grants", "list"] => ConsoleCommand::GrantsList,
+        ["console", "grants", "show", id] => ConsoleCommand::GrantsShow(
+            EnrollmentGrantId::parse_text(id)
+                .map(|_| (*id).to_owned())
+                .map_err(|_| format!("{id} is not an enrollment grant ID (eg_…)"))?,
+        ),
         _ => {
             return Err(
-                "console authority serves `console devices list|show <node_id>`, `console authorizations list \
+                "console authority serves `console devices list|show <node_id>`, `console devices set <node_id> \
+                 --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
+                 `console groups …`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`; node verbs need node authority"
+                 [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
+                 <text>]` and `console grants list|show <eg_id>`; node verbs need node authority"
                     .to_owned(),
             );
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
     if if_match.is_some() {
-        return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
+        return Err(
+            "--if-match belongs to `console groups rename|delete` and `console devices set` only"
+                .to_owned(),
+        );
+    }
+    if !set_flags.is_empty() {
+        return Err(
+            "--label, --no-labels, --group and --no-groups belong to `console devices set` only"
+                .to_owned(),
+        );
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
@@ -307,7 +361,8 @@ pub(crate) fn parse_argv_with(
     let deny = matches!(command, ConsoleCommand::AuthorizationsDeny { .. });
     if !approve && (fingerprint.is_some() || actions_flag.is_some()) {
         return Err(
-            "--fingerprint and --actions belong to `console authorizations approve` only"
+            "--fingerprint belongs to `console authorizations approve` only, --actions to it and `console \
+             devices set`"
                 .to_owned(),
         );
     }
@@ -481,6 +536,8 @@ pub(crate) fn run(
     let (target, approve) = match &c.command {
         ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
         ConsoleCommand::DevicesShow(id) => (format!("{REGISTERED_DEVICES_PATH}/{id}"), None),
+        ConsoleCommand::GrantsList => (ENROLLMENT_GRANTS_PATH.to_owned(), None),
+        ConsoleCommand::GrantsShow(id) => (format!("{ENROLLMENT_GRANTS_PATH}/{id}"), None),
         ConsoleCommand::AuthorizationsList { user_code: None } => {
             (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
         }
@@ -505,6 +562,9 @@ pub(crate) fn run(
             Some(Decision::Deny { reason }),
         ),
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::DevicesSet(s) => {
+            return devices_set::run(c, s, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -592,7 +652,12 @@ pub(crate) fn run(
     }
 }
 
+mod devices_set;
 mod groups;
+
+/// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
+/// pair with the next argument.
+pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
 
 #[cfg(test)]
 mod tests;

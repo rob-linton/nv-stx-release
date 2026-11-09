@@ -256,6 +256,9 @@ pub enum SuccessOutcome<'a> {
     },
     /// `PutBucketPolicy` (WP-D0-17 PR-2): `204` with no body.
     PutBucketPolicy,
+    /// `PutBucketVersioning` (S4.6 slice 1): `200` with no body, as S3 answers. Only after the version-lifecycle
+    /// provider admitted the change and storage committed it.
+    PutBucketVersioning,
     /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
     GetBucketPolicy {
         /// The stored document, rendered verbatim.
@@ -292,6 +295,8 @@ pub enum SuccessOutcome<'a> {
         range: Option<ContentRange>,
         /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
         user_metadata: &'a [(&'a [u8], &'a [u8])],
+        /// The version's stored tag count (S4.6); above 0 it is rendered as `x-amz-tagging-count`.
+        tag_count: u32,
         /// The object's bytes, or the range's.
         body: Vec<u8>,
     },
@@ -307,15 +312,18 @@ pub enum SuccessOutcome<'a> {
         version_id: Option<&'a [u8]>,
         /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
         user_metadata: &'a [(&'a [u8], &'a [u8])],
+        /// The version's stored tag count (S4.6); above 0 it is rendered as `x-amz-tagging-count`.
+        tag_count: u32,
         /// The object's logical length in bytes.
         content_length: u64,
     },
-    /// `GetObjectTagging` (S4.6, pilot): `200` with a `Tagging` document whose `TagSet` is empty. No version holds tags
-    /// yet: a PUT or COPY that would store any (`x-amz-tagging`, a `REPLACE` tagging directive) is refused 501, and
-    /// PutObjectTagging is not served, so every version's tag set is empty.
+    /// `GetObjectTagging` (S4.6, pilot): `200` with a `Tagging` document holding the resolved version's stored tag set
+    /// (empty for an untagged version). A PutObject stores its `x-amz-tagging`; a COPY carries the source's set.
     GetObjectTagging {
         /// The public version ID; `None` for an unversioned bucket.
         version_id: Option<&'a [u8]>,
+        /// The stored tags, `(key, value)`, in stored (ascending key) order.
+        tags: &'a [(&'a [u8], &'a [u8])],
     },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
@@ -371,6 +379,8 @@ pub enum SuccessOutcome<'a> {
         range: Option<ContentRange>,
         /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
         user_metadata: &'a [(&'a [u8], &'a [u8])],
+        /// The version's stored tag count (S4.6); above 0 it is rendered as `x-amz-tagging-count`.
+        tag_count: u32,
         /// The bytes the body will carry: the object's length, or the range's.
         content_length: u64,
     },

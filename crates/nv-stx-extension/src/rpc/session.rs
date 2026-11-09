@@ -533,6 +533,10 @@ fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError>
         Some(recv::ResultView::Ack) => Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("an Ack is no gate decision"),
         }),
+        // SEAM-16 INV-EXT-18: a pre-publish proposal answers no metadata gate either; it is never a pass
+        Some(recv::ResultView::PrePublish(_)) => Ok(GateOutcome::Indeterminate {
+            reason: BoundedReason::new("a pre-publish proposal is no gate decision"),
+        }),
         Some(recv::ResultView::Error(_)) => Err(ExtError::HookError),
         None => Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("empty hook result"),
@@ -544,9 +548,12 @@ fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError>
 fn event_outcome(r: &recv::InvokeResultView<'_>) -> Result<(), ExtError> {
     match r.outcome.and_then(|o| o.result) {
         Some(recv::ResultView::Ack) => Ok(()),
-        Some(recv::ResultView::Decision(_) | recv::ResultView::Error(_)) | None => {
-            Err(ExtError::HookError)
-        }
+        Some(
+            recv::ResultView::Decision(_)
+            | recv::ResultView::PrePublish(_)
+            | recv::ResultView::Error(_),
+        )
+        | None => Err(ExtError::HookError),
     }
 }
 

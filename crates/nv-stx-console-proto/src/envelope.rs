@@ -11,7 +11,9 @@
 //!
 //! Request key 14 `dev` ([`DevBinding`], WP-D1-01 T6a; nv-stx3's ruling as SEAM-23/SEAM-17 owner, 8 November 2026):
 //! `{1: node_id id128, 2: binding_generation uint ≥ 1, 3: principal id128 (PrincipalId), 4: dev_session_id id128,
-//! 5: development_epoch uint ≥ 1, ? 6: grant_id id128 (DebugGrantId), 7: ttl_ms 1000-900000}`. It is present exactly
+//! 5: development_epoch uint ≥ 1, ? 6: grant_id id128, 7: ttl_ms 1000-900000}`. Key 6 was a `DebugGrantId`; that kind
+//! (SEAM-02 0x001E `db`) is retired by operator ruling q78 with no Rust type, so key 6 is carried as an untyped
+//! [`Id128`] (non-zero), never minted or interpreted by this crate. It is present exactly
 //! when key 8 is a named `dev.*` operation. Unlike every other nested map here, an unknown key in it is refused, never
 //! ignored: it carries authority, so a new key comes with a new feature bit.
 //!
@@ -36,8 +38,8 @@ use std::num::NonZeroU64;
 
 use nv_stx_dcbor::DValue;
 use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
-use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::{DebugGrantId, DevSessionId, NodeId, OperationId, PrincipalId, RequestId};
+use nv_stx_types::id::{DevSessionId, NodeId, OperationId, PrincipalId, RequestId};
+use nv_stx_types::{ArtifactDigest, Id128};
 
 use crate::action_groups::ActionGroup;
 use crate::cbor::{
@@ -351,8 +353,8 @@ pub struct DevBinding {
     pub dev_session_id: DevSessionId,
     /// Key 5.
     pub development_epoch: NonZeroU64,
-    /// Key 6: required by process-affecting operations only.
-    pub grant_id: Option<DebugGrantId>,
+    /// Key 6: required by process-affecting operations only. Untyped: its kind, `DebugGrantId`, is retired (q78).
+    pub grant_id: Option<Id128>,
     /// Key 7: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`], relative to receipt.
     pub ttl_ms: u64,
 }
@@ -414,9 +416,7 @@ impl DevBinding {
                 "key 14.5 development_epoch is not a uint >= 1",
             )?,
             grant_id: field(e, 6)
-                .map(|g| {
-                    DebugGrantId::from_bytes(id16(g, GRANT)?).map_err(|_| BodyError::Rule(GRANT))
-                })
+                .map(|g| Id128::from_bytes(id16(g, GRANT)?).map_err(|_| BodyError::Rule(GRANT)))
                 .transpose()?,
             ttl_ms,
         })

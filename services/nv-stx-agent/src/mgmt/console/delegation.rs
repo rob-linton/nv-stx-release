@@ -15,17 +15,21 @@
 //!   4. `request_id` not among the session's last 4 096 (`CON_REPLAY_REJECTED`);
 //!   5. the local deadline (receipt + `ttl_ms`) has not passed (`CON_REQUEST_EXPIRED`);
 //!   6. the op is a §3.13 console-originated named operation, or a `dev.*` op this card serves, carrying its fixed
-//!      group (`CON_ACTION_NOT_DELEGATED`); node routes are not dispatched by this card yet and get the same code. A
+//!      group, or (WP-D1-02 E1) a node route the SEAM-17 registry marks `channel_delegable` with exactly the request's
+//!      `action_group` and no query (`CON_ACTION_NOT_DELEGATED`; a cluster-only route is `CON_AUTHORITY_MISMATCH`). A
 //!      `dev.*` op also needs `channel.dev` negotiated on this session AND the binding's own `console_role` (`0x8021`
-//!      key 16) `pdk` (nv-stx3's T6c ruling; never the role a HELLO_ACK claims);
+//!      key 16) `pdk` (nv-stx3's T6c ruling; never the role a HELLO_ACK claims); a `dev_only` node route is never
+//!      dispatched as a route (`CON_ACTION_NOT_DELEGATED`);
 //!   7. the group is in the effective delegated set (`CON_ACTION_NOT_DELEGATED`), except `con.delegation.update`, the
 //!      op that sets that set (R-C3-1);
 //!   8. a `dev.*` op's development binding (key 14): `node_id` is this card (`CON_TARGET_MISMATCH`), its binding
 //!      generation is the request's key 4 (`CON_BINDING_STALE`), the node is in `Development` at that
 //!      `development_epoch` now (`CON_MODE_EPOCH_STALE`), and the deadline, receipt + min(key 12, key 14.7), has not
 //!      passed (`CON_REQUEST_EXPIRED`); a grant is not needed by any op served yet;
-//!   9. a mutation carries an `operation_key` (`ERR_IDEMPOTENCY_KEY_REQUIRED`); a `dev.*` read is exempt, and a key
-//!      it carries is ignored.
+//!   9. a mutation carries an `operation_key` (`ERR_IDEMPOTENCY_KEY_REQUIRED`): every §3.13 op, and every node route
+//!      other than `GET` and `HEAD`; a `dev.*` read is exempt, and a key it carries is ignored.
+//!
+//!   A node route that passes is dispatched by [`super::dispatch`] (step 10) as the binding's console delegate.
 //!
 //!   `con.desired_state.put` and `con.transfer.offer` pass the checks and are answered `ERR_UNSUPPORTED`: their
 //!   handlers are later work. The `dev.*` ops are [`super::dev::DEV_OPS`].
@@ -47,13 +51,16 @@ use nv_stx_console_proto::binding::{
     self, BINDING_RECORD_TYPE, BindingState, ConsoleBinding, Established, PAYLOAD_VERSION,
 };
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_UPDATE_OP,
-    DEV_OP_PREFIX, DelegationAnswer, DelegationUpdate, console_op_group,
+    AllowedHeader, BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse,
+    DELEGATION_UPDATE_OP, DEV_OP_PREFIX, DelegationAnswer, DelegationUpdate, HttpMethod,
+    console_op_group,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::map::problem::http_status_for;
 use nv_stx_errors::map::rpc::ErrorStatus;
 use nv_stx_errors::{ErrorCode, con, err, registry};
+use nv_stx_mgmt_api::package::UPLOADS_PATH;
+use nv_stx_mgmt_api::route::{self, ChannelGroup};
 use nv_stx_types::id::{ConsoleBindingId, NodeId, RequestId};
 use tokio::time::Instant;
 
@@ -76,6 +83,37 @@ pub(crate) enum ConsoleOp {
     Dev(&'static DevOp),
     /// A §3.13 operation this card has no handler for yet (`ERR_UNSUPPORTED`).
     Unimplemented,
+    /// A channel-delegable node route (WP-D1-02 E1), dispatched by [`super::dispatch::http`].
+    Http(HttpCall),
+}
+
+/// A node route call that passed the §3.12 checks: the route's method and path, the request's `operation_key` (the
+/// route's `Idempotency-Key`), its allowlisted headers and its body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpCall {
+    pub(crate) method: &'static str,
+    pub(crate) path: String,
+    /// The request's `action_group` (checks 6 and 7 passed for it); dispatch checks that the route's own group
+    /// (SEAM-17 §3.14 `ByArtifactKind` for the uploads) is this one.
+    pub(crate) group: ActionGroup,
+    pub(crate) operation_key: Option<String>,
+    /// Lowercase names (the request's key-11 allowlist).
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
+/// The console-proto group of a SEAM-17 registry group (the same §3.25 table).
+const fn proto_group(g: ChannelGroup) -> ActionGroup {
+    match g {
+        ChannelGroup::Observe => ActionGroup::Observe,
+        ChannelGroup::Packages => ActionGroup::Packages,
+        ChannelGroup::Installations => ActionGroup::Installations,
+        ChannelGroup::CoreUpgrade => ActionGroup::CoreUpgrade,
+        ChannelGroup::NodeConfig => ActionGroup::NodeConfig,
+        ChannelGroup::ServiceOps => ActionGroup::ServiceOps,
+        ChannelGroup::Dev => ActionGroup::Dev,
+        ChannelGroup::Transfer => ActionGroup::Transfer,
+    }
 }
 
 /// One session's view for the §3.12 checks: the binding's identity and generations, the effective set and the
@@ -184,6 +222,53 @@ impl SessionAuth {
         // 5. the local deadline
         if now > received + std::time::Duration::from_millis(req.ttl_ms) {
             return Err(con::CON_REQUEST_EXPIRED);
+        }
+        // 6. a node route (WP-D1-02 E1): a registry row, node authority, channel-delegable under exactly this group
+        if let ChannelOp::Http {
+            method,
+            path,
+            query,
+        } = &req.op
+        {
+            // no delegable route takes a query
+            if query.is_some() {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            let Some((row, _)) = route::resolve(method.name(), path) else {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            };
+            if !row.authorities.node {
+                return Err(con::CON_AUTHORITY_MISMATCH);
+            }
+            // the uploads' group follows the artifact kind (SEAM-17 §3.14 ByArtifactKind): `core` → core_upgrade and
+            // every other kind → the registry's packages; dispatch checks the kind against the request's group
+            let uploads = path == UPLOADS_PATH || path.starts_with(&format!("{UPLOADS_PATH}/"));
+            let group_ok = row.channel_group.map(proto_group) == Some(req.action_group)
+                || (uploads && req.action_group == ActionGroup::CoreUpgrade);
+            if !row.channel_delegable || row.dev_only || !group_ok {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            // 7. the effective set
+            if !self.effective.contains(&req.action_group) {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            // 9. a mutation needs its operation key
+            let read = matches!(method, HttpMethod::Get | HttpMethod::Head);
+            if !read && req.operation_key.is_none() {
+                return Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED);
+            }
+            return Ok(ConsoleOp::Http(HttpCall {
+                method: method.name(),
+                path: path.clone(),
+                group: req.action_group,
+                operation_key: req.operation_key.clone(),
+                headers: req
+                    .headers
+                    .iter()
+                    .map(|(h, v)| (h.name().to_owned(), v.clone()))
+                    .collect(),
+                body: req.body.bytes().to_vec(),
+            }));
         }
         // 6. a §3.13 console-originated op or a served dev.* op, with its fixed group; dev.* only with channel.dev on a
         //    pdk binding

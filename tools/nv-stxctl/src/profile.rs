@@ -379,9 +379,15 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             "--authority" => &mut authority_flag,
             _ => {
                 rest.push(a);
-                // every remote option takes a value: it stays with its option and is never read as a word
+                // every remote option takes a value (it stays with its option and is never read as a word), except
+                // the console's value-less switches: reading the next argument as their value would hide a following
+                // `--endpoint` or `--pin` from the retarget rule below and send the profile's token to that target
                 if a.starts_with("--") {
-                    let v = it.next().copied();
+                    let v = if crate::console::VALUELESS_SWITCHES.contains(&a) {
+                        None
+                    } else {
+                        it.next().copied()
+                    };
                     rest.extend(v);
                     opts.push((a, v));
                 } else {
