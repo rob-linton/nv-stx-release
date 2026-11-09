@@ -222,8 +222,8 @@ pub struct Representation {
 }
 
 /// `0x0302`, family `0x11`. Fields 1-19 are the immutable core section; 20 is reserved for the core
-/// `published_under` and refused until defined; 21 is the optional core `payload_sha256` (R19, 0.24); 64 is the
-/// optional provider attachment (R5, 0.20).
+/// `published_under` and refused until defined; 21 is the optional core `payload_sha256` (R19, 0.24); 22 the inline
+/// payload (B4); 23 the optional upload link (q87 MP2); 64 is the optional provider attachment (R5, 0.20).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ObjectVersion {
     #[prost(bytes = "vec", tag = "1")]
@@ -274,6 +274,12 @@ pub struct ObjectVersion {
     /// `payload_sha256` present. Read it through [`ObjectVersion::inline`].
     #[prost(bytes = "vec", tag = "22")]
     pub inline_payload: Vec<u8>,
+    /// q87 MP2: empty = absent (not a Complete, or one published before MP2); otherwise the 16-byte `UploadId` whose
+    /// Complete published this ASSEMBLY version, only with `manifest_root`. A linked version's part records belong to
+    /// its upload (retired by the upload-level gate), never to the version. Read it through
+    /// [`ObjectVersion::upload_link`].
+    #[prost(bytes = "vec", tag = "23")]
+    pub upload_id: Vec<u8>,
     /// Empty = absent (no versioning/lock provider bound); otherwise the DM-CBE of one `ProviderAttachment`, whose
     /// provider bytes MD never interprets (R5).
     #[prost(bytes = "vec", tag = "64")]
@@ -499,6 +505,13 @@ impl Body for ObjectVersion {
                 return Err(bad("payload_sha256 on a delete marker"));
             }
         }
+        // SEAM-03 INV-MD-38: q87 MP2, the upload link is absent or one non-zero id, and only a manifest version has one
+        if !self.upload_id.is_empty() {
+            id(&self.upload_id, "upload_id is not a 16-byte non-zero id")?;
+            if self.manifest_root.is_none() {
+                return Err(bad("upload_id without manifest_root"));
+            }
+        }
         Ok(())
     }
 }
@@ -514,6 +527,12 @@ impl ObjectVersion {
     /// B4: the object's bytes when the version carries them inline (field 22), else `None`.
     pub fn inline(&self) -> Option<&[u8]> {
         (!self.inline_payload.is_empty()).then_some(self.inline_payload.as_slice())
+    }
+
+    /// q87 MP2: the upload whose Complete published this version (field 23), or `None` (never 16 zero bytes in place
+    /// of absence; a body that never passed [`decode_body`] with another length is `None` too).
+    pub fn upload_link(&self) -> Option<[u8; 16]> {
+        <[u8; 16]>::try_from(self.upload_id.as_slice()).ok()
     }
 }
 

@@ -1455,6 +1455,7 @@
         "x-nv-stx-feature": "API-B03",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
@@ -1688,6 +1689,7 @@
         "x-nv-stx-feature": "API-B09",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
@@ -1808,6 +1810,7 @@
         "x-nv-stx-feature": "API-P14",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
@@ -2164,6 +2167,7 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
@@ -2289,6 +2293,7 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 1048576,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
@@ -2434,6 +2439,7 @@
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
@@ -2502,6 +2508,7 @@
         "x-nv-stx-feature": "API-B28",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
