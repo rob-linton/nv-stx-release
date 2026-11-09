@@ -5987,10 +5987,7 @@ mod bed_rerun {
             /// every namespace known at once with that many unsealed events (the sealer paused: nothing drains it).
             fn reserved(
                 preload: Option<u64>,
-            ) -> (
-                Arc<BenchAck>,
-                Arc<crate::exec::audit_sealer::AuditSealer>,
-            ) {
+            ) -> (Arc<BenchAck>, Arc<crate::exec::audit_sealer::AuditSealer>) {
                 let sealer = Arc::new(crate::exec::audit_sealer::AuditSealer::new(
                     [1; 16], None, None,
                 ));
@@ -6029,10 +6026,7 @@ mod bed_rerun {
                     );
                     if refused {
                         let f = r.expect_err("DENY: refused at the floor, never answered");
-                        assert_eq!(
-                            f.error.code(),
-                            nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL
-                        );
+                        assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
                         assert_eq!(f.error.effect(), Effect::None);
                         assert_eq!(ack.fallbacks(), before + 1, "fell_back counts it");
                         assert_eq!(ack.pending(tid(BUCKET)), 0, "no early place");
@@ -6167,7 +6161,10 @@ mod bed_rerun {
                 assert_eq!(ack.pending(tid(BUCKET)), 0, "the place is released");
                 held.release();
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
-                assert!(held.seen().is_empty(), "the carrier is abandoned: nothing published");
+                assert!(
+                    held.seen().is_empty(),
+                    "the carrier is abandoned: nothing published"
+                );
                 assert_eq!(sync.count(), 0);
                 assert_eq!(
                     store.metas.lock().unwrap().len(),
@@ -6193,10 +6190,9 @@ mod bed_rerun {
                     req: &PublishRequest<'_>,
                 ) -> Result<PublishOutcome, NvStxError> {
                     if self.publishes.fetch_add(1, AtomicOrdering::SeqCst) < 2 {
-                        return Err(NvStxError::builder(
-                            nv_stx_errors::md::MD_OUTBOX_BACKPRESSURE,
-                        )
-                        .build());
+                        return Err(
+                            NvStxError::builder(nv_stx_errors::md::MD_OUTBOX_BACKPRESSURE).build(),
+                        );
                     }
                     self.committed.lock().unwrap().push(req.commit_id);
                     Ok(PublishOutcome {
@@ -6241,7 +6237,8 @@ mod bed_rerun {
             /// under the same commit and lands; it is never withdrawn and never counted lost. The code is `transient`,
             /// the class the start's replay waits out rather than quarantining.
             #[test]
-            fn e3b3_outbox_backpressure_after_a_one_sync_answer_stays_pending_and_is_never_withdrawn() {
+            fn e3b3_outbox_backpressure_after_a_one_sync_answer_stays_pending_and_is_never_withdrawn()
+             {
                 let backpressure =
                     NvStxError::builder(nv_stx_errors::md::MD_OUTBOX_BACKPRESSURE).build();
                 assert!(crate::exec::bench_ack::transient(&backpressure));
@@ -6264,7 +6261,11 @@ mod bed_rerun {
                 assert!(c.audit.clone().unwrap().required, "one-sync");
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
                 assert_eq!(port.publishes.load(AtomicOrdering::SeqCst), 3);
-                assert_eq!(port.markers.load(AtomicOrdering::SeqCst), 2, "Absent: Pending");
+                assert_eq!(
+                    port.markers.load(AtomicOrdering::SeqCst),
+                    2,
+                    "Absent: Pending"
+                );
                 assert_eq!(
                     port.reconciles.load(AtomicOrdering::SeqCst),
                     0,

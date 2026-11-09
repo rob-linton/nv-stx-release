@@ -59,9 +59,7 @@ fn cursor(mem: &Mem, s: &MetadataScope, partition: u16, acked_order: u64) {
 
 /// The verdict of a PUT with no pending places of its own.
 fn verdict(sealer: &AuditSealer) -> Verdict {
-    sealer
-        .reserve()
-        .verdict(&ctx(), bucket(), |_| 0, 0, false)
+    sealer.reserve().verdict(&ctx(), bucket(), |_| 0, 0, false)
 }
 
 /// ALLOW: the load reads every head and cursor in ONE transaction (one begin, one rollback, no commit), counts
@@ -159,9 +157,12 @@ fn e3b3_an_ambiguous_commit_is_unknown_until_its_reload_lands() {
     let ns = ns_key(&c);
     let epoch = sealer.reserve().begin_load(ns).unwrap();
     sealer.committed_somewhere(&c, bucket());
-    sealer
-        .reserve()
-        .end_load(ns, epoch, block_on(read_parts(&mem, &scope(&c))), Instant::now());
+    sealer.reserve().end_load(
+        ns,
+        epoch,
+        block_on(read_parts(&mem, &scope(&c))),
+        Instant::now(),
+    );
     assert_eq!(verdict(&sealer), Verdict::Unknown);
     // the sealer's next pass reloads it
     let _ = block_on(sealer.run_once(&mem));
@@ -195,7 +196,13 @@ fn e3b3_the_tier_comes_from_tier_of_at_its_boundaries() {
     r.preload(8);
     // one pending place of the namespace's bucket: 9, the floor
     assert_eq!(
-        r.verdict(&c, bucket(), |bs| u64::from(bs.contains(&bucket())), 0, false),
+        r.verdict(
+            &c,
+            bucket(),
+            |bs| u64::from(bs.contains(&bucket())),
+            0,
+            false
+        ),
         Verdict::Floor(ReserveTier::MutationFloor)
     );
     // ...unless it is the asking PUT's own

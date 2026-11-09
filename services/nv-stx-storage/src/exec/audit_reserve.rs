@@ -477,7 +477,8 @@ impl AuditReserve {
     /// TEST ONLY: the reading of `ns` in events (`None`: Unknown or unseen).
     #[cfg(test)]
     pub(crate) fn unsealed(&self, ns: NsKey) -> Option<u64> {
-        self.with(|m| m.get(&ns).and_then(Reading::unsealed)).flatten()
+        self.with(|m| m.get(&ns).and_then(Reading::unsealed))
+            .flatten()
     }
 }
 

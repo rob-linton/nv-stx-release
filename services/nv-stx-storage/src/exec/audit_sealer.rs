@@ -521,8 +521,10 @@ impl AuditSealer {
             let Some(epoch) = self.reserve.begin_load(ns) else {
                 continue;
             };
-            let scope =
-                MetadataScope::for_maintenance(&ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+            let scope = MetadataScope::for_maintenance(
+                &ctx,
+                Deadline::after(Instant::now(), STEP_DEADLINE),
+            );
             let read = super::audit_reserve::read_parts(md, &scope).await;
             self.reserve.end_load(ns, epoch, read, Instant::now());
         }
