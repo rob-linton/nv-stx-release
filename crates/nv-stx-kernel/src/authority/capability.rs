@@ -1028,14 +1028,15 @@ fn read_from_unresolved(
             key,
             selector: PublicVersionSelector::Current,
         } => key,
+        // the tagging slice's condition 2 (SEAM-14 owner) stands: an `ObjectMetadata` token binds `Current` only
         ObjectTarget::Unresolved {
             key,
             selector: PublicVersionSelector::Id(t),
-        } if t.generation() == generation => key,
+        } if t.generation() == generation && row.kind != CapKind::ObjectMetadata => key,
         ObjectTarget::Unresolved {
             key,
             selector: PublicVersionSelector::Null,
-        } => key,
+        } if row.kind != CapKind::ObjectMetadata => key,
         _ => return Err(refused("K1", "a read generation for a named version")),
     };
     let Some(bucket) = ctx.bucket() else {

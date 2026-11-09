@@ -311,7 +311,7 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 23);
+        assert_eq!(all.unregistered().bits().count(), 128 - 24);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
