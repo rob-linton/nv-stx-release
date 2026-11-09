@@ -636,8 +636,7 @@ mod tests {
 
     /// A fresh `queue/` and `results/` under the temporary directory, for one test.
     fn helper_dirs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        let root =
-            std::env::temp_dir().join(format!("nvstx-submit-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("nvstx-submit-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (q, r) = (root.join("queue"), root.join("results"));
         std::fs::create_dir_all(&q).unwrap();
@@ -725,10 +724,7 @@ mod tests {
                         let got = submit(&q, &r, &req, std::time::Duration::from_secs(10))
                             .unwrap()
                             .expect("a result in time");
-                        assert_eq!(
-                            got,
-                            (Outcome::Executed, None, req.request_id.to_string())
-                        );
+                        assert_eq!(got, (Outcome::Executed, None, req.request_id.to_string()));
                     }
                 })
             })
