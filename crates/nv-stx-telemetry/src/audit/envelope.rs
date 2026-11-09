@@ -315,6 +315,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_DESIRED_STATE_UPDATED, &LEAF),
         (kinds::CON_DEV_SESSION_INVALIDATED, &LEAF),
         (kinds::CON_DEVICE_GROUP_CHANGED, &LEAF),
+        (kinds::CON_SOURCE_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
@@ -385,6 +386,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConDesiredStateUpdated(_) => kinds::CON_DESIRED_STATE_UPDATED,
         Details::ConDevSessionInvalidated(_) => kinds::CON_DEV_SESSION_INVALIDATED,
         Details::ConDeviceGroupChanged(_) => kinds::CON_DEVICE_GROUP_CHANGED,
+        Details::ConSourceChanged(_) => kinds::CON_SOURCE_CHANGED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
@@ -874,6 +876,10 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::ConSourceChanged(c) => {
+            ensure(id16(&c.source_id), "details.source_id")?;
+            ensure((1..=3).contains(&c.change), "details.change")
+        }
         Details::TelAuditRefusalCeilingReached(c) => ensure(c.ceiling >= 1, "details.ceiling"),
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {

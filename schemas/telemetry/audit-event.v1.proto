@@ -302,6 +302,7 @@ message AuditDetails {
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
     ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
     ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
+    ConSourceChanged con_source_changed = 720915;                     // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -459,6 +460,14 @@ message ConDelegationUpdated {
 // ruling D329g-R7). The group is the envelope's target; never its name.
 message ConDeviceGroupChanged {
   uint32 change = 1;                            // 1-3: 1 created, 2 renamed, 3 deleted
+}
+
+// con.source.changed: an administrator created, updated or deleted a package source (SEAM-23 §3.16.1; nv-stx3's
+// ruling as SEAM-18 owner, 9 November 2026). The source is also the envelope's target. Identifiers only: never the
+// base URL, the allowed hosts or the credential reference (write-only, SEAM-17 INV-MGT-13).
+message ConSourceChanged {
+  bytes source_id = 1;                          // 16 B, the PackageSourceId (`po`)
+  uint32 change = 2;                            // 1-3: 1 created, 2 updated, 3 deleted
 }
 
 // --- SEAM-18 members ---

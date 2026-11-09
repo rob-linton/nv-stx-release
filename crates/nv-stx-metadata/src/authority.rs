@@ -63,6 +63,7 @@ pub const FAMILY_OBJECT_HEAD: u8 = 0x10;
 pub const FAMILY_OBJECT_VERSION: u8 = 0x11;
 pub const FAMILY_OBJECT_VERSION_ORDER: u8 = 0x19;
 pub const FAMILY_PROCESSING_STATE: u8 = 0x81;
+pub const FAMILY_PLUGIN_BINDING: u8 = 0x80;
 
 /// PolicyStripe `scope_kind` values (§3.4.4 `0x05`): `0x01` namespace (`scope_id` zero), `0x02` bucket.
 pub const STRIPE_SCOPE_NAMESPACE: u8 = 0x01;
@@ -2313,6 +2314,331 @@ pub fn check_outbox_run(
     Ok(())
 }
 
+/// One [`GuardedTxn::outbox_class_after`] answer: the events of one class among those read, and how far the read went,
+/// so a consumer's cursor moves past the events of other classes it never sees.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutboxClassPage {
+    /// The events of the asked class, in commit order.
+    pub events: Vec<(OutboxEventKey, outbox::OutboxEvent)>,
+    /// The last commit order the read covered (`after` when it read nothing). Every event up to it that is not in
+    /// `events` is of another class.
+    pub through: u64,
+    /// The read stopped at its limit: more events may follow `through`.
+    pub more: bool,
+}
+
+/// The class filter of [`GuardedTxn::outbox_class_after`] over one checked [`GuardedTxn::outbox_after`] answer `run`
+/// (gap-free from `after + 1`, [`check_outbox_run`]): only the events whose `type` names `class`; an unregistered type
+/// never matches.
+#[must_use]
+pub fn outbox_class_page(
+    run: Vec<(OutboxEventKey, outbox::OutboxEvent)>,
+    after: u64,
+    limit: u32,
+    class: EventClass,
+) -> OutboxClassPage {
+    let more = run.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
+    let through = run.last().map_or(after, |(k, _)| k.commit_order);
+    let events = run
+        .into_iter()
+        .filter(|(_, e)| outbox::class_of(&e.r#type) == Some(class))
+        .collect();
+    OutboxClassPage {
+        events,
+        through,
+        more,
+    }
+}
+
+/// The most rows one [`GuardedTxn::scan`] returns (the §3.23 batch size; a longer read pages with
+/// [`ScopedRange::after`]).
+pub const MAX_SCAN_READ: u32 = 256;
+
+/// One [`GuardedTxn::scan`] answer: each row's typed key with its decoded record, in key order.
+pub type ScanRows<R> = Vec<(<R as Record>::Key, Versioned<R>)>;
+
+/// The [`GuardedTxn::scan`] limit rule: 1..=[`MAX_SCAN_READ`] (INV-MD-08).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` outside it.
+pub fn check_scan_limit(limit: u32) -> Result<(), MdError> {
+    if limit == 0 || limit > MAX_SCAN_READ {
+        return Err(MdCodecError::KeyMalformed("scan limit outside 1..=256").into());
+    }
+    Ok(())
+}
+
+/// §3.7 `scan`: a typed key read back from a scanned row, the inverse of [`RecordKey::encode`] (INV-MD-06: only this
+/// crate parses key bytes).
+pub trait ScanKey: RecordKey + Sized {
+    /// The family whose keys this type parses.
+    const FAMILY: u8;
+    /// Parses the tuple after the family header (the reader is finished by [`Self::decode_under`]).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a tuple of another shape.
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError>;
+    /// Parses a key read back under `scope`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's family header, of another shape or with trailing bytes.
+    fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, Self::FAMILY, key)?;
+        let k = Self::decode_tail(&mut r)?;
+        r.finish()?;
+        Ok(k)
+    }
+}
+
+impl ScanKey for ObjectHeadKey {
+    const FAMILY: u8 = FAMILY_OBJECT_HEAD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let key = ObjectKey::from_wire_bytes(&r.esc()?)
+            .map_err(|_| MdCodecError::KeyMalformed("object key is not an ObjectKey"))?;
+        Ok(Self { bucket, key })
+    }
+}
+
+/// A record whose key tuple starts with an `id128` a [`ScopedRange`] may name, so a scan can stay inside it: ObjectHead
+/// `0x10` (its bucket).
+///
+/// The lead is a [`BucketId`] for every family that has one today, named directly: an associated `type Lead = BucketId`
+/// is a type alias of an ID kind, which SEAM-01's mint scan refuses in a crate with no `[mint.kinds]` row (INV-WS-40).
+pub trait LeadKeyed: Record {
+    /// The lead's key bytes. `None` is the all-zero lead, only for a family whose §3.4.2 row marks its first component
+    /// zero-when-absent (PluginBinding `0x80`'s namespace-level `scope_id`); a `Some` that is all-zero is refused.
+    fn lead_id(lead: &BucketId) -> Option<[u8; 16]>;
+}
+
+impl LeadKeyed for ObjectHead {
+    fn lead_id(lead: &BucketId) -> Option<[u8; 16]> {
+        Some(*lead.as_bytes())
+    }
+}
+
+// The version release row (0x81) is not a ScanKey: D37 K1 groups it under its object's 0xE7 prefix, so a namespace's
+// release rows are no longer one 0x81 range; a reader reaches one through its object's head.
+
+/// A PluginBinding `0x80` key (§3.6.11 R22, R23): `(scope_id, binding_id, inv_u64(generation))`. A binding key names a
+/// bucket, a binding and a generation ≥ 1. The bucket's binding-set head row is the same family at the all-zero binding
+/// and generation 0 ([`Self::head`]), so it sorts first under the bucket. A reader gets it by key and reads the bindings
+/// with [`ScopedRange::after`] it. v1 has bucket scope only (R22), so the scope is never all-zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginBindingKey {
+    bucket: BucketId,
+    binding: Option<BindingId>,
+    generation: u64,
+}
+
+impl PluginBindingKey {
+    /// The key of `binding` at `generation` in `bucket`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for generation 0 (the head row's position).
+    pub fn binding(bucket: BucketId, binding: BindingId, generation: u64) -> Result<Self, MdError> {
+        if generation == 0 {
+            return Err(MdCodecError::KeyMalformed("a binding generation is >= 1").into());
+        }
+        Ok(Self {
+            bucket,
+            binding: Some(binding),
+            generation,
+        })
+    }
+
+    /// The key of `bucket`'s binding-set head row (R23).
+    #[must_use]
+    pub fn head(bucket: BucketId) -> Self {
+        Self {
+            bucket,
+            binding: None,
+            generation: 0,
+        }
+    }
+
+    /// The bucket.
+    #[must_use]
+    pub fn bucket(&self) -> BucketId {
+        self.bucket
+    }
+
+    /// The binding, or `None` for the head row.
+    #[must_use]
+    pub fn binding_id(&self) -> Option<BindingId> {
+        self.binding
+    }
+
+    /// The binding generation (0 for the head row).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether this is the head row's key.
+    #[must_use]
+    pub fn is_head(&self) -> bool {
+        self.binding.is_none()
+    }
+}
+
+impl ReadSetKey for PluginBindingKey {
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: the head row is the zero-when-absent binding at generation 0 (§3.4.2)
+        k.id(self.bucket.as_bytes())?
+            .id_or_zero(self.binding.as_ref().map(BindingId::as_bytes))?
+            .inv_u64(self.generation);
+        Ok(())
+    }
+}
+
+read_set_key!(PluginBindingKey);
+
+impl ScanKey for PluginBindingKey {
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-07: v1 has bucket scope only (R22), and a scanned row is a binding, never the head row, which
+        // a reader gets by key and scans after
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("scope_id is not a BucketId"))?;
+        let binding = BindingId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("binding_id is not a BindingId"))?;
+        Self::binding(bucket, binding, r.inv_u64()?)
+    }
+}
+
+/// A bucket's bindings are the rows under its `scope_id`.
+impl LeadKeyed for crate::records::plugin_binding::PluginBinding {
+    fn lead_id(lead: &BucketId) -> Option<[u8; 16]> {
+        Some(*lead.as_bytes())
+    }
+}
+
+impl Record for crate::records::plugin_binding::PluginBinding {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    const SCHEMA_ID: u16 = crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION;
+    type Key = PluginBindingKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<PluginBindingKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket, binding and generation it is stored under (R22, R9's rule)
+        Ok(Some(PluginBindingKey::binding(
+            self.bucket()?,
+            self.binding()?,
+            self.generation,
+        )?))
+    }
+}
+
+impl Record for crate::records::plugin_binding::BindingSetHead {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    const SCHEMA_ID: u16 = crate::records::plugin_binding::BINDING_SET_HEAD_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION;
+    type Key = PluginBindingKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
+/// §3.7 `ScopedRange`: the rows of one family `R` in the transaction's own scope, optionally only those under one lead
+/// ([`LeadKeyed`]), resumed after a typed key. It holds no key bytes: the bounds are built by this crate under the
+/// scope [`GuardedTxn::scan`] runs in ([`Self::bounds`]), so a range can never name another namespace (INV-MD-02,
+/// INV-MD-07).
+pub struct ScopedRange<R: Record> {
+    /// `Some(None)`: the zero-when-absent lead ([`LeadKeyed::lead_id`]).
+    lead: Option<Option<[u8; 16]>>,
+    after: Option<R::Key>,
+    _record: core::marker::PhantomData<fn() -> R>,
+}
+
+impl<R: Record> ScopedRange<R> {
+    /// Every row of `R`'s family in the scope.
+    #[must_use]
+    pub fn family() -> Self {
+        Self {
+            lead: None,
+            after: None,
+            _record: core::marker::PhantomData,
+        }
+    }
+
+    /// The rows of `R`'s family in the scope whose key starts with `lead`.
+    #[must_use]
+    pub fn lead(lead: &BucketId) -> Self
+    where
+        R: LeadKeyed,
+    {
+        Self {
+            lead: Some(R::lead_id(lead)),
+            ..Self::family()
+        }
+    }
+
+    /// Resumes after `key` (exclusive): the last key of the previous page. It must lie inside this range.
+    #[must_use]
+    pub fn after(mut self, key: R::Key) -> Self {
+        self.after = Some(key);
+        self
+    }
+
+    /// The key bounds under `scope`: `[start, strinc(header ‖ lead))`, with `start` just past the resume key when one
+    /// is named.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero `Some` lead or a
+    /// resume key outside the range (INV-MD-07: refused, never clamped).
+    pub fn bounds(&self, scope: &MetadataScope) -> Result<crate::key::KeyRange, MdError> {
+        // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
+        if R::DOMAIN != DomainClass::Namespace {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut p = scope.key(R::FAMILY)?;
+        if let Some(lead) = &self.lead {
+            // a named lead is never all-zero; the zero lead only as its family's zero-when-absent value (§3.4.2)
+            p.id_or_zero(lead.as_ref())?;
+        }
+        let prefix = p.as_bytes().to_vec();
+        let end = crate::key::strinc(&prefix)?;
+        let start = match &self.after {
+            None => prefix,
+            Some(k) => {
+                let mut s = k.encode(scope)?;
+                if !s.starts_with(&prefix) {
+                    return Err(
+                        MdCodecError::KeyMalformed("scan resume key outside its range").into(),
+                    );
+                }
+                // the least key above `s`: `s` itself is the previous page's last row
+                s.push(0x00);
+                s
+            }
+        };
+        Ok(crate::key::KeyRange { start, end })
+    }
+}
+
 /// One event a mutation writes into its namespace's outbox, in its own transaction ([`GuardedTxn::emit`], §3.12). The
 /// event ID is kernel-minted (SEAM-02 0x0022: "Kernel, inserted by CP-019"): MD inserts it and draws none (INV-MD-59).
 #[derive(Clone)]
@@ -2962,8 +3288,9 @@ pub trait GuardedTxn: Send {
     /// §3.12 `read_outbox`, the bounded subset for the audit sealer (WP-D0-11 (e) slice 2c): at most `limit` (≤
     /// [`MAX_OUTBOX_READ`]) events of this namespace's `partition` with `commit_order > after`, in order, read (not
     /// locked) at the transaction's read timestamp, over [`outbox_after_range`] only. Every row passes the §3.5 owner
-    /// check and [`check_outbox_run`]. No class filter: the caller sees every class, and the caller is storage's own
-    /// sealer, never a facade (INV-MD-07). Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    /// check and [`check_outbox_run`]. No class filter: the caller sees every class (a consumer of one class reads
+    /// through [`outbox_class_after`](Self::outbox_class_after)), and the caller is storage's own code, never a facade
+    /// (INV-MD-07). Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
     ///
     /// # Errors
     /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a partition outside `0..P` or a `limit` of 0 or
@@ -2977,6 +3304,46 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, outbox::OutboxEvent)>, MdError>> + Send
     {
         let _ = (partition, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// §3.12 `read_outbox` with its class filter: the [`outbox_after`](Self::outbox_after) read of `partition` after
+    /// `after` (at most `limit` events), answered as only the events of `class`, plus how far the read went
+    /// ([`OutboxClassPage::through`]), so a consumer advances its cursor past the other classes without receiving them
+    /// (Frontier v1: class-filter skips are never gaps). The consumer passes the one class its OutboxConsumer `0x72`
+    /// `class_filter` registers. The read, the owner check and [`check_outbox_run`] are `outbox_after`'s; the filter
+    /// runs on the checked run, inside the implementor.
+    ///
+    /// # Errors
+    /// As [`outbox_after`](Self::outbox_after).
+    fn outbox_class_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+        class: EventClass,
+    ) -> impl Future<Output = Result<OutboxClassPage, MdError>> + Send {
+        let read = self.outbox_after(partition, after, limit);
+        async move { Ok(outbox_class_page(read.await?, after, limit, class)) }
+    }
+    /// §3.7 `scan`: at most `limit` (1..=[`MAX_SCAN_READ`]) rows of `r` in key order, read (not locked) at the
+    /// transaction's read timestamp, over [`ScopedRange::bounds`] under this transaction's scope only (INV-MD-07).
+    /// Every row passes the §3.5 owner check and its body's own rules before it is released (INV-MD-05), and its key
+    /// is parsed back through [`ScanKey`]. A short answer means the range is exhausted; resume a full one with
+    /// [`ScopedRange::after`]. Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` of 0 or above [`MAX_SCAN_READ`] and as
+    /// [`ScopedRange::bounds`]; `MD_SCOPE_VIOLATION` as [`ScopedRange::bounds`]; the store's failure class (never a
+    /// short answer, INV-MD-19); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn scan<R: Record>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let _ = (r, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this
