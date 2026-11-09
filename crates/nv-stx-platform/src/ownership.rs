@@ -73,8 +73,9 @@ impl OwnerId {
     pub const NONE: Self = Self(0);
     /// nv-stx itself.
     pub const NVSTX: Self = Self(1);
-    /// The platform OS (an owner without an adapter: nv-stx observes and waits for the operator).
-    pub const PLATFORM_OS: Self = Self(2);
+    /// The platform OS (an owner without an adapter: nv-stx observes and waits for the operator). SEAM-26 §3.4's
+    /// catalogue: 1 nv-stx, 2 operator-manual, 3 platform-os (as `nv_stx_types::platform::OwnerId::PLATFORM_OS`).
+    pub const PLATFORM_OS: Self = Self(3);
 }
 
 /// A record's state (SEAM-26 §3.5).
