@@ -137,6 +137,34 @@ impl CoreUpdateRequest {
     pub fn file_name(&self) -> String {
         format!("{}.json", self.request_id)
     }
+
+    /// The request's bytes as the agent writes them: the module doc's shape, which [`CoreUpdateRequest::parse`] reads
+    /// back to the same request.
+    ///
+    /// # Errors
+    /// [`RequestInvalid`] when the manifest is not UTF-8 or larger than the container allows, or `journal_seq` is 0.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, RequestInvalid> {
+        if self.manifest.len() > MAX_MANIFEST_BYTES {
+            return Err(RequestInvalid(
+                "the manifest is larger than the container allows",
+            ));
+        }
+        if self.journal_seq == 0 {
+            return Err(RequestInvalid("journal_seq 0"));
+        }
+        let manifest = std::str::from_utf8(&self.manifest)
+            .map_err(|_| RequestInvalid("the manifest is not UTF-8"))?;
+        let v = serde_json::json!({
+            "schema": REQUEST_SCHEMA,
+            "request_id": self.request_id.to_text(),
+            "node_id": self.node_id.to_text(),
+            "journal_seq": self.journal_seq,
+            "expected_development_epoch": self.expected_development_epoch.get(),
+            "action": {"verb": "core_update", "upgrade_id": self.upgrade_id.to_text(),
+                       "artifact": self.artifact.to_string(), "manifest": manifest},
+        });
+        serde_json::to_vec(&v).map_err(|_| RequestInvalid("the request does not encode"))
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +239,18 @@ mod tests {
         );
         assert!(CoreUpdateRequest::parse(dup.as_bytes()).is_err());
         assert!(CoreUpdateRequest::parse(b"\xff").is_err());
+    }
+
+    #[test]
+    fn a_written_request_reads_back_as_itself() {
+        let r = parse(&doc()).unwrap();
+        let bytes = r.to_bytes().unwrap();
+        assert_eq!(CoreUpdateRequest::parse(&bytes).unwrap(), r);
+        let mut bad = r.clone();
+        bad.manifest = vec![0xff];
+        assert!(
+            bad.to_bytes().is_err(),
+            "a manifest that is not UTF-8 is never written"
+        );
     }
 }

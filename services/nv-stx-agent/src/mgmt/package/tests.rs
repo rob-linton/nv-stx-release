@@ -1108,10 +1108,21 @@ fn upload(
     settled(h, token, &id)
 }
 
+/// The staged trees (and anything else but a kept manifest) in `packages/staged`, sorted.
 fn staged(d: &Path) -> Vec<String> {
+    staged_entries(d, false)
+}
+
+/// The kept manifests (`<digest>.manifest.json`) in `packages/staged`, sorted.
+fn staged_manifests(d: &Path) -> Vec<String> {
+    staged_entries(d, true)
+}
+
+fn staged_entries(d: &Path, manifests: bool) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(d.join("packages/staged"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(staged_manifest::SUFFIX) == manifests)
         .collect();
     v.sort();
     v
@@ -1701,6 +1712,14 @@ fn a_signed_artifact_is_verified_and_staged_inert() {
     assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
     let tree = d.0.join("packages/staged").join(SIGNED_DIGEST);
     assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+    // the verified manifest is kept beside the tree, the bytes the digest hashes (SEAM-19 owner ruling Q1)
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{SIGNED_DIGEST}{}", staged_manifest::SUFFIX)]
+    );
+    let digest = ArtifactDigest::from_str(SIGNED_DIGEST).unwrap();
+    let kept = staged_manifest::read(&d.0.join("packages/staged"), &digest).unwrap();
+    assert_eq!(nv_stx_package::sha256(&kept), digest.0);
     assert_eq!(
         fs::read_dir(d.0.join("packages/uploads")).unwrap().count(),
         0
@@ -1908,6 +1927,10 @@ fn refused_artifacts_stage_nothing() {
     );
     assert_eq!(v["failure"]["code"], "DEP_UPLOAD_UNBOUND", "{v}");
     assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    assert!(
+        staged_manifests(&d.0).is_empty(),
+        "a refused artifact keeps no manifest"
+    );
     // ALLOW: the same signed bytes under the right reservation are staged
     let v = upload(
         &h,
@@ -2806,12 +2829,23 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
             let tree = d.0.join("packages/staged").join(digest.to_string());
             fs::create_dir_all(tree.join("bin")).unwrap();
             fs::write(tree.join("bin/tool"), b"tool").unwrap();
+            fs::write(
+                staged_manifest::path(&d.0.join("packages/staged"), &digest),
+                b"{}",
+            )
+            .unwrap();
         }
+        fs::write(d.0.join("packages/staged/stray.json"), b"{}").unwrap();
     }
     let h = host(&d.0, card_facts());
     let p = h.packages.as_ref().unwrap();
     // DENY: the unrecorded tree is gone, and neither it nor the treeless record is served
     assert_eq!(staged(&d.0), vec![recorded.to_string()]);
+    // a kept manifest lives and dies with its tree's record; a stray file goes too
+    assert_eq!(
+        staged_manifests(&d.0),
+        vec![format!("{recorded}{}", staged_manifest::SUFFIX)]
+    );
     assert!(matches!(
         p.staged_record(&unrecorded),
         Err(StagedRefusal::NotServed)
