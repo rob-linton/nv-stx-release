@@ -824,6 +824,7 @@ fn version(gen_: &InternalGenerationId, seq: u64) -> ObjectVersion {
         owner_principal: vec![6; 16],
         payload_sha256: vec![], // R19 (0.24): absent, no whole-object digest recorded
         inline_payload: vec![], // B4: absent, the bytes are in records
+        upload_id: vec![],      // q87 MP2: absent, not a Complete's version
         provider_attachment: vec![], // R5 (0.20): absent, no versioning/lock provider bound
     }
 }

@@ -1070,6 +1070,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             payload_sha256: Vec::new(),
             // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none
             metadata: &no_metadata,
+            // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
+            upload: Some(req.upload_id),
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -1460,6 +1462,8 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             placement_generation: req.placement_generation,
             payload_sha256: Vec::new(),
             metadata: &no_metadata,
+            // q87 MP2 (H1): the parts belong to the upload (its completion set and holds), never to this version
+            upload: Some(req.upload_id),
         };
         let set = version_rows(
             &facts,
@@ -1487,18 +1491,11 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             req.manifest_id,
             root_sha256.clone(),
         ));
-        // design v2 H1: a version superseding a completion of this same upload is handed to nobody: the parts they
-        // share stay referenced, and the upload-level gate reclaims what the head no longer names
+        // design v2 H1: the version taken out of the head is handed off as any overwrite's; when it is a Complete's
+        // (linked, field 23) retire walks none of its parts, which only the upload-level gate reclaims
         let superseded = current
             .as_ref()
             .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
-            .filter(|g| {
-                !upload
-                    .record
-                    .completions
-                    .iter()
-                    .any(|c| c.generation.as_slice() == g.as_slice())
-            })
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
             .filter(|g| *g != req.generation);
         txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
