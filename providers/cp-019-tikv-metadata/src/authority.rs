@@ -21,9 +21,11 @@
 //! - Guards: `HeadCondition` locks and compares the object head. `NamespaceEpoch` reads the NamespaceFence `0x0F`
 //!   record (SEAM-06 `namespace-fence.v1`) as a snapshot read, never a lock, and refuses an absent, stale or inactive
 //!   fence with `LK_NAMESPACE_EPOCH_STALE`. `NoWriterLock` locks the WriterLock `0x12` key in `apply`'s one batch and
-//!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). PolicyGuards, BindingGeneration,
-//!   ProviderProfile, QuotaReservation and RecordLive need record bodies SEAM-03 does not register yet. They are
-//!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
+//!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). `QuotaReservation` (SEAM-21 slice 2,
+//!   SEAM-05 G10) reads the bucket-scope QuotaReservation `0x60` record locked and refuses an absent one with
+//!   `ADM_RESERVATION_FENCED`. PolicyGuards, BindingGeneration, ProviderProfile and RecordLive need record bodies
+//!   SEAM-03 does not register yet. They are refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted
+//!   silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
 //! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
@@ -2494,6 +2496,25 @@ impl GuardedTxn for TikvTxn<'_> {
                 self.absent
                     .push(WriterLockKey { bucket, key }.encode(&self.scope)?);
                 Ok(())
+            }
+            Guard::QuotaReservation { key } => {
+                // SEAM-03 INV-MD-16: the reservation is read locked, so its key enters the write set; SEAM-05 G10
+                // (SEAM-21 slice 2): an absent one was released after its holder was fenced, so the publication that
+                // reserved it can no longer commit on it
+                let r = self
+                    .read::<nv_stx_metadata::records::quota::QuotaReservation>(&key, true)
+                    .await?;
+                match r {
+                    Some(r)
+                        if r.record.state
+                            == nv_stx_metadata::records::quota::RESERVATION_STATE_RESERVED =>
+                    {
+                        Ok(())
+                    }
+                    _ => {
+                        Err(NvStxError::builder(nv_stx_errors::adm::ADM_RESERVATION_FENCED).build())
+                    }
+                }
             }
             _ => Err(unsupported()),
         }

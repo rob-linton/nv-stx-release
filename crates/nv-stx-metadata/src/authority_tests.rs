@@ -180,6 +180,31 @@ fn t2b_policy_state_keys_follow_the_registry() {
         validate_key(&limits).unwrap().1.name,
         "BucketConfigDocument"
     );
+    // Slice 2 of SEAM-21: a bucket's quota reservation (0x60) and its shard (0x61), scope_kind 0x04 Bucket
+    let reservation = nv_stx_types::id::ReservationId::from_bytes([0x51; 16]).unwrap();
+    let r = crate::authority::QuotaReservationKey {
+        bucket,
+        reservation,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut tail = vec![0x04];
+    tail.extend_from_slice(&[0x30; 16]);
+    tail.extend_from_slice(&[0x51; 16]);
+    assert_eq!(r, with(0x60, &tail));
+    assert_eq!(validate_key(&r).unwrap().1.name, "QuotaReservation");
+    let sh = crate::authority::UsageCounterShardKey {
+        bucket,
+        dimension: 0x0004,
+        shard: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut tail = vec![0x04];
+    tail.extend_from_slice(&[0x30; 16]);
+    tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
+    assert_eq!(sh, with(0x61, &tail));
+    assert_eq!(validate_key(&sh).unwrap().1.name, "UsageCounterShard");
     // R14's name bound holds for the key: an empty or 64-byte name never forms a key
     for bad in [Vec::new(), vec![b'n'; 64]] {
         assert!(BucketNameKey { name: bad }.encode(&s).is_err());
