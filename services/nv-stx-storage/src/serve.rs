@@ -557,6 +557,8 @@ async fn start_and_serve(
                 b.meta.clone(),
                 b.source.clone(),
                 service,
+                // SEAM-13 INV-ID-09: the crash replay mints only while storage's own decision verifies now
+                Arc::new(ident.own_admission()),
                 digest,
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),

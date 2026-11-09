@@ -148,6 +148,10 @@ struct Engine {
   std::deque<nvstx_completion_t> ready;           // completed, not yet reaped
   std::vector<std::shared_ptr<Task>> ready_tasks; // tasks of `ready`, same order (released when reaped)
   std::vector<std::shared_ptr<Task>> lost;        // completion dropped by an injected fault
+  // SEAM-10 INV-FFI-09: tasks a fence synthesized while the device may still hold them, kept for the engine's
+  // lifetime. A late device completion is matched by Task address; were a quarantined Task freed, a new task could
+  // reuse its address and take that completion (reported done while its own work is still in the device).
+  std::vector<std::shared_ptr<Task>> fenced;
   std::vector<nvstx_completion_t> delayed;        // FAULT_INJECTION `delay`: visible from the next poll
   std::vector<std::shared_ptr<Task>> delayed_tasks;
   bool closed = false;

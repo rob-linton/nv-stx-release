@@ -2068,6 +2068,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
  "serde_json",
  "zeroize",
 ]
@@ -2076,8 +2077,13 @@ dependencies = [
 name = "nv-stx-authn-reference"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-auth",
+ "nv-stx-extension-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "prost 0.14.4",
+ "tracing",
 ]
 
 [[package]]
@@ -2146,6 +2152,7 @@ dependencies = [
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -2629,6 +2636,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "prost 0.14.4",
+ "rcgen",
  "rustix",
  "rustls",
  "rustls-webpki",
@@ -2672,6 +2680,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "regex",
  "serde",
  "serde_json",
 ]

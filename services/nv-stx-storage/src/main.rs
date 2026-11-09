@@ -20,6 +20,8 @@ mod engines;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
+mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting; opened in a bed-config-source build (the one registration
@@ -35,6 +37,10 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
+// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule;
+// wired with the extension host's worker pool, unit-tested here
+#[allow(dead_code, reason = "wired with the worker pool")]
+mod workers;
 
 use std::process::ExitCode;
 
