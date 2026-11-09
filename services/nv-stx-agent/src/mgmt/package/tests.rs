@@ -349,11 +349,11 @@ fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
     assert_eq!(v["publishers"][0]["keys"], serde_json::json!([key]));
     assert_eq!(
         v["publishers"][0]["allowed_kinds"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(
         v["publishers"][0]["allowed_classes"],
-        serde_json::json!(["core", "debug-tool"])
+        serde_json::json!(["core"])
     );
     assert_eq!(v["freshness"]["sequence"], serde_json::json!(1));
     assert_eq!(v["freshness_max_age_s"], serde_json::json!(86400));
@@ -2002,6 +2002,28 @@ fn a_fixture_policy_is_honoured_only_in_a_bed_build() {
     assert_eq!(staged(&d.0).len(), n, "{:?}", staged(&d.0));
 }
 
+/// Operator ruling q78: an older peer's reservation of the retired `debug-tool` kind is 501 `ERR_UNSUPPORTED` (never
+/// the malformed-message answer), opens no session and binds no idempotency key; ALLOW: the same key then reserves a
+/// `core` upload.
+#[test]
+fn a_retired_debug_tool_reservation_is_unsupported() {
+    let d = tmp("retired");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &dbg);
+    assert_eq!((s, detail(&b)), (501, "ERR_UNSUPPORTED".to_owned()), "{b}");
+    // a kind that never existed stays the malformed-message answer
+    let unknown = reservation("firmware", "0.3.0", SIGNED_DIGEST, 10);
+    assert_eq!(
+        detail(&reserve(&h, &admin, "ik_unknown_0123456789", &unknown).1),
+        "ERR_MALFORMED_MESSAGE"
+    );
+    let core = reservation("core", "0.3.0", SIGNED_DIGEST, 10);
+    let (s, b) = reserve(&h, &admin, "ik_retired_0123456789", &core);
+    assert_eq!(s, 201, "{b}");
+}
+
 #[test]
 fn chunks_are_bounded_checked_and_idempotent() {
     let d = tmp("chunks");
@@ -2023,12 +2045,7 @@ fn chunks_are_bounded_checked_and_idempotent() {
         detail(&reserve(&h, &admin, "ik_chunks_0123456789", &other).1),
         "ERR_IDEMPOTENCY_KEY_REUSED"
     );
-    // a debug tool needs development mode; a missing key is refused
-    let dbg = reservation("debug-tool", "0.3.0", SIGNED_DIGEST, 10);
-    assert_eq!(
-        detail(&reserve(&h, &admin, "ik_debug_0123456789", &dbg).1),
-        "MGT_DEV_MODE_REQUIRED"
-    );
+    // a missing key is refused
     let (s, _, b) = ask(&h, request("POST", UPLOADS_PATH, Some(&admin), "", &body));
     assert_eq!(
         (s, detail(&b)),

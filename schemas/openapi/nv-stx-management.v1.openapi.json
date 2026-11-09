@@ -1084,7 +1084,6 @@
               "plugin",
               "native-dependency",
               "third-party-runtime",
-              "debug-tool",
               "profile"
             ],
             "type": "string"

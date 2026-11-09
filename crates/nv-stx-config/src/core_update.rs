@@ -65,6 +65,23 @@ impl fmt::Display for RequestInvalid {
 
 impl std::error::Error for RequestInvalid {}
 
+/// `helper-request.v1` action verbs that are retired and never reused. An older peer may still queue one, so it gets
+/// its own refusal ([`RequestInvalid::is_retired_verb`]), which the helper answers `ERR_UNSUPPORTED`, never the
+/// generic shape refusal.
+///
+/// `launch_debugger`: retired by operator ruling q78; never reuse.
+pub const RETIRED_VERBS: [&str; 1] = ["launch_debugger"];
+
+/// The rule a request naming a [`RETIRED_VERBS`] verb is refused with.
+const RETIRED_VERB_RULE: &str = "a retired helper verb";
+
+impl RequestInvalid {
+    /// Whether the request named a retired verb ([`RETIRED_VERBS`]).
+    pub fn is_retired_verb(&self) -> bool {
+        self.0 == RETIRED_VERB_RULE
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
@@ -101,6 +118,13 @@ impl CoreUpdateRequest {
         }
         let s = std::str::from_utf8(bytes).map_err(|_| RequestInvalid("not UTF-8"))?;
         let v = crate::strict_json::parse(s).map_err(|_| RequestInvalid("not strict JSON"))?;
+        if v.get("action")
+            .and_then(|a| a.get("verb"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|verb| RETIRED_VERBS.contains(&verb))
+        {
+            return Err(RequestInvalid(RETIRED_VERB_RULE));
+        }
         let raw: Raw = serde_json::from_value(v)
             .map_err(|_| RequestInvalid("not the core_update request shape"))?;
         if raw.schema != REQUEST_SCHEMA {

@@ -4,7 +4,8 @@
 //! - **Authority.** Every upload route needs an unrestricted session of a `node.admin` (the claim's restricted
 //!   host-maintenance session is `AUZ_DENIED`, XO ruling Q5). A session belongs to the principal that reserved it; any
 //!   other caller gets the concealed 404.
-//! - **Kinds.** Every `artifact_kind` except `debug-tool`, which needs development mode (`MGT_DEV_MODE_REQUIRED`).
+//! - **Kinds.** Every `artifact_kind`. The retired `debug-tool` (operator ruling q78; never reuse), which an older peer
+//!   may still send, is `ERR_UNSUPPORTED`, never a malformed message.
 //! - **Chunks.** At most [`MAX_CHUNK_BYTES`] each, digest-checked before the range is recorded; identical overlapping
 //!   bytes are idempotent, different bytes `MGT_UPLOAD_RANGE_CONFLICT`; at most four writes per session at once.
 //! - **Complete** answers 202 and verifies in the background (SEAM-19 §3.15 steps 2-14, production mode, the trust
@@ -357,6 +358,7 @@ pub(crate) fn load_trust_with_source(
 ) -> (TrustSource, Option<TrustPolicy>) {
     match journal {
         JournalTrust::Policy { policy, .. } if admissible_policy(policy) => {
+            warn_retired(policy, TrustSource::Journal);
             return (TrustSource::Journal, Some(policy.clone()));
         }
         // SEAM-19 INV-DEP-52: a corrupt or inadmissible latest 0x8011 record fails closed (S6-R23)
@@ -376,8 +378,23 @@ pub(crate) fn load_trust_with_source(
         Err(_) => (TrustSource::None, None),
     };
     match policy {
-        Some(p) => (source, Some(p)),
+        Some(p) => {
+            warn_retired(&p, source);
+            (source, Some(p))
+        }
         None => (TrustSource::None, None),
+    }
+}
+
+/// One WARN per retired `allowed_kinds`/`allowed_classes` entry the effective policy named (operator ruling q78): the
+/// entry was skipped and is never allowed, and the rest of the policy is in force, so no reprovision is needed.
+fn warn_retired(policy: &TrustPolicy, source: TrustSource) {
+    for entry in &policy.retired_skipped {
+        tracing::warn!(
+            entry = %entry,
+            source = ?source,
+            "trust policy names a retired kind or class (operator ruling q78): skipped, never allowed"
+        );
     }
 }
 
@@ -1324,10 +1341,7 @@ impl PackageHost {
         else {
             return Err("the session has expired");
         };
-        // SEAM-17 OD-MGT-05: a debug tool needs development mode, which this host does not serve
-        if rec.artifact_kind == ArtifactKind::DebugTool
-            || rec.total_size.get() > self.staging_budget.get()
-        {
+        if rec.total_size.get() > self.staging_budget.get() {
             return Err("the reservation is not admitted here");
         }
         let dir = self.dir_of(&rec.upload_id.to_text());
@@ -1791,6 +1805,14 @@ impl PackageHost {
         if !value.is_object() {
             return malformed();
         }
+        // an older peer's retired `debug-tool` (operator ruling q78; never reuse) is unsupported, not malformed
+        if value
+            .get("artifact_kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(ArtifactKind::is_retired)
+        {
+            return refuse(Refusal::problem(err::ERR_UNSUPPORTED));
+        }
         let Ok(r) = serde_json::from_value::<UploadReservation>(value) else {
             return malformed();
         };
@@ -1804,10 +1826,6 @@ impl PackageHost {
         let expires_in_s = r.expires_in_s.unwrap_or(DEFAULT_EXPIRES_IN_S);
         if expires_in_s == 0 || expires_in_s > MAX_EXPIRES_IN_S {
             return refuse(Refusal::field("expires_in_s"));
-        }
-        // SEAM-17 OD-MGT-05: a debug tool is accepted only in development mode, which this host does not serve yet
-        if r.artifact_kind == ArtifactKind::DebugTool {
-            return refuse(Refusal::problem(mgt::MGT_DEV_MODE_REQUIRED));
         }
         // the release identity is journalled with the session, within the 0x0031 payload's text bound
         if ![
