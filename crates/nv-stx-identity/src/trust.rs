@@ -594,17 +594,22 @@ impl VerifiedTrustBundle {
             .find(|(p, _)| *p == plane)
             .map_or(&[], |(_, c)| c.as_slice())
     }
-    /// `plane`'s issuing CAs as webpki trust anchors.
+    /// `plane`'s issuing CAs as webpki trust anchors, minus every CA whose SPKI digest is in `retired`.
     ///
     /// # Errors
-    /// `ID_CERT_CHAIN_INVALID` when the plane is empty or a certificate is not an anchor webpki reads.
+    /// `ID_CERT_CHAIN_INVALID` when no CA of the plane is left or a certificate is not an anchor webpki reads.
     pub fn plane_anchors(&self, plane: Plane) -> Result<Vec<TrustAnchor<'static>>, IdCode> {
-        let certs = self.plane(plane);
+        // SEAM-13 INV-ID-12: a retired CA anchors nothing
+        let certs: Vec<&Vec<u8>> = self
+            .plane(plane)
+            .iter()
+            .filter(|c| cert_spki_sha256(c).is_some_and(|d| !self.content.retired.contains(&d)))
+            .collect();
         if certs.is_empty() {
             return Err(IdCode::CertChainInvalid);
         }
         certs
-            .iter()
+            .into_iter()
             .map(|c| {
                 let der = CertificateDer::from(c.as_slice());
                 webpki::anchor_from_trusted_cert(&der)

@@ -83,6 +83,10 @@ fn with(mut d: serde_json::Value, k: &str, v: serde_json::Value) -> serde_json::
 fn place(state: &Path, name: &str, mode: u32) {
     let dir = state.join(SOURCES_DIR).join(CREDENTIALS_DIR);
     std::fs::create_dir_all(&dir).unwrap();
+    // every directory on the walk is the console's and 0700, whatever the umask (slice 1b)
+    for d in [state.to_path_buf(), state.join(SOURCES_DIR), dir.clone()] {
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let f = dir.join(name);
     std::fs::write(&f, CRED_BYTES).unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -297,6 +301,19 @@ fn package_sources_are_admin_only_write_only_and_durable() {
             with(doc(), "base_url", serde_json::json!("https://other.example.com/")),
             with(doc(), "base_url", serde_json::json!("https://reg.example.com/v2?tag=latest")),
             with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "10.0.0.1"])),
+            // slice 1b (#1423 review MED-1): every numeric IPv4 form a URL parser or inet_aton reads
+            with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "0x7f000001"])),
+            with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "a.0x1"])),
+            with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "0x"])),
+            with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "10.0.0.0xa"])),
+            with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "0177.0.0.1"])),
+            with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "2130706433"])),
+            with(doc(), "allowed_hosts", serde_json::json!(["reg.example.com", "127.1"])),
+            serde_json::json!({
+                "kind": "oci_registry",
+                "base_url": "https://0x7f000001/v2",
+                "allowed_hosts": ["0x7f000001"],
+            }),
             with(doc(), "allowed_hosts", serde_json::json!(["*.example.com", "reg.example.com"])),
             with(doc(), "allowed_hosts", serde_json::json!([])),
             with(doc(), "max_redirects", serde_json::json!(6)),
@@ -746,6 +763,104 @@ fn a_failed_batch_writes_neither_the_source_nor_its_audit() {
         ),
         "a torn source batch was opened"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Slice 1b (#1423 review LOW-1): every directory on the walk must be the console's and not group- or
+/// other-writable, and the file must have one link. A directory owned by another uid needs root to make, so
+/// the ownership half is proven on the pure predicate (`api::sources::tests`, `walked_dir_ok`).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_writable_parent_or_a_second_link_refuses_the_credential() {
+    let d = scratch("sources-cred-walk");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let sources = d.join(SOURCES_DIR);
+    let creds = sources.join(CREDENTIALS_DIR);
+    place(&d, "good", 0o600);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        serve!(&d, console, ask, admin, server, c, addr);
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let create = |name: &str| {
+            req(
+                "POST",
+                PACKAGE_SOURCES_PATH,
+                &admin,
+                None,
+                Some(&with(doc(), "credential_ref", cred(name))),
+            )
+        };
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        // DENY: each directory of the walk made group- or other-writable in turn; nothing is written
+        let before = journal();
+        for (dir, bad) in [
+            (&creds, 0o770),
+            (&creds, 0o702),
+            (&sources, 0o720),
+            (&sources, 0o703),
+            (&d, 0o770),
+            (&d, 0o702),
+        ] {
+            mode(dir, bad);
+            let (st, body) = ask(create("good")).await.unwrap();
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (400, "ERR_MALFORMED_MESSAGE"),
+                "{} at {bad:o}: {body}",
+                dir.display()
+            );
+            mode(dir, 0o700);
+        }
+        assert_eq!(journal(), before, "a refused create wrote");
+        // ALLOW: the same file once every directory is 0700 again, and a 0750 parent (group read only)
+        let (st, body) = ask(create("good")).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        mode(&creds, 0o750);
+        let (st, body) = ask(create("good")).await.unwrap();
+        assert_eq!(st, 201, "0750 credentials dir: {body}");
+        mode(&creds, 0o700);
+
+        // ALLOW (#1423 review MED-1): real DNS names whose earlier labels are numeric or hex-like, and a last
+        // label that only starts like a number, are names and not IP literals
+        let (st, body) = ask(req(
+            "POST",
+            PACKAGE_SOURCES_PATH,
+            &admin,
+            None,
+            Some(&serde_json::json!({
+                "kind": "oci_registry",
+                "base_url": "https://reg-01.example.com/v2",
+                "allowed_hosts": ["reg-01.example.com", "0xdeadbeef.example.com", "127.0.0.1x", "10.0x1.example.com"],
+            })),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+
+        // DENY: a hard link `twin` to `good`; both names refuse while the file has two links
+        std::fs::hard_link(creds.join("good"), creds.join("twin")).unwrap();
+        let before = journal();
+        for name in ["good", "twin"] {
+            let (st, body) = ask(create(name)).await.unwrap();
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (400, "ERR_MALFORMED_MESSAGE"),
+                "{name} with two links: {body}"
+            );
+        }
+        assert_eq!(journal(), before, "a refused create wrote");
+        // ALLOW: the twin removed, `good` has one link again
+        std::fs::remove_file(creds.join("twin")).unwrap();
+        let (st, body) = ask(create("good")).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        drop(console);
+        server.abort();
+    });
     let _ = std::fs::remove_dir_all(&d);
 }
 
