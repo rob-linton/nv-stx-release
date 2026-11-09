@@ -627,8 +627,21 @@ impl ExecHost {
             }
             let scanned = scan.scanned;
             let metas = scan.metas;
+            // E5: the operator's counts of damaged regions and quarantined records (each also logged by scan_replay)
+            let damaged = scan.damaged.len();
+            let quarantined = scan.quarantined.len();
             if metas.is_empty() {
                 settle_floor(store, &read, &scanned, "start");
+                if damaged > 0 || quarantined > 0 {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        found = 0,
+                        damaged,
+                        quarantined,
+                        scan_ms,
+                        "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+                    );
+                }
                 continue;
             }
             let mut buckets: Vec<BucketId> = metas
@@ -677,6 +690,8 @@ impl ExecHost {
             tracing::warn!(
                 namespace = %scope.namespace,
                 found,
+                damaged,
+                quarantined,
                 scan_ms,
                 replay_ms = replay_started.elapsed().as_millis(),
                 published = n.published,
@@ -1145,6 +1160,28 @@ fn scan_replay(
             offset = t.offset,
             code = %t.code,
             "BENCH REPLAY: a torn tail (an incomplete write, never answered) is treated as absent; the start goes on"
+        );
+    }
+    // E5 (XO HIGHs): never a silent absence. Once per start, each region; no object names
+    for d in &scan.damaged {
+        tracing::error!(
+            namespace = %scope.namespace,
+            segment = %segment_hex(&d.segment_id),
+            offset = d.offset,
+            len = d.len,
+            record_id = ?d.record_id.as_ref().map(segment_hex),
+            "BENCH REPLAY: a record is damaged, or in flight at the crash; it is skipped, the trusted records after \
+             it are replayed and any reached by resync are quarantined"
+        );
+    }
+    for q in &scan.quarantined {
+        tracing::error!(
+            namespace = %scope.namespace,
+            segment = %segment_hex(&q.segment_id),
+            offset = q.offset,
+            len = q.len,
+            "BENCH REPLAY: quarantined: reached by resync, not provable; never published (an acknowledged PUT here is \
+             reported, not replayed)"
         );
     }
     Ok(scan)

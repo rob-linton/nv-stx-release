@@ -200,14 +200,32 @@ pub struct ObjectMetaScan {
     /// Every complete OBJECT_META carrier of the segments read, each with its rebuilt receipt, segment by segment in
     /// file order.
     pub metas: Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>,
-    /// The segments read in full (to the end of the log or a torn tail): settled once the replay of `metas` ends.
+    /// The segments read in full with nothing damaged or quarantined in them: settled once the replay of `metas` ends.
+    /// A segment with damage or quarantined records is never settled, so every start reports it again (never a silent
+    /// absence).
     pub scanned: Vec<[u8; 16]>,
     /// The segments the floor listed, not read.
     pub skipped: usize,
     /// The torn tails treated as absent (a header block's at offset 0).
     pub torn: Vec<ScanStop>,
+    /// Mid-segment damage skipped while the valid records after it were listed ([`crate::lane::ReplayEnd`] rules).
+    pub damaged: Vec<ScanRegion>,
+    /// Records reached only by resync after a damaged prefix (and every record after them in their segment): never
+    /// listed in `metas`.
+    pub quarantined: Vec<ScanRegion>,
     /// The floor the scan ran with: only [`crate::replay_floor::FloorState::Loaded`] skipped anything.
     pub floor: crate::replay_floor::FloorState,
+}
+
+/// Option (A), S6.20 E5: a byte range of one segment a replay scan reports (damaged or quarantined).
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanRegion {
+    pub segment_id: [u8; 16],
+    pub offset: u64,
+    pub len: u64,
+    /// From a CRC-verified prefix only.
+    pub record_id: Option<[u8; 16]>,
 }
 
 /// Option (A), S6.20 E5: a failed replay scan; `stop` names the segment and offset of a record this reader cannot
@@ -1026,6 +1044,11 @@ impl XfsStore {
     ///   it and everything after it in its segment are never listed, and the scan goes on (reported in
     ///   [`ObjectMetaScan::torn`]). Nothing acknowledged is behind one: a lane's acknowledged records are a synced
     ///   prefix of its segment.
+    /// - Damage with a CRC-valid record after it is not a tail: a damaged record whose prefix verified is skipped by
+    ///   its verified span and the valid carriers after it are listed ([`ObjectMetaScan::damaged`]); records reached
+    ///   only by resync past a damaged prefix are [`ObjectMetaScan::quarantined`], never listed
+    ///   ([`crate::lane::scan_segment_for_replay`] states the rule, its residual and its exit). Either keeps the
+    ///   segment out of `scanned`, so it is reported at every start.
     ///
     /// # Errors
     /// `PF_OWNERSHIP_MISMATCH` for a scope without READ or an allocation that does not match its `ALLOC.desc`; a
@@ -1066,6 +1089,8 @@ impl XfsStore {
             scanned: Vec::new(),
             skipped: 0,
             torn: Vec::new(),
+            damaged: Vec::new(),
+            quarantined: Vec::new(),
             floor,
         };
         for id in self.segment_ids(&alloc).map_err(plain)? {
@@ -1144,7 +1169,20 @@ impl XfsStore {
                 let meta = ObjectMetaV1::decode(&r.object_meta).map_err(|_| malformed())?;
                 out.metas.push((meta, receipt));
             }
-            out.scanned.push(id);
+            let region = |r: &crate::lane::ReplayRegion| ScanRegion {
+                segment_id: id,
+                offset: r.offset,
+                len: r.len,
+                record_id: r.record_id,
+            };
+            // never silent: a segment with damage or quarantined records is reported, and stays unsettled so every
+            // start reports it again
+            let unsettled = !scan.damaged.is_empty() || !scan.quarantined.is_empty();
+            out.damaged.extend(scan.damaged.iter().map(region));
+            out.quarantined.extend(scan.quarantined.iter().map(region));
+            if !unsettled {
+                out.scanned.push(id);
+            }
         }
         Ok(out)
     }

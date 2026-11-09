@@ -16,6 +16,11 @@
 //! - `a_torn_header_block_is_absent_and_a_foreign_header_stops_the_scan`.
 //! - `the_floor_lists_only_closed_segments_that_exist`: rollover retirement, open lanes and vanished segments never
 //!   listed, the commit-time bound only rises, and a missing `t/` writes nothing (fail-safe).
+//! - `damage_inside_an_acknowledged_record_skips_only_that_record_and_reports_it`: a media flip in an acknowledged
+//!   carrier's payload or trailer is damage, not a tail: every later carrier is replayed exactly once.
+//! - `a_damaged_prefix_quarantines_every_record_the_resync_reaches`: the resync path and its stated cost.
+//! - `a_record_forged_inside_a_payload_is_never_published`: a client payload shaped like a record (CRC32C is no MAC)
+//!   is never parsed on the trusted chain, and once a resync reaches it, it is quarantined, never published.
 //!
 //! Development evidence on the build host's filesystem: no durability qualification is claimed (flush profile 99,
 //! `DevelopmentOnly`).
@@ -221,8 +226,17 @@ fn put(
     len: usize,
     carrier: bool,
 ) -> (DurabilityReceipt, Option<ObjectMetaV1>) {
-    let payload = pattern(n, len);
-    let m = carrier.then(|| meta(n, len));
+    put_with(st, n, &pattern(n, len), carrier.then(|| meta(n, len)))
+}
+
+/// One PUT of record `test_id(0xA7, n)` with the given payload (the object's bytes) and OBJECT_META, if any.
+fn put_with(
+    st: &XfsStore,
+    n: u64,
+    payload: &[u8],
+    m: Option<ObjectMetaV1>,
+) -> (DurabilityReceipt, Option<ObjectMetaV1>) {
+    let len = payload.len();
     let mut tlvs = vec![profile_context()];
     if let Some(m) = &m {
         tlvs.push(Tlv {
@@ -237,7 +251,7 @@ fn put(
         security_domain: SecurityDomainId::from_bytes(OWNER.security_domain_id).unwrap(),
         representation: raw_rep(),
         logical_length: len as u64,
-        payload: &payload,
+        payload,
         tlvs: &tlvs,
         staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
     }];
@@ -381,6 +395,8 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
     let mut rng = Rng(0x00E5_C0DE_0000_0001);
     let mut torn_seen = 0usize;
     let mut unacked_found = 0usize;
+    let mut damage_seen = 0usize;
+    let mut quarantine_seen = 0usize;
     const ITERATIONS: u64 = 400;
     for i in 0..ITERATIONS {
         restore();
@@ -475,7 +491,13 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
                 scan.skipped, 1,
                 "iteration {i}: the settled segment is skipped"
             );
-            assert_eq!(scan.scanned, vec![s2]);
+            // a segment with damage or quarantined records is never settled (every start reports it again)
+            let reported = !scan.damaged.is_empty() || !scan.quarantined.is_empty();
+            assert_eq!(
+                scan.scanned,
+                if reported { vec![] } else { vec![s2] },
+                "iteration {i}"
+            );
             // the settled segment's metas are not re-read (they were published before the floor listed them)
             for w in &settled {
                 assert!(!found.contains_key(&w.meta.as_ref().unwrap().generation));
@@ -532,8 +554,61 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
         let known =
             settled.len() + acked.len() + unacked.iter().filter(|w| w.meta.is_some()).count();
         assert!(scan.metas.len() <= known);
+        // damage and quarantine (XO HIGHs): only in the unsettled segment, only past the synced prefix (no acknowledged
+        // record is ever damaged or quarantined here), and damage only where a complete record follows it: a cut past
+        // the last acknowledged record with nothing whole after it is a tail tear, never damage
+        let intact = |w: &Written| {
+            record_bytes(&orig, &w.receipt)
+                .iter()
+                .all(|&(a, b)| now.len() >= b && now[a..b] == orig[a..b])
+        };
+        for d in scan.damaged.iter().chain(&scan.quarantined) {
+            assert_eq!(d.segment_id, s2, "iteration {i} mode {mode}");
+            assert!(
+                d.offset >= lo,
+                "iteration {i} mode {mode}: an acked record damaged"
+            );
+        }
+        if let Some(first) = scan
+            .damaged
+            .iter()
+            .chain(&scan.quarantined)
+            .map(|d| d.offset)
+            .min()
+        {
+            assert!(
+                unacked
+                    .iter()
+                    .any(|w| w.receipt.locator.offset > first && intact(w)),
+                "iteration {i} mode {mode}: damage reported with no complete record after it"
+            );
+            damage_seen += 1;
+        }
+        // the resync never invents a record: each quarantined one is an in-flight record this test wrote, whole, and
+        // none is ever published
+        for q in &scan.quarantined {
+            let w = unacked
+                .iter()
+                .find(|w| w.receipt.locator.offset == q.offset)
+                .unwrap_or_else(|| panic!("iteration {i} mode {mode}: quarantined {q:?}"));
+            assert!(intact(w), "iteration {i} mode {mode}");
+            assert_eq!(q.record_id, Some(*w.receipt.record_id.as_bytes()));
+            assert!(
+                scan.metas
+                    .iter()
+                    .all(|(_, r)| r.locator.offset != q.offset || r.locator.segment_id != s2),
+                "iteration {i} mode {mode}: a quarantined record was listed"
+            );
+            quarantine_seen += 1;
+        }
         torn_seen += scan.torn.len();
     }
+    // harness health: both new paths ran
+    assert!(
+        damage_seen > 0,
+        "the loop never produced mid-segment damage"
+    );
+    assert!(quarantine_seen > 0, "the loop never reached a resync");
     // harness health: the loop really produced torn tails, and also left some in-flight records whole
     assert!(
         torn_seen > ITERATIONS as usize / 4,
@@ -636,6 +711,9 @@ fn an_unsupported_record_stops_the_scan_with_its_report_and_a_torn_one_does_not(
         (scan.torn[0].offset, scan.torn[0].code),
         (w[2].0.locator.offset, pf::PF_CHECKSUM_MISMATCH)
     );
+    // PRESERVE (XO HIGH): a plain tail tear is no damage and quarantines nothing; its segment settles
+    assert!(scan.damaged.is_empty() && scan.quarantined.is_empty());
+    assert_eq!(scan.scanned, vec![w[0].0.locator.segment_id]);
     // a payload byte of the last carrier flipped, prefix and trailer whole (out-of-order writeback): absent too
     let mut after = orig.clone();
     after[record_bytes(&orig, &w[2].0)[0].1 - 100] ^= 0x40;
@@ -644,6 +722,247 @@ fn an_unsupported_record_stops_the_scan_with_its_report_and_a_torn_one_does_not(
     assert_eq!(scan.metas.len(), 2);
     assert_eq!(scan.torn.len(), 1);
     assert_eq!(scan.torn[0].offset, w[2].0.locator.offset);
+    assert!(scan.damaged.is_empty() && scan.quarantined.is_empty());
+}
+
+/// Flips one bit at absolute offset `at` of segment `segment`.
+fn flip(pool: &Pool, segment: &[u8; 16], at: u64) {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(seg_file(pool, segment))
+        .unwrap();
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, at).unwrap();
+    b[0] ^= 0x10;
+    f.write_all_at(&b, at).unwrap();
+}
+
+/// Five acknowledged carriers in one segment (store tag `tag`), synced and quiesced.
+fn five_acked(pool: &Pool, tag: u8) -> Vec<(DurabilityReceipt, ObjectMetaV1)> {
+    let st = store(pool, tag, TARGET);
+    let v = (0..5)
+        .map(|n| {
+            let (r, m) = put(&st, n, 7000 + 1000 * n as usize, true);
+            (r, m.unwrap())
+        })
+        .collect();
+    st.quiesce_zero_ahead();
+    v
+}
+
+#[test]
+fn damage_inside_an_acknowledged_record_skips_only_that_record_and_reports_it() {
+    // DENY (XO HIGH #1): a media flip in the payload (or trailer) of an acknowledged carrier with acknowledged carriers
+    // after it is not a tail tear: only that record is skipped, every later one is replayed exactly once, and the damage
+    // is reported with its segment, offset, length and record ID
+    for (what, tag) in [("payload", 0xA1u8), ("trailer", 0xA2u8)] {
+        let pool = pool();
+        let w = five_acked(&pool, tag);
+        let seg = w[0].0.locator.segment_id;
+        let orig = std::fs::read(seg_file(&pool, &seg)).unwrap();
+        let [(_, payload_end), (trailer_at, _)] = record_bytes(&orig, &w[1].0);
+        let at = if what == "payload" {
+            payload_end - 100
+        } else {
+            trailer_at + 20
+        };
+        flip(&pool, &seg, at as u64);
+        for start in 0..2u8 {
+            // every start reports it again (the segment is never settled)
+            let scan = restart_scan(&pool, tag + 0x10 + start);
+            let want: Vec<_> = [0, 2, 3, 4]
+                .iter()
+                .map(|&k| (w[k].1.clone(), rebuilt(&w[k].0)))
+                .collect();
+            assert_eq!(scan.metas, want, "{what}: the later acknowledged carriers");
+            assert_eq!(scan.damaged.len(), 1, "{what}");
+            let d = scan.damaged[0];
+            assert_eq!(
+                (d.segment_id, d.offset, d.len, d.record_id),
+                (
+                    seg,
+                    w[1].0.locator.offset,
+                    u64::from(w[1].0.locator.span_len),
+                    Some(*w[1].0.record_id.as_bytes())
+                ),
+                "{what}"
+            );
+            assert!(
+                scan.quarantined.is_empty() && scan.torn.is_empty(),
+                "{what}"
+            );
+            assert!(
+                scan.scanned.is_empty(),
+                "{what}: a damaged segment is never settled"
+            );
+        }
+        // the scan changed nothing on disk
+        let mut want = orig.clone();
+        want[at] ^= 0x10;
+        assert_eq!(std::fs::read(seg_file(&pool, &seg)).unwrap(), want);
+    }
+}
+
+#[test]
+fn a_damaged_prefix_quarantines_every_record_the_resync_reaches() {
+    // XO HIGH #1 (resync path) and #2: a flip inside the PREFIX of an acknowledged carrier leaves its span unknown. The
+    // resync finds the next whole record, but nothing proves a record reached that way ours, so it and every record
+    // after it are quarantined: reported, never published. The records before the damage are replayed. This is the
+    // stated cost: acknowledged records after a damaged prefix are reported, not replayed.
+    let pool = pool();
+    let w = five_acked(&pool, 0xB1);
+    let seg = w[0].0.locator.segment_id;
+    flip(&pool, &seg, w[1].0.locator.offset + 100);
+    let scan = restart_scan(&pool, 0xB2);
+    assert_eq!(scan.metas, vec![(w[0].1.clone(), rebuilt(&w[0].0))]);
+    assert_eq!(scan.damaged.len(), 1);
+    let d = scan.damaged[0];
+    assert_eq!(
+        (d.segment_id, d.offset, d.len, d.record_id),
+        (
+            seg,
+            w[1].0.locator.offset,
+            w[2].0.locator.offset - w[1].0.locator.offset,
+            None
+        ),
+        "the gap to the resync point, with no record ID (its prefix did not verify)"
+    );
+    let q: Vec<_> = scan
+        .quarantined
+        .iter()
+        .map(|q| (q.segment_id, q.offset, q.len, q.record_id))
+        .collect();
+    let want: Vec<_> = w[2..]
+        .iter()
+        .map(|(r, _)| {
+            (
+                seg,
+                r.locator.offset,
+                u64::from(r.locator.span_len),
+                Some(*r.record_id.as_bytes()),
+            )
+        })
+        .collect();
+    assert_eq!(q, want);
+    assert!(scan.torn.is_empty() && scan.scanned.is_empty());
+}
+
+/// The bytes of a well-formed forged record: a real carrier (valid magic, prefix CRC, payload and trailer) naming
+/// another bucket, written by a store of the same owner, generation and segment ID as the victim's (`tag`, the same
+/// ID sequence) after records shaped like the victim's first two, in a pool of its own. Returns the forged record's
+/// bytes and the absolute offset where the victim's record 1 payload begins.
+fn forged_record(tag: u8, victim_len: usize) -> (Vec<u8>, u64, [u8; 16]) {
+    let pool = pool();
+    let st = store(&pool, tag, TARGET);
+    let (r0, _) = put(&st, 0, victim_len, true);
+    let (r1, _) = put(&st, 1, victim_len, true);
+    let forged_meta = ObjectMetaV1 {
+        bucket: [0xEE; 16],
+        key: b"forged".to_vec(),
+        ..meta(900, 3000)
+    };
+    let (rf, _) = put_with(&st, 900, &pattern(900, 3000), Some(forged_meta));
+    st.quiesce_zero_ahead();
+    assert_eq!(r0.locator.segment_id, rf.locator.segment_id);
+    let seg = std::fs::read(seg_file(&pool, &rf.locator.segment_id)).unwrap();
+    let bytes = seg[rf.locator.offset as usize..span_end(&rf) as usize].to_vec();
+    let payload_at = record_bytes(&seg, &r1)[0].1 as u64 - r1.stored_length;
+    (bytes, payload_at, *rf.record_id.as_bytes())
+}
+
+#[test]
+fn a_record_forged_inside_a_payload_is_never_published() {
+    const TAG: u8 = 0xC1;
+    const LEN: usize = 40_000;
+    let (forged, payload_at, forged_id) = forged_record(TAG, LEN);
+    // the client's object: the forged record at the first record-alignment boundary inside it
+    let align = u64::from(ALIGN);
+    let at = payload_at.div_ceil(align) * align;
+    let pos = (at - payload_at) as usize;
+    assert!(
+        pos + forged.len() <= LEN,
+        "the forged record fits the payload"
+    );
+    let mut object = vec![0x5Au8; LEN];
+    object[pos..pos + forged.len()].copy_from_slice(&forged);
+    let pool = pool();
+    let w: Vec<(DurabilityReceipt, ObjectMetaV1)> = {
+        let st = store(&pool, TAG, TARGET);
+        let v = (0..4u64)
+            .map(|n| {
+                let payload = if n == 1 {
+                    object.clone()
+                } else {
+                    pattern(n, LEN)
+                };
+                let (r, m) = put_with(&st, n, &payload, Some(meta(n, LEN)));
+                (r, m.unwrap())
+            })
+            .collect();
+        st.quiesce_zero_ahead();
+        v
+    };
+    let seg = w[0].0.locator.segment_id;
+    assert_eq!(
+        record_bytes(&std::fs::read(seg_file(&pool, &seg)).unwrap(), &w[1].0)[0].1 as u64
+            - w[1].0.stored_length,
+        payload_at,
+        "harness: the victim's payload sits where the forger measured it"
+    );
+    let all: Vec<_> = w.iter().map(|(r, m)| (m.clone(), rebuilt(r))).collect();
+    // PRESERVE: a clean segment whose payload embeds the forged bytes: the trusted chain never parses a payload byte
+    // as a record, so only the real carriers are listed and nothing is quarantined or damaged
+    let scan = restart_scan(&pool, TAG + 1);
+    assert_eq!(scan.metas, all);
+    assert!(scan.damaged.is_empty() && scan.quarantined.is_empty() && scan.torn.is_empty());
+    assert_eq!(scan.scanned, vec![seg]);
+    // PRESERVE: a payload-only flip in the carrier holding the forged bytes skips only it (span known from its verified
+    // prefix): every later carrier is replayed exactly once and the forged record is never parsed
+    let first_payload_byte = payload_at;
+    flip(&pool, &seg, first_payload_byte);
+    let scan = restart_scan(&pool, TAG + 2);
+    assert_eq!(
+        scan.metas,
+        vec![all[0].clone(), all[2].clone(), all[3].clone()]
+    );
+    assert_eq!(scan.damaged.len(), 1);
+    assert_eq!(
+        (scan.damaged[0].offset, scan.damaged[0].record_id),
+        (w[1].0.locator.offset, Some(*w[1].0.record_id.as_bytes()))
+    );
+    assert!(scan.quarantined.is_empty());
+    flip(&pool, &seg, first_payload_byte);
+    // DENY (XO HIGH #2): the same carrier's PREFIX damaged. The resync lands on the forged record (CRC32C is no MAC: it
+    // verifies whole), which names another bucket. It is quarantined and never published, and so is everything after it
+    flip(&pool, &seg, w[1].0.locator.offset + 100);
+    let scan = restart_scan(&pool, TAG + 3);
+    assert!(
+        scan.metas.iter().all(|(m, _)| m.bucket != [0xEE; 16]),
+        "a forged record was published"
+    );
+    assert_eq!(scan.metas, vec![all[0].clone()]);
+    assert_eq!(scan.damaged[0].offset, w[1].0.locator.offset);
+    assert_eq!(scan.damaged[0].record_id, None);
+    let fq = scan
+        .quarantined
+        .first()
+        .expect("the forged record is reported");
+    assert_eq!(
+        (fq.segment_id, fq.offset, fq.len, fq.record_id),
+        (seg, at, forged.len() as u64, Some(forged_id)),
+        "quarantined: reached by resync, not provable"
+    );
+    // the real carriers after it are quarantined too (the stated cost), never listed
+    for (r, _) in &w[2..] {
+        assert!(
+            scan.quarantined
+                .iter()
+                .any(|q| q.offset == r.locator.offset
+                    && q.record_id == Some(*r.record_id.as_bytes()))
+        );
+    }
+    assert!(scan.scanned.is_empty());
 }
 
 #[test]
