@@ -1574,7 +1574,7 @@ L300); field names [PROPOSED]:
 |---|---|---|
 | `package_id`, `release_id`, `version` | string | Immutable release identity |
 | `artifact_digest` | `sha256:<64 lowercase hex>` | Whole-artifact digest (SEAM-19 §3.14 `artifact_digest`) |
-| `artifact_kind` | SEAM-19 `ArtifactKind` (OD-DEP-09): `core`, `data-service`, `kms-service`, `management-service`, `provider`, `plugin`, `native-dependency`, `third-party-runtime`, `profile` (and `debug-tool`, retired by operator ruling q78 (9 November 2026); never reused: a reservation naming it is 501 `ERR_UNSUPPORTED`) | §3.14.2 permission table; §3.15 for `core` |
+| `artifact_kind` | SEAM-19 `ArtifactKind` (OD-DEP-09): `core`, `data-service`, `kms-service`, `management-service`, `provider`, `plugin`, `native-dependency`, `third-party-runtime`, `profile` (`debug-tool`: retired kind (q78), refused at staging; a reservation naming it is 501 `ERR_UNSUPPORTED`; never reused) | §3.14.2 permission table; §3.15 for `core` |
 | `publisher`, `trust_class`, `execution_class` | string | From the verified manifest (SEAM-16) |
 | `supported_scopes` | array of `system`, `tenant`, `namespace`, `bucket` | Package admission decides [ARCH] (PCFG §3 L54) |
 | `api_version`, `abi_version`, `sdk_version`, `target` | string | CPU/OS/BSP/ABI target |
@@ -1655,7 +1655,7 @@ inherit the session's kind:
 | `core` | `mgmt:system.plugin_packages.uploads.create.core` | `/v1/system/upgrades` only (§3.15) |
 | `plugin`, `provider` | `mgmt:system.plugin_packages.uploads.create.plugin` | `/v1/system/plugin-packages` registration and `/plugin-installations` |
 | `data-service`, `kms-service`, `management-service`, `native-dependency`, `third-party-runtime`, `profile` | `mgmt:system.plugin_packages.uploads.create.service` | `/v1/system/service-upgrades` (§3.12; mechanics SEAM-19 §3.19) |
-| `debug-tool` | retired by operator ruling q78 (9 November 2026); never reused: the upload reserve answers 501 `ERR_UNSUPPORTED` and the permission action `mgmt:system.plugin_packages.uploads.create.debug_tool` is not served | retired (SEAM-19 §3.14) |
+| `debug-tool` (retired kind (q78); the reserve answers 501 `ERR_UNSUPPORTED`) | `mgmt:system.plugin_packages.uploads.create.debug_tool`: retired by operator ruling q78 (9 November 2026); not served; never reused | nothing |
 
 Only `plugin` and `provider` may be referenced by `/plugin-installations`; `core` only by `/upgrades`; the others
 only by `/v1/system/service-upgrades` (SEAM-19 §3.19 role upgrades). A reference from any other route fails with kind `validation_failed`
@@ -2431,7 +2431,7 @@ run: the group must be in the binding's effective set `delegated_actions` (SEAM-
 SEAM-19 §3.21 owns the development-mode state machine, `DevelopmentModeRecord` (journal 0x8050), epoch
 persistence and the local enable/disable path; this seam owns the read-only `DevelopmentModeView` projection,
 card-side `dev.*` operations and the `/dev/v1` schemas. SEAM-19 also owns the process and filesystem effects of
-development mode (unsigned-artifact eligibility on disk, debugger tooling, workspace layout); SEAM-13 owns
+development mode (unsigned-artifact eligibility on disk, workspace layout); SEAM-13 owns
 development identity floors and re-admission; SEAM-23 owns channel framing and reconnect.
 
 #### 3.18.1 Architecture rules
@@ -2465,7 +2465,7 @@ SEAM-19 §3.21. They do not exist on `agent.mgmt.local`, any TCP listener, the c
 
 [PROPOSED] Disable as built (#1056, lane nv-stx3):
 - The answer is 202 with the `DevelopmentModeView`. Its transition step names are SEAM-19 §3.21's six: `fence_roles`,
-  `stop_debug_attachments` (the name stays; its effect is retired by operator ruling q78 (9 November 2026) and is now a no-op), `revoke_development_capabilities`, `drain_transfers`, `detach_disposable_data` and
+  `stop_debug_attachments` (retired effect (q78): the name stays as a no-op; never reused), `revoke_development_capabilities`, `drain_transfers`, `detach_disposable_data` and
   `mark_unsigned_ineligible`.
 - An upload completed under a stale (mode, epoch) is 409 `DEP_MODE_EPOCH_STALE`, with nothing staged.
 - The agent's `STATUS=` text reads "agent.mgmt serving (local password login at POST /v1/auth/sessions; any other
@@ -2544,10 +2544,10 @@ set from `nv-stx-verifier` (SEAM-13) that postdates the latest disable; the host
 
 #### 3.18.4 Card-side development operations
 
-[ARCH] The core exposes development capability discovery, detailed logging/tracing, state analysis and
-debugger operations over the normal registered-device channel; all requests, buffered commands, artifact
+[ARCH] The core exposes development capability discovery, detailed logging/tracing and state analysis
+over the normal registered-device channel; all requests, buffered commands, artifact
 admissions, debug handles and sessions bind node identity, console authority, mode epoch and expiry; mode
-changes invalidate stale work; attaching, pausing or changing a process requires its specific grant; TLS,
+changes invalidate stale work; TLS,
 authentication, budgets and audit stay mandatory; the built-in core contains only capability gates and dispatch
 hooks, while debug workers, symbols and tools load only for explicit sessions (DIST §2.1 L55; ADMIN §9.5 L336-
 L338; PCFG §7 L197; MKT §17 L768).
@@ -2565,27 +2565,19 @@ pub struct DevBinding {
                                               // deadline at receipt (SEAM-23 §3.11.1 key 12, INV-CON-42; SEAM-14
                                               // OD-AUZ-05), so a wrong card wall clock never decides expiry
 }
-// RETIRED by operator ruling q78 (9 November 2026); never reused. `DebugGrant` is no longer a wire type; the struct
-// is kept below as the record of what was retired.
-pub struct DebugGrant {
-    pub grant_id: DebugGrantId,               // SEAM-02 0x001E "db_..." (retired kind); journal record 0x0051 (§3.13.1)
-    pub dev_session_id: DevSessionId, pub development_epoch: DevelopmentEpoch,
-    pub target: DebugTarget,                  // kind: Core | Provider | Plugin; build_digest; process instance
-    pub capabilities: Vec<DebugCapability>,   // Attach, Breakpoints, Step, MemoryRead, MemoryWrite, Profile, Dump, Pause
-    pub capture_classification: CaptureClass, // SEAM-18 sensitivity class; disclosed to the client (PDE §3 L66)
-    pub expires_at: Rfc3339Millis,            // display only; enforcement uses the monotonic grant lifetime
-}
+// `DebugGrant`: retired wire type by operator ruling q78 (9 November 2026); never reused.
 ```
 
 | Operation name | Effect | Grant needed |
 |---|---|---|
 | `dev.capabilities.get` | Which debug/trace/fault capabilities exist on this card build | none |
-| `dev.grants.create` / `list` / `revoke` | retired by operator ruling q78 (9 November 2026); never reused (was: issue or revoke a `DebugGrant` for one target build) | retired |
+| `dev.grants.create` / `list` / `revoke` | retired by operator ruling q78 (9 November 2026); not served; never reused | retired |
 | `dev.traces.query` / `subscribe`, `dev.logs.query` / `subscribe` | Bounded causal traces and detailed logs (TEL formats) | session |
 | `dev.requests.explain`, `dev.jobs.explain` | Card-side evidence for `D/requests/{id}/explanation`, `D/jobs/{id}/explanation` | session |
 | `dev.state.snapshot` | Bounded card state snapshot (generations, digests, journal summary) | session |
-| `dev.processes.list` / `attach` / `detach` / `pause` / `resume` | `attach` / `detach` / `pause` / `resume`: retired by operator ruling q78 (9 November 2026); never reused (was: provider and plugin process debugging through the core channel, with `attach` queueing a SEAM-19 §3.6 `LaunchDebugger` helper request; SEAM-19 now refuses that verb `ERR_UNSUPPORTED`). `dev.processes.list` is not retired by this row | retired (`attach`, `detach`, `pause`, `resume`) |
-| `dev.profiles.start` / `stop`, `dev.dumps.capture` / `list` / `fetch` | Profiling and controlled dumps in the authorized artifact store | the former `DebugGrant` (`Profile`/`Dump`) requirement is retired by operator ruling q78 (9 November 2026); never reused. The route is not implemented, and its authority is to be decided when it is |
+| `dev.processes.list` | The card's provider and plugin processes (planned; not in this build's `DEV_OPS`) | session |
+| `dev.processes.attach` / `detach` / `pause` / `resume` | retired by operator ruling q78 (9 November 2026); not served; never reused | retired |
+| `dev.profiles.start` / `stop`, `dev.dumps.capture` / `list` / `fetch` | Profiling and controlled dumps in the authorized artifact store | not implemented; its authority is decided when it is |
 | `dev.faults.arm` / `list` / `disarm` | Named failpoints (§3.18.6) on owned resources | session + ownership of every affected resource [ARCH] (PDE §4 L88) |
 | `dev.workspace.reset` / `reseed` | Replace the disposable workspace; preserves identity, binding, revocation floors [ARCH] (PDE §2 L37) | session |
 | `dev.bundles.capture` | Card-side contribution to a reproduction bundle | session |
@@ -2604,9 +2596,6 @@ rulings of 8 November 2026; `services/nv-stx-agent/src/mgmt/console/dev.rs`, `nv
   - The decoder refuses a zero generation or epoch, a mode outside 0-4 and a digest that is not 32 bytes.
   - `DevBinding.grant_id` is an untyped `Option<Id128>` in code, as the sketch above shows, because its kind
     `DebugGrantId` is retired (q78).
-
-Live core stepping (on-demand GDB over authenticated SSH, SEAM-19 §3.22): retired by operator ruling q78
-(9 November 2026); never reused. No nv-stx debug relay, second listener or public debugger port exists either.
 
 #### 3.18.5 `/dev/v1` on the PDK console API
 
@@ -3608,7 +3597,7 @@ L357, L384). Unknown fields are rejected (§5).
 | The thin MCP client reaches the PDK backend over stdio or an authenticated local connection; development capabilities extend the channel only while the card's mode and session generation allow them | PDE §4 L74 |
 | One supported `dev` workflow checks prerequisites, installs the selected real stack, seeds synthetic fixtures and exposes test/debug tools, headless before any GUI; missing hardware, storage or resources is an explicit prerequisite failure, never a workstation fallback | PDE §4 L93 |
 | `/nv-dev-core` deploys the core and authorizes both the selected development SSH public key and the exact matching console enrollment key under existing bootstrap and console-administrator authority, including the privileged local development-enable command over authenticated SSH; it adds no remote mode-enable API | PDE §4 L99; DIST §3 L92-L94; ADMIN §1.3 L70 |
-| A core restart is a new process: the live stack, registers and debugger state are lost; record the outage and missing diagnostics, keep operation identities and, after reconnect, inspect health, loaded digest, configuration, mode epoch and durable operation status | PDE §5 L115; CPD intro L27 |
+| A core restart is a new process: the live stack and registers are lost; record the outage and missing diagnostics, keep operation identities and, after reconnect, inspect health, loaded digest, configuration, mode epoch and durable operation status | PDE §5 L115; CPD intro L27 |
 | Scoped fault controls (processes, deadlines, cancellation, stale leases, destination outages) run through the authenticated development API; CI repeatable bundles drive the card through the PDK API and record source/build/profile/topology/seed/results with explicit status | MKT §11 L585, L590 |
 | First-party teams use the same SDK, console/card framework and diagnostics as independent developers; undocumented privileged hooks or database edits are API defects to fix | PDE §7 L153 |
 | Build order: first the physical-card zero-plugin host, authenticated API and package installation/restart loop; then the CP-014/019/021/013/018/023 storage slice with audit and safe cleanup; plugin integration runs on a dedicated card with real XFS/TiKV and the published S3/management/plugin paths, offline unit work being supplementary | MVP §20 L1530; MVP §23 L1720; MKT §11 L592; CPD §5 L187, L193-L195 |
@@ -3891,7 +3880,7 @@ disk exported from the host over NVMe-oF (development-only, not qualification st
 |---|---|---|---|---|---|
 | **M0** | Route registry v1 and OpenAPI v1 for the zero-plugin host; card-side enrollment/console-binding contract with SEAM-23 (console enrollment contract freeze [ARCH] MVP §21 L1566); action/resource matrix and API schemas [ARCH] (ADMIN §8 L245); PCFG descriptor profile, keywords, formats, numeric representations, field actions, callback limits, route/error schemas [ARCH] (PCFG §7 L203); `/dev/v1` extension schemas [ARCH] (PDE §4 L78); journal payload schemas (`host-journal-mgt.v1.cddl`, framing SEAM-19); `MGT_*` error fragment (`mgt.v1.toml`); coverage-manifest format and register [ARCH] (COV §2 L66); qualification-manifest evidence format [ARCH] (COV §2 L34); role/limit/API schemas and CP-023 ledger/rating identities (with SEAM-25) [ARCH] (CPD §6 L248) | Zero-plugin host proof: listeners, node claim, local login, discovery/readiness, journal, upload/verify/install of a signed package, static PCFG [ARCH] (CPD §6 L248; COV §2 L56; PCFG §7 L203). The host is built by DEV-0 and proven by M0 on the DEV-0 increment (WP-D0-12 run records, consumed by WP-M0-20 task 1), so the M0 exit may rely on that increment: operator decision, 31 October 2026 (D17) | Golden fixtures for cursors, problem documents, warning text, exact numbers, journal payloads; first measurement of absent/dormant/enabled-empty footprint method; build order: zero-plugin host, authenticated API and package install/restart loop before any storage slice [ARCH] (MVP §20 L1530; CPD §5 L187) | All of the zero-plugin proof; footprint method on BF3, with the card's resident kubelet, OVS, DMS and XLIO load (≈2.0 GB baseline RAM, brief §6) reported as declared platform baseline, not hidden (MVP §3 L214); startup-time measurement; the BF3 is not a qualified OS image for nv-stx yet, so results are feasibility evidence (MVP §3 L181) | BF4 SKU for the BF4 half of the footprint and enrollment feasibility [ARCH] (MVP §21 L1570) |
 | **DEV-0** | - | Actual core on a physical card with zero plugins; management verified; local development enable; PDK registration over the actual channel; unsigned plugin transferred through the package API and rejected outside the mode; CP-014/019/021/013/018/023 slices installed through the same API; first cluster endpoint with the CP-023 slice; restart recovery of journal and operations; instrumentation from the empty host [ARCH] (MVP §21 L1560; PDE §7 L145) | CT-MGT-01..07, 15-16, 23-25, 27, 31-32, 69 on the real card with the five-outcome taxonomy; CT-MGT-26 only its local half (the flag cannot be cleared locally), since a real `nv-stx-verifier` admission is DEV-4; CT-MGT-07's failpoint is compiled into a development test build and armed locally because the `D/faults` API arrives in DEV-1 | Yes for the management foundation (PDE §8 L161 needs no TiKV, data disk or CP provider); the CP-014/019 slices run on `/mnt/kingston1tb`, the fsp01 host's NVMe exported over NVMe-oF/RDMA, which does not meet MVP §1 constraint 3, so storage-backed results are development-only and labelled `data_disk_host_exported_nvmeof_not_qualified`; single-member TiKV/PD only; clock set from host before runs | A card that owns its data disk for qualifying storage-backed results; BF4 parity later |
-| **DEV-1** | - | `/dev/v1` sessions, deployments, runs, causal inspection, debug sessions, faults, bundles; `nv-stxctl`, `nv-stx-plugin` and `pdk-mcp`; unsigned core debug upgrade through `/v1/system/upgrades`; SSH/OS recovery and reconciliation; Claude Code `/nv-dev-*` report `NOT_AVAILABLE` truthfully [ARCH] (MVP §21 L1561; PDE §7 L146; PDE §4 L97) | CT-MGT-17, 25, 28, 39, 47-50 real-card | No longer: the on-demand GDB (`gdbserver` as a `debug-tool` artifact) is retired by operator ruling q78 (9 November 2026); never reused | None |
+| **DEV-1** | - | `/dev/v1` sessions, deployments, runs, causal inspection, faults, bundles; `nv-stxctl`, `nv-stx-plugin` and `pdk-mcp`; unsigned core debug upgrade through `/v1/system/upgrades`; SSH/OS recovery and reconciliation; Claude Code `/nv-dev-*` report `NOT_AVAILABLE` truthfully [ARCH] (MVP §21 L1561; PDE §7 L146; PDE §4 L97) | CT-MGT-17, 25, 28, 39, 47-50 real-card | Yes | None |
 | **DEV-2** | - | CP-007/CP-008 configured through PCFG (enum, bounds, increments, scoped choices) and bound through bucket bindings at cluster authority; agent build-deploy-diagnose-fix loop through published tooling [ARCH] (MVP §21 L1562; PDE §7 L147; CPD §3 L133) | CT-MGT-18-22, 38, 56-59 real-card; CT-MGT-60 golden fixtures; repeatable evidence bundle | Yes | None |
 | **DEV-3** | Contract changes rerun real consumers [ARCH] (MVP §21 L1563) | Management surfaces of remaining providers at their M1/M2 scope (backup, billing, telemetry, keys where KMS is used, identity providers) | Route-family conformance per §3.20 row; CT-MGT-54, 55, 61, 62 real-card; CT-MGT-68 single-card half with a development KMS | Yes for single-card behaviour; a colocated development KMS process is allowed [ARCH] (MVP §3 L224) but never qualifies as a dedicated key boundary (MVP §3 L236) | Dedicated KMS production topology (normally three KMS cards) for KMS administration claims [ARCH] (MVP §3 L228) |
 | **DEV-4** | - | Cluster endpoint served by several agents; per-node rollout status; console fanout with partial failure; HAProxy readiness integration; CP-023 dispatch failover; production re-entry after development disable with fresh verifier admission [ARCH] (MVP §21 L1564; PDE §7 L149) | CT-MGT-40, 42, 51-53 multi-card | No | At least 3-4 cards, HAProxy tier, verifier deployment, fabric |
@@ -3954,7 +3943,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-45 | Revoke a role between submission and execution of a queued action: execution denied | real-card |
 | CT-MGT-46 | A management token presented to S3 or used for object reads is rejected | real-card |
 | CT-MGT-47 | `/dev/v1` session pins: wrong card, wrong mode epoch, stale grant, partial upload detected | real-card |
-| CT-MGT-48 | Retired by operator ruling q78 (9 November 2026); never reused. (Was: debug grant required for attach/pause/memory; grant expiry stops access; captures carry classification) | retired (q78) |
+| CT-MGT-48 | Retired (q78); never reused | retired (q78) |
 | CT-MGT-49 | Failpoint arming only in development builds and mode; seeded triggers reproduce; disarm on stop/restart | real-card |
 | CT-MGT-50 | Pause/crash the core: console reports stale, SSH/OS recovery restarts the discovered unit, reconnect reconciles operations and imports external evidence | real-card |
 | CT-MGT-51 | Cluster endpoint served by two agents: failover keeps idempotency and audit; cursors from one agent work on the other | multi-card |
@@ -3969,7 +3958,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-60 | Admission and attestation responses label every claim with its `claim_class` (`hardware_measured`, `administrator_authorized`, `runtime_observed`); an agent-reported hash is never labelled `hardware_measured` | golden-fixture + real-card (verifier fixture) |
 | CT-MGT-61 | Restore a namespace whose backup predates a revocation and a legal hold: revoked bindings stay revoked, the protective hold applies, a missing plugin is reported by name | real-card (BAK slice) |
 | CT-MGT-62 | Plugin/provider list/detail/config/status responses scanned for key material and device handles; no bucket-level route can disable required backup | unit + real-card |
-| CT-MGT-63 | Upload reservation per SEAM-19 `artifact_kind`: each kind requires its permission action (§3.14.2); `debug-tool` is retired by operator ruling q78 (9 November 2026), never reused, and its reservation is 501 `ERR_UNSUPPORTED`; a `data-service` artifact referenced by `/plugin-installations` and a `plugin` artifact referenced by `/v1/system/upgrades` are both rejected | real-card |
+| CT-MGT-63 | Upload reservation per SEAM-19 `artifact_kind`: each kind requires its permission action (§3.14.2); a reservation naming the retired kind `debug-tool` (q78) is 501 `ERR_UNSUPPORTED`; a `data-service` artifact referenced by `/plugin-installations` and a `plugin` artifact referenced by `/v1/system/upgrades` are both rejected | real-card |
 | CT-MGT-64 | Supervisor channel: each role binds its `supervisor.sock` and the agent connects; a wrong peer uid is rejected in both directions and a `HelloAck` carrying a stale or foreign `instance_token` is refused by the agent; every `service-control.proto` message (base messages, management additions and SEAM-26 platform additions, including `StatusQuery`/`FootprintReport`, `DiagnosticsQuery`/`DiagnosticsResult`, `KmsAdmin`/`KmsAdminResult`, `ProductDispatch`/`ProductDispatchResult`) round-trips as one protobuf message per packet ≤ 64 KiB with no `nvrpc/1` framing; a role answers `Drain {stage: StopAdmissions}` with `DrainProgress {state: Draining}` while it keeps admitted work, and `Drain {stage: Full}` with `DrainProgress {state: Drained}` only once `dma_fenced = true` and `unresolved` is empty; a role holding a live registration at the drain bound reports `Draining` with `dma_fenced = false` and a non-empty `unresolved`, and the agent never counts it as drained; `ProductDispatch`/`ProductDispatchResult` move a 1 MiB `DispatchRequest` and a 4 MiB `DispatchResponse` as ordered parts that each fit one packet, decoded only after `last`; a missing, repeated or out-of-order part, or an over-bound total, fails only that dispatch; a role not advertised as `mgmt-handler.v1:<role>` in `HelloAck.capabilities` is never dispatched to (`provider_unavailable`), and nv-stx-lb never receives `authorization` | real-card |
 | CT-MGT-65 | Every problem document from host, CP-023 and the console channel validates against `schemas/errors/problem.v1.schema.json`: `code` is an `ErrorKind`, `detail_code` is registered, no `errors[]`, `hint`, `retry_after_ms` or `missing` member; `Idempotent-Replayed` survives the SEAM-23 header allowlist | golden-fixture + real-card |
 | CT-MGT-66 | A channel request whose `x-nv-stx-channel-group` is outside the binding's effective set is rejected; `PATCH .../ceiling` and channel enable/disable are refused over the channel and accepted locally; an expired console credential projects `channel = credential_expired` | real-card |
