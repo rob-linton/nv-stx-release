@@ -667,7 +667,15 @@ async fn run(
                 Ok(())
             }
             Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, &mut dues, c, depth).await,
-            Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
+            Wake::Frame(p) => {
+                let fed = frame(&mut r.conn, &mut routes, p).await;
+                if fed.is_ok() && !routes.is_empty() {
+                    // a stream of the lb's is still open, so storage's next packet is due: the receive polls briefly
+                    // for it instead of parking (the Dispatch window's body-phase tail, bounded the same way)
+                    r.conn.sock.arm_tail();
+                }
+                fed
+            }
             Wake::Tick => {
                 let now = r.conn.now();
                 // a packet received from storage since the last tick is a frame received for liveness, even
