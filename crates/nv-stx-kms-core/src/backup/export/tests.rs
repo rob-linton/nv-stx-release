@@ -925,3 +925,73 @@ fn verify_refuses_a_header_floor_below_the_manifest() {
         assert_eq!(e.kind().as_str(), "min-software-below-floor");
     }
 }
+
+/// SEAM-22 INV-KMS-31. ALLOW: the export's SEK generations (here three, the newest escrowed first) are held in
+/// `SecretSlot`s of one locked SEK arena: while `EscrowedSek` lives, every slot of that arena is taken, one per
+/// generation; `SekSource` lends each generation's exact key and the highest as current; once it drops, every slot is
+/// free again and reads zero. DENY: an escrow whose commitment is not its SEK's is refused, and no SEK is returned.
+#[test]
+fn export_holds_every_sek_generation_in_a_locked_arena_slot() {
+    let p = genesis("sek-slots", 2, 3);
+    let rng = SystemRandom::new();
+    let mut m = p.m.clone();
+    let mut want = vec![(1u32, p.sek.to_vec())];
+    for generation in [3u32, 2] {
+        let sek = rand32(&rng);
+        let ctx = EscrowContext {
+            authority_id: m.authority_id,
+            authority_epoch: m.epoch,
+            secret: EscrowSecret::Sek {
+                generation: NonZeroU32::new(generation).unwrap(),
+            },
+            recovery_generation: m.recovery_generation,
+        };
+        m.sek_escrows.push(EscrowRecord {
+            scope: EscrowScope::Authority,
+            secret_kind: SecretKind::Sek,
+            recovery_generation: m.recovery_generation,
+            secret_generation: NonZeroU32::new(generation),
+            wrapped: kwp_ctx_v1_wrap(&p.arr, &ctx, sek.as_slice())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            commitment: commitment(sek.as_slice(), &ctx),
+        });
+        want.push((generation, sek.to_vec()));
+    }
+    let keys_arena = SecretArena::new(rustix::param::page_size(), KEY_LEN).unwrap();
+    let mut arr = keys_arena.alloc().unwrap();
+    arr.fill(|b| b.copy_from_slice(p.arr.as_slice())).unwrap();
+
+    let sek: EscrowedSek = open_seks(&arr, &m).unwrap();
+    // The type: every generation is a `SecretSlot`, never a heap buffer.
+    let newest: &SecretSlot = &sek.newest.1;
+    let arena = newest.arena();
+    assert_eq!(arena.slot_len(), KEY_LEN);
+    assert_eq!(arena.slots(), want.len(), "one slot per generation");
+    assert_eq!(arena.available().unwrap(), 0, "every SEK is in the arena");
+    let indices: Vec<usize> = std::iter::once(&sek.newest)
+        .chain(&sek.older)
+        .map(|(_, s)| s.index())
+        .collect();
+    assert_eq!(sek.newest.0, 3, "the highest generation is current");
+    let mut current = None;
+    assert!(sek.with_current(&mut |g, k| current = Some((g, k.to_vec()))));
+    assert_eq!(current, Some((3, want[1].1.clone())));
+    for (generation, key) in &want {
+        let mut lent = None;
+        assert!(sek.with_generation(*generation, &mut |k| lent = Some(k.to_vec())));
+        assert_eq!(lent.as_ref(), Some(key), "generation {generation}");
+    }
+    assert!(!sek.with_generation(4, &mut |_| panic!("no generation 4")));
+    drop(sek);
+    assert_eq!(arena.available().unwrap(), want.len(), "every slot is free");
+    for i in indices {
+        assert_eq!(arena.raw_slot(i), vec![0; KEY_LEN], "slot {i} zeroized");
+    }
+
+    let mut bad = m.clone();
+    bad.sek_escrows[1].commitment[0] ^= 1;
+    let e = open_seks(&arr, &bad).map(|_| ()).unwrap_err();
+    assert_eq!(e.kind(), ExportRefusalKind::Escrow, "{e}");
+}

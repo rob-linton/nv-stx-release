@@ -8,6 +8,9 @@
 //!    (`Store::view`, a `StateView` of persisted state) → on `Granted`, `Store::record_lease` at that entry, then
 //!    `RESPONSE` with the `LeaseGrant`; otherwise a refusal status and its `ErrorStatus`, until the client closes.
 //!
+//! While the authority is sealed ([`run_sealed`]), the handshake runs the same way and the first `HELLO` or `REQUEST`
+//! is answered with `SESSION_ERROR` `KEY_UNAVAILABLE` (detail `sealed`): no key operation before unseal.
+//!
 //! Frames come and go through PR-A's codec (`nv_stx_kms_proto::frame`, `messages`), with its session limits: the
 //! header is checked before the body is allocated, `max_body` is the smaller of the client's and ours (64 KiB), and
 //! every refused frame is answered with the codec's `SESSION_ERROR` (none for a bad magic) before closing.
@@ -688,9 +691,19 @@ fn session_error(
     status: KeyStatus,
     max_body: u32,
 ) -> Ended {
+    session_error_with(tls, status, "", max_body)
+}
+
+/// [`session_error`] with a `detail` (at most 256 bytes, never secret).
+fn session_error_with(
+    tls: &mut StreamOwned<ServerConnection, UnixStream>,
+    status: KeyStatus,
+    detail: &str,
+    max_body: u32,
+) -> Ended {
     let msg = Message::SessionError(wire::SessionError {
         status: u32::from(status.code()),
-        detail: String::new(),
+        detail: detail.to_owned(),
     });
     if let Err(e) = send(tls, 0, &msg, max_body) {
         tracing::warn!(error = %e, "SESSION_ERROR could not be sent");
@@ -704,13 +717,14 @@ fn close(tls: &mut StreamOwned<ServerConnection, UnixStream>) {
     let _ = tls.flush();
 }
 
-/// Serves one admitted connection to its end (module docs). `Err` is a session that failed before or outside the
-/// frame protocol (handshake, negotiated security, I/O): it is closed, never answered.
-pub(crate) fn run(
-    auth: &Authority,
+type ServerTls = StreamOwned<ServerConnection, UnixStream>;
+
+/// The `kms-mtls-v1` handshake every session starts with, sealed or not, and the negotiated-security check before any
+/// frame is read.
+fn handshake(
     cfg: Arc<ServerConfig>,
     sock: UnixStream,
-) -> Result<Ended, String> {
+) -> Result<(ServerTls, NegotiatedSecurity), String> {
     sock.set_read_timeout(Some(SESSION_IO_TIMEOUT))
         .and_then(|()| sock.set_write_timeout(Some(SESSION_IO_TIMEOUT)))
         .map_err(|e| format!("socket timeouts: {e}"))?;
@@ -722,13 +736,58 @@ pub(crate) fn run(
             .map_err(|e| format!("TLS handshake: {e}"))?;
     }
     // SEAM-15 INV-KEY-15: the version, group and suite are checked before the first frame is read
-    let neg = match verify_negotiated(&tls.conn, TlsProfile::KmsMtlsV1) {
-        Ok(n) => n,
+    match verify_negotiated(&tls.conn, TlsProfile::KmsMtlsV1) {
+        Ok(n) => Ok((tls, n)),
         Err(e) => {
             close(&mut tls);
-            return Err(format!("negotiated security refused: {e:?}"));
+            Err(format!("negotiated security refused: {e:?}"))
         }
-    };
+    }
+}
+
+/// The `SessionError.detail` of a sealed member's refusal (never secret).
+pub(crate) const SEALED_DETAIL: &str = "sealed";
+
+/// Serves one admitted connection while the authority is sealed ([`crate::serve`] "Sealed start"): the handshake as
+/// [`run`], then the first frame. `HELLO` and a `REQUEST` (`AcquireLease`) are key operations, refused with
+/// `KEY_UNAVAILABLE` (detail [`SEALED_DETAIL`]) and a log line that says sealed; any other frame is a protocol
+/// violation. Nothing of the state is read: a sealed member holds no store.
+pub(crate) fn run_sealed(cfg: Arc<ServerConfig>, sock: UnixStream) -> Result<Ended, String> {
+    let (mut tls, _neg) = handshake(cfg, sock)?;
+    let max_body = DEFAULT_MAX_BODY;
+    match read_frame(&mut tls, max_body) {
+        Ok(Inbound::Closed) => Ok(Ended::Closed { requests: 0 }),
+        Ok(Inbound::Frame(_, Message::Hello(_) | Message::Request(_), _)) => {
+            // SEAM-22 INV-KMS-14: a sealed member serves no key operation until k officer shares unseal it; its
+            // READY=1 means bound, never unsealed
+            tracing::warn!(
+                status = "KEY_UNAVAILABLE",
+                "kms.local: the authority is sealed; key operation refused"
+            );
+            Ok(session_error_with(
+                &mut tls,
+                KeyStatus::KeyUnavailable,
+                SEALED_DETAIL,
+                max_body,
+            ))
+        }
+        Ok(Inbound::Frame(..)) => Ok(session_error(
+            &mut tls,
+            KeyStatus::ProtocolViolation,
+            max_body,
+        )),
+        Err(e) => refused_frame(&mut tls, e, max_body),
+    }
+}
+
+/// Serves one admitted connection to its end (module docs). `Err` is a session that failed before or outside the
+/// frame protocol (handshake, negotiated security, I/O): it is closed, never answered.
+pub(crate) fn run(
+    auth: &Authority,
+    cfg: Arc<ServerConfig>,
+    sock: UnixStream,
+) -> Result<Ended, String> {
+    let (mut tls, neg) = handshake(cfg, sock)?;
     let client_spki_sha256 = tls
         .conn
         .peer_certificates()

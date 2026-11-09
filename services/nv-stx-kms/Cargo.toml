@@ -34,6 +34,13 @@ rustls = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
 tracing = { workspace = true }
+# `serve --config`: the role's SEAM-19 §3.10 effective config (`nv_stx_config::effective`), its `values` struct
+# (serde, deny_unknown_fields) and the pre-parse share/secret scan of the raw JSON (serde_json)
+serde = { workspace = true }
+serde_json = { workspace = true }
+# the supervisor socket (SEAM-19 §3.7): AF_UNIX SOCK_SEQPACKET bind/listen/accept/recv/send and SO_PEERCRED through
+# rustix's safe `net` wrappers (std has no SEQPACKET; nv-stx-net's bind_unix refuses UnixSeqpacket rows)
+rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 # tests/client_e2e.rs: the real lease client (SEAM-15) against the real `serve` binary; a test edge only, so the
@@ -44,7 +51,7 @@ nv-stx-kms-client = { workspace = true }
 redb = { workspace = true }
 # src/tests.rs only: lowers the soft RLIMIT_MEMLOCK in a child test process (and reads the page size), so startup's
 # fail-closed refusal of an unlockable SEK arena runs for real (SEAM-22 INV-KMS-31); safe syscall wrappers, no unsafe
-rustix = { workspace = true, features = ["process", "param"] }
+rustix = { workspace = true, features = ["process", "param", "net"] }
 
 [lints]
 workspace = true

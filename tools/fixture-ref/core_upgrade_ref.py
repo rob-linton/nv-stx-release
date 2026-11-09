@@ -4,7 +4,7 @@ golden vectors for crates/nv-stx-config (`upgrade_record`). Written from the sea
 (RFC 8949 §4.2.1), never from the Rust codec (nv-stx's ruling D4, 2 November 2026).
 
 Keys: 1 upgrade_id (bstr 16, never all-zero),2 to_digest (bstr 32), 3 from_digest (bstr 32), 4 expected_core_generation (uint),
-5 expected_config_generation (uint >= 1), 6 expected_development_epoch (uint >= 1), 7 state (uint 1..12, the §3.18 code
+5 expected_config_generation (uint; 0 = no config applied yet, XO ruling on SEAM-17 of 9 November 2026), 6 expected_development_epoch (uint >= 1), 7 state (uint 1..12, the §3.18 code
 table), 8 dep_code (tstr DEP_[A-Z0-9_]+, iff state 9 or 11), 9 drain ({1: 1} or {1: 2, 2: deadline_s 1..2^32-1}),
 10 checks (exactly six [name_code = position, result 1|2, detail?] with detail a non-empty tstr of at most 1024 bytes),
 11 loaded_digest_after_restart (bstr 32: required in states 6 and 7, optional in 10, 11 and 12, forbidden otherwise).
@@ -72,6 +72,8 @@ ACCEPT = [
     ("detail-1024", 9, rec(9, {8: "DEP_PRESET_UNFIT", 10: checks(5, "x" * 1024)})),
     ("max-deadline", 2, rec(2, {9: {1: 2, 2: 0xFFFFFFFF}})),
     ("zero-core-generation", 1, rec(1, {4: 0})),
+    # XO ruling on SEAM-17 (9 November 2026): an explicit 0 is "no config applied yet"
+    ("zero-config-generation", 1, rec(1, {5: 0})),
 ]
 
 REFUSE_VALUES = [
@@ -108,7 +110,6 @@ REFUSE_VALUES = [
     ("upgrade-id-15", "Rule", rec(1, {1: UID[:15]})),
     ("upgrade-id-zero", "Rule", rec(1, {1: bytes(16)})),  # SEAM-02 INV-DM-24: an all-zero OperationId is invalid
     ("to-digest-33", "Rule", rec(1, {2: TO + b"\0"})),
-    ("config-generation-0", "Rule", rec(1, {5: 0})),
     ("development-epoch-0", "Rule", rec(1, {6: 0})),
     ("missing-from-digest", "Rule", rec(1, {3: None})),
     ("missing-checks", "Rule", rec(1, {10: None})),
