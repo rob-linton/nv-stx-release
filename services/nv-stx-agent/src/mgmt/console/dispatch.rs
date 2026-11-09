@@ -137,6 +137,9 @@ fn response(request_id: RequestId, a: Answer) -> ChannelResponse {
     let code = |c: ErrorCode| refusal(request_id, c);
     match a {
         Answer::Json(s, b) => ok(s, b, Vec::new()),
+        // S4.22 step 2: a non-JSON body keeps its media type (the metrics route is not channel-delegable, so this is
+        // reached only if a row is later delegated)
+        Answer::Text(s, ct, b) => ok(s, b, vec![(ResponseHeader::ContentType, ct.to_owned())]),
         Answer::Replayed(s, b) => ok(
             s,
             b,
