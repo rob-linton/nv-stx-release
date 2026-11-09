@@ -3,7 +3,8 @@
 //!
 //! - PRESERVE: a new bucket reads generation 0 and no configured terms; with a test registry a write lands at
 //!   generation 1, reads back, advances to 2 on the next write, and an unset-everything write keeps an empty document;
-//! - DENY: the production registry refuses every write `ADM_DIMENSION_UNSUPPORTED` before any transaction; a stale or
+//! - DENY: the production registry refuses every write but a `logical_total_bytes` one (slice 2)
+//!   `ADM_DIMENSION_UNSUPPORTED` before any transaction; a stale or
 //!   future generation is `ERR_REVISION_CONFLICT` with nothing written; an empty change is `ADM_LIMIT_ENCODING_INVALID`
 //!   and a guarantee `ERR_UNSUPPORTED`, both before any transaction;
 //! - tenancy DENY: another namespace's bucket of the same ID and an absent bucket are `ERR_CONCEALED_NOT_FOUND` for
@@ -133,16 +134,14 @@ fn a_new_bucket_reads_generation_zero_and_its_defaults() {
     assert_eq!(oc.default_terms().ceiling, LimitValue::Disabled);
 }
 
+/// SEAM-21 slice 2: the production registry enforces `logical_total_bytes` only. DENY: every other dimension is
+/// refused before any transaction (slice 1 refused every dimension). ALLOW: a `logical_total_bytes` ceiling is written.
 #[test]
 fn the_production_registry_refuses_every_write_before_any_transaction() {
     let mem = Mem::default();
     new_bucket(&mem, A, 0x61, b"photos", 1);
     let before = (mem.snapshot(), mem.begins());
-    for d in [
-        DimensionCode::REQUEST_RATE,
-        DimensionCode::LOGICAL_TOTAL_BYTES,
-        DimensionCode::OBJECT_COUNT,
-    ] {
+    for d in [DimensionCode::REQUEST_RATE, DimensionCode::OBJECT_COUNT] {
         assert_eq!(
             code(put(
                 &mem,
@@ -173,6 +172,24 @@ fn the_production_registry_refuses_every_write_before_any_transaction() {
         adm::ADM_DIMENSION_UNSUPPORTED
     );
     assert_eq!((mem.snapshot(), mem.begins()), before);
+    let w = put(
+        &mem,
+        A,
+        0x61,
+        0,
+        &set(DimensionCode::LOGICAL_TOTAL_BYTES, rate(1 << 30)),
+        &DimensionRegistry::production(),
+        2,
+    )
+    .unwrap();
+    assert_eq!(w.generation, 1);
+    let got = read(&mem, A, 0x61).unwrap();
+    assert_eq!(
+        got.configured
+            .get(&DimensionCode::LOGICAL_TOTAL_BYTES)
+            .map(|t| t.ceiling),
+        Some(LimitValue::Max(1 << 30))
+    );
 }
 
 #[test]

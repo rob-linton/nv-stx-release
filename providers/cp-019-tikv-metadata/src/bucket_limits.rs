@@ -14,9 +14,9 @@
 //!   generation, in one guarded transaction with a publication marker carrying the caller's `CommitId`. A document
 //!   whose every dimension went back to its default stays (empty), so a generation is never reused.
 //!
-//! The production registry ([`DimensionRegistry::production`]) enforces no dimension, so in production every write is
-//! refused `ADM_DIMENSION_UNSUPPORTED` and every read answers the registry defaults; a test registry stands in for the
-//! dimension enforcement a later slice brings.
+//! The production registry ([`DimensionRegistry::production`]) enforces `logical_total_bytes` only (SEAM-21 slice 2:
+//! storage's W1 reservation and E8 conversion), so in production a write naming any other dimension is refused
+//! `ADM_DIMENSION_UNSUPPORTED`. A write does not touch the bucket's usage shard (owner ruling R2).
 //!
 //! **Deferred (SEAM-21 §3.8.3, slice 2):** the `limits.changed` and `bucket.config-changed` outbox events, the
 //! parent-ceiling check (`ADM_PARENT_LIMIT`) and the guarantee ledger.

@@ -311,8 +311,9 @@ mod tests {
         assert_eq!(ok.check(), Ok(()));
     }
 
-    /// DENY: production refuses every dimension (slice 1); any registry refuses a report-only or non-bucket row and a
-    /// guarantee. PRESERVE: a registry enforcing `logical_total_bytes` accepts its set and unset.
+    /// DENY: production refuses every dimension but `logical_total_bytes` (slice 2; slice 1 refused all); any registry
+    /// refuses a report-only or non-bucket row and a guarantee. PRESERVE: a registry enforcing `logical_total_bytes`,
+    /// production's included, accepts its set and unset.
     #[test]
     fn the_registry_decides_what_a_bucket_change_may_name() {
         let set = |d, t| LimitsPatch {
@@ -320,9 +321,18 @@ mod tests {
             unset: vec![],
         };
         let prod = DimensionRegistry::production();
+        assert_eq!(prod.check_bucket_patch(&set(TOTAL, terms(5))), Ok(()));
+        let count = DimensionCode::OBJECT_COUNT;
         assert_eq!(
-            prod.check_bucket_patch(&set(TOTAL, terms(5))),
-            Err(PatchRefusal::Unsupported(TOTAL))
+            prod.check_bucket_patch(&set(count, terms(5))),
+            Err(PatchRefusal::Unsupported(count))
+        );
+        assert_eq!(
+            prod.check_bucket_patch(&LimitsPatch {
+                set: vec![],
+                unset: vec![count],
+            }),
+            Err(PatchRefusal::Unsupported(count))
         );
         let reg = DimensionRegistry::enforcing(&[TOTAL, DimensionCode(0x0006)]);
         assert_eq!(reg.check_bucket_patch(&set(TOTAL, terms(5))), Ok(()));
@@ -331,10 +341,7 @@ mod tests {
             unset: vec![TOTAL],
         };
         assert_eq!(reg.check_bucket_patch(&unset), Ok(()));
-        assert_eq!(
-            prod.check_bucket_patch(&unset),
-            Err(PatchRefusal::Unsupported(TOTAL))
-        );
+        assert_eq!(prod.check_bucket_patch(&unset), Ok(()));
         // bucket_count has no bucket scope, even when enforced
         let bc = DimensionCode(0x0006);
         assert_eq!(

@@ -8,8 +8,8 @@
 //! [`DimensionRegistry`] carries that set, so a write path takes the registry it validates against and a test can name
 //! a registry that enforces a dimension production does not yet enforce.
 //!
-//! SEAM-21 slice 1 (bucket limits): [`DimensionRegistry::production`] enforces nothing. Slice 2 enforces
-//! `logical_total_bytes` (`0x0004`) with the W1 reservation, and only then adds it to the production set.
+//! SEAM-21 slice 1 (bucket limits): [`DimensionRegistry::production`] enforced nothing. Slice 2 enforces
+//! `logical_total_bytes` (`0x0004`) per bucket with the W1 reservation, so the production set is that one code.
 
 use crate::limits::{BurstPolicy, LimitTerms, LimitValue};
 
@@ -274,13 +274,21 @@ pub struct DimensionRegistry {
 }
 
 impl DimensionRegistry {
-    /// The production registry of this binary. SEAM-21 slice 1: no dimension is enforced yet, so every bucket-limits
-    /// write is `ADM_DIMENSION_UNSUPPORTED` until slice 2 adds `logical_total_bytes` with the W1 reservation.
+    /// The production registry of this binary. SEAM-21 slice 2: `logical_total_bytes` (`0x0004`) only, enforced per
+    /// bucket by the W1 reservation and its E8 conversion (`crate::escrow`); a bucket-limits write naming any other
+    /// dimension is `ADM_DIMENSION_UNSUPPORTED` (INV-ADM-17).
     #[must_use]
     pub const fn production() -> Self {
-        Self {
-            enforced: [None; MAX_ENFORCED],
+        // SEAM-21 INV-ADM-17: only a dimension this binary enforces is settable
+        let mut enforced = [None; MAX_ENFORCED];
+        let mut i = 0;
+        while i < ROWS.len() {
+            if ROWS[i].code.0 == DimensionCode::LOGICAL_TOTAL_BYTES.0 {
+                enforced[i] = Some(ROWS[i].code);
+            }
+            i += 1;
         }
+        Self { enforced }
     }
 
     /// A registry enforcing exactly `codes` that are known, settable rows (others are ignored: a code this binary
@@ -349,12 +357,22 @@ mod tests {
         assert_eq!((d.guaranteed, d.burst), (0, BurstPolicy::None));
     }
 
-    /// DENY: production enforces nothing (slice 1); a registry never enforces an unknown or report-only code.
-    /// PRESERVE: a registry naming a settable row enforces it and nothing else.
+    /// DENY: production enforces nothing but `logical_total_bytes` (slice 2; slice 1 enforced nothing); a registry
+    /// never enforces an unknown or report-only code. PRESERVE: a registry naming a settable row enforces it and
+    /// nothing else.
     #[test]
-    fn production_enforces_nothing_and_a_test_registry_only_what_it_names() {
+    fn production_enforces_only_logical_total_bytes_and_a_test_registry_only_what_it_names() {
         let p = DimensionRegistry::production();
-        assert!(ROWS.iter().all(|r| !p.is_enforced(r.code)));
+        assert!(p.is_enforced(DimensionCode::LOGICAL_TOTAL_BYTES));
+        assert!(
+            ROWS.iter()
+                .filter(|r| r.code != DimensionCode::LOGICAL_TOTAL_BYTES)
+                .all(|r| !p.is_enforced(r.code))
+        );
+        assert_eq!(
+            p,
+            DimensionRegistry::enforcing(&[DimensionCode::LOGICAL_TOTAL_BYTES])
+        );
         let r = DimensionRegistry::enforcing(&[
             DimensionCode::LOGICAL_TOTAL_BYTES,
             DimensionCode(0x0100),

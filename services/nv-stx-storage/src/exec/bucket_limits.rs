@@ -4,8 +4,9 @@
 //!
 //! Storage is the authority on the change: it parses the JSON body itself (the lb's early parse is advisory only) and
 //! CP-019 checks it against the dimension registry before anything is read. Every product caller passes
-//! [`DimensionRegistry::production`], which enforces no dimension, so every write is `ADM_DIMENSION_UNSUPPORTED` (501)
-//! until a later slice enforces one (SEAM-21 INV-ADM-17). The view is rendered here, from the stored terms and the same
+//! [`DimensionRegistry::production`], which since slice 2 enforces `logical_total_bytes` only (the W1 reservation in
+//! `route_put`), so a write naming any other dimension is `ADM_DIMENSION_UNSUPPORTED` (501, SEAM-21 INV-ADM-17). The
+//! view is rendered here, from the stored terms and the same
 //! registry, so the `enforced` flags it shows are the ones this binary applies.
 
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ use nv_stx_errors::{NvStxError, adm, err};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::{BucketId, CommitId};
 
-/// The registry every product call site passes: nothing enforced in slice 1.
+/// The registry every product call site passes: `logical_total_bytes` only (slice 2).
 pub(crate) const PRODUCTION: DimensionRegistry = DimensionRegistry::production();
 
 /// `PUT_LIMITS`'s change (`validate_target` admitted 1..=4,096 bytes).
@@ -133,7 +134,8 @@ mod tests {
     }
 
     /// The view answer carries the document and no commit, the write's its commit, and both pass the lb's structural
-    /// check; the production registry shows nothing enforced.
+    /// check; the production registry shows `logical_total_bytes` enforced and nothing else (slice 2; slice 1 showed
+    /// nothing enforced).
     #[test]
     fn the_answers_pass_the_lb_check() {
         let b = BucketId::from_bytes([0x66; 16]).unwrap();
@@ -143,13 +145,11 @@ mod tests {
         assert_eq!(d.limits_generation, 0);
         let json: serde_json::Value = serde_json::from_slice(&d.document).unwrap();
         assert_eq!(json["etag"], "\"lim-0\"");
-        assert!(
-            json["dimensions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|e| e["enforced"] == false)
-        );
+        let dims = json["dimensions"].as_array().unwrap();
+        assert!(dims.iter().all(|e| {
+            e["enforced"] == serde_json::Value::Bool(e["dimension"] == "logical_total_bytes")
+        }));
+        assert!(dims.iter().any(|e| e["enforced"] == true));
         let written = written_completed(b, CommitId::from_bytes([0x77; 16]).unwrap(), 4);
         assert_eq!(bucket_done(&written).limits_generation, 4);
         for c in [&view, &written] {
