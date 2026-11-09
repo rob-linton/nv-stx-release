@@ -190,6 +190,7 @@ impl Console {
 
     /// The console over `store`, verifying passwords under `policy`, refusing trust policies that list one of
     /// `release_points`; `None` if the CSPRNG, the dummy verifier or the throttle key cannot be made.
+    #[allow(clippy::too_many_arguments, reason = "the console's parts, one each")]
     pub(crate) fn new(
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
