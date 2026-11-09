@@ -290,7 +290,7 @@ impl AuditReserve {
             if let Some(p) = r.parts.as_mut().and_then(|ps| ps.get_mut(i)) {
                 p.next = p.next.saturating_add(1);
             }
-            // SEAM-03 INV-MD-31: a hook during a load may be in its snapshot too; counted twice, never missed
+            // a hook during a load may be in its snapshot too; counted twice, never missed
             if let Some(a) = r.loading.as_mut().and_then(|l| l.added.get_mut(i)) {
                 *a = a.saturating_add(1);
             }
@@ -303,15 +303,26 @@ impl AuditReserve {
         self.with(|m| {
             let Some(r) = self.entry(m, ctx) else { return };
             r.note_bucket(bucket);
-            r.epoch = r.epoch.wrapping_add(1);
-            if r.parts.take().is_some() {
-                tracing::info!(
-                    namespace = %r.namespace,
-                    "audit reserve: a commit at an unknown outbox position; the namespace is Unknown (two-sync) until \
-                     its reload lands"
-                );
-            }
+            Self::unknown(r);
         });
+    }
+
+    /// `r` turns Unknown: its pending load is stale (a new epoch) and its reading is dropped.
+    fn unknown(r: &mut Reading) {
+        r.epoch = r.epoch.wrapping_add(1);
+        if r.parts.take().is_some() {
+            tracing::info!(
+                namespace = %r.namespace,
+                "audit reserve: a commit at an unknown outbox position; the namespace is Unknown (two-sync) until its \
+                 reload lands"
+            );
+        }
+    }
+
+    /// TEST ONLY: [`Self::ambiguous`] for every known namespace (a commit at an unknown position between two checks).
+    #[cfg(test)]
+    pub(crate) fn ambiguous_all(&self) {
+        self.with(|m| m.values_mut().for_each(Self::unknown));
     }
 
     /// The sealer's progress: a committed seal of `partition` acked it up to `last_order`.
@@ -538,7 +549,7 @@ pub(crate) async fn read_parts<M: MetadataAuthority>(
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    // SEAM-03 INV-MD-32: both row families at one start timestamp, never piecemeal
+    // both row families at one start timestamp, never piecemeal
     let h = t.get_many::<OutboxPartitionHead>(&heads, false).await;
     let c = match &h {
         Ok(_) => Some(t.get_many::<OutboxConsumer>(&cursors, false).await),

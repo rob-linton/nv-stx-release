@@ -2995,16 +2995,14 @@ impl SessionExec {
         let md = self.host.meta.authority();
         let done = match op {
             UploadOp::Create => self.host.rt.block_on(create_upload(md, &req)),
-            UploadOp::Abort => {
-                let done = self.host.rt.block_on(abort_upload(md, &req));
-                // WP-D0-13 task 6: the parts' handoff committed with the Abort (its gc.handoff event; SEAM-05
-                // INV-IO-23); the namespace is noted so CP-017's consumer reads it
-                if done.is_ok() {
-                    let cap = *a.capability.header().capability_id.as_bytes();
-                    self.host.reclaim.note(&a.ctx, cap);
-                }
-                done
-            }
+            UploadOp::Abort => abort_commit(
+                md,
+                &self.host.rt,
+                &self.host.reclaim,
+                &self.host.sealer,
+                *a.capability.header().capability_id.as_bytes(),
+                &req,
+            ),
         };
         upload_answer(op, upload_id, done)
     }
@@ -3111,6 +3109,9 @@ impl SessionExec {
                         &key,
                         req.committed_event_id.is_some(),
                     );
+                } else if let Err(e) = &done {
+                    // a failure that names a reconcile may have committed: the namespace's T1 reserve turns Unknown
+                    self.host.sealer.publish_failed(&a.ctx, bucket, e);
                 }
                 // WP-D1-07 task 5: the event's partition is queued for delivery, as after a PUT (a failure that names a
                 // reconcile may have committed: its namespace is queued)
@@ -3139,6 +3140,35 @@ impl SessionExec {
             None => code(RpcStatus::Internal, err::ERR_INTERNAL),
         }
     }
+}
+
+/// The exec AbortMultipartUpload arm's commit of `req` and its post-commit steps (`SessionExec::upload`), generic over
+/// the metadata authority so a test runs it over the in-memory store (the arm's `SharedAuthority` is TiKV; S6.20 E3b-3,
+/// extracted with no behaviour change, as [`delete_commit`]).
+///
+/// # Errors
+/// The Abort's own (`abort_upload`).
+pub(crate) fn abort_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    reclaim: &Reclaimer,
+    sealer: &AuditSealer,
+    cap: [u8; 16],
+    req: &UploadRequest<'_>,
+) -> Result<(), NvStxError> {
+    let done = rt.block_on(abort_upload(meta, req));
+    // WP-D0-13 task 6: the parts' handoff committed with the Abort (its gc.handoff event; SEAM-05
+    // INV-IO-23); the namespace is noted so CP-017's consumer reads it
+    if done.is_ok() {
+        reclaim.note(req.ctx, cap);
+        // S6.20 E3b-3 (review MED-3, no undercount): the Abort's gc.handoff counts in the T1 reserve now, as a DELETE's
+        sealer.committed(
+            req.ctx,
+            req.bucket,
+            nv_stx_object_io::pipeline::committed_event::partition_of(req.bucket, req.key),
+        );
+    }
+    done
 }
 
 /// The exec DELETE arm's commit of `req` and its post-commit steps (`SessionExec::delete`), generic over the metadata
@@ -3206,7 +3236,11 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
                     Ok(Resolution::Abandoned) => {
                         Err(NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build())
                     }
-                    Err(e) => Err(e),
+                    // the DELETE may have committed its gc.handoff: the namespace's T1 reserve is Unknown until reloaded
+                    Err(e) => {
+                        sealer.committed_somewhere(ctx, bucket);
+                        Err(e)
+                    }
                 }
             }
             done => done.map(|o| (o.generation, o.manifest_root)),

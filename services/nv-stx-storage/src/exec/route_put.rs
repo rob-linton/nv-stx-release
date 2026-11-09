@@ -583,6 +583,36 @@ enum BenchStep {
     Done(Result<px::Completed, PutFailure>),
 }
 
+/// S6.20 E3b-3 (review MED-2, false-safe after durability): the answer to `e`, an error of the publication that the
+/// Unknown-at-re-check path runs after the carrier's flush. Its OBJECT_META carrier and commit mark are durable then,
+/// so the next start's replay may publish the PUT whatever `e` says: the answer's effect is `Unknown`, reconciled by
+/// the PUT's `commit_id`. The code is kept when the registry allows `unknown` for it, else it is `IO_COMMIT_AMBIGUOUS`
+/// (the registered ambiguous outcome); an error that is already `Unknown` with its reconcile is kept as it is.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxError {
+    use nv_stx_errors::{Effect, ReconcileRef, io, registry};
+    if e.effect() == Effect::Unknown && e.reconcile().is_some() {
+        return e;
+    }
+    let entry = registry::lookup(e.code()).filter(|c| c.allows_effect(Effect::Unknown));
+    let code = entry.map_or(io::IO_COMMIT_AMBIGUOUS, |_| e.code());
+    tracing::warn!(
+        code = %e.code(),
+        answered = %code,
+        "E3b-3: the publication failed after the carrier's flush; answered effect unknown (the replay may publish it)"
+    );
+    let mut b = NvStxError::builder(code);
+    if entry.is_some_and(|c| c.allows_retry(e.retry())) {
+        b = b.retry(e.retry());
+    }
+    // SEAM-20 INV-ERR-13: an outcome that may still commit is never answered as a definite failure
+    b.effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
 /// eligible PUT takes its key's next place and starts its background publication (which holds the staging lease live),
 /// then reads its permit view (and its TSO), then takes its commit time from that TSO under the BenchAck lock
@@ -678,6 +708,8 @@ where
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
                             .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
                     if let Err(e) = published {
+                        // review MED-2: the carrier is durable, so the next start's replay may publish it
+                        let e = unknown_after_flush(e, put.commit_id());
                         return BenchStep::Done(Err(PutFailure {
                             status: super::put::engine_status(&e),
                             error: e,
