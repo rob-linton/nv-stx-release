@@ -1560,6 +1560,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
         cp018_provider: None,
         #[cfg(feature = "provider-cuobject-rdma")]
         cuobject: None,
+        metering: None,
         generation: 3,
         release: [0xAB; 32],
     }

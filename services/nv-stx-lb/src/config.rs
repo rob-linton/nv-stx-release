@@ -58,6 +58,33 @@ pub(crate) struct Values {
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     #[serde(default)]
     cuobject: Option<CuObject>,
+    /// WP-D3-20 task 1 (bed only, XO GO; the stage-meter bed-key precedent): this lb's SEAM-18 producer assignment, a
+    /// stand-in for the installed telemetry assignment (SEAM-03 `0x11`) that the product path does not have yet.
+    /// Absent: no producer is built and nothing is counted (SEAM-25 owner ruling B2). Refused outside a dev trust
+    /// domain at load.
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    metering: Option<Metering>,
+}
+
+/// WP-D3-20 task 1: `metering.producer_id` (the canonical `tp_` text of a SEAM-02 `ProducerId`, minted by the bed's
+/// seed tool from OS entropy, never derived) and `metering.producer_index` (the SEAM-18 index, 0-65535).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metering {
+    producer_id: String,
+    producer_index: u32,
+}
+
+/// The validated `metering` table.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeteringConfig {
+    /// The SEAM-18 `ProducerId` of this lb's `LbRelay` producer.
+    pub(crate) producer_id: nv_stx_types::id::ProducerId,
+    /// Its SEAM-18 index on the node.
+    pub(crate) producer_index: u16,
 }
 
 /// RDMA R2: `cuobject.device` (the RDMA device name, 1-64 bytes), `cuobject.port` (1-255) and `cuobject.gid_index`
@@ -188,6 +215,9 @@ pub(crate) struct LbConfig {
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     pub(crate) cuobject: Option<nv_stx_cuobject_rdma::Config>,
+    /// WP-D3-20 task 1: the bed's producer assignment (`metering`), if any.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) metering: Option<MeteringConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -468,6 +498,26 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             c.gid_index,
         )),
     };
+    #[cfg(feature = "bed-file-identity")]
+    let metering = match v.metering {
+        None => None,
+        Some(m) => {
+            // SEAM-25 INV-BIL-30: the ProducerId is taken as assigned, a canonical SEAM-02 `tp_` ID, never derived
+            let producer_id =
+                nv_stx_types::id::ProducerId::parse_text(&m.producer_id).map_err(|_| {
+                    field(
+                        "metering.producer_id",
+                        "must be a canonical ProducerId (tp_ + 26 base32)",
+                    )
+                })?;
+            let producer_index = u16::try_from(m.producer_index)
+                .map_err(|_| field("metering.producer_index", "must be 0-65535"))?;
+            Some(MeteringConfig {
+                producer_id,
+                producer_index,
+            })
+        }
+    };
     Ok(LbConfig {
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
@@ -494,6 +544,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
+        #[cfg(feature = "bed-file-identity")]
+        metering,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,

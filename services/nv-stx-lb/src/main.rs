@@ -424,6 +424,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
+            // WP-D3-20 task 1: held here so the orderly end below seals `final` (SEAM-25 §3.9 rule 3)
+            let metering = front.metering.clone();
             let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
             let (me, ins, params) = (&id, &inputs, &start.session);
             let mut stop_watch = stop_rx.clone();
@@ -538,6 +540,10 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 // per SEAM-19 §3.12, no READY without a session: STOPPING=1 withdraws it before the exit (75)
                 notify_stopping(&notifier);
             }
+            // the producer's epoch ends gracefully with the process: one `final` checkpoint per namespace seen
+            if let Some(m) = &metering {
+                m.drain();
+            }
             h
         };
         #[cfg(not(feature = "provider-cp-021"))]
@@ -613,6 +619,9 @@ struct FrontInputs {
     endpoints: pipeline::EndpointDirectory,
     /// WP-D0-11 PR-2b: the admitted stage spool directory (dev trust domain only), if configured.
     stage_spool: Option<std::path::PathBuf>,
+    /// WP-D3-20 task 1: the admitted producer assignment (dev trust domain only) and the directory of its epoch
+    /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
+    metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
     clock: pipeline::BedClock,
     config_generation: core::num::NonZeroU64,
     cluster: nv_stx_types::id::ClusterId,
@@ -659,6 +668,29 @@ impl FrontInputs {
                 }
             }
         });
+        // WP-D3-20 task 1: the producer, only with an installed ProducerId (SEAM-25 owner ruling B2); metering is
+        // disabled, so a producer that cannot start is a warning and the lb serves (and counts) without it
+        let metering = self.metering.as_ref().and_then(|(m, dir)| {
+            match pipeline::metering::LbMetering::open(*m, dir, Some(self.clock)) {
+                Ok(lm) => {
+                    let lm = std::sync::Arc::new(lm);
+                    let period = std::time::Duration::from_millis(
+                        u64::try_from(nv_stx_billing::producer::CHECKPOINT_PERIOD_MS).unwrap_or(60_000),
+                    );
+                    match lm.spawn_period(period) {
+                        Ok(()) => Some(lm),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "lb metering: the period task cannot start; the lb serves without a producer");
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, dir = ?dir, "lb metering: the producer cannot start; the lb serves without it");
+                    None
+                }
+            }
+        });
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
@@ -679,6 +711,7 @@ impl FrontInputs {
                 meters,
                 _spool: spool,
             },
+            metering,
             warns: &pipeline::warn_gate::PRE_AUTH,
             #[cfg(test)]
             probe: pipeline::Probe::default(),
@@ -712,6 +745,12 @@ fn front_end_inputs(
         .as_deref()
         .map(|p| pipeline::stage::admit(p, trust_domain))
         .transpose()?;
+    // WP-D3-20 task 1: likewise the bed's producer assignment; its epoch counter lives under the runtime directory
+    let metering = cfg
+        .metering
+        .map(|m| pipeline::metering::admit(m, trust_domain))
+        .transpose()?
+        .map(|m| (m, pipeline::metering::bed_state_dir(&cfg.runtime_dir)));
     tracing::info!(
         endpoints = endpoints.len(),
         "S3 front end: endpoint directory loaded (bed fixture, OD-MD-29)"
@@ -748,6 +787,7 @@ fn front_end_inputs(
         adapter,
         endpoints,
         stage_spool,
+        metering,
         clock,
         config_generation,
         cluster,

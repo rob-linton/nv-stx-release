@@ -2090,6 +2090,8 @@ name = "nv-stx-billing"
 version = "0.1.0"
 dependencies = [
  "nv-stx-errors",
+ "nv-stx-telemetry",
+ "nv-stx-types",
  "prost 0.14.4",
  "toml",
 ]
