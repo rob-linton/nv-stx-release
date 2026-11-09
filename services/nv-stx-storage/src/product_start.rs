@@ -76,8 +76,11 @@ pub(crate) struct ProductStart {
     /// Step 5: the catalog's stand-ins, for the pools' rows and P5b's product META host.
     #[cfg(feature = "provider-cp-019")]
     #[cfg_attr(
-        not(feature = "provider-cp-014"),
-        allow(dead_code, reason = "P5b's product META host takes it")
+        any(not(feature = "provider-cp-014"), feature = "bed-config-source"),
+        allow(
+            dead_code,
+            reason = "only a product build's pools read it until P5b's product META host takes it"
+        )
     )]
     pub(crate) catalog: nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
 }

@@ -326,6 +326,10 @@ impl PoolRowSource for Vec<ConfiguredRow> {
 /// every configured mount (`no-registration-source`), and nothing stands in for the rows.
 #[cfg(any(test, not(feature = "bed-config-source")))]
 pub(crate) struct CatalogPoolRows {
+    #[cfg_attr(
+        feature = "bed-config-source",
+        allow(dead_code, reason = "a bed build has no product opening")
+    )]
     cluster: [u8; 16],
     rows: Option<Vec<ConfiguredRow>>,
 }
