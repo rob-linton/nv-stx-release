@@ -577,7 +577,7 @@ pub fn open_ring(
             if !trial.content_type_ok || !trial.alg_ok || !trial.header_ok {
                 return false;
             }
-            // SEAM-13 §3.19 rule 4, OD-ID-30 (a): every usable admission-sign key is tried, no early exit; exactly one.
+            // SEAM-13 OD-ID-30: default (a), §3.19 rule 4: every usable admission-sign key is tried, no early exit; exactly one.
             for (i, k) in members.iter().enumerate() {
                 if UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, k.public_key)
                     .verify(tbs, signature)
@@ -628,7 +628,7 @@ pub fn open_ring(
     if generation == 0 {
         return Err(RingError::Malformed("generation 0"));
     }
-    // SEAM-13 §3.19 rule 5: a lower generation is refused before anything is opened
+    // §3.19 rule 5 (the SEAM-13 secret ring): a lower generation is refused before anything is opened
     match installed {
         Some(installed) if generation < installed => {
             return Err(RingError::Rollback {
