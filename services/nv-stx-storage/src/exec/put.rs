@@ -1607,9 +1607,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         self.outcome == Outcome::Pending
             && self.part.is_none()
             && matches!(self.req.conditional, PutCondition::None)
-            // S4.6 tagging (#1626): OBJECT_META carries no tag set, so a crash replay could not rebuild one; a tagged
-            // PUT keeps the synchronous publication
-            && self.req.metadata.tags.is_empty()
             && ready.inline().is_none()
             && chunk_count(ready.receipts().len()) == 0
             && raw

@@ -1140,7 +1140,7 @@ fn segment_hex(id: &[u8; 16]) -> String {
 ///
 /// [`POISON_ATTEMPTS`]: super::bench_ack::POISON_ATTEMPTS
 #[cfg(feature = "bed-config-source")]
-fn scan_replay(
+pub(super) fn scan_replay(
     store: &nv_stx_cp_014_xfs_store::store::XfsStore,
     read: &StoreScope,
     scope: &NamespaceScope,
