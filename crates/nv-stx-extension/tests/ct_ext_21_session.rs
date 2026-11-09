@@ -1485,7 +1485,7 @@ fn wp_d2_02_a_declared_deny_code_reaches_the_gate_outcome() {
         go(&mut s, Some("other-code")),
         deny_with(Some(DenyCode::Undeclared))
     );
-    // SEAM-16 INV-EXT-18 (nv-stx6's HIGH on #1836): a code without V12's syntax still denies, marked undeclared. It is
+    // SEAM-16 INV-EXT-18: a code without V12's syntax still denies, marked undeclared (nv-stx6's HIGH on #1836). It is
     // never an author error (EXT_HOOK_ERROR), which an optional skip-on-timeout gate's failure policy would skip, so
     // the veto would fail open. DENY under every policy, required or optional, including skip-on-timeout.
     for bad in ["Missing-Dataset-Id", "x", "ERR_PLUGIN_CODE_UNDECLARED"] {
