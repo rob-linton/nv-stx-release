@@ -2786,6 +2786,136 @@ fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
     assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
 }
 
+/// The warp-mixed fix (XO and the SEAM-07 owner, 10 November 2026), through the pipeline.
+/// ALLOW: the owner's `HEAD ?versionId=null` is served (200, the plan's length and ETag), its ResolveRead naming `Null`
+/// (a plain HEAD names `Current`). DENY: a non-owner is 403 before any
+/// ResolveRead (decided as `s3:GetObjectVersion`); CP-019's answer for a versioned or suspended bucket
+/// (`ERR_FEATURE_DISABLED`) is the `501 S3_OPERATION_UNSUPPORTED` the request got before the fix; `Null`, `NULL` and an
+/// empty value are not the selector and keep the 501 at parse, with no ResolveRead.
+#[test]
+fn a_head_of_the_null_version_is_served_on_a_never_versioned_bucket_only() {
+    let null = |m, q, key, secret| signed_query_at(m, NAME, "/own/k", q, &[], key, secret, 0);
+    let (a, d) = one(
+        "p-head-null",
+        world().serving_plan(),
+        null("HEAD", "versionId=null", OWNER_KEY, SECRET),
+    );
+    // the header renders the plan's `public_version` (the double's golden plan is a Versioned version); CP-019 answers
+    // none for the null version (`a_null_selector_resolves_the_current_version_only_on_a_never_versioned_bucket`)
+    assert_head_served(&a, "ALLOW the owner's HEAD of versionId=null");
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Null]
+    );
+    let (_, d) = one(
+        "p-head-current",
+        world().serving_plan(),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Current],
+        "PRESERVE a plain HEAD names the current version"
+    );
+
+    let (a, d) = one(
+        "p-head-null-other",
+        world().serving_plan(),
+        null("HEAD", "versionId=null", OTHER_KEY, OTHER_SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.code, a.head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY a non-owner's HEAD of versionId=null"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0);
+
+    let mut versioned = world().serving_plan();
+    versioned.resolve_refusals = vec![(0, err::ERR_FEATURE_DISABLED)];
+    let (a, _) = one(
+        "p-head-null-versioned",
+        versioned,
+        null("HEAD", "versionId=null", OWNER_KEY, SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.code, a.head_only),
+        (
+            501,
+            nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED.into(),
+            true
+        ),
+        "DENY a versioned or suspended bucket: 501, never a 404"
+    );
+
+    for (m, q) in [
+        ("HEAD", "versionId=Null"),
+        ("GET", "versionId=NULL"),
+        ("GET", "versionId="),
+    ] {
+        let (a, d) = one(
+            "p-null-spelling",
+            world().serving_plan(),
+            null(m, q, OWNER_KEY, SECRET),
+        );
+        assert_eq!(
+            (a.response.status, a.code),
+            (501, nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED.into()),
+            "DENY {m} {q}"
+        );
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{m} {q}");
+    }
+}
+
+/// The action and the refusal mapping of the null version, and (b) the PUT answer's version header.
+/// - `versionId=null` on a GET or HEAD is `s3:GetObjectVersion` (AWS); without it, and on every other operation, the
+///   action is unchanged.
+/// - A `Null` resolve's `ERR_FEATURE_DISABLED` is `S3_OPERATION_UNSUPPORTED`; a `Current` resolve's, and every other
+///   code, is unchanged.
+/// - A PUT answer naming no version (storage's answer for a never-versioned bucket) has no `x-amz-version-id`; one
+///   naming `null` (a versioned or suspended bucket) still has it.
+#[test]
+fn the_null_versions_action_refusal_and_put_header() {
+    use nv_stx_s3::adapter::{S3ProtocolAdapter as _, SuccessOutcome};
+    use nv_stx_types::PublicVersionSelector as V;
+    for op in [S3OperationId::GetObject, S3OperationId::HeadObject] {
+        assert_eq!(authz::action_for(op, true), Some("s3:GetObjectVersion"));
+        assert_eq!(authz::action_for(op, false), Some("s3:GetObject"));
+    }
+    assert_eq!(
+        authz::action_for(S3OperationId::PutObject, true),
+        Some("s3:PutObject")
+    );
+    let s3 = nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED;
+    assert_eq!(
+        super::relay::null_refusal(V::Null, err::ERR_FEATURE_DISABLED),
+        s3
+    );
+    assert_eq!(
+        super::relay::null_refusal(V::Current, err::ERR_FEATURE_DISABLED),
+        err::ERR_FEATURE_DISABLED
+    );
+    for c in [err::ERR_CONCEALED_NOT_FOUND, auz::AUZ_POLICY_CHANGED] {
+        assert_eq!(super::relay::null_refusal(V::Null, c), c);
+    }
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let rid = mint();
+    let put = |v: &[u8]| {
+        adapter.render_success(
+            SuccessOutcome::PutObject {
+                etag: b"\"e\"",
+                version_id: Some(v),
+            },
+            &rid,
+        )
+    };
+    assert_eq!(put(b"").header("x-amz-version-id"), None, "never versioned");
+    assert_eq!(
+        put(b"null").header("x-amz-version-id"),
+        Some("null"),
+        "PRESERVE a versioned or suspended bucket"
+    );
+}
+
 /// D37 policy cache, PRESERVE: repeated GetObject/HeadObject decisions reuse read #2's answer. Three owner HEADs on
 /// one pipeline are all served with the first request's two `ReadPolicyState` calls only, each still through its own
 /// ResolveRead (the recheck). Tenancy: another principal's HEAD of the same bucket never sees that answer: it makes

@@ -93,6 +93,18 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     }
 }
 
+/// The action a request is decided on: [`action_of`] its operation, except that a GetObject or HeadObject naming a
+/// version (`versionId=null`, the only one CP-021 admits) is `s3:GetObjectVersion`, as AWS evaluates it (the SEAM-07
+/// owner's condition 6, 10 November 2026). The owner holds it (`OWNER_OBJECT_ACTIONS`).
+pub(crate) fn action_for(op: S3OperationId, names_version: bool) -> Option<&'static str> {
+    match op {
+        S3OperationId::GetObject | S3OperationId::HeadObject if names_version => {
+            Some("s3:GetObjectVersion")
+        }
+        _ => action_of(op),
+    }
+}
+
 /// A bucket-policy operation (WP-D0-17 PR-2): served only where the namespace selects an authorization provider.
 pub(crate) fn policy_op(op: S3OperationId) -> bool {
     matches!(
@@ -984,6 +996,8 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) op: S3OperationId,
     /// The object key, as parsed.
     pub(crate) key: Option<&'a [u8]>,
+    /// A GetObject or HeadObject names a version (`versionId=null`): decided as `s3:GetObjectVersion` ([`action_for`]).
+    pub(crate) names_version: bool,
     /// CP-021's evidence.
     pub(crate) evidence: &'a VerifiedRequestEvidence,
     /// The verified grant's binding.
@@ -1011,7 +1025,8 @@ pub(crate) fn decide(
         return Err(internal("bucket"));
     };
     check_fences(parts, answer)?;
-    let action_text = action_of(parts.op).ok_or_else(|| internal("action"))?;
+    let action_text =
+        action_for(parts.op, parts.names_version).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {

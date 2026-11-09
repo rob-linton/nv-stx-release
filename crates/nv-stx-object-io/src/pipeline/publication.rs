@@ -209,6 +209,10 @@ pub struct PublishOutcome {
     /// Where the publication's T1 `io.object.published` record sits in the namespace outbox (WP-D0-11 (e)); the T1
     /// `AuditRef` names it. `None` only for an outcome settled by the reconcile.
     pub audit: Option<OutboxPosition>,
+    /// The bucket record the committing attempt read (fenced, in the transaction) said Unversioned: the bucket was
+    /// never versioned, so the PUT's answer names no version (AWS sends no `x-amz-version-id` there). `false` for an
+    /// outcome settled by the reconcile, which read no bucket record.
+    pub unversioned: bool,
 }
 
 /// Every record one publication writes, with the head revision it expects (R8).
@@ -1190,6 +1194,7 @@ async fn attempt<T: GuardedTxn + Send>(
         Option<LifecycleDelta>,
         Option<InternalGenerationId>,
         OutboxPosition,
+        bool,
     ),
     NvStxError,
 > {
@@ -1356,7 +1361,7 @@ async fn attempt<T: GuardedTxn + Send>(
     let mut at = txn.emit_all(events).await?;
     at.truncate(1);
     let audit = at.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-    Ok((set, evidence, superseded, audit))
+    Ok((set, evidence, superseded, audit, unversioned))
 }
 
 /// SEAM-25 §3.8: the metering capture point of this publication transaction. Disabled (the default), it reads and
@@ -1554,7 +1559,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     loop {
         let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
-            Ok((set, evidence, superseded, audit)) => {
+            Ok((set, evidence, superseded, audit, unversioned)) => {
                 // D37 K1: the publication's marker is grouped under its object
                 match commit_placed(txn, MarkerPut::object, set.marker.clone()).await {
                     // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
@@ -1566,6 +1571,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
                             commit_ts,
                             superseded,
                             audit: Some(audit),
+                            unversioned,
                         };
                         return Ok((outcome, evidence));
                     }

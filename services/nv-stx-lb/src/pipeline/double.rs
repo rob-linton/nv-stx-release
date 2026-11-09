@@ -148,6 +148,8 @@ pub(crate) struct Double {
     pub(crate) plan_metadata: Option<bool>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
+    /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
+    pub(crate) resolve_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
     pub(crate) list_entry: bool,
     /// (WP-D3-02 task 7) What the first `ListObjects` calls answer, in order; the later ones answer as `list_entry` says.
@@ -428,6 +430,7 @@ impl Double {
             serves_plan: false,
             plan_metadata: None,
             resolve_refusals: Vec::new(),
+            resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
             list_requests: Mutex::new(Vec::new()),
@@ -529,6 +532,11 @@ impl Double {
                     .filter(|(m, _)| *m == RESOLVE_READ)
                     .count()
                     - 1;
+                self.resolve_versions.lock().unwrap().push(
+                    wire::decode_resolve_read(body)
+                        .expect("harness: the lb's ResolveRead")
+                        .version,
+                );
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
                     None => resolved_plan(body, self.plan_metadata),

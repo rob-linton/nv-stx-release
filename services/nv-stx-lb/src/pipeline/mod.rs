@@ -829,6 +829,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 cluster: self.cluster,
                 op: p.op(),
                 key: None,
+                names_version: false,
                 evidence: ev,
                 grant: verified.grant,
                 restriction: verified.restriction.as_ref(),
@@ -995,6 +996,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op: p.op(),
             key,
+            // CP-021 admits exactly `versionId=null` on a GET or HEAD; any other version ID never reached this point
+            names_version: nv_stx_cp_021_s3::op::null_version_selected(p.raw_query()),
             evidence: ev,
             grant: verified.grant,
             restriction: verified.restriction.as_ref(),

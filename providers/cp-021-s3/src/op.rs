@@ -154,6 +154,18 @@ fn only_flag(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     matches!(ps, [(n, v)] if *n == name && v.is_none_or(<[u8]>::is_empty))
 }
 
+/// Exactly one parameter, `versionId`, whose value is the literal `null` as received (case-sensitive, never decoded):
+/// the null version (SEAM-07 §3.12; the warp-mixed fix, XO and the SEAM-07 owner, 10 November 2026). `Null`, `NULL`,
+/// an empty value, an encoded `%6Eull` or any other version ID is not it, and keeps the not-served answer.
+fn only_null_version(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    matches!(ps, [(n, Some(v))] if *n == b"versionId" && *v == b"null")
+}
+
+/// Whether a GetObject's or HeadObject's raw query names the null version ([`classify`] admits no other `versionId`).
+pub fn null_version_selected(query: &[u8]) -> bool {
+    only_null_version(&params(Some(query)))
+}
+
 /// Classify a request from its method, its **once-decoded** path, its raw query and whether `x-amz-copy-source` is
 /// present.
 pub fn classify<'a>(
@@ -243,14 +255,15 @@ pub fn classify<'a>(
                     _ => return Classified::NotImplemented,
                 }
             }
-            b"GET" if names_within(&ps, none) => Op::GetObject,
+            // the current version, or `versionId=null` (the null version, resolved only on a never-versioned bucket)
+            b"GET" if names_within(&ps, none) || only_null_version(&ps) => Op::GetObject,
             // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
             // not served, never answered for the current version instead
             b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
-            b"HEAD" if names_within(&ps, none) => Op::HeadObject,
+            b"HEAD" if names_within(&ps, none) || only_null_version(&ps) => Op::HeadObject,
             b"DELETE" if ps.is_empty() => Op::DeleteObject,
             b"DELETE" if only_flag(&ps, b"tagging") => Op::DeleteObjectTagging,
             b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
@@ -440,6 +453,48 @@ mod tests {
                 bucket: Some(b"b"),
                 key: Some(b"a/b//c")
             }
+        );
+    }
+
+    /// The warp-mixed fix: ALLOW, exactly `versionId=null` on a GET or HEAD is that operation (`x-id` dropped as ever);
+    /// DENY, every other spelling or value, a second parameter, and every other method keeps the 501.
+    #[test]
+    fn only_the_literal_null_version_id_classifies_a_get_or_head() {
+        for (m, q, want) in [
+            ("GET", "versionId=null", Op::GetObject),
+            ("HEAD", "versionId=null", Op::HeadObject),
+            ("GET", "versionId=null&x-id=GetObject", Op::GetObject),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), Some(want), "{m} {q}");
+            assert!(null_version_selected(q.as_bytes()), "{q}");
+        }
+        for (m, q) in [
+            ("GET", "versionId=Null"),
+            ("GET", "versionId=NULL"),
+            ("HEAD", "versionId=Null"),
+            ("HEAD", "versionId=NULL"),
+            ("GET", "versionId="),
+            ("GET", "versionId"),
+            ("HEAD", "versionId="),
+            ("GET", "versionId=%6Eull"),
+            ("GET", "versionId=null%20"),
+            ("GET", "versionId=1abc"),
+            ("GET", "versionId=null&versionId=null"),
+            ("GET", "versionId=null&tagging"),
+            ("GET", "versionId=null&response-content-type=x"),
+            ("DELETE", "versionId=null"),
+            ("PUT", "versionId=null"),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), None, "{m} {q}");
+        }
+        assert!(!null_version_selected(b""));
+        assert!(!null_version_selected(b"versionId=NULL"));
+        // a copy source with the null version is no operation either (COPY of a version stays 501)
+        assert_eq!(op("PUT", "/b/k", Some("versionId=null"), true), None);
+        // a bucket's GET with versionId=null is not an object read
+        assert_ne!(
+            op("GET", "/b", Some("versionId=null"), false),
+            Some(Op::GetObject)
         );
     }
 

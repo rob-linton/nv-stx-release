@@ -960,6 +960,7 @@ impl super::put::Publish for Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            unversioned: false,
         })
     }
 
