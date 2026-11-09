@@ -20,9 +20,13 @@
 //! - a mismatch's record holds both fingerprints and no key bytes, and the third mismatch also records the expiry;
 //! - pending and slow_down polls write no C1 record (their poll metric is owed: the console has no metrics path), and
 //!   the third slow_down records the expiry;
-//! - the first redeem records `delivery` 1 and its re-delivery 2; approve counts the delegated names that are not
-//!   §3.5.3 groups (`unrecognized_count`); and none of these records holds a user code, a `device_code`, a token, a
-//!   password or the card's key bytes.
+//! - the first redeem records `delivery` 1 and its re-delivery 2; approve refuses delegated names that are not §3.5.3
+//!   groups with nothing written, so a new approval records `unrecognized_count` 0 (nv-stx3's ruling "A + P1",
+//!   10 November 2026); and none of these records holds a user code, a `device_code`, a token, a password or the card's
+//!   key bytes;
+//! - approve compares the fingerprint as its 32 bytes, so the right one approves and a wrong one is a mismatch however
+//!   its text is cased (`nvfp1:` prefix included), and text that is no fingerprint is a mismatch recording an empty
+//!   expected fingerprint.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -1324,13 +1328,15 @@ fn pending_and_slow_down_polls_write_no_c1_record_and_the_third_slow_down_record
     });
 }
 
-/// The first redeem records `delivery` 1 and its re-delivery (byte-identical body) `delivery` 2; approve counts the
-/// delegated names that are not §3.5.3 groups (`unrecognized_count`; nv-stx3's ruling, case (a): such a name grants
-/// nothing) beside the groups' codes. NO SECRETS: with a mismatch and an expiry as well, the chain holds no user code
-/// (shown or undashed), no `device_code` (text or raw), no access token, no password and no card key bytes.
+/// The first redeem records `delivery` 1 and its re-delivery (byte-identical body) `delivery` 2. DENY: approve refuses
+/// delegated names that are not §3.5.3 groups with 400 `ERR_MALFORMED_MESSAGE`, as the device PATCH does (nv-stx3's
+/// ruling "A + P1", 10 November 2026), writing nothing: the authorization stays Pending, no record, not one journal
+/// byte. ALLOW: the plain group names then approve, recording their codes and `unrecognized_count` 0. NO SECRETS: with
+/// a mismatch and an expiry as well, the chain holds no user code (shown or undashed), no `device_code` (text or raw),
+/// no access token, no password and no card key bytes.
 #[test]
-fn redeem_records_its_delivery_unrecognized_names_are_counted_and_no_record_holds_a_secret() {
-    on_bed("c1-delivery", |b, _| async move {
+fn redeem_records_its_delivery_unknown_names_are_refused_unwritten_and_no_record_holds_a_secret() {
+    on_bed("c1-delivery", |b, journal_file| async move {
         let card = Card::with_node(0x76);
         let mut create_body = card.create_at(IDENTITY, None, 0);
         create_body["requested_actions"] = serde_json::json!(["dev", "observe", "frobnicate"]);
@@ -1350,12 +1356,53 @@ fn redeem_records_its_delivery_unrecognized_names_are_counted_and_no_record_hold
             ))
             .await;
         assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
-        // approve with a name that is not a group: recorded as observe's code, and counted
-        let mut with_unknown = approval(&card);
-        with_unknown["delegated_actions"] =
-            serde_json::json!(["observe", "frobnicate", "frobnicate"]);
-        let (st, body) = b.ask(post(&approve, Some(&b.token), &with_unknown)).await;
+        // DENY: a name that is not a group (the card requested it) is refused before any write
+        let pending = || {
+            b.held
+                .store()
+                .read(|e| {
+                    e.authorization(&dz)
+                        .map(|a| (a.state, a.failed_approvals, a.delegated_actions.clone()))
+                })
+                .unwrap()
+        };
+        let before = pending();
+        assert!(
+            matches!(before, Some((AuthState::Pending, 1, _))),
+            "{before:?}"
+        );
+        for names in [
+            serde_json::json!(["observe", "frobnicate", "frobnicate"]),
+            serde_json::json!(["frobnicate"]),
+        ] {
+            let journal = std::fs::read(&journal_file).unwrap();
+            let (_, len) = chain(&b);
+            let mut with_unknown = approval(&card);
+            with_unknown["delegated_actions"] = names.clone();
+            let (st, body) = b.ask(post(&approve, Some(&b.token), &with_unknown)).await;
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (400, "ERR_MALFORMED_MESSAGE"),
+                "{names}: {body}"
+            );
+            assert_eq!(pending(), before, "{names}: no state");
+            assert_eq!(chain(&b).1, len, "{names}: no record");
+            assert_eq!(
+                std::fs::read(&journal_file).unwrap(),
+                journal,
+                "{names}: not one journal byte"
+            );
+        }
+        assert!(records_of(&b, "con.enrollment.approved").is_empty());
+        // ALLOW: the plain group names approve, recorded as their codes with nothing unrecognized
+        let mut plain = approval(&card);
+        plain["delegated_actions"] = serde_json::json!(["observe"]);
+        let (st, body) = b.ask(post(&approve, Some(&b.token), &plain)).await;
         assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            val(&body)["delegated_actions"],
+            serde_json::json!(["observe"])
+        );
         let approved = records_of(&b, "con.enrollment.approved");
         let [a] = approved.as_slice() else {
             panic!("one approved record: {approved:?}")
@@ -1363,7 +1410,7 @@ fn redeem_records_its_delivery_unrecognized_names_are_counted_and_no_record_hold
         assert!(matches!(
             details(a),
             Some(Details::ConEnrollmentApproved(x))
-                if x.action_groups == [1] && x.unrecognized_count == 1
+                if x.action_groups == [1] && x.unrecognized_count == 0
         ));
         // the first redeem, then its re-delivery
         let redeem = format!("{AUTHS}/{dz}/redeem");
@@ -1421,6 +1468,105 @@ fn redeem_records_its_delivery_unrecognized_names_are_counted_and_no_record_hold
         ] {
             assert!(!contains(&events, secret), "a secret in the C1 chain");
         }
+        b.server.abort();
+    });
+}
+
+/// Display form `fp` spelt fully upper-case (`NVFP1:…`), fully lower-case and in mixed case, the prefix included.
+fn spellings(fp: &str) -> [(&'static str, String); 3] {
+    let mixed: String = fp
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    assert!(mixed != fp.to_ascii_uppercase() && mixed != fp.to_ascii_lowercase());
+    [
+        ("upper", fp.to_ascii_uppercase()),
+        ("lower", fp.to_ascii_lowercase()),
+        ("mixed", mixed),
+    ]
+}
+
+/// nv-stx3's ruling "A + P1" (10 November 2026): approve compares the fingerprints as their 32 bytes. ALLOW: the right
+/// fingerprint approves written upper-case (`NVFP1:…`), lower-case and mixed case, with the plain group names. DENY: a
+/// wrong one is a mismatch in each spelling, recording its decoded bytes, and text that is no fingerprint (in any case)
+/// is a mismatch recording an empty expected fingerprint; none of them approves.
+#[test]
+fn approve_matches_the_fingerprint_in_any_case_and_refuses_a_wrong_one_in_any_case() {
+    on_bed("c1-fp-case", |b, _| async move {
+        let state = |dz: &str| {
+            b.held
+                .store()
+                .read(|e| e.authorization(dz).map(|a| a.state))
+                .unwrap()
+        };
+        // ALLOW: one card per spelling
+        for i in 0..3 {
+            let card = Card::with_node(0x80 + u8::try_from(i).unwrap());
+            let (dz, _) = create(&b, &card).await;
+            let (case, text) = spellings(&card.fingerprint())[i].clone();
+            let (st, body) = b
+                .ask(post(
+                    &format!("{AUTHS}/{dz}/approve"),
+                    Some(&b.token),
+                    &mismatched(&card, &text),
+                ))
+                .await;
+            assert_eq!(st, 200, "{case} {text}: {body}");
+            assert_eq!(
+                val(&body)["delegated_actions"],
+                serde_json::json!(["observe", "dev"]),
+                "{case}"
+            );
+            assert_eq!(state(&dz), Some(AuthState::Approved), "{case}");
+        }
+        assert_eq!(records_of(&b, "con.enrollment.approved").len(), 3);
+        assert!(records_of(&b, "con.enrollment.mismatch").is_empty());
+        // DENY: a wrong fingerprint (the card's key under another node), and text that is no fingerprint, in each
+        // spelling; one card per case
+        for n in 0..6 {
+            let probe = Card::with_node(0x90 + u8::try_from(n).unwrap());
+            let wrong = other_fingerprint(&probe);
+            let (text, expected) = if n < 3 {
+                (
+                    spellings(&wrong.display())[n].1.clone(),
+                    wrong.as_bytes().to_vec(),
+                )
+            } else {
+                (
+                    spellings("nvfp1:not-this-card")[n - 3].1.clone(),
+                    Vec::new(),
+                )
+            };
+            let (dz, _) = create(&b, &probe).await;
+            let (_, body) = b
+                .ask(post(
+                    &format!("{AUTHS}/{dz}/approve"),
+                    Some(&b.token),
+                    &mismatched(&probe, &text),
+                ))
+                .await;
+            assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{text}: {body}");
+            assert_eq!(state(&dz), Some(AuthState::Pending), "{text}");
+            let all = records_of(&b, "con.enrollment.mismatch");
+            assert_eq!(all.len(), n + 1, "{text}");
+            assert!(
+                matches!(
+                    details(all.last().unwrap()),
+                    Some(Details::ConEnrollmentMismatch(x))
+                        if x.expected_fingerprint == expected
+                            && x.presented_fingerprint == fingerprint_bytes(&probe)
+                ),
+                "{text}"
+            );
+        }
+        assert_eq!(records_of(&b, "con.enrollment.approved").len(), 3);
         b.server.abort();
     });
 }

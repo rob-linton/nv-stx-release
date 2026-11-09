@@ -8,7 +8,9 @@
 //! - `GET /v1/system/device-authorizations?user_code=…`, `GET …/{dz}` (console session): the administrator's view, never
 //!   the `device_code`.
 //! - `POST …/{dz}/approve` (console session; `console:devices.approve`, which `console.admin` holds, T3):
-//!   `expected_fingerprint` must match (three mismatches expire it); `delegated_actions` ⊆ `requested_actions`.
+//!   `expected_fingerprint` must match, in any case, compared as bytes in constant time (three mismatches expire it);
+//!   `delegated_actions` are 1..=8 §3.5.3 group names (else 400 `ERR_MALFORMED_MESSAGE`, as the device PATCH) and
+//!   ⊆ `requested_actions`.
 //! - `POST …/{dz}/deny` (the same console session; WP-D0-09 slice 3, PR 3a): `{reason}`, `Pending` → `Denied`
 //!   (terminal); a denied authorization's redeem is 403 `CON_AUTHORIZATION_DENIED`.
 //! - `POST …/{dz}/redeem` (no session): the `device_code` (constant-time digest compare; an unknown `dz` or a wrong
@@ -568,6 +570,8 @@ fn group_codes(names: &[String]) -> Vec<u8> {
 /// `con.enrollment.approved` (nv-stx3's ruling, 9 November 2026, case (a)). Such a name grants nothing: the card refuses
 /// a redeem body that carries one (`nv-stx-agent` `console_contact.rs`, `ActionGroup::from_name` or
 /// `CON_ACTION_NOT_DELEGATED`), and every console check asks [`RegisteredDevice::delegates`] for a group's own name.
+/// Since nv-stx3's ruling "A + P1" (10 November 2026) approve refuses such a name before any write, so a new approval
+/// records 0; the field stays for the records already stored.
 fn unrecognized_count(names: &[String]) -> u32 {
     let mut unknown: Vec<&str> = names
         .iter()
@@ -1032,6 +1036,19 @@ fn registered_under_another_mk(e: &Enrollment, a: &DeviceAuthorization) -> bool 
     other
 }
 
+/// The administrator's `expected_fingerprint` text as a fingerprint (nv-stx3's ruling "A + P1", 10 November 2026): the
+/// SEAM-13 display form, its `nvfp1:` prefix in any case lower-cased before [`NodeFingerprint::parse_display`], which
+/// takes the Crockford characters in either case. Text that does not decode is `None`: a mismatch.
+fn admin_fingerprint(text: &str) -> Option<NodeFingerprint> {
+    let prefix = nv_stx_identity::node::DISPLAY_PREFIX;
+    let head = text.get(..prefix.len())?;
+    let rest = text.get(prefix.len()..)?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    NodeFingerprint::parse_display(&format!("{prefix}{rest}")).ok()
+}
+
 /// `POST /v1/system/device-authorizations/{dz}/approve`.
 pub(crate) async fn approve(
     dz: &str,
@@ -1045,6 +1062,16 @@ pub(crate) async fn approve(
     if req.reason.len() > 256 || !req.delegated_actions.iter().all(|a| valid_action(a)) {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
+    // nv-stx3's ruling "A + P1" (10 November 2026): a delegated name that is not a SEAM-23 §3.5.3 group name is refused
+    // as the device PATCH refuses it ([`approval`], `ERR_MALFORMED_MESSAGE`), before the transaction: no state, no record
+    let Some(delegated) = approval(&req.delegated_actions) else {
+        tracing::warn!(
+            f.device_authorization_id = %dz,
+            f.refusal = "delegated_action_not_a_group",
+            "console: approve refused a delegated set that is not 1..=8 action-group names"
+        );
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
     let (c, dz, by, now) = (
         Arc::clone(console),
         dz.to_owned(),
@@ -1083,7 +1110,15 @@ pub(crate) async fn approve(
             if registered_under_another_mk(e, a) {
                 return Err(con::CON_OWNER_CONFLICT);
             }
-            if req.expected_fingerprint != a.fingerprint {
+            // the card's fingerprint (stored as the display form the console computed) and the administrator's, each
+            // as its 32 bytes, compared in constant time (nv-stx3's ruling "A + P1")
+            let presented =
+                NodeFingerprint::parse_display(&a.fingerprint).map_err(|_| err::ERR_INTERNAL)?;
+            let admin = admin_fingerprint(&req.expected_fingerprint);
+            let matches = admin.as_ref().is_some_and(|f| {
+                verify_slices_are_equal(f.as_bytes(), presented.as_bytes()).is_ok()
+            });
+            if !matches {
                 // §3.4.6: the third mismatch expires it; each mismatch is counted durably, with its
                 // con.enrollment.mismatch record (fingerprints only: the administrator's, empty when the text is not
                 // one, and the card's), and the third also with the expiry's record
@@ -1098,11 +1133,7 @@ pub(crate) async fn approve(
                     ..a.clone()
                 };
                 let (dz_b, node_b) = ids_of(a)?;
-                let presented = NodeFingerprint::parse_display(&a.fingerprint)
-                    .map_err(|_| err::ERR_INTERNAL)?;
-                let expected = NodeFingerprint::parse_display(&req.expected_fingerprint)
-                    .map(|f| f.as_bytes().to_vec())
-                    .unwrap_or_default();
+                let expected = admin.map(|f| f.as_bytes().to_vec()).unwrap_or_default();
                 let mut drafts = vec![super::audit::Draft {
                     refused: Some(con::CON_FINGERPRINT_MISMATCH),
                     ..device_draft(
@@ -1131,14 +1162,14 @@ pub(crate) async fn approve(
                 )?);
                 return Ok((recs, Err(con::CON_FINGERPRINT_MISMATCH)));
             }
-            if !within_requested(&req.delegated_actions, &a.requested_actions)
-                || !role_delegates(c.store.identity().role, &req.delegated_actions)
+            if !within_requested(&delegated, &a.requested_actions)
+                || !role_delegates(c.store.identity().role, &delegated)
             {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
             let approved = DeviceAuthorization {
                 state: AuthState::Approved,
-                delegated_actions: req.delegated_actions.clone(),
+                delegated_actions: delegated.clone(),
                 approved_by: Some(by.clone()),
                 ..a.clone()
             };
