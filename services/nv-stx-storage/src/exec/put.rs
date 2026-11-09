@@ -342,7 +342,7 @@ fn rerun_refusal(r: Refusal) -> PutRefused {
     refusal(PutCheck::Publication, status, code(error), r.security_event)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bed-config-source"))]
 thread_local! {
     /// Test only: the early path's `worker.committed` fails, a fault after the marked flush (it is unreachable after
     /// the evidence check, so nothing else can make it fail).
