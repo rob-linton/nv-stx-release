@@ -645,10 +645,12 @@ where
                     "BENCH CEILING: the background publication thread is gone; publishing inline"
                 );
                 if let Err(e) = super::bench_ack::publish_job(&*bench.publisher, a.rt, &job) {
-                    return BenchStep::Done(Err(PutFailure {
-                        status: super::put::engine_status(&e),
-                        error: e,
-                    }));
+                    // a marked PUT's durable mark is replayed at the next start: its outcome stays open
+                    return BenchStep::Done(Err(super::put::inline_publication_failed(
+                        put.mark_written(),
+                        job.commit_id,
+                        e,
+                    )));
                 }
             }
             BenchStep::Done(Ok(*c))
