@@ -19,9 +19,13 @@
 //! answer is the named loss: one `tracing::warn!` with the bucket, generation and code, and a count ([`BenchAck::lost`]).
 //! A crash, or a lost metadata store, before it commits loses the PUT as well.
 //!
-//! Order: the publications of one key run in the order their permits took a place, which is never later than their
-//! answers (so a PUT answered after another was answered publishes after it), and their commit times are issued in
-//! that order ([`BenchAck::admit_ordered`]). A key writer that takes a commit time of its own (a PUT on the normal path,
+//! Order: a one-sync PUT takes its place ([`BenchAck::admit`], through [`BenchPut::start`]) BEFORE its permit view is
+//! read, then reads the view (its TSO), then takes its commit time from that TSO under the state lock
+//! ([`BenchAck::issue`], through [`Slot::issue`]). So every drain or gate that checks this process's places after a
+//! change committed at C (a DeleteBucket's [`delete_bucket_gate`], a key writer's [`fence_key_writer`]) either sees the
+//! PUT's place, or the PUT's view TSO is later than C (E3b-2 HIGH-2 fix). The publications of one key run in the order
+//! their commit times were issued (the issue moves the place to the back of its key's queue), never later than their
+//! answers, so a PUT answered after another was answered publishes after it. A key writer that takes a commit time of its own (a PUT on the normal path,
 //! a CompleteMultipartUpload) first fences the key ([`fence_key_writer`]): no new early place for the key, then the
 //! key's earlier places settle, then its time is issued, so an answered PUT is never superseded before its publication
 //! (E3b-2 HIGH fix). Different keys of a bucket publish concurrently; behind the read barrier no reader of this
@@ -102,7 +106,8 @@ struct State {
     /// The tickets of each bucket's unfinished background publications (the read barrier; E4: a reader waits only for
     /// the tickets taken before it arrived, never for the bucket to drain to zero).
     buckets: HashMap<BucketId, BTreeSet<u64>>,
-    /// The tickets of each key's unfinished publications, in answer order.
+    /// The tickets of each key's unfinished publications: those whose commit time was issued in issue order (which is
+    /// their publication order, [`BenchAck::issue`]), behind any not issued yet. Not sorted by ticket number.
     keys: HashMap<KeyRef, VecDeque<u64>>,
     /// E1: the DeleteBuckets in flight, per bucket ([`DeleteFence`]); a PUT of such a bucket takes no early place.
     deleting: HashMap<BucketId, usize>,
@@ -212,6 +217,23 @@ pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<Bucket
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY (E3b-2 HIGH-2 DENY tests): run once, on the PUT's thread, right after `PutExec::permit_early_with`
+    /// read its permit view and before the PUT's commit time is issued, so a test can hold a one-sync PUT in that
+    /// window while a DeleteBucket or a drain runs. Never compiled outside `cfg(test)`.
+    pub(crate) static AFTER_PERMIT_VIEW: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// TEST ONLY: runs and clears this thread's [`AFTER_PERMIT_VIEW`] hook, if one is set.
+#[cfg(test)]
+pub(crate) fn after_permit_view() {
+    if let Some(hook) = AFTER_PERMIT_VIEW.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// One background publication's place in its key's order.
 #[derive(Debug)]
 pub(crate) struct Ticket {
@@ -229,27 +251,33 @@ impl BenchAck {
     /// [`MAX_PENDING`], while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]), while a key writer of
     /// `(bucket, key)` is in flight ([`fence_key_writer`]), and under an automatic two-sync fallback (S6.19). No clock
     /// turns it off (S6.22 slice A: order and `Last-Modified` come from the TSO). The place takes no commit time
-    /// ([`Self::admit_ordered`] does).
+    /// ([`Self::issue`] does, later).
+    ///
+    /// E3b-2 HIGH-2 fix: a one-sync PUT calls this (through [`BenchPut::start`]) BEFORE it reads its permit view, so the
+    /// order is place, then view (its TSO), then [`Self::issue`] under the lock. A refusal here means no early place:
+    /// the PUT takes the normal path without reading a view for the early one.
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
         let mut s = self.lock();
         self.place(&mut s, bucket, key)
     }
 
-    /// [`Self::admit`] for a one-sync PUT whose permit view read TSO `order_ts` before this call: the place and the
-    /// PUT's commit time (`COMMIT_CLOCK.issue(tso_ns(order_ts))`) are taken under one hold of the state lock, so a
-    /// key's places are in commit-time order (issue order is the order), and no key writer can take its time between
-    /// them. Only the issue runs under the lock, never the TSO read (an RPC).
-    pub(crate) fn admit_ordered(
-        &self,
-        bucket: BucketId,
-        key: &[u8],
-        order_ts: u64,
-    ) -> Option<(Ticket, i64)> {
+    /// The commit time of the one-sync PUT holding `ticket`, whose permit view (read after its place was taken,
+    /// [`Self::admit`]) carried TSO `order_ts`: `COMMIT_CLOCK.issue(tso_ns(order_ts))` under the state lock, which is
+    /// also the lock a key writer's time is issued under ([`KeyWriterFence::issue`]). Only the issue runs under the
+    /// lock, never the TSO read (an RPC). The ticket moves to the back of its key's queue, so a key's publications run
+    /// in the order of their commit times even when two PUTs of the key issue out of place order. Requires a ticket,
+    /// which only [`Self::admit`] makes; a ticket already finished is no longer queued, and only gets a time.
+    pub(crate) fn issue(&self, ticket: &Ticket, order_ts: u64) -> i64 {
         let mut s = self.lock();
-        let ticket = self.place(&mut s, bucket, key)?;
-        // SEAM-05 INV-IO-45: a key's answered versions are ordered by the commit times issued here, in place order
-        let at = super::route_put::COMMIT_CLOCK.issue(super::route_put::tso_ns(order_ts));
-        Some((ticket, at))
+        let k = (ticket.bucket, ticket.key.clone());
+        if let Some(q) = s.keys.get_mut(&k)
+            && let Some(i) = q.iter().position(|x| *x == ticket.seq)
+        {
+            q.remove(i);
+            q.push_back(ticket.seq);
+        }
+        // SEAM-05 INV-IO-45: a key's answered versions are ordered by the commit times issued here, in queue order
+        super::route_put::COMMIT_CLOCK.issue(super::route_put::tso_ns(order_ts))
     }
 
     fn place(&self, s: &mut State, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
@@ -286,6 +314,17 @@ impl BenchAck {
         {
             s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// TEST ONLY: whether [`Self::wait_turn`] would return for `t` now (its key's front is `t`).
+    #[cfg(test)]
+    pub(crate) fn is_turn(&self, t: &Ticket) -> bool {
+        let k = (t.bucket, t.key.clone());
+        self.lock()
+            .keys
+            .get(&k)
+            .and_then(|q| q.front())
+            .is_none_or(|f| *f == t.seq)
     }
 
     /// The ticket's publication finished (committed or not): its place and its barrier count are released.
@@ -483,12 +522,9 @@ impl BenchAck {
     pub(crate) fn wait_key(&self, bucket: BucketId, key: &[u8], bound: Duration) -> bool {
         let epoch = self.epoch();
         let k = (bucket, key.to_vec());
-        // a key's queue is in answer order, so its front is its oldest unfinished ticket
+        // a key's queue is in issue order, not ticket order ([`Self::issue`]), so every ticket is compared
         self.wait_until(bound, |s| {
-            s.keys
-                .get(&k)
-                .and_then(VecDeque::front)
-                .is_none_or(|front| *front >= epoch)
+            s.keys.get(&k).is_none_or(|q| q.iter().all(|t| *t >= epoch))
         })
     }
 
@@ -593,7 +629,7 @@ pub(crate) fn delete_bucket_gate(
 /// [`fence_key_writer`] until the writer's commit has ended (committed, refused, failed or panicked: it is a Drop
 /// guard). While it lives no PUT of the key takes an early place ([`BenchAck::admit`] answers `None`, so such a PUT
 /// takes the normal path and fences the key itself), and the writer's commit time is issued through it
-/// ([`Self::issue`]), under the state lock that also issues a one-sync PUT's ([`BenchAck::admit_ordered`]).
+/// ([`Self::issue`]), under the state lock that also issues a one-sync PUT's ([`BenchAck::issue`]).
 #[derive(Debug)]
 pub(crate) struct KeyWriterFence {
     ack: Arc<BenchAck>,
@@ -637,6 +673,12 @@ impl Drop for KeyWriterFence {
 ///    given up), at most `min(READ_BARRIER, the request's remaining deadline)`;
 /// 3. only then does the writer take its commit time, through the returned fence ([`KeyWriterFence::issue`]); the
 ///    mark lives until the fence is dropped, after the writer's commit ended.
+///
+/// E3b-2 HIGH-2 fix: a one-sync PUT takes its place before its permit view and its commit time after it
+/// ([`BenchAck::admit`], then [`BenchAck::issue`]). A place registered before the mark stays in the key's queue until
+/// its publication finished, which is after its issue, so step 2 waits for that issue too and T_A < T_C (one monotonic
+/// clock); a place asked for after the mark is refused. No place exists between a view read and its issue that this
+/// gate cannot see.
 ///
 /// Callers today: the normal-path PUT (`route_put::bench_permit`) and CompleteMultipartUpload (`ExecHost`'s Complete
 /// arm). Every future key writer that takes a commit time must call it too: a DELETE once S6.23 gives it one (its
@@ -1256,6 +1298,13 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    /// E3b-2 HIGH-2 fix: the PUT's commit time from `order_ts`, its permit view's TSO, read after this place was taken
+    /// ([`BenchPut::start`]): [`BenchAck::issue`] under the state lock. Only a held place can issue (this slot holds
+    /// it until the job is handed over or the slot is dropped, which releases it).
+    pub(crate) fn issue(&self, order_ts: u64) -> i64 {
+        self.place.ack.issue(&self.place.ticket, order_ts)
+    }
+
     /// Hands `job` and the place to its thread.
     ///
     /// # Errors
@@ -1309,19 +1358,19 @@ impl Drop for Pending {
 }
 
 impl BenchPut {
-    /// Takes `(bucket, key)`'s next place (answer order) with the PUT's commit time, issued from `order_ts` (its permit
-    /// view's TSO, read before this call) under the same lock ([`BenchAck::admit_ordered`]), and starts the
-    /// publication's thread, which holds `lease` live before this returns, so CP-017 never takes the records as orphans
-    /// between the request's return and the commit. `None` (nothing started, nothing counted): no early place
-    /// ([`BenchAck::admit`]'s reasons) or no thread; the PUT takes the normal path.
+    /// Takes `(bucket, key)`'s next place ([`BenchAck::admit`]) and starts the publication's thread, which holds `lease`
+    /// live before this returns, so CP-017 never takes the records as orphans between the request's return and the
+    /// commit. E3b-2 HIGH-2 fix: called BEFORE the PUT reads its permit view; the commit time is issued after that read,
+    /// from its TSO, through the returned slot ([`Slot::issue`]). `None` (nothing started, nothing counted): no early
+    /// place ([`BenchAck::admit`]'s reasons) or no thread; the PUT takes the normal path, and reads no view for the
+    /// early one.
     pub(crate) fn start(
         &self,
         bucket: BucketId,
         key: &[u8],
         lease: StagingLeaseId,
-        order_ts: u64,
-    ) -> Option<(Slot, i64)> {
-        let (ticket, committed_at_ns) = self.ack.admit_ordered(bucket, key, order_ts)?;
+    ) -> Option<Slot> {
+        let ticket = self.ack.admit(bucket, key)?;
         let place = Pending {
             ack: Arc::clone(&self.ack),
             ticket,
@@ -1397,9 +1446,9 @@ impl BenchPut {
             // the thread holds the lease (or ended); the request holds the place until it hands the job over
             Ok(_) => {
                 let _ = held_rx.recv();
-                Some((Slot { jobs, place }, committed_at_ns))
+                Some(Slot { jobs, place })
             }
-            // the place is released here (its commit time is never used)
+            // the place is released here (it took no commit time)
             Err(_) => {
                 tracing::warn!(
                     "BENCH CEILING: no background publication thread; the PUT takes the normal path"

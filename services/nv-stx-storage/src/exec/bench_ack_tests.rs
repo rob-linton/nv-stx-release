@@ -721,25 +721,47 @@ fn e3b2_a_writer_behind_a_place_that_never_settles_is_refused_retryable_and_its_
     );
 }
 
-/// E3b-2 HIGH fix, the order the fence gives (SEAM-05 INV-IO-45): a one-sync PUT's place and commit time come together
-/// (`admit_ordered`), so a key's places are in commit-time order even when their TSOs arrived out of order; a key
-/// writer's time, issued through its fence after the key's places settled, is later than every one of them, whatever
-/// TSO it read (an older one included).
+/// E3b-2 HIGH-2 fix, the order the fence gives (SEAM-05 INV-IO-45): a one-sync PUT takes its place before its view and
+/// its commit time after it (`admit`, then `issue`). A key's publications run in commit-time order, also when two PUTs
+/// of the key issue out of place order (the issue moves the ticket behind every time issued before); a key writer's
+/// time, issued through its fence after the key's places settled, is later than every one of them, whatever TSO it
+/// read (an older one included).
 #[test]
-fn e3b2_place_order_is_commit_time_order_and_a_fenced_writer_is_later() {
+fn e3b2_publication_order_is_commit_time_order_and_a_fenced_writer_is_later() {
     use super::bench_ack::fence_key_writer;
     use super::route_put::tso_ns;
     use nv_stx_cp_019_tikv_metadata::gc_safepoint::ts_at_ms;
     let ack = Arc::new(BenchAck::default());
     let late_ts = ts_at_ms(1_762_646_400_000);
     let early_ts = ts_at_ms(1_762_646_399_000);
-    // the PUT that read the later TSO took its place first
-    let (first, t1) = ack.admit_ordered(bucket(1), b"k", late_ts).unwrap();
-    let (second, t2) = ack.admit_ordered(bucket(1), b"k", early_ts).unwrap();
-    assert!(t2 > t1, "place order is commit-time order");
-    assert!(t1 >= tso_ns(late_ts));
+    // two places of the key, first then second; the second issues first (its view returned first)
+    let first = ack.admit(bucket(1), b"k").unwrap();
+    let second = ack.admit(bucket(1), b"k").unwrap();
+    let t2 = ack.issue(&second, early_ts);
+    assert!(t2 >= tso_ns(early_ts));
+    // the unissued first place is still the front: the issued second waits for it to issue (or be released)
+    assert!(ack.is_turn(&first) && !ack.is_turn(&second));
+    let t1 = ack.issue(&first, late_ts);
+    assert!(t1 > t2, "issue order is commit-time order");
+    // DENY: publication order follows the commit times, second (t2) before first (t1), never place order
+    assert!(
+        ack.is_turn(&second) && !ack.is_turn(&first),
+        "the PUT with the later commit time would publish before the earlier one"
+    );
+    // the first's publication thread waits for the second's to finish
+    let first_done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            ack.wait_turn(&first);
+            first_done.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(STILL);
+        assert!(!first_done.load(Ordering::SeqCst));
+        ack.finish(&second);
+        waiter.join().unwrap();
+    });
+    assert!(first_done.load(Ordering::SeqCst));
     ack.finish(&first);
-    ack.finish(&second);
     let fence = fence_key_writer(
         Some(&ack),
         bucket(1),
@@ -750,13 +772,14 @@ fn e3b2_place_order_is_commit_time_order_and_a_fenced_writer_is_later() {
     .unwrap();
     let tc = fence.issue(tso_ns(early_ts));
     assert!(
-        tc > t2,
+        tc > t1 && tc > t2,
         "the writer's time is later than every answered PUT's"
     );
-    // DENY while it lives: no one-sync place (with or without a time) for the key
-    assert!(ack.admit_ordered(bucket(1), b"k", late_ts).is_none());
+    // DENY while it lives: no one-sync place for the key, so no time either
+    assert!(ack.admit(bucket(1), b"k").is_none());
     drop(fence);
-    let (t, t3) = ack.admit_ordered(bucket(1), b"k", early_ts).unwrap();
+    let t = ack.admit(bucket(1), b"k").unwrap();
+    let t3 = ack.issue(&t, early_ts);
     assert!(t3 > tc);
     ack.finish(&t);
 }

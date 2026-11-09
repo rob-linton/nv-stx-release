@@ -1574,9 +1574,6 @@ pub(crate) enum Early {
     Acked(Box<px::Completed>, Box<super::bench_ack::Job>),
     /// What [`PutExec::permit`] would answer (a refusal or `Ignored`); nothing was published.
     Answer(PutAnswer),
-    /// E3b-2 HIGH fix: the PUT found no early place after its view was read (`PutExec::permit_early_with`'s `place`):
-    /// nothing else ran and the stream is unchanged; the normal path serves the permit.
-    NoPlace,
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -1801,18 +1798,24 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         S: PolicyStateStore + Sync,
         G: GuardStandIns + Sync,
     {
-        self.permit_early_with(session, reads, peer_admission, p, audit, at, |ts| {
-            Some(ts.map(super::route_put::ordered_at_ns))
-        })
+        self.permit_early_with(
+            session,
+            reads,
+            peer_admission,
+            p,
+            audit,
+            at,
+            super::route_put::ordered_at_ns,
+        )
         .await
     }
 
-    /// [`Self::permit_early`] with the PUT's early place taken by `place`, called once, right after the permit view
-    /// was read and before anything else runs, with the view's TSO (`None`: the view took none). `place` answers
-    /// `None` when there is no early place ([`Early::NoPlace`]: the stream is unchanged, the normal path serves the
-    /// permit), else the PUT's commit time (`None` with no TSO: the PUT is refused retryable after its checks). E3b-2
-    /// HIGH fix: the TSO (an RPC) is read before the place, and the place issues the commit time under the BenchAck
-    /// lock (`BenchPut::start`), so a key's commit times follow its places and no key writer takes one in between.
+    /// [`Self::permit_early`] with the PUT's commit time issued by `issue`, called at most once, right after the
+    /// permit view was read, with the view's TSO; never without one (a view with no TSO is refused retryable after its
+    /// checks, never stamped from a clock). E3b-2 HIGH-2 fix: the order is place, then view (TSO), then issue under
+    /// the BenchAck lock. The caller took the PUT's early place BEFORE this call (`BenchPut::start`, the place a drain
+    /// or gate checks), and `issue` is that place's `Slot::issue`; every exit after this returns without an answer
+    /// releases the place when the caller drops its slot.
     #[cfg(feature = "bed-config-source")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_early_with<S, G>(
@@ -1823,7 +1826,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         p: &px::FinalValidationPermit,
         audit: px::AuditEvidence,
         at: Instant,
-        place: impl FnOnce(Option<u64>) -> Option<Option<i64>>,
+        issue: impl FnOnce(u64) -> i64,
     ) -> Early
     where
         S: PolicyStateStore + Sync,
@@ -1842,10 +1845,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok((v, ts)) => (Some(v), ts),
             Err(_) => (None, None),
         };
-        // E3b-2 HIGH fix: the early place, with the commit time issued from this view's TSO under the BenchAck lock
-        let Some(committed_at_ns) = place(order_ts) else {
-            return Early::NoPlace;
-        };
+        // TEST ONLY: the E3b-2 HIGH-2 DENY tests hold the PUT here, between its view read and its issue
+        #[cfg(test)]
+        super::bench_ack::after_permit_view();
+        // E3b-2 HIGH-2 fix: the commit time, from this view's TSO, under the BenchAck lock (the place was taken before
+        // the view was read); no TSO, no time
+        let committed_at_ns = order_ts.map(issue);
         // PILOT (D9-4): step 6 over the admitted guard digest, as permit_over_reads' unfolded path
         let pilot = view
             .as_ref()
@@ -1857,9 +1862,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Err(r) => return Early::Answer(PutAnswer::Refused(r)),
         };
         // S6.22 slice A: the order stamp is the permit view's own TSO, so its guards were decided at that same timestamp;
-        // E3b-2: its commit time was issued from it with the PUT's place (`place`), after every commit time issued
-        // before (the process's monotonic clock). A view without one (no TSO) is refused retryable, never stamped from
-        // a clock.
+        // E3b-2 HIGH-2: the view was read after the PUT's place was taken, and its commit time was issued from that TSO
+        // (`issue`), after every commit time issued before (the process's monotonic clock). A view without one (no
+        // TSO) is refused retryable, never stamped from a clock; the caller's slot then releases the place.
         let Some(committed_at_ns) = committed_at_ns else {
             let r = refusal(
                 PutCheck::Engine,

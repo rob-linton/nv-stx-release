@@ -584,9 +584,10 @@ enum BenchStep {
 }
 
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
-/// eligible PUT reads its permit view (and its TSO), then takes its key's next place with its commit time issued from
-/// that TSO under the BenchAck lock and starts its background publication (which holds the staging lease live), runs
-/// steps 1-4 ([`PutExec::permit_early_with`]) and is answered before its publication commits. Any other PUT, and an
+/// eligible PUT takes its key's next place and starts its background publication (which holds the staging lease live),
+/// then reads its permit view (and its TSO), then takes its commit time from that TSO under the BenchAck lock
+/// (E3b-2 HIGH-2 fix: place, view, issue), runs steps 1-4 ([`PutExec::permit_early_with`]) and is answered before its
+/// publication commits. Any other PUT, and an
 /// eligible one with no early place, is a key writer on the normal path: it fences the key
 /// ([`super::bench_ack::fence_key_writer`]: no new early place, the key's earlier answered publications settled, at
 /// most `min(READ_BARRIER, its deadline)`) and holds the fence until its commit ends.
@@ -612,13 +613,25 @@ where
     // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)
     #[cfg(feature = "bed-config-source")]
     put.set_object_meta(bench.ack.settles());
-    if put.early_eligible() {
-        let key = put.key_bytes().to_vec();
-        let lease = put.staging_lease();
-        let mut slot = None;
+    // E3b-2 HIGH-2 fix: the early place is taken BEFORE the permit view is read (as #1660's `BenchPut::start` was), so a
+    // drain or gate that checks this process's places after a change committed at C (DeleteBucket's gate, a key
+    // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
+    // view for the early path: the PUT goes straight to the normal path
+    let slot = if put.early_eligible() {
+        let slot = bench.start(bucket, put.key_bytes(), put.staging_lease());
+        if slot.is_none() {
+            // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+            bench.ack.fell_back();
+        }
+        slot
+    } else {
+        None
+    };
+    if let Some(slot) = slot {
         // S6.22 slice A: the permit view's TSO is the PUT's order stamp (every guard is decided at that timestamp).
-        // E3b-2 HIGH fix: it is read first, with no lock held; the place and the commit time issued from it are then
-        // taken under one hold of the BenchAck lock (`BenchPut::start`), so no key writer takes a time in between
+        // E3b-2 HIGH-2 fix: the order is place (above), then the view (its TSO, read with no lock held), then the
+        // commit time issued from that TSO under the BenchAck lock (`Slot::issue`); every exit without an answer drops
+        // the slot, which releases the place
         let early = a.rt.block_on(put.permit_early_with(
             a.session,
             a.reads,
@@ -626,23 +639,10 @@ where
             p,
             audit,
             Instant::now(),
-            |order_ts| {
-                // no TSO: no place; the PUT is refused retryable after its checks, never stamped from a clock
-                let Some(ts) = order_ts else {
-                    return Some(None);
-                };
-                let (s, at) = bench.start(bucket, &key, lease, ts)?;
-                slot = Some(s);
-                Some(Some(at))
-            },
+            |order_ts| slot.issue(order_ts),
         ));
         match early {
             Early::Acked(c, job) => {
-                let Some(slot) = slot else {
-                    // unreachable: an answer needs a commit time, which only a place gives
-                    tracing::error!("BENCH CEILING: an early answer without a place; refused");
-                    return BenchStep::Done(Err(failure(RpcStatus::Internal, err::ERR_INTERNAL)));
-                };
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
                 #[cfg(feature = "dev-failpoints")]
                 let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
@@ -674,8 +674,6 @@ where
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
             Early::Answer(PutAnswer::Refused(r)) => return BenchStep::Done(Err(r.into())),
             Early::Answer(PutAnswer::Ignored) => return BenchStep::Ignored,
-            // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
-            Early::NoPlace => bench.ack.fell_back(),
         }
     }
     // SEAM-05 INV-IO-45: a PUT on the normal path is a key writer: it takes its commit time only after every earlier

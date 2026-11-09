@@ -5497,6 +5497,157 @@ mod bed_rerun {
                 assert_eq!(ack.answered_publications_superseded(), 0);
             }
 
+            /// One-sync PUT A over `gate` under `ack` ([`answered_and_held`]) on a thread of its own, held by the
+            /// TEST-ONLY hook `bench_ack::AFTER_PERMIT_VIEW` right after its permit view was read and before its commit
+            /// time is issued. `during` runs on this thread while A is held there; A is then let go, and its answer is
+            /// returned with `during`'s result.
+            fn held_between_view_and_issue<T>(
+                ack: &Arc<BenchAck>,
+                gate: &Arc<Gate>,
+                rt: &tokio::runtime::Runtime,
+                during: impl FnOnce() -> T,
+            ) -> ((px::Completed, Entered), T) {
+                use std::sync::mpsc;
+                std::thread::scope(|sc| {
+                    let (at_view, at_view_rx) = mpsc::channel::<()>();
+                    let (go, go_rx) = mpsc::channel::<()>();
+                    let put = sc.spawn(move || {
+                        crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                            *h.borrow_mut() = Some(Box::new(move || {
+                                let _ = at_view.send(());
+                                let _ = go_rx.recv();
+                            }));
+                        });
+                        answered_and_held(ack, gate, rt)
+                    });
+                    at_view_rx
+                        .recv_timeout(READ_BARRIER)
+                        .expect("harness: the PUT never read its permit view");
+                    let out = during();
+                    drop(go);
+                    (put.join().unwrap(), out)
+                })
+            }
+
+            /// E3b-2 HIGH-2 fix, test 1 (DENY; E1, SEAM-05 INV-IO-01): a one-sync PUT A is held between its permit view
+            /// read (the bucket Active at T) and its commit-time issue. A DeleteBucket of the bucket then runs its gate
+            /// (`bench_ack::delete_bucket_gate`, the exec arm's first step; CP-019's emptiness probe sees no published
+            /// head, so a gate that passes means the DeleteBucket commits and drops its fence). A is then let go.
+            /// Outcome the code gives: A's place was taken BEFORE its view, so the gate sees it pending and refuses the
+            /// DeleteBucket `MD_BUCKET_NOT_EMPTY` (409, nothing committed); A is answered 200 and its publication commits
+            /// (marker Committed). Never both a committed DeleteBucket and an answered A (the acked write lost).
+            /// Falsification: the place taken after the view (the first HIGH fix's order) lets the gate pass with 0
+            /// pending, and A is answered after the DeleteBucket committed.
+            #[test]
+            fn e3b2_high2_a_delete_bucket_while_a_put_is_between_its_view_and_its_issue_never_loses_it()
+             {
+                use crate::exec::bench_ack::delete_bucket_gate;
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let ((c, a), (pending_at_gate, deleted)) =
+                    held_between_view_and_issue(&ack, &gate, &rt, || {
+                        let pending = ack.pending(tid(BUCKET));
+                        // the DeleteBucket: its gate; passed, CP-019 commits it and the fence is dropped at its end
+                        let deleted = delete_bucket_gate(Some(&ack), true, tid(BUCKET)).map(drop);
+                        (pending, deleted)
+                    });
+                let answered = committed_put(&c).commit_id == a.commit_id.as_bytes().to_vec();
+                assert!(
+                    !(deleted.is_ok() && answered),
+                    "an acked write lost: the DeleteBucket committed (its gate saw {pending_at_gate} pending place(s)) \
+                     and the PUT was then answered 200"
+                );
+                assert_eq!(pending_at_gate, 1, "A's place was taken before its view");
+                assert_eq!(
+                    deleted.unwrap_err().code(),
+                    nv_stx_errors::md::MD_BUCKET_NOT_EMPTY,
+                    "the gate refuses while A is pending"
+                );
+                // PRESERVE: A answered and published
+                assert!(answered, "A answered");
+                gate.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(ack.pending(tid(BUCKET)), 0);
+                // PRESERVE: with A published and nothing pending, a DeleteBucket passes the gate (CP-019 then judges)
+                assert!(delete_bucket_gate(Some(&ack), true, tid(BUCKET)).is_ok());
+                assert_eq!(ack.counts(), (1, 0));
+            }
+
+            /// E3b-2 HIGH-2 fix, test 2 (DENY; G2, SEAM-05 OD-IO-05): the same shape with a bucket policy change in place
+            /// of the DeleteBucket. A one-sync PUT A is held between its permit view read (decided under the old policy
+            /// at T) and its issue; the policy change commits at C > T, then drains this process's places of the bucket
+            /// (`BenchAck::wait_bucket`, the drain an answered one-sync PUT needs: its publication runs with no gate,
+            /// `publish_request`'s `gate: None`). Outcome: A's place was taken BEFORE its view, so the drain waits
+            /// while A is held and unpublished, and finishes only after A's publication landed, so A is never decided
+            /// under the old policy and published after the change was answered.
+            ///
+            /// SCOPE: #1631's own drain (`TikvAuthority::drain_writers_before`, PR/g2-writer-drain, not on this branch)
+            /// waits for TiKV guarded transactions started before C; it does not read BenchAck places, and A's
+            /// publication starts its transaction after its answer. This test proves the order the drain needs, not
+            /// that #1631 calls it. Falsification: the place taken after the view lets the drain finish at once.
+            #[test]
+            fn e3b2_high2_a_bucket_drain_after_a_policy_change_waits_for_a_put_between_its_view_and_its_issue()
+             {
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let drained = Arc::new(Mutex::new(None::<std::time::Instant>));
+                let ((c, a), finished_while_held) = std::thread::scope(|sc| {
+                    let mut drain = None;
+                    let out = held_between_view_and_issue(&ack, &gate, &rt, || {
+                        // the policy change has committed (at C, after A's view at T): its drain starts
+                        let (d_ack, d_drained) = (Arc::clone(&ack), Arc::clone(&drained));
+                        drain = Some(sc.spawn(move || {
+                            let done = d_ack.wait_bucket(tid(BUCKET), READ_BARRIER);
+                            *d_drained.lock().unwrap() = Some(std::time::Instant::now());
+                            done
+                        }));
+                        std::thread::sleep(Duration::from_millis(200));
+                        drained.lock().unwrap().is_some()
+                    });
+                    // A is let go: answered, its publication held at the gate; the drain still waits
+                    std::thread::sleep(Duration::from_millis(100));
+                    let still = drained.lock().unwrap().is_none();
+                    gate.release();
+                    let done = drain.unwrap().join().unwrap();
+                    assert!(done, "the drain finished within its bound");
+                    (out.0, (out.1, still))
+                });
+                let (while_held, while_unpublished) = finished_while_held;
+                assert!(
+                    !while_held,
+                    "the drain finished while A (decided under the old policy) was between its view and its issue"
+                );
+                assert!(
+                    while_unpublished,
+                    "the drain finished while A was answered and unpublished"
+                );
+                let landed = gate.landed.lock().unwrap().expect("A's publication landed");
+                let drained_at = drained.lock().unwrap().expect("the drain finished");
+                assert!(
+                    landed <= drained_at,
+                    "the drain ended after A's publication"
+                );
+                // PRESERVE: A answered 200 and published
+                assert_eq!(committed_put(&c).commit_id, a.commit_id.as_bytes().to_vec());
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
             /// E3b-2 owner condition 2, pinning (SEAM-18 INV-TEL-02): a DELETE takes no commit time today, so it is out
             /// of the race the key fence closes. With a one-sync PUT A answered and unpublished, a DELETE of the key's
             /// current version (object-io's `delete_current`, the exec DELETE arm's commit) commits first; A's
