@@ -669,9 +669,10 @@ async fn run(
             Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, &mut dues, c, depth).await,
             Wake::Frame(p) => {
                 let fed = frame(&mut r.conn, &mut routes, p).await;
-                if fed.is_ok() && !routes.is_empty() {
-                    // a stream of the lb's is still open, so storage's next packet is due: the receive polls briefly
-                    // for it instead of parking (the Dispatch window's body-phase tail, bounded the same way)
+                if fed.is_ok() {
+                    // storage's next packet (a stream's next window) or the client's next request is likely soon: the
+                    // receive polls briefly instead of parking, which keeps this worker out of C6 for either (the
+                    // Dispatch window's tail, bounded the same way; ab36, XO 9 November 2026)
                     r.conn.sock.arm_tail();
                 }
                 fed

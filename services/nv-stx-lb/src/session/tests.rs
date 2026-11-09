@@ -1871,13 +1871,20 @@ fn a_body_phase_tail_polls_within_its_window_under_the_waiting_bound_and_lets_th
             spent >= TEST_WINDOW / 4 && spent < TEST_WINDOW * 2,
             "a poll of about one window, then a park: {spent:?} on CPU in four windows"
         );
-        // DENY: more sessions waiting than POLL_MAX_WAITING: an armed tail does not poll
+        // DENY: more sessions waiting than POLL_MAX_WAITING: an armed tail does not poll; and once its window has
+        // passed, the parked session leaves the count (a stalled stream never keeps #1476's spin off for the process)
         waiting.store(POLL_MAX_WAITING, Ordering::Relaxed);
         sock.arm_tail();
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING + 1);
         let spent = idle_receive(&mut sock).await;
         assert!(
             spent < TEST_WINDOW / 4,
             "over the bound a receive parks without polling: {spent:?}"
+        );
+        assert_eq!(
+            waiting.load(Ordering::Relaxed),
+            POLL_MAX_WAITING,
+            "the parked tail left the count when its window passed"
         );
         st.send(b"over").expect("storage sends");
         assert_eq!(packet(sock.recv().await), b"over");
