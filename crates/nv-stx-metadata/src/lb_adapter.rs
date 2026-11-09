@@ -191,25 +191,46 @@ pub enum QuotaScopeRef {
     PrincipalInNamespace(PrincipalId),
 }
 
+/// (SEAM-21 slice 1) A `LookupLimits` request names one scope, so the answer's generation is that scope's.
+pub const LOOKUP_LIMITS_SCOPES: usize = 1;
+/// (SEAM-21 slice 1) The largest SEAM-21 `LimitTerms` record form: ceiling 9 + guaranteed 8 + burst 9 bytes.
+pub const LIMIT_TERMS_MAX: usize = 26;
+
 /// The answer to `LookupLimits`: per scope and dimension, one SEAM-21 `LimitTerms` in its record-body encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LimitsAnswer {
     pub terms: Vec<(QuotaScopeRef, u16, Vec<u8>)>,
-    pub limits_generation: LimitsGeneration,
+    /// (SEAM-21 slice 1) The scope's limits document generation; `None` when it has no document (every term is the
+    /// SEAM-21 registry default; the document's ETag is `"lim-0"`).
+    pub limits_generation: Option<LimitsGeneration>,
 }
 
 impl LimitsAnswer {
-    /// The §3.16 shape: every term's dimension is a SEAM-21 §3.4 code in 0x0010-0x0013.
+    /// The §3.16 shape: every term's dimension is a SEAM-21 §3.4 code in 0x0010-0x0013, named once per scope, its terms
+    /// 1..=[`LIMIT_TERMS_MAX`] bytes; at most four terms per scope of the one-scope request.
     pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "LookupLimits";
         if self
             .terms
             .iter()
             .any(|(_, d, _)| !LIMIT_DIMENSIONS.contains(d))
         {
-            return Err(ShapeReject::shape(
-                "LookupLimits",
-                "dimension outside 0x0010-0x0013",
-            ));
+            return Err(ShapeReject::shape(OP, "dimension outside 0x0010-0x0013"));
+        }
+        if self.terms.len() > LOOKUP_LIMITS_SCOPES * LIMIT_DIMENSIONS.len() {
+            return Err(ShapeReject::shape(OP, "more than four terms"));
+        }
+        if self
+            .terms
+            .iter()
+            .any(|(_, _, t)| t.is_empty() || t.len() > LIMIT_TERMS_MAX)
+        {
+            return Err(ShapeReject::shape(OP, "terms outside 1..=26 bytes"));
+        }
+        for (i, (s, d, _)) in self.terms.iter().enumerate() {
+            if self.terms[..i].iter().any(|(s2, d2, _)| s2 == s && d2 == d) {
+                return Err(ShapeReject::shape(OP, "a scope's dimension named twice"));
+            }
         }
         Ok(())
     }
@@ -1021,6 +1042,17 @@ impl ListPartsAnswer {
 pub struct LookupLimits {
     pub ctx: LbVerifiedContext,
     pub scopes: Vec<QuotaScopeRef>,
+}
+
+impl LookupLimits {
+    /// (SEAM-21 slice 1) The fixed shape: exactly [`LOOKUP_LIMITS_SCOPES`] scope, so the answer's one generation is
+    /// that scope's.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        if self.scopes.len() != LOOKUP_LIMITS_SCOPES {
+            return Err(ShapeReject::shape("LookupLimits", "not exactly one scope"));
+        }
+        Ok(())
+    }
 }
 
 /// Largest [`LayoutTag`], in bytes.

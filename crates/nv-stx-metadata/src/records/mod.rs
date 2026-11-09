@@ -34,3 +34,5 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
+// SEAM-21 slice 1: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
+pub mod bucket_limits;

@@ -281,6 +281,13 @@ pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
 /// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
 pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; `GET /{bucket}?x-nv-stx-limits`): the
+/// operation a `BucketAdmin` scope carries for a read of the bucket's BucketConfigDocument `0x0A`/`0x0100`. Equal to the
+/// kernel's `op::GET_BUCKET_LIMITS`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64; `PUT /{bucket}?x-nv-stx-limits`): likewise,
+/// for its write.
+pub const OP_PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -373,8 +380,8 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, the two policy writes, the versioning write and the two destination-grant writes);
-        // any other operation's context never opens one
+        // context (create, delete, the two policy writes, the versioning write, the two destination-grant writes and,
+        // SEAM-21 slice 1, the bucket-limits read and write); any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
@@ -383,6 +390,8 @@ impl MetadataScope {
             OP_PUT_BUCKET_VERSIONING,
             OP_CREATE_DESTINATION_GRANT,
             OP_REVOKE_DESTINATION_GRANT,
+            OP_GET_BUCKET_LIMITS,
+            OP_PUT_BUCKET_LIMITS,
         ]
         .contains(&op)
         {
@@ -1551,6 +1560,67 @@ impl crate::records::destination_grant::DestinationGrant {
             grant: nv_stx_types::id::DestinationGrantId::from_bytes(id).map_err(|_| {
                 MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
             })?,
+        })
+    }
+}
+
+/// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).
+pub const FAMILY_BUCKET_CONFIG_DOCUMENT: u8 = 0x0A;
+
+/// BucketConfigDocument `0x0A` key of a bucket's limits (§3.4.4: `(bucket_id, config_kind)`, `config_kind` `0x0100`
+/// reserved for SEAM-21 bucket limits). The only BucketConfigDocument key v1 builds (SEAM-21 slice 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketLimitsKey {
+    pub bucket: BucketId,
+}
+
+impl ReadSetKey for BucketLimitsKey {
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .u16(crate::records::bucket_limits::CONFIG_KIND_BUCKET_LIMITS);
+        Ok(())
+    }
+}
+
+read_set_key!(BucketLimitsKey);
+
+impl Record for crate::records::bucket_limits::BucketLimitsDocument {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION;
+    type Key = BucketLimitsKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<BucketLimitsKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket it is stored under, so another bucket's document is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::bucket_limits::BucketLimitsDocument {
+    fn own_key(&self) -> Result<BucketLimitsKey, MdError> {
+        let id: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not 16 bytes"))?;
+        Ok(BucketLimitsKey {
+            bucket: BucketId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not a BucketId"))?,
         })
     }
 }
