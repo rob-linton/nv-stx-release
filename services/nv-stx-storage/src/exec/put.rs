@@ -1185,6 +1185,15 @@ impl PublishGate for RerunGate<'_> {
 }
 
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// S6.23 A2: whether this PUT's commit time is a raw TSO stamp: exactly when option (A) is configured, whose route
+    /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
+    fn tso_ordered(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        return self.object_meta;
+        #[cfg(not(feature = "bed-config-source"))]
+        false
+    }
+
     /// Steps 5, 5a and 6 of §7.2: publish once, reconcile an ambiguous outcome by `CommitId`, build `Completed`.
     /// `committed_at_ns` is for `Last-Modified` only: informational, never a decision (SEAM-06 INV-LK-31).
     pub(crate) async fn publish_prepared(
@@ -1617,15 +1626,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && chunk_count(ready.receipts().len()) == 0
             && raw
             && meta_ok
-    }
-
-    /// S6.23 A2: whether this PUT's commit time is a raw TSO stamp: exactly when option (A) is configured, whose route
-    /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
-    fn tso_ordered(&self) -> bool {
-        #[cfg(feature = "bed-config-source")]
-        return self.object_meta;
-        #[cfg(not(feature = "bed-config-source"))]
-        false
     }
 
     /// Option (A): asks this PUT to write its OBJECT_META record after its verdict, before its early answer.
