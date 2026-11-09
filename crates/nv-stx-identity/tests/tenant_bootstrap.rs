@@ -138,6 +138,13 @@ fn raw(
     content_type: &str,
     k: &EcdsaKeyPair,
 ) -> Vec<u8> {
+    let mut h = Sign1Header::new(CoseAlg::Es256);
+    h.content_type = Some(content_type.to_owned());
+    sign1(&h, &payload(s, extra), b"", signer(k)).unwrap()
+}
+
+/// The payload map of `s`, plus `extra` entries.
+fn payload(s: &TenantBootstrap, extra: &[(u64, DValue)]) -> DValue {
     let t = |x: &str| DValue::Text(x.to_owned());
     let mut m = vec![
         (DValue::Uint(1), DValue::Uint(1)),
@@ -152,13 +159,13 @@ fn raw(
         (DValue::Uint(10), DValue::Uint(s.not_after_ms)),
     ];
     m.extend(extra.iter().map(|(n, v)| (DValue::Uint(*n), v.clone())));
-    let mut h = Sign1Header::new(CoseAlg::Es256);
-    h.content_type = Some(content_type.to_owned());
-    sign1(&h, &DValue::Map(m), b"", signer(k)).unwrap()
+    DValue::Map(m)
 }
 
-/// ALLOW: a statement signed by the bundle's tenant-bootstrap member verifies, names that member, and its digest is
-/// SHA-256 of the presented bytes (the value storage's latch records).
+/// ALLOW: a statement signed by the bundle's tenant-bootstrap member verifies, names that member, and its payload
+/// digest is SHA-256 of the canonical payload bytes (the value storage's latch records). A re-signed copy (a fresh
+/// ECDSA nonce, so other bytes) has the same payload digest, so a resume after a crash finds the latch it wrote; one
+/// changed field (the nonce) gives another digest.
 #[test]
 fn allow_a_statement_from_the_bootstrap_member() {
     let w = World::new();
@@ -167,13 +174,57 @@ fn allow_a_statement_from_the_bootstrap_member() {
     let v = verify_bootstrap(&bytes, &b, NOW_MS).unwrap();
     assert_eq!(v.statement(), &statement());
     assert_eq!(v.signer(), BOOT_ID);
-    assert_eq!(v.digest().as_slice(), digest(&SHA256, &bytes).as_ref());
+    let canonical = nv_stx_dcbor::encode(&payload(&statement(), &[])).unwrap();
+    assert_eq!(
+        v.payload_digest().as_slice(),
+        digest(&SHA256, &canonical).as_ref()
+    );
+    assert_ne!(
+        v.payload_digest().as_slice(),
+        digest(&SHA256, &bytes).as_ref()
+    );
+
+    let resigned = sign_bootstrap(&statement(), signer(&w.boot)).unwrap();
+    assert_ne!(resigned, bytes);
+    assert_eq!(
+        verify_bootstrap(&resigned, &b, NOW_MS)
+            .unwrap()
+            .payload_digest(),
+        v.payload_digest()
+    );
+    let mut other = statement();
+    other.nonce = [0x9F; 16];
+    let o = verify_bootstrap(
+        &sign_bootstrap(&other, signer(&w.boot)).unwrap(),
+        &b,
+        NOW_MS,
+    )
+    .unwrap();
+    assert_ne!(o.payload_digest(), v.payload_digest());
+
     // The raw form with the right content type is the same statement.
     let r = raw(&statement(), &[], CONTENT_TYPE, &w.boot);
     assert_eq!(
         verify_bootstrap(&r, &b, NOW_MS).unwrap().statement(),
         &statement()
     );
+}
+
+/// DENY: a protected `x5chain` (here the bootstrap member's own certificate) refuses the statement: the header holds
+/// the algorithm and the content type only (nv-stx7).
+#[test]
+fn deny_a_protected_x5chain() {
+    let w = World::new();
+    let b = w.bundle();
+    let mut h = Sign1Header::new(CoseAlg::Es256);
+    h.content_type = Some(CONTENT_TYPE.to_owned());
+    h.x5chain = vec![w.boot_cert.clone()];
+    let with_chain = sign1(&h, &payload(&statement(), &[]), b"", signer(&w.boot)).unwrap();
+    let e = verify_bootstrap(&with_chain, &b, NOW_MS).unwrap_err();
+    assert_eq!(e, BootstrapError::HeaderNotAllowed);
+    assert_eq!(e.code(), IdCode::CertChainInvalid);
+    let ok = raw(&statement(), &[], CONTENT_TYPE, &w.boot);
+    verify_bootstrap(&ok, &b, NOW_MS).unwrap();
 }
 
 /// DENY: a member without the capability (the admission signer) and a key outside the bundle are unknown signers;

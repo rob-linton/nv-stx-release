@@ -16,9 +16,12 @@
 //! - **Bound to the cluster and to a short window.** `trust_domain` and `cluster_id` must equal the bundle's, and the
 //!   statement holds only while `issued_at_ms <= now_ms < not_after_ms`, with `not_after_ms - issued_at_ms` at most
 //!   [`MAX_LIFETIME_MS`]. No clock is read: `now_ms` is the caller's trusted time (SEAM-06; P8).
-//! - **Single use is storage's.** [`VerifiedBootstrap::digest`] (SHA-256 of the whole statement) is what storage's
-//!   bootstrap latch records; a second, different statement is refused there, and the 16-byte nonce makes two
-//!   statements with equal fields distinct.
+//! - **The protected header is strict.** It holds the algorithm and the content type only: an `x5chain` (or any other
+//!   label `nv-stx-dcbor` admits) refuses the statement, as the schema says.
+//! - **Single use is storage's.** [`VerifiedBootstrap::payload_digest`] (SHA-256 of the signed `nvstx-dcbor-v1`
+//!   payload, never of the COSE object) is what storage's bootstrap latch records. A re-signed or malleated copy of
+//!   the same payload has the same digest and resumes; a change to any field (the 16-byte nonce included) is another
+//!   statement and is refused there (nv-stx5's SEAM-03 ruling).
 //!
 //! Only [`verify_bootstrap`] builds a [`VerifiedBootstrap`]. Refusals map to existing §6.1 codes
 //! ([`BootstrapError::code`]); there is no new error family.
@@ -94,7 +97,7 @@ pub struct TenantBootstrap {
 pub struct VerifiedBootstrap {
     statement: TenantBootstrap,
     signer: [u8; 16],
-    digest: [u8; 32],
+    payload_digest: [u8; 32],
 }
 
 impl VerifiedBootstrap {
@@ -106,9 +109,10 @@ impl VerifiedBootstrap {
     pub fn signer(&self) -> [u8; 16] {
         self.signer
     }
-    /// SHA-256 of the whole statement as presented: the value storage's bootstrap latch records.
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
+    /// SHA-256 of the signed payload's canonical `nvstx-dcbor-v1` bytes (not of the COSE object, so the signature is
+    /// not part of it): the value storage's bootstrap latch records.
+    pub fn payload_digest(&self) -> [u8; 32] {
+        self.payload_digest
     }
 }
 
@@ -123,6 +127,8 @@ pub enum BootstrapError {
     WrongContentType,
     /// The algorithm is not ES256.
     UnsupportedAlg,
+    /// The protected header carries a label beyond the algorithm and the content type (an `x5chain`).
+    HeaderNotAllowed,
     /// The bundle offers more than [`MAX_MEMBER_KEYS`] tenant-bootstrap keys.
     TooManyMemberKeys,
     /// No usable tenant-bootstrap member key verifies the signature.
@@ -159,6 +165,7 @@ impl BootstrapError {
             | BootstrapError::Malformed(_)
             | BootstrapError::WrongContentType
             | BootstrapError::UnsupportedAlg
+            | BootstrapError::HeaderNotAllowed
             | BootstrapError::TooManyMemberKeys
             | BootstrapError::UnknownSigner
             | BootstrapError::AmbiguousSigner
@@ -308,6 +315,7 @@ fn decode_payload(payload: &DValue) -> Result<TenantBootstrap, BootstrapError> {
 struct Trial {
     content_type_ok: bool,
     alg_ok: bool,
+    header_ok: bool,
     matched: Vec<usize>,
 }
 
@@ -337,7 +345,9 @@ pub fn verify_bootstrap(
         |header, tbs, signature| {
             trial.content_type_ok = header.content_type.as_deref() == Some(CONTENT_TYPE);
             trial.alg_ok = header.alg == CoseAlg::Es256;
-            if !trial.content_type_ok || !trial.alg_ok {
+            // Only alg and content type: nv-stx-dcbor admits x5chain as well, the statement never carries one.
+            trial.header_ok = header.x5chain.is_empty();
+            if !trial.content_type_ok || !trial.alg_ok || !trial.header_ok {
                 return false;
             }
             // OD-ID-30 (a), as decisions: every usable key is tried with no early exit; exactly one must verify.
@@ -359,6 +369,8 @@ pub fn verify_bootstrap(
                 BootstrapError::WrongContentType
             } else if !trial.alg_ok {
                 BootstrapError::UnsupportedAlg
+            } else if !trial.header_ok {
+                BootstrapError::HeaderNotAllowed
             } else if trial.matched.is_empty() {
                 BootstrapError::UnknownSigner
             } else {
@@ -387,11 +399,15 @@ pub fn verify_bootstrap(
     if now_ms >= statement.not_after_ms {
         return Err(BootstrapError::Expired);
     }
+    // verify1 decoded the payload under nvstx-dcbor-v1, which admits only the deterministic form, so re-encoding it
+    // gives exactly the signed payload bytes.
+    let payload = nv_stx_dcbor::encode(&verified.payload)
+        .map_err(|_| BootstrapError::Malformed("payload not encodable"))?;
     let mut d = [0u8; 32];
-    d.copy_from_slice(digest(&SHA256, bytes).as_ref());
+    d.copy_from_slice(digest(&SHA256, &payload).as_ref());
     Ok(VerifiedBootstrap {
         statement,
         signer,
-        digest: d,
+        payload_digest: d,
     })
 }
