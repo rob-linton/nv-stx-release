@@ -31,7 +31,6 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_config::helper::{
@@ -68,8 +67,6 @@ use crate::journal::store::{AUDIT_RECORD, PersistPhase};
 pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 25;
 /// The audit target's `resource_kind`.
 const RESOURCE_KIND: &str = "plugin_installation";
-/// How often a worker looks for a helper result.
-const POLL: Duration = Duration::from_millis(20);
 
 /// Whether `method` and `target` are this route.
 pub(crate) fn is_route(method: &str, target: &str) -> bool {
@@ -555,7 +552,9 @@ fn run(p: &PackageHost, s: &Started) {
     finish(p, s, step);
 }
 
-/// Queues one helper request for `s` and waits for its result.
+/// Queues one helper request for `s` and waits for its result, through [`helper::submit`]: one request in the helper
+/// queue at a time, for every producer that names the same queue directory. A failed submit is a refusal only when
+/// the request provably never reached the helper; otherwise the outcome is unknown.
 fn ask(p: &PackageHost, s: &Started, action: HelperAction) -> Step {
     let (queue, results, wait) = p.helper();
     let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
@@ -569,35 +568,47 @@ fn ask(p: &PackageHost, s: &Started, action: HelperAction) -> Step {
         action,
     };
     let verb = req.action.verb();
-    if let Err(e) = helper::enqueue(queue, &req) {
-        tracing::error!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, error = %e, "installations: the helper request could not be queued");
-        return Step::Refused(name(dep::DEP_HELPER_REFUSED));
-    }
-    let path = results.join(req.file_name());
-    let deadline = Instant::now() + wait;
-    loop {
-        if let Some((outcome, code, _)) = std::fs::read(&path)
-            .ok()
-            .and_then(|b| helper::read_result(&b))
-        {
-            return match outcome {
-                Outcome::Executed => Step::Executed,
-                Outcome::Refused => {
-                    // the record carries a registered code only: the helper's, else its generic refusal
-                    let code = code
-                        .filter(|c| registry::lookup_name(c).is_some())
-                        .unwrap_or_else(|| name(dep::DEP_HELPER_REFUSED));
-                    tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.dep_code = %code, "installations: the helper refused");
-                    Step::Refused(code)
-                }
-            };
+    match helper::submit(queue, results, &req, wait) {
+        Ok(Some((Outcome::Executed, _, _))) => Step::Executed,
+        Ok(Some((Outcome::Refused, code, _))) => {
+            // the record carries a registered code only: the helper's, else its generic refusal
+            let code = code
+                .filter(|c| registry::lookup_name(c).is_some())
+                .unwrap_or_else(|| name(dep::DEP_HELPER_REFUSED));
+            tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.dep_code = %code, "installations: the helper refused");
+            Step::Refused(code)
         }
-        if Instant::now() >= deadline {
+        Ok(None) => {
             tracing::warn!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.request_id = %request_id, "installations: no helper result in time; the outcome is unknown");
-            return Step::Unknown;
+            Step::Unknown
         }
-        std::thread::sleep(POLL);
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::error!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, f.request_id = %request_id, "installations: the helper's result file is not a result; the outcome is unknown");
+            Step::Unknown
+        }
+        Err(e) => {
+            // SEAM-20 INV-ERR-13: a refusal only if the request is provably not with the helper (never queued, or
+            // withdrawn now); a request the helper may have taken leaves the outcome unknown
+            let not_with_helper = match std::fs::remove_file(queue.join(req.file_name())) {
+                Ok(()) => true,
+                Err(r) => r.kind() == std::io::ErrorKind::NotFound && !queued_ever(&e),
+            };
+            tracing::error!(f.installation_id = %s.installation_id.to_text(), f.verb = verb, error = %e, not_with_helper, "installations: the helper request failed");
+            if not_with_helper {
+                Step::Refused(name(dep::DEP_HELPER_REFUSED))
+            } else {
+                Step::Unknown
+            }
+        }
     }
+}
+
+/// Whether a failed [`helper::submit`] may have placed its request: only an error after the rename (the queue
+/// directory's `fsync`, or reading the results) can have; opening or locking the queue and writing the `.json.tmp` fail
+/// before anything is visible to the helper. Without a way to tell them apart from the error alone, any error but a
+/// missing queue directory counts as possibly placed.
+fn queued_ever(e: &std::io::Error) -> bool {
+    e.kind() != std::io::ErrorKind::NotFound
 }
 
 /// Journals the outcome of `s` in one batch: the `0x8032` record, the operation's next rev and the audit record (an

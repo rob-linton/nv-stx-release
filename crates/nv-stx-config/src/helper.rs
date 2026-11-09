@@ -465,6 +465,63 @@ pub fn read_result(bytes: &[u8]) -> Option<(Outcome, Option<String>, String)> {
     Some((outcome, code, detail))
 }
 
+/// How often [`submit`] looks for its result file.
+const RESULT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Queues `req` in `queue` and waits up to `wait` for `results/<request_id>.json`, holding an exclusive `flock` on the
+/// queue directory itself from before the queue write until the result is read (S1.7 PR-2; nv-stx7's finding on
+/// #1808, the XO's ruling). `nv-stx-helper drain-queue` consumes every entry of the queue and acts on one request per
+/// run (nv-stx4's condition on #1808), so a second request queued beside the first would be dropped with no result.
+///
+/// The lock serialises every submitter that names the same queue directory: threads and processes alike, since each
+/// call opens the directory itself and `flock` excludes separate open file descriptions. Submitters with different
+/// directories (a test's own temporary queue) never block each other. The lock is the directory, not a file in it:
+/// the helper consumes every entry of the queue, and the agent's unit can write nowhere else under
+/// `/run/nv-stx/helper`, so no new path or tmpfiles line exists for it. The helper takes no lock.
+///
+/// It blocks: call it from a plain thread or `spawn_blocking`, never on a runtime worker.
+///
+/// `Ok(None)` when no result arrived in time: the outcome is unknown. A request still in the queue then is withdrawn
+/// before the lock is released, so it can never sit beside the next one (had the helper already taken it, its outcome
+/// stays unknown either way).
+///
+/// # Errors
+/// The queue directory cannot be opened or locked (fail closed: nothing is queued); [`enqueue`]'s I/O error;
+/// [`std::io::ErrorKind::InvalidData`] for a result file that exists but is not a result (the helper renames a
+/// complete file into place, so this is not a partial write).
+pub fn submit(
+    queue: &std::path::Path,
+    results: &std::path::Path,
+    req: &HelperRequest,
+    wait: std::time::Duration,
+) -> std::io::Result<Option<(Outcome, Option<String>, String)>> {
+    let lock = std::fs::File::open(queue)?;
+    lock.lock()?;
+    enqueue(queue, req)?;
+    let path = results.join(req.file_name());
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                return read_result(&bytes).map(Some).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "the helper's result file is not a result",
+                    )
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if start.elapsed() >= wait {
+            let _ = std::fs::remove_file(queue.join(req.file_name()));
+            return Ok(None);
+        }
+        // the flock is held until `lock` closes, at a return above
+        std::thread::sleep(RESULT_POLL);
+    }
+}
+
 /// What the helper did with a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -575,6 +632,141 @@ mod tests {
         assert_eq!(names(), [r.file_name()]);
         assert!(dir.join(r.file_name()).is_dir());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fresh `queue/` and `results/` under the temporary directory, for one test.
+    fn helper_dirs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("nvstx-submit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (q, r) = (root.join("queue"), root.join("results"));
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        (root, q, r)
+    }
+
+    /// The template request under request ID `n`.
+    fn request(n: u8) -> HelperRequest {
+        let mut r = parse(&doc()).unwrap();
+        let mut b = [0u8; 16];
+        b[0] = 0x40;
+        b[15] = n;
+        r.request_id = OperationId::from_bytes(b).unwrap();
+        r
+    }
+
+    /// S1.7 PR-2, nv-stx7's finding on #1808: `drain-queue` consumes the whole queue and acts on one request, so no two
+    /// requests may ever be queued at once. DENY: two producer threads (each `submit` opens and locks the queue
+    /// directory itself) never put a second request beside the first; the fake helper, which leaves each request in
+    /// place while it "runs", counts every entry and fails on two. ALLOW: every submit gets its own result.
+    #[test]
+    fn submit_never_queues_two_requests_at_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (root, q, r) = helper_dirs("serial");
+        let (stop, two, served) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let fake = {
+            let (q, r, stop, two, served) = (
+                q.clone(),
+                r.clone(),
+                Arc::clone(&stop),
+                Arc::clone(&two),
+                Arc::clone(&served),
+            );
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let names: Vec<String> = std::fs::read_dir(&q)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect();
+                    if names.len() > 1 {
+                        two.store(true, Ordering::SeqCst);
+                    }
+                    let Some(name) = names.into_iter().find(|n| n.ends_with(".json")) else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    };
+                    let Ok(bytes) = std::fs::read(q.join(&name)) else {
+                        continue;
+                    };
+                    let req = HelperRequest::parse(&bytes).unwrap();
+                    // the request stays queued while it runs, so a second one written now is seen beside it
+                    for _ in 0..20 {
+                        if std::fs::read_dir(&q).unwrap().count() > 1 {
+                            two.store(true, Ordering::SeqCst);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    std::fs::remove_file(q.join(&name)).unwrap();
+                    let res = HelperResult {
+                        request_id: req.request_id,
+                        outcome: Outcome::Executed,
+                        code: None,
+                        detail: req.request_id.to_string(),
+                    };
+                    let tmp = r.join(format!(".{name}"));
+                    std::fs::write(&tmp, res.to_json()).unwrap();
+                    std::fs::rename(&tmp, r.join(&name)).unwrap();
+                    served.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let producers: Vec<_> = [0u8, 100]
+            .into_iter()
+            .map(|base| {
+                let (q, r) = (q.clone(), r.clone());
+                std::thread::spawn(move || {
+                    for n in 1..=4u8 {
+                        let req = request(base + n);
+                        let got = submit(&q, &r, &req, std::time::Duration::from_secs(10))
+                            .unwrap()
+                            .expect("a result in time");
+                        assert_eq!(
+                            got,
+                            (Outcome::Executed, None, req.request_id.to_string())
+                        );
+                    }
+                })
+            })
+            .collect();
+        for p in producers {
+            p.join().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        fake.join().unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 8);
+        assert!(
+            !two.load(Ordering::SeqCst),
+            "two requests were in the queue at once"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `submit` fails closed and is honest about what it knows. DENY: a queue directory it cannot open is an error with
+    /// nothing written; a result file that is not a result is `InvalidData`, never a timeout. A wait with no result is
+    /// `Ok(None)` and withdraws the untaken request, so it never sits beside the next one.
+    #[test]
+    fn submit_fails_closed_and_withdraws_an_untaken_request() {
+        let (root, q, r) = helper_dirs("closed");
+        let missing = root.join("no-queue");
+        assert!(submit(&missing, &r, &request(1), std::time::Duration::ZERO).is_err());
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_dir(&r).unwrap().count(), 0);
+        let req = request(2);
+        assert_eq!(
+            submit(&q, &r, &req, std::time::Duration::from_millis(120)).unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_dir(&q).unwrap().count(), 0);
+        let req = request(3);
+        std::fs::write(r.join(req.file_name()), b"{\"outcome\":\"maybe\"}").unwrap();
+        let e = submit(&q, &r, &req, std::time::Duration::from_secs(5)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// WP-D3-07 slice 4d: what the agent writes is what the helper reads, byte for byte after a round trip, and the

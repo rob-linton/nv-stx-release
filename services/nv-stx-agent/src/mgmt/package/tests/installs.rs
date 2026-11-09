@@ -670,6 +670,6 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
     );
     let states: Vec<_> = installs(&h).iter().map(|r| r.state).collect();
     assert_eq!(states, [InstallationState::Activating]);
-    // the one request it queued is still there, untaken
-    assert_eq!(queued(&d.0), 1);
+    // the one request it queued was never taken, and helper::submit withdrew it: it can never sit beside the next
+    assert_eq!(queued(&d.0), 0);
 }
