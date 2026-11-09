@@ -1,5 +1,5 @@
 #!/bin/sh
-# SEAM-19 §3.4 (OD-DEP-06): the static NSS records of the 1,024 worker slots [1000000, 1001023]. Installed by the
+# Storage release (SEAM-19 §3.4, OD-DEP-06): the static NSS records of the 1,024 worker slots [1000000, 1001023]. Installed by the
 # storage release at /usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb, root:root 0755, and run only by the
 # root oneshot nv-stx-worker-slots.service at boot, with no argument (the argument is the tests' output directory).
 #

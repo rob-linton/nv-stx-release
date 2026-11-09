@@ -1,4 +1,4 @@
-// SEAM-19 §3.5 (OD-DEP-06): installed by the storage release at /usr/share/polkit-1/rules.d/50-nv-stx-worker.rules.
+// Storage release (SEAM-19 §3.5, OD-DEP-06): installed at /usr/share/polkit-1/rules.d/50-nv-stx-worker.rules.
 // nvstx-storage may start, stop and kill nvstx-worker@<uid>.service for uid in [1000000, 1001023] (the 1,024 slots
 // whose NSS records tmpfiles.d/nv-stx-worker-slots.conf writes at boot), and nothing else: every other action of
 // nvstx-storage, StartTransientUnit included (no "unit" detail), is NO (kit wp-m0-15-tierp2, R-35).
