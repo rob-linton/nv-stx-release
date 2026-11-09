@@ -27,12 +27,16 @@
 //!   and at the admitted epoch, a snapshot read; `LK_NAMESPACE_EPOCH_STALE`, SEAM-06 §3.9 row 1, where SEAM-05 §3.14
 //!   names the held `IO_FENCED`) and G4's lock-record read (no WriterLock record for the key; a present one refuses
 //!   with `ERR_FEATURE_DISABLED`, as no lock can be honoured yet);
-//! - deferred, never stood in for: G2, G5 and G10 (CP-019 refuses their guards, SEAM-03 §3.7a) and G4's held-lock
-//!   check (no `Guard::WriterLock` in §3.7a).
+//! - partial (SEAM-21 slice 2, [`super::quota`]): G10, on a bucket with a finite `logical_total_bytes` ceiling and a
+//!   durable reservation only (`Guard::QuotaReservation`);
+//! - deferred, never stood in for: G2 and G5 (CP-019 refuses their guards, SEAM-03 §3.7a) and G4's held-lock check (no
+//!   `Guard::WriterLock` in §3.7a).
 //!
 //! Effects written: E1, E2 (expected absent), E3, E5, E9; E10 (the head moves, the old version stays). E4: none
 //! declared. E11 (WP-D0-11 (e)): the `io.object.published` T1 audit record, the transaction's `audit.required`
-//! outbox event ([`super::published_audit`]), emitted last before the commit. Deferred: E6, E7 and E8 (no StagingLease body; no quota record). The SEAM-20
+//! outbox event ([`super::published_audit`]), emitted last before the commit. E8 (SEAM-21 slice 2): a limited bucket's
+//! usage shard converted by [`super::quota::convert_in`] when the request carries a `QuotaCommit`. Deferred: E6 and E7
+//! (no StagingLease body). The SEAM-20
 //! `RetryBudget` of this loop is deferred with the rest of the SEAM-20 backoff code; attempts and the deadline bound
 //! it until then.
 
@@ -46,6 +50,7 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, LEAF_RECORD_KIND_DATA, LeafEntry, MAX_PAGE_ENTRIES, ManifestPageV1,
     PartEntry, encode_manifest_page,
 };
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
@@ -118,6 +123,10 @@ pub struct PublishRequest<'a> {
     pub committed_at_ns: i64,
     /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
     pub placement_generation: u64,
+    /// (SEAM-21 slice 2) What the PUT's W1 decided for a bucket with a finite `logical_total_bytes` ceiling, converted
+    /// at E8 inside this transaction ([`super::quota::convert_in`]); `None` for an unlimited bucket, a part or any
+    /// publication with no W1, which then writes no usage (owner ruling R1).
+    pub quota: Option<QuotaCommit>,
     /// A PUT of more than [`MAX_INLINE_RECORDS`] records: one identity pair per chunk of that many records, in object
     /// order ([`chunk_count`]), kernel-minted by the caller. Empty for every other publication, and for a multipart
     /// part, which stays one page.
@@ -1228,6 +1237,18 @@ async fn attempt<T: GuardedTxn + Send>(
                 .map(|(k, _)| k as &dyn nv_stx_metadata::authority::RecordKey),
         );
     }
+    // SEAM-21 slice 2 (owner ruling R4): a limited bucket's shard (and its reservation) lock just before the outbox
+    // head, which stays last
+    let quota_keys = req
+        .quota
+        .as_ref()
+        .map(|q| super::quota::ahead_keys(req.put.bucket, q));
+    if let Some((shard, reservation)) = &quota_keys {
+        ahead.push(shard);
+        if let Some(r) = reservation {
+            ahead.push(r);
+        }
+    }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
@@ -1281,6 +1302,15 @@ async fn attempt<T: GuardedTxn + Send>(
     // only at the revision read here, so a concurrent head change conflicts and is re-evaluated
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
+    }
+    // SEAM-05 G10/E8 (SEAM-21 slice 2, owner ruling R4): the W1 decision converted on the head read above, in this
+    // transaction; the ceiling is the one W1 carried, never re-read (R2)
+    if let Some(q) = &req.quota {
+        let unversioned = bucket
+            .as_ref()
+            .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
+        let d = super::quota::net_delta(req.put.len, unversioned, current.as_ref());
+        super::quota::convert_in(txn, req.put.bucket, q, d).await?;
     }
     let set = build_over(req, current.as_ref(), body.clone())?;
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;

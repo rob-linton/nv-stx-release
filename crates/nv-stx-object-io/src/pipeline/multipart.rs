@@ -1045,6 +1045,15 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // SEAM-21 slice 2 (owner ruling R7, F8): on a limited bucket the assembled length, net of the version it
+        // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
+        // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
+        super::quota::charge_in(
+            txn,
+            req.bucket,
+            super::quota::net_delta(a.total, true, current.as_ref()),
+        )
+        .await?;
         let no_metadata = PutMetadata::default();
         let facts = VersionFacts {
             ctx,

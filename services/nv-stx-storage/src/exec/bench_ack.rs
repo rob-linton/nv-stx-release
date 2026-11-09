@@ -978,6 +978,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
         placement_generation: job.placement_generation,
+        quota: None,
         chunks: &[],
         audit_event_id: job.audit_event_id,
         outbox_event_id: job.outbox_event_id,

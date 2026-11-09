@@ -2730,6 +2730,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-alloc-count",
  "nv-stx-encoded-store",
  "nv-stx-errors",

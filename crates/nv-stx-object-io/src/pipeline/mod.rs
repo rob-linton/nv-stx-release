@@ -42,6 +42,7 @@ pub(crate) mod paged_manifest_fixture;
 pub mod publication;
 pub(crate) mod published_audit;
 pub mod put;
+pub mod quota;
 pub mod read;
 pub mod reclaim;
 pub mod reconcile;

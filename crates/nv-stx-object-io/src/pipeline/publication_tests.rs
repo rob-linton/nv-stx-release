@@ -367,6 +367,16 @@ impl GuardedTxn for MemTxn {
                     None => Ok(()),
                 }
             }
+            // as CP-019 (SEAM-21 slice 2, G10): the reservation read locked; an absent one was released
+            Guard::QuotaReservation { key } => {
+                use nv_stx_metadata::records::quota::{
+                    QuotaReservation, RESERVATION_STATE_RESERVED,
+                };
+                match self.locked_read::<QuotaReservation>(&key)? {
+                    Some(r) if r.record.state == RESERVATION_STATE_RESERVED => Ok(()),
+                    _ => Err(refuse(nv_stx_errors::adm::ADM_RESERVATION_FENCED)),
+                }
+            }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
         }
     }
@@ -755,6 +765,7 @@ impl Case {
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             committed_at_ns: 1_762_000_000_000_000_000,
             placement_generation: self.placement_generation,
+            quota: None,
             chunks: &[],
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),

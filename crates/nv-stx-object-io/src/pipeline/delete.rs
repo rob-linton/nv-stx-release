@@ -11,7 +11,8 @@
 //! RecordDirectory entries and the payload records stay for reclamation (CP-017, not yet built). The commit carries a
 //! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
 //! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
-//! event is not written yet.
+//! event is not written yet. On a bucket with a usage shard (SEAM-21 slice 2) the removed length leaves the shard's
+//! `committed` in the same transaction.
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
@@ -118,6 +119,10 @@ async fn attempt<T: GuardedTxn + Send>(
         .get_for_update::<ObjectVersion>(version_key)
         .await?
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    // SEAM-21 slice 2 (owner ruling R7): the removed version's bytes leave a limited bucket's usage in this transaction
+    // (a bucket with no shard was never counted and writes nothing)
+    *stage = "quota_free";
+    super::quota::free_in(txn, req.bucket, version.record.logical_length).await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // R8: a head without current carries no kind, summary or manifest; its revision is the stored one + 1

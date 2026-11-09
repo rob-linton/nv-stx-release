@@ -1,0 +1,588 @@
+//! SEAM-21 slice 2: `logical_total_bytes` per bucket, the I/O half (SEAM-05 W1 reserve, G10/E8 convert, release,
+//! frees). The arithmetic is nv-stx-admission's `escrow`; the decision W1 carries to E8 is the kernel's
+//! `resources::admission::QuotaCommit`; the records are SEAM-03's QuotaReservation `0x60` and UsageCounterShard `0x61`.
+//!
+//! Owner rulings (the SEAM-21 owner, 10 November 2026), as this module applies them:
+//! - R1: only a bucket whose limits document (BucketConfigDocument `0x0A`/`0x0100`) holds a finite
+//!   `logical_total_bytes` (`0x0004`) `Max(n)` is counted. Any other bucket reserves nothing and its commit writes
+//!   nothing, so an unlimited bucket's PUT costs one point read of the document at W1 and nothing at commit.
+//!   // SEAM-21 OD-ADM-03: deviation from OD-ADM-03 (a) ("UWP is counted"): an unlimited bucket's usage is counted
+//!   only when `/usage` and reconciliation arrive; bytes stored before a limit is set are not counted (gap F5).
+//! - R2: one shard per limited bucket (`S = 1`, shard 0), no allowance and no rebalance. The ceiling is read at W1 in
+//!   the reserving transaction and carried in the `QuotaCommit`: E8 never re-reads the document, so a limit set
+//!   between a PUT's W1 and its E8 does not count that PUT.
+//! - R3: [`reserve`] is one CP-019 namespace transaction: the document, the shard read for update and (unversioned
+//!   bucket) the head's current length `L_old`; `Δ = L - L_old` (versioned: `L`); growth past the ceiling is
+//!   `ADM_QUOTA_EXCEEDED` before anything is accepted; otherwise the shard's `reserved` grows by `Δ` and a
+//!   QuotaReservation anchored on the PUT's `CommitId` is written. `Δ <= 0` writes nothing (OD-ADM-06).
+//! - R4: [`convert_in`] runs inside the publication transaction (E8): G10 (the reservation present, CP-019's
+//!   `Guard::QuotaReservation`), then `committed += d`, `reserved -= r`, the record deleted; a `d` above `r` is
+//!   rechecked against the carried ceiling. A growth that no longer fits is `ADM_QUOTA_EXCEEDED`, where SEAM-05 §6
+//!   names the held `IO_QUOTA` (same kind, retry and S3 rendering; a code PR cannot register a held IO row).
+//! - R5: [`release`] after a refused or aborted PUT, in one transaction: the PUT's marker written `Abandoned` by
+//!   compare-and-swap on absence (the fence evidence, SEAM-05 G13), `reserved -= amount`, the record deleted. A
+//!   `Committed` marker or an absent record is a no-op.
+//! - R7: [`free_in`] (a DELETE) and [`charge_in`] (a multipart Complete, W1 and E8 in its one transaction).
+
+use nv_stx_admission::escrow::{self, EscrowRefusal, ShardCounts};
+use nv_stx_admission::{DimensionCode, LimitValue};
+use nv_stx_errors::{NvStxError, adm, err, md};
+use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
+use nv_stx_metadata::authority::{
+    BucketLimitsKey, BucketRecordKey, Guard, GuardedTxn, MarkerPut, MetadataAuthority,
+    MetadataScope, ObjectHeadKey, PublicationMarkerKey, QuotaReservationKey, ScopePurpose,
+    TxnOptions, UsageCounterShardKey, Versioned, commit_placed,
+};
+use nv_stx_metadata::records::bucket_limits::BucketLimitsDocument;
+use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
+use nv_stx_metadata::records::publication::{
+    EntryKind, MarkerOutcome, ObjectHead, PublicationMarker,
+};
+use nv_stx_metadata::records::quota::{
+    QuotaReservation, RESERVATION_KIND_PUT_OBJECT, RESERVATION_STATE_RESERVED, ReservationEntry,
+    SCOPE_KIND_BUCKET, UsageCounterShard,
+};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{BucketId, CommitId, ReservationId};
+
+use super::engine::PutRequest;
+use super::publication::{PUBLISH_CONFLICT_RETRIES, backoff, deadline_exceeded};
+
+const ORIGIN: &str = "nv-stx-object-io/pipeline.quota";
+/// The one counted dimension (owner ruling R1).
+const DIMENSION: u16 = DimensionCode::LOGICAL_TOTAL_BYTES.0;
+/// The one shard (owner ruling R2, `S = 1`).
+const SHARD: u16 = 0;
+
+fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
+    NvStxError::builder(code).origin(ORIGIN).build()
+}
+
+fn exceeded() -> NvStxError {
+    refuse(adm::ADM_QUOTA_EXCEEDED)
+}
+
+fn escrow_error(e: EscrowRefusal) -> NvStxError {
+    match e {
+        EscrowRefusal::Exceeded => exceeded(),
+        EscrowRefusal::Inconsistent => {
+            tracing::error!("quota: a bucket shard holds less reserved than its reservation names");
+            refuse(err::ERR_INTERNAL)
+        }
+    }
+}
+
+/// The shard key of `bucket`.
+#[must_use]
+pub fn shard_key(bucket: BucketId) -> UsageCounterShardKey {
+    UsageCounterShardKey {
+        bucket,
+        dimension: DIMENSION,
+        shard: SHARD,
+    }
+}
+
+/// The keys a publication carrying `q` locks ahead (just before its outbox head, SEAM-03 OD-MD-06): the shard and,
+/// for a durable reservation, its record.
+#[must_use]
+pub fn ahead_keys(
+    bucket: BucketId,
+    q: &QuotaCommit,
+) -> (UsageCounterShardKey, Option<QuotaReservationKey>) {
+    let r = match q.mode {
+        QuotaMode::Reserved {
+            reservation: Some(reservation),
+            ..
+        } => Some(QuotaReservationKey {
+            bucket,
+            reservation,
+        }),
+        _ => None,
+    };
+    (shard_key(bucket), r)
+}
+
+fn counts(v: Option<&Versioned<UsageCounterShard>>) -> ShardCounts {
+    v.map_or_else(ShardCounts::default, |s| ShardCounts {
+        // the body refuses a negative value, so this never clamps
+        committed: u64::try_from(s.record.committed).unwrap_or(0),
+        reserved: s.record.reserved,
+    })
+}
+
+fn shard_body(bucket: BucketId, c: ShardCounts) -> Result<UsageCounterShard, NvStxError> {
+    Ok(UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        shard: u32::from(SHARD),
+        allowance: 0,
+        committed: i64::try_from(c.committed).map_err(|_| refuse(err::ERR_INTERNAL))?,
+        reserved: c.reserved,
+        fence: 0,
+        constraint_generation: 0,
+        updated_tso_ms: 0,
+    })
+}
+
+/// Writes `c` over the shard read as `read` (its revision, or expected absent), so a concurrent change conflicts.
+fn write_shard<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    read: Option<&Versioned<UsageCounterShard>>,
+    c: ShardCounts,
+) -> Result<(), NvStxError> {
+    txn.put_if_revision(
+        &shard_key(bucket),
+        &shard_body(bucket, c)?,
+        read.map(|s| s.revision),
+    )
+}
+
+/// The finite `logical_total_bytes` ceiling of `bucket`'s limits document, read in `txn`; `None` for a bucket with no
+/// document, no entry, or a `Disabled` / `UnlimitedWithinParent` ceiling (R1: not counted).
+///
+/// # Errors
+/// The read's; `MD_VALUE_MALFORMED` for a stored ceiling that does not decode (SEAM-21 INV-ADM-16: never a default).
+pub async fn ceiling_in<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+) -> Result<Option<u64>, NvStxError> {
+    let Some(doc) = txn
+        .get::<BucketLimitsDocument>(&BucketLimitsKey { bucket })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(e) = doc
+        .record
+        .entries
+        .iter()
+        .find(|e| e.dimension == u32::from(DIMENSION))
+    else {
+        return Ok(None);
+    };
+    match LimitValue::decode(&e.ceiling) {
+        Ok(LimitValue::Max(n)) => Ok(Some(n)),
+        Ok(_) => Ok(None),
+        // SEAM-21 INV-ADM-16: a ceiling that does not decode is refused, never read as unlimited
+        Err(_) => Err(refuse(md::MD_VALUE_MALFORMED)),
+    }
+}
+
+/// The current version's logical length as `head` records it (0 with no current object).
+fn current_length(head: Option<&Versioned<ObjectHead>>) -> u64 {
+    head.filter(|h| h.record.current_kind == EntryKind::Object as i32)
+        .and_then(|h| h.record.summary.as_ref())
+        .map_or(0, |s| s.logical_length)
+}
+
+/// The net change of publishing `len` bytes at `key` over `head`: an unversioned bucket replaces the current version,
+/// any other replaces nothing (SEAM-21 §3.6; a suspended bucket is counted as versioned: over-counts, never under).
+#[must_use]
+pub fn net_delta(len: u64, unversioned: bool, head: Option<&Versioned<ObjectHead>>) -> i128 {
+    escrow::net_delta(len, unversioned.then(|| current_length(head)))
+}
+
+/// What one W1 reservation names.
+#[derive(Clone, Copy, Debug)]
+pub struct ReserveRequest<'a> {
+    /// The kernel-minted context of the PUT.
+    pub ctx: &'a RequestContext,
+    /// The admitted PUT: bucket, key and declared length.
+    pub put: &'a PutRequest,
+    /// The PUT's `CommitId`: the reservation's anchor.
+    pub anchor: CommitId,
+    /// The reservation's ID, minted by the caller (object-io mints nothing, SEAM-02 INV-DM-32).
+    pub reservation: ReservationId,
+    /// The reserving transaction's own `CommitId` (its standalone marker, INV-MD-60), minted by the caller.
+    pub commit_id: CommitId,
+    /// Bytes this process admitted in process for the bucket and not yet published (the one-sync holds, R6).
+    pub pending: u64,
+    /// The PUT may be admitted in process (a one-sync candidate, R6): when it fits beside `pending` no record is
+    /// written and the answer is [`QuotaMode::AdmittedLocal`]; otherwise it takes the durable reservation.
+    pub local: bool,
+}
+
+/// One W1 attempt: `Ok((decision, wrote))`.
+async fn reserve_stage<T: GuardedTxn>(
+    txn: &mut T,
+    req: &ReserveRequest<'_>,
+) -> Result<(Option<QuotaCommit>, bool), NvStxError> {
+    let bucket = req.put.bucket;
+    let Some(ceiling) = ceiling_in(txn, bucket).await? else {
+        // R1: an unlimited bucket reserves nothing
+        return Ok((None, false));
+    };
+    // SEAM-21 INV-ADM-03: the shard this reservation depends on is read for update and written below
+    let shard = txn
+        .get_for_update::<UsageCounterShard>(&shard_key(bucket))
+        .await?;
+    let unversioned = txn
+        .get::<BucketRecord>(&BucketRecordKey { bucket })
+        .await?
+        .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
+    let head = if unversioned {
+        txn.get::<ObjectHead>(&ObjectHeadKey {
+            bucket,
+            key: req.put.key.clone(),
+        })
+        .await?
+    } else {
+        None
+    };
+    let delta = net_delta(req.put.len, unversioned, head.as_ref());
+    let c = counts(shard.as_ref());
+    if req.local && escrow::fits(c, req.pending, delta, ceiling) {
+        return Ok((
+            Some(QuotaCommit {
+                ceiling,
+                mode: QuotaMode::AdmittedLocal,
+            }),
+            false,
+        ));
+    }
+    // SEAM-21 INV-ADM-01: the check and the debit are one transaction; growth past the ceiling refuses before Accepted
+    let (next, amount) = escrow::reserve(c, req.pending, delta, ceiling).map_err(escrow_error)?;
+    if amount == 0 {
+        // OD-ADM-06: a net change at or below zero is admitted with no reservation, and rechecked at commit
+        return Ok((
+            Some(QuotaCommit {
+                ceiling,
+                mode: QuotaMode::Reserved {
+                    reservation: None,
+                    amount: 0,
+                },
+            }),
+            false,
+        ));
+    }
+    write_shard(txn, bucket, shard.as_ref(), next)?;
+    let record = QuotaReservation {
+        reservation_id: req.reservation.as_bytes().to_vec(),
+        kind: RESERVATION_KIND_PUT_OBJECT,
+        anchor: req.anchor.as_bytes().to_vec(),
+        entries: vec![ReservationEntry {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket.as_bytes().to_vec(),
+            dimension: u32::from(DIMENSION),
+            shard: u32::from(SHARD),
+            amount,
+        }],
+        state: RESERVATION_STATE_RESERVED,
+        created_tso_ms: 0,
+        expires_tso_ms: 0,
+    };
+    txn.put_if_revision(
+        &QuotaReservationKey {
+            bucket,
+            reservation: req.reservation,
+        },
+        &record,
+        None,
+    )?;
+    Ok((
+        Some(QuotaCommit {
+            ceiling,
+            mode: QuotaMode::Reserved {
+                reservation: Some(req.reservation),
+                amount,
+            },
+        }),
+        true,
+    ))
+}
+
+/// A standalone marker for a quota transaction that publishes no object (INV-MD-60), as a bucket-admin commit's.
+fn standalone(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
+    PublicationMarker {
+        commit_id: commit_id.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: Vec::new(),
+        generation: bucket.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    }
+}
+
+fn scope_of(ctx: &RequestContext, bucket: BucketId) -> Result<MetadataScope, NvStxError> {
+    // SEAM-05 INV-IO-14: a quota transaction never leaves the context's bucket, so never its namespace
+    match ctx.bucket() {
+        Some(b) if b.bucket == bucket => {}
+        _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)
+}
+
+/// Waits before conflict retry `n`, outside any transaction (SEAM-05 INV-IO-05), within the request's deadline.
+async fn pause(ctx: &RequestContext, n: u32) -> Result<(), NvStxError> {
+    let d = backoff(n)?;
+    match ctx.deadline().remaining(std::time::Instant::now()) {
+        Some(left) if left > d => {
+            tokio::time::sleep(d).await;
+            Ok(())
+        }
+        _ => Err(deadline_exceeded()),
+    }
+}
+
+/// W1 (R3, R6): the PUT's quota decision for its bucket, written in one CP-019 transaction when it reserves. `None`:
+/// the bucket is not limited (R1). A conflict is retried (re-evaluating everything) at most
+/// [`PUBLISH_CONFLICT_RETRIES`] times.
+///
+/// # Errors
+/// - `ADM_QUOTA_EXCEEDED`: the PUT's growth does not fit beside committed, reserved and pending usage (nothing
+///   written).
+/// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket.
+/// - `MD_VALUE_MALFORMED` for a stored ceiling that does not decode; the store's failure class; an ambiguous commit
+///   as the store reports it (the PUT is refused; its reservation, if it landed, stays until a sweeper exists: F7).
+pub async fn reserve<Md: MetadataAuthority>(
+    md: &Md,
+    req: &ReserveRequest<'_>,
+) -> Result<Option<QuotaCommit>, NvStxError> {
+    let scope = scope_of(req.ctx, req.put.bucket)?;
+    let mut n = 0;
+    loop {
+        let mut txn = md
+            .begin(&scope, TxnOptions::publication(req.ctx.deadline()))
+            .await?;
+        let out = match reserve_stage(&mut txn, req).await {
+            Ok((q, true)) => commit_placed(
+                txn,
+                MarkerPut::standalone,
+                standalone(req.put.bucket, req.commit_id),
+            )
+            .await
+            .map(|_| q),
+            Ok((q, false)) => {
+                let _ = txn.rollback().await;
+                Ok(q)
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        };
+        match out {
+            Err(e) if e.code() == md::MD_CONFLICT && n < PUBLISH_CONFLICT_RETRIES => {
+                n += 1;
+                pause(req.ctx, n).await?;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// What a [`release`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Released {
+    /// The reservation was returned to the shard and its record deleted.
+    Released,
+    /// The PUT committed (E8 converted the reservation): nothing to release.
+    Committed,
+    /// No record: released earlier, or never written. Nothing to do (idempotent).
+    Gone,
+}
+
+/// What one release names.
+#[derive(Clone, Copy, Debug)]
+pub struct ReleaseRequest<'a> {
+    /// The kernel-minted context of the PUT.
+    pub ctx: &'a RequestContext,
+    /// The PUT: its bucket, key and generation name its marker.
+    pub put: &'a PutRequest,
+    /// The PUT's `CommitId` (the reservation's anchor and the marker's).
+    pub anchor: CommitId,
+    /// The reservation.
+    pub reservation: ReservationId,
+    /// A fresh `CommitId` for the release's own standalone marker when the PUT's marker is already `Abandoned`.
+    pub commit_id: CommitId,
+}
+
+async fn release_stage<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &ReleaseRequest<'_>,
+) -> Result<Released, NvStxError> {
+    let bucket = req.put.bucket;
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+        .await?;
+    let staged: Result<Option<(bool, Option<u64>)>, NvStxError> = async {
+        let marker = txn
+            .get::<PublicationMarker>(&PublicationMarkerKey::Object {
+                bucket,
+                key: req.put.key.clone(),
+                commit: req.anchor,
+            })
+            .await?;
+        if marker
+            .as_ref()
+            .is_some_and(|m| m.record.outcome == MarkerOutcome::Committed as i32)
+        {
+            return Ok(None);
+        }
+        let key = QuotaReservationKey {
+            bucket,
+            reservation: req.reservation,
+        };
+        let Some(record) = txn.get_for_update::<QuotaReservation>(&key).await? else {
+            return Ok(Some((marker.is_some(), None)));
+        };
+        if record.record.anchor.as_slice() != req.anchor.as_bytes() {
+            // SEAM-05 INV-IO-44: one reservation names one candidate; another anchor is corruption, never released
+            return Err(refuse(nv_stx_errors::io::IO_INTEGRITY_FAILURE));
+        }
+        let amount = record.record.entries.iter().map(|e| e.amount).sum::<u64>();
+        let shard = txn
+            .get_for_update::<UsageCounterShard>(&shard_key(bucket))
+            .await?;
+        let next = escrow::release(counts(shard.as_ref()), amount);
+        write_shard(&mut txn, bucket, shard.as_ref(), next)?;
+        txn.delete::<QuotaReservation>(&key)?;
+        Ok(Some((marker.is_some(), Some(amount))))
+    }
+    .await;
+    match staged {
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            Ok(Released::Committed)
+        }
+        Ok(Some((_, None))) => {
+            let _ = txn.rollback().await;
+            Ok(Released::Gone)
+        }
+        // the PUT's marker is already Abandoned (a reconcile fenced it): this commit carries its own marker
+        Ok(Some((true, Some(_)))) => {
+            let body = standalone(bucket, req.commit_id);
+            commit_placed(txn, MarkerPut::standalone, body).await?;
+            Ok(Released::Released)
+        }
+        // SEAM-21 §3.7.4, SEAM-05 G13: the release is the holder's fence, the candidate's Abandoned marker written by
+        // compare-and-swap on absence (CP-019 queues every marker expected absent), so a commit that lands first makes
+        // this a conflict, never a second outcome
+        Ok(Some((false, Some(_)))) => {
+            let abandon = MarkerPut::object_of(
+                bucket,
+                req.put.key.clone(),
+                req.anchor,
+                PublicationMarker {
+                    commit_id: Vec::new(),
+                    outcome: MarkerOutcome::Abandoned as i32,
+                    bucket_id: Vec::new(),
+                    key: Vec::new(),
+                    generation: req.put.generation.as_bytes().to_vec(),
+                    expires_after_ns: 0,
+                },
+            );
+            txn.commit(Some(abandon)).await?;
+            Ok(Released::Released)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// R5: releases a refused or aborted PUT's reservation (module doc). Never for an unresolved `IO_COMMIT_AMBIGUOUS`:
+/// its holder is not fenced, so the caller keeps the reservation.
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` for a context of another bucket; `IO_INTEGRITY_FAILURE` for a record anchored on another
+/// commit; the store's failure class (a conflict retried as [`reserve`]'s). A failed release leaves the reservation
+/// counted (over-counts, never under; F7).
+pub async fn release<Md: MetadataAuthority>(
+    md: &Md,
+    req: &ReleaseRequest<'_>,
+) -> Result<Released, NvStxError> {
+    let scope = scope_of(req.ctx, req.put.bucket)?;
+    let mut n = 0;
+    loop {
+        match release_stage(md, &scope, req).await {
+            Err(e) if e.code() == md::MD_CONFLICT && n < PUBLISH_CONFLICT_RETRIES => {
+                n += 1;
+                pause(req.ctx, n).await?;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// E8 (R4) inside the publication transaction `txn`, before the version rows are built: G10 for a durable
+/// reservation, then the shard converted by the net change `d` and the reservation deleted.
+///
+/// # Errors
+/// `ADM_RESERVATION_FENCED` (G10: the reservation was released); `ADM_QUOTA_EXCEEDED` when the growth over what was
+/// reserved no longer fits the carried ceiling; `ERR_INTERNAL` for a shard holding less than the reservation; the
+/// store's failure class.
+pub async fn convert_in<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    q: &QuotaCommit,
+    d: i128,
+) -> Result<(), NvStxError> {
+    let (key, reservation) = ahead_keys(bucket, q);
+    if let Some(r) = reservation {
+        // SEAM-05 G10: the reservation this PUT made is still held
+        txn.guard(Guard::QuotaReservation { key: r }).await?;
+    }
+    let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
+    let c = counts(shard.as_ref());
+    let next = match q.mode {
+        QuotaMode::Reserved { amount, .. } => {
+            escrow::commit_reserved(c, d, amount, q.ceiling).map_err(escrow_error)?
+        }
+        QuotaMode::AdmittedLocal => escrow::commit_local(c, d),
+    };
+    write_shard(txn, bucket, shard.as_ref(), next)?;
+    if let Some(r) = reservation {
+        txn.delete::<QuotaReservation>(&r)?;
+    }
+    Ok(())
+}
+
+/// R7 DELETE: `len` counted bytes leave `bucket`, in the DELETE's own transaction, only when the bucket has a shard
+/// (it was counted once; an unlimited bucket has none and writes nothing).
+///
+/// # Errors
+/// The store's failure class.
+pub async fn free_in<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    len: u64,
+) -> Result<(), NvStxError> {
+    let key = shard_key(bucket);
+    let Some(shard) = txn.get_for_update::<UsageCounterShard>(&key).await? else {
+        return Ok(());
+    };
+    let next = escrow::free(counts(Some(&shard)), len);
+    write_shard(txn, bucket, Some(&shard), next)
+}
+
+/// R7 multipart Complete: W1 and E8 in the Complete's one transaction (no UploadPart reservation, F8). On a limited
+/// bucket the net change `delta` must fit beside committed and reserved usage, else `ADM_QUOTA_EXCEEDED` and nothing
+/// commits; it never bypasses the limit.
+///
+/// # Errors
+/// `ADM_QUOTA_EXCEEDED`; [`ceiling_in`]'s; the store's failure class.
+pub async fn charge_in<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    delta: i128,
+) -> Result<(), NvStxError> {
+    let Some(ceiling) = ceiling_in(txn, bucket).await? else {
+        return Ok(());
+    };
+    let key = shard_key(bucket);
+    let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
+    let c = counts(shard.as_ref());
+    let (reserved, amount) = escrow::reserve(c, 0, delta, ceiling).map_err(escrow_error)?;
+    let next = escrow::commit_reserved(reserved, delta, amount, ceiling).map_err(escrow_error)?;
+    write_shard(txn, bucket, shard.as_ref(), next)
+}
+
+#[cfg(test)]
+#[path = "quota_tests.rs"]
+pub(crate) mod tests;
