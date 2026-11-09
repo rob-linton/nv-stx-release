@@ -16,8 +16,8 @@
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, PublicationMarkerKey, ScopePurpose,
-    TxnOptions, VersionReleaseRowKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxEventDraft, PublicationMarkerKey,
+    ScopePurpose, TxnOptions, VersionReleaseRowKey,
 };
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::policy_state::Versioning;
@@ -26,11 +26,12 @@ use nv_stx_metadata::records::publication::{
     PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId};
+use nv_stx_types::id::{AuditEventId, BucketId, CommitId, InternalGenerationId, OutboxEventId};
 use nv_stx_types::name::ObjectKey;
 
 use super::gc_handoff::{self, Handoff};
 use super::publication::{PUBLISH_CONFLICT_RETRIES, fenced_bucket};
+use super::withdrawn_audit;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -55,7 +56,22 @@ pub struct DeleteRequest<'a> {
     /// S6.23 slice D2-1 (Z′): the key's answered PUTs whose publication was given up, as `(CommitId, generation)`.
     /// Each is withdrawn (its `Abandoned` marker, expected absent) in the DELETE's own transaction, so a later replay
     /// never publishes it over the DELETE; a DELETE that does not commit withdraws none. Empty for every other caller.
-    pub withdraw: &'a [(CommitId, InternalGenerationId)],
+    /// (S6.23 D2-2) Each withdrawal commits with its `io.object.withdrawn` audit event.
+    pub withdraw: &'a [Withdrawal],
+}
+
+/// S6.23 slice D2-1/D2-2: one given-up answered PUT a DELETE withdraws, with the two IDs of its `io.object.withdrawn`
+/// audit event, kernel-minted by the caller (SEAM-02 0x00A3 and 0x0022): object-io mints nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Withdrawal {
+    /// The given-up PUT's commit.
+    pub commit: CommitId,
+    /// Its generation.
+    pub generation: InternalGenerationId,
+    /// The audit event's ID (SEAM-02 0x00A3).
+    pub audit_event_id: AuditEventId,
+    /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022).
+    pub outbox_event_id: OutboxEventId,
 }
 
 /// A committed DELETE.
@@ -81,6 +97,7 @@ async fn attempt<T: GuardedTxn + Send>(
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
     stage: &mut &'static str,
+    events: &mut Vec<OutboxEventDraft>,
 ) -> Result<Option<ManifestRootRef>, NvStxError> {
     *stage = "bucket_read";
     // R2: only an unversioned bucket, where a key DELETE removes the null version; never a marker. Unspecified is not
@@ -168,7 +185,9 @@ async fn attempt<T: GuardedTxn + Send>(
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        txn.emit(ev).await?;
+        // S6.23 D2-2: emitted with the withdrawals' audit events in one `emit_all` (one partition head read, so the
+        // events take consecutive orders; a second `emit` would claim the order this one took)
+        events.push(ev);
     }
     // the head was read for update, so a concurrent PUT conflicts this commit and the loop re-evaluates both checks
     Ok(version.record.manifest_root)
@@ -223,9 +242,24 @@ pub async fn delete_current<Md: MetadataAuthority>(
     loop {
         let mut txn = begin(md, &scope, req).await?;
         let mut stage = "begin";
-        let attempted = match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
-            // S6.23 slice D2-1: the given-up PUTs of this key are withdrawn with the DELETE, all or nothing
-            Ok(root) => withdraw_given_up(&mut txn, req).await.map(|()| root),
+        let mut events = Vec::new();
+        let attempted = match attempt(
+            &mut txn,
+            req,
+            &head_key,
+            &version_key,
+            &mut stage,
+            &mut events,
+        )
+        .await
+        {
+            // S6.23 slice D2-1: the given-up PUTs of this key are withdrawn with the DELETE, all or nothing; (D2-2)
+            // each with its audit event, emitted with the DELETE's gc.handoff in one partition head write
+            Ok(root) => match withdraw_given_up(&mut txn, req, &mut events).await {
+                Ok(()) if events.is_empty() => Ok(root),
+                Ok(()) => txn.emit_all(events).await.map(|_| root),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         match attempted {
@@ -268,12 +302,13 @@ pub async fn delete_current<Md: MetadataAuthority>(
 async fn withdraw_given_up<T: GuardedTxn>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
+    events: &mut Vec<OutboxEventDraft>,
 ) -> Result<(), NvStxError> {
-    for &(commit, generation) in req.withdraw {
+    for w in req.withdraw {
         let at = PublicationMarkerKey::Object {
             bucket: req.bucket,
             key: req.key.clone(),
-            commit,
+            commit: w.commit,
         };
         if txn.get::<PublicationMarker>(&at).await?.is_some() {
             continue;
@@ -281,9 +316,12 @@ async fn withdraw_given_up<T: GuardedTxn>(
         txn.withdraw(MarkerPut::withdrawal_of(
             req.bucket,
             req.key.clone(),
-            commit,
-            generation,
+            w.commit,
+            w.generation,
         ))?;
+        // S6.23 D2-2 (SEAM-05 E11, SEAM-18 T1): the withdrawal's `io.object.withdrawn` record, in this transaction,
+        // so the marker and its audit record commit together or not at all; a skipped (settled) commit has none
+        events.push(withdrawn_audit::draft(req, w)?);
     }
     Ok(())
 }

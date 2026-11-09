@@ -518,6 +518,11 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "io_object_withdrawn":
+        need(id16(m.get("commit_id", b"")), "details.commit_id")
+        need(id16(m.get("internal_generation", b"")), "details.internal_generation")
+        by = m.get("withdrawn_by", b"")
+        need(id16(by) and by != m.get("commit_id", b""), "details.withdrawn_by")
     elif name == "con_binding_requested":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
         need(id16(m.get("claim_id", b"")), "details.claim_id")
@@ -660,6 +665,9 @@ GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
 # 0.15
 K_PUBLISHED = 0x00020001
+K_WITHDRAWN = 0x00020002  # S6.23 D2-2: io.object.withdrawn
+DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
+DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
 COMMIT = bytes.fromhex("636d000000000000000000000000000a")
 GENERATION = bytes.fromhex("6765000000000000000000000000000b")
@@ -794,6 +802,16 @@ def goldens():
               details={"io_object_published": {"commit_id": COMMIT, "internal_generation": GENERATION,
                                                "public_version_id": "null", "version_seq": 1}})
     g["kind-io-object-published"] = ev
+    # S6.23 D2-2: io.object.withdrawn, a given-up one-sync PUT withdrawn by a committed DELETE of its key (same stream)
+    ev = base(61, K_WITHDRAWN)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3", "authn_method": "sigv4"}},
+              target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=DELETE_OBJECT, trace_id=REQ,
+              details={"io_object_withdrawn": {"commit_id": COMMIT, "internal_generation": GENERATION,
+                                               "withdrawn_by": DELETE_COMMIT}})
+    g["kind-io-object-withdrawn"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1347,6 +1365,10 @@ def refusals(g):
            lambda e: e["details"]["io_object_published"].update(public_version_id="v" * 28))
     mutate("refuse-published-no-details", "kind-io-object-published", "Missing(details)",
            lambda e: e.pop("details"))
+    mutate("refuse-withdrawn-by-itself", "kind-io-object-withdrawn", "Invalid(details.withdrawn_by)",
+           lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=COMMIT))
+    mutate("refuse-withdrawn-generation-short", "kind-io-object-withdrawn", "Invalid(details.internal_generation)",
+           lambda e: e["details"]["io_object_withdrawn"].update(internal_generation=bytes([1] * 15)))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

@@ -38,7 +38,7 @@ use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
-use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
+use nv_stx_object_io::pipeline::delete::{DeleteRequest, Withdrawal, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
@@ -57,9 +57,9 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{AdmissionRef, BoundGeneration, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
-    InternalGenerationId, ManifestKind, NamespaceId, NodeId, OutboxEventKind, SecurityDomainKind,
-    UploadId,
+    AllocationId, AuditEventKind, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind,
+    InstanceId, InternalGenerationId, ManifestKind, NamespaceId, NodeId, OutboxEventKind,
+    SecurityDomainKind, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -2825,6 +2825,23 @@ impl SessionExec {
         let withdraw = self.host.given_up.of(bucket, &key);
         #[cfg(not(feature = "bed-config-source"))]
         let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        // S6.23 D2-2: each withdrawal's `io.object.withdrawn` audit event and its outbox event, kernel-minted here
+        // (SEAM-02 INV-DM-24: an entropy failure refuses the DELETE, never a substitute ID)
+        let mut withdrawals = Vec::with_capacity(withdraw.len());
+        for &(commit, generation) in &withdraw {
+            let (Ok(audit_event_id), Ok(outbox_event_id)) = (
+                ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()),
+                ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()),
+            ) else {
+                return code(RpcStatus::Internal, err::ERR_INTERNAL);
+            };
+            withdrawals.push(Withdrawal {
+                commit,
+                generation,
+                audit_event_id,
+                outbox_event_id,
+            });
+        }
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -2833,7 +2850,7 @@ impl SessionExec {
             commit_id,
             handoff_event_id,
             now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
-            withdraw: &withdraw,
+            withdraw: &withdrawals,
         };
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);

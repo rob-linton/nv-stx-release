@@ -175,6 +175,19 @@ details_schema = "audit-event.v1.proto#IoObjectPublished"
 owner_seam     = "SEAM-05"
 arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11, INV-IO-48"
 
+# S6.23 D2-2: `io.object.withdrawn` is the T1 record of a one-sync withdrawal: an answered PUT whose publication was given
+# up gets its `Abandoned` marker in the transaction of a later committed DELETE of its key (S6.23 D2-1, Z′). One event
+# per withdrawn commit, written with the marker in that DELETE's own transaction and outbox partition, so the
+# withdrawal and its audit record commit together or not at all. Actor and action are the DELETE's.
+[[kind]]
+code           = 0x00020002
+name           = "io.object.withdrawn"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#IoObjectWithdrawn"
+owner_seam     = "SEAM-05"
+arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11"
+
 [[kind]]
 code           = 0x000F0001
 name           = "rpc.request.rejected"

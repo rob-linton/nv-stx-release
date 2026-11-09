@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 786433, 786434, 983041"
+        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -570,6 +570,9 @@ pub mod audit_details {
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
+        /// 0x00020002 `io.object.withdrawn` (SEAM-05; S6.23 D2-2).
+        #[prost(message, tag = "131074")]
+        IoObjectWithdrawn(super::IoObjectWithdrawn),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -987,6 +990,20 @@ pub struct IoObjectPublished {
     /// At least 1, SEAM-03 `VersionSeq`.
     #[prost(uint64, tag = "4")]
     pub version_seq: u64,
+}
+
+/// `IoObjectWithdrawn` (S6.23 D2-2): a given-up one-sync PUT withdrawn by a committed DELETE of its key. No object key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoObjectWithdrawn {
+    /// 16 bytes, the withdrawn PUT's `CommitId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// 16 bytes, the withdrawn PUT's `InternalGenerationId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub internal_generation: Vec<u8>,
+    /// 16 bytes, the DELETE's `CommitId`; required and never `commit_id`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub withdrawn_by: Vec<u8>,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

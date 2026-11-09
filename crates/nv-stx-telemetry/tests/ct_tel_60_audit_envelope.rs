@@ -511,6 +511,12 @@ impl Flat {
                     f.s(&format!("{p}public_version_id"), &x.public_version_id);
                     f.u(&format!("{p}version_seq"), x.version_seq);
                 }
+                Some(Details::IoObjectWithdrawn(x)) => {
+                    let p = f.m("details.io_object_withdrawn");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.b(&format!("{p}internal_generation"), &x.internal_generation);
+                    f.b(&format!("{p}withdrawn_by"), &x.withdrawn_by);
+                }
                 Some(Details::RpcRequestRejected(x)) => {
                     let p = f.m("details.rpc_request_rejected");
                     f.e(&format!("{p}reason"), x.reason);

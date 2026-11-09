@@ -301,6 +301,7 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -370,6 +371,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -900,6 +902,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.public_version_id",
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::IoObjectWithdrawn(w) => {
+            ensure(id16(&w.commit_id), "details.commit_id")?;
+            ensure(id16(&w.internal_generation), "details.internal_generation")?;
+            // the DELETE that withdrew it: another commit, never the withdrawn PUT's own
+            ensure(
+                id16(&w.withdrawn_by) && w.withdrawn_by != w.commit_id,
+                "details.withdrawn_by",
+            )
         }
         Details::RpcRequestRejected(r) => {
             ensure(

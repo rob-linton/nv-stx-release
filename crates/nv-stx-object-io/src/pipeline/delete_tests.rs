@@ -56,7 +56,7 @@ fn delete_withdrawing(
     md: &Mem,
     ctx: &RequestContext,
     g: u8,
-    withdraw: &[(CommitId, InternalGenerationId)],
+    withdraw: &[Withdrawal],
 ) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
@@ -92,8 +92,123 @@ fn marker_row(md: &Mem, ctx: &RequestContext, c: CommitId) -> Option<Publication
     })
 }
 
-fn given_up(c: u8, g: u8) -> (CommitId, InternalGenerationId) {
-    (CommitId::from_bytes([c; 16]).unwrap(), generation(g))
+fn given_up(c: u8, g: u8) -> Withdrawal {
+    Withdrawal {
+        commit: CommitId::from_bytes([c; 16]).unwrap(),
+        generation: generation(g),
+        audit_event_id: AuditEventId::from_bytes([c ^ 0x5A; 16]).unwrap(),
+        outbox_event_id: OutboxEventId::from_bytes([c ^ 0xA5; 16]).unwrap(),
+    }
+}
+
+/// The DELETE's commit (as `delete_withdrawing` sets it).
+const DELETE_COMMIT: [u8; 16] = [0xD0; 16];
+
+/// S6.23 D2-2: every committed `io.object.withdrawn` audit event in the key's outbox partition, as `(outbox key, outbox
+/// row, audit event)`, read back through SEAM-03's outbox key range and codec and SEAM-18's audit codec (independent
+/// of the producer's builder).
+fn withdrawn_events(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Vec<(
+    nv_stx_metadata::authority::OutboxEventKey,
+    nv_stx_metadata::records::outbox::OutboxEvent,
+    nv_stx_telemetry::audit::proto::AuditEvent,
+)> {
+    use nv_stx_metadata::authority::{OutboxEventKey, outbox_after_range};
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let p = gc_handoff::partition(bucket_ctx().bucket, &key);
+    let r = outbox_after_range(&scope, p, 0).unwrap();
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for (k, (b, _)) in s.rows.range(r.start..r.end) {
+        let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+        if ev.r#type != "nvstx.audit.required.v1" {
+            continue;
+        }
+        let a = nv_stx_telemetry::audit::decode(&ev.data)
+            .unwrap()
+            .event()
+            .clone();
+        if a.kind_code == nv_stx_telemetry::audit::kinds::IO_OBJECT_WITHDRAWN {
+            out.push((OutboxEventKey::decode_under(&scope, k).unwrap(), ev, a));
+        }
+    }
+    out
+}
+
+/// S6.23 D2-2: asserts `got` is the `io.object.withdrawn` record of `w`, withdrawn by the DELETE, in the key's T1
+/// namespace stream.
+fn assert_withdrawn_record(
+    got: &(
+        nv_stx_metadata::authority::OutboxEventKey,
+        nv_stx_metadata::records::outbox::OutboxEvent,
+        nv_stx_telemetry::audit::proto::AuditEvent,
+    ),
+    w: &Withdrawal,
+) {
+    use nv_stx_telemetry::audit::proto::{StreamKind, audit_details::Details};
+    let (k, ev, a) = got;
+    assert_eq!(k.event, w.outbox_event_id);
+    assert_eq!(ev.commit_id, DELETE_COMMIT.to_vec(), "the DELETE's commit");
+    assert_eq!(a.event_id, w.audit_event_id.as_bytes().to_vec());
+    let stream = a.stream.as_ref().unwrap();
+    assert_eq!(stream.stream_kind, StreamKind::T1 as i32);
+    assert_eq!(stream.partition, k.partition.to_be_bytes().to_vec());
+    match a.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::IoObjectWithdrawn(d)) => {
+            assert_eq!(d.commit_id, w.commit.as_bytes().to_vec());
+            assert_eq!(d.internal_generation, w.generation.as_bytes().to_vec());
+            assert_eq!(d.withdrawn_by, DELETE_COMMIT.to_vec());
+        }
+        other => panic!("not io.object.withdrawn details: {other:?}"),
+    }
+}
+
+/// S6.23 D2-2. ALLOW: each withdrawal of a committed DELETE commits with its own `io.object.withdrawn` audit record
+/// (SEAM-05 E11, SEAM-18 T1), in the DELETE's one transaction, beside the DELETE's `gc.handoff`: the three outbox
+/// events take three consecutive orders of the key's partition.
+#[test]
+fn d2_2_allow_each_withdrawal_commits_its_audit_record() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
+    let got = withdrawn_events(&md, &ctx);
+    assert_eq!(got.len(), 2, "one record per withdrawal");
+    for wi in &w {
+        let g = got
+            .iter()
+            .find(|g| g.0.event == wi.outbox_event_id)
+            .expect("its record");
+        assert_withdrawn_record(g, wi);
+    }
+    // the PUT's io.object.published is order 1; the DELETE's gc.handoff and two records follow it, one order each
+    let mut orders: Vec<u64> = got.iter().map(|g| g.0.commit_order).collect();
+    orders.sort_unstable();
+    assert_eq!(orders, vec![3, 4]);
+}
+
+/// S6.23 D2-2. DENY: a DELETE that does not commit writes no `io.object.withdrawn` record (nothing was withdrawn); a
+/// DELETE that withdraws nothing writes none either.
+#[test]
+fn d2_2_deny_no_record_without_a_committed_withdrawal() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B)];
+    assert_eq!(
+        delete_withdrawing(&md, &ctx, GEN_B, &w).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert!(withdrawn_events(&md, &ctx).is_empty(), "refused DELETE");
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert!(withdrawn_events(&md, &ctx).is_empty(), "nothing withdrawn");
 }
 
 /// S6.23 slice D2-1 (Z′). ALLOW: a DELETE that commits withdraws each given-up PUT of its key in its own transaction:
@@ -113,11 +228,11 @@ fn d2_allow_a_committed_delete_withdraws_the_keys_given_up_puts() {
         commits_before + 1,
         "one transaction"
     );
-    for (c, g) in w {
-        let m = marker_row(&md, &ctx, c).expect("withdrawn");
+    for wi in w {
+        let m = marker_row(&md, &ctx, wi.commit).expect("withdrawn");
         assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
-        assert_eq!(m.generation, g.as_bytes().to_vec());
-        assert_eq!(m.commit_id, c.as_bytes().to_vec());
+        assert_eq!(m.generation, wi.generation.as_bytes().to_vec());
+        assert_eq!(m.commit_id, wi.commit.as_bytes().to_vec());
     }
 }
 
@@ -134,18 +249,18 @@ fn d2_deny_a_refused_delete_withdraws_nothing() {
         delete_withdrawing(&md, &ctx, GEN_B, &w).unwrap_err().code(),
         io::IO_PUBLISH_CONFLICT
     );
-    assert!(marker_row(&md, &ctx, w[0].0).is_none());
+    assert!(marker_row(&md, &ctx, w[0].commit).is_none());
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
 }
 
 /// The marker row of given-up commit `w` (its withdrawal), as an earlier DELETE left it: (key, body).
-fn settled_row(ctx: &RequestContext, w: (CommitId, InternalGenerationId)) -> (Vec<u8>, Vec<u8>) {
+fn settled_row(ctx: &RequestContext, w: Withdrawal) -> (Vec<u8>, Vec<u8>) {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let m = MarkerPut::withdrawal_of(
         bucket_ctx().bucket,
         ObjectKey::from_wire_bytes(KEY).unwrap(),
-        w.0,
-        w.1,
+        w.commit,
+        w.generation,
     );
     let mut body = Vec::new();
     m.body().encode_body(&mut body).unwrap();
@@ -173,9 +288,13 @@ fn d2_an_already_settled_given_up_put_is_skipped_and_the_delete_commits() {
         Some(&(body, 1)),
         "never rewritten"
     );
-    let m = marker_row(&md, &ctx, w[1].0).expect("the other one withdrawn");
+    let m = marker_row(&md, &ctx, w[1].commit).expect("the other one withdrawn");
     assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    // S6.23 D2-2 DENY: the skipped (settled) commit gets no record; the one withdrawn here gets exactly one
+    let got = withdrawn_events(&md, &ctx);
+    assert_eq!(got.len(), 1);
+    assert_withdrawn_record(&got[0], &w[1]);
 }
 
 /// S6.23 slice D2-1. DENY (SEAM-03 INV-MD-60): a marker that appears between the DELETE's read and its commit fails
