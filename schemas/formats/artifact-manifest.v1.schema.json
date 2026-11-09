@@ -27,7 +27,7 @@
     },
     "execution_class": {"enum": ["core", "data-service", "kms-service", "management-service", "product-service-provider",
                                  "data-path-provider", "processing-worker", "auth-provider", "integration-adapter",
-                                 "third-party-runtime", "debug-tool", "profile"]},
+                                 "third-party-runtime", "profile"]},
     "target": {
       "type": "object", "additionalProperties": false,
       "required": ["triple", "cpu_features", "glibc_max", "kernel_min", "os", "bsp", "cards"],
@@ -126,9 +126,9 @@
       "required": ["source_revision", "source_tree_sha256", "lockfile_sha256", "records"],
       "description": "Projection of the SEAM-01 §3.16 build records. Every entrypoint built from first-party Rust has exactly one record; each record file is listed in `files` and must agree with this projection and with the entrypoint's bytes (SEAM-19 §3.15 build-record binding, INV-DEP-51).",
       "properties": {
-        "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "git commit of the source tree; for artifact_kind debug-tool with records = [] (SEAM-19 0.11 §3.14), an nv-stx commit on main holding the build recipe"},
-        "source_tree_sha256": {"$ref": "#/$defs/sha256", "description": "SEAM-01 source.tree_sha256; for artifact_kind debug-tool with records = [], the SHA-256 of the pinned upstream source archive the builder checked"},
-        "lockfile_sha256": {"$ref": "#/$defs/sha256", "description": "SHA-256 of Cargo.lock; for artifact_kind debug-tool with records = [], the SHA-256 of the build recipe's bytes at source_revision"},
+        "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "git commit of the source tree"},
+        "source_tree_sha256": {"$ref": "#/$defs/sha256", "description": "SEAM-01 source.tree_sha256"},
+        "lockfile_sha256": {"$ref": "#/$defs/sha256", "description": "SHA-256 of Cargo.lock"},
         "toolchain_rustc": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "full `rustc -vV` output; required when `records` is non-empty"},
         "records": {
           "type": "array", "maxItems": 64,
@@ -179,7 +179,7 @@
   },
   "$defs": {
     "artifact_kind": {"enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin",
-                               "native-dependency", "third-party-runtime", "debug-tool", "profile"]},
+                               "native-dependency", "third-party-runtime", "profile"]},
     "name": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
     "path": {"type": "string", "maxLength": 255,
              "pattern": "^(?:[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.\\.[A-Za-z0-9._+-]+)(?:/(?:[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.[A-Za-z0-9_+-][A-Za-z0-9._+-]*|\\.\\.[A-Za-z0-9._+-]+))*$",

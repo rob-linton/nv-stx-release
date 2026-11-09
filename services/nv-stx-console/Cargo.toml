@@ -45,6 +45,9 @@ tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 aws-lc-rs = { workspace = true }
 serde_json = { workspace = true }
+# WP-D3-29 task 2 (R3): the package sources' credential-file check, openat with O_NOFOLLOW/O_PATH, fstat and geteuid
+# (rustix `fs` and `process`; [library], already in the graph through nv-stx-journal and nv-stx-net; no new crate)
+rustix = { workspace = true, features = ["fs", "process"] }
 # WP-D0-10 slice 2: the enrollment records' and wire bodies' derives
 serde = { workspace = true }
 tracing = { workspace = true }

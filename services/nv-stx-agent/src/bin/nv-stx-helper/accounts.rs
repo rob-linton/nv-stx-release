@@ -154,6 +154,32 @@ fn one<'a, T>(
     Ok(first)
 }
 
+/// A provider service account (S1.18 slice 2a, nv-stx-59's ruling (a)): `user` must be in `/etc/passwd` and `group` in
+/// `/etc/group`, each exactly once, and neither the user's uid, the user's primary gid nor the group's gid may be 0.
+/// Returns `(uid, gid)`.
+pub(crate) fn service_account(
+    passwd: &[PasswdEntry],
+    group: &[GroupEntry],
+    user: &'static str,
+    group_name: &'static str,
+) -> Result<(u32, u32), AccountError> {
+    let u = one(passwd, user, |e| e.name.as_str(), "service_user_missing")?;
+    let g = one(
+        group,
+        group_name,
+        |e| e.name.as_str(),
+        "service_group_missing",
+    )?;
+    if u.uid == 0 {
+        return Err(AccountError::new("service_user_uid_zero", user).uid(0));
+    }
+    // the user's primary gid too: systemd's initgroups() would add it as a supplementary group
+    if g.gid == 0 || u.gid == 0 {
+        return Err(AccountError::new("service_group_gid_zero", group_name).gid(0));
+    }
+    Ok((u.uid, g.gid))
+}
+
 /// The SEAM-19 §3.6 account checks, on the parsed files. Returns the agent's uid and gid.
 pub(crate) fn check(
     passwd: &[PasswdEntry],
@@ -249,8 +275,8 @@ pub(crate) fn cross_check_passwd(files: &[PasswdEntry], stdout: &[u8]) -> Result
     Ok(())
 }
 
-/// `getent group nvstx-agent nvstx-admin nvstx-recovery nvstx-mdadmin` must give exactly the files' four entries
-/// (gid and member set).
+/// `getent group nvstx-agent nvstx-admin nvstx-recovery nvstx-mdadmin nvstx-svcadmit` must give exactly the files'
+/// five entries (gid and member set).
 pub(crate) fn cross_check_group(files: &[GroupEntry], stdout: &[u8]) -> Result<(), AccountError> {
     let text = std::str::from_utf8(stdout).map_err(|_| mismatch(AGENT_ACCOUNT))?;
     let nss = parse_group(text).map_err(|_| mismatch(AGENT_ACCOUNT))?;

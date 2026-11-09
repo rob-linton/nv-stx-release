@@ -114,9 +114,11 @@ fn manifest_bytes(payload: &[u8]) -> Vec<u8> {
 /// A verified core artifact whose entrypoints are `BINS` and whose payload is `payload`.
 fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
     let manifest: ArtifactManifest = serde_json::from_value(manifest_json(payload, kind)).unwrap();
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     Verified {
-        artifact_digest: artifact_digest(&serde_json::to_vec(&manifest).unwrap()),
+        artifact_digest: artifact_digest(&manifest_bytes),
         manifest,
+        manifest_bytes,
         mode,
         signature_status: SignatureStatus::Verified,
         provenance_status: ProvenanceStatus::Verified,
@@ -436,8 +438,10 @@ fn pinned_manifest_checks_like_the_verified_one() {
 }
 
 /// SEAM-19 §3.16 and INV-DEP-49 (XO ruling on #1318 M1): in /usr/lib/systemd/system/ only the producer's unit types.
+/// The producer ships `nv-stx-provider@.socket` since #1383 (§3.9 core-list text owed), so `.socket` is one of them; a timer, a
+/// mount, a drop-in directory and a unit with an empty stem stay refused.
 #[test]
-fn only_service_path_and_slice_units_are_installed() {
+fn only_the_producers_unit_types_are_installed() {
     let base: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
     let unit = |name: &str| Entry::File {
         path: format!("/usr/lib/systemd/system/{name}"),
@@ -449,6 +453,7 @@ fn only_service_path_and_slice_units_are_installed() {
         "nv-stx-helper.path",
         "nvstx-core.slice",
         "nv-stx-provider@.service",
+        "nv-stx-provider@.socket",
     ] {
         let ok = core_deb(&base, vec![unit(name)]);
         let v = verified(&ok, "core", AdmissionMode::Production);
@@ -456,10 +461,11 @@ fn only_service_path_and_slice_units_are_installed() {
     }
     for name in [
         "nv-stx-x.timer",
-        "nv-stx-x.socket",
         "nv-stx-x.mount",
         "x.service.d",
+        "x.socket.d",
         ".service",
+        ".socket",
         "nv-stx-x",
     ] {
         let (code, detail) = code_and_detail(core_deb(&base, vec![unit(name)]));

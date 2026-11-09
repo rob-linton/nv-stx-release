@@ -19,7 +19,7 @@
 //   `page_size` is 1..=1000; `cursor` is empty (first page) or 1..=4,096 bytes of a kind-6 sealed token.
 // - An answer is exactly one of `page` (present, `refused` 0) and `refused` (a registered SEAM-20 code, `page` unset).
 //   A page holds at most 1,000 hits; a hit `key` is 1..=1,024 bytes and `etag` 0..=64 bytes; `next` is empty (last
-//   page) or 1..=4,096 bytes.
+//   page) or 1..=4,096 bytes. A `watermark` has `snapshot_ts` >= 1 and 1..=256 `frontier` entries.
 // - Unknown fields are ignored (proto3) and never echoed.
 //
 // The Rust mirror is `nv-stx-metadata::broker::pb`, hand-written from this file and held to it by the golden fixtures
@@ -42,6 +42,10 @@ message SearchKeyPrefix {
   bytes key_prefix = 2;
   uint32 page_size = 3;
   bytes cursor = 4;
+  // S4.2 (d): empty = no filter; otherwise 1..=1,024 bytes of UTF-8, the exact content type, answered through the
+  // bucket's built-in content_type index only when it is Ready (Building, Failed or absent: MD_INDEX_NOT_READY,
+  // INV-MD-28). The cursor binds it.
+  bytes content_type = 5;
 }
 
 message BrokerAnswer {
@@ -52,6 +56,15 @@ message BrokerAnswer {
 message SearchPage {
   repeated SearchHit hits = 1;
   bytes next = 2;
+  // Present exactly when the search went through an index (a content_type filter): what the hits reflect.
+  IndexWatermark watermark = 3;
+}
+
+// SEAM-03 §3.11 IndexWatermark: every outbox event of the namespace at or below `frontier` (the last commit_order per
+// partition) is reflected, as of TiKV timestamp `snapshot_ts` (>= 1); `frontier` holds 1..=256 entries.
+message IndexWatermark {
+  uint64 snapshot_ts = 1;
+  repeated uint64 frontier = 2;
 }
 
 message SearchHit {
