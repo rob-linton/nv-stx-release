@@ -2002,6 +2002,7 @@ dependencies = [
  "nv-stx-admission",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
