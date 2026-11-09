@@ -469,6 +469,11 @@ impl Flat {
                         x.expected_fencing_counter,
                     );
                 }
+                Some(Details::ConSourceChanged(x)) => {
+                    let p = f.m("details.con_source_changed");
+                    f.b(&format!("{p}source_id"), &x.source_id);
+                    f.u(&format!("{p}change"), u64::from(x.change));
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

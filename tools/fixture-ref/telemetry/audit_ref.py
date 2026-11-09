@@ -573,6 +573,9 @@ def validate_member(name, m):
         r = m.get("reason", "").encode()
         need(1 <= len(r) <= 1024 and all(0x20 <= c <= 0x7e for c in r), "details.reason")
         need(m.get("expected_fencing_counter", 0) >= 1, "details.expected_fencing_counter")
+    elif name == "con_source_changed":
+        need(id16(m.get("source_id", b"")), "details.source_id")
+        need(m.get("change", 0) in (1, 2, 3), "details.change")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -729,6 +732,11 @@ K_LK_ACQUIRED, K_LK_RELEASED, K_LK_ORPHANED = 0x00030001, 0x00030002, 0x00030003
 K_LK_RECONCILED, K_LK_BROKEN, K_LK_ACQUIRE_DENIED = 0x00030004, 0x00030005, 0x00030006
 LOCK_ACQUIRE, LOCK_RELEASE, LOCK_RECONCILE, LOCK_BREAK = 58, 60, 61, 62
 DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
+# WP-D3-29 task 2 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026): con.source.changed, action 34, the source as the
+# target and in the details with the change as a closed code (1 created, 2 updated, 3 deleted); never the URL, the hosts
+# or the credential reference
+K_SOURCE_CHANGED, PACKAGE_SOURCES_CHANGE = 0x000B0013, 34
+PACKAGE_SOURCE = bytes.fromhex("706f0000000000000000000000000016")
 SYSTEM_SCOPE = {"kind": 1}
 CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
 C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
@@ -1119,6 +1127,13 @@ def goldens():
                       "resource_id": DEVICE_GROUP},
               details={"con_device_group_changed": {"change": 2}})
     g["kind-con-device-group-changed"] = ev
+    # ... and on its package sources (action 34): an update, the source as the target and in the details
+    ev = base(61, K_SOURCE_CHANGED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=PACKAGE_SOURCES_CHANGE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "package_source", "resource_id": PACKAGE_SOURCE},
+              details={"con_source_changed": {"source_id": PACKAGE_SOURCE, "change": 2}})
+    g["kind-con-source-changed"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1261,6 +1276,12 @@ def refusals(g):
                lambda e, reason=reason: e["details"]["lk_writer_lock_broken"].update(reason=reason))
     mutate("refuse-lk-broken-counter-zero", "kind-lk-writer-lock-broken", "Invalid(details.expected_fencing_counter)",
            lambda e: e["details"]["lk_writer_lock_broken"].update(expected_fencing_counter=0))
+    for n, change in (("zero", 0), ("four", 4)):
+        mutate(f"refuse-source-change-{n}", "kind-con-source-changed", "Invalid(details.change)",
+               lambda e, change=change: e["details"]["con_source_changed"].update(change=change))
+    for n, sid in (("absent", b""), ("zero", bytes(16)), ("short", PACKAGE_SOURCE[:15])):
+        mutate(f"refuse-source-id-{n}", "kind-con-source-changed", "Invalid(details.source_id)",
+               lambda e, sid=sid: e["details"]["con_source_changed"].update(source_id=sid))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
