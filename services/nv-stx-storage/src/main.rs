@@ -40,7 +40,10 @@ mod windows;
 // extension host's worker pool later
 #[cfg_attr(
     not(feature = "dev-worker"),
-    allow(dead_code, reason = "wired by [dev_worker] slot_uid in dev-worker builds")
+    allow(
+        dead_code,
+        reason = "wired by [dev_worker] slot_uid in dev-worker builds"
+    )
 )]
 mod workers;
 
