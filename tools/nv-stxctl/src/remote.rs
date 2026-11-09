@@ -14,6 +14,8 @@
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
+//! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
+//!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
 //!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
 //! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
@@ -61,6 +63,7 @@ use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::audit::{
     AUDIT_PATH, AuditItemView, AuditListView, PARAM_CURSOR, PARAM_PAGE_SIZE,
 };
+use nv_stx_mgmt_api::auth::{ME_PATH, MeView};
 use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView, VerificationPolicyView};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{
@@ -95,6 +98,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
+     me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
@@ -150,6 +154,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
     ("config show", "system.config.get"),
+    ("me show", "me.get"),
     ("search", "search.query"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
@@ -238,6 +243,9 @@ pub(crate) enum Command {
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
+    /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
+    /// RESTRICTED, SESSION and EXPIRES.
+    MeShow,
     /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]`
     /// (S4.2 c): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
     /// goes to stderr.
@@ -516,6 +524,44 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `me show` table (S0.7 WP-M0-07 task 7; SEAM-17 §3.10.2): the caller's own row of the role matrix, as key/value
+/// rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` when the principal holds no node role), RESTRICTED
+/// (`host_maintenance` for the claim's restricted session, else `-`), SESSION and EXPIRES (the access token's expiry). `None` when the body is not a `MeView`, and the raw body is printed instead.
+pub(crate) fn me_table(body: &[u8]) -> Option<String> {
+    let v: MeView = serde_json::from_slice(body).ok()?;
+    let rows = [
+        ("PRINCIPAL", v.principal_id),
+        ("LOGIN", v.login),
+        ("AUDIENCE", v.audience),
+        (
+            "ROLES",
+            if v.roles.is_empty() {
+                "-".to_owned()
+            } else {
+                v.roles.join(",")
+            },
+        ),
+        // the claim's session acts only on the restricted set, whatever its roles (S4-14 of SEAM-14 §3.19)
+        (
+            "RESTRICTED",
+            if v.session.restricted_host_maintenance {
+                "host_maintenance".to_owned()
+            } else {
+                "-".to_owned()
+            },
+        ),
+        ("SESSION", v.session.session_id),
+        ("EXPIRES", v.session.access_expires_at.as_str().to_owned()),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none`: v1 has no applied
 /// document), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
 /// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
@@ -602,6 +648,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         }
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
+        Command::MeShow => Some(ME_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::NodeShow(None)
@@ -875,6 +922,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
+        (["me", "show"], None) => Command::MeShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
         (["plugins", "upload", file], resume) => Command::Upload {
@@ -893,7 +941,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -1329,6 +1377,7 @@ pub(crate) fn run_with(
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::ConfigShow => config_table(&body),
+                    Command::MeShow => me_table(&body),
                     Command::Search(_) => search_table(&body),
                     _ => None,
                 })
