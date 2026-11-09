@@ -167,38 +167,54 @@ mod tests {
         claim_dir(&base).unwrap()
     }
 
-    /// The two halves on a narrow band: concurrent claims are distinct and exhaust it, a held claim is never handed out
-    /// again (DENY), a listener's port is skipped (DENY), and a dropped claim is claimable again (PRESERVE).
+    /// The two halves, robust to other processes on a shared host using ports in the band: concurrent claims never
+    /// share a port and never take a port this test's listener holds; a held claim is refused (DENY) and claimable again
+    /// once dropped (PRESERVE); a port something listens on is refused (DENY).
     #[test]
     fn claims_are_distinct_held_and_skip_a_listener() {
         let dir = scratch("band");
         // a band well below Linux's default ephemeral range (32768-60999), outside every real claimant's band
         let band = (19_900, 19_907);
         let eph = (32_768, 60_999);
-        // a listener nothing claimed holds the band's last port
+        // a listener nothing claimed holds the band's last port, when it is free
         let occupant = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, band.1));
-        let free = if occupant.is_ok() { 7 } else { 8 };
+        // more claimants than ports: whatever each gets, no two get the same one
         let claims: Vec<PortClaim> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..free)
+            let hs: Vec<_> = (0..9)
                 .map(|_| s.spawn(|| claim_in(band, eph, &dir)))
                 .collect();
-            hs.into_iter().map(|h| h.join().unwrap().unwrap()).collect()
+            hs.into_iter()
+                .filter_map(|h| h.join().unwrap().ok())
+                .collect()
         });
         let mut ports: Vec<u16> = claims.iter().map(PortClaim::port).collect();
+        let n = ports.len();
         ports.sort_unstable();
         ports.dedup();
-        assert_eq!(ports.len(), free, "{ports:?}");
+        assert_eq!(ports.len(), n, "two claims share a port: {ports:?}");
+        assert!(n < 9, "nine claims on an eight-port band");
         if occupant.is_ok() {
             assert!(!ports.contains(&band.1), "the listener's port was claimed");
         }
-        // every port is held or occupied: the next claim is refused, never a fallback
-        assert!(claim_in(band, eph, &dir).is_err());
-        let first = claims[0].port();
         drop(claims);
-        let again: Vec<u16> = (0..free)
-            .map(|_| claim_in(band, eph, &dir).unwrap().keep())
-            .collect();
-        assert!(again.contains(&first));
+        drop(occupant);
+        // one port, held: refused while held, claimable once dropped
+        let held = claim_in((19_910, 19_999), eph, &dir).unwrap();
+        let p = held.port();
+        assert!(
+            claim_in((p, p), eph, &dir).is_err(),
+            "a held port was claimed again"
+        );
+        drop(held);
+        assert_eq!(claim_in((p, p), eph, &dir).unwrap().port(), p);
+        // one port, listened on (by this test, outside any claim): refused
+        let q = claim_in((19_910, 19_999), eph, &dir).unwrap().port();
+        if let Ok(_l) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, q)) {
+            assert!(
+                claim_in((q, q), eph, &dir).is_err(),
+                "a listened port was claimed"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
