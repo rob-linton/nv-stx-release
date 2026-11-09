@@ -47,6 +47,7 @@ L0 = [["nv-stx-types", "nv-stx-errors"],
 L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
       ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
+      ["nv-stx-kms-proto", "nv-stx-telemetry"],   # NeverEmit on the share-carrying KmsAdmin types (SEAM-18 INV-TEL-07; SEAM-01 §3.3 L1 row)
       ["nv-stx-mgmt-api", "nv-stx-config"],       # NodeMode, readiness projections (SEAM-17 §3.18.3)
       ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
       ["nv-stx-mgmt-api", "nv-stx-dcbor"],        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
@@ -178,7 +179,9 @@ allowed-literals = [
                    "nv-stx-journal"]                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
 "nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal",                    # 0.48: the core updater's step-journal writer (INV-WS-61)
-                   "nv-stx-net"]                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
+                   "nv-stx-net",                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
+                   "nv-stx-dcbor",                      # core-update (#1323): nv-stx-config's updater step-record codec
+                   "nv-stx-mgmt-api"]                   # core-update (#1323): nv-stx-package's pcfg, pure code (no `client`)
                   # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
 "nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",

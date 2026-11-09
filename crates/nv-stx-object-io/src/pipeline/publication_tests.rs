@@ -357,13 +357,14 @@ impl GuardedTxn for MemTxn {
                 self.store.lock().unwrap().separate_fence_reads += 1;
                 self.fence_check(expected)
             }
-            // as CP-019: a present writer-lock record refuses (no lock can be honoured yet)
+            // as CP-019: a present writer-lock record is decoded and answered by its state (released admits)
             Guard::NoWriterLock { bucket, key } => {
-                let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
-                if self.store.lock().unwrap().rows.contains_key(&k) {
-                    Err(refuse(err::ERR_FEATURE_DISABLED))
-                } else {
-                    Ok(())
+                let lock = self.read::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                    &WriterLockKey { bucket, key },
+                )?;
+                match lock.and_then(|l| l.record.publish_refusal()) {
+                    Some(code) => Err(refuse(code)),
+                    None => Ok(()),
                 }
             }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
@@ -744,6 +745,7 @@ impl Case {
     }
     pub(crate) fn req<'a>(&'a self, ctx: &'a RequestContext) -> PublishRequest<'a> {
         PublishRequest {
+            tso_ordered: false,
             ctx,
             put: &self.put,
             verdict: &self.verdict,
@@ -1009,31 +1011,65 @@ fn a_put_is_refused_by_an_absent_stale_or_inactive_fence() {
     }
 }
 
-/// DENY: a writer-lock record for the key refuses the PUT (`ERR_FEATURE_DISABLED`), never read as "no lock"; the
-/// same lock on another key does not.
+/// S4.6 writer locks (SEAM-06 §3.9 rows 9-13; nv-stx5's DENY/PRESERVE pair plus Orphaned). DENY: an active lock on
+/// the key refuses the PUT with `LK_LOCK_HELD`, an orphaned one with `LK_LOCK_ORPHANED`, a recovery-blocked one with
+/// `LK_LOCK_RECOVERY_BLOCKED`, one of an unknown state with `LK_UNSUPPORTED_RECORD`, each with nothing committed.
+/// PRESERVE: a released lock on the key, and an active lock on another key, let the PUT through. Interim until slice
+/// 3: the lock's own owner is refused too (no token rides a PUT yet).
 #[test]
-fn a_writer_lock_record_refuses_the_put_of_its_key_only() {
+fn a_writer_lock_refuses_the_put_of_its_key_by_state_and_a_released_one_admits_it() {
+    use nv_stx_metadata::records::writer_lock::WriterLock;
     let ctx = context();
     let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
-    let lock_on = |md: &Mem, key: ObjectKey| {
+    let lock_on = |md: &Mem, key: ObjectKey, state: u32| {
         let k = WriterLockKey {
             bucket: head_key().bucket,
             key,
         }
         .encode(&scope)
         .unwrap();
-        md.0.lock().unwrap().rows.insert(k, (vec![1], 1));
+        let lock = WriterLock {
+            format_version: 1,
+            kind: 1,
+            state,
+            owner_principal: vec![8; 16],
+            owner_session: vec![9; 16],
+            fencing_counter: 1,
+            acquired_epoch: 1,
+            lock_policy_generation: 1,
+            token_key_generation: 1,
+            ..WriterLock::default()
+        };
+        let mut body = Vec::new();
+        lock.encode_body(&mut body).unwrap();
+        md.0.lock().unwrap().rows.insert(k, (body, 1));
     };
-    let md = Mem::default();
-    seed_fence(&md, &ctx, &NamespaceFence::active(1));
-    lock_on(&md, ObjectKey::from_wire_bytes(b"another-key").unwrap());
+    let fresh = || {
+        let md = Mem::default();
+        seed_fence(&md, &ctx, &NamespaceFence::active(1));
+        md
+    };
+    // PRESERVE: an active lock on another key
+    let md = fresh();
+    lock_on(&md, ObjectKey::from_wire_bytes(b"another-key").unwrap(), 1);
     run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
-    let md = Mem::default();
-    seed_fence(&md, &ctx, &NamespaceFence::active(1));
-    lock_on(&md, head_key().key);
-    let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
-    assert_eq!(e.code(), err::ERR_FEATURE_DISABLED);
-    assert_eq!(counts(&md).1, 0);
+    // PRESERVE: a released lock (the tombstone) on this key
+    let md = fresh();
+    lock_on(&md, head_key().key, 4);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    // DENY: each holding state, by its own code
+    for (state, code) in [
+        (1, nv_stx_errors::lk::LK_LOCK_HELD),
+        (2, nv_stx_errors::lk::LK_LOCK_ORPHANED),
+        (3, nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED),
+        (9, nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+    ] {
+        let md = fresh();
+        lock_on(&md, head_key().key, state);
+        let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+        assert_eq!(e.code(), code, "state {state}");
+        assert_eq!(counts(&md).1, 0, "state {state}: nothing committed");
+    }
 }
 
 // ---------------------------------------------------------------- PRESERVE
@@ -1504,6 +1540,56 @@ fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
     )
     .unwrap();
     assert_eq!(out.version_seq, 2);
+}
+
+/// S6.22 slice A2 (XO required test 1, the publication half; storage's
+/// `a2_a_put_over_a_pre_tso_head_takes_two_sync_once_then_one_sync` is the route half). A head written before A2
+/// (`tso_ordered` false, as every request not stamped from a raw TSO writes it) is stamped 2 s ahead of PD. The
+/// two-sync PUT that follows is stamped by PD behind it and publishes unconditionally (no head-age guard): it becomes
+/// current, TSO-ordered, and the head names its version. The next PUT, one-sync under the head-age guard at a later
+/// TSO, also becomes current.
+#[cfg(feature = "object-meta")]
+#[test]
+fn a2_a_two_sync_publication_replaces_a_pre_tso_head_stamped_ahead_of_pd() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    let head = |md: &Mem| read::<ObjectHead>(md, &ctx, &head_key()).unwrap().record;
+    let pre = Case::new(0x11, 0x61, &[10]);
+    let mut r = pre.req(&ctx);
+    r.committed_at_ns = T + 2_000_000_000;
+    block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    let h = head(&md);
+    assert!(
+        !h.summary.as_ref().unwrap().tso_ordered,
+        "a request not stamped from a raw TSO writes a pre-TSO head"
+    );
+    let two_sync = Case::new(0x12, 0x62, &[10]);
+    let mut r = two_sync.req(&ctx);
+    r.tso_ordered = true;
+    assert!(matches!(two_sync.put.conditional, PutCondition::None));
+    let out = block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 2);
+    let h = head(&md);
+    assert_eq!(
+        h.current,
+        two_sync.put.generation.as_bytes().to_vec(),
+        "current"
+    );
+    let s = h.summary.unwrap();
+    assert!(s.tso_ordered);
+    assert_eq!(s.last_modified_ns, T, "behind the replaced head's stamp");
+    let one_sync = Case::new(0x13, 0x63, &[10]).with(PutCondition::HeadOlderThan(T + 1));
+    let mut r = one_sync.req(&ctx);
+    r.committed_at_ns = T + 1;
+    r.tso_ordered = true;
+    let out = block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 3);
+    assert_eq!(
+        head(&md).current,
+        one_sync.put.generation.as_bytes().to_vec(),
+        "the one-sync PUT is current too"
+    );
 }
 
 /// P6 PRESERVE (unit half of CT-IO-55): an `If-None-Match: *` PUT whose first commit conflicts on a non-head guard key

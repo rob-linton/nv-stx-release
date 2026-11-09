@@ -850,6 +850,33 @@ pub(crate) fn fence_admits(
     Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
 }
 
+/// SEAM-06 §3.9 rows 9-13 for a decoded WriterLock `0x12` record under [`Guard::NoWriterLock`] (S4.6; nv-stx5's
+/// conditions of 9 November 2026): `released` admits (the tombstone keeps only the counter); `active` is
+/// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`; a `format_version`,
+/// `kind` or `state` this release does not know is `LK_UNSUPPORTED_RECORD` and treated as held (INV-LK-47). Until slice
+/// 3 carries the lock token on a PUT, the lock's own owner is refused like anyone else.
+pub(crate) fn writer_lock_admits(
+    lock: &nv_stx_metadata::records::writer_lock::WriterLock,
+) -> Result<(), MdError> {
+    let Some(code) = lock.publish_refusal() else {
+        return Ok(());
+    };
+    if code == lk::LK_UNSUPPORTED_RECORD {
+        tracing::error!(
+            format_version = lock.format_version,
+            kind = lock.kind,
+            state = lock.state,
+            "cp-019: a writer-lock record of an unknown format guards this key; treated as held"
+        );
+    }
+    // SEAM-06 INV-LK-04: the lock record is read inside the publication transaction, never from a cache
+    tracing::debug!(
+        state = lock.state,
+        "cp-019: a writer lock refuses the mutation"
+    );
+    Err(NvStxError::builder(code).build())
+}
+
 fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
@@ -2327,16 +2354,24 @@ impl TikvTxn<'_> {
                     .map(|v| (k.as_slice(), v))
             })
             .collect();
-        if self
-            .absent
-            .iter()
-            .any(|k| stored.contains_key(k.as_slice()))
-        {
-            // WP-D0-13 task 5: a writer-lock record exists, and no lock can be honoured yet: refused, never "no lock"
-            tracing::warn!(
-                "cp-019: a writer-lock record guards this key; locks are not supported, so the write is refused"
-            );
-            return Err(unsupported());
+        // S4.6: a present writer-lock record is decoded from the value this locking read returned (nv-stx5's condition
+        // 1: no second read; the absent path is unchanged). A header, owner or body fault keeps its MD class
+        // (condition 2), logged at error and never folded into a lock answer
+        for k in &self.absent {
+            if let Some(bytes) = stored.get(k.as_slice()) {
+                let lock = decode::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                    &self.scope,
+                    k,
+                    bytes,
+                )
+                .inspect_err(|e| {
+                    tracing::error!(
+                        error = ?e,
+                        "cp-019: a writer-lock record guarding this key does not decode"
+                    );
+                })?;
+                writer_lock_admits(&lock.record)?;
+            }
         }
         let mut writes = Vec::with_capacity(muts.len() + self.lease_rows.len());
         // S6 B1 (q40 B): every row is rewritten in this commit with its holders kept and revoked (a populate that read
@@ -2360,12 +2395,11 @@ impl TikvTxn<'_> {
                 None => tikv_client::transaction::Mutation::Delete(r.clone().into()),
             });
         }
-        if !self.lease_rows.is_empty() {
-            revoke.written = muts
-                .iter()
-                .filter(|m| crate::read_lease::lease_key(&m.key).is_some())
-                .map(|m| m.key.clone())
-                .collect();
+        // D36 pg (pp45): this process's populates in flight are refused per key, so the commit marks every key it
+        // attempts, never only the leased ones (nv-stx5's review: an entry's dependency missing here would let a stale
+        // populate in)
+        if !self.lease_rows.is_empty() || me.is_some() {
+            revoke.written = muts.iter().map(|m| m.key.clone()).collect();
             self.revoke = Some(revoke);
         }
         let mut unlocked = Vec::with_capacity(inserts.len());
@@ -2814,6 +2848,13 @@ impl GuardedTxn for TikvTxn<'_> {
             return Err(self.abort(e).await);
         }
         self.phases.apply_us = us_since(t);
+        // XO condition 3 (D36 pg): from here the commit may land whatever this future sees, so the attempted keys are
+        // marked even if it is dropped before `settle` (`PendingRevoke`'s drop)
+        let owner = self.owner;
+        let mut pending = crate::read_lease::PendingRevoke::new(
+            owner.read_leases().map(std::sync::Arc::as_ref),
+            self.revoke.take(),
+        );
         let t = Instant::now();
         let r = self.txn.commit().await;
         self.phases.log(muts, us_since(t), r.is_ok());
@@ -2828,7 +2869,7 @@ impl GuardedTxn for TikvTxn<'_> {
             );
             let _ = self.txn.rollback().await;
             // S6 B1: a definite non-commit still settles (every outcome, XO ruling (1)); the retry revokes again
-            if let Some(r) = self.revoke.take() {
+            if let Some(r) = pending.take() {
                 crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
             }
             return Err(conflict());
@@ -2852,7 +2893,7 @@ impl GuardedTxn for TikvTxn<'_> {
         // S6 B1 (q40 B; XO ruling (1)): after the commit returned and its locks are gone (never inside the open
         // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then
         // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock
-        if let Some(r) = self.revoke.take() {
+        if let Some(r) = pending.take() {
             crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
         }
         out

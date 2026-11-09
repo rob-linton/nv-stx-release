@@ -27,7 +27,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
@@ -39,7 +39,7 @@ use nv_stx_kms_proto::registry::{KeyPurpose, KeyStatus};
 use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::id::{
     AdmissionId, BucketEncryptionProfileId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyId,
-    LeaseId, NodeId,
+    LeaseId, NodeId, PrincipalId,
 };
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceRole;
@@ -50,7 +50,8 @@ use redb::{
 use zeroize::Zeroizing;
 
 use crate::hierarchy::{
-    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal, store_value_generation,
+    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal,
+    store_value_generation, store_value_nonce,
 };
 use crate::policy::{
     AuditIndex, AuditReserveTier, BepView, DomainView, KeyVersionState, LeaseRecord, PolicyView,
@@ -66,13 +67,14 @@ use crate::state::codec::Record;
 use crate::state::families::{
     Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admission_feed_key, admission_floor_key,
     assignment_key, assignment_prefix, ausk_key, authority_key, bep_key, domain_key,
-    i64_from_ordered, lease_expiry_key, lease_key, lineage_key, lineage_prefix, meta_key,
-    policy_key, revocation_key, version_key,
+    i64_from_ordered, lease_expiry_key, lease_key, lease_prefix, lineage_key, lineage_prefix,
+    meta_key, policy_key, revocation_key, seal_log_key, version_key,
 };
 use crate::state::records::{
     AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
-    KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
-    NamespaceKeyDomainRecord, RevocationReason, RevocationRecord, StoreMetaRecord,
+    DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord,
+    KeyVersionRecord, MAX_DESTROY_APPROVERS, NamespaceKeyDomainRecord, RevocationReason,
+    RevocationRecord, StoreMetaRecord, VersionSealLog,
 };
 
 /// The store file inside the caller's directory.
@@ -362,6 +364,8 @@ pub struct VersionCreate {
 /// One member's state store.
 pub struct Store {
     db: Database,
+    /// The store file (read raw only by [`Store::compact_and_scan`]).
+    path: PathBuf,
     authority: KeyAuthorityId,
     keys: Arc<dyn SekSource>,
     signer: Arc<dyn AuthoritySigner>,
@@ -599,8 +603,8 @@ impl Store {
         if !path.exists() {
             return Err(StoreError::Uninitialized);
         }
-        let db = Database::open(path).map_err(io)?;
-        let store = Store::with_db(db, opts, pinned, keys, signer);
+        let db = Database::open(&path).map_err(io)?;
+        let store = Store::with_db(db, path, opts, pinned, keys, signer);
         let rtx = store.db.begin_read().map_err(io)?;
         // SEAM-22 INV-KMS-06: an emptied store is refused like a deleted one; it would hold no revocation either.
         if guard_meta(&rtx, opts, &store.pinned_keys())?.is_none() {
@@ -635,7 +639,7 @@ impl Store {
                 _ => io(e),
             })?;
         let db = Database::builder().create_file(file).map_err(io)?;
-        let store = Store::with_db(db, opts, pinned, keys, signer);
+        let store = Store::with_db(db, dir.join(STORE_FILE), opts, pinned, keys, signer);
         store.initialize(opts)?;
         let rtx = store.db.begin_read().map_err(io)?;
         guard_meta(&rtx, opts, &store.pinned_keys())?.ok_or(StoreError::Uninitialized)?;
@@ -645,6 +649,7 @@ impl Store {
 
     fn with_db(
         db: Database,
+        path: PathBuf,
         opts: &OpenOptions,
         pinned: &[PinnedKey<'_>],
         keys: Arc<dyn SekSource>,
@@ -652,6 +657,7 @@ impl Store {
     ) -> Store {
         Store {
             db,
+            path,
             authority: opts.authority_id,
             keys,
             signer,
@@ -907,6 +913,16 @@ impl Store {
         e: &EntryContext,
         f: impl FnOnce(&WriteTransaction) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.write_or(e, f)
+    }
+
+    /// [`Store::write`] with the caller's error type: an `Err` from `f` drops the transaction, so nothing of it
+    /// (the applied stamp included) is written.
+    fn write_or<T, E: From<StoreError>>(
+        &self,
+        e: &EntryContext,
+        f: impl FnOnce(&WriteTransaction) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut txn = self.db.begin_write().map_err(io)?;
         txn.set_durability(Durability::Immediate).map_err(io)?;
         {
@@ -914,7 +930,7 @@ impl Store {
             let mut rec = self.authenticated_meta(&meta)?;
             // SEAM-22 INV-KMS-06: entries apply in log order; an older entry never rewrites newer state.
             if rec.applied.is_some_and(|a| e.stamp < a) {
-                return Err(StoreError::StaleEntry);
+                return Err(StoreError::StaleEntry.into());
             }
             rec.applied = Some(e.stamp);
             self.put_meta(&mut meta, &rec)?;
@@ -922,6 +938,189 @@ impl Store {
         let out = f(&txn)?;
         txn.commit().map_err(io)?;
         Ok(out)
+    }
+
+    /// The guard inputs of one version, read inside `txn` (SEAM-22 §3.20).
+    fn destroy_read(
+        &self,
+        txn: &WriteTransaction,
+        record: KeyVersionRecord,
+    ) -> Result<DestroyRead, StoreError> {
+        let pt = Self::open_table(txn, Family::Policy)?;
+        let destroy_approvals = self
+            .get_in::<KeyPolicyRecord>(&pt, &policy_key(record.key.domain()))?
+            .map(|p| p.destroy_approvals);
+        let lt = Self::open_table(txn, Family::Lease)?;
+        let prefix = lease_prefix(record.key.domain().scope());
+        let mut live: Option<UnixMillis> = None;
+        for item in lt.range(prefix.as_slice()..).map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            let l: LeaseRecord = self.open_value(k.value(), v.value())?;
+            if l.key != record.key {
+                continue;
+            }
+            // SEAM-22 INV-KMS-19: guard 4 reads an overflowing bound as "never certainly over", so it stays live.
+            let bound = lease_bound(&l).unwrap_or(UnixMillis::from_millis(i64::MAX));
+            live = Some(live.map_or(bound, |b| b.max(bound)));
+        }
+        Ok(DestroyRead {
+            record,
+            destroy_approvals,
+            leases_possibly_live_until: live,
+        })
+    }
+
+    /// One destruction step (SEAM-22 §3.7, §3.19, §3.20) in one write transaction: reads the version at `(scope,
+    /// key_id, version)` (only under `scope`), its key policy's `destroy_approvals` and its lease bound, hands them to
+    /// `decide` (`None` when no such version exists in `scope`), and applies the [`DestroyStep`] it returns, re-checking
+    /// the record's state and intent against the step. `decide` runs inside the transaction, so the guards it evaluates
+    /// see exactly the state the step writes over. An `Err` from `decide`, or a refused step, writes nothing.
+    ///
+    /// # Errors
+    /// `decide`'s error; [`StoreError::IllegalTransition`] or `Conflict` when the step does not fit the stored record;
+    /// `Unsupported` to complete provider-held material (CP-022 `ProviderOperation::Destroy`, a later slice).
+    pub(crate) fn destroy_step<T, E: From<StoreError>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        decide: impl FnOnce(Option<&DestroyRead>) -> Result<(Option<DestroyStep>, T), E>,
+    ) -> Result<T, E> {
+        self.write_or(e, |txn| {
+            let vkey = version_key(scope, key_id, version.get());
+            let found = {
+                let vt = Self::open_table(txn, Family::Version)?;
+                self.get_in::<KeyVersionRecord>(&vt, &vkey)?
+            };
+            let read = match found {
+                Some(rec) => Some(self.destroy_read(txn, rec)?),
+                None => None,
+            };
+            let (step, out) = decide(read.as_ref())?;
+            let (Some(step), Some(read)) = (step, read) else {
+                return Ok(out);
+            };
+            let rec = apply_destroy_step(read.record, step, e)?;
+            let mut vt = Self::open_table(txn, Family::Version)?;
+            self.put_version(txn, &mut vt, scope, key_id, version.get(), &rec, false)?;
+            Ok(out)
+        })
+    }
+
+    /// Writes a version record. When the record holds key material (anything but `Destroyed`), the
+    /// `kms-store-gcm-v1` nonce of this very write is appended to the version's [`VersionSealLog`] in the same
+    /// transaction, so every sealed copy of the material the store ever wrote can be searched for later. `created`
+    /// starts a complete log; a version without a log (written before the log existed) gets an incomplete one.
+    #[allow(clippy::too_many_arguments)]
+    fn put_version(
+        &self,
+        txn: &WriteTransaction,
+        vt: &mut Table<'_, &'static [u8], &'static [u8]>,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: u64,
+        rec: &KeyVersionRecord,
+        created: bool,
+    ) -> Result<(), StoreError> {
+        let vkey = version_key(scope, key_id, version);
+        let sealed = self.seal(&vkey, rec)?;
+        vt.insert(vkey.as_slice(), sealed.as_slice()).map_err(io)?;
+        if matches!(rec.material, KeyMaterialRef::Destroyed { .. }) {
+            return Ok(());
+        }
+        // SEAM-22 INV-KMS-19: (§3.20 erasure_state) every sealed copy of the material is accounted for by its nonce.
+        let nonce = store_value_nonce(&sealed).ok_or(StoreError::Crypto)?;
+        let mut lt = Self::open_table(txn, Family::VersionSealLog)?;
+        let lkey = seal_log_key(scope, key_id, version);
+        let mut log = if created {
+            VersionSealLog::created()
+        } else {
+            self.get_in::<VersionSealLog>(&lt, &lkey)?
+                .unwrap_or_else(VersionSealLog::legacy)
+        };
+        log.record(nonce);
+        self.put_in(&mut lt, &lkey, &log)
+    }
+
+    /// Whether the destroyed version's key material is proven gone from the store file. Compacts the database (redb
+    /// `Database::compact`, which needs no live transaction: `&mut self` proves none is open through this store),
+    /// then searches the raw file for every nonce in the version's [`VersionSealLog`]. `Ok(true)` only when the
+    /// version is `Destroyed`, its log is complete (it lists every write since the version was created) and no logged
+    /// nonce is found; it can be called again later to re-check.
+    ///
+    /// # Errors
+    /// `Io` when the compaction or the file read fails (the caller then reports the erasure as not proven).
+    pub(crate) fn prove_erased(
+        &mut self,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+    ) -> Result<bool, StoreError> {
+        let (destroyed, log) = {
+            let rtx = self.db.begin_read().map_err(io)?;
+            let vkey = version_key(scope, key_id, version.get());
+            let rec = match read_raw(&rtx, Family::Version, &vkey)? {
+                Some(v) => Some(self.open_value::<KeyVersionRecord>(&vkey, &v)?),
+                None => None,
+            };
+            let lkey = seal_log_key(scope, key_id, version.get());
+            let log = match read_raw(&rtx, Family::VersionSealLog, &lkey)? {
+                Some(v) => Some(self.open_value::<VersionSealLog>(&lkey, &v)?),
+                None => None,
+            };
+            (
+                rec.is_some_and(|r| r.state == KeyVersionState::Destroyed),
+                log,
+            )
+        };
+        self.db.compact().map_err(io)?;
+        let Some(log) = log.filter(|l| l.complete && destroyed) else {
+            return Ok(false);
+        };
+        for nonce in &log.nonces {
+            if file_contains(&self.path, nonce).map_err(io)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The seal-nonce log of a version (tests).
+    #[cfg(test)]
+    pub(crate) fn seal_log(
+        &self,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+    ) -> Option<VersionSealLog> {
+        let rtx = self.db.begin_read().ok()?;
+        let lkey = seal_log_key(scope, key_id, version.get());
+        let v = read_raw(&rtx, Family::VersionSealLog, &lkey).ok()??;
+        self.open_value(&lkey, &v).ok()
+    }
+
+    /// Replaces (`Some`) or removes (`None`) the seal-nonce log of a version (tests: a pre-log version, an overflow).
+    #[cfg(test)]
+    pub(crate) fn set_seal_log(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        log: Option<&VersionSealLog>,
+    ) -> Result<(), StoreError> {
+        self.write(e, |txn| {
+            let mut lt = Self::open_table(txn, Family::VersionSealLog)?;
+            let lkey = seal_log_key(scope, key_id, version.get());
+            match log {
+                Some(l) => self.put_in(&mut lt, &lkey, l),
+                None => lt.remove(lkey.as_slice()).map(|_| ()).map_err(io),
+            }
+        })
     }
 
     fn require_domain(
@@ -1296,7 +1495,7 @@ impl Store {
                     .checked_add(1)
                     .ok_or(StoreError::Invalid("state_generation"))?;
                 p.state_stamp = e.stamp;
-                self.put_in(&mut vt, &pkey, &p)?;
+                self.put_version(txn, &mut vt, scope, key_id, prev.get(), &p, false)?;
             }
             let key = KeyRef::new(self.authority, lineage.domain, *key_id, v);
             let rec = KeyVersionRecord {
@@ -1310,8 +1509,9 @@ impl Store {
                 state_stamp: e.stamp,
                 export_permitted: c.export_permitted,
                 backup_coverage: None,
+                destroy: None,
             };
-            self.put_in(&mut vt, &version_key(scope, key_id, v.get()), &rec)?;
+            self.put_version(txn, &mut vt, scope, key_id, v.get(), &rec, true)?;
             lineage.current_active = Some(v);
             lineage.next_version = next;
             self.put_in(&mut lt, &lkey, &lineage)?;
@@ -1321,11 +1521,13 @@ impl Store {
 
     /// `TransitionVersion` (SEAM-22 §3.7). Revoke (`Active`/`DecryptOnly` → `Revoked`, with a reason) commits a
     /// `RevocationRecord` at `RevocationSeq + 1` in the same transaction and returns the new sequence; retire and
-    /// recover (`DecryptOnly` ↔ `Retired`) return `None`. Reinstatement (dual approval) and the destruction states
-    /// (guards) are refused as `Unsupported` in this slice; `Active` → `DecryptOnly` happens only by rotation.
+    /// recover (`DecryptOnly` ↔ `Retired`) return `None`. Reinstatement (dual approval) is refused as `Unsupported`
+    /// in this slice, and the destruction states as `Unsupported` here (they move only through
+    /// [`Store::destroy_step`], which runs the guards); `Active` → `DecryptOnly` happens only by rotation.
     ///
     /// # Errors
-    /// `NotFound("version")`; `IllegalTransition`; `Unsupported`; `Invalid("reason")` for a revoke without one.
+    /// `NotFound("version")`; `IllegalTransition`; `Unsupported`; `Invalid("reason")` for a revoke without one;
+    /// `Conflict("destroy intent")` while a destruction is awaiting approvals (cancel it first).
     pub fn transition_version(
         &self,
         e: &EntryContext,
@@ -1355,18 +1557,22 @@ impl Store {
                 | (DestroyPending, Retired)
                 | (DestroyPending, Destroyed) => {
                     return Err(StoreError::Unsupported(
-                        "destruction guards: WP-D3-14 task 6",
+                        "destruction runs its guards through Store::destroy_step",
                     ));
                 }
                 _ => return Err(StoreError::IllegalTransition { from, to }),
             };
+            // SEAM-22 INV-KMS-19: a version awaiting destruction approvals changes state only by its cancel.
+            if rec.destroy.is_some() {
+                return Err(StoreError::Conflict("destroy intent"));
+            }
             rec.state = to;
             rec.state_generation = rec
                 .state_generation
                 .checked_add(1)
                 .ok_or(StoreError::Invalid("state_generation"))?;
             rec.state_stamp = e.stamp;
-            self.put_in(&mut vt, &vkey, &rec)?;
+            self.put_version(txn, &mut vt, scope, key_id, version.get(), &rec, false)?;
             if from == Active {
                 let mut lt = Self::open_table(txn, Family::Lineage)?;
                 let lkey = lineage_key(scope, key_id);
@@ -1550,6 +1756,13 @@ impl Store {
         n = n.saturating_add(self.check_family::<KeyPolicyRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyLineageRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyVersionRecord>(&rtx, |_| true)?);
+        // Family 0x1A is new in WP-D3-14 task 6: a store created before it has no such table, which is not an error.
+        match rtx.open_table(table(Family::VersionSealLog)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            _ => {
+                n = n.saturating_add(self.check_family::<VersionSealLog>(&rtx, |_| true)?);
+            }
+        }
         n = n.saturating_add(self.check_family::<BepRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<AssignmentRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<LeaseRecord>(&rtx, |_| true)?);
@@ -1599,6 +1812,214 @@ impl Store {
         }
         Ok(n)
     }
+}
+
+/// What a destruction step reads inside its write transaction (SEAM-22 §3.20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DestroyRead {
+    /// The version record.
+    pub record: KeyVersionRecord,
+    /// The `destroy_approvals` of the version's key policy; `None` when its key domain has no policy.
+    pub destroy_approvals: Option<u8>,
+    /// Guard 4's bound from the lease family: the latest `issued_at.upper + ttl` over the namespace's lease records
+    /// of this exact version (an overflowing bound reads as `i64::MAX`); `None` when no record names it. Records are
+    /// removed only an hour after their bound, so a removed one was certainly not live.
+    pub leases_possibly_live_until: Option<UnixMillis>,
+}
+
+/// One destruction write (SEAM-22 §3.7 transitions, §3.19 approvals, §3.20 completion). Crate-private: the only
+/// public path is `admin::handle_destroy`, which evaluates the guards before choosing a step; the store re-checks
+/// state and stage only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DestroyStep {
+    /// A `Retired`/`Revoked` version with no intent gets an `AwaitingApprovals` intent; its state is unchanged.
+    Await(DestroyIntent),
+    /// Records a key admin's approval of the `AwaitingApprovals` intent, or refreshes its expired one.
+    Approve {
+        /// The approver.
+        approver: PrincipalId,
+        /// The trusted-time lower bound of the approving entry.
+        approved_at: UnixMillis,
+    },
+    /// `RequestKeyDestruction` executes: `Retired`/`Revoked` → `DestroyPending`, the intent `Cooling` from
+    /// `requested_at`, keeping only the `counted` approvals (frozen; they no longer expire).
+    Commit {
+        /// The trusted-time upper bound of the committing entry.
+        requested_at: UnixMillis,
+        /// The approvers whose approvals counted at the commit.
+        counted: BTreeSet<PrincipalId>,
+    },
+    /// `CancelKeyDestruction`: an `AwaitingApprovals` intent is dropped (state unchanged); a `Cooling` one returns the
+    /// version to its prior state (`Retired` or `Revoked`).
+    Cancel,
+    /// Completion: `DestroyPending` → `Destroyed`, software material replaced by
+    /// [`KeyMaterialRef::Destroyed`] with [`destroy_commitment`], the intent cleared.
+    Complete,
+}
+
+/// Read size of [`file_contains`].
+const SCAN_CHUNK: usize = 1 << 20;
+
+/// Whether the file at `path` holds `needle` anywhere: a raw read in [`SCAN_CHUNK`] pieces, each searched together with
+/// the last `needle.len() - 1` bytes of the one before, so no occurrence across a boundary is missed. An empty needle
+/// is "present" (nothing proves its absence).
+fn file_contains(path: &Path, needle: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    let Some(keep) = needle.len().checked_sub(1) else {
+        return Ok(true);
+    };
+    let mut file = std::fs::File::open(path)?;
+    let mut chunk = vec![0u8; SCAN_CHUNK];
+    let mut window: Vec<u8> = Vec::with_capacity(SCAN_CHUNK + keep);
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        window.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+        if window.windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+        let consumed = window.len().saturating_sub(keep);
+        window.drain(..consumed);
+    }
+}
+
+/// Domain label of [`destroy_commitment`].
+pub const DESTROY_COMMITMENT_LABEL: &[u8] = b"nvstx-kms-destroy-commitment-v1";
+
+/// The commitment a destroyed version keeps (SEAM-22 §3.7 `KeyMaterialRef::Destroyed`; construction chosen here):
+/// SHA-256 over `"nvstx-kms-destroy-commitment-v1" ‖ KeyRef v1 bytes ‖ the kms-kwp-ctx-v1 blob`. It is a digest of the
+/// wrapped material, never the material, and binds the exact version.
+pub fn destroy_commitment(key: &KeyRef, blob: &[u8]) -> [u8; 32] {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(DESTROY_COMMITMENT_LABEL);
+    ctx.update(&key.to_bytes());
+    ctx.update(blob);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
+}
+
+fn next_generation(rec: &mut KeyVersionRecord, e: &EntryContext) -> Result<(), StoreError> {
+    rec.state_generation = rec
+        .state_generation
+        .checked_add(1)
+        .ok_or(StoreError::Invalid("state_generation"))?;
+    rec.state_stamp = e.stamp;
+    Ok(())
+}
+
+/// Applies `step` to the stored record, refusing a step the record's state and intent do not allow.
+fn apply_destroy_step(
+    mut rec: KeyVersionRecord,
+    step: DestroyStep,
+    e: &EntryContext,
+) -> Result<KeyVersionRecord, StoreError> {
+    use KeyVersionState::{DestroyPending, Destroyed, Retired, Revoked};
+    let from = rec.state;
+    match step {
+        DestroyStep::Await(intent) => {
+            if !matches!(from, Retired | Revoked) {
+                return Err(StoreError::IllegalTransition {
+                    from,
+                    to: DestroyPending,
+                });
+            }
+            if rec.destroy.is_some() || intent.stage != DestroyStage::AwaitingApprovals {
+                return Err(StoreError::Conflict("destroy intent"));
+            }
+            rec.destroy = Some(intent);
+        }
+        DestroyStep::Approve {
+            approver,
+            approved_at,
+        } => match rec.destroy.as_mut() {
+            Some(i) if i.stage == DestroyStage::AwaitingApprovals => {
+                // SEAM-22 INV-KMS-22: an approver differs from the requester (the handler answers KMS_APPROVAL_SELF).
+                if approver == i.requester {
+                    return Err(StoreError::Invalid("approver"));
+                }
+                if !i.approvers.contains_key(&approver)
+                    && i.approvers.len() >= MAX_DESTROY_APPROVERS
+                {
+                    return Err(StoreError::Invalid("approvers"));
+                }
+                // A new approval, or the refresh of an expired one (never deleted, only renewed).
+                i.approvers.insert(approver, approved_at);
+            }
+            _ => return Err(StoreError::Conflict("no destroy intent awaiting approvals")),
+        },
+        DestroyStep::Commit {
+            requested_at,
+            counted,
+        } => match rec.destroy.as_mut() {
+            Some(i)
+                if i.stage == DestroyStage::AwaitingApprovals
+                    && matches!(from, Retired | Revoked)
+                    && counted.iter().all(|a| i.approvers.contains_key(a)) =>
+            {
+                // SEAM-22 INV-KMS-19: only the approvals that counted at the commit are frozen into the intent.
+                i.approvers.retain(|a, _| counted.contains(a));
+                i.stage = DestroyStage::Cooling {
+                    prior: from,
+                    requested_at,
+                };
+                rec.state = DestroyPending;
+                next_generation(&mut rec, e)?;
+            }
+            _ => {
+                return Err(StoreError::IllegalTransition {
+                    from,
+                    to: DestroyPending,
+                });
+            }
+        },
+        DestroyStep::Cancel => match rec.destroy.as_ref().map(|i| i.stage) {
+            Some(DestroyStage::AwaitingApprovals) => rec.destroy = None,
+            Some(DestroyStage::Cooling { prior, .. }) if from == DestroyPending => {
+                // SEAM-22 INV-KMS-19: (§3.7) a cancelled destruction returns to the state it left; a
+                // Revoked version stays Revoked (Retired would let RecoverKey bypass ReinstateKey).
+                rec.state = prior;
+                rec.destroy = None;
+                next_generation(&mut rec, e)?;
+            }
+            _ => return Err(StoreError::Conflict("no destroy intent")),
+        },
+        DestroyStep::Complete => {
+            let cooling = matches!(
+                rec.destroy.as_ref().map(|i| i.stage),
+                Some(DestroyStage::Cooling { .. })
+            );
+            if from != DestroyPending || !cooling {
+                return Err(StoreError::IllegalTransition {
+                    from,
+                    to: Destroyed,
+                });
+            }
+            let commitment = match &rec.material {
+                KeyMaterialRef::Software { blob } => destroy_commitment(&rec.key, blob),
+                KeyMaterialRef::Provider { .. } => {
+                    return Err(StoreError::Unsupported(
+                        "provider-held material: ProviderOperation::Destroy (CP-022), a later slice",
+                    ));
+                }
+                KeyMaterialRef::Destroyed { .. } => {
+                    return Err(StoreError::Conflict("material already destroyed"));
+                }
+            };
+            let old =
+                std::mem::replace(&mut rec.material, KeyMaterialRef::Destroyed { commitment });
+            if let KeyMaterialRef::Software { blob } = old {
+                // SEAM-22 INV-KMS-31: (§3.20) the software blob is replaced by the commitment and its bytes zeroized.
+                drop(Zeroizing::new(blob));
+            }
+            rec.state = Destroyed;
+            rec.destroy = None;
+            next_generation(&mut rec, e)?;
+        }
+    }
+    Ok(rec)
 }
 
 fn seq_from_key(k: &[u8]) -> Result<u64, StoreError> {

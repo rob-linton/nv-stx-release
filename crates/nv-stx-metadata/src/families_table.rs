@@ -140,4 +140,5 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Deployment, 0x08, "SchemaRegistry", Plain, false, [("schema_id", U16), ("version", U16)]),
     f!(Domain::Namespace, 0xE7, "ObjectGroup", ObjectGroup, false, [("bucket_id", Id), ("key", Esc), ("family", U8)]),
     f!(Domain::Namespace, 0x2B, "RecordOwner", Plain, false, [("record_id", Id)]),
+    f!(Domain::Namespace, 0x86, "JobIdempotencyIndex", Plain, false, [("idem_key", Digest)]),
 ];
