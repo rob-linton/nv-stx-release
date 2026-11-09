@@ -743,6 +743,11 @@ fn ct_dep_40_journal_epoch_refuses_a_missing_journal() {
     std::fs::create_dir_all(journal_dir(&b)).unwrap();
     put(&b, &start());
     journal_denied(&b, "holds no log- segment", false);
+    // an all-empty segment (no frame at all) is damage, not the floor reading of epoch 1 (pilot review M1)
+    let b = bed();
+    write_journal(&b, &[(1, Vec::new())]);
+    put(&b, &start());
+    journal_denied(&b, "holds no JournalHeader first frame", false);
 }
 
 /// DENY: a torn last frame (cut mid-frame) is transient, and the earlier `0x8050` record is never used instead.

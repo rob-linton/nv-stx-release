@@ -296,6 +296,17 @@ pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> 
         }
         node = n;
     }
+    // a journal the agent wrote always opens with its JournalHeader (written through tmp, sync and rename): no frame,
+    // or another first frame, is damage, never the floor reading (the agent's own reader refuses it the same way)
+    if rec
+        .frames
+        .first()
+        .is_none_or(|f| f.record_type != JOURNAL_HEADER)
+    {
+        return Err(Refusal::refused(format!(
+            "{dir_shown}: the host journal holds no JournalHeader first frame (empty or damaged)"
+        )));
+    }
     if rec.frames.first().is_some_and(|f| f.seq != 1)
         || rec
             .frames
