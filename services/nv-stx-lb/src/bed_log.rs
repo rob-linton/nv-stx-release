@@ -102,6 +102,17 @@ pub(crate) enum Lines {
     Log,
 }
 
+// CT-TEL-20: the two tracing field names in `Lines::gap` are registered metrics; removing either registry row (or
+// renaming it) fails this build.
+const _: () = assert!(nv_stx_telemetry::metric::const_str_eq(
+    nv_stx_telemetry::metric::metrics::TEL_SPANS_DROPPED_TOTAL.name,
+    "nvstx_tel_spans_dropped_total"
+));
+const _: () = assert!(nv_stx_telemetry::metric::const_str_eq(
+    nv_stx_telemetry::metric::metrics::TEL_LOG_DROPPED_TOTAL.name,
+    "nvstx_tel_log_dropped_total"
+));
+
 impl Lines {
     /// The loss report, written once the queue has drained again (so it has room), from the writer thread.
     fn gap(self, dropped: u64, total: u64) {

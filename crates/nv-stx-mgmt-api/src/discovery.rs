@@ -726,7 +726,8 @@ mod tests {
         let f = features(&HostFacts::default()).unwrap();
         let state = |id: &str| f.iter().find(|x| x.feature_id == id).map(|x| x.state);
         assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
-        assert_eq!(state("API-B28"), Some(FeatureState::Planned));
+        // WP-D1-03 T6a: the plan, view and start rows are served (the list stays Reserved)
+        assert_eq!(state("API-B28"), Some(FeatureState::ImplementedUnqualified));
         // S6-R7: API-B01's node view row is served
         assert_eq!(state("API-B01"), Some(FeatureState::ImplementedUnqualified));
         // a manifest feature with no registry row and no provider role is not reported
@@ -981,8 +982,12 @@ mod tests {
             "{:?}",
             paths.keys()
         );
-        // a path whose only operation is Reserved is dropped, not left empty
-        assert!(doc["paths"].get("/v1/system/upgrades").is_none());
+        // a Reserved operation is dropped from its path (WP-D1-03 T6a: the list's path keeps only the served plan)
+        assert!(doc["paths"]["/v1/system/upgrades"].get("get").is_none());
+        assert_eq!(
+            doc["paths"]["/v1/system/upgrades"]["post"]["operationId"],
+            "system.upgrades.create"
+        );
         assert_eq!(
             doc["paths"]["/v1/operations"]["get"]["operationId"],
             "operations.list"

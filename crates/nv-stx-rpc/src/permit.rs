@@ -135,6 +135,9 @@ impl core::fmt::Debug for PermitKey {
     }
 }
 
+// SEAM-18 INV-TEL-07: the permit key has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for PermitKey {}
+
 impl PartialEq for PermitKey {
     fn eq(&self, other: &Self) -> bool {
         // Constant-time over the key bytes; the name and generation are not secret.

@@ -1374,6 +1374,9 @@ mod redeem;
 /// WP-D1-01 C3: the card's §3.12 checks and con.delegation.update, each authz check with both halves.
 mod delegation;
 
+/// WP-D1-01 T5: con.desired_state.put, the signed receipt's deny and allow halves.
+mod desired;
+
 /// S1.9 C2c: the install of a renewed credential (RN-7), each DENY paired with an ALLOW.
 mod renew;
 
