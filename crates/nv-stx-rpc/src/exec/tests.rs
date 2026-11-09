@@ -782,6 +782,133 @@ fn delete_target_both_halves() {
     );
 }
 
+/// S4.6 tagging slice 2: Put/DeleteObjectTagging is `TargetIdentity` field 7 (SEAM-08 §3.10 `Metadata`). PRESERVE: a
+/// PUT_TAGGING with a valid set (or none: removes it) and a DELETE_TAGGING with none validate as `TargetKind::Metadata`
+/// when `Dispatch.op` is the operation's S3OperationId, and their `Completed` passes as a DELETE's does. DENY: the other
+/// operation's op bytes, an unknown op code, a zero generation, tags on a DELETE_TAGGING, a set out of order or over 10,
+/// a release token, any `Accepted`, an ETag, and a prost round trip that would drop the member (tag 7 in the oneof list).
+#[test]
+fn metadata_target_both_halves() {
+    fn meta(op: u32, wire: u16, generation: Vec<u8>, tags: Vec<Tag>) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Metadata(MetadataTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation,
+                tags,
+            })),
+        });
+        e
+    }
+    let tag = |k: &str, v: &str| Tag {
+        key: k.as_bytes().to_vec(),
+        value: v.as_bytes().to_vec(),
+    };
+    let set = vec![tag("env", "prod"), tag("team", "a")];
+    let (put_op, del_op) = (
+        crate::exec::METADATA_OPERATION_PUT_TAGGING,
+        crate::exec::METADATA_OPERATION_DELETE_TAGGING,
+    );
+    // ALLOW
+    for e in [
+        meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], set.clone()),
+        meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], Vec::new()),
+        meta(
+            METADATA_OP_DELETE_TAGGING,
+            del_op,
+            vec![0x77; 16],
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::Metadata));
+        // the member survives a prost round trip (its tag is in the oneof's list)
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(dispatched(&back), Ok(TargetKind::Metadata));
+    }
+    // DENY
+    let eleven: Vec<Tag> = (0..11).map(|i| tag(&format!("k{i:02}"), "v")).collect();
+    for (e, why) in [
+        (
+            meta(METADATA_OP_PUT_TAGGING, del_op, vec![0x77; 16], set.clone()),
+            "Inconsistent",
+        ),
+        (
+            meta(
+                METADATA_OP_DELETE_TAGGING,
+                put_op,
+                vec![0x77; 16],
+                Vec::new(),
+            ),
+            "Inconsistent",
+        ),
+        (meta(0, put_op, vec![0x77; 16], Vec::new()), "BadCode"),
+        (meta(3, put_op, vec![0x77; 16], Vec::new()), "BadCode"),
+        (
+            meta(METADATA_OP_PUT_TAGGING, put_op, vec![0; 16], set.clone()),
+            "BadId",
+        ),
+        (
+            meta(
+                METADATA_OP_DELETE_TAGGING,
+                del_op,
+                vec![0x77; 16],
+                set.clone(),
+            ),
+            "Unexpected",
+        ),
+        (
+            meta(
+                METADATA_OP_PUT_TAGGING,
+                put_op,
+                vec![0x77; 16],
+                vec![tag("team", "a"), tag("env", "prod")],
+            ),
+            "Malformed",
+        ),
+        (
+            meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], eleven),
+            "Length",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why));
+    }
+    let mut p = plan(false);
+    p.release_token = vec![1; 8];
+    assert_eq!(
+        validate_plan(&p, TargetKind::Metadata).map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Metadata, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let done = |etag: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(CommittedOutcome {
+                internal_generation: vec![0x77; 16],
+                public_version_id: Vec::new(),
+                etag,
+                commit_id: vec![0xD1; 16],
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    assert!(validate_completed(&done(Vec::new()), TargetKind::Metadata, &[]).is_ok());
+    assert_eq!(
+        validate_completed(&done(b"\"e\"".to_vec()), TargetKind::Metadata, &[])
+            .map_err(ExecError::name),
+        Err("Unexpected")
+    );
+}
+
 fn with_target(kind: target_identity::Kind) -> Envelope {
     let mut e = put();
     dmut(&mut e).target = Some(TargetIdentity { kind: Some(kind) });

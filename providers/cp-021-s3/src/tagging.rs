@@ -68,18 +68,110 @@ pub fn tag_set(raw: &[u8]) -> Result<TagSet, S3Error> {
             ),
             None => (pair, &[][..]),
         };
-        let (k, v) = (form_decode(k)?, form_decode(v)?);
-        let (Ok(ks), Ok(vs)) = (core::str::from_utf8(&k), core::str::from_utf8(&v)) else {
+        push_tag(&mut tags, form_decode(k)?, form_decode(v)?)?;
+    }
+    tags.sort();
+    Ok(tags)
+}
+
+/// Adds one decoded tag to `tags` under the tag-set rule (UTF-8, key 1..=128 and value 0..=256 characters, no repeated
+/// key); the caller bounds the count.
+fn push_tag(tags: &mut TagSet, k: Vec<u8>, v: Vec<u8>) -> Result<(), S3Error> {
+    let (Ok(ks), Ok(vs)) = (core::str::from_utf8(&k), core::str::from_utf8(&v)) else {
+        return Err(invalid());
+    };
+    let kc = ks.chars().count();
+    if kc == 0 || kc > MAX_KEY_CHARS || vs.chars().count() > MAX_VALUE_CHARS {
+        return Err(invalid());
+    }
+    if tags.iter().any(|(t, _)| *t == k) {
+        return Err(invalid());
+    }
+    tags.push((k, v));
+    Ok(())
+}
+
+/// The largest PutObjectTagging body read: SEAM-07 §3.3's control envelope, as CompleteMultipartUpload's.
+pub const BODY_MAX: usize = crate::complete::BODY_MAX;
+
+/// The decoded bytes one `<Key>` or `<Value>` may hold before the character bounds are checked (a 256-character value
+/// is at most 1,024 UTF-8 bytes); beyond it the text is refused as malformed, never cut.
+const TEXT_MAX: usize = 4 * MAX_VALUE_CHARS;
+
+/// S4.6 tagging slice 2: a PutObjectTagging body, the bounded parse of
+///
+/// ```xml
+/// <Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+///   <TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...</TagSet>
+/// </Tagging>
+/// ```
+///
+/// into the tag set, sorted by key, under the same rule as [`tag_set`]. An empty `TagSet` is the empty set (it removes
+/// the version's tags, as S3 does). The reader is `crate::complete`'s schema-bound one: no DTD, comment, CDATA,
+/// processing instruction past the declaration, attribute but the root's `xmlns`, unknown element or trailing bytes
+/// (SEAM-07 INV-S3-08).
+///
+/// # Errors
+/// `S3_MISSING_BODY` for an empty body; `S3_CONTROL_TOO_LARGE` above [`BODY_MAX`]; `S3_XML_MALFORMED` for a document
+/// outside the shape, a `Tag` without exactly one `Key` and one `Value`, or text over its byte bound; `S3_TAG_INVALID`
+/// for more than 10 tags, a key or value outside its bounds or not UTF-8, or a repeated key.
+pub fn parse_tagging(body: &[u8]) -> Result<TagSet, S3Error> {
+    use crate::complete::Cursor;
+    let malformed = || S3Error::code(codes::S3_XML_MALFORMED);
+    if body.is_empty() {
+        return Err(S3Error::code(codes::S3_MISSING_BODY));
+    }
+    if body.len() > BODY_MAX {
+        return Err(S3Error::code(codes::S3_CONTROL_TOO_LARGE));
+    }
+    let mut c = Cursor::new(body);
+    c.prolog()?;
+    c.open("Tagging", true)?;
+    c.ws();
+    c.open("TagSet", false)?;
+    let mut tags: TagSet = Vec::new();
+    loop {
+        c.ws();
+        if c.at(b"</") {
+            c.close("TagSet")?;
+            break;
+        }
+        c.open("Tag", false)?;
+        // SEAM-07 INV-S3-11: an eleventh tag is refused before it is read
+        if tags.len() == MAX_TAGS {
             return Err(invalid());
+        }
+        let (mut key, mut value) = (None, None);
+        loop {
+            c.ws();
+            if c.at(b"</") {
+                c.close("Tag")?;
+                break;
+            }
+            let name = c.open_any()?;
+            c.attributes(false)?;
+            match name.as_slice() {
+                b"Key" if key.is_none() => {
+                    key = Some(c.text(TEXT_MAX)?);
+                    c.close("Key")?;
+                }
+                b"Value" if value.is_none() => {
+                    value = Some(c.text(TEXT_MAX)?);
+                    c.close("Value")?;
+                }
+                _ => return Err(malformed()),
+            }
+        }
+        let (Some(k), Some(v)) = (key, value) else {
+            return Err(malformed());
         };
-        let kc = ks.chars().count();
-        if kc == 0 || kc > MAX_KEY_CHARS || vs.chars().count() > MAX_VALUE_CHARS {
-            return Err(invalid());
-        }
-        if tags.iter().any(|(t, _)| *t == k) {
-            return Err(invalid());
-        }
-        tags.push((k, v));
+        push_tag(&mut tags, k, v)?;
+    }
+    c.ws();
+    c.close("Tagging")?;
+    c.ws();
+    if !c.at_end() {
+        return Err(malformed());
     }
     tags.sort();
     Ok(tags)
@@ -166,6 +258,89 @@ mod tests {
         ] {
             let e = tag_set(raw.as_bytes()).expect_err(&raw);
             assert_eq!(e.error().code(), codes::S3_TAG_INVALID, "{raw}");
+        }
+    }
+
+    fn doc(tags: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <TagSet>{tags}</TagSet></Tagging>"
+        )
+    }
+
+    /// ALLOW: the AWS SDK's document, sorted by key with entities decoded; an empty value; `Value` before `Key`; ten
+    /// tags; an empty `TagSet` (the empty set); whitespace between elements.
+    #[test]
+    fn a_tagging_document_is_parsed_sorted_and_decoded() {
+        let got = parse_tagging(
+            doc(
+                "<Tag><Key>Project</Key><Value>Blue &amp; Red</Value></Tag>\n  \
+                 <Tag><Value></Value><Key>a&lt;b</Key></Tag>",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (b"Project".to_vec(), b"Blue & Red".to_vec()),
+                (b"a<b".to_vec(), Vec::new())
+            ]
+        );
+        let ten: String = (0..10)
+            .map(|i| format!("<Tag><Key>k{i}</Key><Value>v</Value></Tag>"))
+            .collect();
+        assert_eq!(parse_tagging(doc(&ten).as_bytes()).unwrap().len(), 10);
+        assert!(parse_tagging(doc("").as_bytes()).unwrap().is_empty());
+        let bare =
+            "<Tagging><TagSet>\n<Tag><Key>k</Key><Value>v</Value></Tag>\n</TagSet></Tagging>";
+        assert_eq!(parse_tagging(bare.as_bytes()).unwrap().len(), 1);
+    }
+
+    /// DENY: an empty body `S3_MISSING_BODY`; eleven tags, a repeated key, an empty or 129-character key and a
+    /// 257-character value `S3_TAG_INVALID`; a DTD, an unknown element, a missing `Value`, a second `Key`, an attribute
+    /// and trailing bytes `S3_XML_MALFORMED`.
+    #[test]
+    fn a_tagging_document_outside_the_shape_or_the_rule_is_refused() {
+        assert_eq!(
+            parse_tagging(b"").unwrap_err().error().code(),
+            codes::S3_MISSING_BODY
+        );
+        let tag = |k: &str, v: &str| format!("<Tag><Key>{k}</Key><Value>{v}</Value></Tag>");
+        let eleven: String = (0..11).map(|i| tag(&format!("k{i:02}"), "")).collect();
+        for (case, body) in [
+            ("eleven", doc(&eleven)),
+            ("repeat", doc(&(tag("a", "1") + &tag("a", "2")))),
+            ("empty key", doc(&tag("", "v"))),
+            ("long key", doc(&tag(&"k".repeat(129), "v"))),
+            ("long value", doc(&tag("k", &"v".repeat(257)))),
+        ] {
+            let e = parse_tagging(body.as_bytes()).expect_err(case);
+            assert_eq!(e.error().code(), codes::S3_TAG_INVALID, "{case}");
+        }
+        for (case, body) in [
+            (
+                "dtd",
+                format!("<!DOCTYPE x [<!ENTITY e \"x\">]>{}", doc(&tag("k", "v"))),
+            ),
+            (
+                "unknown",
+                doc("<Tag><Key>k</Key><Value>v</Value><X>1</X></Tag>"),
+            ),
+            ("no value", doc("<Tag><Key>k</Key></Tag>")),
+            (
+                "two keys",
+                doc("<Tag><Key>k</Key><Key>j</Key><Value>v</Value></Tag>"),
+            ),
+            (
+                "attribute",
+                doc("<Tag a=\"1\"><Key>k</Key><Value>v</Value></Tag>"),
+            ),
+            ("trailing", doc(&tag("k", "v")) + "<x/>"),
+            ("no tagset", "<Tagging></Tagging>".to_owned()),
+        ] {
+            let e = parse_tagging(body.as_bytes()).expect_err(case);
+            assert_eq!(e.error().code(), codes::S3_XML_MALFORMED, "{case}");
         }
     }
 

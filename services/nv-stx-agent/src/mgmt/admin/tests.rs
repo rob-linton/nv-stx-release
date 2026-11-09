@@ -298,7 +298,8 @@ fn the_real_socket_refuses_the_builders_non_root_uid() {
         connection(stream, peer, &dev, &NO_TRUST);
         peer
     });
-    let mut client = UnixStream::connect(run.join(SOCKET)).unwrap();
+    // the SEAM-12 §3.3 path, written out: the bind took it from the generated registry row
+    let mut client = UnixStream::connect(run.join("agent/admin.sock")).unwrap();
     client.write_all(&keyed(ENABLE_PATH, ENABLE_BODY)).unwrap();
     let mut out = Vec::new();
     client.read_to_end(&mut out).unwrap();

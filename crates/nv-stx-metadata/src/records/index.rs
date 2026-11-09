@@ -33,6 +33,8 @@ pub const USER_METADATA_NAME_MAX: usize = 128;
 pub const RICH_PATH_MAX: usize = 1024;
 /// `failure_reason` is 1..=this many bytes.
 pub const FAILURE_REASON_MAX: usize = 256;
+/// `backfill_after` is 1..=this many bytes (an object key, `ObjectKey::MAX_BYTES`).
+pub const BACKFILL_AFTER_MAX: usize = 1024;
 
 /// `source_kind` codes (§3.11 `source`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +126,10 @@ pub struct IndexDefinition {
     pub watermark: Option<IndexWatermark>,
     #[prost(string, tag = "12")]
     pub failure_reason: String,
+    /// The backfill's resume: the last object key it indexed (1..=[`BACKFILL_AFTER_MAX`] bytes), present only while
+    /// Building. A backfill page commits it with its entries; the flip to Ready clears it.
+    #[prost(bytes = "vec", tag = "13")]
+    pub backfill_after: Vec<u8>,
 }
 
 impl IndexDefinition {
@@ -232,6 +238,12 @@ impl Body for IndexDefinition {
         } else if !self.failure_reason.is_empty() {
             return Err(bad("failure_reason outside failed"));
         }
+        if self.backfill_after.len() > BACKFILL_AFTER_MAX {
+            return Err(bad("backfill_after above 1024 bytes"));
+        }
+        if state != IndexState::Building && !self.backfill_after.is_empty() {
+            return Err(bad("backfill_after outside building"));
+        }
         Ok(())
     }
 }
@@ -281,6 +293,13 @@ mod tests {
     fn the_rules_refuse_defaults_and_broken_couplings() {
         let ok = IndexDefinition::builtin_content_type([9; 16], IndexState::Building, None);
         assert!(encode_body(&ok).is_ok());
+        // a Building definition carries its backfill resume (up to an object key's 1024 bytes) and round-trips it
+        let resumed = IndexDefinition {
+            backfill_after: vec![b'k'; BACKFILL_AFTER_MAX],
+            ..ok.clone()
+        };
+        let bytes = encode_body(&resumed).unwrap();
+        assert_eq!(decode_body::<IndexDefinition>(&bytes).unwrap(), resumed);
         let failed = IndexDefinition {
             state: IndexState::Failed as u32,
             failure_reason: "backfill aborted".into(),
@@ -361,6 +380,20 @@ mod tests {
             },
             IndexDefinition {
                 failure_reason: "x".repeat(257),
+                ..failed.clone()
+            },
+            IndexDefinition {
+                backfill_after: vec![b'k'; BACKFILL_AFTER_MAX + 1],
+                ..ok.clone()
+            },
+            IndexDefinition {
+                backfill_after: b"k".to_vec(),
+                state: IndexState::Ready as u32,
+                watermark: Some(wm(1)),
+                ..ok.clone()
+            },
+            IndexDefinition {
+                backfill_after: b"k".to_vec(),
                 ..failed.clone()
             },
         ];

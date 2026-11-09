@@ -2610,6 +2610,40 @@ fn preserve_an_nvstx_session_counts_and_tears_down() {
     product_shapes(&b, true);
 }
 
+/// R4 (XO, 8 November 2026): each GET window of the nv-stx arm records `proc_io`, the `/proc/<pid>/io` bytes of the
+/// lb, storage, PD and TiKV (by nvstx.pids) between the window's start and end. PRESERVE: storage's read is the bytes
+/// the stub client moved, TiKV's its metadata bytes, and the lb's 0 (readable, unchanged). DENY: PD's file is
+/// unreadable, so its fields are null, never 0.
+#[test]
+fn preserve_an_nvstx_get_window_records_proc_io_and_an_unreadable_one_is_null() {
+    let b = Bed::new(
+        "nvprocio",
+        json!({"arm": "nvstx", "config": {"tiers": get_tier()}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        let io = &s["proc_io"];
+        // the stub client's GET: 0.5 GB/s for the 1 s window, read from the drive by storage
+        assert_eq!(io["storage"]["read_bytes"], json!(500_000_000), "{s}");
+        assert_eq!(io["storage"]["write_bytes"], json!(0), "{s}");
+        assert_eq!(
+            io["tikv"],
+            json!({"read_bytes": 4096, "write_bytes": 512}),
+            "{s}"
+        );
+        assert_eq!(io["lb"], json!({"read_bytes": 0, "write_bytes": 0}), "{s}");
+        assert_eq!(
+            io["pd"],
+            json!({"read_bytes": null, "write_bytes": null}),
+            "an unreadable file is null, never 0: {s}"
+        );
+    }
+}
+
 /// DENY: the nv-stx arm's listener rows. A wildcard lb bind, a TCP row of storage (unix sockets only), and a PD row
 /// on the SF address stop at `listener.*`; the teardown still completes and removes both directories and the hosts
 /// line.

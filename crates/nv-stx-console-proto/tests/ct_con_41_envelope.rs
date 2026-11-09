@@ -102,6 +102,23 @@ fn request_expect(r: &ChannelRequest) -> String {
         format!("rev={}", opt(r.expected_revision.as_deref())),
         format!("headers={}", headers(&r.headers)),
         format!("ttl={}", r.ttl_ms),
+        format!(
+            "dev={}",
+            r.dev.as_ref().map_or_else(
+                || "-".to_owned(),
+                |d| format!(
+                    "{}/{}/{}/{}/{}/{}/{}",
+                    hex(d.node_id.as_bytes()),
+                    d.binding_generation,
+                    hex(d.principal.as_bytes()),
+                    hex(d.dev_session_id.as_bytes()),
+                    d.development_epoch,
+                    d.grant_id
+                        .map_or_else(|| "-".to_owned(), |g| hex(g.as_bytes())),
+                    d.ttl_ms
+                )
+            )
+        ),
         format!("body={}", hx(r.body.bytes())),
         format!("crit={}", crit(&r.critical_keys)),
     ]
@@ -230,9 +247,13 @@ fn ct_con_41_envelope_vectors_cover_every_message_and_class() {
         .collect();
     for want in [
         "request key-13-present",
-        "request key-14-present",
         "request key-15-present",
-        "request critical-lists-14-absent",
+        // T6a (nv-stx3's ruling): key 14 is built; a dev.* op needs it, nothing else may carry it, and its map
+        // refuses an unknown key
+        "request dev-op-without-key-14",
+        "request key-14-on-a-route",
+        "request key-14-on-a-con-op",
+        "request dev-unknown-key-8",
         "request body-streamed",
         "response body-streamed",
         "request op-path-local",
@@ -405,9 +426,22 @@ fn ct_con_41_encoders_refuse_what_decoders_refuse() {
     };
     // RN-1: a critical list naming an unbuilt key
     assert_eq!(
-        refused(&|r| r.critical_keys = vec![14]),
-        BodyError::UnknownCriticalKey(14)
+        refused(&|r| r.critical_keys = vec![13]),
+        BodyError::UnknownCriticalKey(13)
     );
+    // T6a: key 14 exactly with a dev.* op, and its ttl_ms in range
+    let dev: ChannelRequest = accepted("request", "dev-binding", ChannelRequest::decode);
+    let binding = dev.dev.clone().unwrap();
+    assert_eq!(refused(&|r| r.dev = Some(binding.clone())).class(), "Rule");
+    let mut no_binding = dev.clone();
+    no_binding.dev = None;
+    assert_eq!(no_binding.encode().unwrap_err().class(), "Rule");
+    let mut short = dev.clone();
+    if let Some(d) = short.dev.as_mut() {
+        d.ttl_ms = 999;
+    }
+    assert_eq!(short.encode().unwrap_err().class(), "Rule");
+    assert!(dev.encode().is_ok());
     assert_eq!(refused(&|r| r.ttl_ms = 999).class(), "Rule");
     assert_eq!(refused(&|r| r.ttl_ms = 900_001).class(), "Rule");
     assert_eq!(
@@ -466,4 +500,157 @@ fn ct_con_41_encoders_refuse_what_decoders_refuse() {
     assert!(p.encode().is_ok());
     p.credential_chain.clear();
     assert_eq!(p.encode().unwrap_err().class(), "Rule");
+}
+
+/// WP-D1-01 T6c, the `dev.capabilities.get` answer (nv-stx3's ruling): ALLOW the empty answer and a full one round
+/// trip byte-exactly, and `dev.capabilities.get` carries group `dev`; DENY (`Rule`, on encode and on decode) an
+/// unordered or repeated list, an op outside `dev.*`, an empty fault name and a list over the bound.
+#[test]
+fn dev_capabilities_answer_round_trips_and_refuses_unordered_or_foreign_lists() {
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_CAPABILITIES_GET_OP, DevCapabilities, MAX_DEV_CAPABILITIES, console_op_group,
+    };
+    assert_eq!(
+        console_op_group(DEV_CAPABILITIES_GET_OP),
+        Some(ActionGroup::Dev)
+    );
+    assert_eq!(console_op_group("dev.traces.query"), None);
+    let full = DevCapabilities {
+        ops: vec!["dev.capabilities.get".into(), "dev.state.snapshot".into()],
+        debug: vec![1, 4],
+        faults: vec!["io.put.after_stage".into()],
+        critical_keys: Vec::new(),
+    };
+    for c in [DevCapabilities::default(), full.clone()] {
+        let b = c.encode().unwrap();
+        let back = DevCapabilities::decode(&b).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(back.encode().unwrap(), b);
+    }
+    let raw = |ops: Vec<DValue>, debug: Vec<DValue>, faults: Vec<DValue>| {
+        nv_stx_dcbor::encode(&DValue::Map(vec![
+            (DValue::Uint(1), DValue::Array(ops)),
+            (DValue::Uint(2), DValue::Array(debug)),
+            (DValue::Uint(3), DValue::Array(faults)),
+        ]))
+        .unwrap()
+    };
+    let t = |s: &str| DValue::Text(s.to_owned());
+    let mut bad = Vec::new();
+    let mut c = full.clone();
+    c.ops.reverse();
+    bad.push((c, raw(vec![t("dev.z"), t("dev.a")], vec![], vec![])));
+    let mut c = full.clone();
+    c.ops = vec!["con.delegation.update".into()];
+    bad.push((c, raw(vec![t("con.delegation.update")], vec![], vec![])));
+    let mut c = full.clone();
+    c.debug = vec![4, 4];
+    bad.push((
+        c,
+        raw(vec![], vec![DValue::Uint(4), DValue::Uint(4)], vec![]),
+    ));
+    let mut c = full.clone();
+    c.faults = vec![String::new()];
+    bad.push((c, raw(vec![], vec![], vec![t("")])));
+    let mut c = full;
+    c.faults = (0..=MAX_DEV_CAPABILITIES)
+        .map(|i| format!("f{i:03}"))
+        .collect();
+    let long: Vec<DValue> = c.faults.iter().map(|f| t(f)).collect();
+    bad.push((c, raw(vec![], vec![], long)));
+    for (c, bytes) in bad {
+        assert_eq!(c.encode().unwrap_err().class(), "Rule", "{c:?}");
+        assert_eq!(
+            DevCapabilities::decode(&bytes).unwrap_err().class(),
+            "Rule",
+            "{c:?}"
+        );
+    }
+}
+
+/// WP-D1-01 T6d, the `dev.state.snapshot` answer (nv-stx3's ruling (5)): ALLOW with and without `loaded_core`, byte-exact
+/// round trips, and the op carries group `dev`; DENY (`Rule`) a generation or epoch of 0, a mode outside 0-4, a digest
+/// that is not 32 bytes and a missing key.
+#[test]
+fn dev_state_snapshot_round_trips_and_refuses_zero_generations_and_unknown_modes() {
+    use std::num::NonZeroU64;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_STATE_SNAPSHOT_OP, DevStateSnapshot, console_op_group,
+    };
+    use nv_stx_console_proto::hello::ModeCode;
+    use nv_stx_types::ArtifactDigest;
+    assert_eq!(
+        console_op_group(DEV_STATE_SNAPSHOT_OP),
+        Some(ActionGroup::Dev)
+    );
+    let s = DevStateSnapshot {
+        binding_generation: NonZeroU64::new(3).unwrap(),
+        credential_generation: NonZeroU64::new(2).unwrap(),
+        delegation_revision: 4,
+        key_epoch: 1,
+        mode: ModeCode::Development,
+        development_epoch: NonZeroU64::new(5).unwrap(),
+        journal_high_seq: 77,
+        loaded_core: None,
+        critical_keys: Vec::new(),
+    };
+    let with_core = DevStateSnapshot {
+        loaded_core: Some(ArtifactDigest([0xab; 32])),
+        ..s.clone()
+    };
+    for x in [s, with_core] {
+        let b = x.encode().unwrap();
+        let back = DevStateSnapshot::decode(&b).unwrap();
+        assert_eq!(back, x);
+        assert_eq!(back.encode().unwrap(), b);
+    }
+    let map = |entries: Vec<(u64, DValue)>| {
+        nv_stx_dcbor::encode(&DValue::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (DValue::Uint(k), v))
+                .collect(),
+        ))
+        .unwrap()
+    };
+    let good = |k: u64| -> DValue {
+        match k {
+            1 | 2 | 6 => DValue::Uint(1),
+            5 => DValue::Uint(2),
+            _ => DValue::Uint(0),
+        }
+    };
+    let with = |k: u64, v: Option<DValue>| {
+        let e: Vec<(u64, DValue)> = (1..=7)
+            .filter_map(|i| {
+                if i == k {
+                    v.clone().map(|v| (i, v))
+                } else {
+                    Some((i, good(i)))
+                }
+            })
+            .chain((k == 8).then(|| (8, v.clone().unwrap())))
+            .collect();
+        map(e)
+    };
+    assert!(DevStateSnapshot::decode(&with(0, None)).is_ok());
+    for (k, v) in [
+        (1, Some(DValue::Uint(0))),
+        (2, Some(DValue::Uint(0))),
+        (6, Some(DValue::Uint(0))),
+        (5, Some(DValue::Uint(5))),
+        (8, Some(DValue::Bytes(vec![1; 31]))),
+        (7, None),
+    ] {
+        assert_eq!(
+            DevStateSnapshot::decode(&with(k, v.clone()))
+                .unwrap_err()
+                .class(),
+            "Rule",
+            "key {k} = {v:?}"
+        );
+    }
 }

@@ -1,0 +1,894 @@
+//! The bench arm (A) crash replay's rule and its R1-R3, R5 tests (`small-put-parity-replay.md` §7), over a metadata
+//! double: the heads as the replay port reads them, the publications it records, and the markers they leave.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::Representation;
+use nv_stx_errors::{Deadline, NvStxError, io, md};
+use nv_stx_format::desc::{FlushProfile, Qualification};
+use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::Cbe;
+use nv_stx_types::context::{
+    AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary, RequestContext,
+    StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, NamespaceEpoch,
+    PipelineGeneration, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::id::{AuditEventKind, BucketId, IdKind, OutboxEventKind, TypedId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::repr::ReprTag;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+use nv_stx_object_io::pipeline::reconcile::MarkerState;
+
+use super::bench_ack::Job;
+use super::bench_replay::{
+    Decision, EventIds, Head, LOCK_SETTLE_PASSES, LOCK_SETTLE_PAUSE, RecoveryLive, ReplayPort,
+    Replayed, Settled, decide, replay_namespace, settle_until_clear,
+};
+
+fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    TypedId::from_bytes(b).unwrap()
+}
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(n),
+    }
+}
+
+const NS: u8 = 0xA1;
+const BUCKET: u8 = 0x14;
+const OTHER_BUCKET: u8 = 0x15;
+
+fn principal() -> PrincipalContext {
+    PrincipalContext {
+        principal: tid(0x08),
+        kind: PrincipalKind::LocalUser,
+        home: PrincipalHome::Tenant(tid(0x01)),
+        credential: CredentialRef {
+            id: tid(0x07),
+            generation: CredentialGeneration::new(1).unwrap(),
+        },
+        authority: AuthorityScope::Cluster(tid(0x12)),
+    }
+}
+
+fn bucket_ctx(b: u8) -> BucketContext {
+    BucketContext {
+        bucket: tid(b),
+        bucket_generation: BucketGeneration::new(1).unwrap(),
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    }
+}
+
+fn local() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x05),
+        role: ServiceRole::Storage,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(0x0A),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+/// Namespace NS's live view, owning BUCKET only.
+fn live() -> RecoveryLive {
+    RecoveryLive {
+        local: local(),
+        scope: ns(NS),
+        namespace: Some(LiveNamespace {
+            profile: NamespaceProfileRef {
+                profile_id: tid(0x09),
+                profile_version: ProfileVersion::new(3).unwrap(),
+                trust_class: TrustClass::TrustedInfrastructure,
+            },
+            policy_generation: PolicyGeneration::new(4).unwrap(),
+            storage_format: StorageFormatVersion(1),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        }),
+        buckets: HashMap::from([(tid(BUCKET), bucket_ctx(BUCKET))]),
+    }
+}
+
+/// A 1-sync meta of `key` in `bucket`, generation and commit `g`, answered at `at`, with its carrier's receipt.
+fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
+    let mut id = [0u8; 16];
+    id[15] = g;
+    let mut commit = [0xC0u8; 16];
+    commit[15] = g;
+    let mut b = [0u8; 16];
+    b[15] = bucket;
+    let m = ObjectMetaV1 {
+        bucket: b,
+        generation: id,
+        commit_id: commit,
+        manifest_id: [0x4D; 16],
+        policy_generation: 4,
+        placement_generation: 1,
+        committed_at_ns: at,
+        logical_length: 65_536,
+        sha256: [g; 32],
+        etag: b"\"e\"".to_vec(),
+        key: key.to_vec(),
+        content_type: b"application/octet-stream".to_vec(),
+        principal: principal().to_cbe_vec(),
+        user_metadata: Vec::new(),
+        records: Vec::new(),
+        carrier_is_object: true,
+    };
+    let tag = |code| ReprTag { code, version: 1 };
+    let r = DurabilityReceipt {
+        receipt_version: 1,
+        record_id: tid(0x60 + g),
+        tenant: tid(0x01),
+        namespace: tid(NS),
+        security_domain: tid(0x0F),
+        node: tid(0x05),
+        locator: RecordLocatorV1 {
+            span_len: 73_728,
+            offset: 8192 * u64::from(g),
+            segment_generation: 1,
+            pool_id: [0x31; 16],
+            allocation_id: [0x32; 16],
+            segment_id: [0x33; 16],
+            prefix_crc: 7,
+        },
+        allocation_generation: 1,
+        logical_length: 65_536,
+        stored_length: 65_536,
+        prefix_crc32c: 7,
+        payload_crc32c: 2,
+        representation: Representation {
+            representation_version: 1,
+            chunking: tag(0x0301),
+            checksum_code: 1,
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+        },
+        flush_profile: FlushProfile::XfsBufferedFdatasync,
+        qualification: Qualification::DevelopmentOnly,
+        sync_seq: 0,
+        writer_epoch: 1,
+        staging_lease_id: tid(0x70),
+        provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+        scope_capability: tid(0x71),
+    };
+    (m, r)
+}
+
+/// One recorded publication: key, generation, commit and the first half of the verdict digest.
+type Published = (Vec<u8>, [u8; 16], [u8; 16], [u8; 16]);
+
+/// The metadata double: the head of each key, the markers committed, and every publication the replay ran.
+#[derive(Default)]
+struct Md {
+    heads: RefCell<HashMap<(BucketId, Vec<u8>), Head>>,
+    markers: RefCell<BTreeSet<[u8; 16]>>,
+    /// Commits withdrawn earlier (an `Abandoned` marker).
+    abandoned: RefCell<BTreeSet<[u8; 16]>>,
+    published: RefCell<Vec<Published>>,
+    contexts: RefCell<Vec<(NamespaceScope, BucketId, PrincipalContext)>>,
+    /// The batched head read: `None` answers an error (the default, as a port without one), `Some(true)` answers from
+    /// `heads`, `Some(false)` answers one entry short.
+    batched: Cell<Option<bool>>,
+    /// The per-object head reads the replay made.
+    head_reads: Cell<u32>,
+    /// Every lock settle, batched read and per-object head read, in call order.
+    events: RefCell<Vec<&'static str>>,
+    /// The lock settle fails.
+    settle_fails: Cell<bool>,
+}
+
+impl ReplayPort for Md {
+    fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
+        assert_eq!(*scope, ns(NS));
+        self.events.borrow_mut().push("settle");
+        if self.settle_fails.get() {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        Ok(Settled {
+            passes: 1,
+            before: 0,
+            left: 0,
+        })
+    }
+
+    fn current_generations(
+        &self,
+        scope: &NamespaceScope,
+        keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
+        assert_eq!(*scope, ns(NS));
+        self.events.borrow_mut().push("batch");
+        let mut out: Vec<Option<[u8; 16]>> = keys
+            .iter()
+            .map(|(b, k)| {
+                self.heads
+                    .borrow()
+                    .get(&(*b, k.as_bytes().to_vec()))
+                    .map(|h| h.generation)
+            })
+            .collect();
+        match self.batched.get() {
+            None => Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()),
+            Some(true) => Ok(out),
+            Some(false) => {
+                out.pop();
+                Ok(out)
+            }
+        }
+    }
+
+    fn head(
+        &self,
+        _: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError> {
+        self.head_reads.set(self.head_reads.get() + 1);
+        self.events.borrow_mut().push("head");
+        Ok(self
+            .heads
+            .borrow()
+            .get(&(bucket, key.as_bytes().to_vec()))
+            .copied())
+    }
+
+    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        // the marker is written expected absent: an existing one refuses the publication
+        if !self.markers.borrow_mut().insert(*job.commit_id.as_bytes()) {
+            return Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build());
+        }
+        self.heads.borrow_mut().insert(
+            (job.put.bucket, job.put.key.as_bytes().to_vec()),
+            Head {
+                generation: *job.put.generation.as_bytes(),
+                committed_at_ns: Some(job.committed_at_ns),
+            },
+        );
+        self.published.borrow_mut().push((
+            job.put.key.as_bytes().to_vec(),
+            *job.put.generation.as_bytes(),
+            *job.commit_id.as_bytes(),
+            *job.verdict.digest().first_chunk::<16>().unwrap(),
+        ));
+        self.contexts
+            .borrow_mut()
+            .push((*job.ctx.scope(), job.put.bucket, *job.ctx.principal()));
+        Ok(())
+    }
+
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
+        let c = job.commit_id.as_bytes();
+        Ok(if self.abandoned.borrow().contains(c) {
+            MarkerState::Abandoned
+        } else if self.markers.borrow().contains(c) {
+            MarkerState::Committed
+        } else {
+            MarkerState::Absent
+        })
+    }
+}
+
+fn run(md: &Md, metas: Vec<(ObjectMetaV1, DurabilityReceipt)>) -> Result<Replayed, NvStxError> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    replay_namespace(md, &live(), metas, &dl, &mut ids, &mut |_| false)
+}
+
+fn gen_id(g: u8) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[15] = g;
+    id
+}
+
+/// The §3 rule: no head or an older one publishes; the meta's own version is current; a head as new or newer, or of
+/// unknown age, is never overwritten.
+#[test]
+fn the_rule_publishes_only_over_no_head_or_an_older_one() {
+    let h = |g, at| {
+        Some(Head {
+            generation: gen_id(g),
+            committed_at_ns: at,
+        })
+    };
+    assert_eq!(decide(gen_id(1), 100, None), Decision::Publish);
+    assert_eq!(decide(gen_id(1), 100, h(2, Some(99))), Decision::Publish);
+    assert_eq!(decide(gen_id(1), 100, h(1, Some(100))), Decision::Current);
+    assert_eq!(
+        decide(gen_id(1), 100, h(2, Some(100))),
+        Decision::Superseded
+    );
+    assert_eq!(
+        decide(gen_id(1), 100, h(2, Some(101))),
+        Decision::Superseded
+    );
+    assert_eq!(decide(gen_id(1), 100, h(2, None)), Decision::Superseded);
+}
+
+/// T1 (R1): an answered PUT whose publication never committed is published by the replay, with its own generation,
+/// commit and digest, under a context of its namespace, its bucket and the PUT's principal.
+#[test]
+fn t1_an_unpublished_answered_put_is_published() {
+    let md = Md::default();
+    let n = run(&md, vec![meta(BUCKET, b"k1", 1, 100)]).unwrap();
+    assert_eq!(n.published, 1);
+    assert_eq!(
+        *md.published.borrow(),
+        vec![(
+            b"k1".to_vec(),
+            gen_id(1),
+            meta(BUCKET, b"k1", 1, 100).0.commit_id,
+            [1; 16]
+        )]
+    );
+    assert_eq!(
+        *md.contexts.borrow(),
+        vec![(ns(NS), tid(BUCKET), principal())]
+    );
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k1".to_vec())].generation,
+        gen_id(1)
+    );
+}
+
+/// The lock a crashed publication left (#1503 crash test, 8 November 2026: TxnNotFound on the ObjectHead primary until
+/// it cleared): `step` answers `MD_CONFLICT` for the next `left` calls, then the store answers as `md`.
+struct OrphanLock<'a> {
+    md: &'a Md,
+    step: &'static str,
+    left: std::cell::Cell<u32>,
+}
+
+impl OrphanLock<'_> {
+    fn locked(&self, step: &'static str) -> Result<(), NvStxError> {
+        if step == self.step && self.left.get() > 0 {
+            self.left.set(self.left.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build());
+        }
+        Ok(())
+    }
+}
+
+impl ReplayPort for OrphanLock<'_> {
+    fn head(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError> {
+        self.locked("head")?;
+        self.md.head(ctx, bucket, key)
+    }
+    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        self.locked("publish")?;
+        self.md.publish(job)
+    }
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
+        self.locked("marker")?;
+        self.md.marker(job)
+    }
+}
+
+fn run_waiting(
+    port: &dyn ReplayPort,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    wait: &mut dyn FnMut(u32) -> bool,
+) -> Result<Replayed, NvStxError> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    replay_namespace(port, &live(), metas, &dl, &mut ids, wait)
+}
+
+/// A crashed publication's orphan lock is waited out, at any step: the replay completes and publishes each answered
+/// PUT exactly once, after as many waits as the lock held.
+#[test]
+fn an_orphan_lock_of_a_crashed_publication_is_waited_out_and_the_replay_completes() {
+    for step in ["head", "marker", "publish"] {
+        let md = Md::default();
+        let lock = OrphanLock {
+            md: &md,
+            step,
+            left: std::cell::Cell::new(3),
+        };
+        let mut waits = Vec::new();
+        let n = run_waiting(
+            &lock,
+            vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)],
+            &mut |a| {
+                waits.push(a);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(n.published, 2, "{step}");
+        assert_eq!(
+            waits,
+            vec![0, 1, 2],
+            "{step}: one wait per conflict, attempts counted"
+        );
+        assert_eq!(
+            md.published.borrow().len(),
+            2,
+            "{step}: never published twice"
+        );
+    }
+}
+
+/// A lock that never clears fails the start closed once the wait gives up (the next start tries again), and nothing
+/// is published past it; an error that is not a conflict is never waited on.
+#[test]
+fn a_lock_that_never_clears_fails_the_replay_closed_and_other_errors_are_never_waited() {
+    let md = Md::default();
+    let lock = OrphanLock {
+        md: &md,
+        step: "head",
+        left: std::cell::Cell::new(u32::MAX),
+    };
+    let mut waits = 0u32;
+    let e = run_waiting(&lock, vec![meta(BUCKET, b"k1", 1, 100)], &mut |_| {
+        waits += 1;
+        waits < 5
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_CONFLICT);
+    assert_eq!(waits, 5);
+    assert!(md.published.borrow().is_empty());
+    // not a conflict: an unpublished 2-sync meta fails closed at once
+    let mut two = meta(BUCKET, b"k2", 2, 101);
+    two.0.carrier_is_object = false;
+    let mut waited = false;
+    let e = run_waiting(&md, vec![two], &mut |_| {
+        waited = true;
+        true
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    assert!(!waited);
+    // the budget: a start past it never waits again
+    let past = Instant::now()
+        .checked_sub(super::bench_replay::CONFLICT_BUDGET)
+        .unwrap();
+    assert!(!super::bench_replay::conflict_wait(past)(0));
+}
+
+/// T2 (R3): a second replay over the same blocks publishes nothing (each version is current), and a meta whose
+/// object was published then removed (no head, its marker committed) is settled, never published twice.
+#[test]
+fn t2_replay_is_idempotent() {
+    let md = Md::default();
+    let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
+    assert_eq!(run(&md, metas.clone()).unwrap().published, 2);
+    let again = run(&md, metas.clone()).unwrap();
+    assert_eq!((again.published, again.current), (0, 2));
+    assert_eq!(md.published.borrow().len(), 2);
+    // k2 deleted since (its head gone, its marker stays): settled by the marker
+    md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
+    let third = run(&md, metas).unwrap();
+    assert_eq!((third.published, third.current, third.settled), (0, 1, 1));
+    assert_eq!(md.published.borrow().len(), 2);
+}
+
+/// T3 (R2): an older answered PUT never replaces a newer current version, and two pending PUTs of one key end with
+/// the later one current whatever the scan order.
+#[test]
+fn t3_an_older_put_never_replaces_a_newer_version() {
+    let md = Md::default();
+    md.heads.borrow_mut().insert(
+        (tid(BUCKET), b"k".to_vec()),
+        Head {
+            generation: gen_id(9),
+            committed_at_ns: Some(200),
+        },
+    );
+    let n = run(&md, vec![meta(BUCKET, b"k", 1, 100)]).unwrap();
+    assert_eq!((n.published, n.superseded), (0, 1));
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(9)
+    );
+    // two unpublished answers of one key, the later one scanned first
+    let md = Md::default();
+    let n = run(
+        &md,
+        vec![meta(BUCKET, b"j", 3, 300), meta(BUCKET, b"j", 2, 250)],
+    )
+    .unwrap();
+    assert_eq!(n.published, 2);
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"j".to_vec())].generation,
+        gen_id(3)
+    );
+}
+
+/// T5 (R5): DENY, a meta naming a bucket its namespace does not own is refused by the kernel and never published;
+/// ALLOW, the namespace's own bucket in the same replay is published.
+#[test]
+fn t5_a_meta_of_another_namespaces_bucket_is_never_published() {
+    let md = Md::default();
+    let n = run(
+        &md,
+        vec![meta(OTHER_BUCKET, b"x", 1, 100), meta(BUCKET, b"y", 2, 101)],
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (1, 1));
+    assert_eq!(
+        *md.contexts.borrow(),
+        vec![(ns(NS), tid(BUCKET), principal())]
+    );
+    assert!(
+        !md.heads
+            .borrow()
+            .contains_key(&(tid(OTHER_BUCKET), b"x".to_vec()))
+    );
+}
+
+/// The marks of the fast-classification tests: k1 is current (its head is its own g1), k2's head is an older g9, k3 has
+/// no head.
+fn fast_case() -> (Md, Vec<(ObjectMetaV1, DurabilityReceipt)>) {
+    let md = Md::default();
+    for (k, g, at) in [(&b"k1"[..], 1, 100), (&b"k2"[..], 9, 50)] {
+        md.heads.borrow_mut().insert(
+            (tid(BUCKET), k.to_vec()),
+            Head {
+                generation: gen_id(g),
+                committed_at_ns: Some(at),
+            },
+        );
+    }
+    md.markers
+        .borrow_mut()
+        .insert(meta(BUCKET, b"k1", 1, 100).0.commit_id);
+    let metas = vec![
+        meta(BUCKET, b"k1", 1, 100),
+        meta(BUCKET, b"k2", 2, 100),
+        meta(BUCKET, b"k3", 3, 100),
+    ];
+    (md, metas)
+}
+
+/// (A) fast classification (XO, 9 November 2026): a mark whose head, in the one batched read, is its own generation is
+/// Current with no per-object step; a head of another generation and no head go to the per-object step, which
+/// publishes them.
+#[test]
+fn a_mark_whose_batched_head_is_its_own_generation_is_current_without_a_per_object_step() {
+    let (md, metas) = fast_case();
+    md.batched.set(Some(true));
+    let n = run(&md, metas).unwrap();
+    assert_eq!((n.current, n.fast, n.published), (1, 1, 2));
+    // k2 and k3 only: k1 was never read on its own
+    assert_eq!(md.head_reads.get(), 2);
+    let keys: Vec<Vec<u8>> = md.published.borrow().iter().map(|p| p.0.clone()).collect();
+    assert_eq!(keys, vec![b"k2".to_vec(), b"k3".to_vec()]);
+}
+
+/// Fail closed to the slow path: a failed batched read, or one that answers the wrong count, classifies nothing; every
+/// mark takes the per-object step and the outcome is the same as with no batched read at all.
+#[test]
+fn a_failed_or_short_batched_read_sends_every_mark_to_the_per_object_step() {
+    for batched in [None, Some(false)] {
+        let (md, metas) = fast_case();
+        md.batched.set(batched);
+        let n = run(&md, metas).unwrap();
+        assert_eq!((n.current, n.fast, n.published), (1, 0, 2), "{batched:?}");
+        assert_eq!(md.head_reads.get(), 3, "{batched:?}");
+    }
+}
+
+/// Never Current on a doubt: a mark of a bucket the namespace does not own is not classified even when a head of its
+/// own generation answers; the per-object step refuses it (concealed), never counts it current.
+#[test]
+fn a_mark_of_a_bucket_the_namespace_does_not_own_is_never_fast_current() {
+    let md = Md::default();
+    md.heads.borrow_mut().insert(
+        (tid(OTHER_BUCKET), b"x".to_vec()),
+        Head {
+            generation: gen_id(1),
+            committed_at_ns: Some(100),
+        },
+    );
+    md.batched.set(Some(true));
+    let n = run(&md, vec![meta(OTHER_BUCKET, b"x", 1, 100)]).unwrap();
+    assert_eq!((n.refused, n.current, n.fast), (1, 0, 0));
+}
+
+/// Fail closed: an unpublished 2-sync meta (not replayed by the arm) and a meta whose principal does not decode stop
+/// the replay; nothing after them is published.
+#[test]
+fn an_unreplayable_meta_fails_the_replay_closed() {
+    let md = Md::default();
+    let (mut two, r) = meta(BUCKET, b"a", 1, 100);
+    two.carrier_is_object = false;
+    two.records = vec![nv_stx_format::object_meta::MetaRecordRef {
+        record_id: [0x61; 16],
+        locator: r.locator,
+    }];
+    let e = run(&md, vec![(two, r)]).unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    let (mut bad, r) = meta(BUCKET, b"b", 2, 100);
+    bad.principal = vec![0xFF; 8];
+    assert_eq!(
+        run(&md, vec![(bad, r)]).unwrap_err().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    assert!(md.published.borrow().is_empty());
+}
+
+/// HIGH 2 of the #replay review: a commit withdrawn earlier (its marker `Abandoned`) is reported as a named loss and
+/// the replay goes on (no start that fails forever); nothing is published for it, and the marker is only read. The
+/// key next to it is published.
+#[test]
+fn a_withdrawn_commit_is_a_named_loss_never_a_boot_loop() {
+    let md = Md::default();
+    let (gone, r) = meta(BUCKET, b"gone", 1, 100);
+    md.abandoned.borrow_mut().insert(gone.commit_id);
+    let n = run(&md, vec![(gone, r), meta(BUCKET, b"kept", 2, 101)]).unwrap();
+    assert_eq!((n.withdrawn, n.published), (1, 1));
+    assert_eq!(md.published.borrow().len(), 1);
+    assert!(
+        !md.markers
+            .borrow()
+            .contains(&meta(BUCKET, b"gone", 1, 100).0.commit_id)
+    );
+}
+
+/// The background publications' head-age guard (XO, 8 Nov: last writer wins). Two answered PUTs of one key whose
+/// publications complete in reverse order: the newer publishes first, then the older one is published through
+/// `publish_settled`, whose `HeadOlderThan` guard (G3 on the locked head, modelled here as the publication does) refuses
+/// it: the newer stays current, the older is `Ok` (superseded, nothing written). In answer order both publish.
+#[test]
+fn a_late_older_publication_never_replaces_a_newer_version() {
+    use super::bench_ack::publish_settled;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let older = job_of(meta(BUCKET, b"k", 1, 100));
+    let newer = job_of(meta(BUCKET, b"k", 2, 200));
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &newer).unwrap();
+    publish_settled(&md, rt.handle(), &older).unwrap();
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(2), 200)));
+    assert_eq!(
+        md.commits.lock().unwrap().len(),
+        1,
+        "the older one wrote nothing"
+    );
+    // PRESERVE: in answer order the later one replaces the earlier
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &older).unwrap();
+    publish_settled(&md, rt.handle(), &newer).unwrap();
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(2), 200)));
+    assert_eq!(md.commits.lock().unwrap().len(), 2);
+}
+
+/// The [`Job`] replay would build for `m` (one key's head, as the publication sees it).
+fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
+    use std::cell::Cell;
+    let captured: Cell<Option<Job>> = Cell::new(None);
+    struct Capture<'a>(&'a Cell<Option<Job>>);
+    impl ReplayPort for Capture<'_> {
+        fn head(
+            &self,
+            _: &RequestContext,
+            _: BucketId,
+            _: &ObjectKey,
+        ) -> Result<Option<Head>, NvStxError> {
+            Ok(None)
+        }
+        fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+            self.0.set(Some(Job {
+                ctx: job.ctx.clone(),
+                put: job.put.clone(),
+                verdict: job.verdict,
+                ready: nv_stx_object_io::pipeline::put::PutReady::recovered(
+                    job.commit_id,
+                    job.ready.logical_length(),
+                    *job.ready.sha256(),
+                    job.ready.receipts()[0].clone(),
+                )
+                .unwrap()
+                .0,
+                commit_id: job.commit_id,
+                manifest_id: job.manifest_id,
+                etag: job.etag.clone(),
+                committed_at_ns: job.committed_at_ns,
+                placement_generation: job.placement_generation,
+                audit_event_id: job.audit_event_id,
+                outbox_event_id: job.outbox_event_id,
+                handoff_event_id: job.handoff_event_id,
+            }));
+            Ok(())
+        }
+        fn marker(&self, _: &Job) -> Result<MarkerState, NvStxError> {
+            Ok(MarkerState::Absent)
+        }
+    }
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        Ok((
+            tid::<AuditEventKind>(1),
+            tid::<OutboxEventKind>(1),
+            tid::<OutboxEventKind>(2),
+        ))
+    };
+    replay_namespace(
+        &Capture(&captured),
+        &live(),
+        vec![m],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    captured.take().unwrap()
+}
+
+/// A publication port over one key's head that evaluates the arm's head-age guard as G3 does on the locked head.
+#[derive(Default)]
+struct Guarded {
+    head: std::sync::Mutex<Option<([u8; 16], i64)>>,
+    commits: std::sync::Mutex<Vec<[u8; 16]>>,
+}
+
+impl super::put::Publish for Guarded {
+    async fn publish(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        let mut head = self.head.lock().unwrap();
+        let PutCondition::HeadOlderThan(at) = req.put.conditional else {
+            panic!("the arm publishes under the head-age guard");
+        };
+        if head.is_some_and(|(_, h)| h >= at) {
+            return Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build());
+        }
+        *head = Some((*req.put.generation.as_bytes(), req.committed_at_ns));
+        self.commits.lock().unwrap().push(*req.commit_id.as_bytes());
+        Ok(nv_stx_object_io::pipeline::publication::PublishOutcome {
+            generation: req.put.generation,
+            version_seq: 1,
+            commit_id: req.commit_id,
+            commit_ts: 1,
+            superseded: None,
+            audit: None,
+        })
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("the arm never reconciles (an absent marker would be withdrawn)");
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
+}
+
+/// #94 lockwait run (XO, 9 November 2026): the crashed process's locks are settled once, before anything is read or
+/// classified; a failed settle changes nothing else (the replay goes on, fail closed as before).
+#[test]
+fn the_locks_are_settled_once_before_the_first_read_and_a_failed_settle_changes_no_outcome() {
+    let (md, metas) = fast_case();
+    md.batched.set(Some(true));
+    let n = run(&md, metas).unwrap();
+    let events = md.events.borrow().clone();
+    assert_eq!(events.first(), Some(&"settle"));
+    assert_eq!(events.iter().filter(|e| **e == "settle").count(), 1);
+    assert!(events.len() > 1, "{events:?}");
+
+    let (failing, metas) = fast_case();
+    failing.batched.set(Some(true));
+    failing.settle_fails.set(true);
+    assert_eq!(run(&failing, metas).unwrap(), n);
+    assert_eq!(failing.events.borrow().first(), Some(&"settle"));
+}
+
+/// The settle loop sweeps until no lock is left, pausing between two sweeps, and reports the first sweep's count.
+#[test]
+fn the_settle_loop_sweeps_until_no_lock_is_left() {
+    let mut answers = vec![(3usize, 3usize), (3, 1), (1, 0)].into_iter();
+    let mut paused = Vec::new();
+    let s =
+        settle_until_clear(&mut || Ok(answers.next().unwrap()), &mut |d| paused.push(d)).unwrap();
+    assert_eq!(
+        s,
+        Settled {
+            passes: 3,
+            before: 3,
+            left: 0
+        }
+    );
+    assert_eq!(paused, vec![LOCK_SETTLE_PAUSE; 2]);
+}
+
+/// A lock that never goes (a live transaction's) ends the loop at its bound, past the longest lock TTL; a failed sweep
+/// ends it with that sweep's error.
+#[test]
+fn the_settle_loop_is_bounded_and_a_failed_sweep_ends_it() {
+    let mut pauses = 0u32;
+    let s = settle_until_clear(&mut || Ok((1, 1)), &mut |_| pauses += 1).unwrap();
+    assert_eq!((s.passes, s.left), (LOCK_SETTLE_PASSES, 1));
+    assert_eq!(pauses, LOCK_SETTLE_PASSES - 1);
+    assert!(
+        LOCK_SETTLE_PAUSE * LOCK_SETTLE_PASSES > Duration::from_secs(20),
+        "the bound must outlast TiKV's longest lock TTL"
+    );
+
+    let mut calls = 0u32;
+    let e = settle_until_clear(
+        &mut || {
+            calls += 1;
+            if calls == 2 {
+                Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+            } else {
+                Ok((2, 2))
+            }
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(calls, 2);
+}

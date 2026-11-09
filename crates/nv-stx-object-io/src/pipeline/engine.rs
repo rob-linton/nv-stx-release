@@ -67,6 +67,11 @@ pub enum PutCondition {
     IfNoneMatchAny,
     /// Only if the current version's ETag equals these bytes.
     IfMatch(Vec<u8>),
+    /// BENCH ARM (A) ONLY (`bench-object-meta`; `small-put-parity-replay.md` §3): only if no current version exists or
+    /// the current one was committed before this time (`committed_at_ns`, the head summary's `last_modified_ns`), so an
+    /// older answered PUT published late never replaces a newer version (last writer wins). Never built from a request.
+    #[cfg(feature = "bench-object-meta")]
+    HeadOlderThan(i64),
 }
 
 /// A PUT as the exec server admits it (the API agreed with nv-stx8, 3 November 2026).

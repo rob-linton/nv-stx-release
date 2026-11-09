@@ -164,7 +164,7 @@ pub struct PinnedGenerations {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 8, 9, 10")]
+    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 7, 8, 9, 10")]
     pub kind: Option<target_identity::Kind>,
 }
 
@@ -197,8 +197,39 @@ pub mod target_identity {
         /// (S1.14 task 3, pilot) A CreateTenantPrincipal, unary.
         #[prost(message, tag = "10")]
         Principal(super::PrincipalTarget),
+        /// (S4.6 tagging slice 2) A PutObjectTagging or DeleteObjectTagging of one resolved version, unary: SEAM-08
+        /// §3.10's `Metadata` target, at the tag reserved for it.
+        #[prost(message, tag = "7")]
+        Metadata(super::MetadataTarget),
     }
 }
+
+/// (S4.6 tagging slice 2; the SEAM-08 §3.10 row is owed in the docs PR) A write of one resolved version's metadata,
+/// carrying a SEAM-14 kind 14 `ObjectMetadata` token with exactly `TAG` bound to the same version. `Dispatch.op` is the
+/// 2-byte big-endian `S3OperationId` of its operation (27 or 28), as a `Bucket` Dispatch's is.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct MetadataTarget {
+    /// [`METADATA_OP_PUT_TAGGING`] or [`METADATA_OP_DELETE_TAGGING`]; 0 and every other code are refused.
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key: Vec<u8>,
+    /// 16-byte `InternalGenerationId`: the version the lb resolved as current and the token binds.
+    #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
+    /// PUT_TAGGING: the new tag set (0-10 tags, keys strictly ascending; empty removes the set); DELETE_TAGGING: none.
+    #[prost(message, repeated, tag = "5")]
+    pub tags: Vec<Tag>,
+}
+
+/// `MetadataTarget.op`: PutObjectTagging (replace the version's tag set).
+pub const METADATA_OP_PUT_TAGGING: u32 = 1;
+/// `MetadataTarget.op`: DeleteObjectTagging (remove the version's tag set).
+pub const METADATA_OP_DELETE_TAGGING: u32 = 2;
 
 /// (S1.14 task 3, pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR) A CreateTenantPrincipal
 /// target, carrying a SEAM-14 kind 13 token whose binding target is `CreatePrincipal`. It names nothing but the

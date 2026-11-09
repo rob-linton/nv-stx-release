@@ -355,9 +355,14 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// host) and the SEAM-01 `[mint.kernel-kinds]` note are owed in lane nv-stx's docs PR; the test
 /// `storage_pilot_kinds_are_not_yet_kernel_issued_in_seam_02` fails once those rows name the kernel, so this list
 /// then moves into `kernel_issued!`.
+///
+/// (WP-D2-04 task 2, pilot allocation) And 0x0045 `JobId`, which the job coordinator inside nv-stx-storage mints for
+/// each job it enqueues (SEAM-16 §3.18.2, "any eligible storage instance"); its §3.2 cell says "Extension host", and the
+/// row naming storage's host is owed in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::JobKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -368,6 +373,10 @@ impl IssuedBy<Storage> for nv_stx_types::id::PrincipalKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::CredentialKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::CredentialKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::JobKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::JobKind {}
 
 /// A fresh ID of kind `K`, drawn from `entropy` for issuer `I`, which must be allowed to issue `K`.
 ///
@@ -622,14 +631,15 @@ mod tests {
         .into();
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
-        // (S1.14 task 3, pilot) and exactly the two pilot kinds beyond them
+        // (S1.14 task 3 and WP-D2-04 task 2, pilot) and exactly the three pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
+            admits::<nv_stx_types::id::JobKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
-        assert_eq!(pilot, [0x000F, 0x0018].into());
+        assert_eq!(pilot, [0x000F, 0x0018, 0x0045].into());
     }
 
     /// (S1.14 task 3, pilot) The storage pilot kinds are outside the kernel-issued set on both sides: not in
@@ -670,11 +680,13 @@ mod tests {
         let c = mint::<Storage, CredentialKind>(&mut e).unwrap();
         assert_ne!(c.as_bytes(), &[0u8; 16]);
         assert!(c.to_text().starts_with("cr_"), "{}", c.to_text());
+        let j = mint::<Storage, nv_stx_types::id::JobKind>(&mut e).unwrap();
+        assert!(j.to_text().starts_with("jb_"), "{}", j.to_text());
         assert_eq!(
             mint::<Storage, PrincipalKind>(&mut Zeros).unwrap_err(),
             DomainError::InvalidId
         );
-        assert_eq!(STORAGE_PILOT_ISSUED, &[0x000F, 0x0018]);
+        assert_eq!(STORAGE_PILOT_ISSUED, &[0x000F, 0x0018, 0x0045]);
     }
 
     /// DENY: the entropy's error comes back unchanged; a source of zeros ends in `InvalidId`, never an all-zero ID.

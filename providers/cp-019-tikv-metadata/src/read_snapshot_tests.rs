@@ -19,6 +19,7 @@
 )]
 
 use super::*;
+use crate::authority::decode_record;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::BTreeMap;

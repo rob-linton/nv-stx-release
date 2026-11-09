@@ -30,3 +30,5 @@ pub mod deployment_gc;
 pub mod platform;
 // The typed-index bodies: IndexEntry 0x50 and IndexDefinition 0x51 (SEAM-03 §3.6.5, §3.11; S4.2 slice (d)).
 pub mod index;
+// The SEAM-16 §3.18 job substrate: Job 0x82 and its JobQueueIndex 0x83 entry (WP-D2-04 task 2).
+pub mod job;

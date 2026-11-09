@@ -438,6 +438,24 @@ async fn start_and_serve(
 ) -> Result<(), StartError> {
     // step 4: the stop path exists before any long step
     let mut signals = ShutdownSignals::install().map_err(|e| internal("signals", e))?;
+    // BENCH CEILING ONLY, NOT CRASH-SAFE: the config key takes effect only with the environment marker; without it the
+    // start is refused here (78), before any identity, pool or socket file; with it, one WARN line
+    #[cfg(feature = "bench-ack-before-publish")]
+    let bench = crate::exec::bench_ack::gate(
+        cfg.bench_ack_before_publish,
+        std::env::var(crate::exec::bench_ack::MARKER_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(StartError::Config)?;
+    // BENCH ARM (A) ONLY: the OBJECT_META record before the early answer; the key without an active ceiling refuses
+    #[cfg(feature = "bench-object-meta")]
+    let bench = crate::exec::bench_ack::object_meta_gate(
+        bench,
+        cfg.bench_object_meta,
+        cfg.bench_object_meta_one_sync,
+    )
+    .map_err(StartError::Config)?;
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;
@@ -481,6 +499,11 @@ async fn start_and_serve(
                 StartError::Internal(format!("META host: {s}"))
             }
         })?;
+    // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
+    #[cfg(feature = "bench-ack-before-publish")]
+    if let (Some(b), Some(ack)) = (&bed, &bench) {
+        b.host.set_bench(Arc::clone(ack));
+    }
     #[cfg(feature = "bed-config-source")]
     let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = bed
         .as_ref()
@@ -538,6 +561,9 @@ async fn start_and_serve(
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
             .with_content_type_index(cfg.content_type_index);
+            // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
+            #[cfg(feature = "bench-ack-before-publish")]
+            let host = host.with_bench(bench.clone());
             // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`, and (task 5
             // slice 2) object.committed from the outbox, at least once. Two DevGates, so two sessions, each served on
             // its own worker: a slow or wedged observer never holds the gate's session (the XO's condition)

@@ -352,6 +352,77 @@ impl GuardedTxn for MemTxn<'_> {
             .collect();
         async move { Ok(page) }
     }
+    fn heads_after(
+        &mut self,
+        bucket: nv_stx_types::id::BucketId,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                nv_stx_metadata::authority::ObjectHeadKey,
+                nv_stx_metadata::records::publication::ObjectHead,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        let r =
+            nv_stx_metadata::authority::heads_after_range(&self.scope, &bucket, after.as_deref())
+                .unwrap();
+        let rows: Vec<_> = self
+            .mem
+            .rows
+            .lock()
+            .unwrap()
+            .range(r.start..r.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (_, b))| {
+                (
+                    nv_stx_metadata::authority::ObjectHeadKey::decode_under(&self.scope, k).unwrap(),
+                    <nv_stx_metadata::records::publication::ObjectHead as Record>::decode_body(
+                        b,
+                        <nv_stx_metadata::records::publication::ObjectHead as Record>::SCHEMA_VERSION,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        async move { Ok(rows) }
+    }
+    fn index_definitions_after(
+        &mut self,
+        after: Option<nv_stx_metadata::authority::IndexDefinitionKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                nv_stx_metadata::authority::IndexDefinitionKey,
+                nv_stx_metadata::records::index::IndexDefinition,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        type Def = nv_stx_metadata::records::index::IndexDefinition;
+        let r =
+            nv_stx_metadata::authority::index_definitions_after_range(&self.scope, after.as_ref())
+                .unwrap();
+        let rows: Vec<_> = self
+            .mem
+            .rows
+            .lock()
+            .unwrap()
+            .range(r.start..r.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (_, b))| {
+                (
+                    nv_stx_metadata::authority::IndexDefinitionKey::decode_under(&self.scope, k)
+                        .unwrap(),
+                    <Def as Record>::decode_body(b, <Def as Record>::SCHEMA_VERSION).unwrap(),
+                )
+            })
+            .collect();
+        async move { Ok(rows) }
+    }
     fn last_audit_batch(
         &mut self,
         stream_kind: u8,

@@ -139,7 +139,9 @@ allowed-literals = [
 # WP-D0-10 slice 1 (code first; the SEAM-01 row follows in the docs PR) adds the kinds of the console's own broker
 # (SEAM-14 §2: "own broker instance for console administrators"): PrincipalId 0x000F (the first console administrator),
 # CredentialId 0x0018 (its password credential and its sessions) and RealmId 0x00D0 (the console's local realm)
-"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x004E", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
+# WP-D1-01 C1a (nv-stx's SEAM-01 grant of 8 November 2026, code first): AuditEventId 0x00A3, one per C1 audit record the
+# console journals in the 0xC00C v2 batch of the change it records, from the OS CSPRNG through the kind's generate path
+"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x004E", "0x00A3", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
 # nv-stx-agent mints only kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
 # principle; 0.52, XO ruling of 4 November 2026; SEAM-02 0.30): PrincipalId 0x000F (the first node administrator),
 # NodeId 0x0010 at activation (SEAM-13 §3.5), CredentialId 0x0018 (node realm, SEAM-02 0.30 option (a)),
@@ -215,7 +217,7 @@ allowed-literals = [
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
-"nv-stx-storage" = ["object", "keys", "buffers"]
+"nv-stx-storage" = ["object", "keys", "buffers", "bench-recovery-mint"]   # bench-recovery-mint: option (A)'s crash replay only, via `bench-object-meta`; refused in every dist graph
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]

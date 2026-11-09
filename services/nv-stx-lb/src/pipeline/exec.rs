@@ -489,8 +489,12 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         let out = &mut *self.out;
         let head = self.head.take();
         tokio::time::timeout(idle, async move {
-            if let Some(h) = head {
-                out.write_all(&h).await?;
+            // R4: the head's own write is the child span `lb.reply_head` (bed_spans); a direct GET's empty head is none
+            if let Some(h) = head.filter(|h| !h.is_empty()) {
+                let timer = crate::bed_spans::Timer::start();
+                let wrote = out.write_all(&h).await;
+                timer.end("lb.reply_head", wrote.is_ok());
+                wrote?;
             }
             out.write_all(bytes).await
         })
@@ -1212,10 +1216,18 @@ impl ExecClient {
         mut render: Option<&mut HeadRender<'_>>,
         out: &mut GetOut<'_, W>,
     ) -> Result<(), ExecFail> {
-        let held = self.slot(h, SlotWait::Stream).await?;
+        // R4: the GET's stream steps are child spans (bed_spans), as the PUT's stream start; then `exec.accepted`,
+        // `exec.stream` and `exec.tail` below
+        let timer = crate::bed_spans::Timer::start();
+        let held = self.slot(h, SlotWait::Stream).await;
+        timer.end("exec.slot", held.is_ok());
+        let held = held?;
         let h = &held.header;
         let until = until(h.deadline);
-        let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await?;
+        let timer = crate::bed_spans::Timer::start();
+        let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await;
+        timer.end("exec.reserve", grant.is_ok());
+        let grant = grant?;
         // operator q44 R-E: on a session with a bound relay pool, the GET's windows come in the pool's slots, all of
         // them this stream's from its grant to storage's terminal frame; with none free (or a fenced relay) it runs
         // inline
@@ -1226,15 +1238,23 @@ impl ExecClient {
         // the window this GET's plan names (the dispatch's `window_size`): storage serves a declined relay GET inline in
         // windows of this size, so every inline window of this GET is bounded by it, never by the inline plan's
         let window = plan_window(relay, self.peer.relay.as_ref().map(|r| r.slot_size()));
-        let mut stream = Owned(
-            self.dispatch(
+        let timer = crate::bed_spans::Timer::start();
+        let dispatched = self
+            .dispatch(
                 h,
                 parts,
                 px::target_identity::Kind::Read(target),
                 grant,
                 relay,
             )
-            .await?,
+            .await;
+        timer.end("exec.dispatch", dispatched.is_ok());
+        // R4: Dispatch sent to `Accepted`, `Accepted` to `StreamEnd`, `StreamEnd` to `Completed` handled
+        let mut to_accepted = Some(crate::bed_spans::Timer::start());
+        let mut to_stream_end: Option<crate::bed_spans::Timer> = None;
+        let mut to_completed: Option<crate::bed_spans::Timer> = None;
+        let mut stream = Owned(
+            dispatched?,
             // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
             slots,
         );
@@ -1300,6 +1320,10 @@ impl ExecClient {
                     }
                     match e {
                         px::stream_event::Event::Accepted(a) => {
+                            if let Some(t) = to_accepted.take() {
+                                t.end("exec.accepted", true);
+                            }
+                            to_stream_end = Some(crate::bed_spans::Timer::start());
                             // operator q44 R-E, the size band: storage serves this GET inline, announced before any
                             // window (INV-RPC-04); only a relay plan may be declined
                             relay = relay_after_accepted(relay, a.served_inline)?;
@@ -1419,6 +1443,10 @@ impl ExecClient {
                             }
                         }
                         px::stream_event::Event::StreamEnd(e) => {
+                            if let Some(t) = to_stream_end.take() {
+                                t.end("exec.stream", true);
+                            }
+                            to_completed = Some(crate::bed_spans::Timer::start());
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;
@@ -1455,6 +1483,13 @@ impl ExecClient {
                     }
                 }
                 Inbound::Response { body: b, .. } => {
+                    // storage answered before `Accepted` (a refusal), or ended the stream without its StreamEnd
+                    if let Some(t) = to_accepted.take() {
+                        t.end("exec.accepted", false);
+                    }
+                    if let Some(t) = to_stream_end.take() {
+                        t.end("exec.stream", false);
+                    }
                     let done = match completed(&b, "the GET") {
                         Ok(c) => match op.on_completed(&c) {
                             // every byte is accounted for (`ReadDone.bytes_sent`, the StreamEnd): the held window goes
@@ -1470,6 +1505,9 @@ impl ExecClient {
                         },
                         Err(e) => Err(e),
                     };
+                    if let Some(t) = to_completed.take() {
+                        t.end("exec.tail", done.is_ok());
+                    }
                     // storage's terminal frame: it writes none of the stream's slots again, so they go back to the
                     // pool, after the last window was written (or dropped unwritten)
                     if done.is_err() {
@@ -1582,6 +1620,31 @@ impl ExecClient {
         {
             px::outcome::Kind::Committed(_) => Ok(()),
             _ => Err(internal("a DELETE Completed outside its shape")),
+        }
+    }
+
+    /// S4.6 tagging slice 2: one PutObjectTagging or DeleteObjectTagging of `target.generation`, the current version
+    /// the lb resolved, as a DELETE is: reserve, then a unary `Dispatch` whose only answer is `Committed`, never
+    /// replayed (a client's retry resolves again).
+    pub(crate) async fn metadata(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<(), ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::Committed(_) => Ok(()),
+            _ => Err(internal("a tag write Completed outside its shape")),
         }
     }
 
@@ -2934,6 +2997,64 @@ mod get_out_tests {
             assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1", "w2 waits for Completed");
             out.finish().await.expect("finish");
             assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1w2");
+        });
+    }
+
+    /// R4 instrumented cell (lane nv-stx4, XO ruling of 8 November 2026): the RDMA write count is the oracle that a
+    /// cuObject GET used RDMA. ALLOW: a direct GET's windows go to the client's region through the provider as it does
+    /// them (`relay::direct_get`: a `GetOut` with an empty head over a `DirectSink`), each one `rdma.write` (three
+    /// windows: `calls` 3), and its empty head is no reply write. DENY: the same windows streamed over the connection
+    /// record no `rdma.write`; their head's write is the one `lb.reply_head`.
+    #[test]
+    fn a_direct_get_counts_its_rdma_writes_and_an_inline_get_none() {
+        use nv_stx_transport::cuobject::{Descriptor, DirectClientWriter, WriteFuture};
+        struct Landed(StdMutex<Vec<(u64, usize)>>);
+        impl DirectClientWriter for Landed {
+            fn write(&self, _: &Descriptor, offset: u64, bytes: Vec<u8>) -> WriteFuture {
+                self.0.lock().expect("landed").push((offset, bytes.len()));
+                Box::pin(async { Ok(()) })
+            }
+        }
+        const TOKEN: &str =
+            "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+        let windows = [&b"w0"[..], b"w1", b"w2"];
+        crate::session::tests::rt().block_on(async {
+            let landed = Arc::new(Landed(StdMutex::new(Vec::new())));
+            let region = Descriptor::parse(TOKEN.as_bytes()).expect("descriptor");
+            let writer: Arc<dyn DirectClientWriter> = landed.clone();
+            let ((), direct) = crate::bed_spans::collect_open(async {
+                let mut sink = super::super::direct::DirectSink::new(writer, region);
+                let mut out = GetOut::new(&mut sink, Vec::new());
+                for w in windows {
+                    out.window(w.to_vec()).await.expect("window");
+                }
+                out.finish().await.expect("finish");
+            })
+            .await;
+            assert_eq!(
+                *landed.0.lock().expect("landed"),
+                vec![(0, 2), (2, 2), (4, 2)],
+                "harness: three writes landed"
+            );
+            let class = |v: &[crate::bed_spans::Child], op: &str| {
+                v.iter().find(|c| c.op == op).map(|c| (c.calls, c.failed))
+            };
+            assert_eq!(class(&direct, "rdma.write"), Some((3, 0)), "{direct:?}");
+            assert_eq!(class(&direct, "lb.reply_head"), None, "{direct:?}");
+
+            let tap = Tap::default();
+            let mut conn = tap.clone();
+            let ((), inline) = crate::bed_spans::collect_open(async {
+                let mut out = GetOut::new(&mut conn, b"HEAD\r\n\r\n".to_vec());
+                for w in windows {
+                    out.window(w.to_vec()).await.expect("window");
+                }
+                out.finish().await.expect("finish");
+            })
+            .await;
+            assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1w2");
+            assert_eq!(class(&inline, "rdma.write"), None, "{inline:?}");
+            assert_eq!(class(&inline, "lb.reply_head"), Some((1, 0)), "{inline:?}");
         });
     }
 
