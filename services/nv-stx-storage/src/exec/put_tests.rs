@@ -6645,6 +6645,73 @@ mod bed_rerun {
                 assert_eq!(sync.count(), 0);
             }
 
+            /// E3b-3 (false-safe after durability, the thread-gone arm): a one-sync PUT (reserve below the floor) whose
+            /// background publication thread is gone when its job is handed over (`bench_ack::PUBLISHER_THREAD_GONE`:
+            /// the thread ends with nothing published), so the request publishes it inline after the carrier's flush,
+            /// and that publication fails non-transiently with `Effect::None` (`Foreign`: `IO_INTEGRITY_FAILURE`). The
+            /// carrier and commit mark are durable and the next start's replay may publish it: the answer is
+            /// `Effect::Unknown` with `ReconcileRef::Commit` of the PUT's own commit (`IO_COMMIT_AMBIGUOUS`).
+            /// Falsification: without the remap (`route_put::unknown_after_flush`) on that arm the answer is
+            /// `IO_INTEGRITY_FAILURE` with `Effect::None`.
+            #[test]
+            fn e3b3_a_failed_inline_publication_after_the_thread_is_gone_is_answered_unknown_by_its_commit()
+             {
+                let rt = runtime();
+                let foreign = Arc::new(Foreign::default());
+                let (ack, _sealer) = reserved(Some(0));
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                crate::exec::bench_ack::PUBLISHER_THREAD_GONE.with(|g| g.set(true));
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&foreign) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let f = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store)
+                    .expect_err("harness: the inline publication failed");
+                assert!(
+                    !crate::exec::bench_ack::PUBLISHER_THREAD_GONE.with(core::cell::Cell::get),
+                    "harness: the hand-over found the thread gone"
+                );
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let asked = foreign.asked.lock().unwrap().clone();
+                assert_eq!(
+                    asked.len(),
+                    1,
+                    "harness: published once, inline (the gone thread published nothing)"
+                );
+                assert_eq!(
+                    store.metas.lock().unwrap().len(),
+                    1,
+                    "harness: the carrier (with its commit mark) is durable"
+                );
+                assert_eq!(
+                    f.error.effect(),
+                    Effect::Unknown,
+                    "a durable carrier answered {} with effect {:?}: told nothing happened, and the replay makes \
+                     it happen",
+                    f.error.code(),
+                    f.error.effect()
+                );
+                let commit = u128::from_be_bytes(*asked[0].as_bytes());
+                assert!(
+                    matches!(f.error.reconcile(), Some(ReconcileRef::Commit { commit_id }) if *commit_id == commit),
+                    "the answer is reconciled by the PUT's own commit: {:?}",
+                    f.error.reconcile()
+                );
+                assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                assert_eq!(
+                    sync.count(),
+                    0,
+                    "the early arm's port, never the normal path's"
+                );
+            }
+
             /// E3b-3: a background port whose first two publications CP-019 refuses with `MD_OUTBOX_BACKPRESSURE`
             /// (SEAM-03's byte headroom, OD-BIL-08, not the T1 tier) and whose third commits. It counts reconciles (a
             /// withdrawal) and read-only marker reads.

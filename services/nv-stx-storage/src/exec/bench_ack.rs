@@ -231,6 +231,29 @@ thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY (E3b-3 thread-gone test): when set, the next [`Slot::send`] on this thread finds its background
+    /// publication thread gone. The slot's job channel is closed (the thread's `recv` fails and it ends with nothing
+    /// published, as a panicked one has), so the real send fails and the job comes back. Never compiled outside
+    /// `cfg(test)`.
+    pub(crate) static PUBLISHER_THREAD_GONE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// TEST ONLY: [`PUBLISHER_THREAD_GONE`]'s effect on a slot's job channel (cleared once taken).
+#[cfg(test)]
+fn thread_gone(
+    jobs: mpsc::SyncSender<(Box<Job>, Pending)>,
+) -> mpsc::SyncSender<(Box<Job>, Pending)> {
+    if !PUBLISHER_THREAD_GONE.with(|g| g.replace(false)) {
+        return jobs;
+    }
+    // the thread's only sender: dropping it ends the thread before it takes a job
+    drop(jobs);
+    let (dead, _) = mpsc::sync_channel(1);
+    dead
+}
+
 /// TEST ONLY: runs and clears this thread's [`AFTER_PERMIT_VIEW`] hook, if one is set.
 #[cfg(test)]
 pub(crate) fn after_permit_view() {
@@ -1351,8 +1374,10 @@ impl Slot {
     /// The job back, its place still held, when the thread is gone (it never is unless it panicked); the caller then
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
-        self.jobs
-            .send((job, self.place))
+        let Self { jobs, place } = self;
+        #[cfg(test)]
+        let jobs = thread_gone(jobs);
+        jobs.send((job, place))
             .map_err(|mpsc::SendError((job, place))| Unsent { job, place })
     }
 

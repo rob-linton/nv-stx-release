@@ -736,6 +736,9 @@ where
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
                             .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
                     if let Err(e) = published {
+                        // E3b-3 (false-safe after durability, as MED-2): the carrier is durable, so the next
+                        // start's replay may publish it
+                        let e = unknown_after_flush(e, put.commit_id());
                         return BenchStep::Done(Err(PutFailure {
                             status: super::put::engine_status(&e),
                             error: e,
