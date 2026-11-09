@@ -22,9 +22,10 @@
 //! 7. the plaintexts are built ([`super::layout`]), each section sealed under a fresh `BK` (ARR's second permitted use),
 //!    the bundle assembled, signed by the AuSK and checked with [`verify_bundle`] before it is returned.
 //!
-//! ARR, every `BK`, every share and the AuSK private key live only in [`SecretArena`] slots. The SEK generations sit
-//! in `Zeroizing` heap buffers, because [`SekSource`] hands out references (a reference-returning arena accessor is
-//! owed, SEAM-15 OD-KEY-23); a decoded [`Share`] and the Shamir result are `Zeroizing` and dropped at once. No
+//! ARR, every `BK`, every share, every SEK generation and the AuSK private key live only in [`SecretArena`] slots.
+//! Each SEK generation is unwrapped from its escrow straight into a slot of a locked SEK arena of its own, as
+//! `seal::unseal::SekKeys` holds the serve path's SEK, and [`SekSource`] lends it only to closures; the slots are
+//! zeroized when the export returns. A decoded [`Share`] and the Shamir result are `Zeroizing` and dropped at once. No
 //! refusal, `Debug` output or log line carries a secret byte.
 
 use std::fmt;
@@ -43,7 +44,9 @@ use super::{
     SECTION_ESCROW, SECTION_INFRA, SECTION_NAMESPACE, SectionEntry, assemble_bundle, seal_section,
     verify_bundle,
 };
-use crate::hierarchy::{ArrCommitContext, Id16, KEY_LEN, kwp_ctx_v1_unwrap, verify_commitment};
+use crate::hierarchy::{
+    ArrCommitContext, Id16, KEY_LEN, kwp_ctx_v1_unwrap, kwp_ctx_v1_unwrap_into, verify_commitment,
+};
 use crate::seal::manifest::{
     EscrowRecord, PinnedKey, RecordSignature, ReleaseFloor, UnsealManifest,
 };
@@ -197,12 +200,14 @@ pub fn share_arena() -> Result<SecretArena, ExportRefusal> {
 }
 
 /// Reads the officer shares, each `x u8 ‖ y[32]` and nothing after it, from the inherited descriptors `fds` named on
-/// the `backup` CLI's argv, each straight into a slot of `arena` (SEAM-22 INV-KMS-13). Each descriptor is read as it
-/// is, never reopened through `/dev/fd`, so a share file or pipe of another uid reads. The bytes are never echoed.
+/// the `backup` CLI's or `serve`'s argv, each straight into a slot of `arena` (SEAM-22 INV-KMS-13). Each descriptor is
+/// read as it is, never reopened through `/dev/fd`, so a share file or pipe of another uid reads. The bytes are never
+/// echoed.
 ///
 /// This is the one public way to read a share descriptor, and it owns the exec protocol: the numbers are argv-named
 /// descriptors reserved for this read, nothing in the process owns or closes them, and the caller is the
-/// single-threaded `backup` CLI before it holds any descriptor of its own or starts a thread. Every number is checked (0-2 and
+/// single-threaded `backup` CLI or `serve` start, before it holds any descriptor of its own or starts a thread (or
+/// builds its runtime). Every number is checked (0-2 and
 /// repeats refused) before any descriptor is read; each is then read exactly once, and kms-core claims it for the
 /// process, so a number named again in a later call is refused unread.
 ///
@@ -347,8 +352,9 @@ impl fmt::Debug for ExportedBundle {
     }
 }
 
-/// One SEK generation: boxed, so moving it moves a pointer and leaves no copy of the key behind.
-type SekKey = (u32, Box<Zeroizing<[u8; KEY_LEN]>>);
+/// One SEK generation, in a slot of the export's locked, non-dumpable SEK arena (SEAM-22 INV-KMS-31; the slot keeps
+/// the mapping alive and is zeroized when it drops).
+type SekKey = (u32, SecretSlot);
 
 /// The SEK generations opened from the manifest's escrow under ARR: the newest and the older ones.
 struct EscrowedSek {
@@ -356,16 +362,23 @@ struct EscrowedSek {
     older: Vec<SekKey>,
 }
 
+/// Lends the key in `slot` to `f`; `false` when the slot is not exactly one key long (then `f` does not run).
+fn lend(slot: &SecretSlot, f: impl FnOnce(&[u8; KEY_LEN])) -> bool {
+    slot.expose(|b| <&[u8; KEY_LEN]>::try_from(b).map(f).is_ok())
+        .unwrap_or(false)
+}
+
 impl SekSource for EscrowedSek {
-    fn current(&self) -> (u32, &[u8; KEY_LEN]) {
-        (self.newest.0, &**self.newest.1)
+    fn with_current(&self, f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool {
+        let generation = self.newest.0;
+        lend(&self.newest.1, |k| f(generation, k))
     }
 
-    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]> {
+    fn with_generation(&self, generation: u32, f: &mut dyn FnMut(&[u8; KEY_LEN])) -> bool {
         std::iter::once(&self.newest)
             .chain(&self.older)
             .find(|(g, _)| *g == generation)
-            .map(|(_, k)| &***k)
+            .is_some_and(|(_, s)| lend(s, f))
     }
 }
 
@@ -425,9 +438,14 @@ fn rebuild_arr(
         authority_epoch: m.epoch,
         recovery_generation: m.recovery_generation,
     };
+    // SEAM-22 INV-KMS-31: ARR is rebuilt straight into its locked arena slot and checked there (never a heap copy);
+    // on a refusal combine_verified zeroizes the slot.
+    let mut arr = arena
+        .alloc()
+        .map_err(|e| internal(&format!("ARR slot: {e}")))?;
     // SEAM-22 INV-KMS-14: ARR only from k distinct officer shares, checked against the manifest's commitment before
     // any escrow is opened or section sealed.
-    let combined = shamir::combine_verified(&decoded, m.threshold, |c| {
+    let rejected = shamir::combine_verified(&decoded, m.threshold, &mut arr, |c| {
         verify_commitment(c, &ctx, &m.arr_commitment)
     })
     .map_err(|e| match e {
@@ -446,27 +464,16 @@ fn rebuild_arr(
         _ => internal("share combination failed"),
     })?;
     drop(decoded);
-    // SEAM-22 INV-KMS-31: ARR moves into the locked arena at once; the Zeroizing result is dropped.
-    let mut arr = arena
-        .alloc()
-        .map_err(|e| internal(&format!("ARR slot: {e}")))?;
-    arr.fill(|b| {
-        b.get_mut(..KEY_LEN)
-            .map(|d| d.copy_from_slice(combined.secret.as_slice()))
-    })
-    .flatten()
-    .ok_or_else(|| internal("ARR slot unavailable"))?;
-    let rejected = combined.rejected.clone();
-    drop(combined);
     Ok((arr, rejected))
 }
 
-/// Opens one escrow under ARR and checks its commitment; the secret is written into `sink` when given.
+/// Opens one escrow under ARR and checks its commitment; with a `sink` slot the secret is unwrapped straight into it
+/// and must be exactly one key long.
 fn open_escrow(
     arr: &SecretSlot,
     m: &UnsealManifest,
     rec: &EscrowRecord,
-    sink: Option<&mut [u8; KEY_LEN]>,
+    sink: Option<&mut SecretSlot>,
 ) -> Result<(), ExportRefusal> {
     let refused = || {
         refuse(
@@ -478,23 +485,41 @@ fn open_escrow(
         .escrow_context(m.authority_id, m.epoch)
         .map_err(|_| refused())?;
     // SEAM-22 INV-KMS-41: ARR unwraps only escrow material here (the SEK and the canary).
-    let secret = with_key(arr, |a| {
-        kwp_ctx_v1_unwrap(a, &ctx, &rec.wrapped).map_err(|_| refused())
+    let Some(slot) = sink else {
+        let secret = with_key(arr, |a| {
+            kwp_ctx_v1_unwrap(a, &ctx, &rec.wrapped).map_err(|_| refused())
+        })?;
+        return if verify_commitment(secret.as_slice(), &ctx, &rec.commitment) {
+            Ok(())
+        } else {
+            Err(refused())
+        };
+    };
+    // SEAM-22 INV-KMS-31: unwrapped straight into the locked slot, no intermediate copy; a refused unwrap's partial
+    // bytes are wiped with the slot.
+    let n = with_key(arr, |a| {
+        slot.fill(|out| kwp_ctx_v1_unwrap_into(a, &ctx, &rec.wrapped, out))
+            .ok_or_else(|| internal("SEK slot unavailable"))?
+            .map_err(|_| refused())
     })?;
-    if !verify_commitment(secret.as_slice(), &ctx, &rec.commitment) {
-        return Err(refused());
+    let opened = slot.expose(|s| {
+        n == KEY_LEN
+            && s.get(..n)
+                .is_some_and(|k| verify_commitment(k, &ctx, &rec.commitment))
+    });
+    if opened == Some(true) {
+        Ok(())
+    } else {
+        Err(refused())
     }
-    if let Some(out) = sink {
-        if secret.len() != KEY_LEN {
-            return Err(refused());
-        }
-        out.copy_from_slice(secret.as_slice());
-    }
-    Ok(())
 }
 
-/// Every SEK escrow and the canary, opened under ARR; the newest generation is current.
+/// Every SEK escrow and the canary, opened under ARR; the newest generation is current. Each SEK generation is
+/// unwrapped straight into a slot of a locked arena of its own (SEAM-22 INV-KMS-31).
 fn open_seks(arr: &SecretSlot, m: &UnsealManifest) -> Result<EscrowedSek, ExportRefusal> {
+    // SEAM-22 INV-KMS-31: the SEK arena is locked before any SEK byte exists; refused, the export holds no SEK.
+    let sek_arena = SecretArena::new(m.sek_escrows.len().max(1).saturating_mul(KEY_LEN), KEY_LEN)
+        .map_err(|e| internal(&format!("SEK arena: {e}")))?;
     let mut keys: Vec<SekKey> = Vec::with_capacity(m.sek_escrows.len());
     for rec in &m.sek_escrows {
         let generation = rec
@@ -507,11 +532,11 @@ fn open_seks(arr: &SecretSlot, m: &UnsealManifest) -> Result<EscrowedSek, Export
                 "two SEK escrows of one generation",
             ));
         }
-        // Written in place in its box, so no stack copy of the SEK is left behind.
-        let mut k = Box::new(Zeroizing::new([0u8; KEY_LEN]));
-        let target: &mut [u8; KEY_LEN] = &mut k;
-        open_escrow(arr, m, rec, Some(target))?;
-        keys.push((generation, k));
+        let mut slot = sek_arena
+            .alloc()
+            .map_err(|e| internal(&format!("SEK slot: {e}")))?;
+        open_escrow(arr, m, rec, Some(&mut slot))?;
+        keys.push((generation, slot));
     }
     open_escrow(arr, m, &m.canary_escrow, None)?;
     let newest = keys
@@ -724,7 +749,7 @@ pub fn export_bundle(
         .map_err(|e| store_refusal(&e))?;
 
     // SEAM-22 INV-KMS-29: state that is not the manifest's authority's, epoch's or officer set's is refused.
-    let (current_generation, _) = sek.current();
+    let current_generation = sek.newest.0;
     let a = &snap.authority;
     if a.authority_id != authority
         || a.epoch != m.epoch

@@ -172,8 +172,10 @@ struct DocaEngine {
   bool started = false;
   uint32_t max_list = 0;  // observed doca_ec_cap_get_max_buf_list_len (0 = unavailable: no check)
   // Completion ring (INV-FFI-19): written only by the callbacks inside doca_pe_progress, with no allocation and no
-  // lock (the engine lock is already held by the caller of progress). Its capacity is the num_tasks given to DOCA,
-  // the most tasks DOCA can have allocated, so it cannot overflow by construction (plan §3a).
+  // lock (the engine lock is already held by the caller of progress). Its capacity is the sum of the num_tasks given
+  // to DOCA over every configured task type (DOCA keeps a pool per type), the most tasks DOCA can have allocated, so
+  // it cannot overflow by construction (plan §3a), even after a fence stopped counting quarantined tasks the device
+  // still holds and one progress call delivers many completions (#1453 review L3).
   std::vector<DocaTask *> ring;
   size_t head = 0, count = 0;
   bool overflow = false;
@@ -275,7 +277,7 @@ class DocaBackend final : public Backend {
     auto *de = new (std::nothrow) DocaEngine;
     if (de == nullptr) return NVSTX_E_NO_MEMORY;
     try {
-      de->ring.assign(e.max_outstanding, nullptr);
+      de->ring.assign(static_cast<size_t>(e.max_outstanding) * 2, nullptr);  // the create and recover pools
     } catch (...) {
       delete de;
       return NVSTX_E_NO_MEMORY;
@@ -443,7 +445,8 @@ class DocaBackend final : public Backend {
     auto *de = new (std::nothrow) DocaEngine;
     if (de == nullptr) return NVSTX_E_NO_MEMORY;
     try {
-      de->ring.assign(e.max_outstanding, nullptr);
+      // One pool per configured decompress task type.
+      de->ring.assign(static_cast<size_t>(e.max_outstanding) * ((lz4 ? 1 : 0) + (deflate ? 1 : 0)), nullptr);
     } catch (...) {
       delete de;
       return NVSTX_E_NO_MEMORY;

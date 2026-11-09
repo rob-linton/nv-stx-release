@@ -28,8 +28,9 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
-    OutboxEventKey,
+    OutboxClassPage, OutboxEventKey, outbox_class_page,
 };
+use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_object_io::pipeline::reclaim::{
     LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER, TRIM_BATCH,
@@ -94,6 +95,37 @@ pub(crate) async fn outbox_after_or_reset<T: GuardedTxn + Send>(
                 "exec: an optional outbox consumer is behind the retained history; it resets to the first retained event"
             );
             Ok(rows)
+        }
+        r => r,
+    }
+}
+
+/// [`outbox_after_or_reset`] with SEAM-03's class filter (`outbox_class_after`): an optional consumer of one event class
+/// that the retention trim has passed reads from the first retained event instead (one WARN, [`feed_gap_resets`]),
+/// and its page still says how far the read went, so its cursor moves past the other classes.
+///
+/// # Errors
+/// As `outbox_class_after`, other than `MD_FEED_GAP`.
+pub(crate) async fn outbox_class_after_or_reset<T: GuardedTxn + Send>(
+    t: &mut T,
+    consumer: &str,
+    partition: u16,
+    acked: u64,
+    limit: u32,
+    class: EventClass,
+) -> Result<OutboxClassPage, NvStxError> {
+    match t.outbox_class_after(partition, acked, limit, class).await {
+        Err(e) if e.code() == nv_stx_errors::md::MD_FEED_GAP => {
+            let rows = t.outbox_from(partition, 1, limit).await?;
+            FEED_GAP_RESETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                consumer,
+                partition,
+                acked,
+                first_retained = rows.first().map(|(k, _)| k.commit_order),
+                "exec: an optional outbox consumer is behind the retained history; it resets to the first retained event"
+            );
+            Ok(outbox_class_page(rows, acked, limit, class))
         }
         r => r,
     }
