@@ -606,6 +606,7 @@ impl ExecHost {
             reclaim: self.reclaim.clone(),
             grant: Arc::new(std::sync::RwLock::new(grant)),
             ext,
+            bench: self.bench.clone(),
         })
     }
 

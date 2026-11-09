@@ -349,3 +349,29 @@ fn deny_an_output_outside_its_bounds() {
         Ok(())
     );
 }
+
+/// S6.22 slice A on main (SEAM-06 INV-LK-31): under option (A) a derived output's commit time is the TSO read for it,
+/// never the wall clock. DENY: no TSO (a failed or empty read) refuses the publication retryable, as a PUT's, and no
+/// time is stamped. ALLOW: a TSO gives a commit time at or past that TSO's own (the commit clock never goes back).
+#[test]
+fn an_ordered_output_takes_its_commit_time_from_the_tso_never_the_wall_clock() {
+    let retry = |r: Result<i64, PublishFailure>| match r {
+        Err(PublishFailure::Retry(c)) => c,
+        other => panic!("expected a retryable refusal, got {other:?}"),
+    };
+    assert_eq!(
+        retry(ordered_commit_time::<()>(Ok(None))),
+        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE
+    );
+    assert_eq!(
+        retry(ordered_commit_time(Err(()))),
+        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE
+    );
+    // a TSO one day past the epoch's physical milliseconds, well before any wall clock this test runs at
+    let ts = 86_400_000_u64 << 18;
+    let t = ordered_commit_time::<()>(Ok(Some(ts))).expect("a TSO gives a commit time");
+    assert!(
+        t >= crate::exec::route_put::tso_ns(ts),
+        "{t} is behind the TSO it was ordered at"
+    );
+}

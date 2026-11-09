@@ -56,7 +56,7 @@ use super::entropy::OsEntropy;
 use super::index_feed::IndexFeed;
 use super::put::Publish as _;
 use super::reclaim::Reclaimer;
-use super::route_put::{MdPublisher, committed_at_ns, ingest_derived};
+use super::route_put::{MdPublisher, committed_at_ns, ingest_derived, ordered_at_ns};
 use super::serve::DataPath;
 use crate::meta_host::SharedAuthority;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
@@ -222,11 +222,30 @@ pub(crate) struct DerivedSink {
     pub(crate) reclaim: Arc<Reclaimer>,
     pub(crate) grant: SharedGrant,
     pub(crate) ext: ExtensionRef,
+    /// S6.22 slice A: the bench gate whose option (A) flag says commit times come from PD's TSO (read at each publish,
+    /// as a PUT's; `None`: never configured, the commit clock's wall time).
+    pub(crate) bench: Option<Arc<super::bench_ack::BenchAck>>,
 }
 
 impl core::fmt::Debug for DerivedSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DerivedSink").finish_non_exhaustive()
+    }
+}
+
+/// A derived output's commit time under option (A): the TSO `ts` read for it ([`ordered_at_ns`]). A failed or empty read
+/// refuses the publication retryable (`MD_AUTHORITY_UNAVAILABLE`, as a PUT's), never a wall-clock stamp.
+pub(super) fn ordered_commit_time<E>(ts: Result<Option<u64>, E>) -> Result<i64, PublishFailure> {
+    match ts {
+        Ok(Some(ts)) => Ok(ordered_at_ns(ts)),
+        Ok(None) | Err(_) => {
+            tracing::warn!(
+                "OPTION (A): no TSO for a derived output's commit time; the output is retried"
+            );
+            Err(PublishFailure::Retry(
+                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+            ))
+        }
     }
 }
 
@@ -425,6 +444,14 @@ impl DerivedSink {
         else {
             return Err(PublishFailure::Retry(err::ERR_INTERNAL));
         };
+        // S6.22 slice A (SEAM-06 INV-LK-31): with option (A) configured, the output's commit time is a TSO taken now,
+        // after its write registered, as a PUT's; no TSO, no publication (retried), never the wall clock
+        let ordered = self.bench.as_ref().is_some_and(|b| b.object_meta());
+        let committed_at_ns = if ordered {
+            ordered_commit_time(self.reads.fresh_ts(&scope).await)?
+        } else {
+            committed_at_ns()
+        };
         let req = PublishRequest {
             ctx: &ctx,
             put: &put,
@@ -434,7 +461,7 @@ impl DerivedSink {
             receipts: &[],
             inline: Some(inline),
             etag: etag.clone(),
-            committed_at_ns: committed_at_ns(),
+            committed_at_ns,
             // the bed's one local placement (serve/placement.rs): an inline output writes no record or directory entry
             placement_generation: nv_stx_types::generation::PlacementGeneration::FIRST.get(),
             chunks: &[],
