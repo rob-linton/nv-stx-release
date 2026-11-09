@@ -378,7 +378,7 @@ Key = `01 30 tenant_id namespace_id family` followed by the tuple below. "Semant
 | `0x17` | DerivedArtifact | `bucket_id`, `key:esc`, `generation:id128`, `artifact_id` | EXT | [ARCH] (MKT §8 L269) |
 | `0x18` | WriterLockStateIndex | `state:u8`, `bucket_id`, `key:esc` | LK | [PROPOSED]: written in the same transaction as every WriterLock state change so the SEAM-06 orphan sweeper pages active locks without scanning heads; never a lock authority itself |
 | `0x19` | ObjectVersionOrder | `bucket_id`, `key:esc`, `inv_u64(version_seq)` | MD | [PROPOSED] MD-owned ordering index per SEAM-02 OD-DM-15 (a); value `{generation: InternalGenerationId, kind: Object \| DeleteMarker}`; written in the publication transaction together with `0x11`; never an authority (the `0x11` record is) |
-| `0x1A` | ReadLease | the leased record's family byte, then that record's key remainder (key = the leased record's namespace header ‖ `0x1A` ‖ its family byte and key remainder) | MD (CP-019) | [PROPOSED] (#1140; q40 B; family confirmed free by nv-stx5) storage's read lease on one mutable record (R20). Leased families: `0x03`, `0x05`, `0x06`, `0x08`, `0x10`, `0x11`, `0x20`, `0x22`, `0x45`, `0x81`. A populate holds one token per node per row. Every writer rewrites the row in its commit with all holders kept and marked revoked, and removes only the holders it waited out (INV-MD-62). Lease rows count against INV-MD-08's bound (key + 512 B each, `ROW_VALUE_MAX`); a write set that exceeds it fails closed with `MD_BOUND_EXCEEDED`. The row is CP-019-private: it is never read through the registry's `decode_value` path, and nothing scans `0x1A`. Ephemeral: excluded from backup (SEAM-24 §3.7.4); namespace delete, OD-MD-38 |
+| `0x1A` | ReadLease | the leased record's family byte, then that record's key remainder (key = the leased record's namespace header ‖ `0x1A` ‖ its family byte and key remainder) | MD (CP-019) | [PROPOSED] (#1140; q40 B; family confirmed free by nv-stx5) storage's read lease on one mutable record (R20). Leased families: `0x03`, `0x05`, `0x06`, `0x08`, `0x10`, `0x11`, `0x15`, `0x20`, `0x22`, `0x45`, `0x81`. A populate holds one token per node per row. Every writer rewrites the row in its commit with all holders kept and marked revoked, and removes only the holders it waited out (INV-MD-62). Lease rows count against INV-MD-08's bound (key + 512 B each, `ROW_VALUE_MAX`); a write set that exceeds it fails closed with `MD_BOUND_EXCEEDED`. The row is CP-019-private: it is never read through the registry's `decode_value` path, and nothing scans `0x1A`. Ephemeral: excluded from backup (SEAM-24 §3.7.4); namespace delete, OD-MD-38 |
 | `0x20` | ManifestPage | `manifest_id`, `page:u32` | MD, PF | [ARCH] (MVP §6 L476) |
 | `0x21` | FingerprintIndex (optional, CP-009) | `security_domain:id128`, `digest`, `encoding_version:u16` | MD | [ARCH] MVP §6 L477 fingerprint-index part (row updated by operator decision, 31 October 2026 (D15)): optional, only when CP-009 deduplication is selected, mapping to candidate record IDs (MVP §23 L1764; OD-MD-20 closed) |
 | `0x22` | RecordDirectory (mandatory) | `record_id` | MD, PF, IO | [ARCH] immutable namespace-owned record IDs for location, protection, pins and generation (MVP §23 L1764); [ARCH] MVP §6 L477 record directory (updated by operator decision, 31 October 2026 (D15); OD-MD-20 closed) |
@@ -976,6 +976,17 @@ SEAM-14 ActionIds, no duplicates, including `nvstx:derived.create`), field 7 res
 active). Decode rules R1, R2 and R4; every refusal is `MD_VALUE_MALFORMED`. Ownership is in the §3.5 header, so another
 tenant's grant is never read under this scope. A revoke rewrites the row (`state` 2, `generation` + 1); the row is
 never deleted while a job may name it.
+
+[PROPOSED] (#1682, WP-D2-05 task 2 PR-2) The `0x44` writer is CP-019 `bucket_admin`, under a `BucketAdmin` scope whose
+operation is `OP_CREATE_DESTINATION_GRANT` (56) or `OP_REVOKE_DESTINATION_GRANT` (57) (`MetadataScope::for_bucket_admin`;
+any other scope is `MD_SCOPE_VIOLATION` before anything is read). Each is one guarded transaction whose marker stays at
+`0x16 commit_id`:
+- **Create** reads the context's bucket (no `Active` bucket of this ID in the scope's namespace is
+  `ERR_CONCEALED_NOT_FOUND`), checks the body (INV-MD-38) and puts it expected-absent (`put_if_revision(…, None)`), so a
+  reused grant ID is `MD_CONFLICT`, never an overwrite (INV-MD-16).
+- **Revoke** reads the grant for update. A grant that is absent or of another bucket is `ERR_CONCEALED_NOT_FOUND`. It
+  then writes `state` 2, `revoked_ms` and `generation` + 1 with `put_if_revision` at the read revision, so two revokes
+  conflict. A grant already revoked writes nothing.
 
 [PROPOSED] (S1.14 task 3, #993; XO rulings of 7 November 2026) The principal mirror row is PolicyStripe `0x05` with
 `scope_kind` `0x03` (Principal), `scope_id` = the principal and stripe 0 (`authority::PrincipalMirrorKey`; OD-MD-24

@@ -1510,6 +1510,7 @@ DELETE/delete or parent delete-child, security/ownership changes (MVP §13 L987)
 | Put/GetObjectLegalHold (44, 45) | `s3:PutObjectLegalHold` / `s3:GetObjectLegalHold` | n/a; removal needs specifically authorized legal-hold management [ARCH] (MVP §7 L546) |
 | Put/Get/DeleteBucketLifecycle (50, 51, 52), Put/GetBucketNotificationConfiguration (53, 54) | `s3:PutLifecycleConfiguration` (also for 52, delete), `s3:GetLifecycleConfiguration`, `s3:PutBucketNotification`, `s3:GetBucketNotification` | n/a; activates only an already tenant-installed handler [ARCH] (MVP §7 L530) |
 | Writer-lock extension header / routes | `nvstx:WriterLockAcquire`, `nvstx:WriterLockRelease`, `nvstx:WriterLockBreak` | `FILE_WRITE_DATA` (acquire) [PROPOSED] |
+| Create/RevokeDestinationGrant (56, 57; #1682, pilot) | `nvstx:CreateDestinationGrant` / `nvstx:RevokeDestinationGrant` on the bucket target; both are on `OWNER_BUCKET_ACTIONS` and owner-pinned in CP-018, so a bucket policy's `nvstx:*` or exact allow never grants them to another principal (§3.16) [PROPOSED] | n/a |
 | `POST /v1/search` | `nvstx:Search` + per-result read check | `FILE_READ_ATTRIBUTES` per result [ARCH] recheck before results, counts, facets (MVP §7 L524) |
 | Security descriptor get/replace, owner change, SACL | `nvstx:ReadSecurityDescriptor`, `nvstx:WriteSecurityDescriptor`, `nvstx:TakeOwnership`, `nvstx:ReadSacl` | `READ_CONTROL`, `WRITE_DAC`, `WRITE_OWNER`, `ACCESS_SYSTEM_SECURITY` |
 
@@ -2555,6 +2556,15 @@ and 0; `folder_prefix` is a reserved field for a later slice. `DestinationGrant:
 is read under the output's own namespace scope and fails closed, refusing with the first that applies, in this order:
 `Revoked` (any state but active), `Expired`, `OtherBucket`, `OtherRelease`, `NoAction` (no `nvstx:derived.create`); an
 unknown state code never decodes (`MD_VALUE_MALFORMED`).
+
+DestinationGrant writes as built (WP-D2-05 task 2 PR-2, #1682) [PROPOSED]: SEAM-07 56 `CreateDestinationGrant` and 57
+`RevokeDestinationGrant` are the bucket owner's alone (XO ruling (A)). `OwnerOnlyEvaluator` refuses a member who does not
+own the bucket (`NotOwner`), the namespace owner who does not own it, an unread owner (`OwnerUnknown`) and either action
+on a namespace or object target (`ActionNotPermitted`), and CP-018 pins both to the bucket owner. A create writes one
+`0x44` grant for the bucket of the kernel-minted context, never a bucket the request names: `Active`, generation 1,
+action `nvstx:derived.create`, no expiry or binding, `granted_by` the scope's principal, with the storage-minted ID. A
+revoke sets `Revoked` and `revoked_ms` and advances the generation. A grant that is absent or of another bucket of the
+namespace is concealed as absent, and a grant already revoked is left as it is with nothing written (INV-AUZ-36).
 
 Further plugin-authority rules [ARCH unless marked]:
 

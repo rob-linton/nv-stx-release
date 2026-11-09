@@ -817,6 +817,14 @@ pub enum TargetIdentity {
 `ByteRange` is SEAM-02 `ByteRange { start, end_exclusive }`, constructed only through checked conversions
 (checked arithmetic, MVP §8 L582); this seam defines no range type of its own.
 
+[PROPOSED] Destination-grant bucket ops (#1682, WP-D2-05 task 2 PR-2; `schemas/rpc/v1/exec.proto`,
+`nv_stx_rpc::exec`). `BucketTarget.op` gains 6 `CREATE_GRANT` and 7 `REVOKE_GRANT`, whose `Dispatch` op is SEAM-07
+`S3OperationId` 56 or 57. Both name the bucket (16 bytes) and no `name`. `CREATE_GRANT` carries `release_digest` = 5,
+the extension release's 32-byte digest, and storage mints the grant ID. `REVOKE_GRANT` carries `grant_id` = 6, the
+16-byte `DestinationGrantId`. Each field is refused on every other op. `BucketDone.grant_id` = 3 returns
+`CREATE_GRANT`'s storage-minted ID, 16 bytes when present and empty for every other op; the lb requires it exactly for
+that op.
+
 ### 3.11 Worker selection procedure
 
 The procedure runs in `services/nv-stx-lb/src/route/` once per request (never cached as an assignment) and
