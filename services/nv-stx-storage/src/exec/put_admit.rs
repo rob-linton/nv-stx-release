@@ -180,6 +180,10 @@ pub(crate) type GateAnswer = Result<(), (RpcStatus, ErrorCode)>;
 /// The gate step follows the bed's bucket list (WP-D1-07 task 3, interim): with `list`, [`admit`] (the bucket's name
 /// is read from `md` under the PUT's scope, driven to completion by `block_on`, and only a listed bucket's PUT reaches
 /// the gate); without one, [`run`] for every PUT. Either way `put` runs only after the step answered `Ok`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the gate step's inputs, one each"
+)]
 pub(crate) fn then_put<M: MetadataAuthority, R>(
     gate: &dyn HookDispatcher,
     package: Option<[u8; 32]>,
