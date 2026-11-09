@@ -8,9 +8,11 @@
 //!   `start_counter` + 1, and lists an operation that is not terminal (`activation_uncertain`, `failed_after_boundary`).
 //! - **`GET /v1/system/config`** (group `observe`, SEAM-17 §3.22 `NodeConfigView` v1): `generation` as a canonical
 //!   decimal string.
-//! - **`POST /v1/system/upgrades`** (group `core_upgrade`, `Idempotency-Key` required): the strict
+//! - **`POST /v1/system/upgrades`** (group `core_upgrade`, `Idempotency-Key` required): `expected_config_generation`
+//!   present first (XO ruling on SEAM-17, 9 November 2026; a missing field is `MGT_FIELD_INVALID`), then the strict
 //!   `UpgradePlanRequest` (unknown fields refused, `validate()`), a staged and verified `core` upload of the digest
-//!   (else `MGT_FIELD_INVALID`), the three expected values equal to the node's (else `ERR_REVISION_CONFLICT`); `201`
+//!   (else `MGT_FIELD_INVALID`), the three expected values equal to the node's (else `ERR_REVISION_CONFLICT`), where an
+//!   explicit `"0"` matches only a node with no applied config (generation `"0"`); `201`
 //!   with an `UpgradeView` in `planned` whose `upgrade_id` is an `op_…`. The same key and body replay the first answer;
 //!   another body under the key is `ERR_IDEMPOTENCY_KEY_REUSED`.
 //! - **`POST /v1/system/upgrades/{id}/start`** (`Idempotency-Key` required): `planned` → `started`, `202` with the
@@ -29,6 +31,7 @@ use nv_stx_errors::mgt;
 use nv_stx_mgmt_api::config::CONFIG_PATH;
 use nv_stx_mgmt_api::upgrade::{CoreUpgradeState, UpgradePlanRequest};
 use nv_stx_types::ArtifactDigest;
+use nv_stx_types::generation::ConfigGeneration;
 use nv_stx_types::id::OperationId;
 
 use super::super::super::rollout::upgrade::{RECONNECT_TIMEOUT_DEFAULT_S, UPGRADES_PATH};
@@ -73,6 +76,9 @@ pub(super) struct CoreCard {
     core_generation: u64,
     epoch: u64,
     config_generation: String,
+    /// The generation the plan is checked against when the config changed between the `GET` and the `POST` (`None`:
+    /// `config_generation`).
+    config_at_plan: Option<String>,
     start_counter: u64,
     upgrades: Vec<Upgrade>,
     /// Idempotency replays: key → (body SHA-256, status, body).
@@ -93,6 +99,7 @@ impl Default for CoreCard {
             core_generation: 4,
             epoch: 2,
             config_generation: "3".to_owned(),
+            config_at_plan: None,
             start_counter: 1,
             upgrades: Vec::new(),
             replies: HashMap::new(),
@@ -154,6 +161,30 @@ fn problem(code: &str, kind: &str, status: u16, effect: &str) -> serde_json::Val
         "detail_code": code, "detail": "scripted", "request_id": "rq_01jbx7q8m2a0n5v3k9t4c6h1pz",
         "retry": {"class": "no"}, "effect": effect,
     })
+}
+
+/// The double's reading of a `POST S/upgrades` body under the XO's SEAM-17 ruling (9 November 2026): the strict
+/// request, and the config generation it expects (`None` for the explicit `"0"`, "no config applied yet").
+/// Presence is checked first: a body without `expected_config_generation` (or with a non-string one) is
+/// `MGT_FIELD_INVALID`, as is anything the strict `UpgradePlanRequest` or its `validate()` refuses. An explicit `"0"`
+/// stands in as generation 1 only so the strict type can check the other fields; the caller compares the `None`.
+fn read_plan(body: &[u8]) -> Result<(UpgradePlanRequest, Option<ConfigGeneration>), ErrorCode> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| mgt::MGT_FIELD_INVALID)?;
+    let zero = match raw.get("expected_config_generation") {
+        Some(serde_json::Value::String(g)) => g == "0",
+        _ => return Err(mgt::MGT_FIELD_INVALID),
+    };
+    if zero {
+        raw["expected_config_generation"] = serde_json::json!(ConfigGeneration::FIRST.to_string());
+    }
+    let req: UpgradePlanRequest =
+        serde_json::from_value(raw).map_err(|_| mgt::MGT_FIELD_INVALID)?;
+    if req.validate().is_err() {
+        return Err(mgt::MGT_FIELD_INVALID);
+    }
+    let config = (!zero).then_some(req.expected_config_generation);
+    Ok((req, config))
 }
 
 impl Card {
@@ -259,12 +290,10 @@ impl Card {
         key: String,
         body_sha: String,
     ) -> ChannelResponse {
-        let Ok(req) = serde_json::from_slice::<UpgradePlanRequest>(body) else {
-            return refusal(mgt::MGT_FIELD_INVALID);
+        let (req, expected_config) = match read_plan(body) {
+            Ok(r) => r,
+            Err(code) => return refusal(code),
         };
-        if req.validate().is_err() {
-            return refusal(mgt::MGT_FIELD_INVALID);
-        }
         let digest = req.staged_artifact_digest.to_string();
         let staged = self
             .sessions
@@ -275,9 +304,13 @@ impl Card {
         if !staged {
             return refusal(mgt::MGT_FIELD_INVALID);
         }
+        let config_now = core
+            .config_at_plan
+            .clone()
+            .unwrap_or_else(|| core.config_generation.clone());
         if req.expected_core_generation != core.core_generation
             || req.expected_development_epoch.get() != core.epoch
-            || req.expected_config_generation.get().to_string() != core.config_generation
+            || expected_config.map_or(0, ConfigGeneration::get).to_string() != config_now
         {
             return refusal(err::ERR_REVISION_CONFLICT);
         }
@@ -532,6 +565,142 @@ fn ct_con_31_core_upgrade_is_active_only_after_the_reconnect_with_the_target_dig
     pass(&c, &card);
     assert_eq!(card.calls().len(), n);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// ALLOW (XO ruling on SEAM-17, 9 November 2026): a card with no applied config (`S/config` generation `"0"`) is
+/// planned with the explicit `"expected_config_generation": "0"`, and the job proceeds: started, the expected
+/// disconnect, then `active` on the reconnect with the target. Under the ruling this replaces the console's earlier
+/// fail-closed `ERR_FAILED_PREREQUISITE` before any plan.
+#[test]
+fn ct_con_31_a_card_with_no_config_is_planned_with_an_explicit_zero() {
+    let (d, c, admin) = served("core-config-zero");
+    let nd = core_device(&c, 0xC9);
+    let e = core_cache(&c, 19);
+    let card = Card::default();
+    card.core.lock().unwrap().config_generation = "0".to_owned();
+    let dj = core_job(&c, &admin, &e.artifact, &nd, "ik_core_zero_00000000001");
+    pass(&c, &card);
+    assert_eq!(
+        card.core.lock().unwrap().plans.len(),
+        1,
+        "the card accepted the plan"
+    );
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (r.state.as_str(), r.upgrade_started, r.error_code.as_deref()),
+        ("installing", true, None),
+        "{r:?}"
+    );
+    let plan = card.core.lock().unwrap().plans[0].clone();
+    assert_eq!(
+        plan,
+        serde_json::json!({
+            "artifact_kind": "core", "staged_artifact_digest": e.artifact,
+            "expected_core_generation": "4", "expected_config_generation": "0", "expected_development_epoch": "2",
+            "drain": {"mode": "required", "deadline_s": 300},
+        })
+    );
+    pass(&c, &card);
+    assert_eq!(
+        where_is(&c, &dj),
+        st("waiting", Some("channel_unavailable"), None)
+    );
+    card.reboot();
+    pass(&c, &card);
+    assert_eq!(where_is(&c, &dj), st("active", None, None));
+    assert_eq!(job_state(&c, &dj), "completed");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// DENY: the console read `"0"` and planned with the explicit `"0"`, but the card's config is at generation 5 when the
+/// plan arrives (it changed between the `GET` and the `POST`): the card refuses with `ERR_REVISION_CONFLICT`, the
+/// rollout is `failed` with the card's code, no upgrade is recorded, no start is sent and it is never `active`. A `GET
+/// S/config` generation that is neither `"0"` nor canonical (`"03"`) is never read as `"0"`: `failed`
+/// `ERR_MALFORMED_MESSAGE`, with no plan sent.
+#[test]
+fn ct_con_31_an_explicit_zero_against_a_configured_card_is_refused_never_active() {
+    for (at_get, at_plan, want, planned) in [
+        ("0", Some("5"), "ERR_REVISION_CONFLICT", true),
+        ("03", None, "ERR_MALFORMED_MESSAGE", false),
+    ] {
+        let (d, c, admin) = served(&format!("core-config-{at_get}"));
+        let nd = core_device(&c, 0xCA);
+        let e = core_cache(&c, 20);
+        let card = Card::default();
+        {
+            let mut core = card.core.lock().unwrap();
+            core.config_generation = at_get.to_owned();
+            core.config_at_plan = at_plan.map(str::to_owned);
+        }
+        let dj = core_job(&c, &admin, &e.artifact, &nd, "ik_core_conflict_0000001");
+        pass(&c, &card);
+        assert_eq!(
+            where_is(&c, &dj),
+            st("failed", None, Some(want)),
+            "{at_get}"
+        );
+        assert_eq!(job_state(&c, &dj), "failed", "{at_get}");
+        let r = rollout(&c, &dj);
+        assert_eq!(
+            (r.upgrade_id.as_deref(), r.upgrade_started),
+            (None, false),
+            "{at_get}"
+        );
+        let posts: Vec<_> = card
+            .core_calls()
+            .into_iter()
+            .filter(|(m, _)| m == "POST")
+            .map(|(_, p)| p)
+            .collect();
+        let want_posts = if planned {
+            vec![UPGRADES_PATH.to_owned()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(posts, want_posts, "{at_get}: no start is sent");
+        // never active, also on a later pass
+        pass(&c, &card);
+        assert_eq!(
+            where_is(&c, &dj),
+            st("failed", None, Some(want)),
+            "{at_get}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The double's plan check under the ruling: DENY a body without `expected_config_generation` (`MGT_FIELD_INVALID`,
+/// presence first), and the strict type's refusals (`"03"`, an unknown field); ALLOW an explicit `"0"` (read as no
+/// config) and `"3"` (generation 3).
+#[test]
+fn the_double_refuses_a_plan_without_expected_config_generation() {
+    let body = |config: Option<&str>| {
+        let mut v = serde_json::json!({
+            "artifact_kind": "core", "staged_artifact_digest": ArtifactDigest(OLD_CORE).to_string(),
+            "expected_core_generation": "4", "expected_development_epoch": "2",
+            "drain": {"mode": "required", "deadline_s": 300},
+        });
+        if let Some(g) = config {
+            v["expected_config_generation"] = serde_json::json!(g);
+        }
+        serde_json::to_vec(&v).unwrap()
+    };
+    assert_eq!(read_plan(&body(None)).unwrap_err(), mgt::MGT_FIELD_INVALID);
+    assert_eq!(read_plan(&body(Some("0"))).unwrap().1, None);
+    assert_eq!(
+        read_plan(&body(Some("3"))).unwrap().1,
+        ConfigGeneration::new(3)
+    );
+    assert_eq!(
+        read_plan(&body(Some("03"))).unwrap_err(),
+        mgt::MGT_FIELD_INVALID
+    );
+    let mut extra: serde_json::Value = serde_json::from_slice(&body(Some("0"))).unwrap();
+    extra["surplus"] = serde_json::json!(1);
+    assert_eq!(
+        read_plan(&serde_json::to_vec(&extra).unwrap()).unwrap_err(),
+        mgt::MGT_FIELD_INVALID
+    );
 }
 
 /// DENY, a reconnect that does not run the target: the card's `failed_after_boundary` (another core loaded) is

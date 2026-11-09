@@ -10,8 +10,10 @@
 //!    [`UpgradePlanRequest`] (`artifact_kind = core`, the staged digest, the expected core generation and development
 //!    epoch from the live session's HELLO keys 16 and 13, the expected config generation, the job's drain) under the
 //!    derived `Idempotency-Key` `upgrade-create`. The card's `UpgradeView` is checked (SEAM-17 `UpgradeView::check`,
-//!    the operation ID, the target digest) and its `upgrade_id` (`op_…`) recorded. A node that reports no applied
-//!    config (generation `"0"`) cannot be planned against: `ERR_FAILED_PREREQUISITE`, nothing created.
+//!    the operation ID, the target digest) and its `upgrade_id` (`op_…`) recorded. `expected_config_generation` is
+//!    always present (XO ruling on SEAM-17, 9 November 2026): a node that reports no applied config (generation
+//!    `"0"`) is planned with the explicit `"0"`, which the card matches only while it still has no config; a generation
+//!    that is neither `"0"` nor canonical is `ERR_MALFORMED_MESSAGE`, nothing created.
 //! 3. **Start**: `POST S/upgrades/{id}/start` under the key `upgrade-start`. An accepted start is never success: the
 //!    card is still `installing`. A start whose answer is lost is recorded started with `ERR_OUTCOME_UNKNOWN`.
 //! 4. **Expected disconnect**: the core restarts, the session goes away and the card's rollout is
@@ -361,7 +363,8 @@ fn target(s: &Snapshot) -> Option<ArtifactDigest> {
 }
 
 /// The node's `ConfigGeneration` from `GET S/config`'s `generation` (SEAM-17 §3.22, `NodeConfigView` v1), or how the
-/// read ended. `Ok(None)`: the node reports no applied config (`"0"`) or no canonical generation.
+/// read ended. `Ok(None)`: the node reports no applied config (exactly `"0"`). Any other generation that is not
+/// canonical is the untrusted card's malformed answer: `Refused(ERR_MALFORMED_MESSAGE)`, never read as `"0"`.
 async fn config_generation(
     link: &dyn CardLink,
     node: &str,
@@ -378,11 +381,30 @@ async fn config_generation(
     )
     .await
     {
-        Call::Ok(r) => Ok(view(&r)["generation"]
-            .as_str()
-            .and_then(|g| g.parse::<ConfigGeneration>().ok())),
+        Call::Ok(r) => match view(&r)["generation"].as_str() {
+            Some("0") => Ok(None),
+            Some(g) => g
+                .parse::<ConfigGeneration>()
+                .map(Some)
+                .map_err(|_| Call::Refused(err::ERR_MALFORMED_MESSAGE)),
+            None => Err(Call::Refused(err::ERR_MALFORMED_MESSAGE)),
+        },
         other => Err(other),
     }
+}
+
+/// The `POST S/upgrades` body: `request` as SEAM-17's [`UpgradePlanRequest`] serializes it, except that a node with no
+/// applied config (`config` `None`) gets `expected_config_generation` as the explicit `"0"`, in the same canonical
+/// decimal-string encoding as the other generations (XO ruling on SEAM-17, 9 November 2026: the field is always
+/// present, and 0 means "no config applied yet"). `ConfigGeneration` cannot hold 0 and the mgmt-api type is the card
+/// half's (T6a), so for that case the console writes this one field itself over the request's stand-in value.
+fn plan_body(request: &UpgradePlanRequest, config: Option<ConfigGeneration>) -> Option<Vec<u8>> {
+    if config.is_some() {
+        return serde_json::to_vec(request).ok();
+    }
+    let mut v = serde_json::to_value(request).ok()?;
+    *v.get_mut("expected_config_generation")? = serde_json::Value::String("0".to_owned());
+    serde_json::to_vec(&v).ok()
 }
 
 /// The card's answer as a core-upgrade view of operation `id` (or any operation when `None`) for `target`: the
@@ -396,7 +418,16 @@ fn upgrade_view(
         nv_stx_console_proto::envelope::BodyDescriptor::Inline(b) => b,
         nv_stx_console_proto::envelope::BodyDescriptor::Empty => return None,
     };
-    let v: UpgradeView = serde_json::from_slice(body).ok()?;
+    let mut raw: serde_json::Value = serde_json::from_slice(body).ok()?;
+    // the view echoes the plan in `request`, so a plan made with the explicit "0" (plan_body) comes back with it;
+    // `ConfigGeneration` cannot hold 0, so the strict view is read with the same stand-in there (the console reads only
+    // the request's staged digest)
+    if let Some(g) = raw.pointer_mut("/request/expected_config_generation")
+        && g.as_str() == Some("0")
+    {
+        *g = serde_json::Value::String(ConfigGeneration::FIRST.to_string());
+    }
+    let v: UpgradeView = serde_json::from_value(raw).ok()?;
     (v.check().is_ok()
         && id.is_none_or(|id| v.upgrade_id.to_text() == id)
         && v.to_digest == target
@@ -420,17 +451,7 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
         return None;
     };
     let config = match config_generation(link, node).await {
-        Ok(Some(g)) => g,
-        Ok(None) => {
-            tracing::warn!(
-                f.deployment_job_id = %job.id,
-                f.node_id = %node,
-                "console: the card reports no applied ConfigGeneration (S/config generation \"0\"); a core upgrade \
-                 plan cannot name one, so none is created"
-            );
-            refused_before_start(c, s, node, err::ERR_FAILED_PREREQUISITE);
-            return None;
-        }
+        Ok(g) => g,
         Err(other) => {
             settle_before_start(c, s, node, other);
             return None;
@@ -444,7 +465,8 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
         artifact_kind: ArtifactKind::Core,
         staged_artifact_digest: target,
         expected_core_generation: o.core_generation,
-        expected_config_generation: config,
+        // a stand-in for "0", which plan_body replaces before anything is sent
+        expected_config_generation: config.unwrap_or(ConfigGeneration::FIRST),
         expected_development_epoch: epoch,
         drain: if job.drain.unwrap_or(true) {
             DrainPolicy::Required {
@@ -454,9 +476,7 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
             DrainPolicy::NotRequired {}
         },
     };
-    let Ok(body) = serde_json::to_vec(&request) else {
-        return None;
-    };
+    let body = plan_body(&request, config)?;
     let create = HttpOp {
         body,
         ..op(
@@ -485,6 +505,7 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
         f.upgrade_id = %id,
         f.state = v.state.as_str(),
         f.expected_core_generation = o.core_generation,
+        f.expected_config_generation = config.map_or(0, ConfigGeneration::get),
         "console: the card planned the core upgrade"
     );
     transition(
