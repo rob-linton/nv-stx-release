@@ -18,8 +18,11 @@
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
 //!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
-//! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
-//!   `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text;
+//! - `operations list` and `operations show <op_id> [--wait[=<seconds>]]` (S1.6 S6-R17; WP-D1-14): `GET
+//!   /v1/operations` and `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text. With `--wait` (only on
+//!   `operations show`; 300 s by default, 1..=3600) the read repeats with backoff until the state is terminal
+//!   ([`wait_operation`]): succeeded exits 0, failed by its `error.detail_code`'s kind, cancelled 13, and a limit
+//!   reached first 17 (accepted, never complete; per SEAM-17 §3.24.1 and SEAM-20 §3.26);
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
@@ -53,11 +56,11 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nv_stx_errors::map::cli::exit_code;
+use nv_stx_errors::map::cli::{EXIT_ACCEPTED, exit_code};
 use nv_stx_errors::map::problem::Problem;
-use nv_stx_errors::{Effect, ErrorKind};
+use nv_stx_errors::{Effect, ErrorKind, registry};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::audit::{
@@ -72,6 +75,7 @@ use nv_stx_mgmt_api::discovery::{
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
+use nv_stx_mgmt_api::operation::OperationState;
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
@@ -107,7 +111,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
-     operations show <op_id>\n          \
+     operations show <op_id> [--wait[=<seconds>]]   (poll until terminal; default 300 s, 1..=3600; a timeout exits 17)\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
@@ -717,6 +721,35 @@ pub(crate) struct Remote {
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
+    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only: how long [`wait_operation`] polls for a terminal state.
+    pub(crate) wait: Option<Duration>,
+}
+
+/// `--wait`'s limit when no value is given: the same as `plugins upload`'s wait for a verification.
+pub(crate) const WAIT_DEFAULT: Duration = upload::POLL_CAP;
+/// The largest `--wait=<seconds>`.
+pub(crate) const WAIT_MAX_S: u64 = 3600;
+
+/// Whether `a` is the `--wait` flag, `--wait` or `--wait=<seconds>`: one token that takes no separate value.
+pub(crate) fn is_wait_flag(a: &str) -> bool {
+    a == "--wait" || a.starts_with("--wait=")
+}
+
+/// The limit a `--wait` token names: [`WAIT_DEFAULT`] for the bare flag, else whole decimal seconds in
+/// `1..=`[`WAIT_MAX_S`].
+///
+/// # Errors
+/// A usage message.
+fn wait_limit(a: &str) -> Result<Duration, String> {
+    let Some(n) = a.strip_prefix("--wait=") else {
+        return Ok(WAIT_DEFAULT);
+    };
+    // digits only: `u64::from_str` would also take `+5`
+    n.parse::<u64>()
+        .ok()
+        .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("--wait={n}: the limit is whole seconds, 1..={WAIT_MAX_S}"))
 }
 
 /// `https://host[:port][/]` into host and port (443 when absent). IPv6 literals are bracketed.
@@ -807,9 +840,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut page_size, mut cursor) = (None, None);
     // S4.2 c: `search`'s own options (with --page-size and --cursor)
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
+    // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
+    let mut wait_flag = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if is_wait_flag(a) {
+            if wait_flag.replace(a).is_some() {
+                return Err("--wait given twice".to_owned());
+            }
+            continue;
+        }
         let slot = match a {
             "--endpoint" => &mut endpoint,
             "--ca-file" => &mut ca_file,
@@ -988,6 +1029,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
+    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) {
+        return Err("--wait belongs to `operations show <op_id>` only".to_owned());
+    }
+    let wait = wait_flag.map(wait_limit).transpose()?;
     // S7-R2: an explicit flag overrides the profile's value, one by one
     let output = match output_flag.map(output).transpose()? {
         Some(o) => o,
@@ -1011,6 +1056,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             .or_else(|| fb.token_file.clone()),
         command,
         output,
+        wait,
     })
 }
 
@@ -1235,6 +1281,162 @@ pub(crate) fn problem_exit(body: &[u8]) -> u8 {
         .unwrap_or(EXIT_INTERNAL)
 }
 
+/// The exit of a registered code `name` whose effect is none (nothing was installed or done), else 1.
+pub(crate) fn code_exit(name: &str) -> u8 {
+    registry::lookup_name(name)
+        .and_then(|e| exit_code(e.kind(), Effect::None))
+        .unwrap_or(EXIT_INTERNAL)
+}
+
+/// The pacing of `operations show --wait` (WP-D1-14): the first pause, doubled after each poll up to `cap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pace {
+    /// The pause after the first poll.
+    pub(crate) first: Duration,
+    /// The longest pause.
+    pub(crate) cap: Duration,
+}
+
+impl Pace {
+    /// The CLI's pacing: 250 ms, doubling, at most 5 s.
+    pub(crate) const REAL: Pace = Pace {
+        first: Duration::from_millis(250),
+        cap: Duration::from_secs(5),
+    };
+}
+
+/// The members of an `Operation` the wait reads; a view tolerates the members it does not know (XO ruling,
+/// 8 November 2026), so there is no `deny_unknown_fields`.
+#[derive(serde::Deserialize)]
+struct OperationPoll {
+    /// The snake_case state.
+    state: String,
+    /// Present on a failed operation.
+    #[serde(default)]
+    error: Option<OperationPollError>,
+}
+
+/// `error` of a failed operation.
+#[derive(serde::Deserialize)]
+struct OperationPollError {
+    /// The registered SEAM-20 code.
+    #[serde(default)]
+    detail_code: Option<String>,
+}
+
+/// `operations show <id> --wait` (WP-D1-14): per SEAM-17 §3.24.1, `GET /v1/operations/{id}` repeated, each on its own
+/// verified connection, with `pace`'s backoff, until the state is terminal or `limit` (counted from the first request)
+/// is reached. One stderr line per state change; stdout is the last body, printed once.
+///
+/// Exits (SEAM-20 §3.26): succeeded 0; failed by its `error.detail_code` (1 without one); cancelled 13; still not
+/// terminal at the limit 17; a refusal by its problem; a transport failure 13; a body without a known state 1.
+#[allow(clippy::too_many_arguments)]
+fn wait_operation(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    id: &str,
+    limit: Duration,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let target = format!("{OPERATIONS_PATH}/{id}");
+    let start = Instant::now();
+    let deadline = start.checked_add(limit).unwrap_or(start);
+    let mut pause = pace.first;
+    let mut shown: Option<String> = None;
+    let mut identified = false;
+    loop {
+        let req = match get_request(&target, host, token, USER_AGENT) {
+            Ok(q) => q,
+            Err(e) => {
+                let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+                return EXIT_USAGE;
+            }
+        };
+        let (status, body) = match exchange(r, pin, &[req.as_bytes()]) {
+            Ok(a) => a,
+            Err(f) => {
+                report_failure(r, &f, err);
+                // a GET is not a mutation: nothing was done
+                return transport_exit(&f, false);
+            }
+        };
+        if !identified {
+            print_identity(r, pin, err);
+            identified = true;
+        }
+        if !(200..300).contains(&status) {
+            print_body(r, &body, out);
+            let _ = writeln!(err, "HTTP {status}");
+            return problem_exit(&body);
+        }
+        let poll = serde_json::from_slice::<OperationPoll>(&body)
+            .ok()
+            .and_then(|p| {
+                let s = serde_json::from_value::<OperationState>(serde_json::Value::String(
+                    p.state.clone(),
+                ))
+                .ok()?;
+                Some((s, p))
+            });
+        let Some((state, poll)) = poll else {
+            print_body(r, &body, out);
+            let _ = writeln!(
+                err,
+                "nv-stxctl: HTTP {status} without an operation in a known state"
+            );
+            return EXIT_INTERNAL;
+        };
+        if shown.as_deref() != Some(poll.state.as_str()) {
+            let _ = writeln!(err, "operation {id}: {}", poll.state);
+            shown = Some(poll.state.clone());
+        }
+        match state {
+            OperationState::Succeeded => {
+                print_body(r, &body, out);
+                return 0;
+            }
+            OperationState::Failed => {
+                print_body(r, &body, out);
+                let code = poll.error.and_then(|e| e.detail_code);
+                return match code {
+                    Some(c) => {
+                        let _ = writeln!(err, "operation {id}: failed: {c}");
+                        code_exit(&c)
+                    }
+                    None => EXIT_INTERNAL,
+                };
+            }
+            OperationState::Cancelled => {
+                print_body(r, &body, out);
+                return exit_code(ErrorKind::Cancelled, Effect::None).unwrap_or(EXIT_INTERNAL);
+            }
+            OperationState::Queued
+            | OperationState::Running
+            | OperationState::Cancelling
+            | OperationState::AwaitingReconciliation => {}
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            print_body(r, &body, out);
+            let _ = writeln!(
+                err,
+                "operation {id}: still {} after {} s; `operations show {id}` reads the outcome",
+                poll.state,
+                limit.as_secs()
+            );
+            // SEAM-20 INV-ERR-26: an accepted operation is never reported as complete
+            return EXIT_ACCEPTED;
+        }
+        // never past the deadline: the last poll lands on it
+        std::thread::sleep(pause.min(deadline.saturating_duration_since(now)));
+        pause = pause.saturating_mul(2).min(pace.cap);
+    }
+}
+
 /// `node show` without an ID (S6-R8): `GET /v1/readiness` with the same token, and the `node_id` it names. A refusal
 /// is printed and exits as any response does; an answer without a valid `nd_…` ID is 1, and nothing more is sent.
 fn readiness_node(
@@ -1285,6 +1487,17 @@ pub(crate) fn run_with(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
+    run_paced(r, owned, Pace::REAL, out, err)
+}
+
+/// [`run_with`], `operations show --wait` paced by `pace` (tests pass a few milliseconds).
+pub(crate) fn run_paced(
+    r: &Remote,
+    owned: &OwnerCheck,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     let pin = match load_pin(r) {
         Ok(p) => p,
         Err(e) => {
@@ -1305,6 +1518,10 @@ pub(crate) fn run_with(
         }
     };
     let host = host_header(r);
+    // WP-D1-14: without --wait the verb is the single GET below, unchanged
+    if let (Command::OperationShow(id), Some(limit)) = (&r.command, r.wait) {
+        return wait_operation(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
+    }
     let client = UploadClient {
         host_header: &host,
         bearer: token.as_deref(),

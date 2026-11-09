@@ -358,6 +358,50 @@ fn no_file_and_no_profile_is_todays_grammar() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// `--wait[=<seconds>]` through the full grammar `main` uses (WP-D1-14). ALLOW: the bare flag takes no separate value,
+/// so placed before the words it never swallows one, and every placement parses as `remote::parse_argv` does. DENY:
+/// `profile list --wait` and the flag at console authority are usage errors.
+#[test]
+fn the_wait_flag_takes_no_value_in_the_profile_grammar() {
+    const OP: &str = "op_00000000000000000000000001";
+    let empty = |_: &str| -> Option<OsString> { None };
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    for words in [
+        &["--wait", "operations", "show", OP][..],
+        &["operations", "--wait", "show", OP],
+        &["operations", "show", OP, "--wait"],
+        &["--wait=7", "operations", "show", OP],
+    ] {
+        let a = [&g[..], words].concat();
+        let got = match parse(&a, &empty) {
+            Ok(Invocation::Remote(r)) => r,
+            other => panic!("{a:?}: {other:?}"),
+        };
+        assert_eq!(Ok(got.clone()), remote::parse_argv(&a), "{a:?}");
+        assert_eq!(got.command, Command::OperationShow(OP.to_owned()));
+        assert!(got.wait.is_some(), "{a:?}");
+    }
+    assert!(parse(&["profile", "list", "--wait"], &empty).is_err());
+    let pin = format!("sha256:{}", "ab".repeat(32));
+    let e = parse(
+        &[
+            "--authority",
+            "console",
+            "--endpoint",
+            "https://h:1",
+            "--pin",
+            &pin,
+            "--wait",
+            "console",
+            "devices",
+            "list",
+        ],
+        &empty,
+    )
+    .unwrap_err();
+    assert!(e.contains("--wait"), "{e}");
+}
+
 /// S7-R3: ALLOW a 0600 (or stricter) regular file the caller owns. DENY 0644, a symlink and another owner (through
 /// the injected owner check), each naming the path and never the token.
 #[test]

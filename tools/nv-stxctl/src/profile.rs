@@ -379,10 +379,14 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             "--authority" => &mut authority_flag,
             _ => {
                 rest.push(a);
-                // every remote option takes a value (it stays with its option and is never read as a word), except
-                // the console's value-less switches: reading the next argument as their value would hide a following
-                // `--endpoint` or `--pin` from the retarget rule below and send the profile's token to that target
-                if a.starts_with("--") {
+                // WP-D1-14: `--wait[=<seconds>]` is one token and takes no separate value
+                if remote::is_wait_flag(a) {
+                    opts.push((a, None));
+                } else if a.starts_with("--") {
+                    // every other remote option takes a value (it stays with its option and is never read as a word),
+                    // except the console's value-less switches: reading the next argument as their value would hide
+                    // a following `--endpoint` or `--pin` from the retarget rule below and send the profile's token
+                    // to that target
                     let v = if crate::console::VALUELESS_SWITCHES.contains(&a) {
                         None
                     } else {
