@@ -1100,3 +1100,55 @@ fn b_writes_sent_while_the_replay_runs_are_refused_and_nothing_is_lost_after_it(
         gen_id(2)
     );
 }
+
+/// Residual (a) (XO HIGH, promotion): the host clock steps back across a restart by more than the downtime, and the
+/// key's current head was written on the NORMAL path (an inline PUT: no OBJECT_META, so the pool scan never sees its
+/// time). PD's TSO never goes back, so the start's seed from the TSO it already takes (physical time + the margin)
+/// puts every later commit time past that head: the later answered 1-sync overwrite wins, live (the head-age guard)
+/// and after a crash before its publication (the replay).
+#[test]
+fn a_a_backward_step_across_a_restart_never_loses_to_an_older_normal_path_head() {
+    use super::bench_ack::publish_settled;
+    use super::route_put::{CommitClock, tso_seed_ns};
+    const WALL: i64 = 1_762_646_400_000_000_000;
+    // the previous process: an inline PUT of k committed at WALL + 10 s (its TiKV commit TSO then)
+    let head_at = WALL + 10_000_000_000;
+    let head_ms = u64::try_from(head_at / 1_000_000).unwrap();
+    // restarted 1 s later with the host clock stepped back 11 s: wall = WALL; the TSO is past the head's commit
+    let tso = ((head_ms + 1_000) << 18) | 7;
+    let clock = CommitClock::new();
+    // no OBJECT_META in the pool: the TSO alone seeds the clock
+    clock.observe(tso_seed_ns(tso));
+    let at = clock.issue(WALL);
+    // live: the answered overwrite's background publication under the head-age guard
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let md = Guarded::default();
+    *md.head.lock().unwrap() = Some((gen_id(9), head_at));
+    publish_settled(&md, rt.handle(), &job_of(meta(BUCKET, b"k", 1, at))).unwrap();
+    assert_eq!(
+        md.head.lock().unwrap().map(|(g, _)| g),
+        Some(gen_id(1)),
+        "live: the later answered 1-sync overwrite must win over the older normal-path head"
+    );
+    // a crash before it published: the replay
+    let md = Md::default();
+    md.heads.borrow_mut().insert(
+        (tid(BUCKET), b"k".to_vec()),
+        Head {
+            generation: gen_id(9),
+            committed_at_ns: Some(head_at),
+        },
+    );
+    let n = run(&md, vec![meta(BUCKET, b"k", 1, at)]).unwrap();
+    assert_eq!(
+        (n.published, n.superseded),
+        (1, 0),
+        "replay: the later answered 1-sync overwrite must win"
+    );
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(1)
+    );
+}

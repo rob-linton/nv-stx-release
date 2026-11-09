@@ -442,6 +442,9 @@ pub(crate) struct ExecHost {
     /// ([`ExecHost::with_bench`]); `None` in every other start.
     #[cfg(feature = "bed-config-source")]
     bench: Option<Arc<super::bench_ack::BenchAck>>,
+    /// Residual (a): the same `BenchAck` for the skew guard on the MVCC lease keeper's thread ([`spawn_gc`]), which
+    /// starts before [`ExecHost::with_bench`] attaches it.
+    bench_watch: Arc<OnceLock<Arc<super::bench_ack::BenchAck>>>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -483,7 +486,8 @@ impl ExecHost {
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         spawn_lease_keeper(meta.clone(), rt.clone());
-        spawn_gc(meta.clone(), rt.clone());
+        let bench_watch = Arc::new(OnceLock::new());
+        spawn_gc(meta.clone(), rt.clone(), Arc::clone(&bench_watch));
         let warm = super::warm::WarmWorker::from_env(&rt, super::warm::SPIN_TAIL);
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
@@ -515,6 +519,7 @@ impl ExecHost {
             index: None,
             #[cfg(feature = "bed-config-source")]
             bench: None,
+            bench_watch,
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -567,6 +572,9 @@ impl ExecHost {
     /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
+        if let Some(b) = bench.as_ref() {
+            let _ = self.bench_watch.set(Arc::clone(b));
+        }
         self.bench = bench;
         self
     }
@@ -782,6 +790,21 @@ impl DataSink for ExecHost {
                             tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
                         })
                         .ok();
+                    // residual (a): the commit clock is seeded past every existing head (the TSO + the margin), and
+                    // the skew guard runs once, before any write is served (`replay_write_gate`); no TSO turns
+                    // one-sync off until the lease keeper's next pass reads one
+                    if let Some(ts) = upto {
+                        super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_seed_ns(ts));
+                    }
+                    if let Some(b) = self.bench.as_ref().filter(|b| b.one_sync()) {
+                        match upto {
+                            Some(ts) => b.observe_skew(
+                                crate::acceptor::bed_system_clock().0,
+                                nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(ts),
+                            ),
+                            None => b.tso_unavailable(),
+                        }
+                    }
                     let scopes = self.bench_replay(pool.store(), &allocations, upto)?;
                     Ok::<_, NvStxError>((scopes, upto))
                 })
@@ -875,17 +898,58 @@ fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
     }
 }
 
+/// Residual (a) (option (A) promotion, XO ruling): one skew-guard pass. With one-sync on, a fresh TSO's physical time
+/// is compared with this process's wall clock (`BenchAck::observe_skew`); a failed TSO read turns one-sync off until
+/// the next pass (fail closed). Nothing to do with one-sync off or no bench start.
+fn skew_check(
+    meta: &SharedAuthority,
+    rt: &Handle,
+    watch: &OnceLock<Arc<super::bench_ack::BenchAck>>,
+) {
+    let Some(ack) = watch.get().filter(|a| a.one_sync()) else {
+        return;
+    };
+    match rt.block_on(meta.authority().bed_timestamp()) {
+        Ok(ts) => ack.observe_skew(
+            crate::acceptor::bed_system_clock().0,
+            nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(ts),
+        ),
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "OPTION (A): the skew guard read no TSO");
+            ack.tso_unavailable();
+        }
+    }
+}
+
 /// SEAM-03 §3.14 (WP-D3-02 task 3): two threads for the life of the process. One renews this broker instance's MVCC
 /// lease every `broker_renew_every`; a renewal that fails leaves the lease to lapse at its own bound, after which
 /// the authority refuses new transactions (fail closed). The other ticks the GC coordinator every
 /// `coordinator_renew_every`; at most one instance of the deployment holds the coordinator epoch, and it advances the
 /// safe point once per `cycle`.
-fn spawn_gc(meta: SharedAuthority, rt: Handle) {
+///
+/// Residual (a): the lease keeper's thread also runs the one-sync skew guard after each renewal ([`skew_check`]: one
+/// fresh TSO). A bed with no MVCC lease gets a light thread of its own for the guard, at the same cadence.
+fn spawn_gc(
+    meta: SharedAuthority,
+    rt: Handle,
+    watch: Arc<OnceLock<Arc<super::bench_ack::BenchAck>>>,
+) {
     use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator, Tick};
+    let cfg = GcConfig::default();
     let Some(lease) = meta.authority().gc_lease().cloned() else {
+        let spawned = std::thread::Builder::new()
+            .name("nvstx-skew-watch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(cfg.broker_renew_every);
+                    skew_check(&meta, &rt, &watch);
+                }
+            });
+        if spawned.is_err() {
+            tracing::error!("exec: the one-sync skew guard thread did not start");
+        }
         return;
     };
-    let cfg = GcConfig::default();
     let keeper_meta = meta.clone();
     let keeper_rt = rt.clone();
     let keeper = std::thread::Builder::new()
@@ -896,6 +960,7 @@ fn spawn_gc(meta: SharedAuthority, rt: Handle) {
                 if let Some(Err(e)) = keeper_rt.block_on(keeper_meta.authority().renew_gc_lease()) {
                     tracing::warn!(code = %e.code(), "storage: MVCC broker lease renewal failed");
                 }
+                skew_check(&keeper_meta, &keeper_rt, &watch);
             }
         });
     if keeper.is_err() {

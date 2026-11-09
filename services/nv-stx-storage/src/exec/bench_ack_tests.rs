@@ -314,3 +314,45 @@ fn a_delete_bucket_in_flight_closes_its_buckets_early_places_only() {
     ack.finish(&other);
     assert_eq!(ack.pending(bucket(1)), 0);
 }
+
+/// Residual (a) (XO HIGH, promotion), the skew guard. DENY: storage's wall clock behind the TSO's physical time by more
+/// than the margin (or no TSO at all) turns one-sync off for the process: no PUT takes an early place, so an eligible
+/// PUT takes the normal path, which publishes before its answer and after every earlier answered PUT of its key
+/// (`wait_key`), so the later PUT wins by order, not by clock. One count per transition. PRESERVE: within the margin,
+/// or a wall clock ahead of the TSO (the start's seed covers it), one-sync is on, and it comes back on when the skew is
+/// back inside.
+#[test]
+fn a_wall_clock_behind_the_tso_past_the_margin_turns_one_sync_off_until_it_is_back() {
+    use super::bench_ack::TSO_SKEW_MARGIN;
+    const PD: u64 = 1_762_646_400_000;
+    let margin = u64::try_from(TSO_SKEW_MARGIN.as_millis()).unwrap();
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    ack.observe_skew(PD - margin, PD);
+    assert!(ack.early_open(), "at the margin");
+    // an answered PUT of k before the skew: its publication still pending
+    let earlier = ack.admit(bucket(1), b"k").expect("an early place");
+    ack.observe_skew(PD - margin - 1, PD);
+    assert!(!ack.early_open());
+    assert_eq!(ack.skew_suspensions(), 1);
+    // the next PUT of k finds no early place: the normal path, which first waits for the earlier answered PUT
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    assert!(!ack.wait_key(bucket(1), b"k", STILL));
+    ack.finish(&earlier);
+    assert!(ack.wait_key(bucket(1), b"k", STILL));
+    // still skewed: no second count
+    ack.observe_skew(PD - margin - 500, PD);
+    assert_eq!(ack.skew_suspensions(), 1);
+    assert!(ack.admit(bucket(2), b"j").is_none());
+    // back inside the margin: one-sync on again
+    ack.observe_skew(PD - 10, PD);
+    assert!(ack.early_open());
+    let t = ack.admit(bucket(2), b"j").expect("on again");
+    ack.finish(&t);
+    // ahead of the TSO is never refused
+    ack.observe_skew(PD + 60_000, PD);
+    assert!(ack.early_open());
+    // no TSO could be read: fail closed, counted
+    ack.tso_unavailable();
+    assert!(!ack.early_open());
+    assert_eq!(ack.skew_suspensions(), 2);
+}

@@ -938,6 +938,19 @@ pub(crate) struct CommitClock {
     last: std::sync::atomic::AtomicI64,
 }
 
+/// Residual (a) (option (A) promotion, XO ruling): the commit-clock seed of the fresh TSO the start takes before its
+/// replay (`ExecHost::hosted`'s `upto`): the TSO's physical time plus [`super::bench_ack::TSO_SKEW_MARGIN`], in ns. PD's
+/// TSO never goes back (across a PD restart or a host clock step), and every head of every path (inline, chunked,
+/// multipart, fallback, 1-sync) committed at a TSO before it, under a storage clock the skew guard holds within the
+/// margin of PD's ([`super::bench_ack::BenchAck::observe_skew`]); so a commit time issued after this seed is later
+/// than every existing head's, with no scan and no new durable state. While the wall clock is behind the seed, commit
+/// times run 1 ns apart from it (Last-Modified up to the margin ahead, right after a start).
+pub(crate) fn tso_seed_ns(tso: u64) -> i64 {
+    let ms = nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(tso);
+    let margin = u64::try_from(super::bench_ack::TSO_SKEW_MARGIN.as_millis()).unwrap_or(u64::MAX);
+    i64::try_from(ms.saturating_add(margin)).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+}
+
 /// The process's commit clock ([`committed_at_ns`]).
 pub(crate) static COMMIT_CLOCK: CommitClock = CommitClock::new();
 
