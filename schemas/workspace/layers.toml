@@ -219,7 +219,7 @@ allowed-literals = [
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
-"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's data path (`bed-config-source`)
+"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets)
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]
