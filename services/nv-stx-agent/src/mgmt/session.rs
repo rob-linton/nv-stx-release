@@ -265,7 +265,9 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     };
     super::events::run(s, stream, host).await;
-    let _ = s.shutdown().await;
+    // SEAM-12 INV-NET-18: a peer that stops reading must not hold its connection slot past the stream's bounds, so
+    // the close is bounded like every write (a TLS close_notify into a full send buffer otherwise waits forever)
+    let _ = tokio::time::timeout(super::listener::HEAD_TIMEOUT, s.shutdown()).await;
 }
 
 /// One request and its answer; an accepted event stream is returned unanswered, for [`respond`] to run.

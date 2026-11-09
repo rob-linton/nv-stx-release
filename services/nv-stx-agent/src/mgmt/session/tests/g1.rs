@@ -727,3 +727,81 @@ fn the_fifth_concurrent_event_stream_is_refused() {
         assert!(head.contains("text/event-stream"), "{head}");
     });
 }
+
+/// A connection whose close never completes: a TLS `close_notify` into a peer that stopped reading.
+struct StuckClose(tokio::io::DuplexStream);
+
+impl tokio::io::AsyncRead for StuckClose {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for StuckClose {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// Review HIGH (SEAM-12 INV-NET-18): after an event stream ends, a close that never completes still returns the
+/// connection (and its listener slot) within the request deadline. ALLOW: the stream itself ran and closed on its own.
+#[test]
+fn an_event_stream_whose_close_never_completes_still_releases_the_connection() {
+    let d = tmp("g1-close");
+    let s = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(68).as_bytes()).unwrap(),
+    ));
+    let h = events_host(&s, 68, timing(20, 50, 300));
+    claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let req = events_req(Some(&admin), None);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let h2 = Arc::clone(&h);
+        let served = tokio::spawn(async move {
+            let mut server = StuckClose(server);
+            respond(&mut server, SOURCE.to_vec(), &h2, Authority::Node).await;
+        });
+        client.write_all(&req).await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let _ = client.read_to_end(&mut got).await;
+            got
+        });
+        let started = Instant::now();
+        let bound = crate::mgmt::listener::HEAD_TIMEOUT + Duration::from_secs(5);
+        assert!(
+            tokio::time::timeout(bound, served).await.is_ok(),
+            "respond still held the connection {:?} after the stream ended",
+            started.elapsed()
+        );
+        assert_eq!(h.event_streams.active(), 0);
+        let got = String::from_utf8(reader.await.unwrap()).unwrap();
+        assert!(got.contains("text/event-stream"), "{got}");
+    });
+}
