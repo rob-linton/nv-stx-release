@@ -7,11 +7,13 @@
 //! socket-creating `Binder` follows.
 //! SEAM-12 0.5 adds the listener `rustls::ServerConfig` builders for `tls.mgmt` and `tls.s3` ([`tls`]).
 //! [`proc_ids`] is SEAM-13's one process-uid reader (§3.5 item 1, INV-ID-58), hosted here for layering.
+//! [`endpoint`] is the §3.8.2-§3.8.4 endpoint lifecycle: aliases, states, generation bumps, tombstones, publication.
 #![forbid(unsafe_code)]
 // Pure modules that judge configuration must not panic on it (SEAM-01 §3.11).
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 pub mod bind;
+pub mod endpoint;
 pub mod error;
 mod generated;
 pub mod plane;
