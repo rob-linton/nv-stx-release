@@ -179,9 +179,12 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 2] = [
 ];
 
 impl InterimProviderUnit {
-    /// The service drop-in's exact text (§3.9 `<service>.d/50-nv-stx.conf`): `User=` and `Group=` from the compiled
-    /// account table, the admitted release as 64 lowercase hex, the host account's uid, then the row's fixed
-    /// environment. Nothing comes from a request.
+    /// The service drop-in's exact text (§3.9 `<service>.d/50-nv-stx.conf`): the one `ExecStart=`, the row's
+    /// entrypoint in the resolved release directory whose digest the helper has just admitted (never
+    /// `installations/<i>/active`, so a swapped link cannot change what starts); `User=` and `Group=` from the
+    /// compiled account table; the admitted release as 64 lowercase hex; the host account's uid; then the row's fixed
+    /// environment. Nothing comes from a request. The `nv-stx-provider@.service` template carries no `ExecStart=`,
+    /// `User=` or `Group=`, so an instance whose drop-in was never rendered cannot start.
     #[must_use]
     pub fn service_dropin(
         &self,
@@ -191,7 +194,8 @@ impl InterimProviderUnit {
         group: &str,
     ) -> String {
         let mut text = format!(
-            "[Service]\nUser={user}\nGroup={group}\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={release_hex}\nEnvironment=NVSTX_PROVIDER_HOST_UID={host_uid}\n"
+            "[Service]\nExecStart={INTERIM_RELEASES_DIR}/{release_hex}/bin/{}\nUser={user}\nGroup={group}\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={release_hex}\nEnvironment=NVSTX_PROVIDER_HOST_UID={host_uid}\n",
+            self.entrypoint
         );
         for (k, v) in self.environment {
             text.push_str("Environment=");

@@ -300,7 +300,9 @@ fn ct_dep_40_allow_start_reloads_then_starts_with_drop_ins_the_helper_derived() 
     assert_eq!(r.drained_when_called, [true, true]);
     let uid = b.host.agent.clone().unwrap().uid;
     let want = format!(
-        "[Service]\nUser=nvstx-cp023\nGroup=nvstx-cp023\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n"
+        "[Service]\nExecStart=/var/lib/nv-stx/releases/{D}/bin/nv-stx-cp-023-admin\n\
+         User=nvstx-cp023\nGroup=nvstx-cp023\n\
+         Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n"
     );
     // ruling (a): when start was called, the drop-in with User= and Group= was already in place
     assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
@@ -836,7 +838,8 @@ fn ct_dep_40_authn_reference_start_writes_its_drop_ins_and_starts_its_socket() {
     );
     let uid = b.host.agent.clone().unwrap().uid;
     let want = format!(
-        "[Service]\nUser=nvstx-authnreference\nGroup=nvstx-authnreference\n\
+        "[Service]\nExecStart=/var/lib/nv-stx/releases/{D}/bin/nv-stx-authn-reference\n\
+         User=nvstx-authnreference\nGroup=nvstx-authnreference\n\
          Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n\
          Environment=NVSTX_AUTHN_REF_ISSUER=nv-stx-authn-reference\n\
          Environment=NVSTX_AUTHN_REF_KEYS=/etc/nv-stx/providers/authn-reference/keys\n"
@@ -906,4 +909,40 @@ fn ct_dep_40_the_compiled_rows_match_the_release_keys_and_their_instances() {
         );
     }
     assert_eq!(AUTHN.instance, "authn-reference");
+}
+
+/// nv-stx4's SEAM-19 condition on #1799: the `nv-stx-provider@.service` template carries no `ExecStart=`, `User=` or
+/// `Group=`, so every row's rendered service drop-in carries exactly one absolute `ExecStart=`, the row's entrypoint
+/// under `/var/lib/nv-stx/releases/<the digest it names>/bin/`, exactly one `User=` and one `Group=` (the row's
+/// compiled account), and its `Environment=` lines. The composition with the template file follows once nv-stx4's
+/// template PR is on main.
+#[test]
+fn ct_dep_40_every_service_drop_in_names_one_execstart_in_the_admitted_release() {
+    for row in &INTERIM_PROVIDER_UNITS {
+        let (user, group) =
+            nv_stx_config::bootstrap::interim_provider_service_account(row.instance).unwrap();
+        let text = row.service_dropin(D, 4242, user, group);
+        let lines: Vec<&str> = text.lines().collect();
+        let only =
+            |key: &str| -> Vec<&str> { lines.iter().filter_map(|l| l.strip_prefix(key)).collect() };
+        assert_eq!(
+            only("ExecStart="),
+            [format!(
+                "/var/lib/nv-stx/releases/{D}/bin/{}",
+                row.entrypoint
+            )],
+            "{}",
+            row.instance
+        );
+        assert_eq!(only("User="), [user]);
+        assert_eq!(only("Group="), [group]);
+        let mut env = vec![
+            format!("NVSTX_PROVIDER_RELEASE_DIGEST={D}"),
+            "NVSTX_PROVIDER_HOST_UID=4242".to_owned(),
+        ];
+        env.extend(row.environment.iter().map(|(k, v)| format!("{k}={v}")));
+        assert_eq!(only("Environment="), env);
+        assert_eq!(lines[0], "[Service]");
+        assert_eq!(lines.len(), 4 + env.len());
+    }
 }
