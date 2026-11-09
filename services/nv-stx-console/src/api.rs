@@ -909,8 +909,19 @@ async fn route<S: AsyncRead + Unpin>(
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
         .filter(|r| !r.is_empty());
+    // `S/audit`'s request_id lookup: the bare path (no query, refused by the handler) or the path and a query
+    let audit_query = head.target.strip_prefix(audit::AUDIT_PATH).and_then(|r| {
+        if r.is_empty() {
+            Some(r)
+        } else {
+            r.strip_prefix('?')
+        }
+    });
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("GET", _) if audit_query.is_some() => {
+            audit::lookup(audit_query.unwrap_or_default(), console)
+        }
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         ("POST", LOGIN_CREDENTIALS_PATH) => {
             change_password(&body, &session, source.clone(), console).await

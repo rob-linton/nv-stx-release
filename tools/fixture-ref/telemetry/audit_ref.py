@@ -780,7 +780,7 @@ DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
 K_SOURCE_CHANGED, PACKAGE_SOURCES_CHANGE = 0x000B0013, 34
 PACKAGE_SOURCE = bytes.fromhex("706f0000000000000000000000000016")
 # WP-D1-01 T3 (the code nv-stx3's SEAM-23 ruling named): con.admin.role_changed, SEAM-17 audit code 25, the
-# administrator as the target and the role codes before (0 on a create) and after
+# administrator as the target and the role codes before (absent on a create) and after
 K_ADMIN_ROLE_CHANGED, ADMINISTRATORS_ROLE_CHANGE = 0x000B000E, 25
 ROLE_TARGET = bytes.fromhex("70720000000000000000000000000016")
 SYSTEM_SCOPE = {"kind": 1}
