@@ -109,6 +109,20 @@ fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<us
     }
 }
 
+/// q81 (#1666 review MED-2, raised to HIGH by the XO): `lose` is called with the index of every session task that has
+/// ended, so its places are marked lost at once. While the supervise loop retries one lost session, no other dead
+/// session keeps drawing traffic (the pool picks the least-loaded place, and a dead one's relays fail at once, so it
+/// would stay the least loaded). A task still running is left alone; an ended one is still re-established when the
+/// loop reaches it, and marking a place twice is harmless.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+fn sweep_finished<T>(tasks: &[tokio::task::JoinHandle<T>], mut lose: impl FnMut(usize)) {
+    for (j, t) in tasks.iter().enumerate() {
+        if t.is_finished() {
+            lose(j);
+        }
+    }
+}
+
 // The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
 // services exit through nv-stx-runtime, which has no exit API yet).
 fn main() -> std::process::ExitCode {
@@ -446,6 +460,16 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let note = &notifier;
             let supervise = async move {
                 let mut degraded = false;
+                // marks session `j`'s places lost (its exec place, its META place, or both when shared)
+                let mark = |j: usize| {
+                    let (x, m) = places(j, n_exec, !shared);
+                    if let Some(x) = x {
+                        pool_places.mark_lost(x);
+                    }
+                    if let Some(m) = m {
+                        meta_places.mark_lost(m);
+                    }
+                };
                 loop {
                     let (i, held) = std::future::poll_fn(|cx| {
                         for (i, t) in tasks.iter_mut().enumerate() {
@@ -472,14 +496,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     };
                     lost.log("ready");
                     // #830 review MED-2: the lost place is passed over until it is replaced, so the gap's requests go
-                    // to the live sessions (a META-only session has a META place only, an exec one an exec place only)
+                    // to the live sessions (a META-only session has a META place only, an exec one an exec place only);
+                    // q81 (#1666 MED-2): so is every other session that has ended meanwhile, not only this one
                     let (exec_at, meta_at) = places(i, n_exec, !shared);
-                    if let Some(x) = exec_at {
-                        pool_places.mark_lost(x);
-                    }
-                    if let Some(m) = meta_at {
-                        meta_places.mark_lost(m);
-                    }
+                    mark(i);
+                    sweep_finished(&tasks, &mark);
                     tracing::warn!(
                         session = i,
                         "storage session lost after READY: lb.s3 keeps serving and the session is re-established"
@@ -510,6 +531,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                             },
                             _ = stop_watch.wait_for(|s| *s) => break None,
                         }
+                        // q81 (#1666 MED-2): a session that ended while this one is retried is passed over at once
+                        sweep_finished(&tasks, &mark);
                         if !degraded && lost_at.elapsed() >= SESSION_DEGRADED_AFTER {
                             degraded = true;
                             tracing::error!(
@@ -825,7 +848,7 @@ fn cuobject_provider(
 /// The META-only sessions: how many beside a pool, and where a re-established session goes.
 #[cfg(all(test, feature = "bed-file-identity", feature = "provider-cp-021"))]
 mod meta_sessions {
-    use super::{META_SESSIONS, config::MAX_EXEC_SESSIONS, meta_sessions, places};
+    use super::{META_SESSIONS, config::MAX_EXEC_SESSIONS, meta_sessions, places, sweep_finished};
 
     #[test]
     fn a_pool_gets_meta_only_sessions_and_a_lone_session_shares() {
@@ -851,6 +874,39 @@ mod meta_sessions {
         assert_eq!(places(35, 32, true), (None, Some(3)));
         // shared: a single session is both
         assert_eq!(places(0, 1, false), (Some(0), Some(0)));
+    }
+
+    /// q81 (#1666 MED-2): two sessions that end together are both passed over at the first wake, not one per
+    /// re-establish, so every pick goes to the one healthy place while both are down.
+    #[test]
+    fn two_places_down_at_once_are_both_marked_lost_and_traffic_goes_to_the_healthy_one() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let down_a = tokio::spawn(async {});
+            let healthy = tokio::spawn(std::future::pending::<()>());
+            let down_b = tokio::spawn(async {});
+            while !(down_a.is_finished() && down_b.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+            let tasks = vec![down_a, healthy, down_b];
+            let pool = crate::pipeline::exec::ExecPool::new(vec![10_u32, 11, 12]).unwrap();
+            assert!(!pool.any_lost());
+            let mut swept = Vec::new();
+            sweep_finished(&tasks, |j| {
+                swept.push(j);
+                if let (Some(x), _) = places(j, 3, true) {
+                    pool.mark_lost(x);
+                }
+            });
+            assert_eq!(swept, vec![0, 2], "both ended sessions, and only they, are swept");
+            assert!(pool.any_lost());
+            let held: Vec<u32> = (0..8).map(|_| *pool.pick()).collect();
+            assert_eq!(held, vec![11; 8], "every pick goes to the healthy place");
+            tasks[1].abort();
+        });
     }
 }
 
