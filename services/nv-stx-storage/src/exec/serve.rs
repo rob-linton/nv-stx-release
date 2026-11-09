@@ -591,8 +591,8 @@ impl ExecHost {
     ) -> Self {
         tracing::warn!(
             only_listed_buckets = buckets.is_some(),
-            "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
-             isolation evidence)"
+            "exec: put.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
+             supervised local worker; local development, never isolation evidence)"
         );
         self.gate = gate;
         self.gate_package = Some(package);
