@@ -1148,4 +1148,108 @@ mod jobs {
         assert_eq!(acked(&mem, &c), 2);
         only_feed_records(&mem);
     }
+
+    /// Slice 6 (WP-D2-04 task 5, SEAM-16 §3.18.6 `report-lag`): a namespace whose feed is held behind an undelivered
+    /// event reports its backlog. ALLOW: the stopped pass counts both events left behind (the stopped one and the one
+    /// after it) with the oldest publication time, and logs one `ext.feed.lag` line with that count and the namespace's ID
+    /// (the lines are also counted in `FeedRun`). DENY: passes within
+    /// the next minute log no second line (no log flood at the 200 ms tick), and a namespace with nothing pending logs
+    /// none. ALLOW: once the backlog is delivered, one `caught up` line, and the backlog is zero.
+    #[test]
+    fn a_held_partition_reports_its_backlog_once_a_minute_and_when_it_catches_up() {
+        static NOW: AtomicU64 = AtomicU64::new(180_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        // the line itself, through the exec tests' process-wide capture (a scoped subscriber misses it under parallel
+        // tests: tracing caches callsite interest globally)
+        let (run, text) = crate::exec::tests::captured(|| block_on(f.run_once(&mem)));
+        let ns = String::from_utf8(hex(&ns_of(&c).1)).unwrap();
+        assert_eq!(text.matches("ext.feed.lag").count(), 1, "{text}");
+        assert!(text.contains(&format!("namespace={ns}")), "{text}");
+        assert!(text.contains("backlog_events=2"), "{text}");
+        assert_eq!(
+            (run.retried, run.backlog_events, run.backlog_more),
+            (1, 2, false)
+        );
+        assert_eq!(
+            run.backlog_oldest_ns,
+            Some(1),
+            "the stopped event's publication time"
+        );
+        assert_eq!(
+            (run.lag_reported, run.caught_up),
+            (1, 0),
+            "one ext.feed.lag line"
+        );
+        // DENY: still held, within the minute: counted, not logged again
+        NOW.fetch_add(500, Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.backlog_events, 2);
+        assert_eq!(
+            (run.lag_reported, run.caught_up),
+            (0, 0),
+            "no second line within the minute"
+        );
+        // ALLOW: the retry is due and both deliver: caught up
+        let due = job(&mem, &c, enqueued(&f)[0]).next_due_ms;
+        NOW.store(due, Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.backlog_events), (2, 0));
+        assert_eq!(
+            (run.lag_reported, run.caught_up),
+            (0, 1),
+            "one caught-up line"
+        );
+        // DENY: nothing pending: no line at all
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.backlog_events, 0);
+        assert_eq!(
+            (run.lag_reported, run.caught_up),
+            (0, 0),
+            "nothing pending: no line"
+        );
+        only_feed_records(&mem);
+    }
+
+    /// Slice 6, DENY (pilot review M1, raised to HIGH as a false-safe report): a pass that fails on a held namespace
+    /// leaves its backlog unknown, so it is never reported caught up: here the held event is retried, the next one is
+    /// held again and the cursor advance is refused (another writer moved it). PRESERVE: the first pass still reports.
+    #[test]
+    fn a_failed_pass_on_a_held_partition_is_never_reported_caught_up() {
+        static NOW: AtomicU64 = AtomicU64::new(190_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.retried, run.backlog_events), (1, 2));
+        assert_eq!((run.lag_reported, run.caught_up), (1, 0), "held: reported");
+        let due = job(&mem, &c, enqueued(&f)[0]).next_due_ms;
+        NOW.store(due, Ordering::SeqCst);
+        s.answers.lock().unwrap().extend([TAKEN, RETRY]);
+        {
+            let (mem, c) = (mem.clone(), c.clone());
+            *s.during.lock().unwrap() = Some(Box::new(move || set_cursor(&mem, &c, 7)));
+        }
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!(run.failed, 1, "the advance was refused");
+        assert_eq!(
+            (run.lag_reported, run.caught_up),
+            (0, 0),
+            "a failed pass is never caught up"
+        );
+    }
 }

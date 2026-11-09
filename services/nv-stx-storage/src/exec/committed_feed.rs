@@ -70,6 +70,8 @@ const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
 const MARKER_KEY: &[u8] = b"object-committed-feed";
 /// The most events whose job this process remembers until it succeeds (one page per partition in flight is far less).
 const PENDING_CAP: usize = 4_096;
+/// (Slice 6) A lagging namespace logs its `ext.feed.lag` line at most this often.
+const LAG_LOG_EVERY_MS: u64 = 60_000;
 /// (Slice 5) The most dead-letter jobs one look replays.
 const REVIVE_CAP: usize = 64;
 /// The hook a delivery job delivers.
@@ -131,6 +133,8 @@ struct Space {
     resumed: bool,
     /// (Slice 5) When to look for dead-letter jobs to replay (Unix ms); `None` when none is known.
     revive_at: Option<u64>,
+    /// (Slice 6) When the namespace's last `ext.feed.lag` line was logged (Unix ms); `None` while it has no backlog.
+    lag_logged: Option<u64>,
 }
 
 /// What one [`CommittedFeed::run_once`] did.
@@ -141,6 +145,16 @@ pub(crate) struct FeedRun {
     pub(crate) failed: usize,
     /// (Slice 5) Dead-letter jobs replayed (their partition's cursor moved back to them).
     pub(crate) revived: usize,
+    /// (Slice 6, report-lag) `object.committed` events left undelivered behind a stopped partition this pass.
+    pub(crate) backlog_events: usize,
+    /// (Slice 6) Whether a stopped partition had more events beyond the page read, so the backlog is larger.
+    pub(crate) backlog_more: bool,
+    /// (Slice 6) The publication time (`time_ns`) of the oldest undelivered event.
+    pub(crate) backlog_oldest_ns: Option<i64>,
+    /// (Slice 6) Namespaces that logged an `ext.feed.lag` line this pass.
+    pub(crate) lag_reported: usize,
+    /// (Slice 6) Namespaces that logged their `ext.feed.lag: caught up` line this pass.
+    pub(crate) caught_up: usize,
     /// (Slice 4) Events whose job ended with a recorded outcome other than success (dead-letter, cancelled): consumed
     /// and accounted for by the job, not delivered.
     pub(crate) recorded: usize,
@@ -370,6 +384,7 @@ impl CommittedFeed {
                     resumed: false,
                     // a dead-letter a previous process left is looked for on the first pass
                     revive_at: Some(0),
+                    lag_logged: None,
                 },
             );
         } else {
@@ -421,6 +436,9 @@ impl CommittedFeed {
         };
         let mut run = FeedRun::default();
         for (ns, ctx, bucket, partitions, resumed, revive) in work {
+            // slice 6: this namespace's backlog is what its partitions add to the run's
+            let (events_before, oldest_before) = (run.backlog_events, run.backlog_oldest_ns.take());
+            let more_before = std::mem::take(&mut run.backlog_more);
             // slice 2: before this process first drains a namespace, the jobs a restart left unfinished are taken up
             // again, so their events are delivered as those jobs, never enqueued a second time
             if !resumed && !self.resume(md, ns, &ctx).await {
@@ -430,6 +448,8 @@ impl CommittedFeed {
                 }
                 continue;
             }
+            // a failed page leaves this namespace's backlog unknown: it is neither reported nor caught up
+            let mut errored = false;
             for p in partitions {
                 loop {
                     let scope = MetadataScope::for_maintenance(
@@ -448,6 +468,7 @@ impl CommittedFeed {
                             tracing::warn!(partition = p, code = %e.code(), "object.committed feed: a page failed; retried next tick");
                             run.failed = run.failed.saturating_add(1);
                             self.requeue(ns, p);
+                            errored = true;
                             break;
                         }
                     }
@@ -456,8 +477,66 @@ impl CommittedFeed {
             if revive {
                 self.revive(md, ns, &ctx, bucket, &mut run).await;
             }
+            let oldest = run.backlog_oldest_ns;
+            run.backlog_oldest_ns = match (oldest_before, oldest) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let more = run.backlog_more;
+            run.backlog_more |= more_before;
+            if errored {
+                continue;
+            }
+            match self.report_lag(ns, run.backlog_events - events_before, more, oldest, now) {
+                Some(Lag::Reported) => run.lag_reported = run.lag_reported.saturating_add(1),
+                Some(Lag::CaughtUp) => run.caught_up = run.caught_up.saturating_add(1),
+                None => {}
+            }
         }
         run
+    }
+
+    /// (Slice 6) SEAM-16 §3.18.6 `report-lag`, the default backlog policy: a namespace whose feed left events
+    /// undelivered logs one `ext.feed.lag` line with their count and the oldest one's age, at most once a
+    /// [`LAG_LOG_EVERY_MS`], and one line when its backlog is delivered. The storage log is its read surface until the
+    /// management API serves it. No source is throttled (`throttle-source` needs a required-gate binding, OD-EXT-21).
+    fn report_lag(
+        &self,
+        ns: NsKey,
+        events: usize,
+        more: bool,
+        oldest_ns: Option<i64>,
+        now: u64,
+    ) -> Option<Lag> {
+        let Ok(mut spaces) = self.spaces.lock() else {
+            return None;
+        };
+        let s = spaces.get_mut(&ns)?;
+        // the namespace's opaque ID (hex), never its name: which of a node's namespaces is held
+        let namespace = String::from_utf8_lossy(&hex(&ns.1)).into_owned();
+        if events == 0 {
+            s.lag_logged.take()?;
+            tracing::info!(%namespace, backlog_events = 0, "ext.feed.lag: caught up");
+            return Some(Lag::CaughtUp);
+        }
+        if s.lag_logged
+            .is_some_and(|t| now < t.saturating_add(LAG_LOG_EVERY_MS))
+        {
+            return None;
+        }
+        s.lag_logged = Some(now);
+        let age_ms = oldest_ns.map_or(0, |t| {
+            now.saturating_sub(u64::try_from(t).unwrap_or(0) / 1_000_000)
+        });
+        // `backlog_more`: a stopped partition had more events than one page, so the count is a lower bound
+        tracing::info!(
+            %namespace,
+            backlog_events = events,
+            backlog_more = more,
+            backlog_age_ms = age_ms,
+            "ext.feed.lag"
+        );
+        Some(Lag::Reported)
     }
 
     /// (Slice 5) The automatic dead-letter replay (XO, M1 of slice 4): the namespace's replayable dead-letter jobs
@@ -668,6 +747,7 @@ impl CommittedFeed {
         let Page {
             acked,
             events,
+            times,
             full,
         } = page?;
         if events.is_empty() {
@@ -675,8 +755,8 @@ impl CommittedFeed {
         }
         // step 2: deliver in commit order, stopping at the first event not delivered
         let mut last = acked;
-        let mut stopped = false;
-        for (order, ev) in &events {
+        let mut stopped = None;
+        for (i, (order, ev)) in events.iter().enumerate() {
             if let Some(ev) = ev {
                 match self
                     .deliver_job(md, scope, bucket, ns, partition, *order, ev)
@@ -688,7 +768,7 @@ impl CommittedFeed {
                         self.note_recorded(ns);
                     }
                     Settled::Retry => {
-                        stopped = true;
+                        stopped = Some(i);
                         break;
                     }
                 }
@@ -703,7 +783,19 @@ impl CommittedFeed {
                 p.retain(|&(n, q, o), _| !(n == ns && q == partition && o > acked && o <= last));
             }
         }
-        Ok(if stopped {
+        // slice 6 (report-lag, SEAM-16 §3.18.6): what is left behind the stop is the partition's backlog: its
+        // object.committed events from the stopped one on (more beyond a full page), the oldest published first
+        if let Some(i) = stopped {
+            let left = events
+                .get(i..)
+                .map_or(0, |r| r.iter().filter(|(_, e)| e.is_some()).count());
+            run.backlog_events = run.backlog_events.saturating_add(left);
+            run.backlog_more |= full;
+            if let Some(&t) = times.get(i) {
+                run.backlog_oldest_ns = Some(run.backlog_oldest_ns.map_or(t, |o| o.min(t)));
+            }
+        }
+        Ok(if stopped.is_some() {
             Drained::Stopped
         } else if full {
             Drained::More
@@ -776,6 +868,14 @@ impl CommittedFeed {
     }
 }
 
+/// (Slice 6) What [`CommittedFeed::report_lag`] logged.
+enum Lag {
+    /// An `ext.feed.lag` line with the backlog.
+    Reported,
+    /// The `caught up` line.
+    CaughtUp,
+}
+
 /// What one [`CommittedFeed::drain_page`] came to.
 enum Drained {
     /// A full page was consumed: read the next.
@@ -791,6 +891,8 @@ enum Drained {
 struct Page {
     acked: u64,
     events: Vec<(u64, Option<CommittedEvent>)>,
+    /// (Slice 6) Each event's `time_ns`, by the index of `events`: when its publication committed.
+    times: Vec<i64>,
     full: bool,
 }
 
@@ -808,7 +910,9 @@ async fn read_page<T: GuardedTxn + Send>(
     let wanted = event_type(EventClass::ObjectCommitted);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
     let mut events = Vec::with_capacity(rows.len());
+    let mut times = Vec::with_capacity(rows.len());
     for (k, ev) in rows {
+        times.push(ev.time_ns);
         if ev.r#type != wanted {
             events.push((k.commit_order, None));
             continue;
@@ -866,6 +970,7 @@ async fn read_page<T: GuardedTxn + Send>(
     Ok(Page {
         acked,
         events,
+        times,
         full,
     })
 }
