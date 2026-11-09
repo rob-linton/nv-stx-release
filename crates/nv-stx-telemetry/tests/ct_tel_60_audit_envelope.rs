@@ -477,6 +477,60 @@ impl Flat {
                         f.u(&format!("{p}to_role"), u64::from(r));
                     }
                 }
+                Some(Details::ConEnrollmentRequested(x)) => {
+                    let p = f.m("details.con_enrollment_requested");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::ConEnrollmentApproved(x)) => {
+                    let p = f.m("details.con_enrollment_approved");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}action_groups"), &x.action_groups);
+                }
+                Some(Details::ConEnrollmentDenied(x)) => {
+                    let p = f.m("details.con_enrollment_denied");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                }
+                Some(Details::ConEnrollmentRedeemed(x)) => {
+                    let p = f.m("details.con_enrollment_redeemed");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                }
+                Some(Details::ConDeviceUpdated(x)) => {
+                    let p = f.m("details.con_device_updated");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}changed_fields"), &x.changed_fields);
+                }
+                Some(Details::ConJobCreated(x)) => {
+                    let p = f.m("details.con_job_created");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.u(&format!("{p}job_kind"), u64::from(x.job_kind));
+                    f.u(&format!("{p}device_count"), u64::from(x.device_count));
+                }
+                Some(Details::ConDevSessionCreated(x)) => {
+                    let p = f.m("details.con_dev_session_created");
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.b(&format!("{p}node_ids"), &x.node_ids);
+                }
+                Some(Details::ConDevSessionOperation(x)) => {
+                    let p = f.m("details.con_dev_session_operation");
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.u(&format!("{p}op"), u64::from(x.op));
+                    if let Some(s) = x.seq {
+                        f.0.push(format!("{p}seq={s}"));
+                    }
+                    f.b(&format!("{p}digest"), &x.digest);
+                }
+                Some(Details::ConStoreRecovered(x)) => {
+                    let p = f.m("details.con_store_recovered");
+                    f.b(&format!("{p}poisoned_boot_id"), &x.poisoned_boot_id);
+                    f.b(&format!("{p}current_boot_id"), &x.current_boot_id);
+                    f.u(&format!("{p}chain_index"), x.chain_index);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

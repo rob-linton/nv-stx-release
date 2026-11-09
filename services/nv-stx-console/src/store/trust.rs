@@ -10,7 +10,6 @@
 //! - [`freshness`] is the one rule for "is this trust fresh" (SEAM-23 §3.17: `trust_synced_at` + `trust.max_age_s`,
 //!   and the policy's own `freshness.expires_at_s`).
 
-
 use nv_stx_auth::local::StoreError;
 use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START, Frame};
 use nv_stx_package::dsse::{b64_decode, b64_encode};
