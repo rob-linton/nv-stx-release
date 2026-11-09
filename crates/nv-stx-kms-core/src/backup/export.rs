@@ -358,7 +358,7 @@ struct EscrowedSek {
 
 impl SekSource for EscrowedSek {
     fn with_current(&self, f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool {
-        f(self.newest.0, &**self.newest.1);
+        f(self.newest.0, &self.newest.1);
         true
     }
 
@@ -368,7 +368,7 @@ impl SekSource for EscrowedSek {
             .find(|(g, _)| *g == generation)
         {
             Some((_, k)) => {
-                f(&***k);
+                f(k);
                 true
             }
             None => false,
@@ -432,9 +432,14 @@ fn rebuild_arr(
         authority_epoch: m.epoch,
         recovery_generation: m.recovery_generation,
     };
+    // SEAM-22 INV-KMS-31: ARR is rebuilt straight into its locked arena slot and checked there (never a heap copy);
+    // on a refusal combine_verified zeroizes the slot.
+    let mut arr = arena
+        .alloc()
+        .map_err(|e| internal(&format!("ARR slot: {e}")))?;
     // SEAM-22 INV-KMS-14: ARR only from k distinct officer shares, checked against the manifest's commitment before
     // any escrow is opened or section sealed.
-    let combined = shamir::combine_verified(&decoded, m.threshold, |c| {
+    let rejected = shamir::combine_verified(&decoded, m.threshold, &mut arr, |c| {
         verify_commitment(c, &ctx, &m.arr_commitment)
     })
     .map_err(|e| match e {
@@ -453,18 +458,6 @@ fn rebuild_arr(
         _ => internal("share combination failed"),
     })?;
     drop(decoded);
-    // SEAM-22 INV-KMS-31: ARR moves into the locked arena at once; the Zeroizing result is dropped.
-    let mut arr = arena
-        .alloc()
-        .map_err(|e| internal(&format!("ARR slot: {e}")))?;
-    arr.fill(|b| {
-        b.get_mut(..KEY_LEN)
-            .map(|d| d.copy_from_slice(combined.secret.as_slice()))
-    })
-    .flatten()
-    .ok_or_else(|| internal("ARR slot unavailable"))?;
-    let rejected = combined.rejected.clone();
-    drop(combined);
     Ok((arr, rejected))
 }
 
