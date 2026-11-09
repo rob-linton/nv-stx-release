@@ -1,23 +1,37 @@
-# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-provider@.service (SEAM-19 §3.2, §3.5; S1.18 slice 2b).
-# The template of every socket-activated nvpv/1 provider process nv-stx-provider@<instance>. It has no [Install]:
-# the agent starts it only through nv-stx-provider@<instance>.socket, and it is never enabled.
-# It carries no User= or Group=: those come from the helper's compiled per-instance drop-in
-# /usr/local/lib/systemd/system/nv-stx-provider@<instance>.service.d/50-nv-stx.conf, which sets only User=, Group= and
-# Environment= (#1383) and never a Capability*, AmbientCapabilities, RestrictNamespaces or NoNewPrivileges key, so it
-# cannot widen the lines below. It carries no ExecStart= either, and neither does that drop-in: the entrypoint is owed
-# by the first slice that starts the service (interim OD from #1383). SCM_CREDENTIALS proves the uid only without
-# CAP_SETUID and the pid only without CAP_SYS_ADMIN in the pid namespace's owning user namespace (SEAM-16 1.0-08),
-# hence the empty capability sets and no new namespaces. No PrivatePIDs= (S1.18 2b ruling).
+# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-provider@.service (SEAM-19 §3.5 and §3.9 provider sketch).
+# One nvpv/1 provider process (SEAM-16 OD-EXT-27 (a)), activated by nv-stx-provider@<instance>.socket. This template
+# holds only what every instance shares. ExecStart=, User= and Group= come only from the helper-rendered drop-in
+# nv-stx-provider@<instance>.service.d/50-nv-stx.conf: the binary sits under the admitted release's digest, and the
+# instance name is not the account name (§3.2 account rule). An instance whose drop-in was never rendered has no
+# ExecStart= and cannot load, so it fails closed and never runs as root. No RestrictAddressFamilies= (CP-020 binds TCP
+# and UDP) and no ReadWritePaths= (per instance). No [Install] section: like the socket, the unit is started only
+# through the helper's UnitControl, never at boot or on installation.
 [Unit]
-Description=nv-stx provider process %i (nvpv/1, socket-activated by the agent)
-# Without the drop-in there is no User=, and the instance would run as root: a start without it fails instead.
-AssertPathExists=/usr/local/lib/systemd/system/nv-stx-provider@%i.service.d/50-nv-stx.conf
+Description=nv-stx provider %i (nvpv/1, socket-activated)
+Requires=nv-stx-provider@%i.socket
+After=nv-stx-provider@%i.socket
 
 [Service]
+Type=simple
 Slice=nvstx-prov.slice
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
 RestrictNamespaces=yes
-# counted like every nv-stx unit (§3.5)
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+# IPv4/IPv6 packet and byte counters of the unit, read at each window's start and end (§3.5, §3.23)
 IPAccounting=yes
+Restart=on-failure
+# EX_USAGE, EX_UNAVAILABLE (platform) and EX_CONFIG: explicit failures, never restarted (§3.5), as the agent unit
+RestartPreventExitStatus=64 69 78

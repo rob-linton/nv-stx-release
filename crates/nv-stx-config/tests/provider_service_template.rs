@@ -1,45 +1,66 @@
 //! The provider service template `packaging/core/systemd/nv-stx-provider@.service` (S1.18 slice 2b; the SEAM-19
-//! owner's rulings "2b: provider unit hardening" and "2b ruling" of 8 November 2026, citing SEAM-16 1.0-08). The
-//! template is read from the shipped file and parsed into `(section, key, value)` assignments; the oracle is the
-//! ruling's line list, written out below, never a list derived from the file.
+//! owner's rulings "2b: provider unit hardening" and "2b ruling" of 8 November 2026, citing SEAM-16 1.0-08). Since the
+//! merge with main the shipped template is #1805's (ruling of the SEAM-19 co-owner, 10 November 2026: main's
+//! template wins; it fails closed by having no `ExecStart=`, which only the helper-rendered drop-in supplies). The
+//! template is read from the shipped file and parsed into `(section, key, value)` assignments; the oracle is the line
+//! list written out below from the seam text (SEAM-19 §3.5, §3.9), the 2b ruling and the template's header comment,
+//! never a list derived from the file.
 //!
-//! - PRESERVE: each required line is present exactly once, in `[Service]`, with the exact value.
-//! - DENY: no `ExecStart`, `User`, `Group` or `PrivatePIDs` key in any section, and no `[Install]` section.
-//! - FAIL CLOSED (review MED-2): the template has no `User=`, so an instance started without the helper's per-instance
-//!   drop-in would run as root. `[Unit]` carries exactly one `AssertPathExists=` naming that drop-in, so such a start
-//!   fails instead.
+//! - PRESERVE: each required line is present exactly once, in its section, with the exact value.
+//! - DENY: no `ExecStart`, `User`, `Group`, `PrivatePIDs`, `RestrictAddressFamilies` or `ReadWritePaths` key in any
+//!   section, no widening of the empty capability sets, and no `[Install]` section.
+//! - FAIL CLOSED: the template carries no `ExecStart=`, `User=` or `Group=`, so an instance with no rendered drop-in
+//!   cannot load and never runs as root.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::path::Path;
 
-/// The helper's drop-in layout (`services/nv-stx-agent/src/bin/nv-stx-helper/unit_control.rs`: `UNIT_DIR_REL`,
-/// `DROPIN`, `CP023_SERVICE`, and `write_dropin`, which writes `<UNIT_DIR_REL>/<unit>.d/<DROPIN>`). Those constants
-/// are `pub(crate)` in the `nv-stx-helper` binary of nv-stx-agent, which this L1 crate cannot depend on (SEAM-01
-/// layering), so they are restated here as literals; a change to either side must change both.
-const HELPER_UNIT_DIR_REL: &str = "usr/local/lib/systemd/system";
-const HELPER_DROPIN: &str = "50-nv-stx.conf";
-const HELPER_CP023_SERVICE: &str = "nv-stx-provider@cp-023.service";
-
-/// The required `[Unit]` line, `(key, exact value)`, written out as the oracle (never derived from the file).
-const REQUIRED_UNIT: (&str, &str) = (
-    "AssertPathExists",
-    "/usr/local/lib/systemd/system/nv-stx-provider@%i.service.d/50-nv-stx.conf",
-);
-
-/// The ruling's required `[Service]` lines, `(key, exact value)`.
-const REQUIRED: [(&str, &str); 6] = [
-    ("NoNewPrivileges", "yes"),
-    ("CapabilityBoundingSet", ""),
-    ("AmbientCapabilities", ""),
-    ("RestrictNamespaces", "yes"),
-    ("Slice", "nvstx-prov.slice"),
-    ("IPAccounting", "yes"),
+/// The required `[Unit]` lines, `(key, exact value)`. The template's header: "activated by
+/// nv-stx-provider@<instance>.socket"; SEAM-19 §3.5's socket sketch: "nv-stx-provider@<instance>.service is
+/// socket-activated from this unit".
+const REQUIRED_UNIT: [(&str, &str); 2] = [
+    ("Requires", "nv-stx-provider@%i.socket"),
+    ("After", "nv-stx-provider@%i.socket"),
 ];
 
-/// Keys the template must never carry: the per-instance drop-in owns the first three, and `PrivatePIDs` is ruled out.
-const FORBIDDEN: [&str; 4] = ["ExecStart", "User", "Group", "PrivatePIDs"];
+/// The required `[Service]` lines, `(key, exact value)`, each with its source.
+const REQUIRED: [(&str, &str); 7] = [
+    // the 2b ruling: SCM_CREDENTIALS proves the uid only without CAP_SETUID (SEAM-16 1.0-08)
+    ("NoNewPrivileges", "yes"),
+    // the 2b ruling: empty capability sets (SEAM-16 1.0-08); §3.5 storage sketch "empty: ... no capability"
+    ("CapabilityBoundingSet", ""),
+    ("AmbientCapabilities", ""),
+    // the 2b ruling: no new namespaces (the pid proof holds only in the owning user namespace, SEAM-16 1.0-08)
+    ("RestrictNamespaces", "yes"),
+    // the slice tree of SEAM-19 §3.5: "nvstx-prov.slice  nv-stx-provider@*.service"
+    ("Slice", "nvstx-prov.slice"),
+    // the supervision rule "IP accounting" of SEAM-19 §3.5 (INV-DEP-67): every nv-stx .service
+    ("IPAccounting", "yes"),
+    // per SEAM-19 §3.5, a unit that cannot start for a usage, platform or configuration reason exits 64/69/78 and stays
+    // failed with no restart loop (supervision rules; exit codes; every role sketch's RestartPreventExitStatus)
+    ("RestartPreventExitStatus", "64 69 78"),
+];
 
-/// The only sections the template may have.
+/// Keys the template must never carry. `ExecStart`, `User` and `Group` come only from the helper-rendered drop-in
+/// (template header; §3.2 account rule: the instance name is not the account name); `PrivatePIDs` is ruled out (2b
+/// ruling); `RestrictAddressFamilies` (CP-020 binds TCP and UDP) and `ReadWritePaths` (per instance) are excluded by
+/// the template's header.
+const FORBIDDEN: [&str; 6] = [
+    "ExecStart",
+    "User",
+    "Group",
+    "PrivatePIDs",
+    "RestrictAddressFamilies",
+    "ReadWritePaths",
+];
+
+/// The keys whose absence leaves an instance without a command or an account: systemd.service(5) requires exactly one
+/// `ExecStart=` unless `Type=oneshot`, so with none the unit cannot load; without `User=` it would run as root, which
+/// is why the template must never be loadable on its own.
+const DROPIN_ONLY: [&str; 3] = ["ExecStart", "User", "Group"];
+
+/// The only sections the template may have (no `[Install]`: SEAM-19 §3.5 supervision rule "Role and provider units
+/// are not enabled at boot", OD-DEP-05; the template's header).
 const SECTIONS: [&str; 2] = ["Unit", "Service"];
 
 fn template() -> String {
@@ -78,6 +99,24 @@ fn parse(text: &str) -> (Vec<String>, Vec<(String, String, String)>) {
     (sections, assignments)
 }
 
+fn require_once(
+    assignments: &[(String, String, String)],
+    section: &str,
+    key: &str,
+    value: &str,
+    v: &mut Vec<String>,
+) {
+    let hits: Vec<_> = assignments.iter().filter(|(_, k, _)| k == key).collect();
+    match hits.as_slice() {
+        [(s, _, got)] if s == section && got == value => {}
+        [] => v.push(format!("{key}={value} is missing")),
+        [(s, _, got)] => v.push(format!(
+            "{key}={got} in [{s}], want {key}={value} in [{section}]"
+        )),
+        _ => v.push(format!("{key} is set {} times", hits.len())),
+    }
+}
+
 fn violations(text: &str) -> Vec<String> {
     let (sections, assignments) = parse(text);
     let mut v = Vec::new();
@@ -91,30 +130,20 @@ fn violations(text: &str) -> Vec<String> {
             v.push(format!("section [{want}] is not present exactly once"));
         }
     }
-    for (key, value) in REQUIRED {
-        let hits: Vec<_> = assignments.iter().filter(|(_, k, _)| k == key).collect();
-        match hits.as_slice() {
-            [(s, _, got)] if s == "Service" && got == value => {}
-            [] => v.push(format!("{key}={value} is missing")),
-            [(s, _, got)] => v.push(format!(
-                "{key}={got} in [{s}], want {key}={value} in [Service]"
-            )),
-            _ => v.push(format!("{key} is set {} times", hits.len())),
-        }
+    for (key, value) in REQUIRED_UNIT {
+        require_once(&assignments, "Unit", key, value, &mut v);
     }
-    let (key, value) = REQUIRED_UNIT;
-    let hits: Vec<_> = assignments.iter().filter(|(_, k, _)| k == key).collect();
-    match hits.as_slice() {
-        [(s, _, got)] if s == "Unit" && got == value => {}
-        [] => v.push(format!("{key}={value} is missing")),
-        [(s, _, got)] => v.push(format!(
-            "{key}={got} in [{s}], want {key}={value} in [Unit]"
-        )),
-        _ => v.push(format!("{key} is set {} times", hits.len())),
+    for (key, value) in REQUIRED {
+        require_once(&assignments, "Service", key, value, &mut v);
     }
     for (s, k, _) in &assignments {
         if FORBIDDEN.contains(&k.as_str()) {
             v.push(format!("{k} in [{s}] is forbidden"));
+        }
+        // no capability widening: only the two required empty sets may name a capability key
+        let cap_key = k.contains("Capabilit");
+        if cap_key && !["CapabilityBoundingSet", "AmbientCapabilities"].contains(&k.as_str()) {
+            v.push(format!("{k} in [{s}] widens the capability sets"));
         }
     }
     v
@@ -133,28 +162,22 @@ fn the_template_has_no_install_section() {
     assert_eq!(sections, ["Unit", "Service"]);
 }
 
-/// The asserted path is the one the helper writes: its unit directory, `<unit>.d/`, its drop-in name, with the
-/// template's instance specifier; and for the one instance the helper serves today (cp-023) it expands to the exact
-/// path `write_dropin` produces for `CP023_SERVICE`.
+/// The template carries no `ExecStart=`, `User=` or `Group=`, so an instance with no rendered drop-in cannot load:
+/// systemd.service(5) admits a service without `ExecStart=` only for `Type=oneshot`, so the template is not a oneshot
+/// either. Fail closed: such an instance never runs, and in particular never runs as root.
 #[test]
-fn the_unit_asserts_the_helpers_dropin_path() {
-    let (sections, assignments) = parse(&template());
-    assert_eq!(sections, ["Unit", "Service"]);
-    let (key, value) = REQUIRED_UNIT;
-    let got: Vec<_> = assignments
+fn an_instance_without_its_rendered_drop_in_cannot_load() {
+    let (_, assignments) = parse(&template());
+    let present: Vec<_> = assignments
         .iter()
-        .filter(|(s, k, _)| s == "Unit" && k == key)
-        .map(|(_, _, v)| v.as_str())
+        .filter(|(_, k, _)| DROPIN_ONLY.contains(&k.as_str()))
         .collect();
-    assert_eq!(got, [value], "exactly one {key}= in [Unit]");
-    assert_eq!(
-        value,
-        format!("/{HELPER_UNIT_DIR_REL}/nv-stx-provider@%i.service.d/{HELPER_DROPIN}")
-    );
-    assert_eq!(
-        value.replace("%i", "cp-023"),
-        format!("/{HELPER_UNIT_DIR_REL}/{HELPER_CP023_SERVICE}.d/{HELPER_DROPIN}")
-    );
+    assert!(present.is_empty(), "{present:?}");
+    let oneshot: Vec<_> = assignments
+        .iter()
+        .filter(|(s, k, val)| s == "Service" && k == "Type" && val == "oneshot")
+        .collect();
+    assert!(oneshot.is_empty(), "{oneshot:?}");
 }
 
 /// Falsification: each mutation of the shipped text turns the check red, so the passing tests are not vacuous.
@@ -162,27 +185,7 @@ fn the_unit_asserts_the_helpers_dropin_path() {
 fn every_mutation_of_the_template_is_caught() {
     let good = template();
     assert!(violations(&good).is_empty());
-    let assert_line = format!("{}={}\n", REQUIRED_UNIT.0, REQUIRED_UNIT.1);
-    assert!(good.contains(&assert_line));
     let mutants: Vec<(&str, String)> = vec![
-        ("no drop-in assertion", good.replace(&assert_line, "")),
-        (
-            "the drop-in assertion in [Service]",
-            good.replace(&assert_line, "")
-                .replace("[Service]\n", &format!("[Service]\n{assert_line}")),
-        ),
-        (
-            "a soft condition instead of an assertion",
-            good.replace(&assert_line, &assert_line.replace("Assert", "Condition")),
-        ),
-        (
-            "another drop-in name",
-            good.replace(&assert_line, &assert_line.replace("50-nv-stx", "60-nv-stx")),
-        ),
-        (
-            "a negated assertion",
-            good.replace(&assert_line, &assert_line.replace("=/", "=!/")),
-        ),
         (
             "an [Install] section",
             format!("{good}\n[Install]\nWantedBy=multi-user.target\n"),
@@ -200,8 +203,23 @@ fn every_mutation_of_the_template_is_caught() {
             good.replace("[Service]\n", "[Service]\nGroup=nvstx-cp023\n"),
         ),
         (
+            "ExecStart in [Unit]",
+            good.replace("[Unit]\n", "[Unit]\nExecStart=/bin/true\n"),
+        ),
+        (
             "PrivatePIDs",
             good.replace("[Service]\n", "[Service]\nPrivatePIDs=yes\n"),
+        ),
+        (
+            "RestrictAddressFamilies",
+            good.replace(
+                "[Service]\n",
+                "[Service]\nRestrictAddressFamilies=AF_UNIX\n",
+            ),
+        ),
+        (
+            "ReadWritePaths",
+            good.replace("[Service]\n", "[Service]\nReadWritePaths=/var/lib/nv-stx\n"),
         ),
         (
             "a capability",
@@ -215,6 +233,20 @@ fn every_mutation_of_the_template_is_caught() {
             good.replace(
                 "AmbientCapabilities=\n",
                 "AmbientCapabilities=CAP_SYS_ADMIN\n",
+            ),
+        ),
+        (
+            "a second capability line",
+            good.replace(
+                "CapabilityBoundingSet=\n",
+                "CapabilityBoundingSet=\nCapabilityBoundingSet=CAP_NET_ADMIN\n",
+            ),
+        ),
+        (
+            "another capability key",
+            good.replace(
+                "AmbientCapabilities=\n",
+                "AmbientCapabilities=\nCapabilities=cap_sys_admin+ep\n",
             ),
         ),
         (
@@ -242,11 +274,57 @@ fn every_mutation_of_the_template_is_caught() {
                 "Slice=nvstx-prov.slice\nSlice=nvstx-prov.slice\n",
             ),
         ),
+        (
+            "a restart on a configuration failure",
+            good.replace(
+                "RestartPreventExitStatus=64 69 78\n",
+                "RestartPreventExitStatus=64 69\n",
+            ),
+        ),
+        (
+            "no socket requirement",
+            good.replace("Requires=nv-stx-provider@%i.socket\n", ""),
+        ),
+        (
+            "no socket ordering",
+            good.replace("After=nv-stx-provider@%i.socket\n", ""),
+        ),
+        (
+            "another socket",
+            good.replace(
+                "Requires=nv-stx-provider@%i.socket\n",
+                "Requires=nv-stx-provider-mgmt@%i.socket\n",
+            ),
+        ),
     ];
     for (what, text) in mutants {
         assert_ne!(text, good, "{what}: the mutation did not apply");
         let caught = violations(&text);
         let install = parse(&text).0.iter().any(|s| s == "Install");
         assert!(!caught.is_empty() || install, "{what} was not caught");
+    }
+}
+
+/// The drop-in-only rule is caught on its own as well: a template that gains any of `ExecStart=`, `User=` or `Group=`
+/// fails `an_instance_without_its_rendered_drop_in_cannot_load`'s predicate, and so does `Type=oneshot`.
+#[test]
+fn the_cannot_load_check_catches_each_mutation() {
+    let good = template();
+    let cannot_load = |text: &str| {
+        let (_, a) = parse(text);
+        !a.iter().any(|(s, k, val)| {
+            DROPIN_ONLY.contains(&k.as_str()) || (s == "Service" && k == "Type" && val == "oneshot")
+        })
+    };
+    assert!(cannot_load(&good));
+    for line in [
+        "ExecStart=/bin/true",
+        "User=root",
+        "Group=root",
+        "Type=oneshot",
+    ] {
+        let text = good.replace("[Service]\n", &format!("[Service]\n{line}\n"));
+        assert_ne!(text, good, "{line}: the mutation did not apply");
+        assert!(!cannot_load(&text), "{line} was not caught");
     }
 }

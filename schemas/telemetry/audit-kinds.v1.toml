@@ -598,3 +598,18 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDeviceGroupChanged"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.24 (device_group), §11 (S/device-groups)"
+
+# WP-D3-29 task 2 slice 1 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026; code first, the seam row in the docs PR):
+# an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in
+# the console store's batch with the source, before the answer. Replaces the interim legacy 0xC00C string-kind record.
+# Target the source (system scope, `package_source`, its `po`); details the source ID and the change as a closed code
+# (1 created, 2 updated, 3 deleted), never the URL, the allowed hosts or the credential reference. Code 0x000B0013, the
+# next free console code: the card receipt PR that held it (#1621) is closed; 0x0016 is reserved for con.package.imported.
+[[kind]]
+code           = 0x000B0013
+name           = "con.source.changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConSourceChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.16.1 (PackageSource), §11 (S/package-sources)"

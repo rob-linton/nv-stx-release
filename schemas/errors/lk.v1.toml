@@ -3,7 +3,7 @@ x-nv-stx-seam-version = "1.0"
 
 # SEAM-06 locking-fencing codes, domain 0x06 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); SEAM-20 §3.5 reserves
 # 0x06 for LK and names this file). PARTIAL DOMAIN. Meanings: the SEAM-06 §6.2 table; kind and retry: SEAM-20 §3.6's
-# LK rows. Only LK_NAMESPACE_EPOCH_STALE is registered, because the publication guard raises it from WP-D0-13 task 5
+# LK rows. Registered: the S4.6 writer-lock codes at the end of this file, and LK_NAMESPACE_EPOCH_STALE, because the publication guard raises it from WP-D0-13 task 5
 # (the namespace fence and epoch check in the PUT and DELETE transactions; SEAM-06 §3.9 decision table row 1: the
 # namespace is not active or its epoch is not the pinned one). Its ordinal is its §6.2 table position, 6; the other
 # rows are held at their positions (LK_LOCK_HELD 1 … LK_FENCED 5, LK_TOKEN_INVALID 7 …) and are registered only there,
@@ -28,3 +28,84 @@ message        = "The namespace is not active at the epoch this request was admi
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED]; SEAM-06 §6.2 row 6 and §3.9 decision table row 1 (namespace not active or epoch not the pinned one: reject); SEAM-20 §3.6 LK row (stale_generation, refresh); MVP §7 L568"
+
+# S4.6 writer locks (acquire, heartbeat, release; the §3.9 guard's rows 5, 7, 11-13). Each at its §6.2 row position,
+# with SEAM-20 §3.6's LK kind and retry; no per-code `s3` override (SEAM-06 §6.2: the kind default renders).
+
+[[code]]
+name           = "LK_LOCK_HELD"
+ordinal        = 1
+kind           = "lock_conflict"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "lk.lock_held"
+message        = "Another session holds this key's writer lock; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 1, §3.7 (acquire by anyone else) and §3.9 rows 5-6; SEAM-20 §3.6 LK row (lock_conflict, backoff); MVP §7 L560"
+
+[[code]]
+name           = "LK_LOCK_ORPHANED"
+ordinal        = 2
+kind           = "lock_conflict"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "lk.lock_orphaned"
+message        = "This key's writer lock is orphaned and must be reconciled; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 2, §3.7 (orphaned: no reactivation by heartbeat) and §3.9 row 11; SEAM-20 §3.6 LK row (lock_conflict, backoff); MVP §7 L570"
+
+[[code]]
+name           = "LK_LOCK_RECOVERY_BLOCKED"
+ordinal        = 3
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "lk.lock_recovery_blocked"
+message        = "This key's writer lock was restored and awaits reconciliation; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 3, §3.7 and §3.9 row 12; SEAM-20 §3.6 LK row (state_conflict, after_change for recovery); MVP §6 L466"
+
+[[code]]
+name           = "LK_FENCED"
+ordinal        = 5
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.fenced"
+message        = "The lock token no longer names the current lock session; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 5, §3.7 (heartbeat or release whose token does not match) and §3.9 rows 4 and 7; SEAM-20 §3.6 LK row (fenced, no); MVP §7 L562"
+
+[[code]]
+name           = "LK_TOKEN_INVALID"
+ordinal        = 7
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.token_invalid"
+message        = "The lock token is not valid."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 7 and §3.8 steps 1-5 (every cause, a foreign-namespace token included, is this one code); SEAM-20 §3.6 LK row (invalid_argument, no) and §3.9 concealment table; MVP §6 L450"
+
+[[code]]
+name           = "LK_UNSUPPORTED_RECORD"
+ordinal        = 22
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.unsupported_record"
+message        = "This key's writer-lock record has a format or state this release does not support; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 22, §3.7 (unknown state: treated as held) and §3.9 row 13; SEAM-20 §3.6 LK row (unsupported_feature, no); MVP §4 L339"
