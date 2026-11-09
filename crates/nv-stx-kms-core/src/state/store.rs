@@ -1070,7 +1070,7 @@ impl Store {
     ///
     /// # Errors
     /// `Io`, or `Corrupt` for a record that does not authenticate or does not match its key.
-    pub(crate) fn admin_replay_state(&self) -> Result<(u64, Vec<([u8; 16], u64)>), StoreError> {
+    pub(crate) fn admin_replay_state(&self) -> Result<AdminReplayState, StoreError> {
         let rtx = self.db.begin_read().map_err(io)?;
         let t = match rtx.open_table(table(Family::AdminNonce)) {
             Ok(t) => t,
@@ -1954,6 +1954,10 @@ pub(crate) struct AdmittedNonce {
     /// The replay cache's high-water time after the verification.
     pub high_water_ms: u64,
 }
+
+/// The persisted admin replay state ([`Store::admin_replay_state`]): the high-water time and every live
+/// `(nonce, expires_ms)`.
+pub(crate) type AdminReplayState = (u64, Vec<([u8; 16], u64)>);
 
 /// The admitted op's nonce could not be written in its transaction: nothing of the op commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

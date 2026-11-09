@@ -85,7 +85,7 @@ pub(crate) struct SignerInputs {
     node: NodeId,
     feed_file: PathBuf,
     /// `(member id, SEC 1 point)` of each verifier member that may sign the feed.
-    members: Vec<([u8; 16], Vec<u8>)>,
+    members: Vec<Member>,
 }
 
 /// Whether `KmsAdmin` can be verified at all on this member.
@@ -127,17 +127,20 @@ fn hex_into(s: &str, out: &mut [u8]) -> Option<()> {
     if b.len() != out.len().checked_mul(2)? {
         return None;
     }
-    for (o, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
-        let (hi, lo) = (digit(*pair.first()?)?, digit(*pair.get(1)?)?);
-        *o = (hi << 4) | lo;
+    let (pairs, _) = b.as_chunks::<2>();
+    for (o, [hi, lo]) in out.iter_mut().zip(pairs) {
+        *o = (digit(*hi)? << 4) | digit(*lo)?;
     }
     Some(())
 }
 
+/// One verifier member: its ID and its SEC 1 P-256 point.
+type Member = ([u8; 16], Vec<u8>);
+
 /// The verifier members file (module docs): at least one line, at most `MAX_MEMBER_KEYS`, no member twice.
-fn parse_members(text: &[u8]) -> Result<Vec<([u8; 16], Vec<u8>)>, String> {
+fn parse_members(text: &[u8]) -> Result<Vec<Member>, String> {
     let text = std::str::from_utf8(text).map_err(|_| "`verifier_members`: not UTF-8".to_owned())?;
-    let mut out: Vec<([u8; 16], Vec<u8>)> = Vec::new();
+    let mut out: Vec<Member> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
