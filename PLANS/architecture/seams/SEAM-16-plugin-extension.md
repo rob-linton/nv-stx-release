@@ -1320,8 +1320,11 @@ validate receipt authorship and scope, MKT §7 L263).
 `object.pre-publish` as built (WP-D2-02 slice 1, #1585) [PROPOSED]:
 
 - **Result.** `hook.proto` carries `PrePublish { repeated MetadataProposal metadata = 1 }` and `MetadataProposal { string
-  name = 1; string value = 2 }`. The name is the author's suffix, never a full header name; the kernel prefixes it
-  with `x-nvstx-plugin-<binding>-` and rechecks it before the commit (WP-D2-03). Entries are repeated, not a map, so
+  name = 1; string value = 2 }`. The name is the author's suffix, never a full header name. The kernel prefix
+  `x-nvstx-plugin-<binding>-` and the kernel's recheck before the commit are owed by WP-D2-03 and are not on main:
+  today the broker reads every `PrePublish` answer as `Indeterminate` (`nv-stx-extension` `rpc/session.rs`), so no
+  proposed metadata is applied. WP-D2-03 must add the kernel recheck before it applies any; the SDK bounds below are
+  the author side only, never the enforcement. Entries are repeated, not a map, so
   the broker sees a duplicate name, and a second `prepublish` merges by appending its entries. The hook's DENY and
   INDETERMINATE answers are a `Decision`.
 - **SDK bounds.** The SDK refuses, as a `WorkerError`, a proposal outside its bounds: at most 16 entries; distinct
