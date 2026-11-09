@@ -144,6 +144,64 @@ pub(crate) fn load_svc_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
     Ca::reload(SVC_CA_CN, pkcs8, cert_der)
 }
 
+/// The meta issuing CA's common name (SEAM-13 §3.1 `meta` plane: TiKV, PD and CP-019's broker).
+pub(crate) const META_CA_CN: &str = "nv-stx meta issuing CA";
+
+/// The meta CA reloaded from its PKCS#8 key and certificate.
+///
+/// # Errors
+/// A message when the key does not load.
+pub(crate) fn load_meta_ca(pkcs8: &[u8], cert_der: &[u8]) -> Result<Ca, String> {
+    Ca::reload(META_CA_CN, pkcs8, cert_der)
+}
+
+impl Ca {
+    /// As [`Ca::issue_leaf`] with `uri`, plus the listener names `dns` and addresses `ips` as SAN DNS / IP (the §3.12
+    /// `meta` leaf a TiKV or PD server presents; serverAuth and clientAuth, since PD and TiKV also dial each other),
+    /// valid `[not_before_s, not_after_s]`.
+    ///
+    /// # Errors
+    /// A message when the certificate cannot be made.
+    pub(crate) fn issue_leaf_with_sans(
+        &self,
+        point: &[u8],
+        cn: &str,
+        uri: &str,
+        (dns, ips): (&[String], &[std::net::IpAddr]),
+        (not_before_s, not_after_s): (u64, u64),
+    ) -> Result<Vec<u8>, String> {
+        let mut p = CertificateParams::default();
+        validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        p.use_authority_key_identifier_extension = true;
+        p.key_identifier_method = KeyIdMethod::Sha256;
+        let mut sans = vec![SanType::URI(
+            Ia5String::try_from(uri.to_owned()).map_err(err)?,
+        )];
+        for d in dns {
+            sans.push(SanType::DnsName(
+                Ia5String::try_from(d.clone()).map_err(err)?,
+            ));
+        }
+        sans.extend(ips.iter().map(|ip| SanType::IpAddress(*ip)));
+        p.subject_alt_names = sans;
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        Ok(p.signed_by(&P256Point(point), &issuer)
+            .map_err(err)?
+            .der()
+            .to_vec())
+    }
+}
+
 impl Ca {
     /// The root pin: SHA-256 of this certificate's SPKI.
     ///
