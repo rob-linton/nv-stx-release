@@ -491,6 +491,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         &share,
         staging_budget,
     );
+    if let Some(p) = &packages {
+        // WP-D1-03 T6a: the channel's GET /v1/system/config reads what agent.mgmt's does
+        p.set_channel_config(mgmt::package::ChannelConfig {
+            node: node.node_id,
+            footprint: footprint.clone(),
+        });
+        // the core-upgrade records an earlier process left, reconciled by the loaded digest at start (SEAM-19 §3.18.2)
+        p.reconcile_upgrades(true);
+    }
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
@@ -657,6 +666,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             mgmt::session::Authority::Cluster,
         ))
     });
+    // management is ready (READY=1 sent, agent.mgmt serving): a committing core upgrade this process entered
+    // completes within its gate (SEAM-19 §3.18.2 R6)
+    if let Some(p) = &claim_host.packages {
+        p.set_management_ready();
+    }
     let at_stop = std::sync::Arc::clone(&claim_host);
     // slice 3b §6: after the listeners, resume the one eligible enrollment claim (never before READY, never delaying it)
     if let Some(console) = claim_host.console.clone() {

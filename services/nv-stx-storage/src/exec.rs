@@ -90,6 +90,9 @@ pub(crate) mod index_feed;
 pub(crate) mod jobs;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
+// S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the bed lock-token key
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod writer_lock;
 // D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
 mod credits;
 mod currency;

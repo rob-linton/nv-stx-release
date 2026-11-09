@@ -2541,6 +2541,8 @@ dependencies = [
  "redb",
  "rustix",
  "rustls",
+ "serde",
+ "serde_json",
  "tracing",
  "zeroize",
 ]
@@ -2582,6 +2584,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "zeroize",
@@ -2641,6 +2644,8 @@ dependencies = [
 name = "nv-stx-locks"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-errors",
  "nv-stx-types",
 ]
 
@@ -2723,6 +2728,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-kernel",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-telemetry",
  "nv-stx-types",

@@ -302,9 +302,12 @@ impl OwnerOnlyEvaluator {
     ];
 
     /// The closed list of object-scoped data actions an owner may take on objects in their own bucket (target
-    /// `Object`): the object rows of the §3.10 S3 action map. Not here, so only a provider can grant them:
-    /// `s3:BypassGovernanceRetention`, the writer-lock actions and the security-descriptor actions. The Object Lock
-    /// actions are not here either: see [`Self::OBJECT_LOCK_ACTIONS`].
+    /// `Object`): the object rows of the §3.10 S3 action map, and (S4.6 writer locks, SEAM-14 owner's OK of 9 November
+    /// 2026, `s46-locks-nvstx7-ok`; the §3.13 row's Heartbeat is owed in the docs PR) the writer-lock acquire,
+    /// heartbeat and release, which the bucket owner takes as it takes `s3:PutObject`. Not here, so only a provider can
+    /// grant them: `s3:BypassGovernanceRetention`, `nvstx:WriterLockBreak` (denied even for the owner, CT-AUZ-64) and
+    /// the security-descriptor actions. The Object Lock actions are not here either: see
+    /// [`Self::OBJECT_LOCK_ACTIONS`].
     pub const OWNER_OBJECT_ACTIONS: &'static [&'static str] = &[
         "s3:PutObject",
         "s3:GetObject",
@@ -316,6 +319,9 @@ impl OwnerOnlyEvaluator {
         "s3:DeleteObjectTagging",
         "s3:AbortMultipartUpload",
         "s3:ListMultipartUploadParts",
+        "nvstx:WriterLockAcquire",
+        "nvstx:WriterLockHeartbeat",
+        "nvstx:WriterLockRelease",
     ];
 
     /// The Object Lock actions. They are on neither owner list. Object Lock is the versioning/lock provider's
