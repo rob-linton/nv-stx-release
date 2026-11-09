@@ -365,6 +365,36 @@ mod jobs {
         );
     }
 
+    /// WP-D2-04 task 6, SEAM-16 INV-EXT-24 (CT-EXT-29's unit half): whatever the delivery came to (delivered, retried,
+    /// dead-lettered, cancelled, refused, replayed), the feed wrote only its own records: every row the double holds is
+    /// an outbox cursor, a job, a job queue or idempotency entry, or a step's publication marker, by the generated
+    /// registry (an oracle independent of the feed). Nothing of an object (head, version, order, index, release row,
+    /// tags, quota) is ever written, so an after-commit outcome cannot alter or reverse the acknowledged PUT.
+    fn only_feed_records(mem: &Mem) {
+        const ALLOWED: [&str; 5] = [
+            "OutboxConsumer",
+            "Job",
+            "JobQueueIndex",
+            "JobIdempotencyIndex",
+            "PublicationMarker",
+        ];
+        let rows = mem.rows.lock().unwrap();
+        let names: Vec<&str> = rows
+            .keys()
+            .map(|k| nv_stx_metadata::families::validate_key(k).unwrap().1.name)
+            .collect();
+        assert!(
+            names.contains(&"Job"),
+            "the scenario wrote its job: {names:?}"
+        );
+        for (k, name) in rows.keys().zip(&names) {
+            assert!(
+                ALLOWED.contains(name),
+                "the feed wrote a {name} row: {k:02x?}"
+            );
+        }
+    }
+
     fn enqueued(f: &CommittedFeed) -> Vec<nv_stx_types::id::JobId> {
         f.jobs.as_ref().unwrap().enqueued.lock().unwrap().clone()
     }
@@ -402,6 +432,7 @@ mod jobs {
             None,
             "a succeeded job is forgotten"
         );
+        only_feed_records(&mem);
     }
 
     /// DENY: a second claimer (another storage instance's coordinator) is refused while the feed's job runs, with
@@ -486,6 +517,7 @@ mod jobs {
         assert_eq!(j.job_state(), Some(JobState::Succeeded));
         assert_eq!((j.fence, j.attempts), (2, 2));
         assert_eq!(acked(&mem, &c), 1);
+        only_feed_records(&mem);
     }
 
     /// HIGH fix (review M1): a job that finished `succeeded` while the feed did not learn it (its finish commit
@@ -560,6 +592,7 @@ mod jobs {
         assert_eq!((j.fence, j.attempts), (2, 2));
         assert_eq!(j.lease_holder, B.to_vec());
         assert_eq!(acked(&mem, &c), 1);
+        only_feed_records(&mem);
     }
 
     /// Slice 2, DENY: a process died holding a live lease on a delivery's job. The restarted feed resumes that job but
@@ -677,6 +710,7 @@ mod jobs {
         assert_eq!(j.job_state(), Some(JobState::Succeeded));
         assert_eq!((j.fence, j.attempts), (3, 3));
         assert_eq!(acked(&mem, &c), 1);
+        only_feed_records(&mem);
     }
     fn two_events(mem: &Mem) {
         one_event(mem);
@@ -745,6 +779,7 @@ mod jobs {
         f.committed(&c, bucket(), P);
         assert_eq!(block_on(f.run_once(&mem)), FeedRun::default());
         assert_eq!(keys(&s).len(), 6);
+        only_feed_records(&mem);
     }
 
     /// Slice 4, DENY: a job cancelled while its observer runs is fenced: its holder's checkpoint is refused and nothing
@@ -787,6 +822,7 @@ mod jobs {
             "k1 never again"
         );
         assert_eq!(acked(&mem, &c), 2);
+        only_feed_records(&mem);
     }
 
     /// Slice 4 (one-sync, nv-stx5's point): a refusal that comes after the PUT's ack is recorded on the event's job, not
@@ -828,6 +864,7 @@ mod jobs {
             (j.job_state(), j.outcome.as_str()),
             (Some(JobState::DeadLetter), "EXT_HOOK_DENIED")
         );
+        only_feed_records(&mem);
     }
     /// The partition's cursor row, written as another writer would (so the feed's advance finds it moved).
     fn set_cursor(mem: &Mem, c: &RequestContext, acked_order: u64) {
@@ -917,6 +954,7 @@ mod jobs {
         assert_eq!(acked(&mem, &c), 2);
         assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
         assert_eq!(f.pending_job(ns_of(&c), P, 2), None);
+        only_feed_records(&mem);
     }
     /// Slice 5 (nv-stx5, one-sync crash replay): two outbox events with different event IDs and commit orders but the
     /// same version (source generation) are one delivery. ALLOW: the first is delivered as its job. DENY: the second
@@ -993,6 +1031,7 @@ mod jobs {
         assert_eq!(block_on(b.run_once(&mem)).revived, 0);
         assert!(keys(&sb).is_empty());
         assert_eq!(job(&mem, &c, jid).job_state(), Some(JobState::DeadLetter));
+        only_feed_records(&mem);
     }
 
     /// Slice 5 (XO, slice 4's M1): an event dead-lettered while its provider was down is replayed once the provider is
@@ -1064,6 +1103,7 @@ mod jobs {
             (Some(JobState::Succeeded), 1, 1)
         );
         assert_eq!(acked(&mem, &c), 2);
+        only_feed_records(&mem);
     }
     /// Slice 5 (XO, slice 5 review M1): a provider that answers EXT_BINDING_REVOKED refuses the delivery for good.
     /// DENY: its job is dead-lettered at once (one attempt, outcome EXT_BINDING_REVOKED, not exhausted), is never
@@ -1106,5 +1146,6 @@ mod jobs {
         );
         assert_eq!(job(&mem, &c, k1).job_state(), Some(JobState::DeadLetter));
         assert_eq!(acked(&mem, &c), 2);
+        only_feed_records(&mem);
     }
 }
