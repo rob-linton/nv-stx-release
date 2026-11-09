@@ -479,6 +479,10 @@ impl Flat {
                     f.b(&format!("{p}authorization_id"), &x.authorization_id);
                     f.b(&format!("{p}node_id"), &x.node_id);
                     f.b(&format!("{p}action_groups"), &x.action_groups);
+                    f.u(
+                        &format!("{p}unrecognized_count"),
+                        u64::from(x.unrecognized_count),
+                    );
                 }
                 Some(Details::ConEnrollmentDenied(x)) => {
                     let p = f.m("details.con_enrollment_denied");
@@ -490,6 +494,7 @@ impl Flat {
                     f.b(&format!("{p}authorization_id"), &x.authorization_id);
                     f.b(&format!("{p}node_id"), &x.node_id);
                     f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}delivery"), u64::from(x.delivery));
                 }
                 Some(Details::ConDeviceUpdated(x)) => {
                     let p = f.m("details.con_device_updated");
@@ -521,6 +526,22 @@ impl Flat {
                     f.b(&format!("{p}poisoned_boot_id"), &x.poisoned_boot_id);
                     f.b(&format!("{p}current_boot_id"), &x.current_boot_id);
                     f.u(&format!("{p}chain_index"), x.chain_index);
+                }
+                Some(Details::ConEnrollmentMismatch(x)) => {
+                    let p = f.m("details.con_enrollment_mismatch");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}expected_fingerprint"), &x.expected_fingerprint);
+                    f.b(
+                        &format!("{p}presented_fingerprint"),
+                        &x.presented_fingerprint,
+                    );
+                }
+                Some(Details::ConEnrollmentExpired(x)) => {
+                    let p = f.m("details.con_enrollment_expired");
+                    f.b(&format!("{p}authorization_id"), &x.authorization_id);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.u(&format!("{p}observed_by"), u64::from(x.observed_by));
                 }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");

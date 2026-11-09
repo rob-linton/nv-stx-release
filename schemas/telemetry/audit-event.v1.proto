@@ -311,6 +311,8 @@ message AuditDetails {
     ConDevSessionCreated con_dev_session_created = 720925;            // 0x000B001D, SEAM-23
     ConDevSessionOperation con_dev_session_operation = 720926;        // 0x000B001E, SEAM-23
     ConStoreRecovered con_store_recovered = 720927;                   // 0x000B001F, SEAM-23
+    ConEnrollmentMismatch con_enrollment_mismatch = 720928;           // 0x000B0020, SEAM-23
+    ConEnrollmentExpired con_enrollment_expired = 720929;             // 0x000B0021, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -497,6 +499,8 @@ message ConEnrollmentApproved {
   bytes node_id = 2;                            // 16 B
   bytes action_groups = 3;                      // 0-8 B, the delegated groups, one byte per SEAM-23 §3.5.3 code (1-8),
                                                 // strictly ascending
+  uint32 unrecognized_count = 4;                // 0-16, the distinct delegated names that are not §3.5.3 group names
+                                                // (they grant nothing; counted so their drop is visible)
 }
 
 // con.enrollment.denied: an administrator denied a pending authorization (§3.4.3).
@@ -511,6 +515,8 @@ message ConEnrollmentRedeemed {
   bytes node_id = 2;                            // 16 B
   bytes binding_id = 3;                         // 0 or 16 B, the ConsoleBindingId the console knows; empty until the
                                                 // card's HELLO names it
+  uint32 delivery = 4;                          // 1 first (the consumption), 2 redelivery (a repeat redeem re-delivers
+                                                // the stored credential, INV-CON-06)
 }
 
 // con.device.updated: an administrator changed a registered card (§11 S/registered-devices PATCH).
@@ -547,6 +553,23 @@ message ConStoreRecovered {
   bytes poisoned_boot_id = 1;                   // 16 B, the marker's boot_id
   bytes current_boot_id = 2;                    // 16 B, the running boot's boot_id, never poisoned_boot_id
   uint64 chain_index = 3;                       // the last C1 index replayed; 0 when none
+}
+
+// con.enrollment.mismatch: an approve whose expected_fingerprint does not match the card's, counted (§3.4.6).
+// Fingerprints only, never key bytes.
+message ConEnrollmentMismatch {
+  bytes authorization_id = 1;                   // 16 B (dz)
+  bytes node_id = 2;                            // 16 B
+  bytes expected_fingerprint = 3;               // 0 or 32 B, the administrator's expected_fingerprint as a v1
+                                                // NodeFingerprint; empty when the text is not one
+  bytes presented_fingerprint = 4;              // 32 B, the card's v1 NodeFingerprint (MK), as it presented at create
+}
+
+// con.enrollment.expired: an authorization's transition to Expired, written only on that transition (§3.4.7).
+message ConEnrollmentExpired {
+  bytes authorization_id = 1;                   // 16 B (dz)
+  bytes node_id = 2;                            // 16 B
+  uint32 observed_by = 3;                       // the route that observed it: 1 approve, 2 deny, 3 redeem
 }
 
 // --- SEAM-18 members ---
