@@ -342,6 +342,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::HeadBucket => S3OperationId::HeadBucket,
         Op::GetBucketLocation => S3OperationId::GetBucketLocation,
         Op::GetBucketVersioning => S3OperationId::GetBucketVersioning,
+        Op::PutBucketVersioning => S3OperationId::PutBucketVersioning,
         Op::PutBucketPolicy => S3OperationId::PutBucketPolicy,
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
@@ -353,6 +354,8 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::GetObject => S3OperationId::GetObject,
         Op::HeadObject => S3OperationId::HeadObject,
         Op::GetObjectTagging => S3OperationId::GetObjectTagging,
+        Op::PutObjectTagging => S3OperationId::PutObjectTagging,
+        Op::DeleteObjectTagging => S3OperationId::DeleteObjectTagging,
         Op::DeleteObject => S3OperationId::DeleteObject,
         Op::DeleteObjects => S3OperationId::DeleteObjects,
         Op::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
@@ -569,7 +572,8 @@ pub(crate) fn refused_on_any_op(name: &[u8]) -> bool {
 
 /// The PutObject refusal of a §3.10 header the 0.3 operation model cannot carry or this version does not serve, all
 /// `S3_HEADER_UNSUPPORTED` (`501`): the any-operation refusals, `x-amz-acl` other than `private` (OD-S3-08), the
-/// Object Lock fields (§3.17), `x-amz-tagging` (OD-S3-25), `x-amz-website-redirect-location` and `x-amz-mfa`
+/// Object Lock fields (§3.17), `x-amz-tagging` (OD-S3-25; served on PutObject alone since S4.6, which exempts it),
+/// `x-amz-website-redirect-location` and `x-amz-mfa`
 /// (`fields.rejected[]`).
 fn put_header_unsupported(name: &[u8], value: &[u8]) -> bool {
     let unmodelled: [&[u8]; 7] = [
@@ -656,6 +660,66 @@ pub fn get_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
         return Err(fail(codes::S3_HEADER_UNSUPPORTED));
     }
     Ok(())
+}
+
+/// What a PutObjectTagging names past its head (S4.6 tagging slice 2): the body's declared length and its digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutTaggingArgs {
+    /// The declared body length, 1..=[`crate::tagging::BODY_MAX`].
+    pub body_len: u64,
+    /// The digest the request names over its body (`Content-MD5` or one `x-amz-checksum-*`; current AWS SDKs always
+    /// send one), compared with the whole body by [`crate::delete::check_digest`] before the document is parsed.
+    pub digest: Option<crate::delete::BodyDigest>,
+}
+
+/// PutObjectTagging's head checks (S4.6 tagging slice 2), the lb op gate's oracle for it, before any lookup: a valid
+/// bucket and key; no §3.10 header this version cannot honour; a plain body of 1..=[`crate::tagging::BODY_MAX`]
+/// bytes; at most one body digest, which the lb verifies (SEAM-07 INV-S3-20: never accepted unchecked).
+/// `op::classify` already admitted the query `tagging` alone, so a `versionId` never reaches here.
+///
+/// # Errors
+/// `DM_INVALID_NAME`, `S3_KEY_INVALID` or `S3_KEY_TOO_LONG` for the target; `S3_HEADER_UNSUPPORTED` for a refused
+/// header; `S3_MISSING_BODY` for no body; `S3_CONTROL_TOO_LARGE` for one over the bound; `S3_OPERATION_UNSUPPORTED`
+/// for a chunked or aws-chunked body; the digest headers' own refusals.
+pub fn put_object_tagging_args(req: &ParsedRequest<'_>) -> Result<PutTaggingArgs, S3Error> {
+    target(req)?;
+    // SEAM-07 INV-S3-22: a header this version cannot honour is refused, never ignored
+    if req.headers().iter().any(|&(n, _)| {
+        conditional(n)
+            || refused_on_any_op(n)
+            || n.eq_ignore_ascii_case(b"content-encoding")
+            || n.eq_ignore_ascii_case(b"x-amz-decoded-content-length")
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    let max = u64::try_from(crate::tagging::BODY_MAX).unwrap_or(u64::MAX);
+    let body_len = match req.framing() {
+        Framing::None | Framing::Length(0) => return Err(fail(codes::S3_MISSING_BODY)),
+        Framing::Length(n) if n > max => return Err(fail(codes::S3_CONTROL_TOO_LARGE)),
+        Framing::Length(n) => n,
+        _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
+    };
+    let digest = crate::delete::named_digest(req)?;
+    let named = match &digest {
+        Some(crate::delete::BodyDigest::Checksum(alg, _)) => Some(*alg),
+        _ => None,
+    };
+    for &(n, v) in req.headers() {
+        if n.eq_ignore_ascii_case(b"x-amz-sdk-checksum-algorithm")
+            && (named.is_none() || checksum::Algorithm::from_sdk_name(v.trim_ascii()) != named)
+        {
+            return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+        }
+    }
+    Ok(PutTaggingArgs { body_len, digest })
+}
+
+/// DeleteObjectTagging's head checks (S4.6 tagging slice 2): GetObjectTagging's, since it too takes no body.
+///
+/// # Errors
+/// As [`get_object_tagging_args`].
+pub fn delete_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    get_object_tagging_args(req)
 }
 
 /// A CopyObject's source (SEAM-07 §3.16): a bucket the lb resolves inside the request's own namespace, and a key, both
@@ -941,10 +1005,12 @@ fn put_args_with(
     let trailer = trailer_algorithm(req, ev.payload)?;
     // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet (OD-MD-33), a conditional, or a §3.10 header
     // this version does not serve is an explicit 501, never dropped (no false SSE, ACL, lock or tagging claim)
+    // S4.6: a PutObject's x-amz-tagging is served (stored as the version's tag set), so it is the one PUT-refused
+    // header this check passes; the lb takes the set from tagging::put_tagging
     if headers.iter().any(|&(n, v)| {
         (od_md_33_refused(n, v) && !names_the_trailer(n, v, trailer))
             || conditional(n)
-            || put_header_unsupported(n, v)
+            || (put_header_unsupported(n, v) && !n.eq_ignore_ascii_case(b"x-amz-tagging"))
     }) {
         return Err(unsupported());
     }
@@ -952,6 +1018,8 @@ fn put_args_with(
     if headers.iter().any(|&(n, v)| storage_class_invalid(n, v)) {
         return Err(fail(codes::S3_STORAGE_CLASS_INVALID));
     }
+    // SEAM-07 INV-S3-11: a tag set outside S3's bounds is refused at normalization, before any dispatch
+    crate::tagging::put_tagging(req)?;
     for &(name, value) in headers {
         if starts_with_ci(name, b"x-amz-meta-") {
             let n = name
@@ -1646,6 +1714,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
     }
 
     fn render_success(&self, outcome: SuccessOutcome<'_>, request_id: &RequestId) -> S3Response {
+        let put_tagging = matches!(outcome, SuccessOutcome::PutObjectTagging { .. });
         // SEAM-07 INV-S3-40: every response carries x-amz-request-id, the canonical rq_ text of the RequestId
         let mut headers = vec![("x-amz-request-id", request_id.to_text())];
         // SEAM-07 INV-S3-39: only stored, client-facing values; a value that is not a safe header value is not rendered
@@ -1728,6 +1797,12 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 meta_headers: Vec::new(),
                 body: Vec::new(),
             },
+            SuccessOutcome::PutBucketVersioning => S3Response {
+                status: 200,
+                headers,
+                meta_headers: Vec::new(),
+                body: Vec::new(),
+            },
             SuccessOutcome::GetBucketPolicy { document } => {
                 headers.push(("Content-Type", "application/json".to_owned()));
                 S3Response {
@@ -1765,8 +1840,10 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 version_id,
                 range,
                 user_metadata,
+                tag_count,
                 body,
             } => {
+                tagging_count(&mut headers, tag_count);
                 let status = match range {
                     None => 200,
                     // SEAM-07 INV-S3-19: a Content-Range that does not describe the body is never sent; a range the
@@ -1814,8 +1891,10 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 version_id,
                 range,
                 user_metadata,
+                tag_count,
                 content_length,
             } => {
+                tagging_count(&mut headers, tag_count);
                 let status = match range {
                     None => 200,
                     // SEAM-07 INV-S3-19: a Content-Range that does not describe the body is never sent, here as for a
@@ -1862,8 +1941,10 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 last_modified_ms,
                 version_id,
                 user_metadata,
+                tag_count,
                 content_length,
             } => {
+                tagging_count(&mut headers, tag_count);
                 headers.push(("Content-Length", content_length.to_string()));
                 version_headers(
                     &mut headers,
@@ -1879,21 +1960,38 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: Vec::new(),
                 }
             }
-            // S4.6: no version holds tags yet, so the set is empty (the variant's doc says why)
-            SuccessOutcome::GetObjectTagging { version_id } => {
+            // S4.6: the resolved version's stored tag set (empty for an untagged version)
+            SuccessOutcome::GetObjectTagging { version_id, tags } => {
                 if let Some(v) = version_id.filter(|v| !v.is_empty()).and_then(header_value) {
                     headers.push(("x-amz-version-id", v));
                 }
                 let mut body = String::from(XML_DECL);
                 body.push_str("<Tagging xmlns=\"");
                 body.push_str(S3_XMLNS);
-                body.push_str("\"><TagSet></TagSet></Tagging>");
+                body.push_str("\"><TagSet>");
+                crate::tagging::tag_set_xml(tags, &mut body);
+                body.push_str("</TagSet></Tagging>");
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
                     status: 200,
                     headers,
                     meta_headers: Vec::new(),
                     body: body.into_bytes(),
+                }
+            }
+            // S4.6 slice 2: S3 answers PutObjectTagging 200 and DeleteObjectTagging 204, both with no body and the
+            // version's ID when the bucket is versioned
+            SuccessOutcome::PutObjectTagging { version_id }
+            | SuccessOutcome::DeleteObjectTagging { version_id } => {
+                let status = if put_tagging { 200 } else { 204 };
+                if let Some(v) = version_id.filter(|v| !v.is_empty()).and_then(header_value) {
+                    headers.push(("x-amz-version-id", v));
+                }
+                S3Response {
+                    status,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: Vec::new(),
                 }
             }
             SuccessOutcome::CreateMultipartUpload {
@@ -2176,6 +2274,13 @@ pub fn upload_id_in_query(raw_query: &[u8]) -> Result<UploadId, S3Error> {
 const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 /// The S3 document namespace.
 const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+/// S4.6: `x-amz-tagging-count` on a GET or HEAD of a tagged version (S3 sends it only when the version has tags).
+fn tagging_count(headers: &mut Vec<(&'static str, String)>, tag_count: u32) {
+    if tag_count > 0 {
+        headers.push(("x-amz-tagging-count", tag_count.to_string()));
+    }
+}
 
 /// A version's headers, shared by GET (200 and 206) and HEAD: ETag, Content-Type when stored, the version ID when the
 /// bucket is versioned, Last-Modified and `Accept-Ranges: bytes`. A stored value that is not a safe header value is not

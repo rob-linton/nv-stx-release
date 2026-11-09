@@ -280,7 +280,13 @@ pub(crate) struct Script {
     pub(crate) exec_offer: bool,
     /// Storage offers feature bit 12 `exec.reserve-inline` (OD-RPC-15 (b)), as the real storage does.
     pub(crate) reserve_inline: bool,
+    /// With [`Script::responder`]: the EVENT bodies sent on a request's stream, each with a credit of the acceptor's
+    /// machine, before the responder's RESPONSE (an EXEC GET's `Accepted`, windows and `StreamEnd`).
+    pub(crate) events: Option<EventsFor>,
 }
+
+/// The EVENT bodies (encoded `StreamEvent`s, by the test's own prost mirror) a stream carries before its RESPONSE.
+pub(crate) type EventsFor = std::sync::Arc<dyn Fn(&MetaSeen) -> Vec<Vec<u8>> + Send + Sync>;
 
 impl Script {
     /// The `max_frame_body` this script's storage offers.
@@ -317,6 +323,7 @@ impl Script {
             responder: None,
             exec_offer: false,
             reserve_inline: false,
+            events: None,
         }
     }
 
@@ -675,6 +682,8 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             trust_bundle_generation: s.trust_bundle_generation,
             service_cert_chain: s.chain.clone(),
             cap_key_share: our_share,
+            // D36 (c): only a storage worker holds early windows
+            max_early_windows: 0,
         }),
         cap_key_id,
         permit_key_ref: Vec::new(),
@@ -888,6 +897,21 @@ fn meta(
         }
         for (id, n) in pending.drain(..).rev() {
             if let Some(respond) = &s.responder {
+                let events = s.events.as_ref().map(|f| f(&r.meta[n])).unwrap_or_default();
+                for ev in events {
+                    // each EVENT with a credit of the acceptor's machine: wait for the lb's STREAM_CREDIT
+                    while machine.send_event(id).is_err() {
+                        let Some((h, body)) = recv_live(sock, buf, machine) else {
+                            return;
+                        };
+                        if !take_lb_frame(machine, h, &body, r) {
+                            drain(sock, buf, r);
+                            return;
+                        }
+                    }
+                    send_live(sock, machine, FrameType::Event, 0, id, &ev);
+                    r.events_sent += 1;
+                }
                 let body = respond(&r.meta[n], n);
                 send_live(sock, machine, FrameType::Response, END_STREAM, id, &body);
                 let _ = machine.local_end(id);

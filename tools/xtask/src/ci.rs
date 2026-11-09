@@ -99,6 +99,14 @@ pub(crate) fn outside_root_tests(path: &str) -> bool {
     ((docs || tooling) && !rust) || nested
 }
 
+/// Packages whose tests run another root-workspace package's binary, which is outside their cargo graph:
+/// `(package with the tests, package that builds the binary)`. The pull goes both ways. When the first is in scope,
+/// the second joins it, so cargo builds that binary before the tests run; without this, a change scoped to the first
+/// alone tests against a missing or stale binary. When the second is in scope, the first joins it, so a change to the
+/// binary that breaks the tester's parity test is caught in its own run, not later by the backstop.
+/// `nv-stx-pdk-mcp`'s real-binary parity test runs `nv-stxctl` (WP-D1-15, #1537).
+pub(crate) const TEST_BINARY_NEEDS: &[(&str, &str)] = &[("nv-stx-pdk-mcp", "nv-stxctl")];
+
 /// PROCESS: pilot §7c item 1: the root-workspace packages whose tests a change can affect. Each package that owns a
 /// changed file, plus every root-workspace package that depends on one of them, transitively, through any dependency
 /// kind. `None` means test the whole workspace. That covers no change list (a one-commit tree such as the aarch64
@@ -137,9 +145,14 @@ pub(crate) fn affected_packages(
             .iter()
             .filter(|p| {
                 !hit.contains(&p.name)
-                    && p.deps
+                    && (p
+                        .deps
                         .iter()
                         .any(|d| d.first_party && hit.contains(&d.name))
+                        || TEST_BINARY_NEEDS.iter().any(|(tests, bin)| {
+                            (*bin == p.name && hit.contains(*tests))
+                                || (*tests == p.name && hit.contains(*bin))
+                        }))
             })
             .map(|p| p.name.clone())
             .collect();
@@ -1265,6 +1278,91 @@ mod tests {
             s(&["test", "--locked", "--no-fail-fast", "-p", "a", "-p", "b"])
         );
         assert_eq!(scoped_test_args(&None), s(DEFAULT_TEST_ARGS));
+    }
+
+    /// A package whose tests run another package's binary pulls that package into scope (`TEST_BINARY_NEEDS`), and
+    /// the reverse holds too: a change to the binary's package alone pulls the tester in.
+    #[test]
+    fn a_tester_of_another_packages_binary_pulls_that_package_into_scope() {
+        use crate::workspace::{Pkg, Workspace};
+        let root = std::path::PathBuf::from("/repo");
+        let pkg = |name: &str, dir: &str| Pkg {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            dir: root.join(dir),
+            meta: None,
+            deps: Vec::new(),
+            features: Default::default(),
+            targets: Vec::new(),
+            links: None,
+        };
+        let mut ws = Workspace {
+            root: root.clone(),
+            ..Workspace::default()
+        };
+        for p in [
+            pkg("nv-stx-pdk-mcp", "tools/pdk-mcp"),
+            pkg("nv-stxctl", "tools/nv-stxctl"),
+            pkg("other", "crates/other"),
+        ] {
+            ws.pkgs.insert(p.name.clone(), p);
+        }
+        let set = |v: &[&str]| -> Option<std::collections::BTreeSet<String>> {
+            Some(v.iter().map(|s| (*s).to_owned()).collect())
+        };
+        assert!(TEST_BINARY_NEEDS.contains(&("nv-stx-pdk-mcp", "nv-stxctl")));
+        assert_eq!(
+            affected_packages(&ws, &s(&["tools/pdk-mcp/src/protocol.rs"])),
+            set(&["nv-stx-pdk-mcp", "nv-stxctl"])
+        );
+        assert_eq!(
+            scoped_test_args(&affected_packages(
+                &ws,
+                &s(&["tools/pdk-mcp/README.md", "tools/pdk-mcp/src/main.rs"])
+            )),
+            s(&[
+                "test",
+                "--locked",
+                "--no-fail-fast",
+                "-p",
+                "nv-stx-pdk-mcp",
+                "-p",
+                "nv-stxctl"
+            ])
+        );
+        assert_eq!(
+            affected_packages(&ws, &s(&["tools/nv-stxctl/src/remote.rs"])),
+            set(&["nv-stx-pdk-mcp", "nv-stxctl"]),
+            "the reverse pull: the binary's package pulls its tester in"
+        );
+        assert_eq!(
+            affected_packages(&ws, &s(&["crates/other/src/lib.rs"])),
+            set(&["other"])
+        );
+    }
+
+    /// Every `TEST_BINARY_NEEDS` row names two packages that exist in the real workspace, and the second builds a
+    /// binary of its own name: a rename can never turn the rule into a silent no-op.
+    #[test]
+    fn test_binary_needs_name_real_packages_and_binaries() {
+        let ws = crate::workspace::Workspace::load(&crate::root())
+            .expect("workspace metadata loads (harness)");
+        for (tests, bin) in TEST_BINARY_NEEDS {
+            assert!(
+                ws.pkgs.contains_key(*tests),
+                "{tests} is a workspace package"
+            );
+            let p = ws
+                .pkgs
+                .get(*bin)
+                .unwrap_or_else(|| panic!("{bin} is a workspace package"));
+            assert!(
+                p.targets
+                    .iter()
+                    .any(|t| t.name == *bin && t.kind.iter().any(|k| k == "bin")),
+                "{bin} builds a binary named {bin}"
+            );
+        }
     }
 
     /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets, check-allow-all and the dependency

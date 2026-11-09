@@ -535,13 +535,17 @@ impl MetaClient {
                 "the ResolveRead request is outside its SEAM-03 shape",
             )
         })?;
+        // R4: as `meta.lookup_credential`, the child span `meta.resolve_read`
+        let timer = crate::bed_spans::Timer::start();
         let bytes = self
             .call(
                 h,
                 method::RESOLVE_READ,
                 proto::envelope::Body::ResolveRead(body),
             )
-            .await?;
+            .await;
+        timer.end("meta.resolve_read", bytes.is_ok());
+        let bytes = bytes?;
         wire::decode_lb_read_plan(&bytes, req.window_pages).map_err(|_| {
             fail(
                 method::RESOLVE_READ,

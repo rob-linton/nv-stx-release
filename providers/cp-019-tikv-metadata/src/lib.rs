@@ -47,6 +47,11 @@ pub mod test_doubles;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
 
+/// Vendored tikv-client patch 0007: no product code calls `cleanup_locks` (GC semantics) outside the GC or bed-only
+/// code.
+#[cfg(test)]
+mod cleanup_locks_guard;
+
 /// C1 of the XO's Q1 (b) ruling, the manifest half: `bed-config-source` is in neither `default` nor `generic`, and no
 /// other feature of this crate turns it on, so only a build that names it gets the bed source. Runs in every build.
 #[cfg(test)]

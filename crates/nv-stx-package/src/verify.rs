@@ -245,6 +245,9 @@ pub struct VerifiedSigner {
 pub struct Verified {
     pub artifact_digest: ArtifactDigest,
     pub manifest: ArtifactManifest,
+    /// The exact (JCS) `manifest.json` bytes that `artifact_digest` hashes: what the agent keeps beside the staged
+    /// tree (`staged/<digest>.manifest.json`) for the core updater and the debug-tool installer to re-check.
+    pub manifest_bytes: Vec<u8>,
     pub mode: AdmissionMode,
     pub signature_status: SignatureStatus,
     pub provenance_status: ProvenanceStatus,
@@ -402,6 +405,8 @@ impl Collect<'_> {
 
 struct Streamed {
     manifest_value: Value,
+    /// The exact (JCS) `manifest.json` bytes `digest` hashes.
+    manifest_bytes: Vec<u8>,
     digest: ArtifactDigest,
     files: HashMap<String, FileSeen>,
     envelopes: HashMap<String, Envelope>,
@@ -618,6 +623,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
     }
     Ok(Streamed {
         manifest_value: mv,
+        manifest_bytes: mb,
         digest,
         files,
         envelopes,
@@ -1374,13 +1380,6 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
     }
     // ---- step 14
-    // SEAM-19 INV-DEP-57: a debug-tool is development-only in both modes, whatever the trust policy allows (0.11)
-    if m.artifact_kind == ArtifactKind::DebugTool && !m.development_only {
-        return reject(
-            DepCode::DevOnlyArtifact,
-            "a debug-tool artifact must be development_only",
-        );
-    }
     if prod && m.development_only {
         return reject(DepCode::DevOnlyArtifact, "development_only artifact");
     }
@@ -1388,6 +1387,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
     Ok(Verified {
         artifact_digest: s.digest,
         manifest: m,
+        manifest_bytes: s.manifest_bytes,
         mode: p.mode,
         signature_status,
         provenance_status,

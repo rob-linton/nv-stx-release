@@ -468,7 +468,41 @@ fn put_metadata(p: &px::PutTarget) -> Result<()> {
         MAX_PUT_CONTENT_TYPE,
         "target.content_type",
     )?;
-    user_metadata(&p.user_metadata, "target.user_metadata")
+    user_metadata(&p.user_metadata, "target.user_metadata")?;
+    tags(&p.tags)
+}
+
+/// S4.6: the most tags one version holds (S3's bound).
+pub const MAX_TAGS: usize = 10;
+/// S4.6: the longest tag key and value, in Unicode characters (S3's bounds).
+pub const MAX_TAG_KEY_CHARS: usize = 128;
+/// See [`MAX_TAG_KEY_CHARS`].
+pub const MAX_TAG_VALUE_CHARS: usize = 256;
+
+/// A PUT's carried tag set is what the ObjectTags `0x15` body will accept: empty, or at most 10 tags whose keys are
+/// UTF-8 of 1..=128 characters in strictly ascending byte order (one encoding, no duplicate) and whose values are UTF-8
+/// of at most 256 characters. The same rule as SEAM-03's `tag_set_rule`, restated here because nv-stx-rpc (L1) has no
+/// nv-stx-metadata edge; the lb refuses a bad `x-amz-tagging` first, and this is the structural re-check.
+fn tags(tags: &[px::Tag]) -> Result<()> {
+    const FIELD: &str = "target.tags";
+    if tags.len() > MAX_TAGS {
+        return Err(ExecError::Length { field: FIELD });
+    }
+    let mut last: Option<&[u8]> = None;
+    for t in tags {
+        let (Ok(k), Ok(v)) = (core::str::from_utf8(&t.key), core::str::from_utf8(&t.value)) else {
+            return Err(ExecError::Malformed { field: FIELD });
+        };
+        let kc = k.chars().count();
+        if kc == 0 || kc > MAX_TAG_KEY_CHARS || v.chars().count() > MAX_TAG_VALUE_CHARS {
+            return Err(ExecError::Length { field: FIELD });
+        }
+        if last.is_some_and(|l| l >= t.key.as_slice()) {
+            return Err(ExecError::Malformed { field: FIELD });
+        }
+        last = Some(&t.key);
+    }
+    Ok(())
 }
 
 /// The one user-metadata rule of both directions (a PUT's `PutTarget.user_metadata`, a GET's
@@ -525,7 +559,16 @@ pub enum TargetKind {
     Bucket,
     /// `TargetIdentity::Principal` (S1.14 task 3, pilot CreateTenantPrincipal): unary; its `Completed` is `Principal`.
     Principal,
+    /// `TargetIdentity::Metadata` (S4.6 tagging slice 2, Put/DeleteObjectTagging): unary; its `Completed` is
+    /// `Committed` naming the tagged version, as a DELETE's names the removed one.
+    Metadata,
 }
+
+/// (S4.6 tagging slice 2) SEAM-07 §3.9 `S3OperationId` of PutObjectTagging: a `Metadata` Dispatch's `op` for
+/// `PUT_TAGGING` (2 bytes, big-endian).
+pub const METADATA_OPERATION_PUT_TAGGING: u16 = 27;
+/// SEAM-07 §3.9 `S3OperationId` of DeleteObjectTagging: a `Metadata` Dispatch's `op` for `DELETE_TAGGING`.
+pub const METADATA_OPERATION_DELETE_TAGGING: u16 = 28;
 
 /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateTenantPrincipal: a `Principal` Dispatch's
 /// `op` (2 bytes, big-endian).
@@ -547,6 +590,12 @@ pub const BUCKET_OPERATION_DELETE: u16 = 3;
 pub const BUCKET_OPERATION_PUT_POLICY: u16 = 8;
 /// SEAM-07 §3.9 `S3OperationId` of DeleteBucketPolicy: a `Bucket` Dispatch's `op` for `DELETE_POLICY`.
 pub const BUCKET_OPERATION_DELETE_POLICY: u16 = 13;
+/// SEAM-07 §3.9 `S3OperationId` of PutBucketVersioning: a `Bucket` Dispatch's `op` for `PUT_VERSIONING`.
+pub const BUCKET_OPERATION_PUT_VERSIONING: u16 = 7;
+/// `PUT_VERSIONING`'s one-byte `document`: Enabled (the `BucketRecord` versioning code).
+pub const VERSIONING_ENABLED: u8 = 2;
+/// `PUT_VERSIONING`'s one-byte `document`: Suspended.
+pub const VERSIONING_SUSPENDED: u8 = 3;
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
 pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
@@ -782,6 +831,7 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
                     rule: "a ReserveInline credit requires exec.reserve-inline",
                 });
             }
+            validate_early_windows(e, d, kind)?;
             Ok(ExecRequest::Dispatch(d, kind))
         }
         (method::RECONCILE, Body::Reconcile(r)) => {
@@ -795,6 +845,35 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
         }
         _ => Err(ExecError::BodyMismatch),
     }
+}
+
+/// D36 (c), feature bit 20: `Dispatch.early_windows` k > 0 is a single-shot PutObject on the `local_ipc` plan that
+/// relies on bit 20 (INV-RPC-05), with k within the plan's `initial_window_credits` and [`hello::MAX_EARLY_WINDOWS`].
+/// The worker also holds k to its own HELLO `max_early_windows`, which this crate does not see.
+fn validate_early_windows(e: &proto::Envelope, d: &px::Dispatch, kind: TargetKind) -> Result<()> {
+    let k = d.early_windows;
+    if k == 0 {
+        return Ok(());
+    }
+    if !e
+        .required
+        .is_some_and(|r| FeatureSet::from(r).contains(Feature::EXEC_EARLY_WINDOWS))
+    {
+        return Err(ExecError::Inconsistent {
+            rule: "early windows require exec.early-windows",
+        });
+    }
+    let plan = need(&d.transport, "transport")?;
+    if kind != TargetKind::Put
+        || plan.kind != TRANSPORT_LOCAL_IPC
+        || k > plan.initial_window_credits
+        || k > crate::hello::MAX_EARLY_WINDOWS
+    {
+        return Err(ExecError::Inconsistent {
+            rule: "early windows: a local_ipc PutObject, k <= initial_window_credits and MAX_EARLY_WINDOWS",
+        });
+    }
+    Ok(())
 }
 
 /// EXEC 5 `BindRelayPool` (operator q44 R-E): the session-level bind of the lb's GET relay pool. It requires feature bit
@@ -971,6 +1050,7 @@ pub fn validate_dispatch(
             px::BUCKET_OP_CREATE => BUCKET_OPERATION_CREATE,
             px::BUCKET_OP_PUT_POLICY => BUCKET_OPERATION_PUT_POLICY,
             px::BUCKET_OP_DELETE_POLICY => BUCKET_OPERATION_DELETE_POLICY,
+            px::BUCKET_OP_PUT_VERSIONING => BUCKET_OPERATION_PUT_VERSIONING,
             _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -988,6 +1068,22 @@ pub fn validate_dispatch(
         return Err(ExecError::Inconsistent {
             rule: "a Principal Dispatch's op is CreateTenantPrincipal's S3OperationId",
         });
+    }
+    // S4.6 tagging slice 2: a Metadata Dispatch's op is its target's S3OperationId, as a Bucket Dispatch's is
+    if let Some(px::target_identity::Kind::Metadata(m)) =
+        d.target.as_ref().and_then(|t| t.kind.as_ref())
+    {
+        // validate_target refused every other op above
+        let want = if m.op == px::METADATA_OP_PUT_TAGGING {
+            METADATA_OPERATION_PUT_TAGGING
+        } else {
+            METADATA_OPERATION_DELETE_TAGGING
+        };
+        if d.op.as_slice() != want.to_be_bytes() {
+            return Err(ExecError::Inconsistent {
+                rule: "a Metadata Dispatch's op is its target's S3OperationId",
+            });
+        }
     }
     match need(&d.credit, "credit")?.kind {
         Some(px::credit_ref::Kind::GrantId(g)) => {
@@ -1276,6 +1372,23 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     }
                     bounded(&b.document, 1, MAX_POLICY_DOCUMENT, "target.document")?;
                 }
+                // S4.6 slice 1: a versioning write names its bucket and carries the one-byte requested state
+                px::BUCKET_OP_PUT_VERSIONING => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if !matches!(
+                        b.document.as_slice(),
+                        [VERSIONING_ENABLED | VERSIONING_SUSPENDED]
+                    ) {
+                        return Err(ExecError::Inconsistent {
+                            rule: "PUT_VERSIONING's document is one byte, 2 Enabled or 3 Suspended",
+                        });
+                    }
+                }
                 code => {
                     return Err(ExecError::BadCode {
                         field: "target.op",
@@ -1283,7 +1396,10 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     });
                 }
             }
-            if b.op != px::BUCKET_OP_PUT_POLICY && !b.document.is_empty() {
+            if b.op != px::BUCKET_OP_PUT_POLICY
+                && b.op != px::BUCKET_OP_PUT_VERSIONING
+                && !b.document.is_empty()
+            {
                 return Err(ExecError::Unexpected {
                     field: "target.document",
                 });
@@ -1299,6 +1415,29 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                 });
             }
             Ok(TargetKind::Principal)
+        }
+        // S4.6 tagging slice 2: the version the token binds, and for PUT_TAGGING the set the 0x15 body accepts (empty
+        // removes it); DELETE_TAGGING carries none
+        Some(px::target_identity::Kind::Metadata(m)) => {
+            id(&m.bucket, "target.bucket")?;
+            key(&m.key, "target.key")?;
+            id(&m.generation, "target.generation")?;
+            match m.op {
+                px::METADATA_OP_PUT_TAGGING => tags(&m.tags)?,
+                px::METADATA_OP_DELETE_TAGGING if m.tags.is_empty() => {}
+                px::METADATA_OP_DELETE_TAGGING => {
+                    return Err(ExecError::Unexpected {
+                        field: "target.tags",
+                    });
+                }
+                code => {
+                    return Err(ExecError::BadCode {
+                        field: "target.op",
+                        code,
+                    });
+                }
+            }
+            Ok(TargetKind::Metadata)
         }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
@@ -1389,6 +1528,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Upload
         | TargetKind::Bucket
         | TargetKind::Principal
+        | TargetKind::Metadata
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -1399,7 +1539,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Complete
         | TargetKind::Upload
         | TargetKind::Bucket
-        | TargetKind::Principal => Err(ExecError::Unexpected {
+        | TargetKind::Principal
+        | TargetKind::Metadata => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -1440,6 +1581,12 @@ pub fn validate_accepted(
             if !a.windows.is_empty() {
                 return Err(ExecError::Unexpected { field: "windows" });
             }
+            // D36 (c): early windows are a PUT's only
+            if a.first_granted_seq != 0 {
+                return Err(ExecError::Unexpected {
+                    field: "first_granted_seq",
+                });
+            }
             let h = need(&a.head, "head")?;
             id(&h.internal_generation, "head.internal_generation")?;
             bounded(&h.representation, 0, MAX_SMALL_REF, "head.representation")?;
@@ -1458,6 +1605,12 @@ pub fn validate_accepted(
             )?;
             // the lb renders these entries as x-amz-meta-*: the stored rule (SEAM-03 R3) holds on the way back too
             user_metadata(&h.user_metadata, "head.user_metadata")?;
+            // S4.6: a version holds at most 10 tags
+            if usize::try_from(h.tag_count).map_or(true, |n| n > MAX_TAGS) {
+                return Err(ExecError::Length {
+                    field: "head.tag_count",
+                });
+            }
             if let Some(s) = h.served
                 && (s.start > s.end_exclusive || s.end_exclusive > h.length)
             {
@@ -1471,7 +1624,8 @@ pub fn validate_accepted(
         | TargetKind::Complete
         | TargetKind::Upload
         | TargetKind::Bucket
-        | TargetKind::Principal => {
+        | TargetKind::Principal
+        | TargetKind::Metadata => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -1780,7 +1934,8 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         (Some(px::outcome::Kind::ReadDone(_)), TargetKind::Read) => {}
         // XO ruling R2: the removed generation, the DELETE's own commit, no ETag; storage sends an empty public version
         // (an unversioned bucket's DELETE names none). There is no Accepted to compare the commit with
-        (Some(px::outcome::Kind::Committed(o)), TargetKind::Delete) => {
+        // S4.6 tagging slice 2: a Metadata write answers as a DELETE does, naming the version it wrote
+        (Some(px::outcome::Kind::Committed(o)), TargetKind::Delete | TargetKind::Metadata) => {
             id(&o.internal_generation, "internal_generation")?;
             id(&o.commit_id, "commit_id")?;
             if !o.etag.is_empty() {

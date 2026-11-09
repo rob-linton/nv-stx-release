@@ -344,12 +344,15 @@ fn action_for(operation: OperationCode) -> ActionId {
         | op::UPLOAD_PART
         | op::COMPLETE_MULTIPART_UPLOAD => "s3:PutObject",
         op::DELETE_OBJECT => "s3:DeleteObject",
+        op::PUT_OBJECT_TAGGING => "s3:PutObjectTagging",
+        op::DELETE_OBJECT_TAGGING => "s3:DeleteObjectTagging",
         op::ABORT_MULTIPART_UPLOAD => "s3:AbortMultipartUpload",
         op::CREATE_BUCKET => "s3:CreateBucket",
         op::CREATE_PRINCIPAL => "nvstx:CreateTenantPrincipal",
         op::DELETE_BUCKET => "s3:DeleteBucket",
         op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
         op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
+        op::PUT_BUCKET_VERSIONING => "s3:PutBucketVersioning",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -487,6 +490,14 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
     assert_eq!(op::GET_OBJECT.0, S3OperationId::GetObject.code());
     assert_eq!(op::HEAD_OBJECT.0, S3OperationId::HeadObject.code());
     assert_eq!(op::DELETE_OBJECT.0, S3OperationId::DeleteObject.code());
+    assert_eq!(
+        op::PUT_OBJECT_TAGGING.0,
+        S3OperationId::PutObjectTagging.code()
+    );
+    assert_eq!(
+        op::DELETE_OBJECT_TAGGING.0,
+        S3OperationId::DeleteObjectTagging.code()
+    );
     // pilot multipart: the codes storage binds the claim's operation to (the lb's issue rows land with L)
     assert_eq!(
         op::CREATE_MULTIPART_UPLOAD.0,
@@ -537,6 +548,17 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
             CapKind::ObjectPublish,
             S3OperationId::CompleteMultipartUpload,
             CapOps::PUBLISH,
+        ),
+        // S4.6 tagging slice 2: exactly TAG, the two tagging writes only
+        (
+            CapKind::ObjectMetadata,
+            S3OperationId::PutObjectTagging,
+            CapOps::TAG,
+        ),
+        (
+            CapKind::ObjectMetadata,
+            S3OperationId::DeleteObjectTagging,
+            CapOps::TAG,
         ),
     ];
     assert_eq!(ISSUE_TABLE.len(), expected.len());
@@ -1275,6 +1297,126 @@ fn ct_auz_68_a_current_delete_binds_the_generation_it_resolved() {
     refused(
         &with_generation(&named),
         "a resolved generation for a named version",
+    );
+}
+
+/// S4.6 tagging slice 2 (the SEAM-14 owner's OK of 8 November 2026) PRESERVE: a PutObjectTagging or
+/// DeleteObjectTagging context at `Current`, with the generation the lb resolved, issues an `ObjectMetadata` (14) token
+/// with exactly `TAG`, bound to the context's object at that generation; it verifies at the holder for its own
+/// operation. DENY: another generation and the other tagging operation at the holder (steps 5 and the claim's
+/// operation); at the issuer, a named version (condition 2: nothing minted, never the current version instead), no
+/// generation, another op set, and kind 14 for an operation it has no row for.
+#[test]
+fn ct_auz_68_an_object_metadata_token_binds_the_current_version_and_tag_only() {
+    let g = guards();
+    for (operation, other) in [
+        (op::PUT_OBJECT_TAGGING, op::DELETE_OBJECT_TAGGING),
+        (op::DELETE_OBJECT_TAGGING, op::PUT_OBJECT_TAGGING),
+    ] {
+        let spec = Spec::new(operation, AccessClass::Write);
+        let unresolved = spec.unresolved();
+        let with = |ctx, ops| IssueRequest {
+            read_generation: Some(generation()),
+            ..request(ctx, &g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        };
+        let c = issued(&with(&unresolved, CapOps::TAG));
+        let at = |named: InternalGenerationId, op: OperationCode| {
+            at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(NS),
+                named,
+                range(0, 0),
+                op,
+                CapOps::TAG,
+            )
+        };
+        let v = at(generation(), operation).unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectMetadata);
+        assert_eq!(v.body().ops, CapOps::TAG);
+        assert_eq!(v.body().binding.object, object(NS));
+        assert_eq!(v.body().binding.generation, generation().into());
+        assert_eq!(
+            at(tid(5), operation).unwrap_err().error,
+            AuthError::CapabilityInvalid,
+            "another generation (step 5)"
+        );
+        assert_eq!(
+            at(generation(), other).unwrap_err().error,
+            AuthError::CapabilityInvalid,
+            "the other tagging operation"
+        );
+        // a named version is refused with nothing minted
+        let named = Spec {
+            selector: version_selector(),
+            ..Spec::new(operation, AccessClass::Write)
+        }
+        .unresolved();
+        refused(&with(&named, CapOps::TAG), "a named version");
+        // the resolved path holds condition 2 too: a resolved context at `Current` issues, and one whose selector
+        // names a version or `null` is refused with nothing minted, never bound to the version it resolved to
+        let resolved = spec.resolved();
+        let _ = issued(&request(
+            &resolved,
+            &g,
+            CapKind::ObjectMetadata,
+            CapOps::TAG,
+            range(0, 0),
+            None,
+        ));
+        for selector in [version_selector(), PublicVersionSelector::Null] {
+            let named = Spec {
+                selector,
+                ..Spec::new(operation, AccessClass::Write)
+            }
+            .resolved();
+            refused(
+                &request(
+                    &named,
+                    &g,
+                    CapKind::ObjectMetadata,
+                    CapOps::TAG,
+                    range(0, 0),
+                    None,
+                ),
+                "a resolved named version",
+            );
+        }
+        // no resolved generation
+        refused(
+            &request(
+                &unresolved,
+                &g,
+                CapKind::ObjectMetadata,
+                CapOps::TAG,
+                range(0, 0),
+                None,
+            ),
+            "no generation",
+        );
+        // any op set but exactly TAG
+        refused(&with(&unresolved, CapOps::DELETE), "DELETE on kind 14");
+        refused(
+            &with(&unresolved, CapOps::TAG.with(CapOps::READ)),
+            "TAG with READ",
+        );
+    }
+    // kind 14 serves only the two tagging operations
+    let delete = Spec::delete().unresolved();
+    refused(
+        &IssueRequest {
+            read_generation: Some(generation()),
+            ..request(
+                &delete,
+                &g,
+                CapKind::ObjectMetadata,
+                CapOps::TAG,
+                range(0, 0),
+                None,
+            )
+        },
+        "kind 14 for DeleteObject",
     );
 }
 
@@ -2417,6 +2559,8 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         (op::DELETE_BUCKET, "s3:DeleteBucket"),
         (op::PUT_BUCKET_POLICY, "s3:PutBucketPolicy"),
         (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
+        // S4.6 slice 1: the versioning write acts on the bucket too
+        (op::PUT_BUCKET_VERSIONING, "s3:PutBucketVersioning"),
     ];
     for (operation, own) in ops {
         let ctx = create_ctx(NS, operation, AccessClass::Admin, true);

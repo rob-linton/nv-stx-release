@@ -866,7 +866,21 @@
             "maxItems": 1000,
             "type": "array"
           },
-          "next_cursor": { "type": ["string", "null"] }
+          "next_cursor": { "type": ["string", "null"] },
+          "watermark": {
+            "description": "An indexed (content_type) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "properties": {
+              "frontier": {
+                "items": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "maxItems": 256,
+                "minItems": 1,
+                "type": "array"
+              },
+              "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+            },
+            "required": ["snapshot_ts", "frontier"],
+            "type": "object"
+          }
         },
         "required": ["hits", "next_cursor"],
         "type": "object"
@@ -876,6 +890,12 @@
         "description": "POST /v1/search v1 (SEAM-03 §3.11, API-B09): nv-stx-mgmt-api `search::SearchRequest`. The namespace is the caller's selection; the broker admits it only through the session principal's Active membership",
         "properties": {
           "bucket": { "maxLength": 63, "minLength": 3, "type": "string" },
+          "content_type": {
+            "description": "S4.2 (d): only objects of exactly this content type, through the bucket's built-in content_type index; refused 503 MD_INDEX_NOT_READY unless that index is Ready",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
           "cursor": { "pattern": "^([0-9a-f]{2}){1,4096}$", "type": "string" },
           "key_prefix": { "maxLength": 1024, "type": "string" },
           "namespace_id": { "type": "string" },
@@ -1084,7 +1104,6 @@
               "plugin",
               "native-dependency",
               "third-party-runtime",
-              "debug-tool",
               "profile"
             ],
             "type": "string"
@@ -1891,7 +1910,8 @@
         "summary": "Reserve a bounded upload session (SEAM-17 §3.14.2); needs an unrestricted node.admin session",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.create",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
@@ -1914,7 +1934,8 @@
         "summary": "Abort an open session and reclaim its bytes, or forget a settled one (a staged artifact stays)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.delete",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
@@ -1940,7 +1961,8 @@
         "summary": "Inspect a session: state, received ranges, verification outcome (SEAM-17 §3.14.2)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
@@ -2010,7 +2032,8 @@
         "summary": "Write one chunk at a byte offset; its digest is checked before the range is recorded (SEAM-17 §3.14.2)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.chunks.update",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
@@ -2063,7 +2086,8 @@
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.complete",
         "x-nv-stx-async": "upload_complete",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",

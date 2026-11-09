@@ -1,0 +1,1814 @@
+//! The member's state store (SEAM-22 §3.12) on redb: one file under a caller-given directory (the product uses the
+//! SEAM-19 state path, `/var/lib/nv-stx/dev/kms` in the development profile; this module never names a path), one
+//! table per family, keys in the §3.12 encoding, every write one transaction with `Durability::Immediate`.
+//!
+//! - **Values** are DM-CBE/1 records sealed with `kms-store-gcm-v1` under the current SEK and bound to their
+//!   family, key, struct code and schema version (`StoreValueContext`), so the store file holds no plaintext record
+//!   and a value moved to another key does not open. Meta (`0x7F`) stays plaintext for the pre-unseal format guard;
+//!   the lease-expiry index holds empty values.
+//! - **Meta signature** (SEAM-22 §3.12 "plaintext, signed by AuSK"): every write of `Meta/store` signs
+//!   `"nvstx-kms-store-meta-v1" ‖ store_format ‖ Meta/store` with the injected [`AuthoritySigner`] and writes the
+//!   signature list (`Meta/store_sig`) in the same transaction. [`Store::open`] (and [`Store::verify_sealed`], which a
+//!   sealed member runs) verifies it against the pinned AuSK keys before reading anything else and without the SEK;
+//!   every write and [`Store::verify_records`] verify it again. A raised `applied` stamp or a lowered `min_software`
+//!   written into the file is refused ([`StoreError::MetaSignature`]).
+//! - **AuSK**: its private key is the SEK-sealed [`AuskRecord`] at `01 ‖ "ausk" ‖ key_id` ([`Store::put_ausk`]);
+//!   [`Store::unseal_ausk`] opens it into the locked arena after unseal.
+//! - **Format guard** (SEAM-22 INV-KMS-29): [`Store::open`] refuses an unknown or older store format, a binary below
+//!   the stored `min_software`, and a store older than the stamp committed peer state says this member persisted.
+//!   Each refusal is the verdict [`StoreError::Quarantine`]; nothing is moved or repaired.
+//! - **Reads** at an entry's log position go through [`StoreView`], which implements
+//!   [`StateView`](crate::policy::StateView), so `decide_lease` runs on persisted state.
+//! - **Leases** live in family `0x20` keyed by `(scope, lease_id)`, with an expiry index (`0x23`) so removal is a range
+//!   scan; a hard cap ([`MAX_LIVE_LEASES`]) refuses a new lease record instead of growing without bound.
+//!
+//! Consensus apply (openraft), snapshots and the remaining families come with later WP-D3-14 tasks.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use aws_lc_rs::digest;
+use aws_lc_rs::rand::SystemRandom;
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
+use nv_stx_kms_proto::lease_types::AuthorityStamp;
+use nv_stx_kms_proto::registry::SigAlg;
+use nv_stx_kms_proto::registry::{KeyPurpose, KeyStatus};
+use nv_stx_locks::{QualifiedNow, UnixMillis};
+use nv_stx_types::id::{
+    AdmissionId, BucketEncryptionProfileId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyId,
+    LeaseId, NodeId,
+};
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceRole;
+use redb::{
+    Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    Table, TableDefinition, WriteTransaction,
+};
+use zeroize::Zeroizing;
+
+use crate::hierarchy::{Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal};
+use crate::policy::{
+    AuditIndex, AuditReserveTier, BepView, DomainView, KeyVersionState, LeaseRecord, PolicyView,
+    Recipient, RevocationSeq, StateView, VersionView,
+};
+use crate::seal::manifest::{PinnedKey, ReleaseFloor};
+use crate::secret_memory::SecretArena;
+use crate::state::ausk::{
+    AuskRecord, AuskSigner, AuthoritySigner, MetaSigFault, SignerError, ausk_seal_context,
+    sign_meta, verify_meta,
+};
+use crate::state::codec::Record;
+use crate::state::families::{
+    Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admission_feed_key, admission_floor_key,
+    assignment_key, assignment_prefix, ausk_key, authority_key, bep_key, domain_key,
+    i64_from_ordered, lease_expiry_key, lease_key, lineage_key, lineage_prefix, meta_key,
+    policy_key, revocation_key, version_key,
+};
+use crate::state::records::{
+    AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
+    KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
+    NamespaceKeyDomainRecord, RevocationReason, RevocationRecord, StoreMetaRecord,
+};
+
+/// The store file inside the caller's directory.
+pub const STORE_FILE: &str = "kms-state.redb";
+/// `Meta/store_format` this binary writes and reads (SEAM-22 §5: `store_format u16 = 1`).
+pub const STORE_FORMAT: u16 = 1;
+/// Hard cap on lease records per store (possibly live leases plus expired ones awaiting removal).
+///
+/// 2^18: one record is about 0.5 KiB sealed, so the family stays near 128 MiB on the state device and the
+/// worst-case removal sweep is bounded; it covers one working-key lease per (instance, namespace, purpose) for 64
+/// cards × 4 instances × 256 namespaces × 4 purposes. Renewals reuse their record. To be measured in M0.
+pub const MAX_LIVE_LEASES: u64 = 1 << 18;
+/// A lease record is removed this long after its liveness bound (SEAM-22 §3.10 "Records are removed 1 hour after
+/// that bound").
+pub const LEASE_RECORD_RETENTION_MS: u64 = 3_600_000;
+/// Most expired lease records one lease write removes before it checks the cap (bounds the write's latency;
+/// [`Store::sweep_leases`] removes every one).
+pub const PRUNE_PER_WRITE: usize = 256;
+/// Most admissions one feed ingestion may floor.
+pub const MAX_FLOORS_PER_INGEST: usize = 1024;
+
+const fn table(f: Family) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
+    TableDefinition::new(f.table_name())
+}
+
+/// The SEK generations this member holds (the locked arena in production; SEAM-22 INV-KMS-31).
+pub trait SekSource: Send + Sync {
+    /// The current generation and its key: every new value is sealed under it.
+    fn current(&self) -> (u32, &[u8; KEY_LEN]);
+    /// The key of a generation this member still holds.
+    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]>;
+}
+
+/// How [`Store::open`] opens a store.
+#[derive(Debug, Clone)]
+pub struct OpenOptions {
+    /// This member's authority (bound into every value's context).
+    pub authority_id: KeyAuthorityId,
+    /// This binary's SEAM-19 artifact name and `security_version`; written as `min_software` into a new store.
+    pub software: ReleaseFloor,
+    /// The highest entry stamp committed peer state records as persisted by this member (its match index), if
+    /// known: a store whose last applied stamp is lower is an older image.
+    pub persisted_floor: Option<AuthorityStamp>,
+    /// Lease cap, `1..=MAX_LIVE_LEASES`.
+    pub max_live_leases: u64,
+}
+
+impl OpenOptions {
+    /// Options with no peer floor and the full lease cap.
+    pub fn new(authority_id: KeyAuthorityId, software: ReleaseFloor) -> Self {
+        OpenOptions {
+            authority_id,
+            software,
+            persisted_floor: None,
+            max_live_leases: MAX_LIVE_LEASES,
+        }
+    }
+}
+
+/// Why the format guard refused a store (SEAM-22 INV-KMS-29).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatRefusal {
+    /// `store_format` newer than (or invalid for) this binary.
+    FormatUnknown {
+        /// The value found.
+        found: u16,
+    },
+    /// `store_format` older than this binary reads.
+    FormatOlder {
+        /// The value found.
+        found: u16,
+    },
+    /// A store with data but no readable `store_format`.
+    FormatMissing,
+    /// `Meta/store` missing or undecodable.
+    MetaInvalid,
+    /// `min_software` names another artifact than this binary.
+    ArtifactMismatch,
+    /// This binary is below `min_software`.
+    BinaryBelowFloor {
+        /// The stored floor.
+        floor: u32,
+        /// This binary.
+        ours: u32,
+    },
+    /// The store's last applied stamp is below what peers say this member persisted.
+    StoreBehindPeers,
+    /// A value of the family does not decode under its v1 record rules, or has an unknown value version.
+    RecordRefused {
+        /// The family.
+        family: u8,
+    },
+}
+
+impl FormatRefusal {
+    /// The SEAM-22 §6 code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            FormatRefusal::FormatUnknown { .. }
+            | FormatRefusal::FormatOlder { .. }
+            | FormatRefusal::FormatMissing
+            | FormatRefusal::MetaInvalid
+            | FormatRefusal::ArtifactMismatch
+            | FormatRefusal::RecordRefused { .. } => "KMS_STATE_FORMAT_UNKNOWN",
+            FormatRefusal::BinaryBelowFloor { .. } | FormatRefusal::StoreBehindPeers => {
+                "KMS_ROLLBACK_DETECTED"
+            }
+        }
+    }
+}
+
+/// Errors of the state store. They carry no key material and no record plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// Verdict: refuse and quarantine this member's store (SEAM-22 INV-KMS-29).
+    Quarantine(FormatRefusal),
+    /// Meta is not authenticated by an AuSK signature under a pinned key (`KMS_STATE_CORRUPT`; quarantine): the file
+    /// was written outside the store (a raised `applied` stamp, a lowered `min_software`), the signature is missing,
+    /// or its signer is not pinned.
+    MetaSignature(MetaSigFault),
+    /// The AuSK signer failed (no arena slot, a refused key, the library refused to sign).
+    Signer(SignerError),
+    /// A value does not authenticate under the SEK and its context (`KMS_STATE_CORRUPT`; quarantine).
+    Corrupt {
+        /// The family.
+        family: u8,
+    },
+    /// redb I/O or transaction failure (message only).
+    Io(String),
+    /// `kms-store-gcm-v1` could not seal (crypto library or random generator).
+    Crypto,
+    /// A value breaks a record rule at encode time.
+    Record(crate::state::codec::RecordError),
+    /// [`Store::open`] found no store in the directory, or an empty one (`KMS_STATE_CORRUPT`; quarantine): a member's
+    /// state is created only by [`Store::genesis`], so a deleted or emptied store never re-initialises with its
+    /// revocations, leases and floor gone.
+    Uninitialized,
+    /// A required record is missing.
+    NotFound(&'static str),
+    /// The record already exists with other content.
+    AlreadyExists(&'static str),
+    /// The write conflicts with stored state.
+    Conflict(&'static str),
+    /// The write breaks a store rule.
+    Invalid(&'static str),
+    /// A key-version transition the §3.7 state machine does not have (`KMS_STATE_CONFLICT`).
+    IllegalTransition {
+        /// Current state.
+        from: KeyVersionState,
+        /// Requested state.
+        to: KeyVersionState,
+    },
+    /// Not implemented in this slice (named).
+    Unsupported(&'static str),
+    /// The entry's stamp is below the last applied one.
+    StaleEntry,
+    /// The lease cap is reached: a new lease record is refused.
+    LeaseCapReached {
+        /// The cap.
+        cap: u64,
+    },
+}
+
+impl StoreError {
+    /// The SEAM-22 §6 code, where one applies.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            StoreError::Quarantine(r) => Some(r.code()),
+            StoreError::Corrupt { .. }
+            | StoreError::MetaSignature(_)
+            | StoreError::Uninitialized => Some("KMS_STATE_CORRUPT"),
+            StoreError::IllegalTransition { .. } => Some("KMS_STATE_CONFLICT"),
+            StoreError::StaleEntry => Some("KMS_ROLLBACK_DETECTED"),
+            _ => None,
+        }
+    }
+
+    /// The wire status a client sees when a grant fails on this error, where one applies.
+    pub fn key_status(&self) -> Option<KeyStatus> {
+        match self {
+            StoreError::LeaseCapReached { .. } => Some(KeyStatus::Overloaded),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "kms state store: {self:?}")
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+fn io<E: fmt::Display>(e: E) -> StoreError {
+    StoreError::Io(e.to_string())
+}
+
+/// The entry a write applies (SEAM-22 §3.12 `Entry`): its stamp, its K1 audit index and the leader's time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryContext {
+    /// The entry's authority stamp.
+    pub stamp: AuthorityStamp,
+    /// The entry's K1 audit index.
+    pub audit: AuditIndex,
+    /// The leader's qualified time in the entry; used only to expire, never to extend.
+    pub now: QualifiedNow,
+}
+
+/// What a [`StoreView`] adds to the entry: the K1 audit reserve tier (computed by the audit families' owner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewContext {
+    /// The applying entry.
+    pub entry: EntryContext,
+    /// K1 audit reserve tier (SEAM-18 §3.9).
+    pub audit_tier: AuditReserveTier,
+}
+
+/// A new lineage (SEAM-22 §3.7 `CreateLineage`): the store sets `current_active = None`, `next_version = 1` and
+/// `created` from the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageCreate {
+    /// The lineage.
+    pub key_id: KeyId,
+    /// Its domain.
+    pub domain: KeyDomain,
+    /// Its class.
+    pub class: KeyClass,
+    /// The KEK lineage of a working key.
+    pub parent: Option<KeyId>,
+    /// Custody provider.
+    pub provider: CustodyProviderId,
+    /// Rotation period (ms).
+    pub rotation: Option<u64>,
+}
+
+/// A new version (SEAM-22 §3.7 `GenerateKey`/`RotateKey`): created `Active` at the lineage's next version; the
+/// previous `Active` version becomes `DecryptOnly`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionCreate {
+    /// Material reference (never `Destroyed`).
+    pub material: KeyMaterialRef,
+    /// Wrap construction.
+    pub wrap_alg: u16,
+    /// The version it is wrapped under.
+    pub wrapped_under: Option<KeyRef>,
+    /// May be leased as a working key.
+    pub export_permitted: bool,
+}
+
+/// One member's state store.
+pub struct Store {
+    db: Database,
+    authority: KeyAuthorityId,
+    keys: Arc<dyn SekSource>,
+    signer: Arc<dyn AuthoritySigner>,
+    pinned: Vec<OwnedPinnedKey>,
+    max_live_leases: u64,
+    rng: SystemRandom,
+}
+
+/// A pinned AuSK public key the store keeps for the lifetime of the open store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedPinnedKey {
+    sig_alg: SigAlg,
+    signer_key_id: Id16,
+    public_key: Vec<u8>,
+}
+
+fn own_pinned(pinned: &[PinnedKey<'_>]) -> Vec<OwnedPinnedKey> {
+    pinned
+        .iter()
+        .map(|p| OwnedPinnedKey {
+            sig_alg: p.sig_alg,
+            signer_key_id: p.signer_key_id,
+            public_key: p.public_key.to_vec(),
+        })
+        .collect()
+}
+
+/// Whether `pinned` holds the ECDSA P-384 key `key_id` with exactly `public_key`.
+fn is_pinned(pinned: &[PinnedKey<'_>], key_id: Id16, public_key: &[u8]) -> bool {
+    pinned.iter().any(|p| {
+        p.sig_alg == SigAlg::EcdsaP384Sha384
+            && p.signer_key_id == key_id
+            && p.public_key == public_key
+    })
+}
+
+/// The argument checks [`Store::open`] and [`Store::genesis`] share, before any file is touched.
+fn check_open_args(
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+    signer: &dyn AuthoritySigner,
+) -> Result<(), StoreError> {
+    if opts.max_live_leases == 0 || opts.max_live_leases > MAX_LIVE_LEASES {
+        return Err(StoreError::Invalid("max_live_leases"));
+    }
+    // SEAM-22 INV-KMS-29: an empty pinned set authenticates no Meta, so nothing opens.
+    if pinned.is_empty() {
+        return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+    }
+    // A signer outside the pinned set would write Meta that the next open refuses.
+    if !is_pinned(pinned, signer.key_id(), signer.public_key()) {
+        return Err(StoreError::Invalid("signer"));
+    }
+    Ok(())
+}
+
+/// Reads a Meta value of the open table or transaction.
+type MetaGet<'g> = dyn Fn(&[u8]) -> Result<Option<Vec<u8>>, StoreError> + 'g;
+
+/// Reads `Meta` through `get` and authenticates it: the format (an unknown one is refused before anything else is
+/// read, since its Meta may have another layout), then the AuSK signature over format and record against `pinned`,
+/// then the record's decoding. Needs no SEK. `Ok(None)` when no `store_format` is stored.
+fn verified_meta(
+    get: &MetaGet<'_>,
+    pinned: &[PinnedKey<'_>],
+) -> Result<Option<StoreMetaRecord>, StoreError> {
+    let Some(format) = get(&meta_key(META_STORE_FORMAT))? else {
+        return Ok(None);
+    };
+    let found = <[u8; 2]>::try_from(format.as_slice())
+        .map(u16::from_be_bytes)
+        .map_err(|_| StoreError::Quarantine(FormatRefusal::FormatMissing))?;
+    if found != STORE_FORMAT {
+        let refusal = if found == 0 || found > STORE_FORMAT {
+            FormatRefusal::FormatUnknown { found }
+        } else {
+            FormatRefusal::FormatOlder { found }
+        };
+        return Err(StoreError::Quarantine(refusal));
+    }
+    let plain =
+        get(&meta_key(META_STORE))?.ok_or(StoreError::Quarantine(FormatRefusal::MetaInvalid))?;
+    let sig = get(&meta_key(META_STORE_SIG))?;
+    // SEAM-22 INV-KMS-29: the floor and stamp below are plaintext a file writer could raise or lower; they are read
+    // only once a pinned AuSK signature covers them, before unseal (no SEK is used here).
+    verify_meta(found, &plain, sig.as_deref(), pinned).map_err(StoreError::MetaSignature)?;
+    StoreMetaRecord::from_record_bytes(&plain)
+        .map(Some)
+        .map_err(|_| StoreError::Quarantine(FormatRefusal::MetaInvalid))
+}
+
+/// The format guard's checks on an authenticated Meta record (SEAM-22 INV-KMS-29).
+fn check_floor(meta: &StoreMetaRecord, opts: &OpenOptions) -> Result<(), StoreError> {
+    if meta.min_software.artifact_name != opts.software.artifact_name {
+        return Err(StoreError::Quarantine(FormatRefusal::ArtifactMismatch));
+    }
+    if opts.software.security_version < meta.min_software.security_version {
+        return Err(StoreError::Quarantine(FormatRefusal::BinaryBelowFloor {
+            floor: meta.min_software.security_version,
+            ours: opts.software.security_version,
+        }));
+    }
+    if let Some(floor) = opts.persisted_floor
+        && meta.applied.is_none_or(|a| a < floor)
+    {
+        return Err(StoreError::Quarantine(FormatRefusal::StoreBehindPeers));
+    }
+    Ok(())
+}
+
+/// The format guard over a read transaction: `Ok(None)` for an empty store (no format, no data).
+fn guard_meta(
+    rtx: &ReadTransaction,
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+) -> Result<Option<StoreMetaRecord>, StoreError> {
+    let get = |k: &[u8]| read_raw(rtx, Family::Meta, k);
+    match verified_meta(&get, pinned)? {
+        Some(meta) => {
+            check_floor(&meta, opts)?;
+            Ok(Some(meta))
+        }
+        None => {
+            for f in Family::ALL {
+                match rtx.open_table(table(f)) {
+                    Ok(t) if t.len().map_err(io)? > 0 => {
+                        return Err(StoreError::Quarantine(FormatRefusal::FormatMissing));
+                    }
+                    Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+                    Err(e) => return Err(io(e)),
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// The `StoreValueContext` of a value of `R` at `key` in `authority`'s store.
+fn value_context<R: Record>(authority: &KeyAuthorityId, key: &[u8]) -> StoreValueContext {
+    let mut storage_key_sha256 = [0u8; 32];
+    storage_key_sha256.copy_from_slice(digest::digest(&digest::SHA256, key).as_ref());
+    StoreValueContext {
+        authority_id: Id16(*authority.as_bytes()),
+        family: R::FAMILY.code(),
+        storage_key_sha256,
+        record_struct_code: R::STRUCT_CODE,
+        record_schema_version: R::SCHEMA_VERSION,
+    }
+}
+
+/// Opens and decodes one stored value of `R` at `key`.
+fn open_value_with<R: Record>(
+    authority: &KeyAuthorityId,
+    keys: &dyn SekSource,
+    key: &[u8],
+    value: &[u8],
+) -> Result<R, StoreError> {
+    let family = R::FAMILY.code();
+    let plain = if R::FAMILY.sealed() {
+        store_open(
+            |g| keys.by_generation(g),
+            &value_context::<R>(authority, key),
+            value,
+        )
+        .map_err(|e| match e {
+            StoreGcmError::UnknownVersion(_) => {
+                StoreError::Quarantine(FormatRefusal::RecordRefused { family })
+            }
+            _ => StoreError::Corrupt { family },
+        })?
+    } else {
+        Zeroizing::new(value.to_vec())
+    };
+    R::from_record_bytes(&plain)
+        .map_err(|_| StoreError::Quarantine(FormatRefusal::RecordRefused { family }))
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("authority", &self.authority)
+            .field("max_live_leases", &self.max_live_leases)
+            .finish_non_exhaustive()
+    }
+}
+
+fn read_raw(rtx: &ReadTransaction, f: Family, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    let t = match rtx.open_table(table(f)) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(io(e)),
+    };
+    Ok(t.get(key).map_err(io)?.map(|v| v.value().to_vec()))
+}
+
+/// The time after which a lease is certainly not live: `issued_at.upper + ttl` (SEAM-22 §3.10); `None` on
+/// overflow, read as "never".
+fn lease_bound(l: &LeaseRecord) -> Option<UnixMillis> {
+    l.issued_at.upper().checked_add_ms(u64::from(l.ttl_ms))
+}
+
+/// When the record of a lease is removed: its bound plus [`LEASE_RECORD_RETENTION_MS`].
+fn lease_remove_at(l: &LeaseRecord) -> UnixMillis {
+    lease_bound(l)
+        .and_then(|b| b.checked_add_ms(LEASE_RECORD_RETENTION_MS))
+        .unwrap_or(UnixMillis::from_millis(i64::MAX))
+}
+
+impl Store {
+    /// Opens the existing store in `dir`, then runs the format guard. The Meta signature is verified against `pinned`
+    /// first, without the SEK (`keys` is used only by later reads and writes); every write is signed by `signer`.
+    /// It never creates a store: that is [`Store::genesis`] alone.
+    ///
+    /// # Errors
+    /// [`StoreError::Uninitialized`] when `dir` holds no store or an empty one; [`StoreError::MetaSignature`] when
+    /// `pinned` is empty or Meta's AuSK signature is missing, malformed, from an unpinned key or invalid;
+    /// [`StoreError::Quarantine`] when the guard refuses; `Invalid("signer")` when `signer` is not a pinned ECDSA
+    /// P-384 key; `Io` when redb fails; `Invalid` for a lease cap outside `1..=MAX_LIVE_LEASES`.
+    pub fn open(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: Arc<dyn SekSource>,
+        signer: Arc<dyn AuthoritySigner>,
+    ) -> Result<Store, StoreError> {
+        check_open_args(opts, pinned, signer.as_ref())?;
+        let path = dir.join(STORE_FILE);
+        // SEAM-22 INV-KMS-06: a deleted store is refused, never re-created; a new store would hold no revocation.
+        if !path.exists() {
+            return Err(StoreError::Uninitialized);
+        }
+        let db = Database::open(path).map_err(io)?;
+        let store = Store::with_db(db, opts, pinned, keys, signer);
+        let rtx = store.db.begin_read().map_err(io)?;
+        // SEAM-22 INV-KMS-06: an emptied store is refused like a deleted one; it would hold no revocation either.
+        if guard_meta(&rtx, opts, &store.pinned_keys())?.is_none() {
+            return Err(StoreError::Uninitialized);
+        }
+        drop(rtx);
+        Ok(store)
+    }
+
+    /// Creates a new store in `dir` (which must exist and hold no store file) and opens it: the explicit genesis of a
+    /// member's state. Meta is signed by `signer`.
+    ///
+    /// # Errors
+    /// `AlreadyExists("store")` when `dir` already holds a store file, empty or not (leftover state is never
+    /// re-initialised); otherwise as [`Store::open`].
+    pub fn genesis(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: Arc<dyn SekSource>,
+        signer: Arc<dyn AuthoritySigner>,
+    ) -> Result<Store, StoreError> {
+        check_open_args(opts, pinned, signer.as_ref())?;
+        // `create_new` refuses an existing file atomically, so a store appearing beside this call is never reused.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join(STORE_FILE))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => StoreError::AlreadyExists("store"),
+                _ => io(e),
+            })?;
+        let db = Database::builder().create_file(file).map_err(io)?;
+        let store = Store::with_db(db, opts, pinned, keys, signer);
+        store.initialize(opts)?;
+        let rtx = store.db.begin_read().map_err(io)?;
+        guard_meta(&rtx, opts, &store.pinned_keys())?.ok_or(StoreError::Uninitialized)?;
+        drop(rtx);
+        Ok(store)
+    }
+
+    fn with_db(
+        db: Database,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: Arc<dyn SekSource>,
+        signer: Arc<dyn AuthoritySigner>,
+    ) -> Store {
+        Store {
+            db,
+            authority: opts.authority_id,
+            keys,
+            signer,
+            pinned: own_pinned(pinned),
+            max_live_leases: opts.max_live_leases,
+            rng: SystemRandom::new(),
+        }
+    }
+
+    /// The pre-unseal format guard of an existing store (SEAM-22 INV-KMS-29): verifies Meta's AuSK signature against
+    /// `pinned`, then the format, `min_software` and peer floor, with no SEK and no signer. Returns the authenticated
+    /// Meta record.
+    ///
+    /// # Errors
+    /// As [`Store::open`]; `NotFound("store")` when `dir` holds no store or an empty one.
+    pub fn verify_sealed(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+    ) -> Result<StoreMetaRecord, StoreError> {
+        if pinned.is_empty() {
+            return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+        }
+        let path = dir.join(STORE_FILE);
+        if !path.exists() {
+            return Err(StoreError::NotFound("store"));
+        }
+        let db = Database::open(path).map_err(io)?;
+        let rtx = db.begin_read().map_err(io)?;
+        guard_meta(&rtx, opts, pinned)?.ok_or(StoreError::NotFound("store"))
+    }
+
+    /// Opens the sealed AuSK of a pinned ECDSA P-384 key from the store in `dir` into a slot of `arena`, after the
+    /// pre-unseal guard ([`Store::verify_sealed`]); the caller then injects it into [`Store::open`]. The first pinned
+    /// key with a stored record is used.
+    ///
+    /// # Errors
+    /// As [`Store::verify_sealed`]; `NotFound("ausk")` when no pinned key has a record; `Corrupt { family: 0x01 }` when
+    /// the record does not open under the SEK or holds another key than the pinned one; [`StoreError::Signer`] when
+    /// the arena has no slot.
+    pub fn unseal_ausk(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: &dyn SekSource,
+        arena: &SecretArena,
+    ) -> Result<AuskSigner, StoreError> {
+        if pinned.is_empty() {
+            return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+        }
+        let path = dir.join(STORE_FILE);
+        if !path.exists() {
+            return Err(StoreError::NotFound("store"));
+        }
+        let db = Database::open(path).map_err(io)?;
+        let rtx = db.begin_read().map_err(io)?;
+        guard_meta(&rtx, opts, pinned)?.ok_or(StoreError::NotFound("store"))?;
+        let corrupt = StoreError::Corrupt {
+            family: Family::Authority.code(),
+        };
+        for p in pinned
+            .iter()
+            .filter(|p| p.sig_alg == SigAlg::EcdsaP384Sha384)
+        {
+            let key = ausk_key(&p.signer_key_id);
+            let Some(v) = read_raw(&rtx, Family::Authority, &key)? else {
+                continue;
+            };
+            let rec: AuskRecord = open_value_with(&opts.authority_id, keys, &key, &v)?;
+            if rec.key_id != p.signer_key_id
+                || rec.sig_alg != SigAlg::EcdsaP384Sha384
+                || rec.public_key != p.public_key
+            {
+                return Err(corrupt);
+            }
+            let sek = keys
+                .by_generation(rec.sek_generation)
+                .ok_or(corrupt.clone())?;
+            let ctx = ausk_seal_context(Id16(*opts.authority_id.as_bytes()), rec.key_id);
+            let signer = AuskSigner::unseal(arena, rec.key_id, sek, &ctx, &rec.wrapped)
+                .map_err(|e| e.map_or(corrupt.clone(), StoreError::Signer))?;
+            // The unwrapped key must be the pinned one, or its signatures would not verify.
+            if signer.public_key() != p.public_key {
+                return Err(corrupt);
+            }
+            return Ok(signer);
+        }
+        Err(StoreError::NotFound("ausk"))
+    }
+
+    /// The authority this store belongs to.
+    pub fn authority(&self) -> KeyAuthorityId {
+        self.authority
+    }
+
+    /// The pinned keys as the verifier takes them.
+    fn pinned_keys(&self) -> Vec<PinnedKey<'_>> {
+        self.pinned
+            .iter()
+            .map(|p| PinnedKey {
+                sig_alg: p.sig_alg,
+                signer_key_id: p.signer_key_id,
+                public_key: &p.public_key,
+            })
+            .collect()
+    }
+
+    /// Writes `Meta/store` and its AuSK signature into the open Meta table (one transaction, so they never diverge).
+    fn put_meta(
+        &self,
+        meta: &mut Table<'_, &'static [u8], &'static [u8]>,
+        rec: &StoreMetaRecord,
+    ) -> Result<(), StoreError> {
+        let plain = rec.to_record_bytes().map_err(StoreError::Record)?;
+        // SEAM-22 INV-KMS-29: every Meta write is signed by the AuSK in its own transaction, so the next open can
+        // authenticate the floor and stamp before unseal.
+        let sig =
+            sign_meta(self.signer.as_ref(), STORE_FORMAT, &plain).map_err(StoreError::Signer)?;
+        meta.insert(meta_key(META_STORE).as_slice(), plain.as_slice())
+            .map_err(io)?;
+        meta.insert(meta_key(META_STORE_SIG).as_slice(), sig.as_slice())
+            .map_err(io)?;
+        Ok(())
+    }
+
+    /// Reads `Meta/store` from the open Meta table, authenticated by its AuSK signature under a pinned key.
+    fn authenticated_meta(
+        &self,
+        meta: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    ) -> Result<StoreMetaRecord, StoreError> {
+        let get = |k: &[u8]| -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(meta.get(k).map_err(io)?.map(|v| v.value().to_vec()))
+        };
+        verified_meta(&get, &self.pinned_keys())?
+            .ok_or(StoreError::Quarantine(FormatRefusal::FormatMissing))
+    }
+
+    /// A new store: every family table, `store_format` and `Meta/store`.
+    fn initialize(&self, opts: &OpenOptions) -> Result<(), StoreError> {
+        let mut txn = self.db.begin_write().map_err(io)?;
+        txn.set_durability(Durability::Immediate).map_err(io)?;
+        for f in Family::ALL {
+            txn.open_table(table(f)).map_err(io)?;
+        }
+        {
+            let mut meta = txn.open_table(table(Family::Meta)).map_err(io)?;
+            let format = STORE_FORMAT.to_be_bytes();
+            meta.insert(meta_key(META_STORE_FORMAT).as_slice(), format.as_slice())
+                .map_err(io)?;
+            let rec = StoreMetaRecord {
+                min_software: opts.software.clone(),
+                applied: None,
+            };
+            self.put_meta(&mut meta, &rec)?;
+        }
+        txn.commit().map_err(io)
+    }
+
+    // ---- value sealing ------------------------------------------------------------------------------------------
+
+    fn context<R: Record>(&self, key: &[u8]) -> StoreValueContext {
+        value_context::<R>(&self.authority, key)
+    }
+
+    // State values are sealed under the SEK (SEAM-22 §3.12), so the store file holds no plaintext record.
+    fn seal<R: Record>(&self, key: &[u8], rec: &R) -> Result<Vec<u8>, StoreError> {
+        let plain = Zeroizing::new(rec.to_record_bytes().map_err(StoreError::Record)?);
+        if !R::FAMILY.sealed() {
+            return Ok(plain.to_vec());
+        }
+        let (generation, sek) = self.keys.current();
+        store_seal(sek, generation, &self.context::<R>(key), &plain, &self.rng)
+            .map_err(|_| StoreError::Crypto)
+    }
+
+    fn open_value<R: Record>(&self, key: &[u8], value: &[u8]) -> Result<R, StoreError> {
+        open_value_with::<R>(&self.authority, self.keys.as_ref(), key, value)
+    }
+
+    fn get_in<R: Record>(
+        &self,
+        t: &impl ReadableTable<&'static [u8], &'static [u8]>,
+        key: &[u8],
+    ) -> Result<Option<R>, StoreError> {
+        match t.get(key).map_err(io)? {
+            None => Ok(None),
+            Some(v) => self.open_value::<R>(key, v.value()).map(Some),
+        }
+    }
+
+    fn put_in<R: Record>(
+        &self,
+        t: &mut Table<'_, &'static [u8], &'static [u8]>,
+        key: &[u8],
+        rec: &R,
+    ) -> Result<(), StoreError> {
+        let v = self.seal(key, rec)?;
+        t.insert(key, v.as_slice()).map_err(io)?;
+        Ok(())
+    }
+
+    fn open_table<'t>(
+        txn: &'t WriteTransaction,
+        f: Family,
+    ) -> Result<Table<'t, &'static [u8], &'static [u8]>, StoreError> {
+        txn.open_table(table(f)).map_err(io)
+    }
+
+    /// One write: one redb transaction with `Durability::Immediate`, committed before returning. It first advances
+    /// the last applied stamp, refusing an entry below it.
+    fn write<T>(
+        &self,
+        e: &EntryContext,
+        f: impl FnOnce(&WriteTransaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut txn = self.db.begin_write().map_err(io)?;
+        txn.set_durability(Durability::Immediate).map_err(io)?;
+        {
+            let mut meta = Self::open_table(&txn, Family::Meta)?;
+            let mut rec = self.authenticated_meta(&meta)?;
+            // SEAM-22 INV-KMS-06: entries apply in log order; an older entry never rewrites newer state.
+            if rec.applied.is_some_and(|a| e.stamp < a) {
+                return Err(StoreError::StaleEntry);
+            }
+            rec.applied = Some(e.stamp);
+            self.put_meta(&mut meta, &rec)?;
+        }
+        let out = f(&txn)?;
+        txn.commit().map_err(io)?;
+        Ok(out)
+    }
+
+    fn require_domain(
+        &self,
+        txn: &WriteTransaction,
+        scope: &NamespaceScope,
+        security_domain: Option<nv_stx_types::id::SecurityDomainId>,
+    ) -> Result<NamespaceKeyDomainRecord, StoreError> {
+        let t = Self::open_table(txn, Family::Domain)?;
+        let d: NamespaceKeyDomainRecord = self
+            .get_in(&t, &domain_key(scope))?
+            .ok_or(StoreError::NotFound("domain"))?;
+        if let Some(sd) = security_domain
+            && !d.security_domains.contains(&sd)
+        {
+            return Err(StoreError::Invalid("security_domain"));
+        }
+        Ok(d)
+    }
+
+    fn next_revocation_seq(t: &Table<'_, &'static [u8], &'static [u8]>) -> Result<u64, StoreError> {
+        let last = match t.last().map_err(io)? {
+            None => 0,
+            Some((k, _)) => seq_from_key(k.value())?,
+        };
+        last.checked_add(1)
+            .ok_or(StoreError::Invalid("revocation_seq"))
+    }
+
+    // ---- write API (each call: one transaction, Durability::Immediate) -------------------------------------------
+
+    /// Writes the authority record at genesis and raises `Meta/store.min_software` to its `min_software`.
+    ///
+    /// # Errors
+    /// `Invalid` for another authority or a lower or foreign `min_software`; `AlreadyExists` if one is stored.
+    pub fn init_authority(
+        &self,
+        e: &EntryContext,
+        rec: &AuthorityRecord,
+    ) -> Result<(), StoreError> {
+        if rec.authority_id != self.authority {
+            return Err(StoreError::Invalid("authority_id"));
+        }
+        self.write(e, |txn| {
+            {
+                let mut t = Self::open_table(txn, Family::Authority)?;
+                if t.get(authority_key().as_slice()).map_err(io)?.is_some() {
+                    return Err(StoreError::AlreadyExists("authority"));
+                }
+                self.put_in(&mut t, &authority_key(), rec)?;
+            }
+            let mut meta = Self::open_table(txn, Family::Meta)?;
+            let mut m = self.authenticated_meta(&meta)?;
+            // SEAM-22 INV-KMS-29: the floor only rises, and only for this artifact.
+            if rec.min_software.artifact_name != m.min_software.artifact_name
+                || rec.min_software.security_version < m.min_software.security_version
+            {
+                return Err(StoreError::Invalid("min_software"));
+            }
+            m.min_software = rec.min_software.clone();
+            self.put_meta(&mut meta, &m)
+        })
+    }
+
+    /// Stores the AuSK's private key as the SEK-sealed [`AuskRecord`] at `01 ‖ "ausk" ‖ key_id` (genesis or a new
+    /// AuSK): `kms-kwp-ctx-v1` under the current SEK and [`ausk_seal_context`], inside a `kms-store-gcm-v1` value.
+    /// Idempotent: a record of the same key is `Ok(false)`.
+    ///
+    /// # Errors
+    /// `Invalid("ausk")` when the key is not pinned; `AlreadyExists("ausk")` for another key under that `key_id`;
+    /// `Crypto` when the wrap fails.
+    pub fn put_ausk(&self, e: &EntryContext, ausk: &AuskSigner) -> Result<bool, StoreError> {
+        let key_id = ausk.key_id();
+        if !is_pinned(&self.pinned_keys(), key_id, ausk.public_key()) {
+            return Err(StoreError::Invalid("ausk"));
+        }
+        self.write(e, |txn| {
+            let mut t = Self::open_table(txn, Family::Authority)?;
+            let key = ausk_key(&key_id);
+            if let Some(old) = self.get_in::<AuskRecord>(&t, &key)? {
+                return if old.public_key == ausk.public_key() {
+                    Ok(false)
+                } else {
+                    Err(StoreError::AlreadyExists("ausk"))
+                };
+            }
+            let (generation, sek) = self.keys.current();
+            let ctx = ausk_seal_context(Id16(*self.authority.as_bytes()), key_id);
+            // SEAM-22 INV-KMS-03: the AuSK private key is stored only sealed under the SEK, never in plaintext.
+            let wrapped = ausk.seal(sek, &ctx).map_err(|_| StoreError::Crypto)?;
+            let rec = AuskRecord {
+                key_id,
+                sig_alg: SigAlg::EcdsaP384Sha384,
+                sek_generation: generation,
+                public_key: ausk.public_key().to_vec(),
+                wrapped,
+            };
+            self.put_in(&mut t, &key, &rec)?;
+            Ok(true)
+        })
+    }
+
+    /// `EnsureKeyDomain`: creates the namespace's key domain (`Active`, or `Restoring`/`Staging`). Idempotent: an
+    /// equal record is `Ok(false)`.
+    ///
+    /// # Errors
+    /// `NotFound("authority")`; `Invalid` for a foreign key reference or a creation state; `AlreadyExists` for a
+    /// different stored record.
+    pub fn ensure_domain(
+        &self,
+        e: &EntryContext,
+        rec: &NamespaceKeyDomainRecord,
+    ) -> Result<bool, StoreError> {
+        if *rec.nrk.authority() != self.authority || *rec.nrsk.authority() != self.authority {
+            return Err(StoreError::Invalid("authority"));
+        }
+        let creatable = match (rec.state, rec.restore) {
+            (crate::policy::DomainState::Active, None) => true,
+            (crate::policy::DomainState::Restoring, Some((_, phase))) => {
+                phase == crate::policy::RestorePhase::Staging
+            }
+            _ => false,
+        };
+        if !creatable {
+            return Err(StoreError::Invalid("state"));
+        }
+        self.write(e, |txn| {
+            let a = Self::open_table(txn, Family::Authority)?;
+            if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
+                return Err(StoreError::NotFound("authority"));
+            }
+            let mut t = Self::open_table(txn, Family::Domain)?;
+            let key = domain_key(&rec.scope);
+            match self.get_in::<NamespaceKeyDomainRecord>(&t, &key)? {
+                Some(existing) if existing == *rec => Ok(false),
+                Some(_) => Err(StoreError::AlreadyExists("domain")),
+                None => {
+                    self.put_in(&mut t, &key, rec)?;
+                    Ok(true)
+                }
+            }
+        })
+    }
+
+    /// `PutPolicy`: stores the key policy of its domain; `policy_generation` strictly increases.
+    ///
+    /// # Errors
+    /// `NotFound("domain")`; `Invalid` for a security domain outside the namespace or a generation not above the
+    /// stored one.
+    pub fn put_policy(&self, e: &EntryContext, rec: &KeyPolicyRecord) -> Result<(), StoreError> {
+        self.write(e, |txn| {
+            self.require_domain(txn, rec.domain.scope(), rec.domain.security_domain())?;
+            let mut t = Self::open_table(txn, Family::Policy)?;
+            let key = policy_key(&rec.domain);
+            // Policy generations strictly increase (SEAM-22 §3.9); replay and rollback are rejected.
+            if let Some(old) = self.get_in::<KeyPolicyRecord>(&t, &key)?
+                && old.policy_generation >= rec.policy_generation
+            {
+                return Err(StoreError::Invalid("policy_generation"));
+            }
+            self.put_in(&mut t, &key, rec)
+        })
+    }
+
+    /// Stores a BEP projection of the namespace. A BEP never changes (SEAM-02 INV-DM-13): an equal record is a
+    /// no-op, a different one a conflict.
+    ///
+    /// # Errors
+    /// `NotFound("domain")`; `Invalid` for a security domain outside the namespace; `Conflict`.
+    pub fn put_bep(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        bep: &BucketEncryptionProfileId,
+        rec: &BepRecord,
+    ) -> Result<(), StoreError> {
+        self.write(e, |txn| {
+            self.require_domain(txn, scope, Some(rec.security_domain))?;
+            let mut t = Self::open_table(txn, Family::BucketProfile)?;
+            let key = bep_key(scope, bep);
+            match self.get_in::<BepRecord>(&t, &key)? {
+                Some(old) if old == *rec => Ok(()),
+                Some(_) => Err(StoreError::Conflict("bep")),
+                None => self.put_in(&mut t, &key, rec),
+            }
+        })
+    }
+
+    /// Records (or replaces) an instance's assignment to the namespace, from the agent descriptor.
+    ///
+    /// # Errors
+    /// `NotFound("domain")`.
+    pub fn put_assignment(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        node: &NodeId,
+        instance: &InstanceId,
+        rec: &AssignmentRecord,
+    ) -> Result<(), StoreError> {
+        self.write(e, |txn| {
+            self.require_domain(txn, scope, None)?;
+            let mut t = Self::open_table(txn, Family::Assignment)?;
+            self.put_in(&mut t, &assignment_key(scope, node, instance), rec)
+        })
+    }
+
+    /// Removes an instance's assignment (no-op when absent).
+    ///
+    /// # Errors
+    /// `Io`.
+    pub fn remove_assignment(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        node: &NodeId,
+        instance: &InstanceId,
+    ) -> Result<(), StoreError> {
+        self.write(e, |txn| {
+            let mut t = Self::open_table(txn, Family::Assignment)?;
+            t.remove(assignment_key(scope, node, instance).as_slice())
+                .map_err(io)?;
+            Ok(())
+        })
+    }
+
+    /// `IngestAdmissionRevocations`: advances the verifier-feed watermark and floors the given admissions, each with
+    /// a `RevocationRecord` (SEAM-22 §3.11). Returns the revocation sequence after the entry.
+    ///
+    /// # Errors
+    /// `Invalid` for a feed generation below the stored one or more than [`MAX_FLOORS_PER_INGEST`] floors.
+    pub fn ingest_admission_feed(
+        &self,
+        e: &EntryContext,
+        feed: &AdmissionFeedRecord,
+        floors: &[(AdmissionId, RevocationReason)],
+    ) -> Result<RevocationSeq, StoreError> {
+        if floors.len() > MAX_FLOORS_PER_INGEST {
+            return Err(StoreError::Invalid("floors"));
+        }
+        self.write(e, |txn| {
+            let mut f31 = Self::open_table(txn, Family::AdmissionFloor)?;
+            let mut f30 = Self::open_table(txn, Family::Revocation)?;
+            let feed_key = admission_feed_key();
+            if let Some(old) = self.get_in::<AdmissionFeedRecord>(&f31, &feed_key)?
+                && old.feed_generation > feed.feed_generation
+            {
+                return Err(StoreError::Invalid("feed_generation"));
+            }
+            let mut seq = Self::next_revocation_seq(&f30)?.saturating_sub(1);
+            for (admission, reason) in floors {
+                let key = admission_floor_key(admission);
+                if f31.get(key.as_slice()).map_err(io)?.is_some() {
+                    continue;
+                }
+                let floor = AdmissionFloorRecord {
+                    reason: *reason,
+                    feed_generation: feed.feed_generation,
+                };
+                self.put_in(&mut f31, &key, &floor)?;
+                // SEAM-22 INV-KMS-06: a floored admission is a revocation; every later grant sees it.
+                seq = seq
+                    .checked_add(1)
+                    .ok_or(StoreError::Invalid("revocation_seq"))?;
+                let rev = RevocationRecord {
+                    revocation_seq: seq,
+                    reason: *reason,
+                    scope: None,
+                    lease_ids: BTreeSet::new(),
+                    key: None,
+                    purpose: None,
+                    admission_id: Some(*admission),
+                    recipient: None,
+                };
+                self.put_in(&mut f30, &revocation_key(seq), &rev)?;
+            }
+            self.put_in(&mut f31, &feed_key, feed)?;
+            Ok(RevocationSeq(seq))
+        })
+    }
+
+    /// `CreateLineage`: one lineage per key domain in this slice, so the domain's current version is unambiguous.
+    ///
+    /// # Errors
+    /// `NotFound("domain")` or `NotFound("parent")`; `Invalid`; `AlreadyExists("lineage")`; `Conflict` when the
+    /// domain already has a lineage.
+    pub fn create_lineage(&self, e: &EntryContext, c: &LineageCreate) -> Result<(), StoreError> {
+        let rec = KeyLineageRecord {
+            key_id: c.key_id,
+            domain: c.domain,
+            class: c.class,
+            parent: c.parent,
+            provider: c.provider,
+            current_active: None,
+            next_version: KeyVersion::new(1).map_err(|_| StoreError::Invalid("next_version"))?,
+            rotation: c.rotation,
+            created: e.audit,
+        };
+        let scope = *c.domain.scope();
+        self.write(e, |txn| {
+            self.require_domain(txn, &scope, c.domain.security_domain())?;
+            let mut t = Self::open_table(txn, Family::Lineage)?;
+            let key = lineage_key(&scope, &c.key_id);
+            if t.get(key.as_slice()).map_err(io)?.is_some() {
+                return Err(StoreError::AlreadyExists("lineage"));
+            }
+            let prefix = lineage_prefix(&scope);
+            let mut parent_ok = c.parent.is_none();
+            for item in t.range(prefix.as_slice()..).map_err(io)? {
+                let (k, v) = item.map_err(io)?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                let other: KeyLineageRecord = self.open_value(k.value(), v.value())?;
+                if other.domain == c.domain {
+                    return Err(StoreError::Conflict("one lineage per key domain"));
+                }
+                if Some(other.key_id) == c.parent && other.class == KeyClass::Kek {
+                    parent_ok = true;
+                }
+            }
+            if !parent_ok {
+                return Err(StoreError::NotFound("parent"));
+            }
+            self.put_in(&mut t, &key, &rec)
+        })
+    }
+
+    /// `AddVersion` (generate or rotate): the lineage's next version, `Active`; the previous `Active` version
+    /// becomes `DecryptOnly` in the same transaction. Returns the new version's reference.
+    ///
+    /// # Errors
+    /// `NotFound("lineage")`; `Invalid` for destroyed material or an exhausted version counter.
+    pub fn add_version(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        c: &VersionCreate,
+    ) -> Result<KeyRef, StoreError> {
+        if matches!(c.material, KeyMaterialRef::Destroyed { .. }) {
+            return Err(StoreError::Invalid("material"));
+        }
+        self.write(e, |txn| {
+            let mut lt = Self::open_table(txn, Family::Lineage)?;
+            let mut vt = Self::open_table(txn, Family::Version)?;
+            let lkey = lineage_key(scope, key_id);
+            let mut lineage: KeyLineageRecord = self
+                .get_in(&lt, &lkey)?
+                .ok_or(StoreError::NotFound("lineage"))?;
+            let v = lineage.next_version;
+            let next = v
+                .get()
+                .checked_add(1)
+                .and_then(|n| KeyVersion::new(n).ok())
+                .ok_or(StoreError::Invalid("next_version"))?;
+            if let Some(prev) = lineage.current_active {
+                let pkey = version_key(scope, key_id, prev.get());
+                let mut p: KeyVersionRecord = self
+                    .get_in(&vt, &pkey)?
+                    .ok_or(StoreError::NotFound("current version"))?;
+                if p.state != KeyVersionState::Active {
+                    return Err(StoreError::Conflict("current version not Active"));
+                }
+                // SEAM-22 INV-KMS-20: rotation keeps the old version readable (DecryptOnly).
+                p.state = KeyVersionState::DecryptOnly;
+                p.state_generation = p
+                    .state_generation
+                    .checked_add(1)
+                    .ok_or(StoreError::Invalid("state_generation"))?;
+                p.state_stamp = e.stamp;
+                self.put_in(&mut vt, &pkey, &p)?;
+            }
+            let key = KeyRef::new(self.authority, lineage.domain, *key_id, v);
+            let rec = KeyVersionRecord {
+                key,
+                state: KeyVersionState::Active,
+                state_generation: 1,
+                material: c.material.clone(),
+                wrap_alg: c.wrap_alg,
+                wrapped_under: c.wrapped_under,
+                created_stamp: e.stamp,
+                state_stamp: e.stamp,
+                export_permitted: c.export_permitted,
+                backup_coverage: None,
+            };
+            self.put_in(&mut vt, &version_key(scope, key_id, v.get()), &rec)?;
+            lineage.current_active = Some(v);
+            lineage.next_version = next;
+            self.put_in(&mut lt, &lkey, &lineage)?;
+            Ok(key)
+        })
+    }
+
+    /// `TransitionVersion` (SEAM-22 §3.7). Revoke (`Active`/`DecryptOnly` → `Revoked`, with a reason) commits a
+    /// `RevocationRecord` at `RevocationSeq + 1` in the same transaction and returns the new sequence; retire and
+    /// recover (`DecryptOnly` ↔ `Retired`) return `None`. Reinstatement (dual approval) and the destruction states
+    /// (guards) are refused as `Unsupported` in this slice; `Active` → `DecryptOnly` happens only by rotation.
+    ///
+    /// # Errors
+    /// `NotFound("version")`; `IllegalTransition`; `Unsupported`; `Invalid("reason")` for a revoke without one.
+    pub fn transition_version(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        to: KeyVersionState,
+        reason: Option<RevocationReason>,
+    ) -> Result<Option<RevocationSeq>, StoreError> {
+        use KeyVersionState::{Active, DecryptOnly, DestroyPending, Destroyed, Retired, Revoked};
+        self.write(e, |txn| {
+            let mut vt = Self::open_table(txn, Family::Version)?;
+            let vkey = version_key(scope, key_id, version.get());
+            let mut rec: KeyVersionRecord = self
+                .get_in(&vt, &vkey)?
+                .ok_or(StoreError::NotFound("version"))?;
+            let from = rec.state;
+            let revoke = match (from, to) {
+                (Active | DecryptOnly, Revoked) => true,
+                (DecryptOnly, Retired) | (Retired, DecryptOnly) => false,
+                (Revoked, DecryptOnly) => {
+                    return Err(StoreError::Unsupported(
+                        "reinstate (dual approval, new RevocationSeq): WP-D3-14 task 5",
+                    ));
+                }
+                (Retired | Revoked, DestroyPending)
+                | (DestroyPending, Retired)
+                | (DestroyPending, Destroyed) => {
+                    return Err(StoreError::Unsupported(
+                        "destruction guards: WP-D3-14 task 6",
+                    ));
+                }
+                _ => return Err(StoreError::IllegalTransition { from, to }),
+            };
+            rec.state = to;
+            rec.state_generation = rec
+                .state_generation
+                .checked_add(1)
+                .ok_or(StoreError::Invalid("state_generation"))?;
+            rec.state_stamp = e.stamp;
+            self.put_in(&mut vt, &vkey, &rec)?;
+            if from == Active {
+                let mut lt = Self::open_table(txn, Family::Lineage)?;
+                let lkey = lineage_key(scope, key_id);
+                let mut lineage: KeyLineageRecord = self
+                    .get_in(&lt, &lkey)?
+                    .ok_or(StoreError::NotFound("lineage"))?;
+                if lineage.current_active == Some(version) {
+                    lineage.current_active = None;
+                    self.put_in(&mut lt, &lkey, &lineage)?;
+                }
+            }
+            if !revoke {
+                return Ok(None);
+            }
+            let reason = reason.ok_or(StoreError::Invalid("reason"))?;
+            let mut rt = Self::open_table(txn, Family::Revocation)?;
+            let seq = Self::next_revocation_seq(&rt)?;
+            let rev = RevocationRecord {
+                revocation_seq: seq,
+                reason,
+                scope: Some(*scope),
+                lease_ids: BTreeSet::new(),
+                key: Some(rec.key),
+                purpose: None,
+                admission_id: None,
+                recipient: None,
+            };
+            // The version change and its RevocationSeq + 1 commit in one transaction (SEAM-22 §3.7, §3.11).
+            self.put_in(&mut rt, &revocation_key(seq), &rev)?;
+            Ok(Some(RevocationSeq(seq)))
+        })
+    }
+
+    /// Records a granted (or renewed) lease, keyed by `(scope, lease_id)`. First removes up to
+    /// [`PRUNE_PER_WRITE`] lease records past their removal time (by the entry's time); a lease ID not stored yet is
+    /// refused at the cap.
+    ///
+    /// # Errors
+    /// `Invalid` for another authority's key; [`StoreError::LeaseCapReached`] at the cap.
+    pub fn record_lease(&self, e: &EntryContext, rec: &LeaseRecord) -> Result<(), StoreError> {
+        if *rec.key.authority() != self.authority {
+            return Err(StoreError::Invalid("lease.key.authority"));
+        }
+        let scope = *rec.key.domain().scope();
+        self.write(e, |txn| {
+            let mut leases = Self::open_table(txn, Family::Lease)?;
+            let mut index = Self::open_table(txn, Family::LeaseExpiry)?;
+            self.prune(&mut leases, &mut index, &e.now, PRUNE_PER_WRITE)?;
+            let key = lease_key(&scope, &rec.lease_id);
+            match self.get_in::<LeaseRecord>(&leases, &key)? {
+                Some(prior) => {
+                    let old = lease_expiry_key(lease_remove_at(&prior), &scope, &rec.lease_id);
+                    index.remove(old.as_slice()).map_err(io)?;
+                }
+                None => {
+                    // The lease family never grows past the cap; the refusal is typed, never silent.
+                    if leases.len().map_err(io)? >= self.max_live_leases {
+                        return Err(StoreError::LeaseCapReached {
+                            cap: self.max_live_leases,
+                        });
+                    }
+                }
+            }
+            self.put_in(&mut leases, &key, rec)?;
+            let idx = lease_expiry_key(lease_remove_at(rec), &scope, &rec.lease_id);
+            let empty: &[u8] = &[];
+            index.insert(idx.as_slice(), empty).map_err(io)?;
+            Ok(())
+        })
+    }
+
+    /// Removes every lease record past its removal time at the entry's time. Returns how many were removed.
+    ///
+    /// # Errors
+    /// `Io`.
+    pub fn sweep_leases(&self, e: &EntryContext) -> Result<u64, StoreError> {
+        self.write(e, |txn| {
+            let mut leases = Self::open_table(txn, Family::Lease)?;
+            let mut index = Self::open_table(txn, Family::LeaseExpiry)?;
+            self.prune(&mut leases, &mut index, &e.now, usize::MAX)
+        })
+    }
+
+    fn prune(
+        &self,
+        leases: &mut Table<'_, &'static [u8], &'static [u8]>,
+        index: &mut Table<'_, &'static [u8], &'static [u8]>,
+        now: &QualifiedNow,
+        limit: usize,
+    ) -> Result<u64, StoreError> {
+        let mut doomed: Vec<Vec<u8>> = Vec::new();
+        for item in index.iter().map_err(io)? {
+            if doomed.len() >= limit {
+                break;
+            }
+            let (k, _) = item.map_err(io)?;
+            let k = k.value();
+            let at = k
+                .get(1..9)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(i64_from_ordered)
+                .ok_or(StoreError::Corrupt {
+                    family: Family::LeaseExpiry.code(),
+                })?;
+            // Removal only once the qualified lower bound is past the removal time: time can only remove late.
+            if !now.definitely_after(UnixMillis::from_millis(at)) {
+                break;
+            }
+            doomed.push(k.to_vec());
+        }
+        let mut removed = 0u64;
+        for k in doomed {
+            let tail = k.get(9..).ok_or(StoreError::Corrupt {
+                family: Family::LeaseExpiry.code(),
+            })?;
+            let mut lk = Vec::with_capacity(1 + tail.len());
+            lk.push(Family::Lease.code());
+            lk.extend_from_slice(tail);
+            index.remove(k.as_slice()).map_err(io)?;
+            if leases.remove(lk.as_slice()).map_err(io)?.is_some() {
+                removed = removed.saturating_add(1);
+            }
+        }
+        Ok(removed)
+    }
+
+    // ---- reads ---------------------------------------------------------------------------------------------------
+
+    /// A read snapshot at an entry's log position, for `decide_lease`.
+    ///
+    /// # Errors
+    /// `Io`.
+    pub fn view(&self, ctx: ViewContext) -> Result<StoreView<'_>, StoreError> {
+        Ok(StoreView {
+            store: self,
+            rtx: self.db.begin_read().map_err(io)?,
+            ctx,
+            fault: RefCell::new(None),
+            #[cfg(test)]
+            inject: None,
+        })
+    }
+
+    /// Number of stored lease records.
+    ///
+    /// # Errors
+    /// `Io`.
+    pub fn lease_count(&self) -> Result<u64, StoreError> {
+        let rtx = self.db.begin_read().map_err(io)?;
+        rtx.open_table(table(Family::Lease))
+            .map_err(io)?
+            .len()
+            .map_err(io)
+    }
+
+    /// Opens and decodes every stored value (SEAM-22 INV-KMS-29: a value of an unknown struct or schema, or one that
+    /// does not authenticate, refuses unseal). Returns the number of values checked.
+    ///
+    /// # Errors
+    /// The first [`StoreError::Quarantine`] or [`StoreError::Corrupt`].
+    pub fn verify_records(&self) -> Result<u64, StoreError> {
+        let rtx = self.db.begin_read().map_err(io)?;
+        let mut n = 0u64;
+        n = n.saturating_add(self.check_family::<AuthorityRecord>(&rtx, |k| k.len() == 1)?);
+        // Every other family-0x01 key is a sealed AuSK whose record names that key.
+        let authority = rtx.open_table(table(Family::Authority)).map_err(io)?;
+        for item in authority.iter().map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if k.value().len() == 1 {
+                continue;
+            }
+            let rec: AuskRecord = self.open_value(k.value(), v.value())?;
+            if ausk_key(&rec.key_id).as_slice() != k.value() {
+                return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
+                    family: Family::Authority.code(),
+                }));
+            }
+            n = n.saturating_add(1);
+        }
+        n = n.saturating_add(self.check_family::<NamespaceKeyDomainRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<KeyPolicyRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<KeyLineageRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<KeyVersionRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<BepRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<AssignmentRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<LeaseRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<RevocationRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<AdmissionFloorRecord>(&rtx, |k| k.len() > 1)?);
+        n = n.saturating_add(self.check_family::<AdmissionFeedRecord>(&rtx, |k| k.len() == 1)?);
+        let idx = rtx.open_table(table(Family::LeaseExpiry)).map_err(io)?;
+        for item in idx.iter().map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if k.value().len() != 57 || !v.value().is_empty() {
+                return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
+                    family: Family::LeaseExpiry.code(),
+                }));
+            }
+            n = n.saturating_add(1);
+        }
+        let meta = rtx.open_table(table(Family::Meta)).map_err(io)?;
+        self.authenticated_meta(&meta)?;
+        for item in meta.iter().map_err(io)? {
+            let (k, _) = item.map_err(io)?;
+            let known = k.value() == meta_key(META_STORE_FORMAT).as_slice()
+                || k.value() == meta_key(META_STORE).as_slice()
+                || k.value() == meta_key(META_STORE_SIG).as_slice();
+            if !known {
+                return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
+                    family: Family::Meta.code(),
+                }));
+            }
+            n = n.saturating_add(1);
+        }
+        Ok(n)
+    }
+
+    fn check_family<R: Record>(
+        &self,
+        rtx: &ReadTransaction,
+        mine: impl Fn(&[u8]) -> bool,
+    ) -> Result<u64, StoreError> {
+        let t = rtx.open_table(table(R::FAMILY)).map_err(io)?;
+        let mut n = 0u64;
+        for item in t.iter().map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if mine(k.value()) {
+                self.open_value::<R>(k.value(), v.value())?;
+                n = n.saturating_add(1);
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn seq_from_key(k: &[u8]) -> Result<u64, StoreError> {
+    k.get(1..9)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_be_bytes)
+        .ok_or(StoreError::Corrupt {
+            family: Family::Revocation.code(),
+        })
+}
+
+/// A read snapshot of the store at one entry's log position: [`StateView`] over persisted state.
+///
+/// A read that fails (I/O, a value that does not open) is kept in [`StoreView::fault`] and makes
+/// [`StateView::read_fault`] true, so `decide_lease` refuses the entry (`KMS_STATE_CORRUPT`) whatever the read
+/// answered; the member is then quarantined. The stand-in answers ("absent", "floored", "stale") lean towards refusal
+/// where one exists, but no stand-in is relied on: "absent" is what lets an Acquire pass its duplicate check.
+pub struct StoreView<'s> {
+    store: &'s Store,
+    rtx: ReadTransaction,
+    ctx: ViewContext,
+    fault: RefCell<Option<StoreError>>,
+    /// Test-only fault hook: every read of this family fails as an I/O error.
+    #[cfg(test)]
+    inject: Option<Family>,
+}
+
+impl fmt::Debug for StoreView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreView")
+            .field("ctx", &self.ctx)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreView<'_> {
+    /// The first read failure of this view, if any.
+    pub fn fault(&self) -> Option<StoreError> {
+        self.fault.borrow().clone()
+    }
+
+    fn note<T>(&self, r: Result<T, StoreError>, deny: T) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => {
+                let mut f = self.fault.borrow_mut();
+                if f.is_none() {
+                    *f = Some(e);
+                }
+                deny
+            }
+        }
+    }
+
+    /// Test-only: every later read of `family` through this view fails as an injected I/O error.
+    #[cfg(test)]
+    pub(crate) fn inject_read_fault(&mut self, family: Family) {
+        self.inject = Some(family);
+    }
+
+    /// Every read of the view opens its family's table here.
+    fn read_table(
+        &self,
+        f: Family,
+    ) -> Result<redb::ReadOnlyTable<&'static [u8], &'static [u8]>, StoreError> {
+        #[cfg(test)]
+        if self.inject == Some(f) {
+            return Err(StoreError::Io(format!(
+                "injected read fault, family {:#04x}",
+                f.code()
+            )));
+        }
+        self.rtx.open_table(table(f)).map_err(io)
+    }
+
+    fn get<R: Record>(&self, key: &[u8]) -> Result<Option<R>, StoreError> {
+        let t = self.read_table(R::FAMILY)?;
+        self.store.get_in(&t, key)
+    }
+
+    /// The authority record.
+    ///
+    /// # Errors
+    /// `Io`, `Corrupt` or `Quarantine`.
+    pub fn authority_record(&self) -> Result<Option<AuthorityRecord>, StoreError> {
+        self.get(&authority_key())
+    }
+
+    /// A namespace's key-domain record.
+    ///
+    /// # Errors
+    /// As [`StoreView::authority_record`].
+    pub fn domain_record(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Result<Option<NamespaceKeyDomainRecord>, StoreError> {
+        self.get(&domain_key(scope))
+    }
+
+    /// A lineage.
+    ///
+    /// # Errors
+    /// As [`StoreView::authority_record`].
+    pub fn lineage(
+        &self,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+    ) -> Result<Option<KeyLineageRecord>, StoreError> {
+        self.get(&lineage_key(scope, key_id))
+    }
+
+    /// A version record.
+    ///
+    /// # Errors
+    /// As [`StoreView::authority_record`].
+    pub fn version_record(
+        &self,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+    ) -> Result<Option<KeyVersionRecord>, StoreError> {
+        self.get(&version_key(scope, key_id, version.get()))
+    }
+
+    /// The revocation record of a sequence number.
+    ///
+    /// # Errors
+    /// As [`StoreView::authority_record`].
+    pub fn revocation(&self, seq: u64) -> Result<Option<RevocationRecord>, StoreError> {
+        self.get(&revocation_key(seq))
+    }
+
+    fn last_revocation_seq(&self) -> Result<u64, StoreError> {
+        let t = self.read_table(Family::Revocation)?;
+        match t.last().map_err(io)? {
+            None => Ok(0),
+            Some((k, _)) => seq_from_key(k.value()),
+        }
+    }
+
+    fn current_version_of(&self, domain: &KeyDomain) -> Result<Option<VersionView>, StoreError> {
+        let scope = domain.scope();
+        let prefix = lineage_prefix(scope);
+        let t = self.read_table(Family::Lineage)?;
+        for item in t.range(prefix.as_slice()..).map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            let lineage: KeyLineageRecord = self.store.open_value(k.value(), v.value())?;
+            // One lineage per key domain (Store::create_lineage), so the first match is the only one.
+            if lineage.domain == *domain {
+                return match lineage.current_active {
+                    None => Ok(None),
+                    Some(cur) => Ok(self
+                        .version_record(scope, &lineage.key_id, cur)?
+                        .map(|r| version_view(&r))),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    fn lb_purposes(&self, scope: &NamespaceScope) -> Result<Vec<KeyPurpose>, StoreError> {
+        let prefix = assignment_prefix(scope);
+        let t = self.read_table(Family::Assignment)?;
+        let mut out = BTreeSet::new();
+        for item in t.range(prefix.as_slice()..).map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            let a: AssignmentRecord = self.store.open_value(k.value(), v.value())?;
+            if a.admitted_role == ServiceRole::Lb {
+                out.extend(a.lb_purposes);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+}
+
+fn version_view(r: &KeyVersionRecord) -> VersionView {
+    VersionView {
+        key: r.key,
+        state: r.state,
+        export_permitted: r.export_permitted,
+    }
+}
+
+impl StateView for StoreView<'_> {
+    fn authority_id(&self) -> KeyAuthorityId {
+        self.store.authority
+    }
+
+    fn applying(&self) -> (AuthorityStamp, AuditIndex) {
+        (self.ctx.entry.stamp, self.ctx.entry.audit)
+    }
+
+    fn revocation_seq(&self) -> RevocationSeq {
+        // Stand-in 0 on a fault: every revocation counts as later than the issue (u64::MAX would exempt the lease from
+        // all of them). decide_lease refuses a faulted view anyway (read_fault).
+        RevocationSeq(self.note(self.last_revocation_seq(), 0))
+    }
+
+    fn audit_tier(&self) -> AuditReserveTier {
+        self.ctx.audit_tier
+    }
+
+    fn admission_floored(&self, admission: AdmissionId) -> bool {
+        let r = self.read_table(Family::AdmissionFloor).and_then(|t| {
+            t.get(admission_floor_key(&admission).as_slice())
+                .map(|v| v.is_some())
+                .map_err(io)
+        });
+        self.note(r, true)
+    }
+
+    fn admission_feed_valid_until(&self) -> Option<UnixMillis> {
+        let r = self.get::<AdmissionFeedRecord>(&admission_feed_key());
+        self.note(r, None).map(|f| f.valid_until)
+    }
+
+    fn domain(&self, scope: &NamespaceScope) -> Option<DomainView> {
+        let d = self.note(self.domain_record(scope), None)?;
+        Some(DomainView {
+            state: d.state,
+            restore_phase: d.restore.map(|(_, phase)| phase),
+            security_domains: d.security_domains,
+            required_transport: d.required_transport,
+        })
+    }
+
+    fn policy(&self, domain: &KeyDomain) -> Option<PolicyView> {
+        let p = self.note(self.get::<KeyPolicyRecord>(&policy_key(domain)), None)?;
+        Some(PolicyView {
+            policy_generation: p.policy_generation,
+            allowed_roles: p.allowed_roles,
+            modes: p.modes,
+            export_permitted: p.export_permitted,
+            max_ttl_ms: p.max_ttl_ms,
+            required_transport: p.required_transport,
+            pool_max_batch: p.pool.max_batch,
+        })
+    }
+
+    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
+        self.note(self.current_version_of(domain), None)
+    }
+
+    fn version(
+        &self,
+        scope: &NamespaceScope,
+        key_id: KeyId,
+        version: KeyVersion,
+    ) -> Option<VersionView> {
+        // SEAM-15 INV-KEY-10: the key is looked up only under the session's namespace prefix.
+        let r = self.note(self.version_record(scope, &key_id, version), None)?;
+        Some(version_view(&r))
+    }
+
+    fn lease(&self, scope: &NamespaceScope, lease_id: LeaseId) -> Option<LeaseRecord> {
+        let l = self.note(self.get::<LeaseRecord>(&lease_key(scope, &lease_id)), None)?;
+        // A lease is possibly live until the entry's lower bound passes issued_at.upper + ttl (SEAM-22 §3.10); a
+        // lease certainly past that is not returned, though its record stays until removal.
+        match lease_bound(&l) {
+            Some(b) if self.ctx.entry.now.definitely_after(b) => None,
+            _ => Some(l),
+        }
+    }
+
+    fn instance_assigned(&self, scope: &NamespaceScope, recipient: &Recipient) -> bool {
+        let key = assignment_key(scope, &recipient.node_id, &recipient.instance_id);
+        self.note(self.get::<AssignmentRecord>(&key), None)
+            .is_some_and(|a| a.admitted_role == recipient.admitted_role)
+    }
+
+    fn lb_configured(&self, scope: &NamespaceScope) -> Vec<KeyPurpose> {
+        self.note(self.lb_purposes(scope), Vec::new())
+    }
+
+    fn is_restore_target(&self, _scope: &NamespaceScope, _recipient: &Recipient) -> bool {
+        // The admitted restore target (SEAM-24 V6) is not stored in this slice (WP-D3-14 task 7): no staging lease.
+        false
+    }
+
+    fn bep(&self, scope: &NamespaceScope, bep: BucketEncryptionProfileId) -> Option<BepView> {
+        let b = self.note(self.get::<BepRecord>(&bep_key(scope, &bep)), None)?;
+        Some(BepView {
+            security_domain: b.security_domain,
+            suite_code: b.suite_code,
+            suite_version: b.suite_version,
+        })
+    }
+
+    fn read_fault(&self) -> bool {
+        // SEAM-22 INV-KMS-05: any failed read of this view refuses the entry it decides (`decide_lease`).
+        self.fault.borrow().is_some()
+    }
+}

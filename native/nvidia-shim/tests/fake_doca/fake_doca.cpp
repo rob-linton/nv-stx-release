@@ -1,11 +1,13 @@
 // Test-only fake DOCA (WP-M0-09 task 2b-ii, plan E7). Implements exactly the DOCA 3.5.0098 symbols
 // src/backend_doca.cpp calls, compiled against the pinned headers (so every signature is checked by the compiler),
-// and computes EC results with the shim's reference codec.
+// and computes EC and decompress results with the shim's reference codec.
 //
 // What it proves: the engine's control flow (setup, buffers, submit, completion, reap, fence, teardown, error paths)
 // through the real backend glue. What it does NOT prove: anything about DOCA's arithmetic, matrix layout or recover
 // rule. It interprets the raw matrix as RowMajorByRedundancy and assumes the surviving parity blocks are the
 // lowest-numbered ones, which are the shim's own assumptions (plan §1), so byte equality here is not vendor evidence.
+// Decompress (S0.9 PR B) decodes LZ4 block and raw DEFLATE with codec::, so it says nothing about DOCA's framing
+// (OD-FFI-15) or its output-length reporting: those are the card KATs' to prove.
 // Linked only into test executables (CMake target nvstx_doca_engine_tests); never into libnvstx_nvidia_shim.so.
 #include <doca_aes_gcm.h>
 #include <doca_buf.h>
@@ -61,6 +63,7 @@ struct doca_buf {
   doca_buf_inventory *inv;
   uint8_t *data;
   size_t data_len;
+  size_t cap;  // bytes from data to the end of the buffer (what a decompress may write)
   doca_buf *next = nullptr;
   uint16_t ref = 1;
 };
@@ -70,10 +73,16 @@ struct doca_buf_inventory {
   bool started = false;
 };
 struct doca_ec;
+struct doca_compress;
+struct doca_pe;
+// One context per EC or compress instance; the task pool (num_tasks, allocated) is the context's.
 struct doca_ctx {
-  doca_ec *ec;
-  union doca_data user_data;
+  doca_ec *ec = nullptr;
+  doca_compress *cmp = nullptr;
+  union doca_data user_data {};
   bool started = false;
+  doca_pe *pe = nullptr;
+  uint32_t num_tasks = 0, allocated = 0;
 };
 struct doca_ec_matrix {
   uint32_t k = 0, m = 0;
@@ -81,18 +90,26 @@ struct doca_ec_matrix {
   std::vector<uint32_t> missing;      // recover: the missing data indices, ascending
   const doca_ec_matrix *coding = nullptr;
 };
+enum class TaskKind : uint8_t { Create, Recover, Lz4Block, Deflate };
 struct doca_task {
-  bool recover;
-  doca_ec *ec;
-  const doca_ec_matrix *matrix;
+  TaskKind kind;
+  doca_ctx *ctx;
+  const doca_ec_matrix *matrix;  // EC only
   const doca_buf *src;
   doca_buf *dst;
   union doca_data user_data;
 };
+// doca_task is the first member of every task type.
 struct doca_ec_task_create {
   doca_task t;
 };
 struct doca_ec_task_recover {
+  doca_task t;
+};
+struct doca_compress_task_decompress_lz4_block {
+  doca_task t;
+};
+struct doca_compress_task_decompress_deflate {
   doca_task t;
 };
 struct doca_pe {
@@ -101,10 +118,14 @@ struct doca_pe {
 struct doca_ec {
   doca_dev *dev;
   doca_ctx ctx;
-  doca_pe *pe = nullptr;
   doca_ec_task_create_completion_cb_t create_ok = nullptr, create_err = nullptr;
   doca_ec_task_recover_completion_cb_t recover_ok = nullptr, recover_err = nullptr;
-  uint32_t num_tasks = 0, allocated = 0;
+};
+struct doca_compress {
+  doca_dev *dev;
+  doca_ctx ctx;
+  doca_compress_task_decompress_lz4_block_completion_cb_t lz4_ok = nullptr, lz4_err = nullptr;
+  doca_compress_task_decompress_deflate_completion_cb_t deflate_ok = nullptr, deflate_err = nullptr;
 };
 
 namespace {
@@ -118,14 +139,40 @@ std::vector<const doca_buf *> chain(const doca_buf *b) {
   return v;
 }
 
+// One task from the context's pool of num_tasks (alloc_fail refuses every allocation while set).
+bool take_task(doca_ctx *ctx) {
+  if (g_controls.alloc_fail != 0 || ctx->allocated == ctx->num_tasks) return false;
+  ++ctx->allocated;
+  ++g_live_tasks;
+  return true;
+}
+
+// One decompress task: one source buffer, one destination buffer; the output goes at the destination's data and its
+// data length becomes the produced count. Malformed input or a destination too small fails the task.
+bool run_decompress(doca_task *t) {
+  const doca_buf *in = t->src;
+  doca_buf *out = t->dst;
+  if (in == nullptr || out == nullptr || in->next != nullptr || out->next != nullptr) return false;
+  uint64_t produced = 0;
+  const nvstx::codec::Result r =
+      t->kind == TaskKind::Lz4Block
+          ? nvstx::codec::lz4_block_decompress(in->data, in->data_len, out->data, out->cap, &produced)
+          : nvstx::codec::inflate_raw(in->data, in->data_len, out->data, out->cap, &produced);
+  if (r != nvstx::codec::Result::Ok) return false;
+  out->data_len = static_cast<size_t>(produced);
+  return true;
+}
+
 bool run(doca_task *t) {
-  const doca_ec_matrix *coding = t->recover ? t->matrix->coding : t->matrix;
+  if (t->kind == TaskKind::Lz4Block || t->kind == TaskKind::Deflate) return run_decompress(t);
+  const bool recover = t->kind == TaskKind::Recover;
+  const doca_ec_matrix *coding = recover ? t->matrix->coding : t->matrix;
   const uint32_t k = coding->k, m = coding->m;
   std::vector<const doca_buf *> in = chain(t->src);
   std::vector<const doca_buf *> out = chain(t->dst);
   if (in.empty()) return false;
   const size_t block = in[0]->data_len;
-  if (!t->recover) {
+  if (!recover) {
     if (in.size() != k || out.size() != m) return false;
     for (uint32_t r = 0; r < m; ++r) {
       auto *o = const_cast<doca_buf *>(out[r]);
@@ -200,12 +247,25 @@ doca_error_t doca_ec_cap_get_max_buf_list_len(const struct doca_devinfo *, uint3
 FAKE_NO(doca_compress_cap_task_compress_deflate_is_supported)
 FAKE_NO64(doca_compress_cap_task_compress_deflate_get_max_buf_size)
 FAKE_NO32(doca_compress_cap_task_compress_deflate_get_max_buf_list_len)
-FAKE_NO(doca_compress_cap_task_decompress_deflate_is_supported)
-FAKE_NO64(doca_compress_cap_task_decompress_deflate_get_max_buf_size)
-FAKE_NO32(doca_compress_cap_task_decompress_deflate_get_max_buf_list_len)
-FAKE_NO(doca_compress_cap_task_decompress_lz4_block_is_supported)
-FAKE_NO64(doca_compress_cap_task_decompress_lz4_block_get_max_buf_size)
-FAKE_NO32(doca_compress_cap_task_decompress_lz4_block_get_max_buf_list_len)
+// The fake device offers LZ4 block and DEFLATE decompress (1 MiB, one buffer); compress and LZ4 stream stay absent.
+#define FAKE_YES(name) \
+  doca_error_t name(const struct doca_devinfo *) { return DOCA_SUCCESS; }
+#define FAKE_MAX_BUF(name)                                    \
+  doca_error_t name(const struct doca_devinfo *, uint64_t *v) { \
+    *v = 1u << 20;                                            \
+    return DOCA_SUCCESS;                                      \
+  }
+#define FAKE_ONE_BUF(name)                                    \
+  doca_error_t name(const struct doca_devinfo *, uint32_t *v) { \
+    *v = 1;                                                   \
+    return DOCA_SUCCESS;                                      \
+  }
+FAKE_YES(doca_compress_cap_task_decompress_deflate_is_supported)
+FAKE_MAX_BUF(doca_compress_cap_task_decompress_deflate_get_max_buf_size)
+FAKE_ONE_BUF(doca_compress_cap_task_decompress_deflate_get_max_buf_list_len)
+FAKE_YES(doca_compress_cap_task_decompress_lz4_block_is_supported)
+FAKE_MAX_BUF(doca_compress_cap_task_decompress_lz4_block_get_max_buf_size)
+FAKE_ONE_BUF(doca_compress_cap_task_decompress_lz4_block_get_max_buf_list_len)
 FAKE_NO(doca_compress_cap_task_decompress_lz4_stream_is_supported)
 FAKE_NO64(doca_compress_cap_task_decompress_lz4_stream_get_max_buf_size)
 FAKE_NO32(doca_compress_cap_task_decompress_lz4_stream_get_max_buf_list_len)
@@ -280,7 +340,9 @@ doca_error_t doca_buf_inventory_buf_get_by_args(struct doca_buf_inventory *inv, 
   auto *a = static_cast<uint8_t *>(addr);
   auto *base = static_cast<uint8_t *>(mm->addr);
   if (a < base || a + len > base + mm->len) return DOCA_ERROR_INVALID_VALUE;  // outside the mapped range
-  *buf = new doca_buf{mm, inv, static_cast<uint8_t *>(data), data_len};
+  auto *d = static_cast<uint8_t *>(data);
+  if (d < a || d + data_len > a + len) return DOCA_ERROR_INVALID_VALUE;  // data outside the buffer
+  *buf = new doca_buf{mm, inv, d, data_len, static_cast<size_t>(a + len - d)};
   ++inv->used;
   ++mm->bufs_out;
   ++g_live_buffers;
@@ -316,24 +378,38 @@ doca_error_t doca_ec_create(struct doca_dev *dev, struct doca_ec **ec) {
   return DOCA_SUCCESS;
 }
 doca_error_t doca_ec_destroy(struct doca_ec *ec) {
-  if (ec->ctx.started || ec->allocated != 0) return DOCA_ERROR_BAD_STATE;
+  if (ec->ctx.started || ec->ctx.allocated != 0) return DOCA_ERROR_BAD_STATE;
   delete ec;
   --g_live_contexts;
   return DOCA_SUCCESS;
 }
 struct doca_ctx *doca_ec_as_ctx(struct doca_ec *ec) { return &ec->ctx; }
+doca_error_t doca_compress_create(struct doca_dev *dev, struct doca_compress **cmp) {
+  *cmp = new doca_compress;
+  ++g_live_contexts;
+  (*cmp)->dev = dev;
+  (*cmp)->ctx.cmp = *cmp;
+  return DOCA_SUCCESS;
+}
+doca_error_t doca_compress_destroy(struct doca_compress *cmp) {
+  if (cmp->ctx.started || cmp->ctx.allocated != 0) return DOCA_ERROR_BAD_STATE;
+  delete cmp;
+  --g_live_contexts;
+  return DOCA_SUCCESS;
+}
+struct doca_ctx *doca_compress_as_ctx(struct doca_compress *cmp) { return &cmp->ctx; }
 doca_error_t doca_ctx_set_user_data(struct doca_ctx *ctx, union doca_data ud) {
   ctx->user_data = ud;
   return DOCA_SUCCESS;
 }
 doca_error_t doca_ctx_start(struct doca_ctx *ctx) {
-  if (ctx->ec->pe == nullptr) return DOCA_ERROR_BAD_STATE;
+  if (ctx->pe == nullptr) return DOCA_ERROR_BAD_STATE;
   ctx->started = true;
   return DOCA_SUCCESS;
 }
 doca_error_t doca_ctx_stop(struct doca_ctx *ctx) {
-  for (doca_task *t : ctx->ec->pe->pending)
-    if (t->ec == ctx->ec) return DOCA_ERROR_IN_USE;  // tasks still in the device
+  for (doca_task *t : ctx->pe->pending)
+    if (t->ctx == ctx) return DOCA_ERROR_IN_USE;  // tasks still in the device
   ctx->started = false;
   return DOCA_SUCCESS;
 }
@@ -347,21 +423,37 @@ doca_error_t doca_pe_destroy(struct doca_pe *pe) {
   return DOCA_SUCCESS;
 }
 doca_error_t doca_pe_connect_ctx(struct doca_pe *pe, struct doca_ctx *ctx) {
-  ctx->ec->pe = pe;
+  ctx->pe = pe;
   return DOCA_SUCCESS;
 }
 doca_error_t doca_ec_task_create_set_conf(struct doca_ec *ec, doca_ec_task_create_completion_cb_t ok,
                                           doca_ec_task_create_completion_cb_t err, uint32_t num_tasks) {
   ec->create_ok = ok;
   ec->create_err = err;
-  ec->num_tasks = num_tasks;
+  ec->ctx.num_tasks = num_tasks;
   return DOCA_SUCCESS;
 }
 doca_error_t doca_ec_task_recover_set_conf(struct doca_ec *ec, doca_ec_task_recover_completion_cb_t ok,
                                            doca_ec_task_recover_completion_cb_t err, uint32_t num_tasks) {
   ec->recover_ok = ok;
   ec->recover_err = err;
-  ec->num_tasks = num_tasks;
+  ec->ctx.num_tasks = num_tasks;
+  return DOCA_SUCCESS;
+}
+doca_error_t doca_compress_task_decompress_lz4_block_set_conf(
+    struct doca_compress *cmp, doca_compress_task_decompress_lz4_block_completion_cb_t ok,
+    doca_compress_task_decompress_lz4_block_completion_cb_t err, uint32_t num_tasks) {
+  cmp->lz4_ok = ok;
+  cmp->lz4_err = err;
+  cmp->ctx.num_tasks = num_tasks;
+  return DOCA_SUCCESS;
+}
+doca_error_t doca_compress_task_decompress_deflate_set_conf(
+    struct doca_compress *cmp, doca_compress_task_decompress_deflate_completion_cb_t ok,
+    doca_compress_task_decompress_deflate_completion_cb_t err, uint32_t num_tasks) {
+  cmp->deflate_ok = ok;
+  cmp->deflate_err = err;
+  cmp->ctx.num_tasks = num_tasks;
   return DOCA_SUCCESS;
 }
 
@@ -393,36 +485,68 @@ doca_error_t doca_ec_matrix_destroy(struct doca_ec_matrix *matrix) {
 doca_error_t doca_ec_task_create_allocate_init(struct doca_ec *ec, const struct doca_ec_matrix *coding,
                                                const struct doca_buf *data, struct doca_buf *rdnc,
                                                union doca_data ud, struct doca_ec_task_create **task) {
-  if (g_controls.alloc_fail != 0 || ec->allocated == ec->num_tasks) return DOCA_ERROR_NO_MEMORY;
-  ++ec->allocated;
-  ++g_live_tasks;
-  *task = new doca_ec_task_create{doca_task{false, ec, coding, data, rdnc, ud}};
+  if (!take_task(&ec->ctx)) return DOCA_ERROR_NO_MEMORY;
+  *task = new doca_ec_task_create{doca_task{TaskKind::Create, &ec->ctx, coding, data, rdnc, ud}};
   return DOCA_SUCCESS;
 }
 doca_error_t doca_ec_task_recover_allocate_init(struct doca_ec *ec, const struct doca_ec_matrix *recover,
                                                 const struct doca_buf *available, struct doca_buf *recovered,
                                                 union doca_data ud, struct doca_ec_task_recover **task) {
-  if (g_controls.alloc_fail != 0 || ec->allocated == ec->num_tasks) return DOCA_ERROR_NO_MEMORY;
-  ++ec->allocated;
-  ++g_live_tasks;
-  *task = new doca_ec_task_recover{doca_task{true, ec, recover, available, recovered, ud}};
+  if (!take_task(&ec->ctx)) return DOCA_ERROR_NO_MEMORY;
+  *task = new doca_ec_task_recover{doca_task{TaskKind::Recover, &ec->ctx, recover, available, recovered, ud}};
+  return DOCA_SUCCESS;
+}
+// A source or destination buffer above the advertised max buffer (1 MiB) is refused at task allocation. That DOCA
+// checks the destination buffer's length this way is the fake's assumption (qualify on the card), not a vendor fact.
+static bool over_max_buf(const doca_buf *src, const doca_buf *dst) {
+  return src->data_len > (1u << 20) || dst->cap > (1u << 20);
+}
+doca_error_t doca_compress_task_decompress_lz4_block_alloc_init(struct doca_compress *cmp, struct doca_buf const *src,
+                                                                struct doca_buf *dst, union doca_data ud,
+                                                                struct doca_compress_task_decompress_lz4_block **task) {
+  if (over_max_buf(src, dst)) return DOCA_ERROR_INVALID_VALUE;
+  if (cmp->lz4_ok == nullptr || !take_task(&cmp->ctx)) return DOCA_ERROR_NO_MEMORY;
+  *task = new doca_compress_task_decompress_lz4_block{doca_task{TaskKind::Lz4Block, &cmp->ctx, nullptr, src, dst, ud}};
+  return DOCA_SUCCESS;
+}
+doca_error_t doca_compress_task_decompress_deflate_alloc_init(struct doca_compress *cmp, struct doca_buf const *src,
+                                                              struct doca_buf *dst, union doca_data ud,
+                                                              struct doca_compress_task_decompress_deflate **task) {
+  if (over_max_buf(src, dst)) return DOCA_ERROR_INVALID_VALUE;
+  if (cmp->deflate_ok == nullptr || !take_task(&cmp->ctx)) return DOCA_ERROR_NO_MEMORY;
+  *task = new doca_compress_task_decompress_deflate{doca_task{TaskKind::Deflate, &cmp->ctx, nullptr, src, dst, ud}};
   return DOCA_SUCCESS;
 }
 struct doca_task *doca_ec_task_create_as_task(struct doca_ec_task_create *task) { return &task->t; }
 struct doca_task *doca_ec_task_recover_as_task(struct doca_ec_task_recover *task) { return &task->t; }
+struct doca_task *doca_compress_task_decompress_lz4_block_as_task(struct doca_compress_task_decompress_lz4_block *t) {
+  return &t->t;
+}
+struct doca_task *doca_compress_task_decompress_deflate_as_task(struct doca_compress_task_decompress_deflate *t) {
+  return &t->t;
+}
 doca_error_t doca_task_submit(struct doca_task *task) {
   if (g_controls.submit_fail != 0) return DOCA_ERROR_IO_FAILED;
-  task->ec->pe->pending.push_back(task);
+  task->ctx->pe->pending.push_back(task);
   return DOCA_SUCCESS;
 }
 void doca_task_free(struct doca_task *task) {
-  --task->ec->allocated;
+  --task->ctx->allocated;
   --g_live_tasks;
-  // doca_task is the first member of both task types.
-  if (task->recover)
-    delete reinterpret_cast<doca_ec_task_recover *>(task);
-  else
-    delete reinterpret_cast<doca_ec_task_create *>(task);
+  switch (task->kind) {
+    case TaskKind::Create:
+      delete reinterpret_cast<doca_ec_task_create *>(task);
+      break;
+    case TaskKind::Recover:
+      delete reinterpret_cast<doca_ec_task_recover *>(task);
+      break;
+    case TaskKind::Lz4Block:
+      delete reinterpret_cast<doca_compress_task_decompress_lz4_block *>(task);
+      break;
+    case TaskKind::Deflate:
+      delete reinterpret_cast<doca_compress_task_decompress_deflate *>(task);
+      break;
+  }
 }
 uint8_t doca_pe_progress(struct doca_pe *pe) {
   if (g_controls.hold != 0 || pe->pending.empty()) return 0;
@@ -433,13 +557,24 @@ uint8_t doca_pe_progress(struct doca_pe *pe) {
     --g_controls.error_next;
     ok = false;
   }
-  doca_ec *ec = t->ec;
-  if (t->recover) {
-    auto *rt = reinterpret_cast<doca_ec_task_recover *>(t);
-    (ok ? ec->recover_ok : ec->recover_err)(rt, t->user_data, ec->ctx.user_data);
-  } else {
-    auto *ct = reinterpret_cast<doca_ec_task_create *>(t);
-    (ok ? ec->create_ok : ec->create_err)(ct, t->user_data, ec->ctx.user_data);
+  const union doca_data cud = t->ctx->user_data;
+  doca_ec *ec = t->ctx->ec;
+  doca_compress *cmp = t->ctx->cmp;
+  switch (t->kind) {
+    case TaskKind::Create:
+      (ok ? ec->create_ok : ec->create_err)(reinterpret_cast<doca_ec_task_create *>(t), t->user_data, cud);
+      break;
+    case TaskKind::Recover:
+      (ok ? ec->recover_ok : ec->recover_err)(reinterpret_cast<doca_ec_task_recover *>(t), t->user_data, cud);
+      break;
+    case TaskKind::Lz4Block:
+      (ok ? cmp->lz4_ok : cmp->lz4_err)(reinterpret_cast<doca_compress_task_decompress_lz4_block *>(t), t->user_data,
+                                        cud);
+      break;
+    case TaskKind::Deflate:
+      (ok ? cmp->deflate_ok : cmp->deflate_err)(reinterpret_cast<doca_compress_task_decompress_deflate *>(t),
+                                                t->user_data, cud);
+      break;
   }
   return 1;
 }

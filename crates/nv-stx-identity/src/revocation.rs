@@ -1,0 +1,944 @@
+//! The revocation feed (SEAM-13 §3.16; WP-D3-17 task 2, S4.17 slice (a)): `RevocationFeed` v1 as an untagged
+//! COSE_Sign1 (ES256) by a verifier member key over a `nvstx-dcbor-v1` payload, content type [`CONTENT_TYPE`]
+//! (distinct from the decision content type, because one member key signs both, §3.4 key 8), at most [`FEED_CAP`]
+//! bytes; `schemas/records/id/revocation-feed.v1.cddl`.
+//!
+//! **Feature-free.** Every consumer verifies the feed, so decoding, verification and [`RevocationView`] need no
+//! feature; only signing is the verifier's (`decision::signer::AdmissionSigner::sign_feed`).
+//!
+//! **Subjects in this build:** `Node`, `DeviceDecision`, `Service` and `Certificate`. The other §3.16 subject kinds
+//! (`ReferenceSet` 5, `Release` 6, `VerifierMember` 7, `ConsoleBinding` 8) are refused as
+//! [`FeedError::UnsupportedSubject`], so a consumer never installs a feed it cannot fully apply (fail closed).
+//!
+//! **The consumer path.** [`RevocationView::apply`] takes a snapshot (`base_generation` 0) or a delta (`base` equal to
+//! the held generation); entries are only ever added, never removed (a later snapshot with fewer entries, for
+//! example from a restarted development verifier, does not lift an installed entry). [`RevocationView::verify_decision`]
+//! is `decision::verify_decision` with the view's subjects applied at the §3.10 rule 2 revocation step.
+
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+use nv_stx_dcbor::cose::{CoseAlg, Sign1Error, verify1};
+#[cfg(any(feature = "verifier", test))]
+use nv_stx_dcbor::cose::{Sign1Header, sign1};
+use nv_stx_dcbor::{DValue, MAX_CAP};
+
+use crate::decision::codec::verify_decision_with;
+use crate::decision::{
+    AdmissionDecision, DecisionError, MemberKey, VerifiedDecision, VerifyContext,
+};
+use crate::evidence::IdCode;
+
+pub mod client;
+
+/// The protected-header content type of every v1 feed message (§3.16, 0.30 r11).
+pub const CONTENT_TYPE: &str = "application/nvstx-revocation-feed+cbor;v=1";
+/// The COSE `external_aad`: empty; the content type separates feeds from decisions.
+pub const EXTERNAL_AAD: &[u8] = b"";
+/// The largest feed message.
+pub const FEED_CAP: usize = MAX_CAP;
+/// The most entries one message carries.
+pub const MAX_ENTRIES: usize = 256;
+/// The most entries a [`RevocationView`] holds; an apply that would exceed it is refused (never truncated).
+pub const MAX_VIEW_ENTRIES: usize = 4096;
+/// The most member keys tried for one message (as decisions, OD-ID-30 (a)).
+pub const MAX_MEMBER_KEYS: usize = crate::decision::codec::MAX_MEMBER_KEYS;
+/// The longest certificate serial (X.509: at most 20 octets).
+const MAX_SERIAL: usize = 20;
+/// The longest qualifier.
+const MAX_QUALIFIER: usize = 256;
+/// The longest trust domain.
+const MAX_TRUST_DOMAIN: usize = 64;
+
+/// Entry reason: a newer admission of the same subject superseded it (the development verifier's re-admission).
+pub const REASON_SUPERSEDED: u64 = 1;
+
+// Payload keys (§3.16 table).
+const K_VERSION: u64 = 1;
+const K_CLUSTER_ID: u64 = 2;
+const K_TRUST_DOMAIN: u64 = 3;
+const K_GENERATION: u64 = 4;
+const K_BASE_GENERATION: u64 = 5;
+const K_ISSUED_AT_MS: u64 = 6;
+const K_ENTRIES: u64 = 7;
+const K_TRUST_BUNDLE_GENERATION: u64 = 8;
+const K_HEARTBEAT: u64 = 9;
+const FEED_KEYS: [u64; 9] = [
+    K_VERSION,
+    K_CLUSTER_ID,
+    K_TRUST_DOMAIN,
+    K_GENERATION,
+    K_BASE_GENERATION,
+    K_ISSUED_AT_MS,
+    K_ENTRIES,
+    K_TRUST_BUNDLE_GENERATION,
+    K_HEARTBEAT,
+];
+// Entry keys.
+const E_ID: u64 = 1;
+const E_SUBJECT: u64 = 2;
+const E_REASON: u64 = 3;
+const E_EFFECTIVE_GENERATION: u64 = 4;
+const E_EFFECTIVE_FROM_MS: u64 = 5;
+const E_ISSUED_BY: u64 = 6;
+const ENTRY_KEYS: [u64; 6] = [
+    E_ID,
+    E_SUBJECT,
+    E_REASON,
+    E_EFFECTIVE_GENERATION,
+    E_EFFECTIVE_FROM_MS,
+    E_ISSUED_BY,
+];
+// Subject codes (§3.16 order).
+const S_NODE: u64 = 1;
+const S_DEVICE_DECISION: u64 = 2;
+const S_SERVICE: u64 = 3;
+const S_CERTIFICATE: u64 = 4;
+const S_REFERENCE_SET: u64 = 5;
+const S_CONSOLE_BINDING: u64 = 8;
+
+/// What an entry revokes (§3.16 `subject`), the kinds this build applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// Every decision of the node, or (with `below_key_epoch`) those admitted under an `MK` epoch below it.
+    Node {
+        /// The node.
+        node_id: [u8; 16],
+        /// Only decisions whose `key_epoch` is below this.
+        below_key_epoch: Option<u64>,
+    },
+    /// A device lineage below a generation; also every service decision bound to it (§3.15 check 6).
+    DeviceDecision {
+        /// The device lineage's `AdmissionId`.
+        admission_id: [u8; 16],
+        /// Generations below this are revoked.
+        below_generation: u64,
+    },
+    /// Every service decision of `(node, role, qualifier)` below a generation, whatever its lineage.
+    Service {
+        /// The node.
+        node_id: [u8; 16],
+        /// SEAM-02 `ServiceRole` code.
+        role: u64,
+        /// The qualifier, if any; `None` matches only unqualified decisions.
+        qualifier: Option<String>,
+        /// Generations below this are revoked.
+        below_generation: u64,
+    },
+    /// The service decision bound to one certificate serial.
+    Certificate {
+        /// The serial's content octets.
+        serial: Vec<u8>,
+    },
+}
+
+impl Subject {
+    /// Whether this subject revokes `d`.
+    pub fn revokes(&self, d: &AdmissionDecision) -> bool {
+        let c = &d.common;
+        match self {
+            Subject::Node {
+                node_id,
+                below_key_epoch,
+            } => c.node_id == *node_id && below_key_epoch.is_none_or(|e| c.key_epoch < e),
+            Subject::DeviceDecision {
+                admission_id,
+                below_generation,
+            } => {
+                (d.service.is_none()
+                    && c.admission_id == *admission_id
+                    && c.generation < *below_generation)
+                    || d.service.as_ref().is_some_and(|s| {
+                        s.device_decision.0 == *admission_id
+                            && s.device_decision.1 < *below_generation
+                    })
+            }
+            Subject::Service {
+                node_id,
+                role,
+                qualifier,
+                below_generation,
+            } => d.service.as_ref().is_some_and(|s| {
+                c.node_id == *node_id
+                    && s.role == *role
+                    && s.qualifier == *qualifier
+                    && c.generation < *below_generation
+            }),
+            Subject::Certificate { serial } => d
+                .service
+                .as_ref()
+                .is_some_and(|s| !serial.is_empty() && s.cert_serial == *serial),
+        }
+    }
+
+    #[cfg(any(feature = "verifier", test))]
+    fn encode(&self) -> DValue {
+        match self {
+            Subject::Node {
+                node_id,
+                below_key_epoch,
+            } => DValue::Array(vec![
+                DValue::Uint(S_NODE),
+                DValue::Bytes(node_id.to_vec()),
+                below_key_epoch.map_or(DValue::Null, DValue::Uint),
+            ]),
+            Subject::DeviceDecision {
+                admission_id,
+                below_generation,
+            } => DValue::Array(vec![
+                DValue::Uint(S_DEVICE_DECISION),
+                DValue::Bytes(admission_id.to_vec()),
+                DValue::Uint(*below_generation),
+            ]),
+            Subject::Service {
+                node_id,
+                role,
+                qualifier,
+                below_generation,
+            } => DValue::Array(vec![
+                DValue::Uint(S_SERVICE),
+                DValue::Bytes(node_id.to_vec()),
+                DValue::Uint(*role),
+                qualifier
+                    .as_ref()
+                    .map_or(DValue::Null, |q| DValue::Text(q.clone())),
+                DValue::Uint(*below_generation),
+            ]),
+            Subject::Certificate { serial } => DValue::Array(vec![
+                DValue::Uint(S_CERTIFICATE),
+                DValue::Bytes(serial.clone()),
+            ]),
+        }
+    }
+
+    fn decode(v: &DValue) -> Result<Subject, FeedError> {
+        let DValue::Array(a) = v else {
+            return Err(FeedError::Malformed("subject is not an array"));
+        };
+        let code = match a.first() {
+            Some(DValue::Uint(c)) => *c,
+            _ => return Err(FeedError::Malformed("subject code")),
+        };
+        // §3.16 (SEAM-13): a subject kind this build cannot apply is refused, never skipped (fail closed).
+        if (S_REFERENCE_SET..=S_CONSOLE_BINDING).contains(&code) {
+            return Err(FeedError::UnsupportedSubject(code));
+        }
+        match (code, a.as_slice()) {
+            (S_NODE, [_, n, e]) => Ok(Subject::Node {
+                node_id: id16(n, "node_id")?,
+                below_key_epoch: match e {
+                    DValue::Null => None,
+                    DValue::Uint(x) => Some(*x),
+                    _ => return Err(FeedError::Malformed("below_key_epoch")),
+                },
+            }),
+            (S_DEVICE_DECISION, [_, id, g]) => Ok(Subject::DeviceDecision {
+                admission_id: id16(id, "admission_id")?,
+                below_generation: uint(g, "below_generation")?,
+            }),
+            (S_SERVICE, [_, n, r, q, g]) => Ok(Subject::Service {
+                node_id: id16(n, "node_id")?,
+                role: uint(r, "role")?,
+                qualifier: match q {
+                    DValue::Null => None,
+                    DValue::Text(t) if !t.is_empty() && t.len() <= MAX_QUALIFIER => Some(t.clone()),
+                    _ => return Err(FeedError::Malformed("qualifier")),
+                },
+                below_generation: uint(g, "below_generation")?,
+            }),
+            (S_CERTIFICATE, [_, DValue::Bytes(s)]) if !s.is_empty() && s.len() <= MAX_SERIAL => {
+                Ok(Subject::Certificate { serial: s.clone() })
+            }
+            (S_NODE | S_DEVICE_DECISION | S_SERVICE | S_CERTIFICATE, _) => {
+                Err(FeedError::Malformed("subject shape"))
+            }
+            _ => Err(FeedError::UnsupportedSubject(code)),
+        }
+    }
+}
+
+/// One feed entry (§3.16 key 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationEntry {
+    /// SEAM-02 kind 0x00E6 `RevocationId`.
+    pub id: [u8; 16],
+    /// What it revokes.
+    pub subject: Subject,
+    /// Why (for example [`REASON_SUPERSEDED`]); informational.
+    pub reason: u64,
+    /// The feed generation from which the entry is in force.
+    pub effective_generation: u64,
+    /// (0.8) The instant trust ended, never later than the message's `issued_at_ms` (rule 7).
+    pub effective_from_ms: u64,
+    /// The verifier member that issued it.
+    pub issued_by: [u8; 16],
+}
+
+/// One feed message: a snapshot (`base_generation` 0) or a delta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationFeed {
+    /// Key 2.
+    pub cluster_id: [u8; 16],
+    /// Key 3.
+    pub trust_domain: String,
+    /// Key 4: the `RevocationFeedGeneration` after applying this message.
+    pub generation: u64,
+    /// Key 5: the generation this delta extends; 0 for a snapshot.
+    pub base_generation: u64,
+    /// Key 6.
+    pub issued_at_ms: u64,
+    /// Key 7.
+    pub entries: Vec<RevocationEntry>,
+    /// Key 8.
+    pub trust_bundle_generation: u64,
+    /// Key 9: true exactly when `entries` is empty.
+    pub heartbeat: bool,
+}
+
+/// Why a feed message was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedError {
+    /// Larger than [`FEED_CAP`], or more than [`MAX_ENTRIES`] entries.
+    TooLarge,
+    /// More member keys than [`MAX_MEMBER_KEYS`].
+    TooManyMemberKeys,
+    /// Not a v1 COSE_Sign1 feed, a missing or unknown key, or a field out of its form.
+    Malformed(&'static str),
+    /// The content type is not [`CONTENT_TYPE`] (for example a decision).
+    WrongContentType,
+    /// No current member key verifies it, or more than one does.
+    UnknownSigner,
+    /// Another trust domain or cluster.
+    TrustDomainMismatch,
+    /// A delta whose base is not the held generation, a delta before any snapshot, or a generation that goes back.
+    NotNext,
+    /// A subject kind this build cannot apply.
+    UnsupportedSubject(u64),
+    /// The view would hold more than [`MAX_VIEW_ENTRIES`] entries.
+    ViewFull,
+    /// (§3.16 rule 3, 0.30 r10) `issued_at_ms` is later than the consumer's time plus the allowed skew: refused and
+    /// not applied, so a future-dated message cannot keep the feed fresh.
+    FutureDated,
+}
+
+impl FeedError {
+    /// The §6.1 code: the consumer holds no current verified feed.
+    pub fn code(&self) -> IdCode {
+        IdCode::RevocationFeedStale
+    }
+}
+
+impl core::fmt::Display for FeedError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "revocation feed refused: {self:?}")
+    }
+}
+
+impl std::error::Error for FeedError {}
+
+fn uint(v: &DValue, what: &'static str) -> Result<u64, FeedError> {
+    match v {
+        DValue::Uint(n) => Ok(*n),
+        _ => Err(FeedError::Malformed(what)),
+    }
+}
+
+fn id16(v: &DValue, what: &'static str) -> Result<[u8; 16], FeedError> {
+    match v {
+        DValue::Bytes(b) => b
+            .as_slice()
+            .try_into()
+            .map_err(|_| FeedError::Malformed(what)),
+        _ => Err(FeedError::Malformed(what)),
+    }
+}
+
+/// The value at uint key `k` of a map whose keys must all be in `allowed` (unknown keys refused).
+fn fields<'a>(
+    v: &'a DValue,
+    allowed: &[u64],
+    what: &'static str,
+) -> Result<impl Fn(u64) -> Result<&'a DValue, FeedError> + use<'a>, FeedError> {
+    let DValue::Map(m) = v else {
+        return Err(FeedError::Malformed(what));
+    };
+    for (k, _) in m {
+        match k {
+            DValue::Uint(k) if allowed.contains(k) => {}
+            _ => return Err(FeedError::Malformed(what)),
+        }
+    }
+    Ok(move |k: u64| {
+        m.iter()
+            .find(|(key, _)| *key == DValue::Uint(k))
+            .map(|(_, v)| v)
+            .ok_or(FeedError::Malformed(what))
+    })
+}
+
+#[cfg(any(feature = "verifier", test))]
+fn encode_payload(f: &RevocationFeed) -> DValue {
+    let entries = f
+        .entries
+        .iter()
+        .map(|e| {
+            DValue::Map(vec![
+                (DValue::Uint(E_ID), DValue::Bytes(e.id.to_vec())),
+                (DValue::Uint(E_SUBJECT), e.subject.encode()),
+                (DValue::Uint(E_REASON), DValue::Uint(e.reason)),
+                (
+                    DValue::Uint(E_EFFECTIVE_GENERATION),
+                    DValue::Uint(e.effective_generation),
+                ),
+                (
+                    DValue::Uint(E_EFFECTIVE_FROM_MS),
+                    DValue::Uint(e.effective_from_ms),
+                ),
+                (
+                    DValue::Uint(E_ISSUED_BY),
+                    DValue::Bytes(e.issued_by.to_vec()),
+                ),
+            ])
+        })
+        .collect();
+    DValue::Map(vec![
+        (DValue::Uint(K_VERSION), DValue::Uint(1)),
+        (
+            DValue::Uint(K_CLUSTER_ID),
+            DValue::Bytes(f.cluster_id.to_vec()),
+        ),
+        (
+            DValue::Uint(K_TRUST_DOMAIN),
+            DValue::Text(f.trust_domain.clone()),
+        ),
+        (DValue::Uint(K_GENERATION), DValue::Uint(f.generation)),
+        (
+            DValue::Uint(K_BASE_GENERATION),
+            DValue::Uint(f.base_generation),
+        ),
+        (DValue::Uint(K_ISSUED_AT_MS), DValue::Uint(f.issued_at_ms)),
+        (DValue::Uint(K_ENTRIES), DValue::Array(entries)),
+        (
+            DValue::Uint(K_TRUST_BUNDLE_GENERATION),
+            DValue::Uint(f.trust_bundle_generation),
+        ),
+        (DValue::Uint(K_HEARTBEAT), DValue::Bool(f.heartbeat)),
+    ])
+}
+
+fn decode_payload(v: &DValue) -> Result<RevocationFeed, FeedError> {
+    let get = fields(v, &FEED_KEYS, "feed key")?;
+    if uint(get(K_VERSION)?, "version")? != 1 {
+        return Err(FeedError::Malformed("version"));
+    }
+    let trust_domain = match get(K_TRUST_DOMAIN)? {
+        DValue::Text(t) if !t.is_empty() && t.len() <= MAX_TRUST_DOMAIN => t.clone(),
+        _ => return Err(FeedError::Malformed("trust_domain")),
+    };
+    let DValue::Array(raw) = get(K_ENTRIES)? else {
+        return Err(FeedError::Malformed("entries"));
+    };
+    if raw.len() > MAX_ENTRIES {
+        return Err(FeedError::TooLarge);
+    }
+    let mut entries = Vec::with_capacity(raw.len());
+    for e in raw {
+        let g = fields(e, &ENTRY_KEYS, "entry key")?;
+        entries.push(RevocationEntry {
+            id: id16(g(E_ID)?, "id")?,
+            subject: Subject::decode(g(E_SUBJECT)?)?,
+            reason: uint(g(E_REASON)?, "reason")?,
+            effective_generation: uint(g(E_EFFECTIVE_GENERATION)?, "effective_generation")?,
+            effective_from_ms: uint(g(E_EFFECTIVE_FROM_MS)?, "effective_from_ms")?,
+            issued_by: id16(g(E_ISSUED_BY)?, "issued_by")?,
+        });
+    }
+    let heartbeat = match get(K_HEARTBEAT)? {
+        DValue::Bool(b) => *b,
+        _ => return Err(FeedError::Malformed("heartbeat")),
+    };
+    let f = RevocationFeed {
+        cluster_id: id16(get(K_CLUSTER_ID)?, "cluster_id")?,
+        trust_domain,
+        generation: uint(get(K_GENERATION)?, "generation")?,
+        base_generation: uint(get(K_BASE_GENERATION)?, "base_generation")?,
+        issued_at_ms: uint(get(K_ISSUED_AT_MS)?, "issued_at_ms")?,
+        entries,
+        trust_bundle_generation: uint(get(K_TRUST_BUNDLE_GENERATION)?, "trust_bundle_generation")?,
+        heartbeat,
+    };
+    check_shape(&f)?;
+    Ok(f)
+}
+
+/// The structural rules every message satisfies, on both sides.
+fn check_shape(f: &RevocationFeed) -> Result<(), FeedError> {
+    if f.generation == 0 {
+        return Err(FeedError::Malformed("generation 0"));
+    }
+    if f.heartbeat != f.entries.is_empty() {
+        return Err(FeedError::Malformed(
+            "heartbeat is not exactly an empty message",
+        ));
+    }
+    if f.base_generation > f.generation
+        || (f.base_generation != 0 && !f.entries.is_empty() && f.base_generation == f.generation)
+    {
+        return Err(FeedError::Malformed("base_generation"));
+    }
+    if f.entries
+        .iter()
+        .any(|e| e.effective_generation > f.generation || e.effective_generation == 0)
+    {
+        return Err(FeedError::Malformed("effective_generation"));
+    }
+    Ok(())
+}
+
+/// Sign a feed message with `sign` (ES256, fixed `r || s`). Only the verifier signs feeds, through
+/// `AdmissionSigner::sign_feed`.
+#[cfg(any(feature = "verifier", test))]
+pub(crate) fn sign_feed(
+    f: &RevocationFeed,
+    sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, FeedError> {
+    if f.entries.len() > MAX_ENTRIES {
+        return Err(FeedError::TooLarge);
+    }
+    check_shape(f)?;
+    let mut header = Sign1Header::new(CoseAlg::Es256);
+    header.content_type = Some(CONTENT_TYPE.to_owned());
+    let out = sign1(&header, &encode_payload(f), EXTERNAL_AAD, sign)
+        .map_err(|_| FeedError::Malformed("not signable"))?;
+    if out.len() > FEED_CAP {
+        return Err(FeedError::TooLarge);
+    }
+    Ok(out)
+}
+
+/// Verify a feed message with exactly one of `member_keys` (as decisions, OD-ID-30 (a)) and decode it. Returns the
+/// message and the member whose key verified it.
+pub fn verify_feed(
+    bytes: &[u8],
+    member_keys: &[MemberKey<'_>],
+) -> Result<(RevocationFeed, [u8; 16]), FeedError> {
+    if bytes.len() > FEED_CAP {
+        return Err(FeedError::TooLarge);
+    }
+    if member_keys.len() > MAX_MEMBER_KEYS {
+        return Err(FeedError::TooManyMemberKeys);
+    }
+    let mut content_ok = false;
+    let mut matched = Vec::new();
+    let verified = verify1(bytes, FEED_CAP, EXTERNAL_AAD, |header, tbs, signature| {
+        content_ok =
+            header.content_type.as_deref() == Some(CONTENT_TYPE) && header.alg == CoseAlg::Es256;
+        if !content_ok {
+            return false;
+        }
+        for (i, k) in member_keys.iter().enumerate() {
+            if UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, k.public_key)
+                .verify(tbs, signature)
+                .is_ok()
+            {
+                matched.push(i);
+            }
+        }
+        matched.len() == 1
+    });
+    let verified = match verified {
+        Ok(v) => v,
+        Err(Sign1Error::BadSignature) if !content_ok => return Err(FeedError::WrongContentType),
+        Err(Sign1Error::BadSignature) => return Err(FeedError::UnknownSigner),
+        Err(_) => return Err(FeedError::Malformed("not a v1 COSE_Sign1")),
+    };
+    let [i] = matched.as_slice() else {
+        return Err(FeedError::UnknownSigner);
+    };
+    let signer = member_keys
+        .get(*i)
+        .ok_or(FeedError::UnknownSigner)?
+        .member_id;
+    Ok((decode_payload(&verified.payload)?, signer))
+}
+
+/// A consumer's installed feed: the generation it holds and every entry it has installed.
+#[derive(Debug, Clone)]
+pub struct RevocationView {
+    trust_domain: String,
+    cluster_id: [u8; 16],
+    generation: Option<u64>,
+    entries: Vec<RevocationEntry>,
+    /// The `issued_at_ms` of the last message applied (§3.16 rule 3's age is measured from it, never from arrival).
+    last_issued_at_ms: Option<u64>,
+}
+
+impl RevocationView {
+    /// An empty view for the feed of `trust_domain` and `cluster_id`; it holds no generation until a snapshot.
+    pub fn new(trust_domain: &str, cluster_id: [u8; 16]) -> Self {
+        Self {
+            trust_domain: trust_domain.to_owned(),
+            cluster_id,
+            generation: None,
+            entries: Vec::new(),
+            last_issued_at_ms: None,
+        }
+    }
+
+    /// The generation held, or `None` before the first snapshot.
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    /// The installed entries.
+    pub fn entries(&self) -> &[RevocationEntry] {
+        &self.entries
+    }
+
+    /// Verify and apply one message. A snapshot (`base_generation` 0) is accepted at or above the held generation; a
+    /// delta only when its base is the held generation. Entries are added (by `id`), never removed. Returns the
+    /// generation now held. A refused message changes nothing.
+    ///
+    /// # Errors
+    /// Every [`FeedError`]; each is `ID_REVOCATION_FEED_STALE` to the consumer.
+    pub fn apply(&mut self, bytes: &[u8], member_keys: &[MemberKey<'_>]) -> Result<u64, FeedError> {
+        self.apply_checked(bytes, member_keys, None)
+    }
+
+    /// [`RevocationView::apply`] at the consumer's time `now_ms` (§3.16 rule 3, 0.30 r10): a message whose
+    /// `issued_at_ms` is later than `now_ms + max_skew_ms` is refused ([`FeedError::FutureDated`]) and not applied, so
+    /// it cannot keep the feed fresh. `now_ms` is SEAM-06 `QualifiedNow.upper` in production; a development bed passes
+    /// its named stand-in for it.
+    ///
+    /// # Errors
+    /// As [`RevocationView::apply`], and [`FeedError::FutureDated`].
+    pub fn apply_at(
+        &mut self,
+        bytes: &[u8],
+        member_keys: &[MemberKey<'_>],
+        now_ms: u64,
+        max_skew_ms: u64,
+    ) -> Result<u64, FeedError> {
+        self.apply_checked(bytes, member_keys, Some(now_ms.saturating_add(max_skew_ms)))
+    }
+
+    /// The age of the feed at `now_ms` (§3.16 rule 3): `now_ms` minus the `issued_at_ms` of the last message applied;
+    /// `None` before the first.
+    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.last_issued_at_ms.map(|t| now_ms.saturating_sub(t))
+    }
+
+    /// Whether the feed is current at `now_ms` (§3.16 rule 3): a snapshot is held and the last applied message is at
+    /// most `max_staleness_ms` old. A consumer refuses new grants that need current revocation knowledge otherwise.
+    pub fn is_fresh(&self, now_ms: u64, max_staleness_ms: u64) -> bool {
+        self.generation.is_some() && self.age_ms(now_ms).is_some_and(|a| a <= max_staleness_ms)
+    }
+
+    fn apply_checked(
+        &mut self,
+        bytes: &[u8],
+        member_keys: &[MemberKey<'_>],
+        latest_ms: Option<u64>,
+    ) -> Result<u64, FeedError> {
+        let (f, _) = verify_feed(bytes, member_keys)?;
+        // SEAM-13 INV-ID-10: §3.16 rule 3, a future-dated message is refused and never refreshes the feed
+        if latest_ms.is_some_and(|l| f.issued_at_ms > l) {
+            return Err(FeedError::FutureDated);
+        }
+        if f.trust_domain != self.trust_domain || f.cluster_id != self.cluster_id {
+            return Err(FeedError::TrustDomainMismatch);
+        }
+        // SEAM-13 INV-ID-10: the generation never goes back, and a delta extends exactly what is held
+        match (f.base_generation, self.generation) {
+            (0, Some(held)) if f.generation < held => return Err(FeedError::NotNext),
+            (0, _) => {}
+            (base, Some(held)) if base == held => {}
+            _ => return Err(FeedError::NotNext),
+        }
+        let new: Vec<&RevocationEntry> = f
+            .entries
+            .iter()
+            .filter(|e| !self.entries.iter().any(|h| h.id == e.id))
+            .collect();
+        if self.entries.len().saturating_add(new.len()) > MAX_VIEW_ENTRIES {
+            return Err(FeedError::ViewFull);
+        }
+        self.entries.extend(new.into_iter().cloned());
+        self.generation = Some(f.generation);
+        // never moves back: a delayed message does not make the feed look older than one already applied
+        self.last_issued_at_ms = Some(
+            self.last_issued_at_ms
+                .map_or(f.issued_at_ms, |t| t.max(f.issued_at_ms)),
+        );
+        Ok(f.generation)
+    }
+
+    /// Whether an installed entry revokes `d`.
+    pub fn revokes(&self, d: &AdmissionDecision) -> bool {
+        self.entries.iter().any(|e| e.subject.revokes(d))
+    }
+
+    /// `decision::verify_decision` with this view's entries applied at the §3.10 rule 2 revocation step (with
+    /// `ctx.is_revoked` still consulted). A decision an installed entry covers is [`DecisionError::Revoked`]
+    /// (`ID_ADMISSION_REVOKED`). A view that holds no snapshot yet refuses nothing by itself: a consumer that requires a
+    /// current feed checks [`RevocationView::generation`] first.
+    ///
+    /// # Errors
+    /// As `verify_decision`.
+    pub fn verify_decision(
+        &self,
+        bytes: &[u8],
+        ctx: &VerifyContext<'_>,
+    ) -> Result<VerifiedDecision, DecisionError> {
+        verify_decision_with(bytes, ctx, &|d| self.revokes(d))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+
+    const TD: &str = "dev-0123456789abcdef";
+    const CL: [u8; 16] = [0xC1; 16];
+
+    struct Key(EcdsaKeyPair, [u8; 16]);
+
+    impl Key {
+        fn new(id: u8) -> Self {
+            Key(
+                EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap(),
+                [id; 16],
+            )
+        }
+        fn member(&self) -> MemberKey<'_> {
+            MemberKey {
+                member_id: self.1,
+                public_key: self.0.public_key().as_ref(),
+            }
+        }
+        fn sign(&self, f: &RevocationFeed) -> Result<Vec<u8>, FeedError> {
+            sign_feed(f, |tbs| {
+                self.0
+                    .sign(&SystemRandom::new(), tbs)
+                    .ok()
+                    .map(|s| s.as_ref().to_vec())
+            })
+        }
+    }
+
+    fn entry(id: u8, generation: u64, subject: Subject) -> RevocationEntry {
+        RevocationEntry {
+            id: [id; 16],
+            subject,
+            reason: REASON_SUPERSEDED,
+            effective_generation: generation,
+            effective_from_ms: 1_000,
+            issued_by: [0x4D; 16],
+        }
+    }
+
+    fn feed(base: u64, generation: u64, entries: Vec<RevocationEntry>) -> RevocationFeed {
+        RevocationFeed {
+            cluster_id: CL,
+            trust_domain: TD.to_owned(),
+            generation,
+            base_generation: base,
+            issued_at_ms: 2_000,
+            heartbeat: entries.is_empty(),
+            entries,
+            trust_bundle_generation: 1,
+        }
+    }
+
+    fn service(node: u8, below: u64) -> Subject {
+        Subject::Service {
+            node_id: [node; 16],
+            role: 5,
+            qualifier: None,
+            below_generation: below,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_then_deltas_apply_in_order_and_round_trip() {
+        let k = Key::new(1);
+        let mut v = RevocationView::new(TD, CL);
+        let snap = feed(0, 10, vec![entry(1, 10, service(7, 10))]);
+        let bytes = k.sign(&snap).unwrap();
+        assert_eq!(verify_feed(&bytes, &[k.member()]).unwrap().0, snap);
+        assert_eq!(v.apply(&bytes, &[k.member()]), Ok(10));
+        // a heartbeat at the held generation, then a delta extending it
+        assert_eq!(
+            v.apply(&k.sign(&feed(10, 10, vec![])).unwrap(), &[k.member()]),
+            Ok(10)
+        );
+        let d = feed(
+            10,
+            12,
+            vec![entry(2, 12, Subject::Certificate { serial: vec![9] })],
+        );
+        assert_eq!(v.apply(&k.sign(&d).unwrap(), &[k.member()]), Ok(12));
+        assert_eq!(v.entries().len(), 2);
+        // a later snapshot with fewer entries lifts nothing that is installed
+        assert_eq!(
+            v.apply(&k.sign(&feed(0, 20, vec![])).unwrap(), &[k.member()]),
+            Ok(20)
+        );
+        assert_eq!(v.entries().len(), 2);
+    }
+
+    #[test]
+    fn a_wrong_base_a_step_back_or_a_delta_first_is_refused_and_changes_nothing() {
+        let k = Key::new(1);
+        let mut v = RevocationView::new(TD, CL);
+        let delta = k
+            .sign(&feed(5, 6, vec![entry(1, 6, service(7, 6))]))
+            .unwrap();
+        assert_eq!(
+            v.apply(&delta, &[k.member()]),
+            Err(FeedError::NotNext),
+            "a delta before any snapshot"
+        );
+        v.apply(&k.sign(&feed(0, 10, vec![])).unwrap(), &[k.member()])
+            .unwrap();
+        let wrong = k
+            .sign(&feed(9, 11, vec![entry(1, 11, service(7, 11))]))
+            .unwrap();
+        assert_eq!(
+            v.apply(&wrong, &[k.member()]),
+            Err(FeedError::NotNext),
+            "a delta from another base"
+        );
+        let back = k.sign(&feed(0, 9, vec![])).unwrap();
+        assert_eq!(
+            v.apply(&back, &[k.member()]),
+            Err(FeedError::NotNext),
+            "a snapshot that goes back"
+        );
+        assert_eq!((v.generation(), v.entries().len()), (Some(10), 0));
+    }
+
+    #[test]
+    fn a_foreign_key_another_domain_or_a_decision_is_refused() {
+        let (k, other) = (Key::new(1), Key::new(2));
+        let mut v = RevocationView::new(TD, CL);
+        let bytes = other.sign(&feed(0, 10, vec![])).unwrap();
+        assert_eq!(
+            v.apply(&bytes, &[k.member()]),
+            Err(FeedError::UnknownSigner)
+        );
+        let mut f = feed(0, 10, vec![]);
+        f.trust_domain = "dev-ffffffffffffffff".to_owned();
+        assert_eq!(
+            v.apply(&k.sign(&f).unwrap(), &[k.member()]),
+            Err(FeedError::TrustDomainMismatch)
+        );
+        assert_eq!(v.generation(), None);
+        assert_eq!(
+            FeedError::UnknownSigner.code().as_str(),
+            "ID_REVOCATION_FEED_STALE"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_unsupported_subject_is_refused_never_skipped() {
+        let k = Key::new(1);
+        for code in [S_REFERENCE_SET, 6, 7, S_CONSOLE_BINDING, 99] {
+            let f = feed(0, 10, vec![entry(1, 10, service(7, 10))]);
+            let mut payload = encode_payload(&f);
+            // replace the subject with [code, h'00']
+            if let DValue::Map(m) = &mut payload {
+                for (key, val) in m.iter_mut() {
+                    if *key == DValue::Uint(K_ENTRIES)
+                        && let DValue::Array(es) = val
+                        && let Some(DValue::Map(e)) = es.first_mut()
+                    {
+                        for (ek, ev) in e.iter_mut() {
+                            if *ek == DValue::Uint(E_SUBJECT) {
+                                *ev =
+                                    DValue::Array(vec![DValue::Uint(code), DValue::Bytes(vec![0])]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut header = Sign1Header::new(CoseAlg::Es256);
+            header.content_type = Some(CONTENT_TYPE.to_owned());
+            let bytes = sign1(&header, &payload, EXTERNAL_AAD, |tbs| {
+                k.0.sign(&SystemRandom::new(), tbs)
+                    .ok()
+                    .map(|s| s.as_ref().to_vec())
+            })
+            .unwrap();
+            let mut v = RevocationView::new(TD, CL);
+            assert_eq!(
+                v.apply(&bytes, &[k.member()]),
+                Err(FeedError::UnsupportedSubject(code))
+            );
+            assert_eq!(v.generation(), None);
+        }
+    }
+
+    #[test]
+    fn the_shape_rules_hold_on_the_signing_side_too() {
+        let k = Key::new(1);
+        let mut f = feed(0, 10, vec![]);
+        f.heartbeat = false;
+        assert!(k.sign(&f).is_err(), "an empty message must be a heartbeat");
+        assert!(k.sign(&feed(0, 0, vec![])).is_err(), "generation 0");
+        assert!(
+            k.sign(&feed(0, 10, vec![entry(1, 11, service(7, 11))]))
+                .is_err(),
+            "an entry effective after the message"
+        );
+    }
+
+    #[test]
+    fn staleness_is_the_age_of_the_last_applied_message_and_a_future_dated_one_is_refused() {
+        let k = Key::new(1);
+        let mut v = RevocationView::new(TD, CL);
+        // no snapshot yet: never fresh
+        assert!(!v.is_fresh(2_000, 120_000));
+        // issued_at 2_000; at now 1_500 with 1_000 skew it is within the skew and applies
+        assert_eq!(
+            v.apply_at(
+                &k.sign(&feed(0, 10, vec![])).unwrap(),
+                &[k.member()],
+                1_500,
+                1_000
+            ),
+            Ok(10)
+        );
+        assert_eq!(v.age_ms(2_500), Some(500));
+        assert!(v.is_fresh(122_000, 120_000), "exactly max_staleness old");
+        assert!(!v.is_fresh(122_001, 120_000), "older than max_staleness");
+        // DENY: issued_at 2_000 at now 500 with 1_000 skew is future-dated: refused, nothing changes
+        let mut w = RevocationView::new(TD, CL);
+        assert_eq!(
+            w.apply_at(
+                &k.sign(&feed(0, 10, vec![])).unwrap(),
+                &[k.member()],
+                500,
+                1_000
+            ),
+            Err(FeedError::FutureDated)
+        );
+        assert_eq!((w.generation(), w.age_ms(500)), (None, None));
+        // a heartbeat issued later refreshes the age; an older one never moves it back
+        let mut later = feed(10, 10, vec![]);
+        later.issued_at_ms = 50_000;
+        v.apply_at(&k.sign(&later).unwrap(), &[k.member()], 50_000, 0)
+            .unwrap();
+        assert_eq!(v.age_ms(60_000), Some(10_000));
+        v.apply_at(
+            &k.sign(&feed(10, 10, vec![])).unwrap(),
+            &[k.member()],
+            60_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v.age_ms(60_000), Some(10_000));
+    }
+}

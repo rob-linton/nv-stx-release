@@ -22,7 +22,7 @@ use nv_stx_kernel::authority::{
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_rpc::exec::{
     BUCKET_OPERATION_CREATE, BUCKET_OPERATION_DELETE, BUCKET_OPERATION_DELETE_POLICY,
-    BUCKET_OPERATION_PUT_POLICY,
+    BUCKET_OPERATION_PUT_POLICY, BUCKET_OPERATION_PUT_VERSIONING,
 };
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -264,6 +264,14 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Vec::new(),
                 SuccessOutcome::DeleteBucketPolicy,
             ),
+            // S4.6 slice 1: the one-byte state; storage's version-lifecycle provider decides it
+            BucketWrite::PutVersioning(status) => (
+                cap_op::PUT_BUCKET_VERSIONING,
+                BUCKET_OPERATION_PUT_VERSIONING,
+                px::BUCKET_OP_PUT_VERSIONING,
+                vec![status.wire()],
+                SuccessOutcome::PutBucketVersioning,
+            ),
         };
         let peer = exec.peer();
         let scope = *d.authority.scope();
@@ -365,6 +373,30 @@ impl<C: MonotonicClock> Pipeline<C> {
             Err(S3Error::code(err::ERR_FEATURE_NOT_INSTALLED))
         }
     }
+
+    /// S4.6 slice 1: PutBucketVersioning's `VersioningConfiguration`, read through CP-021's validator under the
+    /// re-fetched grant `key` (`put_bucket_versioning_args` bounded it at 1 KiB), its named digest checked over the
+    /// whole body first (SEAM-07 INV-S3-20), then parsed by CP-021.
+    ///
+    /// # Errors
+    /// The body's [`S3Error`]; `400 BadDigest` for a body that does not match its named digest; CP-021's
+    /// `parse_versioning` refusals.
+    pub(super) async fn versioning_body<R: AsyncBufRead + Unpin>(
+        &self,
+        p: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        header: &MetaHeader,
+        key: &dyn nv_stx_s3::sigv4::SigningKeyProvider,
+        body: &mut R,
+    ) -> Result<nv_stx_cp_021_s3::bucket::VersioningStatus, S3Error> {
+        let args = nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(p)?;
+        let validator = self.adapter.body_validator(p, ev, key)?;
+        let document = read_body(p, header, validator, body).await?;
+        if let Some(digest) = &args.digest {
+            nv_stx_cp_021_s3::delete::check_digest(digest, &document)?;
+        }
+        nv_stx_cp_021_s3::bucket::parse_versioning(&document)
+    }
 }
 
 /// Which write [`Pipeline::bucket_write`] sends.
@@ -375,6 +407,8 @@ pub(super) enum BucketWrite {
     PutPolicy(Vec<u8>),
     /// DeleteBucketPolicy: the bucket's document becomes the owner-only one.
     DeletePolicy,
+    /// PutBucketVersioning (S4.6 slice 1) with the `Status` CP-021's parser accepted.
+    PutVersioning(nv_stx_cp_021_s3::bucket::VersioningStatus),
 }
 
 /// What one DeleteBucket carries past its bucket decision and `from_s3`.

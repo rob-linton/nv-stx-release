@@ -156,6 +156,7 @@ impl Flat {
         self.b(&format!("{p}node_id"), &l.node_id);
         self.s(&format!("{p}service"), &l.service);
         self.u(&format!("{p}boot_epoch"), l.boot_epoch);
+        self.b(&format!("{p}console_id"), &l.console_id);
     }
 
     fn common(&mut self, p: &str, c: &proto::MgtCommon) {
@@ -431,6 +432,18 @@ impl Flat {
                     f.s(&format!("{p}alg_credential"), &x.alg_credential);
                     f.s(&format!("{p}alg_desired_state"), &x.alg_desired_state);
                 }
+                Some(Details::ConDevSessionInvalidated(x)) => {
+                    let p = f.m("details.con_dev_session_invalidated");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.u(&format!("{p}pinned_epoch"), x.pinned_epoch);
+                    f.u(&format!("{p}observed_epoch"), x.observed_epoch);
+                    f.u(&format!("{p}observed_mode"), u64::from(x.observed_mode));
+                }
+                Some(Details::ConDesiredStateUpdated(x)) => {
+                    let p = f.m("details.con_desired_state_updated");
+                    f.u(&format!("{p}from_revision"), x.from_revision);
+                    f.u(&format!("{p}to_revision"), x.to_revision);
+                }
                 Some(Details::ConDelegationUpdated(x)) => {
                     let p = f.m("details.con_delegation_updated");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -439,6 +452,10 @@ impl Flat {
                     f.u(&format!("{p}to_revision"), x.to_revision);
                     f.b(&format!("{p}approval_groups"), &x.approval_groups);
                     f.b(&format!("{p}effective_groups"), &x.effective_groups);
+                }
+                Some(Details::ConDeviceGroupChanged(x)) => {
+                    let p = f.m("details.con_device_group_changed");
+                    f.u(&format!("{p}change"), u64::from(x.change));
                 }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
@@ -472,6 +489,10 @@ impl Flat {
                         &format!("{p}unreadable_skipped"),
                         u64::from(x.unreadable_skipped),
                     );
+                }
+                Some(Details::TelAuditRefusalCeilingReached(x)) => {
+                    let p = f.m("details.tel_audit_refusal_ceiling_reached");
+                    f.u(&format!("{p}ceiling"), x.ceiling);
                 }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");

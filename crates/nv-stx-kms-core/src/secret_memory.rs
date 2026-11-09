@@ -288,6 +288,9 @@ impl fmt::Debug for SecretSlot {
     }
 }
 
+// SEAM-18 INV-TEL-07: arena key bytes have no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for SecretSlot {}
+
 #[cfg(target_os = "linux")]
 impl SecretArena {
     /// Creates an arena of `capacity` bytes divided into slots of `slot_len` bytes (the mapping is rounded up to whole

@@ -36,6 +36,15 @@
 //! `put.admit` answered by a provider, adds an `ext` object of [`HookSpan`]'s catalogue names, the package's release
 //! digest and the outcome's code name, never a value taken from the request. The zero-plugin host runs no hook and
 //! writes no `ext.hook` line.
+//!
+//! META spans (R4 instrumented cell, lane nv-stx4, XO ruling of 8 November 2026): each C2 META call storage serves for
+//! the lb on a session's concurrent path (`acceptor::MetaInflight`) writes one line in the child form above, `op` its
+//! method (`meta.lookup_credential`, `meta.read_policy_state`, `meta.resolve_read`, `meta.list_*`, the lb's own
+//! child class names, so the two halves join by `request_id` and `op`), `calls` 1, under the lb's root span (the
+//! envelope trace's `parent_span_id`), and `duration_ns` the host's call: from the hand-off to CP-019's `serve_meta`
+//! task to its answer. The lb's class less this line is the C2 round trip outside CP-019 (the session, the frames,
+//! the queueing). Nothing of the body is read. A META call answered on the session thread (no wake pair, or one that
+//! arrives during an EXEC stream) writes none.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -67,6 +76,7 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Part(_)) => "upload_part",
         Some(Kind::Upload(_)) => "upload",
         Some(Kind::Complete(_)) => "complete",
+        Some(Kind::Metadata(_)) => "tagging",
         Some(Kind::Bucket(_)) => "bucket",
         Some(Kind::Principal(_)) => "principal",
         None => "unknown",
@@ -366,6 +376,62 @@ fn hex(b: &[u8]) -> String {
             let _ = write!(s, "{x:02x}");
             s
         })
+}
+
+/// The `op` of a META call's span: the lb's child class name for its method.
+pub(crate) fn meta_op(method: u32) -> &'static str {
+    use nv_stx_rpc::meta::method;
+    match method {
+        method::RESOLVE_READ => "meta.resolve_read",
+        method::LOOKUP_CREDENTIAL => "meta.lookup_credential",
+        method::READ_POLICY_STATE => "meta.read_policy_state",
+        method::LIST_OBJECTS => "meta.list_objects",
+        method::LIST_BUCKETS => "meta.list_buckets",
+        method::LIST_UPLOADS => "meta.list_uploads",
+        method::LIST_PARTS => "meta.list_parts",
+        _ => "meta.unknown",
+    }
+}
+
+/// One META call's span (module doc), from its hand-off to the host to its answer.
+#[derive(Debug)]
+pub(crate) struct MetaSpan {
+    /// The call's envelope IDs and trace only (never its body).
+    env: proto::Envelope,
+    op: &'static str,
+    timer: Timer,
+}
+
+impl MetaSpan {
+    /// Starts the span of the META call on `env` (taken: its IDs and trace, never its body).
+    pub(crate) fn begin(env: &proto::Envelope) -> Self {
+        Self {
+            env: proto::Envelope {
+                ids: env.ids.clone(),
+                trace: env.trace.clone(),
+                ..proto::Envelope::default()
+            },
+            op: meta_op(env.method),
+            timer: Timer::start(),
+        }
+    }
+
+    /// Ends the span: queues its line on `sink` if the trace is kept (sampled, forced, or a failure within the error
+    /// cap), failed unless `ok`.
+    pub(crate) fn end(self, sink: &ExecSpans, ok: bool) {
+        if !sink.attached() {
+            return;
+        }
+        let trace = TraceContext::decode(&self.env.trace).ok();
+        let flags = trace.map_or_else(TraceFlags::default, |t| t.flags);
+        if !SAMPLER.keep(flags, !ok, now_s()) {
+            return;
+        }
+        let mut c = Child::new(self.op);
+        c.add(self.timer, ok);
+        let parent = trace.map_or([0; 8], |t| t.parent_span_id);
+        sink.record(&child_line(&self.env, parent, &c));
+    }
 }
 
 /// The span sink: unattached until the pool is hosted, then a bounded spool file behind its writer thread (D36: the

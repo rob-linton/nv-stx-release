@@ -991,6 +991,144 @@ fn put_bucket_policy_never_reaches_another_namespace_or_scope() {
     );
 }
 
+fn versioning<'a>(
+    s: &'a MetadataScope,
+    b: u8,
+    to: Versioning,
+    c: u8,
+) -> PutBucketVersioningRequest<'a> {
+    PutBucketVersioningRequest {
+        scope: s,
+        bucket: bucket(b),
+        to,
+        commit_id: commit(c),
+    }
+}
+
+fn versioning_of(mem: &Mem, s: &MetadataScope, b: u8) -> i32 {
+    mem.get::<BucketRecord>(s, &BucketRecordKey { bucket: bucket(b) })
+        .unwrap()
+        .record
+        .versioning
+}
+
+/// S4.6 slice 1 PRESERVE: the admitted state is stored in the record, and the provider sees the record's state read for
+/// update as `from` (Unversioned on a new bucket, then the state the last write stored).
+#[test]
+fn put_bucket_versioning_stores_the_state_the_provider_admitted() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let put = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    let seen = std::sync::Mutex::new(Vec::new());
+    let admit = |from, to| {
+        seen.lock().unwrap().push((from, to));
+        Ok(())
+    };
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&put, 0x30, Versioning::Enabled, 0x60),
+        &admit,
+    ))
+    .unwrap();
+    assert_eq!(versioning_of(&mem, &put, 0x30), Versioning::Enabled as i32);
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&put, 0x30, Versioning::Suspended, 0x61),
+        &admit,
+    ))
+    .unwrap();
+    assert_eq!(
+        versioning_of(&mem, &put, 0x30),
+        Versioning::Suspended as i32
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (Versioning::Unversioned, Versioning::Enabled),
+            (Versioning::Enabled, Versioning::Suspended)
+        ]
+    );
+}
+
+/// S4.6 slice 1 DENY: the provider's refusal is the answer and nothing is written; another namespace's scope is concealed
+/// as absent; a scope of another operation and a state other than Enabled or Suspended are refused before anything is
+/// read (the provider is never asked); a bucket no longer Active is not found. PRESERVE: the owner's scope, after.
+#[test]
+fn put_bucket_versioning_writes_nothing_the_provider_or_the_scope_refuses() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let before = mem.snapshot();
+    let put = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    let refuse_all = |_, _| Err(refuse(err::ERR_UNSUPPORTED));
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&put, 0x30, Versioning::Enabled, 0x60),
+            &refuse_all,
+        ))),
+        err::ERR_UNSUPPORTED
+    );
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let counting = |_, _| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let foreign = scope(B, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&foreign, 0x30, Versioning::Enabled, 0x61),
+            &counting,
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    for s in [
+        scope(A, OWNER, None),
+        scope(A, OWNER, Some(OP_PUT_BUCKET_POLICY)),
+        scope(A, OWNER, Some(OP_DELETE_BUCKET)),
+    ] {
+        assert_eq!(
+            code(block_on(put_bucket_versioning(
+                &mem,
+                &versioning(&s, 0x30, Versioning::Enabled, 0x62),
+                &counting,
+            ))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    for to in [Versioning::Unversioned, Versioning::Unspecified] {
+        assert_eq!(
+            code(block_on(put_bucket_versioning(
+                &mem,
+                &versioning(&put, 0x30, to, 0x63),
+                &counting,
+            ))),
+            md::MD_BOUND_EXCEEDED
+        );
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the provider was asked");
+    assert_eq!(mem.snapshot(), before, "a refused write touched the store");
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&put, 0x30, Versioning::Enabled, 0x64),
+        &counting,
+    ))
+    .unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x65))).unwrap();
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&put, 0x30, Versioning::Suspended, 0x66),
+            &counting,
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
 // CreatePrincipal's unit half reuses this in-memory authority (S1.14 task 3). `#[cfg(test)]` on the declaration
 // itself, so SEAM-01's check-layers (INV-WS-40) sees the file as dev-only code
 #[cfg(test)]
