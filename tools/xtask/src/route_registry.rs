@@ -614,6 +614,11 @@ fn openapi_operation(row: &Row) -> Value {
         );
     }
     op.insert("x-nv-stx-dev-only".into(), json!(row.dev_only));
+    // S0.7 WP-M0-07 task 7 (the API's limit schema): the request-body bound the host enforces (413 above it), on every
+    // row that takes a body; a bodiless row has none
+    if let Some(n) = row.body.max_bytes {
+        op.insert("x-nv-stx-max-body-bytes".into(), json!(n));
+    }
     let security = if row.class.kind == "local_only" {
         json!([{ "localRoot": [] }])
     } else if (row.method.as_str(), row.path_template.as_str()) == AUTH_ENTRY {
@@ -924,6 +929,8 @@ mod tests {
         assert_eq!(op["x-nv-stx-action"], "mgmt:things.get");
         assert_eq!(op["x-nv-stx-roles"], json!(["node.admin"]));
         assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
+        // a bodiless row publishes no body bound
+        assert!(op.get("x-nv-stx-max-body-bytes").is_none(), "{op}");
         assert_eq!(op["security"], json!([{ "session": [] }]));
         assert_eq!(op["responses"]["404"]["description"], "gone");
         assert_eq!(
@@ -1112,6 +1119,29 @@ mod tests {
         let out = generate_from(&reg(&rows), FRAME).unwrap();
         assert!(out[0].1.contains("roles: &[],"), "{}", out[0].1);
         assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
+    }
+
+    /// S0.7 WP-M0-07 task 7: a JSON or chunk row publishes its request-body bound as `x-nv-stx-max-body-bytes`, the
+    /// registry's `max_bytes` exactly; a bodiless row publishes none (checked in the generation test).
+    #[test]
+    fn a_body_row_publishes_its_body_bound() {
+        let json_row = row("things.create", "POST", "/v1/things")
+            .replace(
+                r#""body":{"kind":"none"}"#,
+                r#""body":{"kind":"json","max_bytes":4096}"#,
+            )
+            .replace(
+                r#""response_schema":"MeView""#,
+                r#""request_schema":"MeView","response_schema":"MeView""#,
+            );
+        let mut rows = good();
+        rows.push(json_row);
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        assert_eq!(
+            doc["paths"]["/v1/things"]["post"]["x-nv-stx-max-body-bytes"],
+            json!(4096)
+        );
     }
 
     /// DENY: templates whose parameter is not {snake_case}, has no schema, repeats, or whose literal is malformed.
