@@ -86,7 +86,8 @@ upload-progress-v1 = {
 }
 
 artifact-kind = "core" / "data-service" / "kms-service" / "management-service" / "provider" / "plugin" /
-                "native-dependency" / "third-party-runtime" / "debug-tool" / "profile"
+                "native-dependency" / "third-party-runtime" / "profile"
+; "debug-tool": retired by operator ruling q78; never reuse (a record naming it does not decode)
 upload-text = tstr .size (1..256)
 
 ; upload states (append-only, never 0): 1 open, 2 completing, 3 verified, 4 failed, 5 aborted, 6 expired

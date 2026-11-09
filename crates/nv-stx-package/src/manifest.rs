@@ -19,7 +19,8 @@ pub const MAX_ARTIFACT_BYTES: u64 = 2_147_483_648;
 pub const MAX_FILES: usize = 4096;
 
 /// `artifact_kind` (OD-DEP-09, closed in draft): declared in `nv-stx-types` (SEAM-02 §3.7c, 0.15) so L1 crates can
-/// carry it, with the same ten kebab-case values; re-exported here so every `manifest::ArtifactKind` path is unchanged.
+/// carry it, with the same nine kebab-case values (`debug-tool` retired by operator ruling q78); re-exported here so
+/// every `manifest::ArtifactKind` path is unchanged.
 pub use nv_stx_types::ArtifactKind;
 
 /// `execution_class` (privilege class of the same native target).
@@ -36,7 +37,7 @@ pub enum ExecutionClass {
     AuthProvider,
     IntegrationAdapter,
     ThirdPartyRuntime,
-    DebugTool,
+    // `debug-tool`: retired by operator ruling q78; never reuse
     Profile,
 }
 

@@ -23,8 +23,7 @@
 //!   an interrupted disable never reports `Production`. `ProductionIneligible` is requalification pending: management
 //!   and recovery only, never production-eligible (DEV-4 requalifies).
 //! - **The steps today** (ruling R4): this build has no role service or supervisor channel (no `FenceEpoch` to send), no
-//!   debugger, `debug-tool` installation or test job, no development session, `DevBinding`, `DebugGrant` or console
-//!   channel, no transfer and no attached disposable data or key context, so each of those steps is a logged no-op
+//!   test job, no development session, `DevBinding` or console channel, no transfer and no attached disposable data or key context, so each of those steps is a logged no-op
 //!   naming that build fact; "mark unsigned installations ineligible" is derived, never written (ruling R2,
 //!   [`crate::mgmt::package`]). `revoke_development_capabilities` has one real effect, the destruction of the
 //!   development root (S1.8 task 5, below). No step claims a revocation that did not happen.
@@ -109,14 +108,11 @@ pub(crate) const DISABLE_STEPS: [(&str, &str); 6] = [
         "fence_roles",
         "no-op: no role service and no supervisor channel under this agent, so no FenceEpoch to send",
     ),
-    (
-        "stop_debug_attachments",
-        "no-op: no debugger, no installed debug-tool artifact and no test job in this build",
-    ),
+    ("stop_debug_attachments", "no-op: no test job in this build"),
     (
         "revoke_development_capabilities",
         "destroys the development root (SEAM-13 OD-ID-17: unlink its files, then fsync the directory); no development \
-         session, DevBinding, DebugGrant or console channel exists in this build",
+         session, DevBinding or console channel exists in this build",
     ),
     (
         "drain_transfers",
@@ -286,8 +282,6 @@ pub(crate) struct DevelopmentModeView {
     pub(crate) reentry_requirements: Vec<ReentryRequirement>,
     /// `production_signed` or `development_unsigned_allowed`.
     pub(crate) verification_policy: &'static str,
-    /// Debug grants (none exist in this build).
-    pub(crate) active_debug_grants: u32,
     /// The last `0x8050` records, oldest first.
     pub(crate) history: Vec<TransitionRecordView>,
     /// The eight checks as an enable would evaluate them now.
@@ -595,8 +589,7 @@ impl DevMode {
     ///
     /// # Errors
     /// The code a failed effect renders; the node then stays in `Disabling`. In this build only the destruction of the
-    /// development root can fail (`MGT_LOCAL_PERSIST_FAILED`); the next PRs' effects, fencing and the debugger stop,
-    /// can too.
+    /// development root can fail (`MGT_LOCAL_PERSIST_FAILED`); the next PRs' effects, fencing for one, can too.
     fn disable_step(&self, step: &str, effect: &str) -> Result<(), ErrorCode> {
         tracing::info!(
             f.step = step,
@@ -1042,7 +1035,6 @@ impl DevMode {
                 AdmissionMode::Development { .. } => "development_unsigned_allowed",
                 AdmissionMode::Production => "production_signed",
             },
-            active_debug_grants: 0,
             history,
             preconditions: self.evaluate(None),
         })
