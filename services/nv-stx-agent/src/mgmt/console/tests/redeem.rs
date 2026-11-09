@@ -36,11 +36,31 @@ fn fast_card(d: &Path, last: u8, tag: &str) -> (Card, String, String) {
     card_timed(d, last, true, double, FAST, WALL_MS)
 }
 
-/// The register's 202 on `c`, and the journal length after it.
+/// The register's 202 on `c`, and the journal length at the end of the register's own batch.
+///
+/// The end is counted from the length before the POST, never read after the 202: the 202 is answered once the
+/// register's four-frame batch is durable, but a fast poller can append its own batch (a terminal answer's failure
+/// batch) before a later read of the length, which then counts that batch as the register's (b35 aarch64, case 5).
 fn register_ok(c: &Card, admin: &str, key: &str) -> (serde_json::Value, usize) {
+    let before = frames(c).len();
     let (s, _, out) = post(c, admin, key, &c.body());
     assert_eq!(s, 202, "{out}");
-    (json(&out), frames(c).len())
+    let fl = frames(c);
+    assert!(
+        fl.len() >= before + 4,
+        "the register's batch is durable before its 202"
+    );
+    assert_ne!(
+        fl[before].1 & FLAG_BATCH_START,
+        0,
+        "the register's batch starts at {before}"
+    );
+    assert_ne!(
+        fl[before + 3].1 & FLAG_BATCH_END,
+        0,
+        "the register's batch is four frames"
+    );
+    (json(&out), before + 4)
 }
 
 fn console_host(c: &Card) -> Arc<ConsoleHost> {
