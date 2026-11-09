@@ -10,28 +10,31 @@
 //!   404. The change applies to the target's next request (the action gate reads the role at every request).
 //! - Both are `console:administrators.admin`, which only `console.admin` holds (the action gate), and need an
 //!   unrestricted session not under `must_change` ([`super::grants::admit`]).
-//! - Each write is one store batch with its interim `con.admin.role_changed` audit record (action 25; from `none` on a
-//!   create): the actor, the target and `from->to`, never the login or the password.
+//! - Each write is one store batch with its C1 `con.admin.role_changed` record (SEAM-17 audit code 25), built through
+//!   [`super::audit::record`] from the same state, so it continues the C1 chain: the actor and the target
+//!   administrator (`PrincipalId`s) and the stored role codes before (absent on a create) and after, never a login,
+//!   password, verifier, session or credential (nv-stx3's shape, 9 November 2026). The
+//!   record holds the request's ID, so a batch whose outcome is unknown answers `ERR_OUTCOME_UNKNOWN` with
+//!   `reconcile: {kind: request}` (SEAM-20 INV-ERR-13).
 
 use nv_stx_auth::local::{CredentialState, LoginName, SecretBytes};
 use nv_stx_auth::session::VerifiedSession;
-use nv_stx_errors::{con, err};
+use nv_stx_errors::{ErrorCode, con, err};
+use nv_stx_telemetry::audit::kinds::CON_ADMIN_ROLE_CHANGED;
+use nv_stx_telemetry::audit::proto::{ConAdminRoleChanged, audit_details::Details};
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CredentialId, PrincipalId};
 use serde::{Deserialize, Serialize};
 
 use super::enroll::{json, now_ms, parse, store_answer};
 use super::grants::admit;
-use super::{Answer, Console, entropy};
-use crate::store::{Admin, AuditRecord, CONSOLE_ADMIN_ROLE, CONSOLE_READ_ONLY_ROLE, ConsoleRole};
+use super::{Answer, Console, audit, entropy};
+use crate::store::{
+    Admin, CONSOLE_ADMIN_ROLE, CONSOLE_READ_ONLY_ROLE, ConsoleRole, Enrollment, Rec,
+};
 
 /// The collection.
 pub(crate) const ADMINISTRATORS_PATH: &str = "/v1/system/console-administrators";
-
-/// The audit kind of every role write (nv-stx3: kind 0x000B000E once the C1 path carries it).
-pub(crate) const AUDIT_ROLE_CHANGED: &str = "con.admin.role_changed";
-/// Its shared audit action code.
-pub(crate) const AUDIT_ROLE_CHANGED_ACTION: u16 = 25;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,18 +76,44 @@ fn view(a: &Admin) -> AdminView {
     }
 }
 
-fn audit(actor: PrincipalId, target: PrincipalId, from: &str, to: ConsoleRole) -> AuditRecord {
-    AuditRecord {
-        kind: AUDIT_ROLE_CHANGED.to_owned(),
-        at_unix_ms: now_ms(),
-        principal: Some(actor.to_text()),
-        grant: None,
-        device_authorization: None,
-        node_id: None,
-        outcome: format!("{from}->{}", to.name()),
-        target_principal: Some(target.to_text()),
-        action: Some(AUDIT_ROLE_CHANGED_ACTION),
+/// The `con.admin.role_changed` draft of `actor`'s change of administrator `target` from stored role `from` (`None`:
+/// a create) to `to` (action 25; nv-stx3's shape). IDs and role codes only: the actor carries no session, and nothing
+/// holds a login, password, verifier or credential.
+pub(crate) fn role_changed_draft(
+    actor: PrincipalId,
+    target: PrincipalId,
+    from: Option<ConsoleRole>,
+    to: ConsoleRole,
+) -> audit::Draft {
+    audit::Draft {
+        kind: CON_ADMIN_ROLE_CHANGED,
+        action: audit::ACTION_ADMINISTRATORS_ROLE_CHANGE,
+        who: audit::Who::Admin {
+            principal: *actor.as_bytes(),
+            session: None,
+        },
+        what: audit::What::Administrator(*target.as_bytes()),
+        refused: None,
+        details: Some(Details::ConAdminRoleChanged(ConAdminRoleChanged {
+            actor: actor.as_bytes().to_vec(),
+            target: target.as_bytes().to_vec(),
+            from_role: from.map(|r| u32::from(r.code())),
+            to_role: Some(u32::from(to.code())),
+        })),
     }
+}
+
+/// The C1 record of [`role_changed_draft`] by `session`'s administrator, next in `state`'s chain.
+fn role_record(
+    state: &Enrollment,
+    console: &Console,
+    session: &VerifiedSession,
+    target: PrincipalId,
+    from: Option<ConsoleRole>,
+    to: ConsoleRole,
+) -> Result<Rec, Refusal> {
+    let draft = role_changed_draft(session.principal_id, target, from, to);
+    audit::record(state, console.store.console_id_bytes(), now_ms(), &draft).map_err(Refusal::Audit)
 }
 
 /// Why a write was refused.
@@ -92,6 +121,8 @@ enum Refusal {
     LoginTaken,
     LastAdmin,
     NotFound,
+    /// Its audit record could not be built: nothing is written.
+    Audit(ErrorCode),
 }
 
 fn refused(r: Refusal) -> Answer {
@@ -99,6 +130,7 @@ fn refused(r: Refusal) -> Answer {
         Refusal::LoginTaken => Answer::Problem(con::CON_LOGIN_TAKEN, None),
         Refusal::LastAdmin => Answer::Problem(con::CON_LAST_ADMIN, None),
         Refusal::NotFound => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Refusal::Audit(code) => Answer::Problem(code, None),
     }
 }
 
@@ -130,8 +162,7 @@ pub(crate) async fn create(body: &[u8], session: &VerifiedSession, console: &Con
     ) else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
-    let actor = session.principal_id;
-    let result = console.store.change_admin(|admins| {
+    let result = console.store.change_admin(|admins, state| {
         if admins.iter().any(|a| a.login == login) {
             return Err(Refusal::LoginTaken);
         }
@@ -145,7 +176,8 @@ pub(crate) async fn create(body: &[u8], session: &VerifiedSession, console: &Con
             state: CredentialState::Active,
             role,
         };
-        Ok(Some((admin, audit(actor, principal_id, "none", role))))
+        let record = role_record(state, console, session, principal_id, None, role)?;
+        Ok(Some((admin, vec![record])))
     });
     match result {
         Ok(Some(a)) => {
@@ -177,9 +209,8 @@ pub(crate) async fn patch(
     let Some(role) = parse::<PatchRequest>(body).and_then(|r| role_of(&r.role)) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
-    let actor = session.principal_id;
     let mut unchanged = None;
-    let result = console.store.change_admin(|admins| {
+    let result = console.store.change_admin(|admins, state| {
         let current = admins
             .iter()
             .find(|a| a.principal_id == target && a.state == CredentialState::Active)
@@ -203,8 +234,8 @@ pub(crate) async fn patch(
             role,
             ..current.clone()
         };
-        let from = current.role.name();
-        Ok(Some((next, audit(actor, target, from, role))))
+        let record = role_record(state, console, session, target, Some(current.role), role)?;
+        Ok(Some((next, vec![record])))
     });
     match result {
         Ok(Some(a)) => {

@@ -313,6 +313,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_DELEGATION_UPDATED, &LEAF),
         (kinds::CON_DESIRED_STATE_UPDATED, &LEAF),
         (kinds::CON_DEV_SESSION_INVALIDATED, &LEAF),
+        (kinds::CON_ADMIN_ROLE_CHANGED, &LEAF),
         (kinds::CON_DEVICE_GROUP_CHANGED, &LEAF),
         (kinds::CON_SOURCE_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
@@ -383,6 +384,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConDelegationUpdated(_) => kinds::CON_DELEGATION_UPDATED,
         Details::ConDesiredStateUpdated(_) => kinds::CON_DESIRED_STATE_UPDATED,
         Details::ConDevSessionInvalidated(_) => kinds::CON_DEV_SESSION_INVALIDATED,
+        Details::ConAdminRoleChanged(_) => kinds::CON_ADMIN_ROLE_CHANGED,
         Details::ConDeviceGroupChanged(_) => kinds::CON_DEVICE_GROUP_CHANGED,
         Details::ConSourceChanged(_) => kinds::CON_SOURCE_CHANGED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
@@ -877,6 +879,20 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ConSourceChanged(c) => {
             ensure(id16(&c.source_id), "details.source_id")?;
             ensure((1..=3).contains(&c.change), "details.change")
+        }
+        Details::ConAdminRoleChanged(c) => {
+            ensure(id16(&c.actor), "details.actor")?;
+            ensure(id16(&c.target), "details.target")?;
+            ensure(
+                c.from_role.is_none_or(|f| (1..=255).contains(&f)),
+                "details.from_role",
+            )?;
+            ensure(
+                c.to_role.is_none_or(|t| (1..=2).contains(&t))
+                    && (c.from_role.is_some() || c.to_role.is_some())
+                    && (c.to_role.is_none() || c.to_role != c.from_role),
+                "details.to_role",
+            )
         }
         Details::TelAuditRefusalCeilingReached(c) => ensure(c.ceiling >= 1, "details.ceiling"),
         Details::TelAuditReserveTierChanged(t) => {
