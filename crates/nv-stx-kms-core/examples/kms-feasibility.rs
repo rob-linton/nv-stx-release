@@ -5260,6 +5260,7 @@ mod tests {
         let ok = File::open(d.file("ok", &[1u8; CANARY_LEN])).unwrap();
         let short = File::open(d.file("short", &[1u8; CANARY_LEN - 1])).unwrap();
         let long = File::open(d.file("long", &[1u8; CANARY_LEN + 1])).unwrap();
+        let ok2 = File::open(d.file("ok2", &[2u8; CANARY_LEN])).unwrap();
         let fd = |f: &File| f.as_raw_fd().to_string();
         let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
         for (case, args) in [
@@ -5292,7 +5293,7 @@ mod tests {
                     "--arena-canary-fd",
                     &fd(&ok),
                     "--heap-canary-fd",
-                    &fd(&long),
+                    &fd(&ok2),
                     "--x",
                     "1",
                 ]),
@@ -5303,7 +5304,7 @@ mod tests {
                     "--arena-canary-fd",
                     &fd(&ok),
                     "--heap-canary-fd",
-                    &fd(&long),
+                    &fd(&ok2),
                     "p",
                 ]),
             ),
@@ -5311,7 +5312,6 @@ mod tests {
             assert!(canary_hold_setup(&args).is_err(), "DENY {case}");
         }
         // PRESERVE on the same files: two good descriptors are held
-        let ok2 = File::open(d.file("ok2", &[2u8; CANARY_LEN])).unwrap();
         assert!(
             canary_hold_setup(&a(&[
                 "--arena-canary-fd",
