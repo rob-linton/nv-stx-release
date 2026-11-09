@@ -540,7 +540,7 @@ pub(crate) fn classify(
             .and_then(|id| DestinationGrantId::parse_text(id).ok())
             .map(Some)
             .ok_or_else(|| {
-                // SEAM-20 §3.26 INV-ERR-26: the create committed or not, unknown (a 200 was sent): effect unknown
+                // SEAM-20 INV-ERR-26: (§3.26) the create committed or not, unknown (a 200 was sent): effect unknown
                 // exits 12, so a caller reconciles (lists or revokes) before it retries a non-idempotent create
                 (
                     exit_code(ErrorKind::Internal, Effect::Unknown).unwrap_or(EXIT_INTERNAL),
@@ -549,7 +549,7 @@ pub(crate) fn classify(
                 )
             }),
         (GrantOp::Revoke { .. }, 204) => Ok(None),
-        // SEAM-20 §3.26 INV-ERR-14: any other 2xx to a create may mean the grant exists, like a malformed 200
+        // SEAM-20 INV-ERR-14: (§3.26) any other 2xx to a create may mean the grant exists, like a malformed 200
         (GrantOp::Create { .. }, s) if (200..300).contains(&s) => Err((
             exit_code(ErrorKind::Internal, Effect::Unknown).unwrap_or(EXIT_INTERNAL),
             format!("HTTP {s} is not the expected answer (the grant may exist)"),
@@ -571,7 +571,7 @@ pub(crate) fn classify(
             if let Some(c) = header {
                 line.push_str(&format!(", x-nv-stx-error-code {c}"));
             }
-            // SEAM-20 §3.26 INV-ERR-14 (review H1): a create is not idempotent (storage mints a new grant ID each
+            // SEAM-20 INV-ERR-14: (§3.26, review H1) a create is not idempotent (storage mints a new grant ID each
             // time), and a 5xx with no registered code cannot say whether it committed: S3 renders outcome_unknown,
             // internal and integrity_failure all as 500, and a 502/503/504 may come after dispatch. So it exits 12
             // (reconcile before any retry), never a "retry later". `SlowDown` alone is refused before any work (11).
