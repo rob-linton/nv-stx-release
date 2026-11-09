@@ -70,12 +70,12 @@ pub fn family_admitted(
         return false;
     }
     match purpose {
-        // SEAM-14: S6.25 (F) ruling 3, outbox partition reads and cursor reads; no write at all
+        // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
         ScopePurpose::OutboxScan => matches!(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
         ),
-        // SEAM-14: S6.25 (F) D2 = R1, condition 2, the scan's reads, the job rows, the own cursor
+        // SEAM-03 INV-MD-02: S6.25 (F) D2 = R1, condition 2 (SEAM-14), the scan's reads, the job rows, the own cursor
         ScopePurpose::FeedDelivery => matches!(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan)

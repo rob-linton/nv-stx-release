@@ -81,7 +81,7 @@ pub(crate) fn mint_grants<L: LiveAuthority>(
                 continue;
             }
         };
-        // SEAM-14: S6.25 (F) ruling 2, the kernel mints from the live view only; this names the namespace
+        // SEAM-02 INV-DM-09: S6.25 (F) ruling 2, the kernel mints from the live view only; this names the namespace
         match mint_outbox_scan_grant(&live, local, *scope, deadline) {
             Ok(g) => grants.push(g),
             Err(e) => {
@@ -112,7 +112,7 @@ fn dropped(grant: &OutboxScanGrant, e: &NvStxError) {
 ///
 /// # Errors
 /// The revalidation's refusal (`DM_*`, the grant is dropped) or the scope's (`MD_SCOPE_VIOLATION`).
-// SEAM-14: S6.25 (F) condition 1, a delivery scope only from this page's own revalidation, never carried
+// SEAM-03 INV-MD-02: S6.25 (F) condition 1 (SEAM-14), a delivery scope only from this page's own revalidation
 #[cfg_attr(
     not(test),
     allow(
@@ -159,7 +159,7 @@ pub(crate) async fn owed_partitions<M: MetadataAuthority, L: LiveAuthority>(
     let mut owed = Vec::new();
     for partition in 0..OUTBOX_PARTITIONS {
         let live = live_of().map_err(ProbeStop::Failed)?;
-        // SEAM-14: S6.25 (F) ruling 2, revalidated before every page; a refusal drops the grant, never widens it
+        // SEAM-14 INV-AUZ-30: S6.25 (F) ruling 2, revalidated before every page; a refusal drops the grant
         if let Err(e) = revalidate_outbox_scan(&live, local, grant) {
             let e = NvStxError::from(e);
             dropped(grant, &e);
