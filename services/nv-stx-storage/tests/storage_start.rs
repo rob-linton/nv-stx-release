@@ -723,6 +723,32 @@ fn start_outcome_marked(
     (r, text)
 }
 
+/// P3a of the product data path, on the real binary of a product build: DENY, a config naming `[identity.store]` is
+/// refused (78) naming OD-LK-25 (no SEAM-06 trusted time to check the product identity at, P8), never READY, before
+/// any socket is bound. PRESERVE: the same config without it starts.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_product_identity_store_refuses_the_start_until_trusted_time() {
+    let s = scratch("id-store");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let cfg = config_with(&s.0, &pool, |v| {
+        v["identity"] = json!({ "store": {
+            "root_spki_sha256": "ab".repeat(32),
+            "trust_bundle": "/etc/nv-stx/identity/bundle.cose",
+            "service_cert_chain": "/etc/nv-stx/identity/storage.pem",
+            "key_store": "/var/lib/nv-stx/storage/keys",
+            "admission_result": "/var/lib/nv-stx/storage/admission.cose"
+        }});
+    });
+    let (r, text) = start_outcome(&s.0, &cfg);
+    assert_eq!(r, Err(Some(78)), "{text}");
+    assert!(text.contains("OD-LK-25"), "{text}");
+    let cfg = config(&s.0, &pool);
+    let (r, text) = start_outcome(&s.0, &cfg);
+    assert_eq!(r, Ok(()), "{text}");
+}
+
 /// BENCH CEILING, the hard gate on the real binary, in every build without `bench-ack-before-publish`: a config naming
 /// `bench_ack_before_publish` is refused as an unknown key (78), never READY, even with the environment marker set. Its
 /// PRESERVE pair is the same config without the key.

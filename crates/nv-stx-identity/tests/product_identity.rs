@@ -308,6 +308,32 @@ fn deny_a_chain_outside_the_svc_plane_or_domain() {
     );
 }
 
+/// DENY: a chain from a svc CA the bundle retires (SEAM-13 INV-ID-12), while another svc CA stays. ALLOW: the same
+/// two-CA bundle with nothing retired.
+#[test]
+fn deny_a_chain_under_a_retired_svc_ca() {
+    let w = World::new("retired-ca", "prod");
+    let src = w.provision(ServiceRole::Storage, "storage");
+    let other = w
+        .root
+        .issue_ca("svc-next", NOW_S - 3600, NOW_S + 86_400)
+        .unwrap();
+    let mut both = w.content();
+    both.planes = vec![(
+        Plane::Svc,
+        vec![w.svc_ca.cert_der().to_vec(), other.cert_der().to_vec()],
+    )];
+    fs::write(&src.trust_bundle, w.root.sign_bundle(&both).unwrap()).unwrap();
+    load(&src, ServiceRole::Storage, NOW_MS).unwrap();
+
+    both.retired = vec![cert_spki_sha256(w.svc_ca.cert_der()).unwrap()];
+    fs::write(&src.trust_bundle, w.root.sign_bundle(&both).unwrap()).unwrap();
+    assert_eq!(
+        code_of(&src, ServiceRole::Storage),
+        ("service_cert_chain", IdCode::CertChainInvalid)
+    );
+}
+
 /// DENY: the key store's key is not the leaf's key (A4). ALLOW is the provisioned store.
 #[test]
 fn deny_a_key_that_is_not_the_leafs() {
