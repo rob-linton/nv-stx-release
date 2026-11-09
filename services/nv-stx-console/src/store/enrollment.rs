@@ -12,7 +12,7 @@ use super::groups::{self, DeviceGroup};
 use super::{
     REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
     REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
-    REC_OS_ACTION, REC_REGISTERED_DEVICE,
+    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -546,6 +546,7 @@ pub(crate) enum Rec {
     Audit(AuditRecord),
     /// A device group (`0xC011`, [`groups`]).
     Group(DeviceGroup),
+    Cache(CacheEntry),
     C1(C1Record),
 }
 
@@ -616,6 +617,7 @@ impl Rec {
             Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
             Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
+            Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
             // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
             Self::Audit(_) | Self::C1(_) => None,
         }
@@ -645,9 +647,62 @@ impl Rec {
             REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
+            REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
             _ => None,
         }
     }
+}
+
+/// One SEAM-19 §3.15 step of a console precheck (SEAM-23 §3.16.3, nv-stx3's C-PRE-3): `pass`, `fail` with its code,
+/// or `not_evaluated` (a target-dependent step the card decides; never shown as passed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheStep {
+    pub(crate) step: u8,
+    /// `pass` | `fail` | `not_evaluated`.
+    pub(crate) result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<String>,
+}
+
+/// §3.16.4's `precheck` fields and the per-step results.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CorePrecheck {
+    pub(crate) signature_status: String,
+    pub(crate) provenance_status: String,
+    pub(crate) development_only: bool,
+    pub(crate) trust_generation: u64,
+    pub(crate) verified_at_unix_ms: u64,
+    pub(crate) steps: Vec<CacheStep>,
+}
+
+/// A package-cache entry (SEAM-23 §3.16.4; `0xC00D`). `last_used_at_unix_ms` equals `imported_at_unix_ms` until a
+/// transfer reads the entry (no eviction yet, OD-CON-17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheEntry {
+    /// `sha256:<hex>`, the `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// Lowercase hex SHA-256 of the cached byte stream.
+    pub(crate) stream_sha256: String,
+    pub(crate) size: u64,
+    /// SEAM-19 `artifact_kind`.
+    pub(crate) kind: String,
+    pub(crate) package_id: String,
+    pub(crate) release_id: String,
+    pub(crate) version: String,
+    pub(crate) precheck: CorePrecheck,
+    /// `global_admitted` | `development` (PDK role only).
+    pub(crate) visibility: String,
+    /// The deployment jobs that pin it (`dj_…`); none until jobs exist.
+    pub(crate) pinned_by: Vec<String>,
+    /// `upload`.
+    pub(crate) source: String,
+    /// The administrator who uploaded it, `pr_…`.
+    pub(crate) uploaded_by: String,
+    pub(crate) imported_at_unix_ms: u64,
+    pub(crate) last_used_at_unix_ms: u64,
 }
 
 /// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
@@ -696,6 +751,7 @@ pub(crate) struct Enrollment {
     pub(crate) audit: Vec<AuditRecord>,
     /// The device groups, tombstones included ([`groups`]).
     pub(crate) device_groups: Vec<DeviceGroup>,
+    pub(crate) cache: Vec<CacheEntry>,
     /// The C1 audit records, in index order.
     pub(crate) c1: Vec<C1Record>,
     /// The console sessions (`CredentialId` bytes) a C1 `mgt.session.expired` record already names, rebuilt from C1 at
@@ -805,6 +861,13 @@ impl Enrollment {
             }
             Rec::Audit(x) => self.audit.push(x),
             Rec::Group(x) => groups::apply(&mut self.device_groups, x),
+            Rec::Cache(x) => {
+                if let Some(slot) = self.cache.iter_mut().find(|y| y.artifact == x.artifact) {
+                    *slot = x;
+                } else {
+                    self.cache.push(x);
+                }
+            }
             Rec::C1(x) => {
                 match c1_fact(&x.event) {
                     C1Fact::Expired(s) => {

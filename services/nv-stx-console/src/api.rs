@@ -6,6 +6,8 @@
 //!   issues an unrestricted `ConsoleMgmt(<this console>)` session ([`Sessions::for_console`]).
 //! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
+//! - `DELETE /v1/auth/sessions/current` (SEAM-17 §3.10.1; WP-D1-14 task 2, `nv-stxctl logout --authority console`):
+//!   revokes the presented session and answers 204; the token is refused from then on.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
 //!   lookup, item, approve, deny and the registry with this console's session.
 //! - The unattended enrollment grants ([`grants`], WP-D1-01 task 4): create, list, item and revoke with this console's
@@ -21,7 +23,8 @@
 //!   batch before the 201; a refused sign-in is `mgt.session.login_failed` or `_login_throttled`, folded per source and
 //!   written off the answer path, the same record for an unknown name and a wrong password.
 //!
-//! Residuals of slice 1 (PR body): logout, refresh and session listing; `must_change` is not enforced; the throttle's source key is the interim peer-address
+//! Residuals of slice 1 (PR body): refresh and session listing; `must_change` is not enforced; the throttle's source
+//! key is the interim peer-address
 //! encoding the agent uses; the sessions are in memory, so a console restart ends them.
 
 use std::net::{IpAddr, SocketAddr};
@@ -66,6 +69,7 @@ pub(crate) mod grants;
 pub(crate) mod groups;
 pub(crate) mod issuer;
 pub(crate) mod local;
+pub(crate) mod packages;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -121,6 +125,8 @@ pub(crate) struct Console {
     /// The password policy new passwords are hashed under: new administrators' (WP-D1-01 T3; [`admins`]) and a
     /// changed one's (C1c).
     policy: PasswordPolicy,
+    /// The package uploads and cache (WP-D1-14 slice 7; [`packages`]).
+    packages: packages::Packages,
     /// The refused sign-ins' folds (SEAM-18 §3.7), failed and throttled.
     login_failed: std::sync::Mutex<audit::RefusalFold>,
     login_throttled: std::sync::Mutex<audit::RefusalFold>,
@@ -173,6 +179,7 @@ impl Console {
         wall_origin_ms: u64,
         name: PublicName,
         issuer: issuer::Issuer,
+        packages: packages::Packages,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -195,6 +202,7 @@ impl Console {
             name,
             issuer,
             channels: channel::Channels::new(),
+            packages,
             login_failed: std::sync::Mutex::default(),
             login_throttled: std::sync::Mutex::default(),
             change_failed: std::sync::Mutex::default(),
@@ -490,7 +498,7 @@ pub(crate) enum Answer {
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
     Unauthenticated(ErrorCode),
-    /// 204, no body.
+    /// `204 No Content`: no body and no `content-type` or `content-length`.
     NoContent,
     /// Closed, nothing rendered.
     Close,
@@ -645,7 +653,9 @@ async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Result<Head, Answer> {
 }
 
 async fn read_body<S: AsyncRead + Unpin>(s: &mut S, head: &Head) -> Result<Vec<u8>, Answer> {
-    if head.declared > MAX_BODY_BYTES {
+    // a package chunk has its own bound (packages::MAX_CHUNK_BYTES); every other body the router's
+    let cap = packages::body_cap(&head.method, &head.target).unwrap_or(MAX_BODY_BYTES);
+    if head.declared > cap {
         return Err(Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(413)));
     }
     let mut body = head.prefix.clone();
@@ -745,6 +755,16 @@ async fn route<S: AsyncRead + Unpin>(
             Ok(false) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // WP-D1-14 slice 7: the package uploads and cache
+    if head
+        .target
+        .starts_with(nv_stx_mgmt_api::package::UPLOADS_PATH)
+        || head.target == packages::PACKAGE_CACHE_PATH
+    {
+        return packages::route(&head, body, session.principal_id.to_text(), console)
+            .await
+            .unwrap_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
     }
     let device = head
         .target
@@ -1114,8 +1134,9 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     }
 }
 
-/// `DELETE /v1/auth/sessions/current`: ends the presented console session. The C1 `mgt.session.revoked` record is
-/// written before the 204; when it is not, the session stays ended and the answer is 503 (as the agent's logout).
+/// `DELETE /v1/auth/sessions/current`: revokes the presented session (SEAM-17 §3.10.1). A session already gone was
+/// refused by `bearer` before this runs. The C1 `mgt.session.revoked` record is written before the 204; when it is
+/// not, the session stays ended and the answer is 503 (as the agent's logout).
 async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let (principal, sid) = (v.principal_id, v.session_id);
