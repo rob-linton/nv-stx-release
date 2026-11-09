@@ -773,6 +773,10 @@ async fn route<S: AsyncRead + Unpin>(
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
     }
+    // SEAM-17 INV-MGT-34: a planned D/… row answers unsupported_feature, past the session, action and owner checks
+    if dev::planned(&head.method, &head.target) {
+        return Answer::Problem(err::ERR_FEATURE_PLANNED, None);
+    }
     // WP-D1-14 slice 7: the package uploads and cache
     if head
         .target

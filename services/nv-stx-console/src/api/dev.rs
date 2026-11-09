@@ -55,9 +55,17 @@
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
 //!   further. A lost channel alone invalidates nothing. No queued `dev.*` work or debug grant exists yet to discard.
 //!
+//! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
+//!   in one batch.
+//! - Planned rows ([`planned`]; nv-stx3's ruling of 10 November 2026, INV-MGT-34): the SEAM-17 §3.18.5 routes this
+//!   console lists but does not serve yet (`reset`, `reseed`, `deployments`, `runs`, the explanations, `debug-sessions`,
+//!   `faults`, `checkpoints`, bundle `restore` and `export`) answer `ERR_FEATURE_PLANNED` (501 `unsupported_feature`),
+//!   after the router's session, action and owner checks: no session is the 401, another creator's or an unknown
+//!   session the concealed 404, and an unknown path stays the concealed 404.
+//!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): no `stop`/`reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
-//! only `start` and the fence write `con.*` audit; expiry reads the system clock.
+//! 404. Interim (PR body): no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`; only `start` and the fence write
+//! `con.*` audit; expiry reads the system clock.
 
 use std::sync::Arc;
 
@@ -148,10 +156,13 @@ struct SessionView {
     expires_at: Option<Rfc3339Millis>,
 }
 
+/// One card's pinned epoch. `development_epoch` is a generation, so it travels as its canonical decimal string (SEAM-17
+/// §3.4, nv-stx3's ruling of 10 November 2026), the form `nv_stx_mgmt_api::config::EpochText` renders; the stored
+/// record keeps the number.
 #[derive(Debug, Serialize)]
 struct EpochPin {
     node_id: String,
-    development_epoch: u64,
+    development_epoch: String,
 }
 
 fn view(x: &DevSession) -> SessionView {
@@ -163,7 +174,7 @@ fn view(x: &DevSession) -> SessionView {
             .iter()
             .map(|(n, e)| EpochPin {
                 node_id: n.clone(),
-                development_epoch: *e,
+                development_epoch: e.to_string(),
             })
             .collect(),
         workspace: x.workspace.clone(),
@@ -195,6 +206,46 @@ fn permits(x: &DevSession, op: &str) -> bool {
 /// `/dev/v1` exists only on a `pdk` console.
 fn pdk(console: &Console) -> bool {
     console.store.identity().role == ROLE_PDK
+}
+
+/// The SEAM-17 §3.18.5 `D/…` rows this console lists but does not serve yet, as (method, path); `*` is one non-empty
+/// segment. None of them is a served route. Trace, log and event queries have no route shape yet, so none is listed.
+const PLANNED: &[(&str, &str)] = &[
+    ("POST", "/dev/v1/sessions/*/reset"),
+    ("POST", "/dev/v1/sessions/*/reseed"),
+    ("POST", "/dev/v1/sessions/*/deployments"),
+    ("GET", "/dev/v1/sessions/*/deployments"),
+    ("GET", "/dev/v1/sessions/*/deployments/*"),
+    ("POST", "/dev/v1/sessions/*/runs"),
+    ("GET", "/dev/v1/sessions/*/runs"),
+    ("GET", "/dev/v1/sessions/*/runs/*"),
+    ("POST", "/dev/v1/sessions/*/runs/*/cancel"),
+    ("GET", "/dev/v1/sessions/*/requests/*/explanation"),
+    ("GET", "/dev/v1/sessions/*/jobs/*/explanation"),
+    ("POST", "/dev/v1/sessions/*/debug-sessions"),
+    ("GET", "/dev/v1/sessions/*/debug-sessions"),
+    ("GET", "/dev/v1/sessions/*/debug-sessions/*"),
+    ("POST", "/dev/v1/sessions/*/debug-sessions/*/attach"),
+    ("POST", "/dev/v1/sessions/*/debug-sessions/*/stop"),
+    ("POST", "/dev/v1/sessions/*/faults"),
+    ("GET", "/dev/v1/sessions/*/faults"),
+    ("GET", "/dev/v1/sessions/*/faults/*"),
+    ("DELETE", "/dev/v1/sessions/*/faults/*"),
+    ("POST", "/dev/v1/sessions/*/checkpoints"),
+    ("GET", "/dev/v1/sessions/*/checkpoints"),
+    ("GET", "/dev/v1/sessions/*/checkpoints/*"),
+    ("POST", "/dev/v1/sessions/*/bundles/*/restore"),
+    ("POST", "/dev/v1/sessions/*/bundles/*/export"),
+];
+
+/// Whether `method` `target` is a planned row ([`PLANNED`]). The router answers one `ERR_FEATURE_PLANNED` (INV-MGT-34:
+/// a planned feature is `unsupported_feature`, never a concealed 404 or a silent no-op), only after the session, the
+/// action gate and the session's owner check have passed.
+pub(crate) fn planned(method: &str, target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    PLANNED
+        .iter()
+        .any(|&(m, p)| m == method && super::actions::matches(p, path))
 }
 
 /// `POST /dev/v1/sessions`.

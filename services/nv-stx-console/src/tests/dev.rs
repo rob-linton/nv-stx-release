@@ -1005,3 +1005,296 @@ fn session_of_names_the_session_segment_only() {
     assert_eq!(session_of("/dev/v1/sessionsX/ds_a"), None);
     assert_eq!(session_of("/v1/system/registered-devices/nd_a"), None);
 }
+
+/// A body-less request of any method.
+fn call(method: &str, path: &str, auth: Option<&str>) -> String {
+    let auth = auth.map_or_else(String::new, |a| format!("authorization: Bearer {a}\r\n"));
+    format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n")
+}
+
+/// nv-stx3's ruling (1), 10 November 2026: the session view (`GET D` and the list) renders each pinned
+/// `development_epoch` as its canonical decimal string, a JSON string, exact at `u64::MAX`; the stored record keeps
+/// the number.
+#[test]
+fn the_session_view_renders_each_pinned_development_epoch_as_a_decimal_string() {
+    let d = scratch("dev-epoch-text");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let a = NodeId::from_bytes([0x61; 16]).unwrap().to_text();
+    let z = NodeId::from_bytes([0x62; 16]).unwrap().to_text();
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> = s.transact(|_| {
+            Ok((
+                vec![
+                    Rec::Device(device(&a, &["dev"])),
+                    Rec::Device(device(&z, &["dev"])),
+                ],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({
+                "cards": [a, z],
+                "workspace": "ws-epoch",
+                "permitted_operations": ["builds"],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let ds = val(&body)["session_id"].as_str().unwrap().to_owned();
+        // the pins D/start writes from each card's HELLO (tests/channel.rs drives start itself)
+        let pins = vec![(a.clone(), 7_u64), (z.clone(), u64::MAX)];
+        let pinned: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let x = e.session(&ds).unwrap().clone();
+            Ok((
+                vec![Rec::Session(crate::store::DevSession {
+                    development_epochs: pins.clone(),
+                    state: DevSessionState::Active,
+                    ..x
+                })],
+                (),
+            ))
+        });
+        assert!(pinned.is_ok());
+
+        let (st, one) = ask(get(&format!("/dev/v1/sessions/{ds}"), Some(&admin)))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{one}");
+        let (st, list) = ask(get("/dev/v1/sessions", Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{list}");
+        for view in [val(&one), val(&list)["items"][0].clone()] {
+            let rendered = view["development_epochs"].as_array().unwrap().clone();
+            assert_eq!(rendered.len(), pins.len(), "{view}");
+            for (r, (node, epoch)) in rendered.iter().zip(&pins) {
+                assert_eq!(r["node_id"], node.as_str());
+                let text = &r["development_epoch"];
+                assert!(text.is_string(), "a JSON string, not a number: {r}");
+                assert_eq!(text.as_str(), Some(epoch.to_string().as_str()), "{r}");
+            }
+        }
+        assert_eq!(
+            val(&one)["development_epochs"][1]["development_epoch"],
+            "18446744073709551615"
+        );
+        // the stored record keeps the numbers
+        assert_eq!(
+            held.store()
+                .read(|e| e.session(&ds).map(|x| x.development_epochs.clone()))
+                .unwrap(),
+            Some(pins.clone())
+        );
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// nv-stx3's ruling (2), 10 November 2026 (INV-MGT-34), through the real route.
+///
+/// - ALLOW: the session's creator, a console administrator, gets 501 `unsupported_feature` / `ERR_FEATURE_PLANNED` on
+///   every planned `D/…` row, and nothing is written.
+/// - DENY: an unknown `/dev/v1` path, or a planned path under a method it does not list, is the concealed 404; no
+///   session is the 401 (authentication before the planned answer); console.read-only holds no planned row (403
+///   `AUZ_DENIED`); another creator's session and an unknown session are the concealed 404; none writes anything.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
+    use crate::store::ConsoleRole;
+    use nv_stx_types::id::PrincipalId;
+    let d = scratch("dev-planned");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card = NodeId::from_bytes([0x63; 16]).unwrap().to_text();
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> =
+            s.transact(|_| Ok((vec![Rec::Device(device(&card, &["dev"]))], ())));
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let principal = PrincipalId::parse_text(
+            val(&body)["session"]["principal"]["principal_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({
+                "cards": [card],
+                "workspace": "ws-planned",
+                "permitted_operations": ["builds"],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let ds = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let base = format!("/dev/v1/sessions/{ds}");
+        let planned = |base: &str| {
+            [
+                ("POST", format!("{base}/reset")),
+                ("POST", format!("{base}/reseed")),
+                ("POST", format!("{base}/deployments")),
+                ("GET", format!("{base}/deployments/1")),
+                ("POST", format!("{base}/runs")),
+                ("GET", format!("{base}/runs")),
+                ("GET", format!("{base}/runs/1")),
+                ("POST", format!("{base}/runs/1/cancel")),
+                ("GET", format!("{base}/requests/rq_x/explanation")),
+                ("GET", format!("{base}/jobs/dj_x/explanation")),
+                ("POST", format!("{base}/debug-sessions")),
+                ("GET", format!("{base}/debug-sessions/1")),
+                ("POST", format!("{base}/debug-sessions/1/attach")),
+                ("POST", format!("{base}/debug-sessions/1/stop")),
+                ("POST", format!("{base}/faults")),
+                ("DELETE", format!("{base}/faults/1")),
+                ("GET", format!("{base}/checkpoints")),
+                ("POST", format!("{base}/bundles/1/restore")),
+                ("POST", format!("{base}/bundles/1/export")),
+            ]
+        };
+        let concealed = |st: u16, out: &str, what: &str| {
+            assert_eq!(
+                (st, val(out)["code"].clone(), code(out)),
+                (404, serde_json::json!("not_found"), String::new()),
+                "{what}: {out}"
+            );
+        };
+        let before = journal();
+
+        // ALLOW: the creator, a console administrator: 501 unsupported_feature on every planned row
+        for (method, path) in planned(&base) {
+            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+            assert_eq!(
+                (st, val(&out)["code"].clone(), code(&out)),
+                (
+                    501,
+                    serde_json::json!("unsupported_feature"),
+                    "ERR_FEATURE_PLANNED".to_owned()
+                ),
+                "{method} {path}: {out}"
+            );
+        }
+
+        // DENY: an unknown path, and a planned path under a method it does not list, stay the concealed 404
+        for (method, path) in [
+            ("GET", format!("{base}/no-such-family")),
+            ("POST", format!("{base}/runs/1/no-such-action")),
+            ("PUT", format!("{base}/runs")),
+            ("DELETE", format!("{base}/reset")),
+            ("GET", "/dev/v1/no-such-collection".to_owned()),
+        ] {
+            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+            concealed(st, &out, &format!("{method} {path}"));
+        }
+        assert_eq!(
+            journal(),
+            before,
+            "a planned or unknown D/ request writes nothing"
+        );
+
+        // DENY: no session is the 401, before the planned answer
+        for (method, path) in planned(&base) {
+            let (st, out) = ask(call(method, &path, None)).await.unwrap();
+            assert_eq!(
+                (st, code(&out).as_str()),
+                (401, "AUZ_TOKEN_INVALID"),
+                "{method} {path}: {out}"
+            );
+        }
+
+        // DENY: console.read-only holds no planned row (no ROUTE_ACTIONS row: console.admin only)
+        held.store()
+            .set_role(principal, ConsoleRole::ReadOnly)
+            .unwrap();
+        for (method, path) in planned(&base) {
+            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+            assert_eq!(
+                (st, code(&out).as_str()),
+                (403, "AUZ_DENIED"),
+                "{method} {path}: {out}"
+            );
+        }
+        held.store()
+            .set_role(principal, ConsoleRole::Admin)
+            .unwrap();
+
+        // DENY: an unknown session and another creator's session are the concealed 404
+        for (method, path) in planned("/dev/v1/sessions/ds_unknown") {
+            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+            concealed(st, &out, &format!("{method} {path}"));
+        }
+        let other = "pr_".to_owned() + &"c".repeat(26);
+        let moved: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let x = e.session(&ds).unwrap().clone();
+            Ok((
+                vec![Rec::Session(crate::store::DevSession {
+                    created_by: other.clone(),
+                    ..x
+                })],
+                (),
+            ))
+        });
+        assert!(moved.is_ok());
+        let after_move = journal();
+        for (method, path) in planned(&base) {
+            let (st, out) = ask(call(method, &path, Some(&admin))).await.unwrap();
+            concealed(st, &out, &format!("{method} {path}"));
+        }
+        assert_eq!(
+            journal(),
+            after_move,
+            "a concealed D/ request writes nothing"
+        );
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
