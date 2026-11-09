@@ -290,6 +290,11 @@ fn channel_target(
         key_epoch: e.key_epoch,
         chain,
         journal_high_seq,
+        // T6c: the role the card bound, never the one a HELLO_ACK claims
+        console_role: e.console_role,
+        // the channel task reads the node's mode before every attempt (T6a)
+        mode: nv_stx_console_proto::hello::ModeCode::Production,
+        development_epoch: std::num::NonZeroU64::MIN,
     })
 }
 
@@ -331,6 +336,8 @@ pub(crate) struct ConsoleHost {
     /// The card's one channel task (S1.9 C1b-2), its binding and its state; replaced by a newer activation.
     channel: Mutex<Option<Channel>>,
     channel_timing: ChannelTiming,
+    /// The node's development-mode state, which the channel's HELLO reports (WP-D1-01 T6a).
+    devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The packages store the channel's delegable upload routes are served from (WP-D1-02 E1).
     packages: Option<Arc<super::package::PackageHost>>,
 }
@@ -412,8 +419,16 @@ impl ConsoleHost {
             timing,
             channel: Mutex::new(None),
             channel_timing: ChannelTiming::PRODUCTION,
+            devmode: None,
             packages: None,
         })
+    }
+
+    /// The node's development-mode state, for the channel's HELLO keys 12 and 13 (WP-D1-01 T6a).
+    #[must_use]
+    pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
+        self.devmode = devmode;
+        self
     }
 
     /// The host with the packages store its channel serves the delegable upload routes from (WP-D1-02 E1). Set before
@@ -475,6 +490,7 @@ impl ConsoleHost {
             self.channel_timing,
             Arc::clone(&state),
             renew,
+            self.devmode.clone(),
             self.packages.clone(),
         ));
         *slot = Some(Channel {
@@ -1506,7 +1522,9 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
 }
 
 pub(crate) mod delegation;
+pub(crate) mod dev;
 pub(crate) mod dispatch;
+pub(crate) mod faults;
 pub(crate) mod renew;
 
 #[cfg(test)]

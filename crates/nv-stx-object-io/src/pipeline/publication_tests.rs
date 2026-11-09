@@ -1237,6 +1237,88 @@ fn two_entries() -> PutMetadata {
             (b"camera".to_vec(), b"x100v".to_vec()),
             (b"color".to_vec(), b"blue sky".to_vec()),
         ],
+        tags: Vec::new(),
+    }
+}
+
+fn tags_key(generation: u8) -> ObjectTagsKey {
+    ObjectTagsKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+    }
+}
+
+fn tagged(pairs: &[(&str, &str)]) -> PutMetadata {
+    PutMetadata {
+        tags: pairs
+            .iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect(),
+        ..PutMetadata::default()
+    }
+}
+
+/// ALLOW (S4.6): a PUT's tag set (SEAM-08 `PutTarget` 7) commits as the version's ObjectTags `0x15` row, under the
+/// version's own tail, and a read snapshot (what a GET plans from) reads it back. PRESERVE: an untagged PUT writes no
+/// row.
+#[test]
+fn put_tags_are_stored_in_their_own_row() {
+    let ctx = context();
+    let md = Mem::default();
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with_metadata(tagged(&[("env", "prod"), ("team", "")])),
+    )
+    .unwrap();
+    let t = read::<ObjectTags>(&md, &ctx, &tags_key(0x11))
+        .unwrap()
+        .record;
+    assert_eq!(t.bucket, [3; 16]);
+    assert_eq!(t.key, KEY);
+    assert_eq!(t.generation, [0x11; 16]);
+    assert_eq!(
+        t.pairs(),
+        vec![
+            (b"env".to_vec(), b"prod".to_vec()),
+            (b"team".to_vec(), Vec::new())
+        ]
+    );
+    let via_snapshot = block_on(async {
+        let mut snap = md.read_snapshot(&scope(&ctx), None).await.unwrap();
+        snap.get::<ObjectTags>(&tags_key(0x11)).await.unwrap()
+    });
+    assert_eq!(via_snapshot.unwrap().record, t);
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x12, 0x61, &[10])).unwrap();
+    assert!(read::<ObjectTags>(&md, &ctx, &tags_key(0x12)).is_none());
+}
+
+/// DENY (S4.6): a tag set outside S3's bounds (11 tags, a duplicate key, keys out of order, a 129-character key)
+/// publishes nothing, not even the version: the tags body's own rule refuses it inside the commit.
+#[test]
+fn deny_a_tag_set_outside_the_rule_publishes_nothing() {
+    let ctx = context();
+    let eleven: Vec<(String, String)> = (0..11)
+        .map(|i| (format!("k{i:02}"), String::new()))
+        .collect();
+    let eleven: Vec<(&str, &str)> = eleven
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let long = "k".repeat(129);
+    for metadata in [
+        tagged(&eleven),
+        tagged(&[("a", "1"), ("a", "2")]),
+        tagged(&[("b", ""), ("a", "")]),
+        tagged(&[(long.as_str(), "")]),
+    ] {
+        let md = Mem::default();
+        let c = Case::new(0x11, 0x61, &[10]).with_metadata(metadata);
+        assert!(run(&md, &ctx, &c).is_err());
+        let (_, commits, markers, rows) = counts(&md);
+        assert_eq!((commits, markers, rows), (0, 0, 0));
     }
 }
 
@@ -1306,10 +1388,12 @@ fn deny_over_bound_metadata_publishes_nothing() {
         PutMetadata {
             content_type: Vec::new(),
             user_metadata: vec![(b"big".to_vec(), vec![b'v'; 2_046])],
+            tags: Vec::new(),
         },
         PutMetadata {
             content_type: vec![b't'; 1_025],
             user_metadata: Vec::new(),
+            tags: Vec::new(),
         },
     ] {
         let md = Mem::default();
@@ -1385,6 +1469,41 @@ fn ct_io_03_g3_holds() {
     .unwrap();
     assert_eq!(out.version_seq, 2);
     assert_eq!(counts(&md).2, 2);
+}
+
+/// BENCH ARM (A): the head-age guard on the locked head. Every case here is committed at the same time `T`
+/// (`Case::req`): over no head it holds; over a current version committed at `T`, an older answer (`T`) and an equal one
+/// are refused as G3 and write nothing, so the newer version stays current; a later answer (`T + 1`) replaces it.
+#[cfg(feature = "object-meta")]
+#[test]
+fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with(PutCondition::HeadOlderThan(T)),
+    )
+    .unwrap();
+    let commits = counts(&md).1;
+    for older in [T - 1, T] {
+        let e = run(
+            &md,
+            &ctx,
+            &Case::new(0x12, 0x62, &[10]).with(PutCondition::HeadOlderThan(older)),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), io::IO_PRECONDITION_FAILED, "answered at {older}");
+    }
+    assert_eq!(counts(&md).1, commits, "a refused guard commits nothing");
+    let out = run(
+        &md,
+        &ctx,
+        &Case::new(0x13, 0x63, &[10]).with(PutCondition::HeadOlderThan(T + 1)),
+    )
+    .unwrap();
+    assert_eq!(out.version_seq, 2);
 }
 
 /// P6 PRESERVE (unit half of CT-IO-55): an `If-None-Match: *` PUT whose first commit conflicts on a non-head guard key

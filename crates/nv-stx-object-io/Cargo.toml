@@ -38,6 +38,11 @@ tracing = { workspace = true }
 # 1.18.2 has no MD5. md-5 0.11.0 is [library] (OD-S3-20), pure Rust, default features off, already in the graph (lb)
 md-5 = { workspace = true }
 
+[features]
+# Option (A) (small-put-parity.md; XO 8 and 9 November 2026): `PutSession::finish_keeping_lane` and `CommitLane`,
+# which write a PUT's OBJECT_META record (its commit mark) after the verdict. Enabled by nv-stx-storage's data path.
+object-meta = ["nv-stx-format/object-meta"]
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }
 # the zero-allocation-per-item test of the stage runner (D36 rule (a))

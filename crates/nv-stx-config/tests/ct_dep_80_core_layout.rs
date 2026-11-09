@@ -19,8 +19,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_config::core_layout::{
-    AGENT_ACCOUNT, AGENT_GROUPS, AGENT_HOME, ALLOWED_ROOTS, DirSpec, FragmentError, FragmentRule,
-    MAX_FRAGMENT_BYTES, Membership, Principal, parse_sysusers, parse_tmpfiles,
+    AGENT_ACCOUNT, AGENT_GROUPS, AGENT_HOME, ALLOWED_ROOTS, CORE_ACCOUNT_NAMES, DirSpec,
+    FragmentError, FragmentRule, MAX_FRAGMENT_BYTES, Membership, Principal, parse_sysusers,
+    parse_tmpfiles,
 };
 
 fn read_packaging(rel: &str) -> String {
@@ -159,11 +160,20 @@ fn ct_dep_80_l3_shipped_sysusers_equals_the_seam_3_4_accounts() {
     let spec =
         parse_sysusers(sysusers().as_bytes()).expect("the shipped sysusers.d fragment parses");
     // the seam's §3.4 text: "the nvstx-agent account and the groups the agent joins (nvstx-admin, nvstx-recovery,
-    // nvstx-mdadmin)"; table row nvstx-agent: supplementary groups nvstx-admin, nvstx-recovery, nvstx-mdadmin
-    let seam_groups: BTreeSet<&str> = ["nvstx-admin", "nvstx-recovery", "nvstx-mdadmin"].into();
+    // nvstx-mdadmin)"; table row nvstx-agent: supplementary groups nvstx-admin, nvstx-recovery, nvstx-mdadmin;
+    // nvstx-svcadmit: the XO order of 9 November 2026 (the agent's agent/svcadmit.sock, nvstx-agent:nvstx-svcadmit
+    // 0660, SEAM-12 0x0008 agent.svcadmit.local), whose §3.4 group row and nvstx-agent membership the daily docs PR
+    // writes (contracts follow code)
+    let seam_groups: BTreeSet<&str> = [
+        "nvstx-admin",
+        "nvstx-recovery",
+        "nvstx-mdadmin",
+        "nvstx-svcadmit",
+    ]
+    .into();
     let groups: BTreeSet<&str> = spec.groups.iter().map(String::as_str).collect();
     assert_eq!(groups, seam_groups);
-    assert_eq!(spec.groups.len(), 3);
+    assert_eq!(spec.groups.len(), 4);
     assert_eq!(spec.user.name, "nvstx-agent");
     // §3.9: agent/ is the agent's home ("Owns /var/lib/nv-stx/agent"); the shipped u line's quoted GECOS (plan R19)
     assert_eq!(spec.user.home, "/var/lib/nv-stx/agent");
@@ -176,7 +186,7 @@ fn ct_dep_80_l3_shipped_sysusers_equals_the_seam_3_4_accounts() {
     let seam_memberships: BTreeSet<(&str, &str)> =
         seam_groups.iter().map(|g| ("nvstx-agent", *g)).collect();
     assert_eq!(memberships, seam_memberships);
-    assert_eq!(spec.memberships.len(), 3);
+    assert_eq!(spec.memberships.len(), 4);
 }
 
 #[test]
@@ -194,7 +204,22 @@ fn ct_dep_80_constants_name_the_seam_paths() {
     assert_eq!(AGENT_ACCOUNT, "nvstx-agent");
     assert_eq!(
         AGENT_GROUPS,
-        ["nvstx-admin", "nvstx-recovery", "nvstx-mdadmin"]
+        [
+            "nvstx-admin",
+            "nvstx-recovery",
+            "nvstx-mdadmin",
+            "nvstx-svcadmit"
+        ]
+    );
+    assert_eq!(
+        CORE_ACCOUNT_NAMES,
+        [
+            "nvstx-agent",
+            "nvstx-admin",
+            "nvstx-recovery",
+            "nvstx-mdadmin",
+            "nvstx-svcadmit"
+        ]
     );
     assert_eq!(AGENT_HOME, "/var/lib/nv-stx/agent");
     assert_eq!(
@@ -490,6 +515,9 @@ fn ct_dep_80_sysusers_refuses_an_unknown_account() {
         "m nvstx-agent root",
         "m nvstx-admin nvstx-recovery",
         "m root nvstx-admin",
+        // a role account joins nvstx-svcadmit from its own release's fragment, never from the core's
+        "m nvstx-kms nvstx-svcadmit",
+        "m nvstx-svcadmit nvstx-admin",
     ] {
         let (text, number) = sysusers_plus(line);
         sysusers_refuses(&text, number, FragmentRule::UnknownAccount);

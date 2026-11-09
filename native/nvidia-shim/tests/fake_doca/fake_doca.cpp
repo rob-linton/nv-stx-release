@@ -496,9 +496,15 @@ doca_error_t doca_ec_task_recover_allocate_init(struct doca_ec *ec, const struct
   *task = new doca_ec_task_recover{doca_task{TaskKind::Recover, &ec->ctx, recover, available, recovered, ud}};
   return DOCA_SUCCESS;
 }
+// A source or destination buffer above the advertised max buffer (1 MiB) is refused at task allocation. That DOCA
+// checks the destination buffer's length this way is the fake's assumption (qualify on the card), not a vendor fact.
+static bool over_max_buf(const doca_buf *src, const doca_buf *dst) {
+  return src->data_len > (1u << 20) || dst->cap > (1u << 20);
+}
 doca_error_t doca_compress_task_decompress_lz4_block_alloc_init(struct doca_compress *cmp, struct doca_buf const *src,
                                                                 struct doca_buf *dst, union doca_data ud,
                                                                 struct doca_compress_task_decompress_lz4_block **task) {
+  if (over_max_buf(src, dst)) return DOCA_ERROR_INVALID_VALUE;
   if (cmp->lz4_ok == nullptr || !take_task(&cmp->ctx)) return DOCA_ERROR_NO_MEMORY;
   *task = new doca_compress_task_decompress_lz4_block{doca_task{TaskKind::Lz4Block, &cmp->ctx, nullptr, src, dst, ud}};
   return DOCA_SUCCESS;
@@ -506,6 +512,7 @@ doca_error_t doca_compress_task_decompress_lz4_block_alloc_init(struct doca_comp
 doca_error_t doca_compress_task_decompress_deflate_alloc_init(struct doca_compress *cmp, struct doca_buf const *src,
                                                               struct doca_buf *dst, union doca_data ud,
                                                               struct doca_compress_task_decompress_deflate **task) {
+  if (over_max_buf(src, dst)) return DOCA_ERROR_INVALID_VALUE;
   if (cmp->deflate_ok == nullptr || !take_task(&cmp->ctx)) return DOCA_ERROR_NO_MEMORY;
   *task = new doca_compress_task_decompress_deflate{doca_task{TaskKind::Deflate, &cmp->ctx, nullptr, src, dst, ud}};
   return DOCA_SUCCESS;

@@ -431,8 +431,17 @@ fn canary_hold_setup(args: &[String]) -> Result<Held, String> {
     let arena =
         SecretArena::new(rustix::param::page_size(), CANARY_LEN).map_err(|e| e.to_string())?;
     let mut slot = arena.alloc().map_err(|e| e.to_string())?;
+    // ordinary memory on purpose: the dump must show this one (the falsification half)
+    let heap = read_fd_secret(heap_fd, CANARY_LEN, CANARY_LEN)?.to_vec();
     {
         let canary = read_fd_secret(arena_fd, CANARY_LEN, CANARY_LEN)?;
+        // CT-KMS-30: equal canaries make the scan unattributable (a heap hit would also read as an arena leak, and
+        // the falsification half could pass for the arena canary), so the two must differ
+        if canary.as_slice() == heap.as_slice() {
+            return Err(
+                "the two canaries must differ, or a dump hit cannot be attributed".to_owned(),
+            );
+        }
         let copied = slot
             .fill(|b| {
                 (b.len() == canary.len())
@@ -445,8 +454,6 @@ fn canary_hold_setup(args: &[String]) -> Result<Held, String> {
         }
         // `canary` (Zeroizing) is wiped here, before `ready`
     }
-    // ordinary memory on purpose: the dump must show this one (the falsification half)
-    let heap = read_fd_secret(heap_fd, CANARY_LEN, CANARY_LEN)?.to_vec();
     Ok(Held {
         slot,
         heap,
@@ -5261,6 +5268,7 @@ mod tests {
         let short = File::open(d.file("short", &[1u8; CANARY_LEN - 1])).unwrap();
         let long = File::open(d.file("long", &[1u8; CANARY_LEN + 1])).unwrap();
         let ok2 = File::open(d.file("ok2", &[2u8; CANARY_LEN])).unwrap();
+        let same = File::open(d.file("same", &[1u8; CANARY_LEN])).unwrap();
         let fd = |f: &File| f.as_raw_fd().to_string();
         let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
         for (case, args) in [
@@ -5285,6 +5293,16 @@ mod tests {
             (
                 "one fd",
                 a(&["--arena-canary-fd", &fd(&ok), "--heap-canary-fd", &fd(&ok)]),
+            ),
+            (
+                // two descriptors, equal bytes: a dump hit could not be attributed to one canary
+                "equal canaries",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&same),
+                ]),
             ),
             ("no heap fd", a(&["--arena-canary-fd", &fd(&ok)])),
             (

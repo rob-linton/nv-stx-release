@@ -35,6 +35,9 @@ pub const MAX_CHANNEL_BINDING_PROOF: usize = 72;
 pub const MAX_CERT_CHAIN: usize = 8 * 1024;
 /// `cap_key_share` bound (§3.6).
 pub const MAX_CAP_KEY_SHARE: usize = 256;
+/// `max_early_windows` bound (D36 (c), feature bit 20): a storage worker holds at most this many windows of one PUT
+/// before `Accepted`.
+pub const MAX_EARLY_WINDOWS: u32 = 16;
 /// `nonce` length.
 pub const NONCE_LEN: usize = 32;
 /// `schema_bundle_digest` length (SHA-256).
@@ -125,6 +128,8 @@ pub enum HelloError {
     DuplicateField,
     /// The HELLO_ACK body is not a well-formed protobuf message.
     Undecodable,
+    /// `max_early_windows` is above [`MAX_EARLY_WINDOWS`], or nonzero in a HELLO whose role is not `Storage` (D36 (c)).
+    EarlyWindows,
     /// Version or feature negotiation failed.
     Negotiation(NegotiationError),
 }
@@ -166,6 +171,7 @@ impl HelloError {
             HelloError::UnexpectedPermitKey => "UnexpectedPermitKey",
             HelloError::DuplicateField => "DuplicateField",
             HelloError::Undecodable => "Undecodable",
+            HelloError::EarlyWindows => "EarlyWindows",
             HelloError::Negotiation(_) => "Negotiation",
         }
     }
@@ -223,6 +229,9 @@ pub struct ValidHello {
     pub service_cert_chain: Vec<Vec<u8>>,
     /// Ephemeral public key (Unix-domain sessions; empty on mTLS). Never logged.
     pub cap_key_share: Vec<u8>,
+    /// (D36 (c), feature bit 20) The most windows a single-shot PutObject may post before `Accepted`: 0 unless the
+    /// sender is a `Storage` worker, at most [`MAX_EARLY_WINDOWS`].
+    pub max_early_windows: u32,
 }
 
 impl core::fmt::Debug for ValidHello {
@@ -249,6 +258,7 @@ impl core::fmt::Debug for ValidHello {
             .field("trust_bundle_generation", &self.trust_bundle_generation)
             .field("service_cert_chain_len", &self.service_cert_chain.len())
             .field("cap_key_share_len", &self.cap_key_share.len())
+            .field("max_early_windows", &self.max_early_windows)
             .finish_non_exhaustive()
     }
 }
@@ -474,6 +484,12 @@ pub fn validate_hello(
             }
         }
     }
+    // D36 (c): only a storage worker holds early windows, and never more than the bound
+    if h.max_early_windows > MAX_EARLY_WINDOWS
+        || (h.max_early_windows != 0 && role != ServiceRole::Storage)
+    {
+        return Err(HelloError::EarlyWindows);
+    }
     Ok(ValidHello {
         versions,
         schema_bundle_digest,
@@ -492,6 +508,7 @@ pub fn validate_hello(
         trust_bundle_generation,
         service_cert_chain: h.service_cert_chain,
         cap_key_share: h.cap_key_share,
+        max_early_windows: h.max_early_windows,
     })
 }
 
@@ -714,6 +731,7 @@ mod tests {
                 vec![]
             },
             cap_key_share: if uds { vec![0x04; 65] } else { vec![] },
+            max_early_windows: 0,
         }
     }
 
@@ -957,6 +975,36 @@ mod tests {
             assert_eq!(
                 validate_hello(long, t, Side::Acceptor),
                 Err(HelloError::ProofLength)
+            );
+        }
+    }
+
+    /// D36 (c), feature bit 20. PRESERVE: a Storage HELLO with `max_early_windows` 0, 4 and [`MAX_EARLY_WINDOWS`].
+    /// DENY: one above the bound, and an Lb HELLO naming any.
+    #[test]
+    fn only_a_storage_hello_names_early_windows_within_the_bound() {
+        for t in [Transport::Uds, Transport::Mtls] {
+            let with = |k: u32, role: u32| {
+                let mut h = sample(t);
+                h.max_early_windows = k;
+                h.role = role;
+                if let Some(svc) = h.admission_ref.as_mut().and_then(|a| a.service.as_mut()) {
+                    svc.role = role;
+                }
+                validate_hello(h, t, Side::Acceptor)
+            };
+            for k in [0, 4, MAX_EARLY_WINDOWS] {
+                assert_eq!(with(k, 3).map(|v| v.max_early_windows), Ok(k));
+            }
+            assert_eq!(
+                with(MAX_EARLY_WINDOWS + 1, 3).map(|_| ()),
+                Err(HelloError::EarlyWindows)
+            );
+            assert!(with(0, 2).is_ok(), "an Lb HELLO without early windows");
+            assert_eq!(with(1, 2).map(|_| ()), Err(HelloError::EarlyWindows));
+            assert_eq!(
+                HelloError::EarlyWindows.status(),
+                RpcStatus::ProtocolViolation
             );
         }
     }
