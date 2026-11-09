@@ -101,6 +101,9 @@ struct State {
     /// S6.19 (automatic fallback, §9.12.4 item 2): the buckets whose PUTs take two-sync (versioned at the start's read;
     /// option (A)'s replay rule serves unversioned buckets only until S6.24).
     two_sync_buckets: HashSet<BucketId>,
+    /// q90 Q2: each unfinished place's bucket and floor (`node_window::floor_now` when it was taken).
+    #[cfg(feature = "bed-config-source")]
+    floors: HashMap<u64, (BucketId, u64)>,
     total: usize,
     next: u64,
 }
@@ -129,6 +132,25 @@ pub(crate) struct BenchAck {
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
     #[cfg(feature = "bed-config-source")]
     replayed: std::sync::atomic::AtomicBool,
+    /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
+    #[cfg(feature = "bed-config-source")]
+    window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl super::node_window::PendingPlaces for BenchAck {
+    fn pending_in(&self, buckets: &BTreeSet<BucketId>) -> (BTreeSet<BucketId>, Option<u64>) {
+        let s = self.lock();
+        let mut busy = BTreeSet::new();
+        let mut floor: Option<u64> = None;
+        for (b, f) in s.floors.values() {
+            if buckets.contains(b) {
+                busy.insert(*b);
+                floor = Some(floor.map_or(*f, |x| x.min(*f)));
+            }
+        }
+        (busy, floor)
+    }
 }
 
 /// Option (A) 1-sync (small-put-parity.md option (A) = F2; XO, 9 November 2026): the start's gate of the config key
@@ -231,6 +253,10 @@ impl BenchAck {
             .entry((bucket, key.to_vec()))
             .or_default()
             .push_back(seq);
+        // q90 Q2 (H4): the place's floor, a TSO completed before it was taken, so at most its own order TSO
+        #[cfg(feature = "bed-config-source")]
+        s.floors
+            .insert(seq, (bucket, super::node_window::floor_now()));
         Some(Ticket {
             bucket,
             key: key.to_vec(),
@@ -271,9 +297,23 @@ impl BenchAck {
             s.buckets.remove(&t.bucket);
         }
         s.total = s.total.saturating_sub(1);
+        #[cfg(feature = "bed-config-source")]
+        s.floors.remove(&t.seq);
         drop(s);
         self.changed.notify_all();
         self.cleared.notify_waiters();
+        // q90 Q2: the row's next rewrite reflects it (never under the state lock: the rows lock is taken first elsewhere)
+        #[cfg(feature = "bed-config-source")]
+        if let Some(w) = self.window.get() {
+            w.finished();
+        }
+    }
+
+    /// q90 Q2: this node's window rows; listing runs in [`BenchPut::start`] from now on. Set once, at the start, after
+    /// the crash replay.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_window(&self, w: Arc<super::node_window::NodeWindows>) {
+        let _ = self.window.set(w);
     }
 
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync from now on (no early place), with one WARN
@@ -1067,8 +1107,12 @@ impl BenchPut {
     /// Takes `(bucket, key)`'s next place (answer order) and starts the publication's thread, which holds `lease` live
     /// before this returns, so CP-017 never takes the records as orphans between the request's return and the commit.
     /// `None` (nothing started, nothing counted): [`MAX_PENDING`] reached or no thread; the PUT takes the normal path.
+    ///
+    /// q90 Q2: with this node's window rows set, the bucket is listed in `scope`'s row (a committed write) after the
+    /// place is taken and before the caller reads its order TSO; a failed listing releases the place and returns `None`.
     pub(crate) fn start(
         &self,
+        scope: &nv_stx_types::NamespaceScope,
         bucket: BucketId,
         key: &[u8],
         lease: StagingLeaseId,
@@ -1078,6 +1122,15 @@ impl BenchPut {
             ack: Arc::clone(&self.ack),
             ticket,
         };
+        // q90 Q2: listed before the stamp; the place (taken above) keeps the bucket in every rewrite until it finishes
+        #[cfg(feature = "bed-config-source")]
+        if let Some(w) = self.ack.window.get()
+            && !w.ensure_listed(scope, bucket, &*self.ack)
+        {
+            return None;
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        let _ = scope;
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
         let (jobs, rx) = mpsc::sync_channel::<Box<Job>>(1);
         let publisher = Arc::clone(&self.publisher);

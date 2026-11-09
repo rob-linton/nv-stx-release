@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
     MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
@@ -61,6 +63,8 @@ use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
@@ -1355,6 +1359,67 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
 }
 
+/// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
+/// must be `expected`, and the row is put at the next revision.
+#[cfg(feature = "bed-config-source")]
+async fn node_window_put_in(
+    txn: &mut Transaction,
+    scope: &NamespaceScope,
+    key: &[u8],
+    row: &NodeWindow,
+    expected: Option<u64>,
+) -> Result<u64, MdError> {
+    let current = match txn
+        .get(key.to_vec())
+        .await
+        .map_err(|e| map_client_error(&e, None))?
+    {
+        None => None,
+        Some(v) => Some(decode_record::<NodeWindow>(key, &v)?.revision),
+    };
+    // SEAM-03 INV-MD-16: the row is written only over the state its writer read
+    let revision = next_revision(current, expected.map_or(Expect::Absent, Expect::Revision))?;
+    let value = node_window_value(scope, key, row, revision)?;
+    txn.put(key.to_vec(), value)
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    Ok(revision)
+}
+
+/// BED ONLY (q90 Q2): the stored value of `row` at `key` and `revision`, owner-stamped to `scope`, read back through
+/// [`decode_record`] before it is used (a writer never stores what the reader refuses).
+///
+/// # Errors
+/// The key or body codec's refusal, or the reader's.
+#[cfg(feature = "bed-config-source")]
+fn node_window_value(
+    scope: &NamespaceScope,
+    key: &[u8],
+    row: &NodeWindow,
+    revision: u64,
+) -> Result<Vec<u8>, MdError> {
+    let (kh, _) = validate_key(key)?;
+    let mut body = Vec::new();
+    row.encode_body(&mut body)?;
+    let header = ValueHeader {
+        domain: NodeWindow::DOMAIN,
+        family: NodeWindow::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: NodeWindow::SCHEMA_ID,
+        schema_version: NodeWindow::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *scope.tenant.as_bytes(),
+        owner_namespace: *scope.namespace.as_bytes(),
+        record_revision: revision,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let v = encode_value(&kh, &header, &body)?;
+    // SEAM-03 INV-MD-05: the owner stamp and R9 are the reader's, checked before the write
+    decode_record::<NodeWindow>(key, &v)?;
+    Ok(v)
+}
+
 /// BED ONLY: one lock of a lock census ([`TikvAuthority::bed_sweep_locks`]): key classes and numbers, never key bytes
 /// (SEAM-18, INV-MD-41).
 #[cfg(feature = "bed-config-source")]
@@ -1608,6 +1673,68 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?
             .version())
+    }
+
+    /// BED ONLY (q90 Q2): `node`'s NodeWindow `0x1B` row in `scope`'s namespace and its record revision, read at one
+    /// fresh timestamp through [`decode_record`] (the §3.5 owner check, and R9: a body naming another node is refused);
+    /// `None` when the node has no row.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; a row that does not decode; the metadata store's.
+    pub async fn bed_node_window(
+        &self,
+        scope: &NamespaceScope,
+        node: nv_stx_types::id::NodeId,
+    ) -> Result<Option<(NodeWindow, u64)>, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let key = NodeWindowKey { node }.encode_in(scope)?;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        match PolicySnapshot::get(&mut snap, key.clone()).await? {
+            None => Ok(None),
+            Some(v) => {
+                let r = decode_record::<NodeWindow>(&key, &v)?;
+                Ok(Some((r.record, r.revision)))
+            }
+        }
+    }
+
+    /// BED ONLY (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its
+    /// writer last wrote (`expected`; `None`: no row yet), in one optimistic transaction. Another revision, or another
+    /// writer's commit racing it, is `MD_CONFLICT` and writes nothing, so two processes claiming one node never
+    /// overwrite each other's listing silently. Returns the new revision.
+    ///
+    /// # Errors
+    /// `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row its body rules refuse; the metadata store's.
+    pub async fn bed_put_node_window(
+        &self,
+        scope: &NamespaceScope,
+        row: &NodeWindow,
+        expected: Option<u64>,
+    ) -> Result<u64, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let key = row.key()?.encode_in(scope)?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        match node_window_put_in(&mut txn, scope, &key, row, expected).await {
+            Ok(revision) => match txn.commit().await {
+                Ok(_) => Ok(revision),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    Err(map_client_error(&e, None))
+                }
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     /// BED ONLY (the bench (A) crash replay's lock sweep, XO 9 November 2026): every lock of `scope`'s key range of a

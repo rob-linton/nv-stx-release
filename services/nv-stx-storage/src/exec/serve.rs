@@ -613,6 +613,32 @@ impl ExecHost {
         self
     }
 
+    /// q90 Q2: this node's NodeWindow rows over the bed metadata: settled for every namespace of the bed source, set on
+    /// `bench` (listing from now on) and rewritten by their own thread. A thread that cannot start leaves the rows set
+    /// and settled but never rewritten, so their buckets keep waiting elsewhere (fail closed), with one ERROR line.
+    #[cfg(feature = "bed-config-source")]
+    fn start_window(&self, bench: &Arc<super::bench_ack::BenchAck>) {
+        use super::node_window::{MdWindow, NodeWindows, PendingPlaces, spawn_ticks};
+        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+        else {
+            return;
+        };
+        let port = Arc::new(MdWindow {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        });
+        let windows = Arc::new(NodeWindows::new(node, port));
+        windows.ready();
+        bench.set_window(Arc::clone(&windows));
+        windows.settle(&self.source.source().namespaces(), &**bench);
+        let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
+        if spawn_ticks(windows, pending).is_err() {
+            tracing::error!(
+                "q90: this node's window rows have no rewrite thread; their buckets keep waiting on other nodes"
+            );
+        }
+    }
+
     /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
     /// another, on the calling thread (it blocks on the runtime).
     ///
@@ -891,6 +917,15 @@ impl DataSink for ExecHost {
                 },
                 super::bench_ack::start_replay_pause,
             );
+            // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
+            // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
+            // their own thread
+            if let Some(b) = self.bench.as_ref()
+                && b.object_meta()
+                && self.source.source().holder_count() > 1
+            {
+                self.start_window(b);
+            }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
                 b.mark_replayed();

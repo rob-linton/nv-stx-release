@@ -1,0 +1,341 @@
+//! q90 Q2: the writer side of cluster one-sync over a map port (`node_window`). Listed before the stamp, the mark rule
+//! H4, the drained-bucket drop, the counted two-sync fallback, the restart settle and the revision CAS.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{NvStxError, md};
+use nv_stx_metadata::records::node_window::NodeWindow;
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
+
+use super::node_window::{
+    NodeWindows, PendingPlaces, ROW_HEARTBEAT, ROW_PERIOD, WindowPort, floor_now, saw_tso,
+    window_mark,
+};
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+fn bucket(n: u8) -> BucketId {
+    BucketId::from_bytes([n; 16]).unwrap()
+}
+
+fn node() -> NodeId {
+    NodeId::from_bytes([0x5A; 16]).unwrap()
+}
+
+#[derive(Default)]
+struct Inner {
+    tso: u64,
+    rows: HashMap<NamespaceScope, (NodeWindow, u64)>,
+    /// "tso" and "write" in call order.
+    log: Vec<&'static str>,
+    fail_write: bool,
+}
+
+/// The rows in a map, with TiKV's revision rule; TSOs count up by 10 from 100.
+#[derive(Default)]
+struct MapPort(Mutex<Inner>);
+
+impl MapPort {
+    fn with(f: impl FnOnce(&mut Inner)) -> Self {
+        let p = Self::default();
+        p.0.lock().unwrap().tso = 100;
+        f(&mut p.0.lock().unwrap());
+        p
+    }
+    fn row(&self, n: &NamespaceScope) -> Option<(NodeWindow, u64)> {
+        self.0.lock().unwrap().rows.get(n).cloned()
+    }
+    fn writes(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|l| **l == "write")
+            .count()
+    }
+}
+
+impl WindowPort for MapPort {
+    fn tso(&self) -> Result<u64, NvStxError> {
+        let mut i = self.0.lock().unwrap();
+        i.tso += 10;
+        i.log.push("tso");
+        Ok(i.tso)
+    }
+    fn read(
+        &self,
+        n: &NamespaceScope,
+        _node: NodeId,
+    ) -> Result<Option<(NodeWindow, u64)>, NvStxError> {
+        Ok(self.row(n))
+    }
+    fn write(
+        &self,
+        n: &NamespaceScope,
+        row: &NodeWindow,
+        expected: Option<u64>,
+    ) -> Result<u64, NvStxError> {
+        let mut i = self.0.lock().unwrap();
+        if i.fail_write {
+            return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
+        }
+        let current = i.rows.get(n).map(|(_, r)| *r);
+        if current != expected {
+            return Err(NvStxError::builder(md::MD_CONFLICT).build());
+        }
+        // the body rules hold for every row the writer produces
+        nv_stx_metadata::records::publication::encode_body(row).expect("a valid row");
+        let revision = current.unwrap_or(0) + 1;
+        i.rows.insert(*n, (row.clone(), revision));
+        i.log.push("write");
+        Ok(revision)
+    }
+}
+
+/// Pending places: bucket → floors.
+#[derive(Default)]
+struct Places(Mutex<BTreeMap<BucketId, Vec<u64>>>);
+
+impl Places {
+    fn take(&self, b: BucketId, floor: u64) {
+        self.0.lock().unwrap().entry(b).or_default().push(floor);
+    }
+    fn finish(&self, b: BucketId, floor: u64) {
+        let mut m = self.0.lock().unwrap();
+        let v = m.get_mut(&b).unwrap();
+        v.retain(|f| *f != floor);
+        if v.is_empty() {
+            m.remove(&b);
+        }
+    }
+}
+
+impl PendingPlaces for Places {
+    fn pending_in(&self, buckets: &BTreeSet<BucketId>) -> (BTreeSet<BucketId>, Option<u64>) {
+        let m = self.0.lock().unwrap();
+        let busy: BTreeSet<BucketId> = m.keys().filter(|b| buckets.contains(b)).copied().collect();
+        let floor = busy.iter().flat_map(|b| m[b].iter().copied()).min();
+        (busy, floor)
+    }
+}
+
+fn listed(w: &NodeWindow) -> Vec<u8> {
+    w.buckets.iter().map(|b| b[0]).collect()
+}
+
+fn windows(port: &std::sync::Arc<MapPort>) -> NodeWindows {
+    let w = NodeWindows::new(node(), std::sync::Arc::clone(port) as _);
+    w.ready();
+    w
+}
+
+/// Listed before the stamp: the bucket's row write commits before `ensure_listed` returns, so the write's order TSO
+/// (read after it) is above the row's `s`; a bucket already listed costs no write.
+#[test]
+fn q90_a_bucket_is_listed_in_a_committed_row_before_its_writes_order_tso() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 95);
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    let (row, revision) = port.row(&ns(1)).expect("a committed row");
+    assert_eq!((listed(&row), revision, row.epoch), (vec![1], 1, 1));
+    // the write's own order TSO, read now, lies above the row that lists its bucket
+    let t = port.tso().unwrap();
+    assert!(row.s < t);
+    assert_eq!(port.0.lock().unwrap().log, vec!["tso", "write", "tso"]);
+    // the mark is the pending place's floor (95), below S (110)
+    assert_eq!((row.s, row.mark), (110, 95));
+    // ALLOW: the same bucket again, and the row is not written
+    places.take(bucket(1), 120);
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    assert_eq!(port.writes(), 1);
+    // a second bucket is added to the same row, the first one kept
+    places.take(bucket(2), 130);
+    assert!(w.ensure_listed(&ns(1), bucket(2), &places));
+    let (row, revision) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), revision), (vec![1, 2], 2));
+    // another namespace has its own row
+    places.take(bucket(3), 140);
+    assert!(w.ensure_listed(&ns(2), bucket(3), &places));
+    assert_eq!(listed(&port.row(&ns(2)).unwrap().0), vec![3]);
+    assert_eq!(w.two_sync_count(), 0);
+}
+
+/// H4: the mark is the least floor of the row's pending places (never above any pending write's order), or `S` when
+/// none; a drained bucket is dropped by the next rewrite, a busy one is kept.
+#[test]
+fn q90_the_mark_is_the_least_pending_floor_and_drained_buckets_are_dropped() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 50);
+    places.take(bucket(2), 70);
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    assert!(w.ensure_listed(&ns(1), bucket(2), &places));
+    assert_eq!(port.row(&ns(1)).unwrap().0.mark, 50);
+    // the floor-50 place finished: the next due rewrite drops bucket 1 and raises the mark to 70
+    places.finish(bucket(1), 50);
+    w.finished();
+    w.tick(&places, Instant::now() + ROW_PERIOD);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), row.mark), (vec![2], 70));
+    // every place finished: the bucket is dropped and the mark is S
+    places.finish(bucket(2), 70);
+    w.finished();
+    w.tick(&places, Instant::now() + ROW_PERIOD);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert!(row.buckets.is_empty());
+    assert_eq!(row.mark, row.s);
+    // an empty row is never rewritten again
+    let n = port.writes();
+    w.finished();
+    w.tick(&places, Instant::now() + ROW_HEARTBEAT);
+    assert_eq!(port.writes(), n);
+    // the pure rule
+    assert_eq!(window_mark(100, None), 100);
+    assert_eq!(window_mark(100, Some(40)), 40);
+    assert_eq!(window_mark(100, Some(400)), 100);
+    assert_eq!(window_mark(100, Some(0)), 1);
+}
+
+/// The rate limit: a finished publication is reflected no sooner than [`ROW_PERIOD`] after the last write, and a busy
+/// row is rewritten every [`ROW_HEARTBEAT`] even with nothing finished.
+#[test]
+fn q90_rewrites_wait_for_the_period_and_a_busy_row_heartbeats() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 90);
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    let now = Instant::now();
+    w.finished();
+    w.tick(&places, now);
+    assert_eq!(port.writes(), 1, "too soon after the listing");
+    // the finished publication is still owed: the next due tick writes it
+    w.tick(&places, now + ROW_PERIOD + Duration::from_millis(1));
+    assert_eq!(port.writes(), 2);
+    // nothing finished: no write until the heartbeat
+    w.tick(&places, now + ROW_PERIOD * 3);
+    assert_eq!(port.writes(), 2);
+    w.tick(&places, now + ROW_HEARTBEAT * 2);
+    assert_eq!(port.writes(), 3);
+    // the busy bucket stays listed with its place's floor as the mark
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), row.mark), (vec![1], 90));
+}
+
+/// DENY: a listing that cannot be committed (a store failure, or before the start's replay finished) is never taken
+/// as listed: the write takes two-sync, counted; the row keeps what it last committed.
+#[test]
+fn q90_a_failed_listing_sends_the_write_to_two_sync_counted() {
+    let port = std::sync::Arc::new(MapPort::with(|i| i.fail_write = true));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 90);
+    assert!(!w.ensure_listed(&ns(1), bucket(1), &places));
+    assert_eq!(w.two_sync_count(), 1);
+    assert!(port.row(&ns(1)).is_none());
+    // not ready (the replay has not finished): refused before any write
+    let early = NodeWindows::new(node(), std::sync::Arc::new(MapPort::with(|_| {})) as _);
+    assert!(!early.ensure_listed(&ns(1), bucket(1), &places));
+    assert_eq!(early.two_sync_count(), 1);
+    // ALLOW: the store back, the same bucket lists
+    port.0.lock().unwrap().fail_write = false;
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    assert_eq!(listed(&port.row(&ns(1)).unwrap().0), vec![1]);
+}
+
+/// The restart: the crashed process's row (epoch 3, bucket 7 listed, a low mark) holds until the start settles it;
+/// then it is rewritten over its revision at epoch 4 without the drained bucket.
+#[test]
+fn q90_the_start_settles_the_crashed_processs_row_at_the_next_epoch() {
+    let stale = NodeWindow {
+        node: node().as_bytes().to_vec(),
+        s: 60,
+        mark: 40,
+        buckets: vec![vec![7; 16]],
+        epoch: 3,
+    };
+    let port = std::sync::Arc::new(MapPort::with(|i| {
+        i.rows.insert(ns(1), (stale.clone(), 9));
+    }));
+    let w = windows(&port);
+    let places = Places::default();
+    // a namespace with no row is left alone
+    w.settle(&[ns(1), ns(2)], &places);
+    let (row, revision) = port.row(&ns(1)).unwrap();
+    assert_eq!((revision, row.epoch), (10, 4));
+    assert!(row.buckets.is_empty());
+    assert!(row.mark > stale.mark);
+    assert!(port.row(&ns(2)).is_none());
+    // a bucket still pending at the settle (a write admitted meanwhile) is kept, not dropped
+    let port = std::sync::Arc::new(MapPort::with(|i| {
+        i.rows.insert(ns(1), (stale.clone(), 9));
+    }));
+    let w = windows(&port);
+    places.take(bucket(7), 70);
+    w.settle(&[ns(1)], &places);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), row.mark), (vec![7], 70));
+}
+
+/// DENY: another process wrote this node's row (a second claimant of the node id): the CAS refuses the write, nothing is
+/// overwritten, and the row is re-read before the next write.
+#[test]
+fn q90_a_row_another_process_moved_is_never_overwritten_blind() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 90);
+    assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+    // the other process lists bucket 9 over revision 1
+    let theirs = NodeWindow {
+        node: node().as_bytes().to_vec(),
+        s: 500,
+        mark: 400,
+        buckets: vec![vec![9; 16]],
+        epoch: 8,
+    };
+    port.0
+        .lock()
+        .unwrap()
+        .rows
+        .insert(ns(1), (theirs.clone(), 2));
+    places.take(bucket(2), 95);
+    assert!(!w.ensure_listed(&ns(1), bucket(2), &places));
+    assert_eq!(port.row(&ns(1)).unwrap().0, theirs);
+    // the next listing re-reads the stored row: its listing is kept (fail closed) and the epoch moves past it
+    assert!(w.ensure_listed(&ns(1), bucket(2), &places));
+    let (row, revision) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), revision, row.epoch), (vec![1, 2, 9], 3, 9));
+}
+
+/// The process's places (`BenchAck`) answer the window with a floor no lower than the newest TSO seen before the place
+/// was taken, and drop it when the place finishes.
+#[test]
+fn q90_a_places_floor_is_the_newest_tso_seen_before_it() {
+    let ack = super::bench_ack::BenchAck::default();
+    saw_tso(1 << 40);
+    let before = floor_now();
+    let t = ack.admit(bucket(4), b"k").unwrap();
+    let (busy, floor) = ack.pending_in(&BTreeSet::from([bucket(4), bucket(5)]));
+    assert_eq!(busy, BTreeSet::from([bucket(4)]));
+    assert!(floor.unwrap() >= before);
+    ack.finish(&t);
+    assert_eq!(
+        ack.pending_in(&BTreeSet::from([bucket(4)])),
+        (BTreeSet::new(), None)
+    );
+}
