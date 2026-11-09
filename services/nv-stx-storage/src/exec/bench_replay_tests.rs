@@ -997,3 +997,49 @@ fn e1_a_delete_bucket_right_after_an_answered_put_never_loses_it() {
     }
 }
 
+/// E3 (XO HIGH, promotion): the wall clock steps back between two answered PUTs of one key (an NTP step). The later
+/// answered PUT wins, live (the background publications in answer order, each under the head-age guard) and after a
+/// crash before either publication (the replay orders by the commit time the records carry). After a restart the
+/// scan's newest commit time seeds the clock, so a clock still behind it issues later times.
+#[test]
+fn e3_a_backward_clock_step_never_drops_the_later_answered_put() {
+    use super::bench_ack::publish_settled;
+    use super::route_put::CommitClock;
+    const WALL: i64 = 1_762_646_400_000_000_000;
+    let clock = CommitClock::new();
+    let first = clock.issue(WALL + 200_000_000);
+    // the clock steps back 100 ms before the second PUT of the key is answered
+    let second = clock.issue(WALL + 100_000_000);
+    // live: publications in answer order
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &job_of(meta(BUCKET, b"k", 1, first))).unwrap();
+    publish_settled(&md, rt.handle(), &job_of(meta(BUCKET, b"k", 2, second))).unwrap();
+    assert_eq!(
+        md.head.lock().unwrap().map(|(g, _)| g),
+        Some(gen_id(2)),
+        "live: the later answered PUT must be current"
+    );
+    // a crash before either publication: the replay, whatever the scan order
+    for metas in [
+        vec![meta(BUCKET, b"k", 1, first), meta(BUCKET, b"k", 2, second)],
+        vec![meta(BUCKET, b"k", 2, second), meta(BUCKET, b"k", 1, first)],
+    ] {
+        let md = Md::default();
+        run(&md, metas).unwrap();
+        assert_eq!(
+            md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+            gen_id(2),
+            "replay: the later answered PUT must be current"
+        );
+    }
+    assert!(second > first && first >= WALL + 200_000_000);
+    // a restart with the clock still behind the pool's newest mark
+    let restarted = CommitClock::new();
+    restarted.observe(second);
+    assert!(restarted.issue(WALL) > second);
+    // wall time is kept whenever the clock is ahead of everything issued (Last-Modified stays the wall clock)
+    assert_eq!(restarted.issue(WALL + 1_000_000_000), WALL + 1_000_000_000);
+}

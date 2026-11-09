@@ -618,6 +618,11 @@ impl ExecHost {
             let scan_started = std::time::Instant::now();
             let metas = store.scan_object_meta_blocking(&read)?;
             let scan_ms = scan_started.elapsed().as_millis();
+            // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
+            // wall clock says after the restart (seeded before anything is served)
+            if let Some(newest) = metas.iter().map(|(m, _)| m.committed_at_ns).max() {
+                super::route_put::COMMIT_CLOCK.observe(newest);
+            }
             if metas.is_empty() {
                 continue;
             }
@@ -2389,7 +2394,9 @@ impl SessionExec {
                 checksum: &p.checksum,
             })
             .collect();
-        let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
+        // E3: the process's monotonic commit clock, as a PUT's (a Complete's head is what a later answered PUT of the
+        // key is ordered against)
+        let committed_at_ns = super::route_put::committed_at_ns();
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
         // (S4.2 (d): an enabled content-type index consumes the same event)
         let minted = self

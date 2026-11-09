@@ -16,7 +16,8 @@
 //! A meta of another namespace's bucket is refused (the kernel's concealed `ScopeMismatch`), logged and never
 //! published. Any other failure fails the start of the data path closed (R4): no Dispatch is served. Limits (§6): the
 //! removed bench 2-sync form is not replayed (an unpublished one, left by a bench build, fails closed), the whole pool is rescanned every start, and the
-//! comparison assumes one writer clock (this single node).
+//! comparison assumes one writer clock (this single node): `super::route_put::COMMIT_CLOCK`, monotonic within a process
+//! and seeded at start from the newest `committed_at_ns` the scan found (E3), never raw wall time.
 
 use std::collections::HashMap;
 

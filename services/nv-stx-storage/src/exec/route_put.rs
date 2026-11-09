@@ -917,11 +917,57 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     }
 }
 
-/// `Last-Modified`: informational only (SEAM-06 INV-LK-31), from the bed's system clock (this module exists only in a
-/// bed build; a production build reads SEAM-06 `TrustedTime`).
-fn committed_at_ns() -> i64 {
+/// A version's commit time (`committed_at_ns`, its `Last-Modified`): the bed's system clock (this module exists only in
+/// a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's [`COMMIT_CLOCK`], so it never
+/// goes backwards. Every version this process publishes takes it: a PUT on either path and a multipart Complete.
+pub(crate) fn committed_at_ns() -> i64 {
     let (unix_ms, _) = crate::acceptor::bed_system_clock();
-    i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+    COMMIT_CLOCK.issue(i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000)))
+}
+
+/// E3 (option (A) promotion, XO HIGH): the process's one commit clock. Option (A) orders the answered writes of a key by
+/// commit time: the background publication's head-age guard (`PutCondition::HeadOlderThan`, a strict `<`) and the crash
+/// replay's §3 rule both compare `committed_at_ns`, which the OBJECT_META a 1-sync record carries holds. Raw wall time
+/// at millisecond resolution let a backward clock step (or two PUTs in one millisecond) drop a later answered overwrite.
+/// So every commit time is `max(wall, last + 1 ns)`: strictly increasing within the process, equal to the wall clock
+/// whenever that is ahead of everything issued (S3 `Last-Modified` stays wall time, and drifts ahead of it only by 1 ns
+/// per write while the wall clock is behind). Across a restart the start's replay scan seeds it ([`Self::observe`])
+/// with the newest commit time any OBJECT_META in the pool carries, before anything is served.
+#[derive(Debug)]
+pub(crate) struct CommitClock {
+    last: std::sync::atomic::AtomicI64,
+}
+
+/// The process's commit clock ([`committed_at_ns`]).
+pub(crate) static COMMIT_CLOCK: CommitClock = CommitClock::new();
+
+impl CommitClock {
+    /// A clock that has issued nothing.
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: std::sync::atomic::AtomicI64::new(i64::MIN),
+        }
+    }
+
+    /// The commit time of a write read at wall time `wall_ns`: `wall_ns`, or 1 ns past the latest time this clock issued
+    /// or observed when that is not before it.
+    pub(crate) fn issue(&self, wall_ns: i64) -> i64 {
+        use std::sync::atomic::Ordering;
+        let mut next = wall_ns;
+        // the closure always answers Some, so the update always lands; `next` is the value it stored
+        let _ = self
+            .last
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                next = wall_ns.max(last.saturating_add(1));
+                Some(next)
+            });
+        next
+    }
+
+    /// A commit time written before this process (the replay scan's): every later [`Self::issue`] is past it.
+    pub(crate) fn observe(&self, at: i64) {
+        self.last.fetch_max(at, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 #[cfg(test)]
