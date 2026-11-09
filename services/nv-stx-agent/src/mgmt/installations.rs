@@ -352,7 +352,8 @@ fn accept(t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
         op_entry(&op)?,
         audit_entry(&started, t.now_unix_ms, Change::Activating)?,
     ];
-    // SEAM-17 INV-MGT-07, SEAM-19 INV-DEP-09: one change is one batch, answered only after its fdatasync
+    // SEAM-17 INV-MGT-07: the 202 is answered only after this batch's fdatasync
+    // SEAM-19 INV-DEP-09: one change is one batch, so the record, the operation and the audit land together
     t.journal.append_batch(&batch).map_err(|e| {
         tracing::warn!(error = %e, "installations: the activating batch was not journalled");
         e.code(PersistPhase::Append)
