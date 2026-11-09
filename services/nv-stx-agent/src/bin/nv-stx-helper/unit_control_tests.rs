@@ -946,3 +946,55 @@ fn ct_dep_40_every_service_drop_in_names_one_execstart_in_the_admitted_release()
         assert_eq!(lines.len(), 4 + env.len());
     }
 }
+
+/// SEAM-19 §3.5 (nv-stx4's condition on #1799, now that #1805's template is on main): the shipped template and each
+/// rendered drop-in compose into a unit with exactly one `ExecStart=`, `User=` and `Group=`, all from the drop-in. The
+/// template sets none of the three (an instance without a drop-in cannot load, never runs as root). The drop-in sets
+/// only the allowlisted keys and none of the template's, so it can never weaken or re-set the template's hardening.
+#[test]
+fn ct_dep_40_the_template_and_each_drop_in_compose_into_one_identity() {
+    const TEMPLATE: &str =
+        include_str!("../../../../../packaging/core/systemd/nv-stx-provider@.service");
+    const DROP_IN_KEYS: [&str; 4] = ["ExecStart", "User", "Group", "Environment"];
+    let keys = |text: &str| -> Vec<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('['))
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim().to_owned()))
+            .collect()
+    };
+    let template = keys(TEMPLATE);
+    for k in ["ExecStart", "User", "Group", "DynamicUser"] {
+        assert!(!template.iter().any(|t| t == k), "the template sets {k}=");
+    }
+    for row in &INTERIM_PROVIDER_UNITS {
+        let (user, group) =
+            nv_stx_config::bootstrap::interim_provider_service_account(row.instance).unwrap();
+        let drop_in = keys(&row.service_dropin(D, 4242, user, group));
+        for k in &drop_in {
+            assert!(
+                DROP_IN_KEYS.contains(&k.as_str()),
+                "{}: the drop-in sets {k}=, outside the allowlist",
+                row.instance
+            );
+            assert!(
+                k == "Environment" || !template.contains(k),
+                "{}: the drop-in re-sets the template's {k}=",
+                row.instance
+            );
+        }
+        assert!(
+            !template.iter().any(|t| t == "Environment"),
+            "the template sets Environment=, which the drop-in's lines would add to"
+        );
+        let composed: Vec<&String> = template.iter().chain(drop_in.iter()).collect();
+        for k in ["ExecStart", "User", "Group"] {
+            assert_eq!(
+                composed.iter().filter(|c| c.as_str() == k).count(),
+                1,
+                "{}: {k}= in the composed unit",
+                row.instance
+            );
+        }
+    }
+}
