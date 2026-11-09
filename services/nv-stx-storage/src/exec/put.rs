@@ -1831,6 +1831,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     },
                 }
             }),
+            // a PUT or a part is never a Complete (q87 MP2b: the Complete's carrier is written by `complete_sync`)
+            complete: None,
         };
         meta.encode().ok()
     }

@@ -1643,13 +1643,25 @@ pub(crate) fn plan(
     ctx: &RequestContext,
     parts: &[(u32, &[u8])],
 ) -> Result<CompletePlan, NvStxError> {
-    let k = key(KEY);
-    let listed = listed_of(parts);
-    block_on(plan_complete(md, &complete_req(ctx, &k, &listed, 0xC5)))
+    plan_as(md, ctx, parts, COMPLETE_MANIFEST)
 }
 
-/// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, manifest `commit ^ 0x60`) at
-/// order `T0 + at`.
+/// [`plan`] under the assembly manifest `[manifest; 16]` (storage mints a fresh one for every Complete).
+pub(crate) fn plan_as(
+    md: &Mem,
+    ctx: &RequestContext,
+    parts: &[(u32, &[u8])],
+    manifest: u8,
+) -> Result<CompletePlan, NvStxError> {
+    let k = key(KEY);
+    let listed = listed_of(parts);
+    let mut req = complete_req(ctx, &k, &listed, 0xC5);
+    req.manifest_id = ManifestId::from_bytes([manifest; 16]).unwrap();
+    block_on(plan_complete(md, &req))
+}
+
+/// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, under the manifest its pinned root
+/// names) at order `T0 + at`.
 pub(crate) fn ordered(
     md: &Mem,
     ctx: &RequestContext,
@@ -1675,7 +1687,15 @@ pub(crate) fn ordered(
             upload_id: upload_id(),
             generation: InternalGenerationId::from_bytes([commit ^ 0x0F; 16]).unwrap(),
             commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
-            manifest_id: ManifestId::from_bytes([commit ^ 0x60; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes(
+                nv_stx_format::manifest::decode_manifest_page(
+                    root_page,
+                    nv_stx_format::manifest::AuthTagPolicy::Absent,
+                )
+                .unwrap()
+                .manifest_id,
+            )
+            .unwrap(),
             order_ns: T0 + at,
             placement_generation: 7,
             root_page,
@@ -1742,10 +1762,13 @@ fn mp2a_a_planned_complete_publishes_by_order_and_records_its_completion() {
     assert_eq!(u.completions.len(), 1);
     assert_eq!(u.completions[0].commit_id, vec![0xD1; 16]);
     assert_eq!(u.completions[0].order_ts, (T0 + 100) as u64);
+    // review M1: a retried Complete mints its own manifest, so its root bytes differ; the same parts make it a repeat,
+    // answered with the generation the first published
     assert_eq!(
-        plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap(),
+        plan_as(&md, &ctx, &[(1, E1), (2, E2)], 0x6B).unwrap(),
         CompletePlan::Repeated {
-            etag: ETAG_E1_E2.to_vec()
+            etag: ETAG_E1_E2.to_vec(),
+            generation: InternalGenerationId::from_bytes([0xD1 ^ 0x0F; 16]).unwrap(),
         }
     );
     assert_eq!(
@@ -1756,16 +1779,20 @@ fn mp2a_a_planned_complete_publishes_by_order_and_records_its_completion() {
 
 /// q87 MP2a DENY (design v2 H1, same list): two acked Completes of one list publish one version: the second commits
 /// its marker only (`Repeated`), writes no version and leaves the head and the completion set as the first left them.
+/// Review M1: the two were planned while the upload was `Initiated`, each under its own fresh manifest (as storage
+/// mints one per Complete), so their root bytes differ; the same parts make the second a repeat.
 #[test]
 fn mp2a_h1_a_second_complete_of_the_same_list_commits_its_marker_only() {
     let ctx = context();
     let md = Mem::default();
     two_parts(&md, &ctx);
     let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let again = plan_as(&md, &ctx, &[(1, E1), (2, E2)], 0x6A).unwrap();
+    assert_ne!(p, again, "another manifest pins other root bytes");
     ordered(&md, &ctx, &p, 0xD1, 100).unwrap();
     let before = rows(&md);
     assert_eq!(
-        ordered(&md, &ctx, &p, 0xD2, 200).unwrap(),
+        ordered(&md, &ctx, &again, 0xD2, 200).unwrap(),
         (CompleteFate::Repeated, false)
     );
     assert_eq!(rows(&md), before + 1, "its marker row only");
@@ -1793,7 +1820,7 @@ fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
     // the second list (part 2 alone) was planned while the upload was Initiated, as two acked Completes are
-    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let one = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
     assert_eq!(
         ordered(&md, &ctx, &one, 0xD2, 200).unwrap(),
@@ -1836,6 +1863,62 @@ fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
     );
 }
 
+/// q87 MP2b DENY (review M2): an ordered Complete whose pinned page is not its own root (another manifest's page, or the
+/// right page with another assembled length) is an integrity failure that writes nothing. ALLOW: its own page publishes.
+#[test]
+fn mp2b_an_ordered_complete_refuses_a_pinned_page_that_is_not_its_own_root() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let CompletePlan::Assembled {
+        root_page,
+        logical_length,
+        etag,
+    } = &p
+    else {
+        panic!("{p:?}")
+    };
+    let k = key(KEY);
+    let run = |manifest: u8, len: u64| {
+        block_on(complete_upload_ordered(
+            &md,
+            &OrderedComplete {
+                ctx: &ctx,
+                bucket: bucket_ctx().bucket,
+                key: &k,
+                upload_id: upload_id(),
+                generation: InternalGenerationId::from_bytes([0xDE; 16]).unwrap(),
+                commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
+                manifest_id: ManifestId::from_bytes([manifest; 16]).unwrap(),
+                order_ns: T0 + 100,
+                placement_generation: 7,
+                root_page,
+                logical_length: len,
+                etag,
+                handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+                committed_event_id: None,
+            },
+        ))
+    };
+    let before = rows(&md);
+    for (manifest, len) in [
+        (0x6E, *logical_length),
+        (COMPLETE_MANIFEST, logical_length + 1),
+    ] {
+        assert_eq!(
+            run(manifest, len).unwrap_err().code(),
+            io::IO_INTEGRITY_FAILURE
+        );
+        assert_eq!(rows(&md), before, "nothing written");
+    }
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    assert_eq!(
+        run(COMPLETE_MANIFEST, *logical_length).unwrap(),
+        (CompleteFate::Published, false)
+    );
+}
+
 /// q87 MP2a DENY: an acked Complete whose order is older than the key's current head never replaces it
 /// (`Superseded`, no version); its upload still completes. ALLOW: the later one stays current.
 #[test]
@@ -1844,7 +1927,7 @@ fn mp2a_an_older_ordered_complete_never_replaces_a_later_head() {
     let md = Mem::default();
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let one = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 200).unwrap();
     assert_eq!(
         ordered(&md, &ctx, &one, 0xD2, 100).unwrap(),
