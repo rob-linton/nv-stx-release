@@ -229,7 +229,9 @@ impl QuorumRead {
         // the union over every recorded answer (a stale one's entries were enforced on receipt and stay)
         let mut entries: Vec<RevocationEntry> = Vec::new();
         for e in self.answers.iter().flatten().flat_map(|a| a.entries.iter()) {
-            if !entries.iter().any(|h| h.id == e.id) {
+            // SEAM-13 INV-ID-10: (r11) whole-entry equality: a voter reusing another entry's `id` with other content
+            // adds a second entry and never hides the first
+            if !entries.contains(e) {
                 entries.push(e.clone());
             }
         }

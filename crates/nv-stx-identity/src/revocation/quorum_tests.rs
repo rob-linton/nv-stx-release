@@ -237,3 +237,53 @@ fn a_newer_bundle_announcement_fails_closed() {
         .unwrap();
     assert!(q.complete(NOW).is_some());
 }
+
+/// DENY (pilot review HIGH of 1eb2a2a7f): a compromised voter that answers first with a decoy reusing a real
+/// revocation's `id` (another subject) hides nothing: the honest entry is enforced on receipt, is in the union and is
+/// installed, and a later delta carrying it is not skipped either. ALLOW: the read still completes.
+#[test]
+fn a_decoy_reusing_an_id_does_not_hide_the_real_revocation() {
+    let (a, b, c) = (Member::new(1), Member::new(2), Member::new(3));
+    let mut q = read(&[&a, &b, &c]);
+    let honest = entry(9);
+    let mut decoy = entry(9);
+    decoy.subject = Subject::Node {
+        node_id: [0xEE; 16],
+        below_key_epoch: None,
+    };
+    let mut view = RevocationView::new(TD, CL);
+    let got = q
+        .offer(0, &a.sign(&snapshot(8, NOW - 5, vec![decoy.clone()])), NOW)
+        .unwrap();
+    view.enforce(&got).unwrap();
+    let got = q
+        .offer(1, &b.sign(&snapshot(8, NOW - 5, vec![honest.clone()])), NOW)
+        .unwrap();
+    view.enforce(&got).unwrap();
+    assert!(view.entries().contains(&honest), "enforced on receipt");
+    let s = q.complete(NOW).expect("two of three");
+    assert!(s.entries().contains(&honest) && s.entries().contains(&decoy));
+    view.install_quorum(&s).unwrap();
+    assert!(view.entries().contains(&honest));
+
+    // the running phase: a view that holds only the decoy still takes the honest entry from a delta
+    let mut only_decoy = RevocationView::new(TD, CL);
+    only_decoy
+        .apply(&a.sign(&snapshot(8, NOW - 5, vec![decoy])), &[a.key()])
+        .unwrap();
+    let mut delta = snapshot(9, NOW - 4, vec![honest.clone()]);
+    delta.base_generation = 8;
+    only_decoy
+        .apply(&b.sign(&delta), &[a.key(), b.key()])
+        .unwrap();
+    assert!(only_decoy.entries().contains(&honest));
+}
+
+impl Member {
+    fn key(&self) -> crate::decision::MemberKey<'_> {
+        crate::decision::MemberKey {
+            member_id: self.1,
+            public_key: self.0.public_key().as_ref(),
+        }
+    }
+}

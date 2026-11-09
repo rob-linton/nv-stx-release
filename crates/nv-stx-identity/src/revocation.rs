@@ -672,7 +672,9 @@ impl RevocationView {
         let new: Vec<&RevocationEntry> = f
             .entries
             .iter()
-            .filter(|e| !self.entries.iter().any(|h| h.id == e.id))
+            // SEAM-13 INV-ID-10: an entry is the same only if it is equal whole: an `id` reused with another subject or
+            // bound (a decoy) never hides the entry it collides with; both are kept (fail closed)
+            .filter(|e| !self.entries.contains(e))
             .collect();
         if self.entries.len().saturating_add(new.len()) > MAX_VIEW_ENTRIES {
             return Err(FeedError::ViewFull);
@@ -687,7 +689,8 @@ impl RevocationView {
         Ok(f.generation)
     }
 
-    /// (§3.3 item 8, r11) Enforces `entries` now (added by `id`, never removed) without moving anything else: the
+    /// (§3.3 item 8, r11) Enforces `entries` now (each kept unless an equal one is held, never removed; an `id` reused
+    /// with other content is a second entry) without moving anything else: the
     /// generation, the age and so freshness stay as they are. A restart-read answer's entries are enforced on receipt
     /// this way, before the quorum completes.
     ///
@@ -696,7 +699,8 @@ impl RevocationView {
     pub fn enforce(&mut self, entries: &[RevocationEntry]) -> Result<(), FeedError> {
         let mut new: Vec<&RevocationEntry> = Vec::new();
         for e in entries {
-            if !self.entries.iter().any(|h| h.id == e.id) && !new.iter().any(|n| n.id == e.id) {
+            // SEAM-13 INV-ID-10: whole-entry equality, so a decoy reusing an `id` hides nothing
+            if !self.entries.contains(e) && !new.contains(&e) {
                 new.push(e);
             }
         }
