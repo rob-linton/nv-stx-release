@@ -475,6 +475,10 @@ pub(crate) fn parse_argv_with(
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
         ["console", "dev", "sessions", rest @ ..] => {
+            // `--ttl` is also `grants create`'s flag and the scan above filed it there; `create` takes it here
+            if let Some(t) = ttl.take() {
+                dev_flags.push(("--ttl", t));
+            }
             ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
