@@ -36,6 +36,7 @@ use crate::seal::manifest::{
 
 pub mod export;
 pub mod layout;
+pub mod restore;
 
 /// File magic.
 pub const BUNDLE_MAGIC: [u8; 8] = *b"NVKMSBK1";

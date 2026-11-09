@@ -1611,6 +1611,43 @@ impl Record for AdmissionFeedRecord {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 0x227E RevocationFloorRecord (family 0x7F, sealed; S4.14 slice 3, a SEAM-22 additive record)
+
+/// The revocation floor of a restored authority (struct 0x227E, key `7F ‖ "revocation_floor"`; chosen here): every
+/// `RevocationSeq` this store assigns or reports is above `floor`, the bundle's revocation floor plus 2^32 (SEAM-22
+/// §3.11 "Restore jump", INV-KMS-32). Written once, by a restore, before any revocation; sealed under the SEK like the
+/// other families' records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevocationFloorRecord {
+    /// The floor (non-zero).
+    pub floor: u64,
+}
+
+impl Record for RevocationFloorRecord {
+    const FAMILY: Family = Family::Meta;
+    const STRUCT_CODE: u16 = 0x227E;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        if self.floor == 0 {
+            return Err(RecordError::Invalid("floor"));
+        }
+        let mut w = writer_for::<Self>();
+        w.u64(self.floor);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let floor = prim(r.u64())?;
+        finish(&r)?;
+        if floor == 0 {
+            return Err(RecordError::Invalid("floor"));
+        }
+        Ok(RevocationFloorRecord { floor })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 0x227F StoreMetaRecord (family 0x7F, plaintext)
 
 /// Plaintext store metadata (struct 0x227F, key `7F ‖ "store"`; chosen here), read by the format guard before

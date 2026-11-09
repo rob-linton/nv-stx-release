@@ -354,11 +354,11 @@ impl fmt::Debug for ExportedBundle {
 
 /// One SEK generation, in a slot of the export's locked, non-dumpable SEK arena (SEAM-22 INV-KMS-31; the slot keeps
 /// the mapping alive and is zeroized when it drops).
-type SekKey = (u32, SecretSlot);
+pub(super) type SekKey = (u32, SecretSlot);
 
 /// The SEK generations opened from the manifest's escrow under ARR: the newest and the older ones.
-struct EscrowedSek {
-    newest: SekKey,
+pub(super) struct EscrowedSek {
+    pub(super) newest: SekKey,
     older: Vec<SekKey>,
 }
 
@@ -383,7 +383,7 @@ impl SekSource for EscrowedSek {
 }
 
 /// Runs `f` on the 32-byte key in `slot`.
-fn with_key<R>(
+pub(super) fn with_key<R>(
     slot: &SecretSlot,
     f: impl FnOnce(&[u8; KEY_LEN]) -> Result<R, ExportRefusal>,
 ) -> Result<R, ExportRefusal> {
@@ -396,7 +396,7 @@ fn with_key<R>(
 
 /// Decodes the shares, refuses a repeated index or too few of them, and rebuilds ARR into a slot of `arena`. The
 /// commitment check is the existing `combine_verified` one against the manifest's `arr_commitment`.
-fn rebuild_arr(
+pub(super) fn rebuild_arr(
     m: &UnsealManifest,
     shares: &[SecretSlot],
     arena: &SecretArena,
@@ -516,7 +516,10 @@ fn open_escrow(
 
 /// Every SEK escrow and the canary, opened under ARR; the newest generation is current. Each SEK generation is
 /// unwrapped straight into a slot of a locked arena of its own (SEAM-22 INV-KMS-31).
-fn open_seks(arr: &SecretSlot, m: &UnsealManifest) -> Result<EscrowedSek, ExportRefusal> {
+pub(super) fn open_seks(
+    arr: &SecretSlot,
+    m: &UnsealManifest,
+) -> Result<EscrowedSek, ExportRefusal> {
     // SEAM-22 INV-KMS-31: the SEK arena is locked before any SEK byte exists; refused, the export holds no SEK.
     let sek_arena = SecretArena::new(m.sek_escrows.len().max(1).saturating_mul(KEY_LEN), KEY_LEN)
         .map_err(|e| internal(&format!("SEK arena: {e}")))?;
@@ -865,4 +868,4 @@ pub fn export_bundle(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

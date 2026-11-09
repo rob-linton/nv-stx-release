@@ -65,16 +65,17 @@ use crate::state::ausk::{
 };
 use crate::state::codec::Record;
 use crate::state::families::{
-    Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admission_feed_key, admission_floor_key,
-    assignment_key, assignment_prefix, ausk_key, authority_key, bep_key, domain_key,
-    i64_from_ordered, lease_expiry_key, lease_key, lease_prefix, lineage_key, lineage_prefix,
-    meta_key, policy_key, revocation_key, seal_log_key, version_key,
+    Family, META_REVOCATION_FLOOR, META_STORE, META_STORE_FORMAT, META_STORE_SIG,
+    admission_feed_key, admission_floor_key, assignment_key, assignment_prefix, ausk_key,
+    authority_key, bep_key, domain_key, i64_from_ordered, lease_expiry_key, lease_key,
+    lease_prefix, lineage_key, lineage_prefix, meta_key, policy_key, revocation_key, seal_log_key,
+    version_key,
 };
 use crate::state::records::{
     AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
     DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord,
-    KeyVersionRecord, MAX_DESTROY_APPROVERS, NamespaceKeyDomainRecord, RevocationReason,
-    RevocationRecord, StoreMetaRecord, VersionSealLog,
+    KeyVersionRecord, MAX_DESTROY_APPROVERS, NamespaceKeyDomainRecord, RevocationFloorRecord,
+    RevocationReason, RevocationRecord, StoreMetaRecord, VersionSealLog,
 };
 
 /// The store file inside the caller's directory.
@@ -1150,6 +1151,34 @@ impl Store {
             .ok_or(StoreError::Invalid("revocation_seq"))
     }
 
+    /// The next `RevocationSeq` inside `txn`: above the last record and above a restore's floor.
+    fn next_revocation_seq_floored(
+        &self,
+        txn: &WriteTransaction,
+        t: &Table<'_, &'static [u8], &'static [u8]>,
+    ) -> Result<u64, StoreError> {
+        let next = Self::next_revocation_seq(t)?;
+        let floor = {
+            let meta = Self::open_table(txn, Family::Meta)?;
+            self.revocation_floor_in(&meta)?
+        };
+        // SEAM-22 INV-KMS-32: a restored authority's revocations sort above every one issued before the loss
+        let above = floor
+            .checked_add(1)
+            .ok_or(StoreError::Invalid("revocation_seq"))?;
+        Ok(next.max(above))
+    }
+
+    /// The revocation floor in `meta` (0 when the store was not restored).
+    fn revocation_floor_in(
+        &self,
+        meta: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    ) -> Result<u64, StoreError> {
+        Ok(self
+            .get_in::<RevocationFloorRecord>(meta, &meta_key(META_REVOCATION_FLOOR))?
+            .map_or(0, |r| r.floor))
+    }
+
     // ---- write API (each call: one transaction, Durability::Immediate) -------------------------------------------
 
     /// Writes the authority record at genesis and raises `Meta/store.min_software` to its `min_software`.
@@ -1223,6 +1252,31 @@ impl Store {
             };
             self.put_in(&mut t, &key, &rec)?;
             Ok(true)
+        })
+    }
+
+    /// Writes a restored authority's revocation floor (S4.14 slice 3; SEAM-22 §3.11 "Restore jump", INV-KMS-32):
+    /// every later `RevocationSeq` is above `floor`. Only at a restore's genesis: refused once a floor or any
+    /// revocation is stored, and for a zero floor.
+    ///
+    /// # Errors
+    /// `Invalid("floor")` for zero; `AlreadyExists("revocation_floor")` when a floor or a revocation is stored.
+    pub fn init_revocation_floor(&self, e: &EntryContext, floor: u64) -> Result<(), StoreError> {
+        if floor == 0 {
+            return Err(StoreError::Invalid("floor"));
+        }
+        self.write(e, |txn| {
+            let revocations = Self::open_table(txn, Family::Revocation)?;
+            if revocations.last().map_err(io)?.is_some() {
+                return Err(StoreError::AlreadyExists("revocation_floor"));
+            }
+            drop(revocations);
+            let mut meta = Self::open_table(txn, Family::Meta)?;
+            let key = meta_key(META_REVOCATION_FLOOR);
+            if meta.get(key.as_slice()).map_err(io)?.is_some() {
+                return Err(StoreError::AlreadyExists("revocation_floor"));
+            }
+            self.put_in(&mut meta, &key, &RevocationFloorRecord { floor })
         })
     }
 
@@ -1373,7 +1427,9 @@ impl Store {
             {
                 return Err(StoreError::Invalid("feed_generation"));
             }
-            let mut seq = Self::next_revocation_seq(&f30)?.saturating_sub(1);
+            let mut seq = self
+                .next_revocation_seq_floored(txn, &f30)?
+                .saturating_sub(1);
             for (admission, reason) in floors {
                 let key = admission_floor_key(admission);
                 if f31.get(key.as_slice()).map_err(io)?.is_some() {
@@ -1589,7 +1645,7 @@ impl Store {
             }
             let reason = reason.ok_or(StoreError::Invalid("reason"))?;
             let mut rt = Self::open_table(txn, Family::Revocation)?;
-            let seq = Self::next_revocation_seq(&rt)?;
+            let seq = self.next_revocation_seq_floored(txn, &rt)?;
             let rev = RevocationRecord {
                 revocation_seq: seq,
                 reason,
@@ -1783,9 +1839,14 @@ impl Store {
         self.authenticated_meta(&meta)?;
         for item in meta.iter().map_err(io)? {
             let (k, _) = item.map_err(io)?;
-            let known = k.value() == meta_key(META_STORE_FORMAT).as_slice()
+            let floor = k.value() == meta_key(META_REVOCATION_FLOOR).as_slice();
+            let known = floor
+                || k.value() == meta_key(META_STORE_FORMAT).as_slice()
                 || k.value() == meta_key(META_STORE).as_slice()
                 || k.value() == meta_key(META_STORE_SIG).as_slice();
+            if floor {
+                self.revocation_floor_in(&meta)?;
+            }
             if !known {
                 return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
                     family: Family::Meta.code(),
@@ -2111,6 +2172,15 @@ fn snapshot_in(
         None => 0,
         Some((k, _)) => seq_from_key(k.value())?,
     };
+    // SEAM-22 INV-KMS-32: a restored store's floor travels in its next bundle
+    let floor = get_with::<RevocationFloorRecord>(
+        &open(Family::Meta)?,
+        authority,
+        keys,
+        &meta_key(META_REVOCATION_FLOOR),
+    )?
+    .map_or(0, |r| r.floor);
+    let revocation_seq = revocation_seq.max(floor);
     let domains = open(Family::Domain)?;
     let lineages = open(Family::Lineage)?;
     let versions = open(Family::Version)?;
@@ -2309,10 +2379,13 @@ impl StoreView<'_> {
 
     fn last_revocation_seq(&self) -> Result<u64, StoreError> {
         let t = self.read_table(Family::Revocation)?;
-        match t.last().map_err(io)? {
-            None => Ok(0),
-            Some((k, _)) => seq_from_key(k.value()),
-        }
+        let last = match t.last().map_err(io)? {
+            None => 0,
+            Some((k, _)) => seq_from_key(k.value())?,
+        };
+        let meta = self.read_table(Family::Meta)?;
+        // SEAM-22 INV-KMS-32: a restored authority reports at least its floor
+        Ok(last.max(self.store.revocation_floor_in(&meta)?))
     }
 
     fn current_version_of(&self, domain: &KeyDomain) -> Result<Option<VersionView>, StoreError> {

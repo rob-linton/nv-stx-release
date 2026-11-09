@@ -49,9 +49,9 @@ use crate::state::store::{EntryContext, LineageCreate, VersionCreate, ViewContex
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 impl TempDir {
-    fn new(tag: &str) -> TempDir {
+    pub(crate) fn new(tag: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "nvstx-kms-export-{}-{tag}-{}",
             std::process::id(),
@@ -61,7 +61,7 @@ impl TempDir {
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
     }
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -71,7 +71,7 @@ impl Drop for TempDir {
     }
 }
 
-fn software() -> ReleaseFloor {
+pub(crate) fn software() -> ReleaseFloor {
     floor(1)
 }
 
@@ -118,31 +118,31 @@ fn profile(id: &str) -> ProfileRef {
 }
 
 /// One namespace the fixture wrote: its scope, security domain and lineage with the version states it left.
-struct NsFacts {
+pub(crate) struct NsFacts {
     scope: NamespaceScope,
     sd: Option<SecurityDomainId>,
     key_id: KeyId,
     purpose: KeyPurpose,
-    states: Vec<KeyVersionState>,
+    pub(crate) states: Vec<KeyVersionState>,
 }
 
 /// A product genesis: the state directory with the store, the manifest bytes and every fact the tests compare.
-struct Product {
-    dir: TempDir,
-    manifest: Vec<u8>,
-    m: UnsealManifest,
-    shares: Vec<Zeroizing<[u8; SHARE_LEN]>>,
-    arr: Zeroizing<[u8; KEY_LEN]>,
+pub(crate) struct Product {
+    pub(crate) dir: TempDir,
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) m: UnsealManifest,
+    pub(crate) shares: Vec<Zeroizing<[u8; SHARE_LEN]>>,
+    pub(crate) arr: Zeroizing<[u8; KEY_LEN]>,
     sek: Zeroizing<[u8; KEY_LEN]>,
-    ausk_public: Vec<u8>,
+    pub(crate) ausk_public: Vec<u8>,
     ausk_key_id: Id16,
     ausk_pkcs8: Zeroizing<Vec<u8>>,
     ausk_scalar: Zeroizing<Vec<u8>>,
-    applied: AuthorityStamp,
-    namespaces: Vec<NsFacts>,
+    pub(crate) applied: AuthorityStamp,
+    pub(crate) namespaces: Vec<NsFacts>,
 }
 
-fn genesis(tag: &str, k: u8, n: u8) -> Product {
+pub(crate) fn genesis(tag: &str, k: u8, n: u8) -> Product {
     genesis_with_store_floor(tag, k, n, 1)
 }
 
@@ -397,7 +397,7 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
 }
 
 /// The given share encodings, each read into a locked slot through [`read_share`].
-fn slots(arena: &SecretArena, raw: &[&[u8]]) -> Vec<SecretSlot> {
+pub(crate) fn slots(arena: &SecretArena, raw: &[&[u8]]) -> Vec<SecretSlot> {
     raw.iter()
         .map(|r| read_share(arena, &mut &r[..]).unwrap())
         .collect()
@@ -413,7 +413,7 @@ fn request<'a>(p: &'a Product, manifest: &'a [u8], sw: &'a ReleaseFloor) -> Expo
     }
 }
 
-fn export_with(p: &Product, raw: &[&[u8]]) -> Result<ExportedBundle, ExportRefusal> {
+pub(crate) fn export_with(p: &Product, raw: &[&[u8]]) -> Result<ExportedBundle, ExportRefusal> {
     let arena = share_arena().unwrap();
     let sw = software();
     export_bundle(

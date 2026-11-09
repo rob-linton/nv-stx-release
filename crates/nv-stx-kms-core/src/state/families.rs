@@ -110,6 +110,10 @@ pub const META_STORE: &str = "store";
 /// `"nvstx-kms-store-meta-v1" ‖ store_format u16 ‖ StoreMetaRecord bytes`. Written with every [`META_STORE`] write, in
 /// the same transaction; the store opens only when it verifies against a pinned AuSK key.
 pub const META_STORE_SIG: &str = "store_sig";
+/// Meta name of the `RevocationFloorRecord` (0x227E; S4.14 slice 3, a SEAM-22 additive record): the `RevocationSeq` a
+/// restored authority starts above (§3.11 "Restore jump", INV-KMS-32). SEK-sealed like every record but Meta's own; a
+/// store holds it only from a restore, and an older binary refuses a store that holds it (an unknown Meta name).
+pub const META_REVOCATION_FLOOR: &str = "revocation_floor";
 /// Name prefix of a sealed AuSK record in family `0x01` (`01 ‖ "ausk" ‖ key_id`; chosen here).
 pub const AUTHORITY_AUSK: &[u8] = b"ausk";
 
