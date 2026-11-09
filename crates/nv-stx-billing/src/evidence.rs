@@ -7,7 +7,8 @@
 //!   (`BIL_EVIDENCE_UNSUPPORTED`): intake stops the cursor and never skips the event (§5, §6). Unknown fields inside
 //!   a known message are additive within v1 and are ignored, as protobuf ignores them.
 //! - Bytes that do not decode, an event over [`MAX_EVIDENCE_BYTES`], or a field outside its bound is
-//!   [`EvidenceError::Rejected`] (`BIL_EVIDENCE_REJECTED`).
+//!   [`EvidenceError::Rejected`] (`BIL_EVIDENCE_REJECTED`). Every body's `time_quality` must be a SEAM-06 code,
+//!   [`TIME_QUALITY_CODES`] (owner ruling STOP-1).
 //!
 //! The payload carries no object key, version ID, user metadata, tags, ACLs or content (INV-BIL-29): no field here can
 //! hold one. Each body carries only its kind of meter (owner review of #983). Not yet here: the `LifecycleTransition`
@@ -298,6 +299,19 @@ fn meter(ordinal: u32, how: MeterUse) -> Result<(), EvidenceError> {
     }
 }
 
+/// The SEAM-06 `TimeQuality` codes: 1 Qualified, 2 Unqualified, 3 the development test clock.
+pub const TIME_QUALITY_CODES: core::ops::RangeInclusive<u32> = 1..=3;
+
+/// A `time_quality` outside the SEAM-06 codes is `Rejected` (SEAM-25 owner ruling STOP-1, nv-stx3, 9 November 2026):
+/// 0 is no quality at all, never read as Qualified, and intake must be able to label every interval's time.
+fn time_quality(tq: u32) -> Result<(), EvidenceError> {
+    if TIME_QUALITY_CODES.contains(&tq) {
+        Ok(())
+    } else {
+        Err(reject("time_quality outside 1..=3"))
+    }
+}
+
 fn levels(ds: &[LevelDelta]) -> Result<(), EvidenceError> {
     for d in ds {
         meter(d.meter_ordinal, MeterUse::Level)?;
@@ -329,6 +343,7 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
             if l.transition == 0 {
                 return Err(reject("transition 0"));
             }
+            time_quality(l.time_quality)?;
             for d in &l.deltas {
                 meter(d.meter_ordinal, MeterUse::Lifecycle)?;
             }
@@ -351,6 +366,7 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
             if c.series.len() > MAX_SERIES_PER_PART {
                 return Err(reject("more than 160 series"));
             }
+            time_quality(c.time_quality)?;
             for s in &c.series {
                 id_or_empty(&s.bucket_id, "series bucket_id")?;
                 id_or_empty(&s.principal_id, "series principal_id")?;
@@ -363,6 +379,7 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
             id(&t.bucket_id, "bucket_id")?;
             id(&t.from_owner, "from_owner")?;
             id(&t.to_owner, "to_owner")?;
+            time_quality(t.time_quality)?;
             levels(&t.levels)
         }
         Some(Body::Boundary(b)) => {
@@ -370,6 +387,7 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
             if !(boundary_kind::ENABLED..=boundary_kind::RESTORED).contains(&b.kind) {
                 return Err(EvidenceError::Unsupported("boundary kind"));
             }
+            time_quality(b.time_quality)?;
             if restored {
                 id(&b.restore_id, "restore_id")?;
             } else if !b.restore_id.is_empty() || !b.levels.is_empty() {
@@ -386,6 +404,7 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
             id(&r.bucket_id, "bucket_id")?;
             id(&r.owner_principal, "owner_principal")?;
             id(&r.reconciliation_id, "reconciliation_id")?;
+            time_quality(r.time_quality)?;
             for d in &r.drift {
                 meter(d.meter_ordinal, MeterUse::Adm)?;
             }
