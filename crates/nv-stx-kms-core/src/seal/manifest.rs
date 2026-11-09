@@ -341,6 +341,17 @@ pub struct ReleaseFloor {
     pub security_version: u32,
 }
 
+impl ReleaseFloor {
+    /// The SEAM-19 anti-rollback order of two floors: floors of one artifact compare by `security_version`; floors of
+    /// two artifacts are not comparable (`None`). The same order the store's format guard and
+    /// `Store::init_authority` apply (INV-KMS-29); never a string order.
+    #[must_use]
+    pub fn floor_cmp(&self, other: &ReleaseFloor) -> Option<std::cmp::Ordering> {
+        (self.artifact_name == other.artifact_name)
+            .then(|| self.security_version.cmp(&other.security_version))
+    }
+}
+
 pub(crate) fn artifact_name_ok(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name

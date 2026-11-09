@@ -49,10 +49,10 @@ use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
     MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
-    ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnOptions,
-    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
-    check_outbox_run, conflict, heads_after_range, index_definitions_after_range,
-    outbox_after_range,
+    ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, ScanKey,
+    ScanRows, ScopedRange, TxnOptions, VersionRecordView, Versioned, WriterLockKey,
+    ambiguous_commit, audit_batch_range, check_outbox_run, check_scan_limit, conflict,
+    heads_after_range, index_definitions_after_range, outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -418,6 +418,95 @@ pub fn check_bucket_context_coupling<'a>(
             "a bucket catalog entry deleted without a BucketRecord write",
         )
         .into());
+    }
+    Ok(())
+}
+
+/// One write as [`check_plugin_binding_coupling`] reads it: the key and, for a put, the value's `schema_id`,
+/// `schema_version` and body (`None` for a delete).
+pub struct BindingWrite<'a> {
+    pub key: &'a [u8],
+    pub put: Option<(u16, u16, &'a [u8])>,
+}
+
+/// SEAM-03 §3.6.11 R22/R23 over a whole write set, before anything is applied (WP-D1-07 task 3). CP-019 enforces it
+/// on every commit, never its callers; a refused write set writes nothing. Every refusal is `MD_VALUE_MALFORMED`.
+/// - A PluginBinding `0x80` key whose `scope_id` is all-zero (a namespace-level binding or head row) is refused: v1 has
+///   bucket scope only (R22, the XO's MED-4 (a) ruling).
+/// - The head key (all-zero `binding_id`) has generation 0 and holds only `BindingSetHead` (`0x0319`); it is never
+///   deleted, because a removed last binding must not take the bucket's generation back to 0.
+/// - A binding key has generation ≥ 1 and holds only `PluginBinding` (`0x0318`), whose body names that bucket, binding
+///   and generation (R9's rule).
+/// - A put or delete of a binding of a bucket needs a put of that bucket's head row in the same write set (R23). The
+///   head's new value is the writer's: one above what it read in the same transaction.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a write set that breaks a rule above; `MD_KEY_MALFORMED` for an unparsable key.
+pub fn check_plugin_binding_coupling<'a>(
+    writes: impl IntoIterator<Item = BindingWrite<'a>>,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::authority::FAMILY_PLUGIN_BINDING;
+    use nv_stx_metadata::records::plugin_binding::{
+        BINDING_SET_HEAD_SCHEMA_ID, BindingSetHead, PLUGIN_BINDING_SCHEMA_ID, PluginBinding,
+    };
+    let bad = |why: &'static str| -> MdError { MdCodecError::ValueMalformed(why).into() };
+    let mut changed: Vec<(NsOf, [u8; 16])> = Vec::new();
+    let mut heads: Vec<(NsOf, [u8; 16])> = Vec::new();
+    for w in writes {
+        let (h, mut r) = read_header(w.key)?;
+        if h.domain != DomainClass::Namespace || h.family != FAMILY_PLUGIN_BINDING {
+            continue;
+        }
+        let ns = (h.tenant, h.namespace);
+        // SEAM-03 INV-MD-38: bucket scope only in v1 (R22)
+        let Some(bucket) = r.id_or_zero()? else {
+            return Err(bad("a namespace-level binding is refused in v1 (R22)"));
+        };
+        let binding = r.id_or_zero()?;
+        let generation = r.inv_u64()?;
+        r.finish()?;
+        match (binding, w.put) {
+            (None, _) if generation != 0 => {
+                return Err(bad(
+                    "a binding-set head row key has a generation other than 0",
+                ));
+            }
+            (None, None) => return Err(bad("a binding-set head row is never deleted (R23)")),
+            (None, Some((schema, version, body))) => {
+                if schema != BINDING_SET_HEAD_SCHEMA_ID {
+                    return Err(bad(
+                        "the head row key holds a body other than BindingSetHead",
+                    ));
+                }
+                BindingSetHead::decode_body(body, version)?;
+                heads.push((ns, bucket));
+            }
+            (Some(_), _) if generation == 0 => {
+                return Err(bad("a binding key has generation 0"));
+            }
+            (Some(binding), put) => {
+                if let Some((schema, version, body)) = put {
+                    if schema != PLUGIN_BINDING_SCHEMA_ID {
+                        return Err(bad("a binding key holds a body other than PluginBinding"));
+                    }
+                    let b = PluginBinding::decode_body(body, version)?;
+                    // SEAM-03 INV-MD-38: the body names the key it is stored under (R22, R9's rule)
+                    if b.bucket_id != bucket
+                        || b.binding_id != binding
+                        || b.generation != generation
+                    {
+                        return Err(bad("a PluginBinding body names another key"));
+                    }
+                }
+                changed.push((ns, bucket));
+            }
+        }
+    }
+    // SEAM-03 INV-MD-38: R23, a bucket's binding set never changes without its head row advanced in the same commit
+    if changed.iter().any(|c| !heads.contains(c)) {
+        return Err(bad(
+            "a binding changed without its bucket's binding-set head row (R23)",
+        ));
     }
     Ok(())
 }
@@ -815,6 +904,33 @@ pub(crate) fn fence_admits(
     Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
 }
 
+/// SEAM-06 §3.9 rows 9-13 for a decoded WriterLock `0x12` record under [`Guard::NoWriterLock`] (S4.6; nv-stx5's
+/// conditions of 9 November 2026): `released` admits (the tombstone keeps only the counter); `active` is
+/// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`; a `format_version`,
+/// `kind` or `state` this release does not know is `LK_UNSUPPORTED_RECORD` and treated as held (INV-LK-47). Until slice
+/// 3 carries the lock token on a PUT, the lock's own owner is refused like anyone else.
+pub(crate) fn writer_lock_admits(
+    lock: &nv_stx_metadata::records::writer_lock::WriterLock,
+) -> Result<(), MdError> {
+    let Some(code) = lock.publish_refusal() else {
+        return Ok(());
+    };
+    if code == lk::LK_UNSUPPORTED_RECORD {
+        tracing::error!(
+            format_version = lock.format_version,
+            kind = lock.kind,
+            state = lock.state,
+            "cp-019: a writer-lock record of an unknown format guards this key; treated as held"
+        );
+    }
+    // SEAM-06 INV-LK-04: the lock record is read inside the publication transaction, never from a cache
+    tracing::debug!(
+        state = lock.state,
+        "cp-019: a writer lock refuses the mutation"
+    );
+    Err(NvStxError::builder(code).build())
+}
+
 fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
@@ -894,6 +1010,25 @@ fn decode<R: Record>(
     let v = decode_record::<R>(key, bytes)?;
     check_self_key(scope, &v.record, key)?;
     Ok(v)
+}
+
+/// The rows of one [`GuardedTxn::scan`] read under `scope`, each released only after [`decode`] (the §3.5 owner check
+/// and R9) and its key's parse under the scope: one row stamped for another namespace fails the whole read closed
+/// (`MD_OWNERSHIP_MISMATCH`), never skipped and never returned.
+fn scan_rows<R: Record>(
+    scope: &MetadataScope,
+    pairs: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+) -> Result<ScanRows<R>, MdError>
+where
+    R::Key: ScanKey,
+{
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        // SEAM-03 INV-MD-05: every row passes the §3.5 owner check (and R9) before it is released
+        let row = decode::<R>(scope, &k, &v)?;
+        out.push((R::Key::decode_under(scope, &k)?, row));
+    }
+    Ok(out)
 }
 
 /// Decodes the stored `bytes` of `key` as an `R` with every §3.5 check (the owner stamp against the key, family,
@@ -1015,6 +1150,8 @@ pub struct TikvPolicySnapshot {
     src: SnapSrc,
     /// SEAM-03 §3.14: the snapshot's entry in the broker lease's active set (none for a leased entry: no TiKV read).
     _active: Option<crate::gc_safepoint::ActiveGuard>,
+    /// The fresh TSO this snapshot reads at ([`PolicySnapshot::read_ts`]); `None` for a pinned or leased one.
+    fresh_ts: Option<u64>,
 }
 
 enum SnapSrc {
@@ -1043,6 +1180,7 @@ impl TikvPolicySnapshot {
                 entry,
             },
             _active: None,
+            fresh_ts: None,
         }
     }
 }
@@ -1058,6 +1196,10 @@ fn lease_gap(leases: &crate::read_lease::ReadLeases, entry: &[u8]) -> MdError {
 }
 
 impl PolicySnapshot for TikvPolicySnapshot {
+    fn read_ts(&self) -> Option<u64> {
+        self.fresh_ts
+    }
+
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         let snap = match &mut self.src {
             SnapSrc::Tikv(s) => s,
@@ -1188,6 +1330,7 @@ impl TikvAuthority {
         at: Option<u64>,
     ) -> Result<(u64, TikvPolicySnapshot), MdError> {
         // SEAM-03 INV-MD-62: exactly one timestamp per snapshot: the caller's, or one TSO taken here
+        let fresh = at.is_none();
         let (ts, active) = match at {
             Some(v) => {
                 let active = self.gc_enter()?;
@@ -1209,6 +1352,7 @@ impl TikvAuthority {
             TikvPolicySnapshot {
                 src: SnapSrc::Tikv(Box::new(self.client.snapshot(ts, Self::snapshot_options()))),
                 _active: active,
+                fresh_ts: fresh.then_some(version),
             },
         ))
     }
@@ -1644,9 +1788,18 @@ impl TikvAuthority {
     /// # Errors
     /// As `BrokerLease::renew`.
     pub async fn renew_gc_lease(&self) -> Option<Result<crate::gc_safepoint::Renewed, MdError>> {
-        match &self.gc {
-            Some(l) => Some(l.renew(&self.client).await),
-            None => None,
+        let l = self.gc.as_ref()?;
+        match l.renew(&self.client).await {
+            // SEAM-03 INV-MD-24: the fenced lease is rotated away; the fresh one registers at once (the same SafePoint
+            // check), not at the next renewal period, so new transactions wait (retryably) for one registration, not
+            // up to `broker_renew_every` (XO defect, nv-stx8's M1 c32-major, 9 November 2026)
+            Err(e) if e.code() == nv_stx_errors::md::MD_LEASE_FENCED => {
+                tracing::warn!(
+                    "cp-019: the fenced MVCC lease was rotated; registering the fresh lease now"
+                );
+                Some(l.renew(&self.client).await)
+            }
+            other => Some(other),
         }
     }
 
@@ -2333,16 +2486,24 @@ impl TikvTxn<'_> {
                     .map(|v| (k.as_slice(), v))
             })
             .collect();
-        if self
-            .absent
-            .iter()
-            .any(|k| stored.contains_key(k.as_slice()))
-        {
-            // WP-D0-13 task 5: a writer-lock record exists, and no lock can be honoured yet: refused, never "no lock"
-            tracing::warn!(
-                "cp-019: a writer-lock record guards this key; locks are not supported, so the write is refused"
-            );
-            return Err(unsupported());
+        // S4.6: a present writer-lock record is decoded from the value this locking read returned (nv-stx5's condition
+        // 1: no second read; the absent path is unchanged). A header, owner or body fault keeps its MD class
+        // (condition 2), logged at error and never folded into a lock answer
+        for k in &self.absent {
+            if let Some(bytes) = stored.get(k.as_slice()) {
+                let lock = decode::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                    &self.scope,
+                    k,
+                    bytes,
+                )
+                .inspect_err(|e| {
+                    tracing::error!(
+                        error = ?e,
+                        "cp-019: a writer-lock record guarding this key does not decode"
+                    );
+                })?;
+                writer_lock_admits(&lock.record)?;
+            }
         }
         let mut writes = Vec::with_capacity(muts.len() + self.lease_rows.len());
         // S6 B1 (q40 B): every row is rewritten in this commit with its holders kept and revoked (a populate that read
@@ -2366,12 +2527,11 @@ impl TikvTxn<'_> {
                 None => tikv_client::transaction::Mutation::Delete(r.clone().into()),
             });
         }
-        if !self.lease_rows.is_empty() {
-            revoke.written = muts
-                .iter()
-                .filter(|m| crate::read_lease::lease_key(&m.key).is_some())
-                .map(|m| m.key.clone())
-                .collect();
+        // D36 pg (pp45): this process's populates in flight are refused per key, so the commit marks every key it
+        // attempts, never only the leased ones (nv-stx5's review: an entry's dependency missing here would let a stale
+        // populate in)
+        if !self.lease_rows.is_empty() || me.is_some() {
+            revoke.written = muts.iter().map(|m| m.key.clone()).collect();
             self.revoke = Some(revoke);
         }
         let mut unlocked = Vec::with_capacity(inserts.len());
@@ -2598,6 +2758,33 @@ impl GuardedTxn for TikvTxn<'_> {
         self.fenced_answer::<R>(&got, &key, &fence_key, expected)
     }
 
+    async fn scan<R: Record>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> Result<ScanRows<R>, MdError>
+    where
+        R::Key: ScanKey,
+    {
+        check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-07: the bounds are built by the codec under this transaction's own scope (the family header,
+        // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
+        // timestamp, never locked
+        let b = r.bounds(&self.scope)?;
+        let pairs = self
+            .txn
+            .scan(b.start..b.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        scan_rows::<R>(
+            &self.scope,
+            pairs.map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            }),
+        )
+    }
+
     async fn outbox_after(
         &mut self,
         partition: u16,
@@ -2770,6 +2957,18 @@ impl GuardedTxn for TikvTxn<'_> {
         })) {
             return Err(self.abort(e).await);
         }
+        // SEAM-03 INV-MD-38: R22/R23, the PluginBinding rows and their bucket's head row, over the whole write set
+        if let Err(e) = check_plugin_binding_coupling(self.buf.muts.iter().map(|m| BindingWrite {
+            key: m.key.as_slice(),
+            put: match &m.op {
+                Op::Put { header, body } => {
+                    Some((header.schema_id, header.schema_version, body.as_slice()))
+                }
+                Op::Delete => None,
+            },
+        })) {
+            return Err(self.abort(e).await);
+        }
         // S6 B1 (q40 B): every writer revokes the read leases of the leased keys it writes, inside this commit
         match self.buf.lease_rows() {
             Ok(rows) => self.lease_rows = rows,
@@ -2781,6 +2980,13 @@ impl GuardedTxn for TikvTxn<'_> {
             return Err(self.abort(e).await);
         }
         self.phases.apply_us = us_since(t);
+        // XO condition 3 (D36 pg): from here the commit may land whatever this future sees, so the attempted keys are
+        // marked even if it is dropped before `settle` (`PendingRevoke`'s drop)
+        let owner = self.owner;
+        let mut pending = crate::read_lease::PendingRevoke::new(
+            owner.read_leases().map(std::sync::Arc::as_ref),
+            self.revoke.take(),
+        );
         let t = Instant::now();
         let r = self.txn.commit().await;
         self.phases.log(muts, us_since(t), r.is_ok());
@@ -2795,7 +3001,7 @@ impl GuardedTxn for TikvTxn<'_> {
             );
             let _ = self.txn.rollback().await;
             // S6 B1: a definite non-commit still settles (every outcome, XO ruling (1)); the retry revokes again
-            if let Some(r) = self.revoke.take() {
+            if let Some(r) = pending.take() {
                 crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
             }
             return Err(conflict());
@@ -2819,7 +3025,7 @@ impl GuardedTxn for TikvTxn<'_> {
         // S6 B1 (q40 B; XO ruling (1)): after the commit returned and its locks are gone (never inside the open
         // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then
         // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock
-        if let Some(r) = self.revoke.take() {
+        if let Some(r) = pending.take() {
             crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
         }
         out

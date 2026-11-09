@@ -218,7 +218,9 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         content_type: b"application/octet-stream".to_vec(),
         principal: vec![0x16; 59],
         user_metadata: Vec::new(),
+        tags: Vec::new(),
         records: Vec::new(),
+        audit: None,
         carrier_is_object: true,
     }
 }

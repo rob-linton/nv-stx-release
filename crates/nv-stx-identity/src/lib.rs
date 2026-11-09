@@ -25,5 +25,13 @@ pub mod policy;
 #[cfg(test)]
 mod registry_check;
 pub mod revocation;
+// P2 of the product data path (XO GO, 10 November 2026): a service's identity from the signed §3.4 trust bundle, with no
+// `bed-files` code
+pub mod service_identity;
+pub mod service_peer;
+// WP-D3-17 B3 (q74 (c)): the agent.svcadmit.local codec, shared by nv-stx-agent and its supervised services
+pub mod svcadmit;
 pub mod tls;
+/// The signed trust bundle (§3.4): the product trust root.
+pub mod trust;
 pub mod verifier_rpc;

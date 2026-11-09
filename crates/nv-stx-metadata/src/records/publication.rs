@@ -161,6 +161,10 @@ pub struct HeadSummary {
     pub last_modified_ns: i64,
     #[prost(uint32, tag = "4")]
     pub storage_class: u32,
+    /// S6.23 A2 (S6.22 v5 §4): `last_modified_ns` is this commit's raw PD TSO stamp. Set only by the PUT publication
+    /// under option (A); `false` (absent, every pre-A2 head) is pre-TSO, so the key's next one-sync PUT takes two-sync.
+    #[prost(bool, tag = "5")]
+    pub tso_ordered: bool,
 }
 
 /// `0x0301`, family `0x10`.

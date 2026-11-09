@@ -14,9 +14,15 @@ provider-cp-016 = ["dep:nv-stx-cp-016-repair"]
 provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path"]
+# P1 of the product data path (XO GO, 10 November 2026; option (A) of small-put-parity.md): the format storage's PUT
+# and GET write and read in every build that has a data path: the OBJECT_META TLV codec (SEAM-04), its CP-014 scan,
+# object-io's commit lane and the kernel's recovery mint (SEAM-01 `[kernel-features]` grants it to storage alone). In
+# `default`, `generic` and `bed-config-source`, so a product build and the bed read and write the same records
+# (xtask `dist::tests::option_a_is_on_the_data_path_and_its_bench_names_are_gone`). It adds no exec server, pool source or identity: those are P3, P7 and P2.
+data-path = ["nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -40,7 +46,7 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # (tests/bed_log.rs).
 # WP-D0-15 task 5 (SEAM-11 §3.20): it also names CP-013, whose `local-dev` proposal the kernel placement guard
 # validates before the data path uses a pool's allocation (in `default` too; named for the same reason as CP-014)
-bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
+bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "data-path"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
@@ -53,6 +59,12 @@ dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
 # the config sets `bench_ack_before_publish = true` AND the environment carries
 # NV_STX_BENCH_MARKER=ceiling-not-crash-safe; the key without the marker refuses the start (exit 78).
 bench-ack-before-publish = ["bed-config-source"]
+# S6.20 E3 (SEAM-05 §3.29, owner condition (a) of 9 November 2026): the `io.w7.after_ack` failpoint (src/exec/failpoint.rs),
+# compiled only with this feature AND `bed-config-source` (its code sits in bed-only modules), armed only through the bed
+# fault path (`NVSTX_BED_FAILPOINTS`). Names nothing and is named by no other entry, so neither release set reaches it
+# (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
+# (`nv_stx_build::graph::forbidden_feature`).
+dev-failpoints = []
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

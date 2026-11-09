@@ -618,6 +618,8 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
+            .with_cluster(ident.cluster())
+            .with_writer_lock_acquire(cfg.writer_lock_acquire)
             .with_builtin_indexes(crate::exec::index_feed::IndexFields {
                 content_type: cfg.content_type_index,
                 size: cfg.size_index,
@@ -636,6 +638,7 @@ async fn start_and_serve(
                     let host = host.with_gate(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
+                        cfg.dev_gate_buckets.clone(),
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),

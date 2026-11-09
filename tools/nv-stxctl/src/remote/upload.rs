@@ -30,9 +30,43 @@ use nv_stx_mgmt_api::package::{
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 
 use super::{
-    EXIT_INTERNAL, EXIT_USAGE, Remote, exchange, print_body, print_identity, problem_exit,
-    report_failure, request_error, transport_exit,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Remote, code_exit, exchange, print_body, print_identity,
+    problem_exit, report_failure, request_error, transport_exit,
 };
+
+/// Where an upload's requests go (WP-D1-14): a node's management API (`plugins upload`) or the console's
+/// (`console packages upload`), which serve the same SEAM-17 §3.14.2 contract. Each `send` is one verified connection.
+pub(crate) trait Link {
+    /// Sends one request.
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure>;
+    /// Reports a transport failure on stderr.
+    fn failed(&self, f: &Failure, err: &mut dyn Write);
+    /// Names the verified peer on stderr, once.
+    fn identify(&self, err: &mut dyn Write);
+    /// Prints a response body as `--output` says.
+    fn body(&self, body: &[u8], out: &mut dyn Write);
+}
+
+/// A node's management API, pinned by its `MK`.
+struct NodeLink<'a> {
+    r: &'a Remote,
+    pin: MgmtPin,
+}
+
+impl Link for NodeLink<'_> {
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+        exchange(self.r, self.pin, parts)
+    }
+    fn failed(&self, f: &Failure, mut err: &mut dyn Write) {
+        report_failure(self.r, f, &mut err);
+    }
+    fn identify(&self, mut err: &mut dyn Write) {
+        print_identity(self.r, self.pin, &mut err);
+    }
+    fn body(&self, body: &[u8], mut out: &mut dyn Write) {
+        print_body(self.r, body, &mut out);
+    }
+}
 
 /// The first entry's exact content (container §2 row 1).
 const LAYOUT: &[u8] = b"nvx 1\n";
@@ -174,17 +208,9 @@ fn state_name(s: UploadState) -> &'static str {
     }
 }
 
-/// The exit of a registered code `name` whose effect is none (nothing was installed), else 1.
-fn code_exit(name: &str) -> u8 {
-    registry::lookup_name(name)
-        .and_then(|e| exit_code(e.kind(), Effect::None))
-        .unwrap_or(EXIT_INTERNAL)
-}
-
 /// One upload's requests, each on its own verified connection.
 struct Flow<'a, O, E> {
-    r: &'a Remote,
-    pin: MgmtPin,
+    link: &'a dyn Link,
     client: &'a UploadClient<'a>,
     out: &'a mut O,
     err: &'a mut E,
@@ -208,16 +234,16 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
 
     /// Sends `parts`; a 2xx must carry an upload session, which comes back with its body.
     fn ask(&mut self, parts: &[&[u8]], mutation: bool) -> Step<(UploadSession, Vec<u8>)> {
-        let (status, body) = exchange(self.r, self.pin, parts).map_err(|f| {
-            report_failure(self.r, &f, self.err);
+        let (status, body) = self.link.send(parts).map_err(|f| {
+            self.link.failed(&f, self.err);
             transport_exit(&f, mutation)
         })?;
         if !self.identified {
-            print_identity(self.r, self.pin, self.err);
+            self.link.identify(self.err);
             self.identified = true;
         }
         if !(200..300).contains(&status) {
-            print_body(self.r, &body, self.out);
+            self.link.body(&body, self.out);
             let _ = writeln!(self.err, "HTTP {status}");
             return Err(problem_exit(&body));
         }
@@ -235,7 +261,7 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
 
     /// The final session, as `--output` says (S6-R9).
     fn finish(&mut self, body: &[u8]) {
-        print_body(self.r, body, self.out);
+        self.link.body(body, self.out);
     }
 
     fn go(&mut self, file: &File, want: &UploadReservation, resume: Option<&str>) -> Step<u8> {
@@ -364,10 +390,22 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
     }
 }
 
-/// Uploads `file`, or resumes the session `resume` with it.
+/// Uploads `file` to a node, or resumes the session `resume` with it.
 pub(super) fn run(
     r: &Remote,
     pin: MgmtPin,
+    client: &UploadClient<'_>,
+    file: &Path,
+    resume: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    run_over(&NodeLink { r, pin }, client, file, resume, out, err)
+}
+
+/// Uploads `file` over `link`, or resumes the session `resume` with it.
+pub(crate) fn run_over(
+    link: &dyn Link,
     client: &UploadClient<'_>,
     file: &Path,
     resume: Option<&str>,
@@ -392,8 +430,7 @@ pub(super) fn run(
         want.release.release_id
     );
     let mut flow = Flow {
-        r,
-        pin,
+        link,
         client,
         out,
         err,

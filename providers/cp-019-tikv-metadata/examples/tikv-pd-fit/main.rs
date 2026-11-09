@@ -995,6 +995,10 @@ mod tests {
             want.push("s23_fenced_read_with_locks");
             want.push("s27_async_commit");
             want.push("s24_mvcc_safe_point");
+            // S32 (the bed's replay reads) needs the bed source: a build without it lists it not-built
+            if !cfg!(feature = "bed-config-source") {
+                want.push("s32_bed_replay_reads");
+            }
             assert_eq!(nb, want.as_slice());
         }
         assert_eq!(head["not_built"], serde_json::json!(nb));

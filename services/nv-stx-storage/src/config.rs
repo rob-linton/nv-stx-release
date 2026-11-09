@@ -116,6 +116,10 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
+    /// WP-D1-07 task 3, interim: the buckets bound to the gate (S3 bucket names). Absent: every bucket. Listed: only
+    /// these run `put.admit` and get `object.committed`; every other bucket takes the empty plan (INV-EXT-38).
+    #[serde(default)]
+    buckets: Option<Vec<String>>,
 }
 
 /// The key path of the development gate's table.
@@ -163,6 +167,19 @@ fn dev_gate(
     }))
 }
 
+/// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.
+#[cfg(feature = "dev-gate")]
+fn dev_gate_buckets(
+    v: Option<&DevGateValues>,
+) -> Result<Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>, StorageConfigError> {
+    let Some(names) = v.and_then(|v| v.buckets.as_deref()) else {
+        return Ok(None);
+    };
+    crate::exec::gate_buckets::GateBuckets::parse(names)
+        .map(|g| Some(std::sync::Arc::new(g)))
+        .map_err(|rule| field(DEV_GATE_KEY, rule))
+}
+
 /// The key path of the per-namespace whole-object GET digest switch.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const GET_WHOLE_DIGEST_ON_KEY: &str = "namespace_profiles.get_whole_digest_on";
@@ -198,7 +215,17 @@ struct NamespaceProfiles {
     /// event). Absent or false: off.
     #[serde(default)]
     size_index: bool,
+    /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
+    /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
+    /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
+    /// always be released.
+    #[serde(default)]
+    writer_lock_acquire: bool,
 }
+
+/// The key path of the S4.6 writer-lock acquire switch.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock_acquire";
 
 /// The key path of the B4 inline threshold.
 #[cfg(feature = "bed-config-source")]
@@ -459,9 +486,15 @@ pub(crate) struct StorageConfig {
     /// every path as it was.
     #[cfg(feature = "bed-config-source")]
     pub(crate) size_index: bool,
+    /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) writer_lock_acquire: bool,
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the development gate; `None` binds every bucket.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_buckets: Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>,
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
@@ -849,8 +882,11 @@ fn parse_inner(
         content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "bed-config-source")]
         size_index: v.namespace_profiles.size_index,
+        writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
