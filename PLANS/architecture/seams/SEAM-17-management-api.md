@@ -287,6 +287,7 @@ pub struct RouteSpec {
     pub authorities: AuthoritySet,            // {node, cluster} subsets; recovery and local are separate classes
     pub class: RouteClass,
     pub action: ActionSelector,               // SEAM-14 permission action(s), grammar `<plane>:<Name>` (below)
+    pub roles: &'static [&'static str],       // node roles the caller must hold, any one; empty = none (below)
     pub body: BodyKind,                       // None | Json{max_bytes} | ConfigPatch | Chunk{max_bytes}
     pub idempotency: IdempotencyRule,         // Required | Optional | NotApplicable
     pub revision: RevisionRule,               // IfMatchRequired | None
@@ -317,6 +318,22 @@ pub enum ActionSelector {
 }
 
 pub static ROUTES: &[RouteSpec] = &[ /* generated from schemas/openapi/route-registry.v1.json */ ];
+```
+
+[PROPOSED] `RouteSpec.roles` as built (#1370 and #1377, S0.7 WP-M0-07 task 7; `crates/nv-stx-mgmt-api/src/route.rs`,
+`services/nv-stx-agent/src/mgmt/session.rs`):
+- **The column.** `roles` is the action/resource matrix's role column: the SEAM-14 node roles a caller must hold, any
+  one of them. Empty means no role beyond the route's own rule (any verified session, the login entry point or the
+  local root peer). The claim's restricted host-maintenance session never satisfies a role. `GET /v1/openapi` publishes
+  it per operation as `x-nv-stx-roles`.
+- **Reserved rows.** A `Reserved` row has no handler, so the router applies its `roles` column before the planned 501:
+  a caller without the role gets 403 `AUZ_DENIED` and learns nothing of the family. Exactly `node.admin` is the
+  host's node-admin check, and any other role is refused (fail closed). The registry generator admits only
+  `node.admin`, each role once (`tools/xtask/src/route_registry.rs` `NODE_ROLES`).
+  `system.upgrades.list` (`GET /v1/system/upgrades`, Reserved until M1, roles `["node.admin"]`) lists 403 among its
+  problems (401, 403, 501, 503).
+
+```rust
 ```
 
 [PROPOSED] Operation-name spelling: lowercase segments joined by `.`. A hyphenated path segment is written with
