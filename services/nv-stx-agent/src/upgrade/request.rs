@@ -2,11 +2,12 @@
 //! `nv-stx-helper core-update --queue /run/nv-stx/updater/queue` reads (#1323, `nv_stx_config::core_update`).
 //!
 //! The manifest it carries is the one kept beside the staged tree (`staged/<digest>.manifest.json`, re-checked against
-//! the artifact digest by `staged_manifest::read`), so the request can only name a verified, staged artifact, and the
+//! the artifact digest by `staged_manifest::read`); the caller gates on the staged record's eligibility first, and the
 //! updater binds the same bytes to the same digest again. The file is written as the updater reads it: a
 //! `<request_id>.json.tmp` (which the updater skips) created 0600 without following a symlink, synced, then renamed to
 //! `<request_id>.json` in one step, and the directory synced. The agent's upgrade start (the `0x8041` record whose
-//! sequence and epoch the request names) calls this; until that lands nothing does (WP-D1-03).
+//! sequence and epoch the request names) calls this: `PackageHost::start_core_update`, behind the local `core update`
+//! verb, only for a staged record that is served, eligible and a core, and a plan whose every check passed (WP-D1-03).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -21,7 +22,6 @@ use nv_stx_types::id::{NodeId, OperationId};
 use crate::mgmt::package::staged_manifest::{self, ManifestError};
 
 /// What the request names besides the artifact's manifest.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) struct CoreUpdate {
     pub(crate) request_id: OperationId,
@@ -33,7 +33,6 @@ pub(crate) struct CoreUpdate {
 }
 
 /// Why no request was queued. Nothing is left in the queue in any of these cases.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) enum QueueError {
     /// The artifact has no usable kept manifest (missing, too large, or not its digest's bytes).
@@ -45,7 +44,6 @@ pub(crate) enum QueueError {
 }
 
 /// Queues `u` for the core updater in `queue` with the manifest kept in `staged`; returns the queued file's path.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn queue_core_update(
     queue: &Path,
     staged: &Path,

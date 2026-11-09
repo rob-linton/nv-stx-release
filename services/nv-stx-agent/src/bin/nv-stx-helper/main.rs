@@ -11,27 +11,28 @@
 //! | `--version` | the build report `xtask dist` relies on | 0 |
 //! | `prepare` | SEAM-19 §3.6 "`prepare` rules" | 0, 70 (transient) or 78 (refused) |
 //! | `core-update --queue /run/nv-stx/updater/queue` | the core updater's install step ([`core_update`]); that queue only | 0, 70 (transient) or 78 (refused) |
-//! | `drain-queue --queue <p>` | not implemented yet | 69 |
-//! | anything else, including no argument, `prepare <anything>` or `core-update` with another queue or any extra word | usage | 64 |
+//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verb `unit_control` (`unit_control.rs`) | 0, 70 (transient) or 78 (refused) |
+//! | anything else, including no argument, `prepare <anything>`, either verb with another queue path or any extra word | usage | 64 |
 #![forbid(unsafe_code)]
 
 mod accounts;
 mod core_update;
 mod fsview;
 mod prepare;
+mod queue;
+mod release;
 #[cfg(test)]
 mod tests;
+mod unit_control;
 
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
 use nv_stx_config::core_update::UPDATER_QUEUE_DIR;
+use nv_stx_config::helper::HELPER_QUEUE_DIR;
 
 /// sysexits `EX_USAGE`: the argv is wrong, decided before any file is read; never restarted (SEAM-19 INV-DEP-30).
 pub(crate) const EX_USAGE: u8 = 64;
-
-/// sysexits `EX_UNAVAILABLE`: a verb whose WP has not landed; never restarted (SEAM-19 INV-DEP-30).
-pub(crate) const EX_UNAVAILABLE: u8 = 69;
 
 /// sysexits `EX_SOFTWARE`: a `prepare` failure of the `transient` class, which a restart can clear.
 pub(crate) const EX_SOFTWARE: u8 = 70;
@@ -45,7 +46,7 @@ pub(crate) enum Verb {
     Version,
     Prepare,
     CoreUpdate,
-    Unavailable,
+    DrainQueue,
     Usage,
 }
 
@@ -61,7 +62,10 @@ pub(crate) fn parse_argv(args: &[OsString]) -> Verb {
         [v, q, p] if is(v, "core-update") && is(q, "--queue") && is(p, UPDATER_QUEUE_DIR) => {
             Verb::CoreUpdate
         }
-        [v, q, _] if is(v, "drain-queue") && is(q, "--queue") => Verb::Unavailable,
+        // the queue is fixed: no path can be handed to a root process (§3.6 helper rules)
+        [v, q, p] if is(v, "drain-queue") && is(q, "--queue") && is(p, HELPER_QUEUE_DIR) => {
+            Verb::DrainQueue
+        }
         _ => Verb::Usage,
     }
 }
@@ -83,15 +87,18 @@ fn print_version() {
     reason = "the usage line; nothing else is read or run"
 )]
 fn print_usage() {
-    eprintln!("usage: nv-stx-helper --version | prepare | core-update --queue {UPDATER_QUEUE_DIR}");
+    eprintln!(
+        "usage: nv-stx-helper --version | prepare | core-update --queue {UPDATER_QUEUE_DIR} | drain-queue --queue {HELPER_QUEUE_DIR}"
+    );
 }
 
-/// Runs the verb; `prepare` and `core_update` are the actions for their verbs (the real ones in production, counters
-/// in tests).
+/// Runs the verb; `prepare`, `core_update` and `drain` are the actions for their verbs (the real ones in production,
+/// counters in tests).
 pub(crate) fn dispatch(
     args: &[OsString],
     prepare: impl FnOnce() -> u8,
     core_update: impl FnOnce() -> u8,
+    drain: impl FnOnce() -> u8,
 ) -> u8 {
     match parse_argv(args) {
         Verb::Version => {
@@ -100,7 +107,7 @@ pub(crate) fn dispatch(
         }
         Verb::Prepare => prepare(),
         Verb::CoreUpdate => core_update(),
-        Verb::Unavailable => EX_UNAVAILABLE,
+        Verb::DrainQueue => drain(),
         Verb::Usage => {
             print_usage();
             EX_USAGE
@@ -114,5 +121,6 @@ fn main() -> ExitCode {
         &args,
         prepare::run_system,
         core_update::run_system,
+        unit_control::run_system,
     ))
 }
