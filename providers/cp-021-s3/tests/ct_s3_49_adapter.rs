@@ -2046,6 +2046,60 @@ fn ct_s3_49_error_code_header_names_only_exposed_codes() {
     }
 }
 
+/// The put.admit gate outcomes on the wire (WP-D1-07 bed finding, XO 9 November 2026), through the lb's real render:
+/// each status and S3 code is SEAM-20's for its kind, and the header names the code. `EXT_HOOK_DENIED` (a veto) is
+/// `403 AccessDenied`; `EXT_WORKER_CRASHED` is `403 AccessDenied` too (`gate_indeterminate` never fails open) but
+/// names itself, so a client can tell it is no veto; `EXT_PROVIDER_UNAVAILABLE` is `503 ServiceUnavailable`, retryable.
+/// On a HEAD the status and header alone. DENY: `EXT_HOOK_TIMEOUT`, not in the exposed list, still names nothing.
+#[test]
+fn ct_s3_49_put_admit_gate_outcomes_name_their_code() {
+    let a = adapter();
+    let at = |head_only| ErrorTarget {
+        head_only,
+        op: Some(S3OperationId::PutObject),
+        version_selected: false,
+    };
+    let render =
+        |e: ErrorCode, head| a.render_error(&S3Error::new(raise(e)), at(head), &request_id());
+    for (code, status, s3, name) in [
+        (
+            nv_stx_errors::ext::EXT_HOOK_DENIED,
+            403,
+            "AccessDenied",
+            "EXT_HOOK_DENIED",
+        ),
+        (
+            nv_stx_errors::ext::EXT_WORKER_CRASHED,
+            403,
+            "AccessDenied",
+            "EXT_WORKER_CRASHED",
+        ),
+        (
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            503,
+            "ServiceUnavailable",
+            "EXT_PROVIDER_UNAVAILABLE",
+        ),
+    ] {
+        let r = render(code, false);
+        assert_eq!(
+            (r.status, element(&r, "Code")),
+            (status, s3.into()),
+            "{name}"
+        );
+        assert_eq!(r.header("x-nv-stx-error-code"), Some(name));
+        let r = render(code, true);
+        assert_eq!(r.status, status, "{name} HEAD");
+        assert_eq!(r.header("x-nv-stx-error-code"), Some(name), "{name} HEAD");
+    }
+    let r = render(nv_stx_errors::ext::EXT_HOOK_TIMEOUT, false);
+    assert_eq!(
+        (r.status, element(&r, "Code")),
+        (403, "AccessDenied".into())
+    );
+    assert_eq!(r.header("x-nv-stx-error-code"), None);
+}
+
 /// DENY: a `500` reveals nothing: `MD_KEY_MALFORMED` and `MD_AMBIGUOUS_COMMIT` (templates other than "Internal
 /// error.") render exactly `InternalError`, "Internal error." and the request ID, with no code name. PRESERVE: a
 /// `Bucket`-scoped `not_found` renders `NoSuchBucket`.
