@@ -759,6 +759,8 @@ pub(crate) mod tests {
             "/usr/lib/systemd/system/nv-stx-agent.service",
             "/usr/lib/systemd/system/nv-stx-helper.path",
             "/usr/lib/systemd/system/nv-stx-updater.service",
+            "/usr/lib/systemd/system/nv-stx-provider@.socket",
+            "/usr/lib/systemd/system/nv-stx-provider@.service",
             "/usr/lib/systemd/system/nvstx.slice",
             "/usr/lib/systemd/system/nvstx-data-workers.slice",
         ] {
@@ -864,13 +866,369 @@ pub(crate) mod tests {
             let e = layout(&dir, &three()).unwrap_err().to_string();
             assert!(e.contains("INV-DEP-49"), "{bad}: {e}");
         }
-        // the shipped tree carries the provider socket template
-        assert!(
-            packaging()
-                .join("systemd/nv-stx-provider@.socket")
-                .is_file()
-        );
+        // the shipped tree carries the provider socket template and the service template it activates
+        for template in ["nv-stx-provider@.socket", "nv-stx-provider@.service"] {
+            assert!(
+                packaging().join("systemd").join(template).is_file(),
+                "{template}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `nv-stx-provider@.service` template and its composition with the helper-rendered per-instance drop-in
+    /// `nv-stx-provider@<instance>.service.d/50-nv-stx.conf`. The template must not carry `ExecStart=`, `User=` or
+    /// `Group=`: only the drop-in names the release binary and the account, so an instance whose drop-in was never
+    /// rendered has no `ExecStart=` and cannot load (fail closed, never root).
+    mod provider_service {
+        use super::packaging;
+
+        const TEMPLATE: &str = "systemd/nv-stx-provider@.service";
+        const SOCKET: &str = "nv-stx-provider@%i.socket";
+
+        /// Every key common to every instance, with its value: `(section, key, value)`.
+        const COMMON: [(&str, &str, &str); 22] = [
+            (
+                "Unit",
+                "Description",
+                "nv-stx provider %i (nvpv/1, socket-activated)",
+            ),
+            ("Service", "Type", "simple"),
+            ("Service", "Slice", "nvstx-prov.slice"),
+            ("Service", "NoNewPrivileges", "yes"),
+            ("Service", "CapabilityBoundingSet", ""),
+            ("Service", "AmbientCapabilities", ""),
+            ("Service", "ProtectSystem", "strict"),
+            ("Service", "ProtectHome", "yes"),
+            ("Service", "PrivateTmp", "yes"),
+            ("Service", "PrivateDevices", "yes"),
+            ("Service", "ProtectKernelTunables", "yes"),
+            ("Service", "ProtectKernelModules", "yes"),
+            ("Service", "ProtectKernelLogs", "yes"),
+            ("Service", "ProtectControlGroups", "yes"),
+            ("Service", "RestrictNamespaces", "yes"),
+            ("Service", "RestrictSUIDSGID", "yes"),
+            ("Service", "LockPersonality", "yes"),
+            ("Service", "SystemCallArchitectures", "native"),
+            ("Service", "UMask", "0077"),
+            ("Service", "IPAccounting", "yes"),
+            ("Service", "Restart", "on-failure"),
+            ("Service", "RestartPreventExitStatus", "78"),
+        ];
+
+        /// Keys the template must not set: the drop-in's three, and two that are per instance or would break CP-020.
+        const NOT_IN_TEMPLATE: [&str; 5] = [
+            "ExecStart",
+            "User",
+            "Group",
+            "RestrictAddressFamilies",
+            "ReadWritePaths",
+        ];
+
+        /// Keys whose assignments accumulate in systemd (an empty assignment resets the list); every other key takes
+        /// the last assignment.
+        const LIST_KEYS: [&str; 4] = ["ExecStart", "Environment", "Requires", "After"];
+
+        /// One `key=value` assignment in file order, with its section.
+        #[derive(Clone, Debug, PartialEq)]
+        struct Assign {
+            section: String,
+            key: String,
+            value: String,
+        }
+
+        /// A small reader of the unit-file subset the core ships: `[Section]` headers and `Key=Value` lines; a line
+        /// starting with `#` or `;` is a comment (systemd reads them only at the start of a line). Anything else,
+        /// continuation lines included, is refused rather than guessed at.
+        fn parse(text: &str) -> Result<(Vec<String>, Vec<Assign>), String> {
+            let (mut sections, mut out) = (Vec::new(), Vec::new());
+            for (n, raw) in text.lines().enumerate() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                    continue;
+                }
+                if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                    sections.push(s.to_owned());
+                    continue;
+                }
+                let section = sections
+                    .last()
+                    .ok_or_else(|| format!("line {}: an assignment before any section", n + 1))?;
+                let (k, v) = line
+                    .split_once('=')
+                    .filter(|_| !line.ends_with('\\'))
+                    .ok_or_else(|| format!("line {}: not one Key=Value line: {raw:?}", n + 1))?;
+                out.push(Assign {
+                    section: section.clone(),
+                    key: k.trim().to_owned(),
+                    value: v.trim().to_owned(),
+                });
+            }
+            Ok((sections, out))
+        }
+
+        /// The effective value list of `(section, key)` after the assignments in order (systemd's model: later wins;
+        /// a list key accumulates, and its empty assignment resets it).
+        fn effective(assigns: &[Assign], section: &str, key: &str) -> Option<Vec<String>> {
+            let mut v: Option<Vec<String>> = None;
+            for a in assigns
+                .iter()
+                .filter(|a| a.section == section && a.key == key)
+            {
+                if LIST_KEYS.contains(&key) {
+                    let list = v.get_or_insert_with(Vec::new);
+                    if a.value.is_empty() {
+                        list.clear();
+                    } else {
+                        list.extend(a.value.split_whitespace().map(str::to_owned));
+                    }
+                } else {
+                    v = Some(vec![a.value.clone()]);
+                }
+            }
+            v
+        }
+
+        /// The common keys every instance inherits from the template, read on the effective unit.
+        fn common_findings(assigns: &[Assign]) -> Vec<String> {
+            let mut f = Vec::new();
+            for (section, key, want) in COMMON {
+                match effective(assigns, section, key) {
+                    Some(v) if v == [want] => {}
+                    got => f.push(format!("[{section}] {key}={want:?} wanted, found {got:?}")),
+                }
+            }
+            for key in ["Requires", "After"] {
+                if !effective(assigns, "Unit", key).is_some_and(|v| v.iter().any(|u| u == SOCKET)) {
+                    f.push(format!("[Unit] {key}= does not name {SOCKET}"));
+                }
+            }
+            f
+        }
+
+        /// The template lint: no `[Install]`, none of [`NOT_IN_TEMPLATE`], each common key set once with its value,
+        /// and `Requires=`/`After=` naming the instance's socket.
+        fn lint_template(text: &str) -> Vec<String> {
+            let (sections, assigns) = match parse(text) {
+                Ok(p) => p,
+                Err(e) => return vec![e],
+            };
+            let mut f = Vec::new();
+            if sections.iter().any(|s| s == "Install") {
+                f.push(
+                    "an [Install] section: the template is started only through UnitControl".into(),
+                );
+            }
+            for a in &assigns {
+                if NOT_IN_TEMPLATE.contains(&a.key.as_str()) {
+                    f.push(format!("[{}] {}= is not the template's", a.section, a.key));
+                }
+            }
+            for (section, key, _) in COMMON {
+                let n = assigns
+                    .iter()
+                    .filter(|a| a.section == section && a.key == key)
+                    .count();
+                if n > 1 {
+                    f.push(format!("[{section}] {key}= is set {n} times"));
+                }
+            }
+            f.extend(common_findings(&assigns));
+            f
+        }
+
+        /// Whether the template composed with `drop_ins` (in order) is a loadable, non-root provider unit: exactly
+        /// one absolute `ExecStart=` with no prefix, a non-root `User=` and `Group=`, every common key intact.
+        fn loadable(template: &str, drop_ins: &[&str]) -> Result<(), Vec<String>> {
+            let mut all = parse(template).map_err(|e| vec![e])?.1;
+            for d in drop_ins {
+                all.extend(parse(d).map_err(|e| vec![e])?.1);
+            }
+            let mut f = Vec::new();
+            match effective(&all, "Service", "ExecStart").as_deref() {
+                None | Some([]) => f.push("not loadable: no ExecStart=".to_owned()),
+                Some([exec, ..]) if exec.starts_with('/') => {}
+                Some([exec, ..]) => f.push(format!(
+                    "ExecStart= {exec:?} is not an absolute path without a prefix"
+                )),
+            }
+            let execs = all
+                .iter()
+                .filter(|a| a.section == "Service" && a.key == "ExecStart" && !a.value.is_empty())
+                .count();
+            let reset = all
+                .iter()
+                .any(|a| a.section == "Service" && a.key == "ExecStart" && a.value.is_empty());
+            if execs > 1 || reset {
+                f.push(format!(
+                    "ExecStart= assigned {execs} times{}: exactly one is wanted",
+                    if reset { " with a reset" } else { "" }
+                ));
+            }
+            for key in ["User", "Group"] {
+                match effective(&all, "Service", key).as_deref() {
+                    Some([v]) if !v.is_empty() && v != "root" && v != "0" => {}
+                    got => f.push(format!("{key}= {got:?}: a non-root account is wanted")),
+                }
+            }
+            f.extend(common_findings(&all));
+            if f.is_empty() { Ok(()) } else { Err(f) }
+        }
+
+        fn shipped() -> String {
+            let p = packaging().join(TEMPLATE);
+            std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("harness: {} is unreadable (NO DATA): {e}", p.display()))
+        }
+
+        /// A fixture of the drop-in the helper renders for CP-023: account, two environment lines and the release
+        /// binary. The real renderer lands with #1799, which adds its own composition test against it.
+        fn drop_in() -> String {
+            let digest = "ab".repeat(32);
+            let release = "cd".repeat(32);
+            format!(
+                "[Service]\nUser=nvstx-cp023\nGroup=nvstx-cp023\n\
+                 Environment=NVSTX_PROVIDER_RELEASE_DIGEST={digest}\nEnvironment=NVSTX_PROVIDER_HOST_UID=990\n\
+                 ExecStart=/var/lib/nv-stx/releases/{release}/bin/nv-stx-cp-023-admin\n"
+            )
+        }
+
+        #[test]
+        fn the_provider_service_template_passes_the_lint() {
+            let text = shipped();
+            assert_eq!(lint_template(&text), Vec::<String>::new());
+            // non-vacuity: the reader sees the template's two sections and every common key
+            let (sections, assigns) = parse(&text).unwrap();
+            assert_eq!(sections, ["Unit", "Service"]);
+            assert!(assigns.len() >= COMMON.len() + 2, "{assigns:?}");
+        }
+
+        #[test]
+        fn the_lint_refuses_each_wrong_template() {
+            let text = shipped();
+            // DENY: each key the drop-in owns, an [Install] section, a per-instance or CP-020-breaking key
+            for (extra, want) in [
+                ("[Service]\nExecStart=/bin/true\n", "ExecStart"),
+                ("[Service]\nUser=root\n", "User"),
+                ("[Service]\nGroup=root\n", "Group"),
+                ("[Install]\nWantedBy=multi-user.target\n", "[Install]"),
+                (
+                    "[Service]\nRestrictAddressFamilies=AF_UNIX\n",
+                    "RestrictAddressFamilies",
+                ),
+                ("[Service]\nReadWritePaths=/var/lib/x\n", "ReadWritePaths"),
+                ("[Service]\nNoNewPrivileges=yes\n", "set 2 times"),
+            ] {
+                let f = lint_template(&format!("{text}\n{extra}"));
+                assert!(
+                    f.iter().any(|m| m.contains(want)),
+                    "{extra:?} accepted: {f:?}"
+                );
+            }
+            // DENY: each common key removed or changed, one at a time
+            for (section, key, value) in COMMON {
+                let line = format!("{key}={value}");
+                let removed: String = text
+                    .lines()
+                    .filter(|l| l.trim() != line)
+                    .map(|l| format!("{l}\n"))
+                    .collect();
+                assert_ne!(
+                    removed, text,
+                    "harness: {line} is not a line of the template"
+                );
+                let f = lint_template(&removed);
+                assert!(
+                    f.iter().any(|m| m.contains(&format!("[{section}] {key}="))),
+                    "{key} removed, accepted: {f:?}"
+                );
+                let changed = text.replace(&format!("\n{line}\n"), &format!("\n{line}x\n"));
+                assert!(
+                    !lint_template(&changed).is_empty(),
+                    "{key} changed, accepted"
+                );
+            }
+            // DENY: Requires=/After= naming another unit
+            for key in ["Requires", "After"] {
+                let other = text.replace(
+                    &format!("{key}={SOCKET}"),
+                    &format!("{key}=nv-stx-provider@other.socket"),
+                );
+                let f = lint_template(&other);
+                assert!(
+                    f.iter()
+                        .any(|m| m.contains(&format!("[Unit] {key}= does not name"))),
+                    "{key}: {f:?}"
+                );
+            }
+            // DENY: a continuation line is refused, never guessed at
+            assert!(!lint_template(&format!("{text}\n[Service]\nEnvironment=A=1 \\\n")).is_empty());
+        }
+
+        #[test]
+        fn the_template_with_its_drop_in_is_a_loadable_non_root_provider() {
+            let text = shipped();
+            // DENY (fail closed): the template alone has no ExecStart=, so it is not loadable, and has no account
+            let alone = loadable(&text, &[]).unwrap_err();
+            assert!(
+                alone.iter().any(|m| m == "not loadable: no ExecStart="),
+                "{alone:?}"
+            );
+            assert!(alone.iter().any(|m| m.starts_with("User=")), "{alone:?}");
+            assert!(alone.iter().any(|m| m.starts_with("Group=")), "{alone:?}");
+            // ALLOW: template then drop-in is one absolute ExecStart=, User= and Group= set, every common key intact
+            let d = drop_in();
+            assert_eq!(loadable(&text, &[&d]), Ok(()));
+            let all: Vec<Assign> = [text.as_str(), d.as_str()]
+                .iter()
+                .flat_map(|t| parse(t).unwrap().1)
+                .collect();
+            assert_eq!(
+                effective(&all, "Service", "ExecStart").unwrap(),
+                [format!(
+                    "/var/lib/nv-stx/releases/{}/bin/nv-stx-cp-023-admin",
+                    "cd".repeat(32)
+                )]
+            );
+            assert_eq!(effective(&all, "Service", "User").unwrap(), ["nvstx-cp023"]);
+            assert_eq!(
+                effective(&all, "Service", "Group").unwrap(),
+                ["nvstx-cp023"]
+            );
+            assert_eq!(effective(&all, "Service", "Environment").unwrap().len(), 2);
+            assert_eq!(common_findings(&all), Vec::<String>::new());
+            // DENY: a drop-in that loosens hardening, runs as root, adds a second, a relative or a prefixed
+            // ExecStart=, or resets it
+            for (extra, want) in [
+                ("NoNewPrivileges=no\n", "NoNewPrivileges"),
+                (
+                    "CapabilityBoundingSet=CAP_SYS_ADMIN\n",
+                    "CapabilityBoundingSet",
+                ),
+                ("Slice=system.slice\n", "Slice"),
+                ("User=root\n", "User="),
+                ("Group=0\n", "Group="),
+                ("ExecStart=/bin/sh\n", "exactly one"),
+                ("ExecStart=\nExecStart=/bin/sh\n", "with a reset"),
+            ] {
+                let f = loadable(&text, &[&format!("{d}{extra}")]).unwrap_err();
+                assert!(f.iter().any(|m| m.contains(want)), "{extra:?}: {f:?}");
+            }
+            for exec in ["bin/x", "+/bin/x", "-/bin/x"] {
+                let bad = d.replace(
+                    &format!(
+                        "ExecStart=/var/lib/nv-stx/releases/{}/bin/nv-stx-cp-023-admin",
+                        "cd".repeat(32)
+                    ),
+                    &format!("ExecStart={exec}"),
+                );
+                let f = loadable(&text, &[&bad]).unwrap_err();
+                assert!(
+                    f.iter().any(|m| m.contains("not an absolute path")),
+                    "{exec}: {f:?}"
+                );
+            }
+        }
     }
 
     /// A minimal packaging tree: one service, the share files, both fragments and a disable-only preset.
