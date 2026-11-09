@@ -116,6 +116,9 @@ pub struct PublishRequest<'a> {
     pub etag: Vec<u8>,
     /// When the publication commits, for `Last-Modified`; informational, never a decision (SEAM-06 INV-LK-31).
     pub committed_at_ns: i64,
+    /// S6.23 A2: `committed_at_ns` is this write's raw PD TSO stamp (option (A)'s order stamp). It becomes the head's
+    /// `HeadSummary.tso_ordered`; `false` for any other time source (a wall clock), never copied from an earlier head.
+    pub tso_ordered: bool,
     /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
     pub placement_generation: u64,
     /// A PUT of more than [`MAX_INLINE_RECORDS`] records: one identity pair per chunk of that many records, in object
@@ -535,6 +538,7 @@ fn build_over(
         len: req.put.len,
         etag: &req.etag,
         committed_at_ns: req.committed_at_ns,
+        tso_ordered: req.tso_ordered,
         placement_generation: req.placement_generation,
         // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
         // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a
@@ -586,6 +590,8 @@ pub(crate) struct VersionFacts<'a> {
     pub(crate) etag: &'a [u8],
     /// `committed_at_ns` (informational).
     pub(crate) committed_at_ns: i64,
+    /// S6.23 A2: `committed_at_ns` is this commit's raw TSO stamp (`HeadSummary.tso_ordered`).
+    pub(crate) tso_ordered: bool,
     /// The placement generation; never 0.
     pub(crate) placement_generation: u64,
     /// R19 field 21: 32 bytes, or empty for "no whole-object digest".
@@ -985,6 +991,8 @@ pub(crate) fn version_rows(
             etag: f.etag.to_vec(),
             last_modified_ns: f.committed_at_ns,
             storage_class: 1,
+            // S6.23 A2: from this write's own time source only, never carried over from the head it replaces
+            tso_ordered: f.tso_ordered,
         }),
         head_revision,
         last_commit_id: commit_id.clone(),

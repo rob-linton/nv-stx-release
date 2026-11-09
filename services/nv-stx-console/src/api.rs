@@ -71,6 +71,7 @@ pub(crate) mod issuer;
 pub(crate) mod jobs;
 pub(crate) mod local;
 pub(crate) mod packages;
+pub(crate) mod role;
 pub(crate) mod rollout;
 
 /// The head and the body bound.
@@ -750,13 +751,18 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // WP-D1-01 T3: the one action gate. The route's SEAM-23 §11 action against the administrator's role as stored
     // now (a role change applies to the next request); refused with AUZ_DENIED before any handler runs
-    let need = actions::required(&head.method, &head.target);
+    let need = role::required(console, &head.method, &head.target);
     if need != actions::Required::OwnAccount {
         match console.store.admin_role(session.principal_id) {
             Ok(Some(role)) if actions::holds(role, need) => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // D329a-R3: a production console serves no /dev/v1 route; each answers the unknown path's concealed 404
+    // SEAM-23 INV-CON-30 OD-CON-25: production consoles never serve /dev/v1, its only unsigned-artifact ingress
+    if role::conceals_dev(console, &head.target) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     // WP-D1-04: every D/… route answers only its session's creator; anyone else, and an unknown session, is the
     // concealed 404 before any handler runs (nothing read, nothing written)

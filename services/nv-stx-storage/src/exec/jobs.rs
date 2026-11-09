@@ -21,11 +21,12 @@ use nv_stx_errors::backoff::EXT_JOB;
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    GuardedTxn, JobKey, JobQueueIndexKey, MAX_JOB_QUEUE_READ, MarkerPut, MetadataAuthority,
-    MetadataScope, TxnOptions, commit_placed,
+    GuardedTxn, JobIdempotencyKey, JobKey, JobQueueIndexKey, MAX_JOB_QUEUE_READ, MarkerPut,
+    MetadataAuthority, MetadataScope, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::records::job::{
-    JOB_KIND_HOOK_DELIVERY, Job, JobQueueEntry, JobState, MAX_JOB_OUTCOME_LEN, MAX_JOB_PROGRESS_LEN,
+    JOB_KIND_HOOK_DELIVERY, Job, JobIdempotencyEntry, JobQueueEntry, JobState, MAX_JOB_OUTCOME_LEN,
+    MAX_JOB_PROGRESS_LEN,
 };
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_types::id::{BucketId, CommitKind, IdEntropy, InternalGenerationKind, JobId, JobKind};
@@ -46,6 +47,38 @@ pub(crate) struct JobInput {
     pub(crate) partition: u16,
     pub(crate) order: u64,
     pub(crate) commit_id: Option<[u8; 16]>,
+    /// (Slice 5) SEAM-16 §3.18.3 `IdempotencyKey` ([`idempotency_key`]): an enqueue with a key some job already holds
+    /// resolves to that job.
+    pub(crate) idempotency: [u8; 32],
+}
+
+/// (Slice 5) SEAM-16 §3.18.3 `IdempotencyKey`, as the seam encodes it:
+/// `SHA-256("nvstx-ext-idem-v1" ‖ namespace_id[16] ‖ binding_id[16] ‖ binding_generation u64be ‖
+/// source_generation_id[16] (zeros if none) ‖ processing_revision u64be ‖ action_len u16be ‖ action_utf8)`.
+/// `binding` is `None` (zeros, generation 0) on the dev-gate feed, which has no PluginBinding record yet. The key never
+/// holds an outbox event ID or commit order, so a crash replay that re-drives the same version under a new event
+/// resolves to the first attempt's job (nv-stx5, one-sync). `None` for an action over 128 bytes (§3.18.3).
+pub(crate) fn idempotency_key(
+    namespace: &[u8; 16],
+    binding: Option<(&[u8; 16], u64)>,
+    source_generation: Option<&[u8; 16]>,
+    processing_revision: u64,
+    action: &str,
+) -> Option<[u8; 32]> {
+    let len = u16::try_from(action.len()).ok().filter(|l| *l <= 128)?;
+    let (bid, bgen) = binding.map_or(([0u8; 16], 0), |(b, g)| (*b, g));
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(b"nvstx-ext-idem-v1");
+    ctx.update(namespace);
+    ctx.update(&bid);
+    ctx.update(&bgen.to_be_bytes());
+    ctx.update(source_generation.unwrap_or(&[0u8; 16]));
+    ctx.update(&processing_revision.to_be_bytes());
+    ctx.update(&len.to_be_bytes());
+    ctx.update(action.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    Some(out)
 }
 
 /// A lease this holder was granted on `job`.
@@ -105,7 +138,14 @@ impl Jobs {
         }
     }
 
-    /// A new `queued` job for `input`, claimable now.
+    /// This coordinator's clock (Unix ms).
+    pub(crate) fn clock(&self) -> u64 {
+        (self.now_ms)()
+    }
+
+    /// A new `queued` job for `input`, claimable now; or (slice 5) the job that already holds `input`'s idempotency
+    /// key, whatever its state, with nothing written. Two enqueuers racing on one key both write expected-absent, so
+    /// one commit fails and its retry resolves to the other's job.
     pub(crate) async fn enqueue<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -132,22 +172,51 @@ impl Jobs {
             input_commit_id: input.commit_id.map(|c| c.to_vec()).unwrap_or_default(),
             updated_ns: ns(now),
             outcome: String::new(),
+            idempotency_key: input.idempotency.to_vec(),
+            exhausted: false,
+            replays: 0,
+        };
+        let idem = JobIdempotencyKey {
+            key: input.idempotency,
         };
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let written = async {
-            // a fresh ID: the row is written expected-absent
+            // slice 5: a key some job holds resolves to that job (§3.18.3: the second resolves to the first)
+            if let Some(held) = t.get_for_update::<JobIdempotencyEntry>(&idem).await? {
+                let first = <[u8; 16]>::try_from(held.record.job_id.as_slice())
+                    .ok()
+                    .and_then(|b| JobId::from_bytes(b).ok())
+                    .ok_or_else(|| internal("an idempotency entry names no job"))?;
+                return Ok(Some(first));
+            }
+            // a fresh ID: the rows are written expected-absent
             t.put_if_revision(&JobKey { job }, &body, None)?;
+            t.put_if_revision(
+                &idem,
+                &JobIdempotencyEntry {
+                    job_id: job.as_bytes().to_vec(),
+                },
+                None,
+            )?;
             let (k, e) =
                 index_of(job, &body).ok_or_else(|| internal("a queued job has no index entry"))?;
             t.put(&k, &e)?;
-            Ok::<_, NvStxError>(())
+            Ok::<_, NvStxError>(None)
         }
         .await;
-        if let Err(e) = written {
-            let _ = t.rollback().await;
-            return Err(e);
+        match written {
+            Ok(Some(first)) => {
+                let _ = t.rollback().await;
+                tracing::info!(job = %first.to_text(), "ext.job: the idempotency key resolves to its job");
+                return Ok(first);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = t.rollback().await;
+                return Err(e);
+            }
         }
         commit(t, bucket).await?;
         log(job, JobState::Queued, 0, 0);
@@ -279,6 +348,9 @@ impl Jobs {
                     Finish::Retry(code) => {
                         b.outcome = outcome_code(code)?;
                         if b.attempts >= EXT_JOB.max_attempts {
+                            // slice 5: spent attempts (never a refusal) are what an automatic replay may revive
+                            b.exhausted = true;
+                            b.next_due_ms = now;
                             JobState::DeadLetter
                         } else {
                             // the retry waits out its `ext.job` backoff (SEAM-20 §3.12)
@@ -290,6 +362,7 @@ impl Jobs {
                     }
                     Finish::Refused(code) => {
                         b.outcome = outcome_code(code)?;
+                        b.next_due_ms = now;
                         JobState::DeadLetter
                     }
                 };
@@ -379,6 +452,77 @@ impl Jobs {
         .await;
         let _ = t.rollback().await;
         read
+    }
+
+    /// (Slice 5) The dead-letter HookDelivery jobs of `scope`'s namespace that an automatic replay may revive: their
+    /// attempts were spent (`exhausted`), never a refusal, and their outcome is one of [`REPLAYABLE`]. At most `cap`,
+    /// oldest first, from one read-only transaction over the JobQueueIndex state 8 range.
+    pub(crate) async fn replayable<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        cap: usize,
+    ) -> Result<Vec<(JobId, Job)>, NvStxError> {
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let read = async {
+            let mut out = Vec::new();
+            let mut after = None;
+            loop {
+                let page = t
+                    .job_queue_after(JobState::DeadLetter.code(), after, MAX_JOB_QUEUE_READ)
+                    .await?;
+                let full = page.len() >= MAX_JOB_QUEUE_READ as usize;
+                for (k, _) in &page {
+                    if out.len() >= cap {
+                        return Ok(out);
+                    }
+                    if let Some(j) = t.get::<Job>(&JobKey { job: k.job }).await?
+                        && replayable(&j.record)
+                    {
+                        out.push((k.job, j.record));
+                    }
+                }
+                match page.last() {
+                    Some((k, _)) if full => after = Some(*k),
+                    _ => break,
+                }
+            }
+            Ok::<_, NvStxError>(out)
+        }
+        .await;
+        let _ = t.rollback().await;
+        read
+    }
+
+    /// (Slice 5) Replays a dead-letter job (SEAM-16 §3.18.1 `dead_letter --> queued`): only one [`Self::replayable`]
+    /// would return, once [`revive_due_ms`] has passed. It is `queued` and due now, its attempts restart and `replays`
+    /// counts it; its fence and last outcome stay. Anything else (a refusal, a job that is not dead-letter, or one not
+    /// yet due) is refused explicitly, with nothing written.
+    pub(crate) async fn replay<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        job: JobId,
+    ) -> Result<(), NvStxError> {
+        self.step(md, scope, bucket, job, |b, now| {
+            if !replayable(b) || now < revive_due_ms(b) {
+                return Err(fenced(
+                    job,
+                    "the job is not a replayable dead-letter, or not yet due",
+                ));
+            }
+            b.state = u32::from(JobState::Queued.code());
+            b.exhausted = false;
+            b.attempts = 0;
+            b.replays = b.replays.saturating_add(1);
+            b.next_due_ms = now;
+            Ok(())
+        })
+        .await
+        .map(|_| ())
     }
 
     /// The job's record, from a read-only transaction; `None` if there is none.
@@ -481,6 +625,8 @@ fn index_of(job: JobId, b: &Job) -> Option<(JobQueueIndexKey, JobQueueEntry)> {
     let due_ms = match state {
         JobState::Queued | JobState::Retryable => b.next_due_ms,
         JobState::Leased | JobState::Running => b.lease_expires_ms,
+        // slice 5: kept for inspection and replay, at the time it was dead-lettered; claiming never reads state 8
+        JobState::DeadLetter => b.next_due_ms,
         _ => return None,
     };
     Some((
@@ -514,6 +660,40 @@ fn fenced(job: JobId, why: &'static str) -> NvStxError {
 fn internal(why: &'static str) -> NvStxError {
     tracing::warn!(why, "ext.job: a step was refused");
     NvStxError::builder(err::ERR_INTERNAL).build()
+}
+
+/// (Slice 5) The outcomes an automatic replay revives: the delivery could not reach the provider (SEAM-16 §6.1
+/// availability codes, `put_admit::gate_failure`'s). A refusal or any other code is never replayed automatically.
+pub(crate) const REPLAYABLE: [&str; 4] = [
+    "EXT_PROVIDER_UNAVAILABLE",
+    "EXT_PROVIDER_MISSING",
+    "EXT_HOOK_TIMEOUT",
+    "EXT_WORKER_CRASHED",
+];
+
+/// (Slice 5) An automatic replay waits this long after a job was dead-lettered, doubling with each replay (at most
+/// 64 times this, about an hour).
+pub(crate) const REVIVE_BASE_MS: u64 = 60_000;
+/// (Slice 5) A job is replayed automatically at most this many times (about a day of a dead provider at the hourly
+/// cap); after that it stays dead-letter until an operator replays it.
+pub(crate) const MAX_AUTO_REPLAYS: u32 = 24;
+
+/// Whether `b` is a dead-letter HookDelivery job an automatic replay may revive ([`REPLAYABLE`], fewer than
+/// [`MAX_AUTO_REPLAYS`] replays so far).
+fn replayable(b: &Job) -> bool {
+    b.job_state() == Some(JobState::DeadLetter)
+        && b.exhausted
+        && b.kind == JOB_KIND_HOOK_DELIVERY
+        // a job without a key would be enqueued again when its event is read again (review M2)
+        && b.idempotency_key.len() == 32
+        && b.replays < MAX_AUTO_REPLAYS
+        && REPLAYABLE.contains(&b.outcome.as_str())
+}
+
+/// (Slice 5) When a replayable dead-letter job may next be replayed (Unix ms).
+pub(crate) fn revive_due_ms(b: &Job) -> u64 {
+    b.next_due_ms
+        .saturating_add(REVIVE_BASE_MS.saturating_mul(1 << b.replays.min(6)))
 }
 
 /// `code` as a job outcome: a registered code name fits the record's `[A-Z0-9_]{0,64}`; anything else is refused

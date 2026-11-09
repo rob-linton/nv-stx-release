@@ -248,6 +248,7 @@ fn head(g: &InternalGenerationId, seq: u64, revision: u64, commit: &[u8; 16]) ->
             etag: vec![],
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: revision,
         last_commit_id: commit.to_vec(),
@@ -1131,7 +1132,8 @@ async fn s22_writer_lock_ahead(
         &wg,
         "race winner resolve",
     )?;
-    // DENY: a writer-lock record at the object's lock key (planted raw: no product path writes one yet)
+    // DENY: a writer-lock record at the object's lock key (planted raw, so it does not decode: S4.6 keeps the MD class
+    // of an undecodable lock record, never a lock answer)
     let lk = WriterLockKey {
         bucket,
         key: key("s22-locked")?,
@@ -1141,7 +1143,7 @@ async fn s22_writer_lock_ahead(
     raw_write(raw, lk.clone(), Some(vec![0x4D, 0x44])).await?;
     let (gl, cl) = (generation(0x42)?, run_bytes(0x44)?);
     match publish_guarded(auth, s, bucket, "s22-locked", &gl, &cl, None).await {
-        Err(e) if e.code() == err::ERR_FEATURE_DISABLED => {}
+        Err(e) if e.code() == nv_stx_errors::md::MD_VALUE_MALFORMED => {}
         other => {
             return Err(format!(
                 "a writer-lock record did not refuse the publication: {:?}",

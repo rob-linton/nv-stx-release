@@ -1210,7 +1210,7 @@ struct Capture;
 
 /// Runs `f` with [`Capture`] installed as the global default, and returns its result and the events this thread
 /// emitted meanwhile. Each libtest test runs on its own thread, so another test's events never appear here.
-fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
+pub(crate) fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let installed =
         *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Capture).is_ok());
