@@ -1,12 +1,12 @@
-//! S6.25 (F) (SEAM-14 ruling of 9 November 2026): the sealed read-only grant an idle namespace's outbox is scanned
-//! under after a restart, when no commit hands the feeds a context. A namespace with an undelivered `object.committed`
-//! event and no replay carrier (a two-sync PUT whose reply was lost, a namespace below the E5 floor) is otherwise only
-//! drained after its next PUT.
+//! S6.25 (F) (SEAM-14 rulings of 9 and 10 November 2026): the sealed read-only grant an idle namespace's outbox is
+//! scanned and its `object.committed` events delivered under after a restart, when no commit hands the feed a context.
+//! A namespace with an undelivered `object.committed` event and no replay carrier (a two-sync PUT whose reply was lost,
+//! a namespace below the E5 floor) is otherwise only drained after its next PUT.
 //!
 //! - [`mint_grants`]: after the start replay, one grant per namespace of the replay's `scopes` (the pool's
-//!   allocations), minted by the kernel from the live view (`mint_outbox_scan_grant`). A namespace whose live view
-//!   cannot be read, or whose mint is refused, is logged (namespace and error code only) and skipped: the next start
-//!   tries again.
+//!   allocations), minted by the kernel from the live view the [`GrantLive`] port reads (`mint_outbox_scan_grant`). A
+//!   namespace whose live view cannot be read, or whose mint is refused, is logged (namespace and error code only) and
+//!   skipped.
 //! - [`owed_partitions`]: the read-only probe. Before EACH page the grant is revalidated against a fresh live view
 //!   (`revalidate_outbox_scan`); the page is the feed's own cursor row and the first event past it, read under the
 //!   grant's `OutboxScan` scope, which the store limits to the outbox events and the cursor rows (SEAM-03 INV-MD-02,
@@ -14,13 +14,14 @@
 //! - [`delivery_scope`]: the `FeedDelivery` scope of ONE delivery page, built only from the pass that page's own
 //!   revalidation answered (ruling condition 1), never stored or carried to another page.
 //!
+//! The committed feed (`super::committed_feed`) is the one consumer: it adopts the owed partitions under the grant and
+//! delivers them page by page under [`delivery_scope`]. The content-type index feed has no grant path (ruling 2 Q2: its
+//! IndexEntry `0x50` / IndexDefinition `0x51` writes are under neither purpose); it stays commit-driven.
+//!
 //! Every log names the actor as the minting storage instance, never a principal (ruling 4); a refusal names the
 //! namespace and its epoch only.
-//!
-//! Delivery wiring (the feeds' `spaces` holding a grant, `run_once` under it) is NOT here: the feeds' delivery reads
-//! and writes families the ruled `FeedDelivery` set refuses (the committed feed's BucketRecord `0x03` and ObjectVersion
-//! `0x11` reads; the index feed's IndexEntry `0x50` / IndexDefinition `0x51` writes and ObjectVersion / ObjectHead
-//! reads), so it waits for nv-stx7's ruling on that set.
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError};
@@ -36,15 +37,21 @@ use nv_stx_types::scope::NamespaceScope;
 /// One page's metadata deadline.
 const STEP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// What [`GrantLive::live`] answers: a fresh live view of one namespace, or why it could not be read.
+pub(crate) type LiveFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Box<dyn LiveAuthority + Send>, NvStxError>> + 'a>>;
+
+/// The live view a grant is minted and revalidated against: this storage instance's own admission and a fresh read of
+/// one namespace's current values (the bed's is `ExecReads::recovery_live` with no bucket).
+pub(crate) trait GrantLive: Send + Sync {
+    /// This storage instance (the grant's minter).
+    fn local(&self) -> LocalService;
+    /// A fresh live view of `scope`, read now.
+    fn live(&self, scope: NamespaceScope) -> LiveFuture<'_>;
+}
+
 /// Why [`owed_partitions`] stopped.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S6.25 (F): delivery wiring waits for nv-stx7's ruling on the FeedDelivery admit-set"
-    )
-)]
 pub(crate) enum ProbeStop {
     /// The grant was refused at a revalidation: drop it; a new one is minted at the next start or commit.
     Dropped(NvStxError),
@@ -52,43 +59,36 @@ pub(crate) enum ProbeStop {
     Failed(NvStxError),
 }
 
-/// After the start replay: one grant per namespace of `scopes`, each minted from the live view `live_of` reads for it.
+/// After the start replay: one grant per namespace of `scopes`, each minted from the live view `port` reads for it.
 /// A namespace whose view cannot be read or whose mint the kernel refuses is logged (namespace, error code) and
-/// skipped; the next start tries again.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S6.25 (F): delivery wiring waits for nv-stx7's ruling on the FeedDelivery admit-set"
-    )
-)]
-pub(crate) fn mint_grants<L: LiveAuthority>(
+/// skipped.
+pub(crate) async fn mint_grants(
+    port: &dyn GrantLive,
     scopes: &[NamespaceScope],
-    local: &LocalService,
-    live_of: &mut dyn FnMut(&NamespaceScope) -> Result<L, NvStxError>,
     deadline: Deadline,
 ) -> Vec<OutboxScanGrant> {
+    let local = port.local();
     let mut grants = Vec::with_capacity(scopes.len());
     for scope in scopes {
-        let live = match live_of(scope) {
+        let live = match port.live(*scope).await {
             Ok(l) => l,
             Err(e) => {
                 tracing::warn!(
                     namespace = %scope.namespace,
                     code = %e.code(),
-                    "outbox scan: the namespace's live view was not read; no grant (retried next start)"
+                    "outbox scan: the namespace's live view was not read; no grant"
                 );
                 continue;
             }
         };
         // SEAM-02 INV-DM-09: S6.25 (F) ruling 2, the kernel mints from the live view only; this names the namespace
-        match mint_outbox_scan_grant(&live, local, *scope, deadline) {
+        match mint_outbox_scan_grant(&*live, &local, *scope, deadline) {
             Ok(g) => grants.push(g),
             Err(e) => {
                 tracing::warn!(
                     namespace = %scope.namespace,
                     code = %NvStxError::from(e).code(),
-                    "outbox scan: no grant for the namespace (retried next start)"
+                    "outbox scan: no grant for the namespace"
                 );
             }
         }
@@ -113,13 +113,6 @@ fn dropped(grant: &OutboxScanGrant, e: &NvStxError) {
 /// # Errors
 /// The revalidation's refusal (`DM_*`, the grant is dropped) or the scope's (`MD_SCOPE_VIOLATION`).
 // SEAM-03 INV-MD-02: S6.25 (F) condition 1 (SEAM-14), a delivery scope only from this page's own revalidation
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S6.25 (F): delivery wiring waits for nv-stx7's ruling on the FeedDelivery admit-set"
-    )
-)]
 pub(crate) fn delivery_scope(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -136,31 +129,24 @@ pub(crate) fn delivery_scope(
 }
 
 /// The read-only probe: the partitions of `grant`'s namespace where `consumer`'s cursor is behind the outbox. Each
-/// partition is one page: the grant revalidated against a fresh view from `live_of`, then the cursor row and the first
+/// partition is one page: the grant revalidated against a fresh view from `port`, then the cursor row and the first
 /// event past it read under the grant's `OutboxScan` scope and rolled back. Nothing is written.
 ///
 /// # Errors
 /// [`ProbeStop::Dropped`] at the first refused revalidation (nothing more is read); [`ProbeStop::Failed`] when a view
 /// or a page could not be read.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S6.25 (F): delivery wiring waits for nv-stx7's ruling on the FeedDelivery admit-set"
-    )
-)]
-pub(crate) async fn owed_partitions<M: MetadataAuthority, L: LiveAuthority>(
+pub(crate) async fn owed_partitions<M: MetadataAuthority>(
     md: &M,
-    live_of: &mut dyn FnMut() -> Result<L, NvStxError>,
-    local: &LocalService,
+    port: &dyn GrantLive,
     grant: &OutboxScanGrant,
     consumer: &str,
 ) -> Result<Vec<u16>, ProbeStop> {
+    let local = port.local();
     let mut owed = Vec::new();
     for partition in 0..OUTBOX_PARTITIONS {
-        let live = live_of().map_err(ProbeStop::Failed)?;
+        let live = port.live(grant.scope()).await.map_err(ProbeStop::Failed)?;
         // SEAM-14 INV-AUZ-30: S6.25 (F) ruling 2, revalidated before every page; a refusal drops the grant
-        if let Err(e) = revalidate_outbox_scan(&live, local, grant) {
+        if let Err(e) = revalidate_outbox_scan(&*live, &local, grant) {
             let e = NvStxError::from(e);
             dropped(grant, &e);
             return Err(ProbeStop::Dropped(e));
@@ -192,6 +178,7 @@ pub(crate) async fn owed_partitions<M: MetadataAuthority, L: LiveAuthority>(
     Ok(owed)
 }
 
-// the grant against the in-memory metadata double: mint, revalidation, the probe, the per-page delivery scope
+// the grant against the in-memory metadata double: mint, revalidation, the probe, the per-page delivery scope, and the
+// committed feed delivering an idle namespace under it
 #[cfg(test)]
 mod tests;
