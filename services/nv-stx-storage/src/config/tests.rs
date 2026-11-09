@@ -794,6 +794,80 @@ fn pilot_the_bed_build_takes_the_inline_threshold() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
 }
 
+/// S4.2 slice (d): a `bed-config-source` build takes `namespace_profiles.content_type_index`; absent is off (no path
+/// changes). DENY: a value that is not a boolean is refused (exit 78), never read as off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s42d_the_bed_build_takes_the_content_type_index_switch() {
+    assert!(
+        !parse_t(&file(values("ct-index-absent"), ROLE))
+            .expect("valid")
+            .content_type_index,
+        "absent: off"
+    );
+    for on in [true, false] {
+        let mut v = values("ct-index");
+        v["namespace_profiles"] = json!({ "content_type_index": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").content_type_index,
+            on
+        );
+    }
+    let mut v = values("ct-index-bad");
+    v["namespace_profiles"] = json!({"content_type_index": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
+}
+
+/// S4.6 (XO ruling, 9 November 2026): `namespace_profiles.writer_lock_acquire` is off when absent (every acquire refused
+/// until slice 3) and on only when set true. DENY: a value that is not a boolean is refused (exit 78), never read as on.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s46_writer_lock_acquire_is_off_unless_set() {
+    assert!(
+        !parse_t(&file(values("wl-absent"), ROLE))
+            .expect("valid")
+            .writer_lock_acquire,
+        "absent: off"
+    );
+    for on in [true, false] {
+        let mut v = values("wl");
+        v[OBJECT_META_ONE_SYNC_KEY] = json!(false);
+        v["namespace_profiles"] = json!({ "writer_lock_acquire": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").writer_lock_acquire,
+            on
+        );
+    }
+    let mut v = values("wl-bad");
+    v["namespace_profiles"] = json!({"writer_lock_acquire": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
+}
+
+/// S6.25 interim (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never
+/// refuses the start; the process falls back to two-sync instead (`bench_ack::writer_lock_fallback`, tested in
+/// `bench_ack_tests`). PRESERVE: both on, one-sync explicitly or by its q76 default, load; acquire on with one-sync off
+/// loads; the default config (acquire off, one-sync on) loads as before.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s625_writer_lock_acquire_with_one_sync_on_starts() {
+    for explicit in [true, false] {
+        let mut v = values("wl-1sync");
+        if explicit {
+            v[OBJECT_META_ONE_SYNC_KEY] = json!(true);
+        }
+        v["namespace_profiles"] = json!({ "writer_lock_acquire": true });
+        let c = parse_t(&file(v, ROLE)).expect("both on: the start goes on (two-sync fallback)");
+        assert!(c.writer_lock_acquire && c.object_meta_one_sync);
+    }
+    let mut v = values("wl-2sync");
+    v[OBJECT_META_ONE_SYNC_KEY] = json!(false);
+    v["namespace_profiles"] = json!({ "writer_lock_acquire": true });
+    let c = parse_t(&file(v, ROLE)).expect("locks on, one-sync off: starts");
+    assert!(c.writer_lock_acquire && !c.object_meta_one_sync);
+    let d = parse_t(&file(values("wl-default"), ROLE)).expect("the default config starts");
+    assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
+}
+
 /// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
 /// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
 /// refused (exit 78), never clamped.
@@ -894,4 +968,90 @@ fn a_production_build_refuses_the_metadata_trust_bundle() {
     let mut v = values("prod-mtb");
     v["identity"] = json!({ "files": { "metadata_trust_bundle": "/etc/nvstx-bed/meta-ca.pem" } });
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// BENCH CEILING, the hard gate's config half (a): every build without `bench-ack-before-publish` (default, generic,
+/// the bed builds) refuses `bench_ack_before_publish` as an unknown key (exit 78), true or false, so no product config
+/// can ask for an answer before publication. PRESERVE pair: the same values without the key load.
+#[cfg(not(feature = "bench-ack-before-publish"))]
+#[test]
+fn the_bench_ceiling_key_is_an_unknown_key_without_the_feature() {
+    for on in [true, false] {
+        let mut v = values("no-bench");
+        v["bench_ack_before_publish"] = json!(on);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    }
+    assert!(parse_t(&file(values("no-bench-ok"), ROLE)).is_ok());
+}
+
+/// BENCH CEILING: a `bench-ack-before-publish` build takes the key (the environment marker is checked at start,
+/// `exec::bench_ack::gate`); absent is off. DENY: a value that is not a boolean is refused.
+#[cfg(feature = "bench-ack-before-publish")]
+#[test]
+fn the_bench_build_takes_the_bench_ceiling_key() {
+    let mut v = values("bench");
+    v[BENCH_ACK_KEY] = json!(true);
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    assert!(
+        !parse_t(&file(values("bench-absent"), ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    let mut v = values("bench-bad");
+    v[BENCH_ACK_KEY] = json!("yes");
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// Option (A) left the bench flag (XO, 9 November 2026): the removed bench keys (`bench_object_meta`, its 2-sync form,
+/// and `bench_object_meta_one_sync`) are unknown keys in every build (exit 78), true or false; and a build without the
+/// data path refuses `object_meta_one_sync` the same way. PRESERVE pair: the same values without them load.
+#[test]
+fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
+    let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
+    if cfg!(not(feature = "bed-config-source")) {
+        keys.push("object_meta_one_sync");
+    }
+    for on in [true, false] {
+        for key in &keys {
+            let mut v = values("no-ometa");
+            v[*key] = json!(on);
+            assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{key}");
+        }
+    }
+    assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
+}
+
+/// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
+/// (9 November 2026): absent is ON; only an explicit `false` turns it off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_data_path_build_takes_the_object_meta_one_sync_key() {
+    let mut v = values("ometa");
+    v[OBJECT_META_ONE_SYNC_KEY] = json!(true);
+    assert!(parse_t(&file(v, ROLE)).expect("valid").object_meta_one_sync);
+    let mut off = values("ometa-off");
+    off[OBJECT_META_ONE_SYNC_KEY] = json!(false);
+    assert!(
+        !parse_t(&file(off, ROLE))
+            .expect("valid")
+            .object_meta_one_sync
+    );
+}
+
+/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; on a multi-node bed that default falls
+/// back to two-sync automatically (the single-node rule is kept, S6.19: never a refused start), while a single node
+/// keeps one-sync.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
+    let on = parse_t(&file(values("ometa-absent"), ROLE))
+        .expect("valid")
+        .object_meta_one_sync;
+    assert!(on, "q76: absent is on");
+    assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
+    assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
 }

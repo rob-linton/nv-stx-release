@@ -26,6 +26,11 @@ rustls = { workspace = true }
 # src/tls/bed_file.rs only: the PEM key buffer is zeroized on drop (feature `bed-file-identity`)
 zeroize = { workspace = true, optional = true }
 
+# Test-only: tests/ct_net_05_listener_registry.rs reads schemas/config/net-listeners.v1.toml itself, beside the
+# generated LISTENERS table (CT-NET-05; as nv-stx-metadata's registry test does).
+[dev-dependencies]
+toml = { workspace = true }
+
 [lints]
 workspace = true
 

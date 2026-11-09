@@ -167,6 +167,55 @@ fn a_provider_with_another_digest_or_a_failed_answer_is_unavailable_never_a_pass
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// WP-D2-04 slice 5 (XO, nv-stx6): a provider's refusal keeps its own code on the channel, on the gate and on the
+/// `object.committed` delivery, so storage can dead-letter it once and never replay it. DENY: a denial, a suspended or
+/// revoked binding and a call outside the capability set each fail closed as themselves, never as
+/// `ProviderUnavailable` and never a pass. PRESERVE: an unregistered status name still decodes as unavailable.
+#[test]
+fn a_refusal_status_keeps_its_own_code_and_never_passes() {
+    let dir = scratch("refusal");
+    let with: [(&[u8], &[u8]); 1] = [(b"dataset-id", b"ds-1")];
+    let view = MetadataView {
+        content_type: b"",
+        user_metadata: &with,
+    };
+    let committed = dev_gate::CommittedView {
+        bucket: b"b",
+        key: b"k",
+        size: 1,
+        content_type: b"",
+        user_metadata: &[],
+    };
+    let committed_hook = HookId::from_name("object.committed").unwrap();
+    for (i, (status, want)) in [
+        ("EXT_HOOK_DENIED", ExtError::HookDenied),
+        ("EXT_BINDING_SUSPENDED", ExtError::BindingSuspended),
+        ("EXT_BINDING_REVOKED", ExtError::BindingRevoked),
+        ("EXT_CAPABILITY_DENIED", ExtError::CapabilityDenied),
+        ("EXT_NOT_A_CODE", ExtError::ProviderUnavailable),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sock = dir.join(format!("refusal{i}.sock"));
+        let p = provider(&sock, DIGEST, move |_| Err(status));
+        let g = gate(&sock);
+        assert_eq!(
+            g.gate(1, put_admit(), view, DEADLINE),
+            Err(want),
+            "{status}"
+        );
+        assert_eq!(
+            g.committed(2, committed_hook, committed, DEADLINE),
+            Err(want),
+            "{status}"
+        );
+        drop(g);
+        p.join().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_worker_timeout_or_crash_status_keeps_its_cause_and_never_passes() {
     // WP-D1-07 task 7: the served worker's failure reaches storage typed, and still fails the gate closed

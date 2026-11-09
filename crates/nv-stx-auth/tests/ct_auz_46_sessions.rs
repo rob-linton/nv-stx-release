@@ -1576,3 +1576,88 @@ fn ct_auz_46_node_and_console_tokens_are_refused_by_each_others_sessions() {
     assert!(!SessionOwner::Console(console(1)).serves(&me()));
     assert!(!SessionOwner::Node(node(1)).serves(&con));
 }
+
+/// SEAM-18 `mgt.session.expired` (WP-D1-01 C1b; nv-stx3's ruling Q4 of 8 November 2026): `expire_due` reports a session
+/// whose idle deadline passed exactly once, and only marks it once its record was written. DENY: a failed record marks
+/// nothing; the expired session's token is refused. PRESERVE: a session whose access token alone lapsed is not due, a
+/// live session still verifies, and a second boot's call expires the first boot's live session once.
+#[test]
+fn expire_due_reports_each_lapsed_session_once_and_only_after_its_record() {
+    let st = Shared::default();
+    let s = boot(&st, BOOT);
+    let d = Directory::with(&[1]);
+    let cur = |p| d.read(p);
+    let issue = |s: &Sessions<Shared>, n: u32, at: u64| {
+        s.issue(
+            sid(n),
+            principal(1),
+            realm(),
+            me(),
+            aal1(),
+            standing(1, 1),
+            at,
+        )
+        .unwrap()
+    };
+    let a = issue(&s, 1, 0);
+    let b = issue(&s, 2, 20 * MIN);
+    let expired = |n: u32| SessionEvent::Expired {
+        session_id: sid(n),
+        principal_id: principal(1),
+    };
+    // at 20 min a's access token has lapsed (15 min) but its session is live (idle 30 min): nothing is due
+    assert_eq!(
+        s.expire_due(20 * MIN, |_| panic!("nothing is due"))
+            .unwrap(),
+        0
+    );
+    // DENY: at 31 min a is due; a record that was not written marks nothing
+    let r = s.expire_due(31 * MIN, |e| {
+        assert_eq!(e, [expired(1)]);
+        false
+    });
+    assert_eq!(r, Err(AuthError::DependencyUnavailable));
+    assert_eq!(st.record(sid(1)).state, SessionState::Active);
+    // ... so the next call reports it again, and marks it
+    let mut seen = Vec::new();
+    let n = s
+        .expire_due(31 * MIN, |e| {
+            seen.extend_from_slice(e);
+            true
+        })
+        .unwrap();
+    assert_eq!((n, seen.as_slice()), (1, &[expired(1)][..]));
+    assert_eq!(st.record(sid(1)).state, SessionState::Expired);
+    // exactly once
+    assert_eq!(
+        s.expire_due(31 * MIN, |_| panic!("reported twice"))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.verify_access(a.access.text(), &me(), &cur, 31 * MIN),
+        Err(AuthError::TokenExpired)
+    );
+    // PRESERVE: b is live
+    assert!(
+        s.verify_access(b.access.text(), &me(), &cur, 31 * MIN)
+            .is_ok()
+    );
+    // a second boot over the same store: b (live under the first boot) is of another boot, so due once
+    let s2 = boot(&st, [8; 16]);
+    let mut seen = Vec::new();
+    assert_eq!(
+        s2.expire_due(32 * MIN, |e| {
+            seen.extend_from_slice(e);
+            true
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(seen, [expired(2)]);
+    assert_eq!(
+        s2.expire_due(32 * MIN, |_| panic!("reported twice"))
+            .unwrap(),
+        0
+    );
+}

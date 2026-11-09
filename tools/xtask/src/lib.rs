@@ -24,6 +24,8 @@ pub mod evidence;
 mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
+pub mod metrics_registry;
+pub mod net_registry;
 pub mod package_core;
 pub mod route_registry;
 pub mod schemas;

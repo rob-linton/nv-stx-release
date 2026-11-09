@@ -566,12 +566,16 @@ fn ct_dep_33_node_toml_is_the_l3_input() {
     let example = &body[..body.find("\n```").unwrap()];
     let b = NodeBootstrap::parse(example).unwrap();
     let values = b.layer_values();
-    // every file key is present at its declared path (13 keys: instance_id, 4 topology, 3 management, 3 resources,
-    // dedicated_card, servo_owner)
-    assert_eq!(values.len(), 13, "{:?}", values.keys().collect::<Vec<_>>());
+    // every file key is present at its declared path (14 keys: instance_id, 4 topology, 3 management, 3 resources,
+    // dedicated_card, servo_owner, providers.hosted)
+    assert_eq!(values.len(), 14, "{:?}", values.keys().collect::<Vec<_>>());
     assert_eq!(
         values[&k("management.bind")],
         ConfigValue::StringList(vec!["10.9.1.2:7443".into()])
+    );
+    assert_eq!(
+        values[&k("providers.hosted")],
+        ConfigValue::StringList(vec!["cp-023".into()])
     );
     assert_eq!(
         values[&k("resources.preset")],
