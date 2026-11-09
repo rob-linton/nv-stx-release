@@ -5,6 +5,8 @@
 // doca_dev_open, never creates a DOCA context and never registers memory, so it may run over mlx5_0..mlx5_3 before
 // WP-M0-04 delegates any function. No engine is implemented here: engine_create returns NOT_IMPLEMENTED, and the
 // report says NOT_IMPLEMENTED with what the device was observed to offer (doca_caps.hpp).
+// Since task 2b-ii the EC engine, and since S0.9 PR B the decompress engine (LZ4 block, raw DEFLATE), are
+// implemented below; each opens the DOCA device at its first engine_open, never at discovery (F44).
 //
 // SEAM-10 INV-FFI-14: unexposed fields stay empty (fw_version, psid, part_number) or UNKNOWN (link_layer): DOCA
 // 3.5.0098's doca_dev.h has no query for them. SEAM-10 INV-FFI-33: the device list lives until process exit.
@@ -158,6 +160,10 @@ struct DocaTask {
 struct DocaEngine {
   struct doca_dev *dev = nullptr;
   struct doca_ec *ec = nullptr;
+  // S0.9 PR B: the decompress engine's context (ec stays null), and the decompress tasks configured at open (those
+  // the device was observed to offer): LZ4 = the block task (OD-FFI-15 default), DEFLATE = raw deflate.
+  struct doca_compress *cmp = nullptr;
+  bool lz4 = false, deflate = false;
   struct doca_pe *pe = nullptr;
   struct doca_buf_inventory *inv = nullptr;
   bool started = false;
@@ -192,6 +198,25 @@ void on_recover_ok(struct doca_ec_task_recover *, union doca_data t, union doca_
 void on_recover_err(struct doca_ec_task_recover *, union doca_data t, union doca_data c) noexcept {
   ring_push(t, c, false);
 }
+void on_lz4_ok(struct doca_compress_task_decompress_lz4_block *, union doca_data t, union doca_data c) noexcept {
+  ring_push(t, c, true);
+}
+void on_lz4_err(struct doca_compress_task_decompress_lz4_block *, union doca_data t, union doca_data c) noexcept {
+  ring_push(t, c, false);
+}
+void on_deflate_ok(struct doca_compress_task_decompress_deflate *, union doca_data t, union doca_data c) noexcept {
+  ring_push(t, c, true);
+}
+void on_deflate_err(struct doca_compress_task_decompress_deflate *, union doca_data t, union doca_data c) noexcept {
+  ring_push(t, c, false);
+}
+
+// The engine's DOCA context: EC or compress, whichever the engine created (null before either exists).
+struct doca_ctx *ctx_of(const DocaEngine *de) noexcept {
+  if (de->ec != nullptr) return doca_ec_as_ctx(de->ec);
+  if (de->cmp != nullptr) return doca_compress_as_ctx(de->cmp);
+  return nullptr;
+}
 
 void release_task(DocaTask *t) noexcept {
   if (t->dt != nullptr) doca_task_free(t->dt);
@@ -203,10 +228,10 @@ void release_task(DocaTask *t) noexcept {
 
 void teardown_engine(DocaEngine *de) noexcept {
   if (de->inv != nullptr) doca_buf_inventory_destroy(de->inv);
-  if (de->ec != nullptr) {
-    if (de->started) doca_ctx_stop(doca_ec_as_ctx(de->ec));
-    doca_ec_destroy(de->ec);
-  }
+  struct doca_ctx *ctx = ctx_of(de);
+  if (ctx != nullptr && de->started) doca_ctx_stop(ctx);
+  if (de->ec != nullptr) doca_ec_destroy(de->ec);
+  if (de->cmp != nullptr) doca_compress_destroy(de->cmp);
   if (de->pe != nullptr) doca_pe_destroy(de->pe);
   delete de;
 }
@@ -227,12 +252,16 @@ class DocaBackend final : public Backend {
   uint32_t skipped_devices() const noexcept override { return skipped_; }
   void capabilities(uint32_t i, nvstx_engine_caps_t *out8) const noexcept override {
     Observation o = devices_[i].obs;
-    o.ec_engine = true;  // task 2b-ii: this build implements the EC engine (plan E6)
+    o.ec_engine = true;          // task 2b-ii: this build implements the EC engine (plan E6)
+    o.decompress_engine = true;  // S0.9 PR B: and the decompress engine
     doca_caps::map(o, out8);
   }
-  bool engine_implemented(uint32_t kind) const noexcept override { return kind == NVSTX_ENGINE_DOCA_EC; }
+  bool engine_implemented(uint32_t kind) const noexcept override {
+    return kind == NVSTX_ENGINE_DOCA_EC || kind == NVSTX_ENGINE_DOCA_COMPRESS;
+  }
 
   nvstx_status_t engine_open(Engine &e) noexcept override {
+    if (e.kind == NVSTX_ENGINE_DOCA_COMPRESS) return open_decompress(e);
     if (e.kind != NVSTX_ENGINE_DOCA_EC) return NVSTX_E_UNSUPPORTED;
     DocaDevice &dd = devices_[e.dev->index];
     if (doca_caps::answer(dd.obs.ec_create) != doca_caps::Answer::Yes ||
@@ -290,7 +319,7 @@ class DocaBackend final : public Backend {
     }
     // If the context will not stop, the device may still own tasks: keep every object (never freed while the
     // device may use it); the engine handle still closes.
-    if (doca_ctx_stop(doca_ec_as_ctx(de->ec)) != DOCA_SUCCESS) {
+    if (doca_ctx_stop(ctx_of(de)) != DOCA_SUCCESS) {
       e.backend_state = nullptr;
       return;
     }
@@ -302,7 +331,9 @@ class DocaBackend final : public Backend {
   nvstx_status_t submit(Engine &e, Task &t) noexcept override {
     auto *de = static_cast<DocaEngine *>(e.backend_state);
     if (de == nullptr) return NVSTX_E_INTERNAL;
+    if (t.op_kind == NVSTX_OP_DECOMPRESS && de->cmp != nullptr) return submit_decompress(de, t);
     if (t.op_kind != NVSTX_OP_EC_ENCODE && t.op_kind != NVSTX_OP_EC_DECODE) return NVSTX_E_UNSUPPORTED;
+    if (de->ec == nullptr) return NVSTX_E_UNSUPPORTED;
     const nvstx_params_ec_t &p = t.ec;
     // SEAM-10 INV-FFI-20: never split; above the device's buffer-list limit the task is refused.
     if (de->max_list != 0 && (t.src.size() > de->max_list || t.dst.size() > de->max_list))
@@ -397,6 +428,91 @@ class DocaBackend final : public Backend {
   }
 
  private:
+  // S0.9 PR B: the decompress engine (doca_compress), set up like the EC engine: one context and progress engine per
+  // engine, the observed decompress tasks configured with the engine's depth, two buffers per task.
+  nvstx_status_t open_decompress(Engine &e) noexcept {
+    DocaDevice &dd = devices_[e.dev->index];
+    const bool lz4 = doca_caps::answer(dd.obs.decompress_lz4_block) == doca_caps::Answer::Yes;
+    const bool deflate = doca_caps::answer(dd.obs.decompress_deflate) == doca_caps::Answer::Yes;
+    if (!lz4 && !deflate) return NVSTX_E_UNSUPPORTED;
+    struct doca_dev *dev = open_device(dd);
+    if (dev == nullptr) return NVSTX_E_DEVICE_ERROR;
+    auto *de = new (std::nothrow) DocaEngine;
+    if (de == nullptr) return NVSTX_E_NO_MEMORY;
+    try {
+      de->ring.assign(e.max_outstanding, nullptr);
+    } catch (...) {
+      delete de;
+      return NVSTX_E_NO_MEMORY;
+    }
+    de->dev = dev;
+    de->lz4 = lz4;
+    de->deflate = deflate;
+    doca_error_t r = doca_compress_create(dev, &de->cmp);
+    if (r == DOCA_SUCCESS) r = doca_pe_create(&de->pe);
+    struct doca_ctx *ctx = r == DOCA_SUCCESS ? doca_compress_as_ctx(de->cmp) : nullptr;
+    if (r == DOCA_SUCCESS && ctx == nullptr) r = DOCA_ERROR_UNKNOWN;
+    union doca_data ud;
+    ud.ptr = de;
+    if (r == DOCA_SUCCESS) r = doca_ctx_set_user_data(ctx, ud);
+    if (r == DOCA_SUCCESS && lz4)
+      r = doca_compress_task_decompress_lz4_block_set_conf(de->cmp, on_lz4_ok, on_lz4_err, e.max_outstanding);
+    if (r == DOCA_SUCCESS && deflate)
+      r = doca_compress_task_decompress_deflate_set_conf(de->cmp, on_deflate_ok, on_deflate_err, e.max_outstanding);
+    if (r == DOCA_SUCCESS) r = doca_pe_connect_ctx(de->pe, ctx);
+    if (r == DOCA_SUCCESS) r = doca_ctx_start(ctx);  // whether compress's start is synchronous: qualify on the card
+    if (r == DOCA_SUCCESS) de->started = true;
+    if (r == DOCA_SUCCESS) r = doca_buf_inventory_create(static_cast<size_t>(e.max_outstanding) * 2, &de->inv);
+    if (r == DOCA_SUCCESS) r = doca_buf_inventory_start(de->inv);
+    if (r != DOCA_SUCCESS) {
+      teardown_engine(de);
+      return NVSTX_E_DEVICE_ERROR;
+    }
+    e.backend_state = de;
+    return NVSTX_OK;
+  }
+
+  // One DECOMPRESS task: one source buffer holding the compressed bytes, one empty destination buffer the size of the
+  // destination range. bytes_out is the destination's data length at the completion (INV-FFI-07 compares it with
+  // expected_out). A codec the device does not offer is refused, never emulated in software.
+  nvstx_status_t submit_decompress(DocaEngine *de, Task &t) noexcept {
+    const uint32_t codec = t.compress.codec;
+    if (!((codec == NVSTX_CODEC_LZ4 && de->lz4) || (codec == NVSTX_CODEC_DEFLATE && de->deflate)))
+      return NVSTX_E_UNSUPPORTED;
+    if (t.src.size() != 1 || t.dst.size() != 1) return NVSTX_E_INTERNAL;  // validated at submit
+    auto *dt = new (std::nothrow) DocaTask;
+    if (dt == nullptr) return NVSTX_E_NO_MEMORY;
+    dt->task = &t;
+    nvstx_status_t st = NVSTX_OK;
+    struct doca_buf *src = nullptr, *dst = nullptr;
+    try {
+      st = add_buf(de, t.src[0], true, dt, &src);
+      if (st == NVSTX_OK) st = add_buf(de, t.dst[0], false, dt, &dst);
+    } catch (...) {
+      st = NVSTX_E_NO_MEMORY;
+    }
+    doca_error_t r = DOCA_SUCCESS;
+    union doca_data ud;
+    ud.ptr = dt;
+    if (st == NVSTX_OK && codec == NVSTX_CODEC_LZ4) {
+      struct doca_compress_task_decompress_lz4_block *lt = nullptr;
+      r = doca_compress_task_decompress_lz4_block_alloc_init(de->cmp, src, dst, ud, &lt);
+      if (r == DOCA_SUCCESS) dt->dt = doca_compress_task_decompress_lz4_block_as_task(lt);
+    } else if (st == NVSTX_OK) {
+      struct doca_compress_task_decompress_deflate *ft = nullptr;
+      r = doca_compress_task_decompress_deflate_alloc_init(de->cmp, src, dst, ud, &ft);
+      if (r == DOCA_SUCCESS) dt->dt = doca_compress_task_decompress_deflate_as_task(ft);
+    }
+    if (st == NVSTX_OK && r == DOCA_SUCCESS && dt->dt == nullptr) r = DOCA_ERROR_UNKNOWN;
+    if (st == NVSTX_OK && r == DOCA_SUCCESS) r = doca_task_submit(dt->dt);
+    if (st == NVSTX_OK && r != DOCA_SUCCESS) st = r == DOCA_ERROR_NO_MEMORY ? NVSTX_E_NO_MEMORY : NVSTX_E_DEVICE_ERROR;
+    if (st != NVSTX_OK) {
+      release_task(dt);  // the device never saw it
+      return st;
+    }
+    return NVSTX_OK;
+  }
+
   struct doca_dev *open_device(DocaDevice &dd) noexcept {
     std::lock_guard<std::mutex> lock(dev_mu_);
     if (dd.dev == nullptr && dd.info != nullptr && doca_dev_open(dd.info, &dd.dev) != DOCA_SUCCESS) dd.dev = nullptr;
