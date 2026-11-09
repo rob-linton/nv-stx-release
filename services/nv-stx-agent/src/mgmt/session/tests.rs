@@ -3263,6 +3263,7 @@ fn the_config_export_needs_node_admin_and_serves_the_redacted_document() {
     // a refusal with no document, the same one GET /v1/system/config gives
     let refused = |h: &Arc<ClaimHost>, who: &str, t: &str| {
         let (status, _, body) = export(h, Some(t));
+        assert_eq!(status, 403, "{who}: {body}");
         assert_eq!(
             (status, detail(&body)),
             (403, "AUZ_DENIED".to_owned()),
