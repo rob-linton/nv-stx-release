@@ -1303,6 +1303,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 staged_event_id: None,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
+                // a part commits no version: its `+P` evidence is OD-BIL-16's later slice, not this field
+                metering_event_id: None,
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
             };
@@ -1367,6 +1369,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             staged_event_id,
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
+            // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`)
+            metering_event_id: None,
             gate: gate.as_ref().map(|g| g as &dyn PublishGate),
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut

@@ -960,6 +960,7 @@ impl super::put::Publish for Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            outbox_events: 1,
         })
     }
 
@@ -1713,3 +1714,6 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     assert_eq!((reads, replays), (2, 1));
     assert_eq!(n.published, 1);
 }
+
+// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures
+mod metering;

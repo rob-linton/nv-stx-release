@@ -36,6 +36,7 @@ pub mod gc_handoff;
 pub mod get;
 pub mod health;
 pub(crate) mod manifest_walk;
+pub(crate) mod metering_event;
 pub mod multipart;
 #[cfg(test)]
 pub(crate) mod paged_manifest_fixture;

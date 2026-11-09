@@ -448,6 +448,9 @@ pub(crate) struct ExecHost {
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// S6.25 item 1(b): the node's metering switch ([`ExecHost::with_metering`]), carried by every PUT publisher
+    /// (two-sync, the one-sync background and the start's replay). `Disabled` (the default) writes no evidence.
+    metering: nv_stx_kernel::resources::metering::Metering,
 }
 
 impl ExecHost {
@@ -518,7 +521,18 @@ impl ExecHost {
             #[cfg(feature = "bed-config-source")]
             bench: None,
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            metering: nv_stx_kernel::resources::metering::Metering::Disabled,
         }
+    }
+
+    /// S6.25 item 1(b): the node's metering switch (`[billing] metering_enabled`, through
+    /// [`super::route_put::metering_at_start`]); every PUT publisher of this host carries it.
+    pub(crate) fn with_metering(
+        mut self,
+        metering: nv_stx_kernel::resources::metering::Metering,
+    ) -> Self {
+        self.metering = metering;
+        self
     }
 
     /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
@@ -672,6 +686,8 @@ impl ExecHost {
                     sealer: Arc::clone(&self.sealer),
                     feed: self.committed.clone(),
                     index: self.index.clone(),
+                    // S6.25 item 1(b): a replayed publication is metered as the PUT's own would have been
+                    metering: self.metering,
                 },
                 rt: self.rt.clone(),
                 upto,
@@ -2028,6 +2044,7 @@ impl SessionExec {
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
             self.host.index.as_deref(),
+            self.host.metering,
         );
         let args = PutArgs {
             session: &self.session,
@@ -2059,6 +2076,7 @@ impl SessionExec {
                         sealer: Arc::clone(&self.host.sealer),
                         feed: self.host.committed.clone(),
                         index: self.host.index.clone(),
+                        metering: self.host.metering,
                     }),
                     live: Some(Arc::clone(&self.host.reclaim)),
                     rt: self.host.rt.clone(),

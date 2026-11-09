@@ -2718,6 +2718,7 @@ dependencies = [
  "aws-lc-rs",
  "md-5",
  "nv-stx-alloc-count",
+ "nv-stx-billing",
  "nv-stx-encoded-store",
  "nv-stx-errors",
  "nv-stx-format",

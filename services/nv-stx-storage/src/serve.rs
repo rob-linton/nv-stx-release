@@ -563,7 +563,11 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
-            .with_content_type_index(cfg.content_type_index);
+            .with_content_type_index(cfg.content_type_index)
+            // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
+            .with_metering(crate::exec::route_put::metering_at_start(
+                cfg.metering_enabled,
+            ));
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());

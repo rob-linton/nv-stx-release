@@ -85,7 +85,27 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): only a data-path build
+    /// (`bed-config-source`) accepts `[billing]` (every other build: unknown key, exit 78); absent or `false` is off.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    billing: BillingValues,
 }
+
+/// `[billing]` (bed only, `bed-config-source` builds): SEAM-25's node switches.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BillingValues {
+    /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
+    /// development-only lifecycle evidence (no consumer, no trimmer; one WARN at start).
+    #[serde(default)]
+    metering_enabled: bool,
+}
+
+/// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "bed-config-source")]
@@ -459,6 +479,10 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
+    /// metering evidence.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) metering_enabled: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -844,6 +868,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "bed-config-source")]
+        metering_enabled: v.billing.metering_enabled,
         generation: eff.generation,
     })
 }

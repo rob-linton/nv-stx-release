@@ -373,6 +373,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            outbox_events: 1,
         };
         match self.then {
             Then::Commit => {
@@ -2358,6 +2359,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                     })
                 }
 
@@ -4431,7 +4433,13 @@ mod bed_rerun {
                     req: &PublishRequest<'_>,
                 ) -> Result<PublishOutcome, NvStxError> {
                     let out = crate::exec::route_put::MdPublisher(
-                        &self.mem, None, None, None, None, None,
+                        &self.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
                     )
                     .publish(req)
                     .await?;

@@ -57,6 +57,9 @@ use super::index_feed::IndexFeed;
 use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kernel::resources::metering::Metering;
+use nv_stx_types::id::OutboxEventKind;
 
 /// The window grants outstanding at any time: the lb posts only on a sequence number it holds.
 pub(crate) const CREDITS: u32 = 4;
@@ -186,7 +189,10 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// slice 2c-2; nothing is added to the commit). With a [`CommittedFeed`] (WP-D1-07 task 5 slice 2), the publication
 /// also writes its `object.committed` outbox event (one more key in the same emit), and its partition is queued for
 /// delivery after the commit. With an [`IndexFeed`] (S4.2 slice (d)), the publication writes the same one event
-/// (whichever consumer is present), and its partition is queued for the content-type index after the commit.
+/// (whichever consumer is present), and its partition is queued for the content-type index after the commit. With
+/// [`Metering::Enabled`] (S6.25 item 1(b), `[billing] metering_enabled`), every publication through it (two-sync, and
+/// through [`MdBackground`] the one-sync background publication and the start's replay) writes the version's
+/// `metering.evidence` event in its own transaction, its ID drawn here.
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
@@ -194,7 +200,26 @@ pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) Option<&'a AuditSealer>,
     pub(crate) Option<&'a CommittedFeed>,
     pub(crate) Option<&'a IndexFeed>,
+    pub(crate) Metering,
 );
+
+/// The node's metering switch at start (S6.25 item 1(b); SEAM-25 owner ruling STOP-4, nv-stx3, 9 November 2026): the
+/// bed key `[billing] metering_enabled`. On, one WARN: the evidence is development-only (no `cp023.metering` consumer
+/// reads it and no trimmer removes it, so it accumulates in the outbox; DELETE, multipart and the other transitions
+/// are not metered yet, so levels drift).
+pub(crate) fn metering_at_start(enabled: bool) -> Metering {
+    if !enabled {
+        return Metering::Disabled;
+    }
+    tracing::warn!(
+        key = crate::config::METERING_ENABLED_KEY,
+        consumer = "none",
+        trimmer = "none",
+        "METERING: each PUT publication writes a metering.evidence outbox event; DEVELOPMENT-ONLY evidence (no \
+         cp023.metering consumer, no trimmer, PUT only: levels drift), never billing input"
+    );
+    Metering::Enabled
+}
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
@@ -223,8 +248,25 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             }
             None => req,
         };
+        // S6.25 item 1(b): with metering on, the version's metering.evidence event commits with it, its ID drawn here
+        // (the storage kernel's, SEAM-02 0x0022); no ID refuses the PUT rather than publish it unmetered
+        let metered;
+        let req = match self.6 {
+            Metering::Enabled => {
+                let id = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+                    .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+                metered = PublishRequest {
+                    metering_event_id: Some(id),
+                    ..req.clone()
+                };
+                &metered
+            }
+            Metering::Disabled => req,
+        };
         let t = super::spans::Timer::start();
-        let out = publication::publish(self.0, req).await;
+        let out = publication::publish_metered(self.0, req, self.6)
+            .await
+            .map(|(outcome, _evidence)| outcome);
         t.end("cp019.publish", out.is_ok());
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
@@ -329,8 +371,8 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
 /// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
 /// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
 #[cfg(feature = "bed-config-source")]
-pub(crate) struct MdBackground {
-    pub(crate) meta: crate::meta_host::SharedAuthority,
+pub(crate) struct MdBackground<A = crate::meta_host::SharedAuthority> {
+    pub(crate) meta: A,
     pub(crate) reclaim: Arc<Reclaimer>,
     pub(crate) cap: [u8; 16],
     pub(crate) sealer: Arc<AuditSealer>,
@@ -338,11 +380,32 @@ pub(crate) struct MdBackground {
     /// S4.2 slice (d): the content-type index feed, as the normal path's publisher carries it, so a background
     /// publication writes the same outbox event and queues the same partition.
     pub(crate) index: Option<Arc<IndexFeed>>,
+    /// S6.25 item 1(b): the node's metering switch, as the normal path's publisher carries it, so the one-sync
+    /// background publication and the start's replay write the same `metering.evidence` event as a two-sync PUT.
+    pub(crate) metering: Metering,
+}
+
+/// The metadata authority a [`MdBackground`] publishes through: the node's one `TikvAuthority` in the product; the
+/// storage tests' in-memory double in theirs (the background path's metering is tested through the real port).
+#[cfg(feature = "bed-config-source")]
+pub(crate) trait BackgroundAuthority: Send + Sync {
+    /// The authority.
+    type Md: MetadataAuthority + Sync;
+    /// The authority every background publication of this node uses.
+    fn authority(&self) -> &Self::Md;
 }
 
 #[cfg(feature = "bed-config-source")]
-impl MdBackground {
-    fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
+impl BackgroundAuthority for crate::meta_host::SharedAuthority {
+    type Md = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+    fn authority(&self) -> &Self::Md {
+        crate::meta_host::SharedAuthority::authority(self)
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl<A: BackgroundAuthority> MdBackground<A> {
+    fn port(&self) -> MdPublisher<'_, A::Md> {
         MdPublisher(
             self.meta.authority(),
             Some((&*self.reclaim, self.cap)),
@@ -350,12 +413,13 @@ impl MdBackground {
             Some(&*self.sealer),
             self.feed.as_deref(),
             self.index.as_deref(),
+            self.metering,
         )
     }
 }
 
 #[cfg(feature = "bed-config-source")]
-impl Publish for MdBackground {
+impl<A: BackgroundAuthority> Publish for MdBackground<A> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
     }

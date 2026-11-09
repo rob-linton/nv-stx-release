@@ -975,6 +975,51 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
 }
 
+/// S6.25 item 1(b) (SEAM-25 §3.22.4, owner ruling STOP-4): a data-path build takes `[billing] metering_enabled`.
+/// ALLOW: absent, an empty `[billing]` and `false` are off; `true` is on. DENY: another key inside `[billing]` is an
+/// unknown key (exit 78), and a value that is not a boolean is refused.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
+    assert!(
+        !parse_t(&file(values("meter-absent"), ROLE))
+            .expect("valid")
+            .metering_enabled
+    );
+    for (tag, billing, on) in [
+        ("meter-empty", json!({}), false),
+        ("meter-off", json!({ "metering_enabled": false }), false),
+        ("meter-on", json!({ "metering_enabled": true }), true),
+    ] {
+        let mut v = values(tag);
+        v["billing"] = billing;
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering_enabled,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("meter-unknown");
+    v["billing"] = json!({ "metering_enabled": true, "metering": true });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut v = values("meter-bad");
+    v["billing"] = json!({ "metering_enabled": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
+/// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_build_without_the_data_path_refuses_the_metering_switch() {
+    for on in [true, false] {
+        let mut v = values("meter-nobed");
+        v["billing"] = json!({ "metering_enabled": on });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{on}");
+    }
+    assert!(parse_t(&file(values("meter-nobed-ok"), ROLE)).is_ok());
+}
+
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
 #[cfg(feature = "bed-config-source")]

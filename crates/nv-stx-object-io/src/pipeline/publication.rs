@@ -32,7 +32,10 @@
 //!
 //! Effects written: E1, E2 (expected absent), E3, E5, E9; E10 (the head moves, the old version stays). E4: none
 //! declared. E11 (WP-D0-11 (e)): the `io.object.published` T1 audit record, the transaction's `audit.required`
-//! outbox event ([`super::published_audit`]), emitted last before the commit. Deferred: E6, E7 and E8 (no StagingLease body; no quota record). The SEAM-20
+//! outbox event ([`super::published_audit`]), emitted last before the commit. E6 (S6.25 item 1(b)), with metering
+//! enabled only: the version's `metering.evidence` event ([`super::metering_event`]), in the same `emit_all` as the
+//! audit event (the object's partition), so evidence commits exactly when the version does. Deferred: E7 and E8 (no
+//! StagingLease body; no quota record). The SEAM-20
 //! `RetryBudget` of this loop is deferred with the rest of the SEAM-20 backoff code; attempts and the deadline bound
 //! it until then.
 
@@ -137,6 +140,10 @@ pub struct PublishRequest<'a> {
     /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no `object.committed`
     /// consumer).
     pub committed_event_id: Option<OutboxEventId>,
+    /// (S6.25 item 1(b), SEAM-25 §3.8) The ID of the `metering.evidence` outbox event the version transaction writes
+    /// when metering is [`Metering::Enabled`] (SEAM-02 0x0022), kernel-minted by the caller: required then
+    /// (`ERR_INTERNAL` before any transaction otherwise) and unused when metering is disabled.
+    pub metering_event_id: Option<OutboxEventId>,
     /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
     /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
     pub gate: Option<&'a dyn PublishGate>,
@@ -209,6 +216,10 @@ pub struct PublishOutcome {
     /// Where the publication's T1 `io.object.published` record sits in the namespace outbox (WP-D0-11 (e)); the T1
     /// `AuditRef` names it. `None` only for an outcome settled by the reconcile.
     pub audit: Option<OutboxPosition>,
+    /// How many outbox events the committed transaction emitted, every class counted (the audit event, a
+    /// `gc.handoff`, an `object.committed`, a `metering.evidence`): 1 to 4. For an outbox reserve's in-memory
+    /// accounting, which must count every event an outbox consumer has to pass (S6.25 item 1(b)).
+    pub outbox_events: u32,
 }
 
 /// Every record one publication writes, with the head revision it expects (R8).
@@ -1190,6 +1201,7 @@ async fn attempt<T: GuardedTxn + Send>(
         Option<LifecycleDelta>,
         Option<InternalGenerationId>,
         OutboxPosition,
+        u32,
     ),
     NvStxError,
 > {
@@ -1273,6 +1285,9 @@ async fn attempt<T: GuardedTxn + Send>(
         }
     };
     bucket_accepts_writes(bucket.as_ref())?;
+    // S6.25 item 1(b): with metering on, the bucket facts the evidence needs come from the record read above (no second
+    // read), checked before this attempt's first write
+    let metered = metered_bucket(bucket.as_ref(), metering)?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
@@ -1304,7 +1319,7 @@ async fn attempt<T: GuardedTxn + Send>(
     for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
     }
-    let evidence = capture(txn, req, current.as_ref(), metering).await?;
+    let evidence = capture(req, current.as_ref(), metered, metering)?;
     // WP-D0-13 task 6: the generation this commit takes the head from, read above (no extra read), for CP-017
     let superseded = current
         .as_ref()
@@ -1353,46 +1368,118 @@ async fn attempt<T: GuardedTxn + Send>(
                 .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
     }
+    // E6 (S6.25 item 1(b); SEAM-05 §3.14, SEAM-03 §3.6.6 emitter row): the version's lifecycle evidence commits with
+    // it, in the same emit (the object's partition, as SEAM-25 §3.10 places lifecycle evidence; one more key, no extra
+    // round trip). The audit event stays first, so `at[0]` below is still its position
+    if let Some(d) = &evidence {
+        // SEAM-25 INV-BIL-05: one bounded evidence record of values already held, inside the committing transaction
+        let id = req
+            .metering_event_id
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        events.push(
+            super::metering_event::draft(
+                req.ctx,
+                id,
+                partition_of_audit(req),
+                req.committed_at_ns,
+                d,
+            )
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        );
+    }
+    let emitted = u32::try_from(events.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let mut at = txn.emit_all(events).await?;
     at.truncate(1);
     let audit = at.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-    Ok((set, evidence, superseded, audit))
+    Ok((set, evidence, superseded, audit, emitted))
 }
 
-/// SEAM-25 §3.8: the metering capture point of this publication transaction. Disabled (the default), it reads and
-/// captures nothing. Enabled, it reads the bucket owner in this transaction (a missing bucket record refuses the
-/// publication, so usage is never published unattributed) and copies only values the transaction holds.
-async fn capture<T: GuardedTxn>(
-    txn: &mut T,
-    req: &PublishRequest<'_>,
-    current: Option<&Versioned<ObjectHead>>,
+/// The object's outbox partition, the audit event's (SEAM-03 §3.12; SEAM-25 §3.10 for lifecycle evidence).
+fn partition_of_audit(req: &PublishRequest<'_>) -> u16 {
+    super::published_audit::partition_of(req)
+}
+
+/// What a metered publication takes from the BucketRecord its attempt read with the namespace fence: the owner and
+/// whether a superseded current version stays retained (versioning Enabled).
+#[derive(Clone, Copy, Debug)]
+struct MeteredBucket<'a> {
+    owner: &'a [u8],
+    keeps_old_version: bool,
+}
+
+/// SEAM-25 §3.8, checked before an attempt's first write. Disabled: nothing is checked or read (`None`). Enabled:
+/// - an absent record, or one whose owner is not a principal, refuses the publication (`ERR_INTERNAL`): usage is never
+///   published unattributed;
+/// - a Suspended bucket refuses it (`ERR_FEATURE_DISABLED`, `Effect::None`, nothing written; owner ruling STOP-5);
+/// - Enabled or Unversioned: the owner, and whether the old version is retained.
+fn metered_bucket<'a>(
+    bucket: Option<&'a Versioned<BucketRecord>>,
     metering: Metering,
-) -> Result<Option<LifecycleDelta>, NvStxError> {
+) -> Result<Option<MeteredBucket<'a>>, NvStxError> {
     if metering == Metering::Disabled {
         return Ok(None);
     }
-    let owner = txn
-        .get::<BucketRecord>(&BucketRecordKey {
-            bucket: req.put.bucket,
-        })
-        .await?
-        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
-        .record
-        .owner_principal;
-    let replaced_length = current.map(|h| {
-        if h.record.current_kind == EntryKind::Object as i32 {
-            h.record.summary.as_ref().map_or(0, |s| s.logical_length)
-        } else {
-            0
+    let record = &bucket.ok_or_else(|| refuse(err::ERR_INTERNAL))?.record;
+    // SEAM-25 INV-BIL-23: the bucket owner at commit pays; a record that names no principal is never billed to a guess
+    <[u8; 16]>::try_from(record.owner_principal.as_slice())
+        .ok()
+        .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let keeps_old_version = match Versioning::try_from(record.versioning) {
+        Ok(Versioning::Unversioned) => false,
+        Ok(Versioning::Enabled) => true,
+        // SEAM-25 INV-BIL-23: a Suspended bucket's PUT overwrites the null version only when the current head IS the
+        // null version, which publication cannot tell today: `ObjectHead.null_version` is set to the new generation on
+        // every PUT whatever the versioning (`build_over`), so comparing `current` with it would give a wrong answer.
+        // So the delta is never guessed: the PUT is refused before any write (owner ruling STOP-5, nv-stx3, 9 November
+        // 2026; accepted by the SEAM-05 owner, nv-stx). Proper null-version tracking is nv-stx's SEAM-05 follow-up
+        Ok(Versioning::Suspended) => {
+            tracing::debug!(
+                origin = ORIGIN,
+                "io.publish: metering is on and the bucket's versioning is Suspended; the PUT is refused"
+            );
+            return Err(refuse(err::ERR_FEATURE_DISABLED));
         }
-    });
+        // an unspecified or unknown versioning code (SEAM-03 decode refuses both): never a guessed delta either
+        Ok(Versioning::Unspecified) | Err(_) => return Err(refuse(err::ERR_INTERNAL)),
+    };
+    Ok(Some(MeteredBucket {
+        owner: &record.owner_principal,
+        keeps_old_version,
+    }))
+}
+
+/// SEAM-25 §3.8: the metering capture point of this publication transaction. Disabled (the default), it captures
+/// nothing. Enabled, it copies only values the attempt holds: the owner from the BucketRecord the attempt already read
+/// with its fence ([`metered_bucket`]; no second read), the head read for update, the request. Versioning-aware: a
+/// versioning-Enabled bucket, or a key with no current version, publishes a new version (`+L`, versions `+1`); an
+/// unversioned overwrite replaces the null version (`+L_new − L_old`, a delete marker counting `L_old = 0`).
+fn capture(
+    req: &PublishRequest<'_>,
+    current: Option<&Versioned<ObjectHead>>,
+    metered: Option<MeteredBucket<'_>>,
+    metering: Metering,
+) -> Result<Option<LifecycleDelta>, NvStxError> {
+    let Some(bucket) = metered else {
+        return Ok(None);
+    };
+    let replaced_length = current
+        .filter(|h| !h.record.current.is_empty() && !bucket.keeps_old_version)
+        .map(|h| {
+            if h.record.current_kind == EntryKind::Object as i32 {
+                h.record.summary.as_ref().map_or(0, |s| s.logical_length)
+            } else {
+                0
+            }
+        });
     let facts = PutFacts {
         bucket: req.put.bucket,
-        owner_principal: &owner,
+        owner_principal: bucket.owner,
         actor: req.ctx.principal().principal,
         logical_length: req.put.len,
         replaced_length,
         commit_id: req.commit_id,
+        committed_at_ns: req.committed_at_ns,
     };
     metering::capture_put(metering, &facts)
         .map(Some)
@@ -1496,11 +1583,16 @@ pub async fn publish<Md: MetadataAuthority>(
 }
 
 /// [`publish`] with the metering capture point set (SEAM-25 §3.8, §3.22.4): the outcome, and with
-/// [`Metering::Enabled`] the version's `LifecycleDelta`, captured inside the publication transaction that committed
-/// (`None` when disabled). The evidence is not yet written to the outbox.
+/// [`Metering::Enabled`] the version's `LifecycleDelta`, captured inside the publication transaction that committed and
+/// written in it as the version's `metering.evidence` outbox event (`None`, and no event, when disabled:
+/// `publish_metered(.., Metering::Disabled)` is [`publish`]).
 ///
 /// # Errors
-/// [`publish`]'s, and with metering enabled `ERR_INTERNAL` when the bucket record is absent.
+/// [`publish`]'s, and with metering enabled:
+/// - `ERR_INTERNAL` before any transaction when [`PublishRequest::metering_event_id`] is `None`;
+/// - `ERR_INTERNAL` when the bucket record is absent or names no owner principal (never unattributed usage);
+/// - `ERR_FEATURE_DISABLED` (`Effect::None`, nothing written) when the bucket's versioning is Suspended (owner ruling
+///   STOP-5: the delta is never guessed).
 pub async fn publish_metered<Md: MetadataAuthority>(
     md: &Md,
     req: &PublishRequest<'_>,
@@ -1530,6 +1622,11 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     if req.gate.is_some() && !req.chunks.is_empty() {
         return Err(refuse(err::ERR_INTERNAL));
     }
+    // SEAM-25 INV-BIL-05: an enabled publication's evidence event is minted by the caller; without one it would commit
+    // the version unmetered, so it is refused before any transaction (a chunked PUT's chunks included)
+    if metering == Metering::Enabled && req.metering_event_id.is_none() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let bucket = precheck(req)?.bucket;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
@@ -1554,7 +1651,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     loop {
         let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
-            Ok((set, evidence, superseded, audit)) => {
+            Ok((set, evidence, superseded, audit, outbox_events)) => {
                 // D37 K1: the publication's marker is grouped under its object
                 match commit_placed(txn, MarkerPut::object, set.marker.clone()).await {
                     // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
@@ -1566,6 +1663,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
                             commit_ts,
                             superseded,
                             audit: Some(audit),
+                            outbox_events,
                         };
                         return Ok((outcome, evidence));
                     }
