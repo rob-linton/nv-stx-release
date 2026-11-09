@@ -969,51 +969,75 @@ impl ReplayPort for MdReplay {
         scope_ctx: &RequestContext,
         draft: OutboxEventDraft,
     ) -> Result<(), NvStxError> {
-        use nv_stx_kernel::ids::{self, Storage};
-        use nv_stx_metadata::authority::{
-            GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, TxnOptions, commit_placed,
-        };
-        use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
-        use nv_stx_types::id::{CommitKind, InternalGenerationKind};
-        let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
-        let mut entropy = super::entropy::OsEntropy::new();
-        let commit = ids::mint::<Storage, CommitKind>(&mut entropy).map_err(internal)?;
-        let generation =
-            ids::mint::<Storage, InternalGenerationKind>(&mut entropy).map_err(internal)?;
-        let bucket = scope_ctx
-            .bucket()
-            .map(|b| b.bucket)
-            .ok_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build())?;
-        // the maintenance scope of the lent context: its namespace, never its principal as an actor
-        let scope = MetadataScope::for_maintenance(scope_ctx, deadline());
-        self.rt.block_on(async {
-            let md = self.meta.authority();
-            let mut t = md
-                .begin(&scope, TxnOptions::publication(scope.deadline()))
-                .await?;
-            if let Err(e) = t.emit(draft).await {
-                let _ = t.rollback().await;
-                return Err(e);
-            }
-            // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity; it publishes no object
-            let marker = PublicationMarker {
-                commit_id: commit.as_bytes().to_vec(),
-                outcome: MarkerOutcome::Committed as i32,
-                bucket_id: bucket.as_bytes().to_vec(),
-                key: QUARANTINE_MARKER_KEY.to_vec(),
-                generation: generation.as_bytes().to_vec(),
-                expires_after_ns: 0,
-            };
-            commit_placed(t, MarkerPut::standalone, marker)
-                .await
-                .map(|_| ())
-        })
+        self.rt.block_on(commit_quarantine_audit(
+            self.meta.authority(),
+            &self.publisher.sealer,
+            scope_ctx,
+            draft,
+        ))
     }
 }
 
 /// The marker key of a quarantine audit's own transaction (it publishes no object).
-#[cfg(feature = "bed-config-source")]
 const QUARANTINE_MARKER_KEY: &[u8] = b"replay-quarantine-audit";
+
+/// Commits `draft` in a transaction of its own under the maintenance scope of `scope_ctx` (its namespace, never its
+/// principal as an actor), with a standalone marker, then queues outbox partition 0 with `sealer` (XO HIGH on #1667:
+/// a start replay's quarantine often has no later PUT to queue it, and an unsealed event is invisible to every reader
+/// of sealed audit). A commit that may have landed (an error naming a reconcile) queues the namespace too.
+///
+/// # Errors
+/// An ID draw's; the transaction's.
+pub(crate) async fn commit_quarantine_audit<M: nv_stx_metadata::authority::MetadataAuthority>(
+    md: &M,
+    sealer: &super::audit_sealer::AuditSealer,
+    scope_ctx: &RequestContext,
+    draft: OutboxEventDraft,
+) -> Result<(), NvStxError> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_metadata::authority::{
+        GuardedTxn, MarkerPut, MetadataScope, TxnOptions, commit_placed,
+    };
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    use nv_stx_types::id::{CommitKind, InternalGenerationKind};
+    let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
+    let mut entropy = super::entropy::OsEntropy::new();
+    let commit = ids::mint::<Storage, CommitKind>(&mut entropy).map_err(internal)?;
+    let generation =
+        ids::mint::<Storage, InternalGenerationKind>(&mut entropy).map_err(internal)?;
+    let bucket = scope_ctx
+        .bucket()
+        .map(|b| b.bucket)
+        .ok_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build())?;
+    let partition = draft.partition;
+    let scope = MetadataScope::for_maintenance(scope_ctx, deadline());
+    let mut t = md
+        .begin(&scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    if let Err(e) = t.emit(draft).await {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity; it publishes no object
+    let marker = PublicationMarker {
+        commit_id: commit.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: QUARANTINE_MARKER_KEY.to_vec(),
+        generation: generation.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
+    match commit_placed(t, MarkerPut::standalone, marker).await {
+        Ok(_) => {
+            sealer.committed(scope_ctx, bucket, partition);
+            Ok(())
+        }
+        Err(e) => {
+            sealer.publish_failed(scope_ctx, bucket, &e);
+            Err(e)
+        }
+    }
+}
 
 /// How long after the first lock sweep the second one runs: past TiKV's longest lock TTL (20 s, the client's
 /// `MAX_TTL`), so a crashed transaction's lock has expired by then and the reader resolution may roll it back.
