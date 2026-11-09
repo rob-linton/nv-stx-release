@@ -738,24 +738,35 @@ fn login_refuses_malformed_requests_before_any_hash() {
     login(&h, "admin");
 }
 
-/// CT-MGT-35 (SEAM-17 §3.26 rule 3): every row of the compiled route registry (`nv_stx_mgmt_api::ROUTES`, the
-/// source the OpenAPI document is generated from) that has a handler today reaches it, never the concealed 404 an
-/// unrouted path gets, and answers a status the generated document lists. The independent side is the router itself,
-/// which still dispatches by hand (S6a): a registry row the agent does not serve fails here, whatever the registry or
-/// `coverage-manifest.json` says. The three discovery rows and the two Reserved rows have no handler until S1.6 S6b
-/// (discovery bodies; `ERR_FEATURE_PLANNED` for Reserved, INV-MGT-34), so they must still give the concealed 404.
-/// PRESERVE: a path no row names is the concealed 404 for the same verified caller, so the check can tell routed from
-/// unrouted.
-#[test]
-fn ct_mgt_35_every_documented_operation_is_routed() {
-    let doc: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
-    ))
-    .unwrap();
-    let (d, d2) = (tmp("ct35"), tmp("ct35-fresh"));
+/// A claim host with a real packages store and a console-binding store over one journal, so every served registry
+/// row reaches its handler (CT-MGT-35, the roles test). The runtime is the console poller's: bind it first, so it
+/// drops last.
+fn served_host(
+    d: &Path,
+) -> (
+    tokio::runtime::Runtime,
+    Arc<ClaimHost>,
+    Arc<Mutex<dyn Journal>>,
+) {
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.join("journal"), *node(11).as_bytes()).unwrap(),
+    ));
+    served_host_on(d, j)
+}
+
+/// [`served_host`] over a journal the caller already holds: a restart of the same host, which folds whatever the
+/// journal holds by now.
+fn served_host_on(
+    d: &Path,
+    j: Arc<Mutex<dyn Journal>>,
+) -> (
+    tokio::runtime::Runtime,
+    Arc<ClaimHost>,
+    Arc<Mutex<dyn Journal>>,
+) {
     // the upload routes answer from a real packages store, so a documented upload operation is served, not the 503
     // of a host without one
-    let packages = d.0.join("packages");
+    let packages = d.join("packages");
     std::fs::create_dir_all(&packages).unwrap();
     let facts = nv_stx_package::PlatformFacts {
         deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
@@ -772,12 +783,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         installed_dependencies: Vec::new(),
     };
     // the packages store journals its upload sessions in the claim host's own journal (0x0031)
-    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d.0.join("journal"), *node(11).as_bytes()).unwrap(),
-    ));
     let store = super::super::package::PackageHost::open(
         &packages,
-        d.0.join("no-trust-policy.json"),
+        d.join("no-trust-policy.json"),
         facts,
         1_762_400_000_000,
         Arc::clone(&j),
@@ -790,9 +798,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         .enable_all()
         .build()
         .unwrap();
+    // a fresh key store per open (`mk_store` creates its directory; a restart has no binding that needs the old MK)
+    let keys = (0..)
+        .map(|n| d.join(format!("keys-{n}")))
+        .find(|k| !k.exists())
+        .unwrap();
     let console = super::super::console::ConsoleHost::open(
         Arc::clone(&j),
-        super::super::console_double::mk_store(&d.0.join("keys")),
+        super::super::console_double::mk_store(&keys),
         Arc::new(super::super::console_double::FixedEpoch(1)),
         1_762_400_000_000,
         poll_rt.handle().clone(),
@@ -810,6 +823,25 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             .with_packages(Some(Arc::new(store)))
             .with_console(Some(Arc::new(console))),
     );
+    (poll_rt, h, journal)
+}
+
+/// CT-MGT-35 (SEAM-17 §3.26 rule 3): every row of the compiled route registry (`nv_stx_mgmt_api::ROUTES`, the
+/// source the OpenAPI document is generated from) that has a handler today reaches it, never the concealed 404 an
+/// unrouted path gets, and answers a status the generated document lists. The independent side is the router itself,
+/// which still dispatches by hand (S6a): a registry row the agent does not serve fails here, whatever the registry or
+/// `coverage-manifest.json` says. The three discovery rows and the two Reserved rows have no handler until S1.6 S6b
+/// (discovery bodies; `ERR_FEATURE_PLANNED` for Reserved, INV-MGT-34), so they must still give the concealed 404.
+/// PRESERVE: a path no row names is the concealed 404 for the same verified caller, so the check can tell routed from
+/// unrouted.
+#[test]
+fn ct_mgt_35_every_documented_operation_is_routed() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let (d, d2) = (tmp("ct35"), tmp("ct35-fresh"));
+    let (_poll_rt, h, journal) = served_host(&d.0);
     claim(&h, "admin");
     let bearer = format!("Bearer {}", login(&h, "admin"));
     let mut ops: Vec<(String, String)> = Vec::new();
@@ -872,10 +904,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
-    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    // 32 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy beside local.node.claim
-    assert_eq!(ops.len(), 32, "the routes this host serves: {ops:?}");
+    // 35 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (33 + 2) beside local.node.claim
+    // 33 = WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
+    // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
+    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 35, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 3, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -932,6 +965,39 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 body.len()
             );
             ask(&h, req.as_bytes())
+        } else if path.contains("{upgrade_id}") {
+            // WP-D1-03 T6a: a planned core upgrade in the journal, so the view answers 200 (an unknown ID is the
+            // concealed 404) and the start reaches its own checks (here: no Idempotency-Key, 400)
+            use nv_stx_config::upgrade_record as urec;
+            let id: nv_stx_types::id::OperationId =
+                "op_01h00000000000000000000035".parse().unwrap();
+            let r = urec::CoreUpgradeRecord {
+                upgrade_id: id,
+                to_digest: [9; 32],
+                from_digest: [0; 32],
+                expected_core_generation: 0,
+                expected_config_generation: 0,
+                expected_development_epoch: std::num::NonZeroU64::MIN,
+                state: urec::StateCode::Planned,
+                dep_code: None,
+                drain: urec::Drain::NotRequired,
+                checks: std::array::from_fn(|_| urec::PlanCheckRecord {
+                    result: urec::CheckResult::Pass,
+                    detail: None,
+                }),
+                loaded_digest_after_restart: None,
+            };
+            journal
+                .lock()
+                .unwrap()
+                .append_batch(&[(
+                    urec::RECORD_TYPE,
+                    urec::PAYLOAD_VERSION,
+                    urec::encode(&r).unwrap(),
+                )])
+                .unwrap();
+            let target = path.replace("{upgrade_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{binding_id}") {
             // a pending binding in the journal, so the item view answers 200 (an unknown ID is the concealed 404)
             use nv_stx_console_proto::binding::{self, ConsolePin, PendingTarget, TrustRef};
@@ -1039,6 +1105,155 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     let (status, _, body) = ask(&h, &with_auth("GET", unnamed, Some(&bearer)));
     assert_eq!(status, 404, "{body}");
     assert!(json(&body).get("detail_code").is_none(), "concealed");
+}
+
+/// Appends a `0x8060` account for `login` with `roles` beside the claimed administrator: the administrator's record with
+/// a new login, credential and principal (same realm and verifier, so it logs in with [`PW`]). No route creates an
+/// account yet; a host opened on the journal afterwards folds it as a restart would.
+fn seed_account(j: &Arc<Mutex<dyn Journal>>, login: &str, roles: &[&str], tag: u8) {
+    use nv_stx_auth::node::journal::{
+        ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, decode_account, encode_account,
+    };
+    let mut j = j.lock().unwrap();
+    let admin = j
+        .frames()
+        .iter()
+        .find(|f| f.record_type == ACCOUNT_RECORD_TYPE)
+        .map(|f| decode_account(&f.payload, f.payload_version).unwrap())
+        .expect("the claim wrote the administrator");
+    let mut a = admin;
+    a.login = nv_stx_auth::local::LoginName::new(login).unwrap();
+    a.record.credential_id = CredentialId::from_bytes([tag; 16]).unwrap();
+    a.record.principal_id = PrincipalId::from_bytes([tag.wrapping_add(1); 16]).unwrap();
+    a.roles = roles.iter().map(|r| (*r).to_owned()).collect();
+    j.append_batch(&[(
+        ACCOUNT_RECORD_TYPE,
+        PAYLOAD_VERSION,
+        encode_account(&a).unwrap(),
+    )])
+    .unwrap();
+}
+
+/// WP-M0-07 task 7: the `roles` column of the compiled registry (`RouteSpec::roles`, `x-nv-stx-roles` in the
+/// generated document) agrees with the gate the agent applies. On a served row the independent side is the handlers'
+/// own hand-written `require_node_admin` calls: a row the registry marks `node.admin` that the agent serves to a caller
+/// without it, or a row marked `[]` that the agent refuses, fails here whatever the registry says. A Reserved row has no
+/// handler, so there the gate is the registry's own column (`session::require_roles`), applied before the planned 501.
+/// DENY: on every `node.admin` row, served or Reserved, 403 `AUZ_DENIED` for the claim's restricted host-maintenance
+/// session and for a full session of an active account that holds every other node-local role but `node.admin`.
+/// ALLOW: on every `[]` row neither is refused for its role nor unauthenticated, and the administrator's full session
+/// is never `AUZ_DENIED` anywhere (a Reserved row still answers it 501 `ERR_FEATURE_PLANNED`). A `[]` row whose own data
+/// rule refuses the restricted session (SEAM-14 INV-AUZ-13: it reaches no tenant data) is named in
+/// `RESTRICTED_REFUSED_BY_RULE` and must refuse that session only: it needs no node role, so `node.admin` would be wrong.
+#[test]
+fn every_served_row_enforces_the_roles_it_declares() {
+    use nv_stx_auth::node::journal::{NODE_ADMIN_ROLE, NODE_LOCAL_ROLES};
+    use nv_stx_mgmt_api::route::{RouteClass, RouteSpec};
+    const RESTRICTED_REFUSED_BY_RULE: &[&str] = &["search.query"];
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let mut rows: Vec<&RouteSpec> = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .filter(|r| {
+            // reached at node authority by a verified session: not the login entry point, not a LocalOnly row (uid 0
+            // on agent.mgmt.local, no session)
+            r.class != RouteClass::LocalOnly
+                && (r.method.as_str(), r.path_template) != ("POST", SESSIONS_PATH)
+        })
+        .collect();
+    // logout revokes the bearer, so it runs last
+    rows.sort_by_key(|r| (r.method.as_str(), r.path_template) == ("DELETE", CURRENT_SESSION_PATH));
+    let mut gated = 0;
+    for r in &rows {
+        assert!(
+            r.roles.iter().all(|role| *role == NODE_ADMIN_ROLE),
+            "{}: a role the agent has no gate for: {:?}",
+            r.operation.0,
+            r.roles
+        );
+        // the generated document carries the same column
+        let (method, path) = (r.method.as_str(), r.path_template);
+        assert_eq!(
+            doc["paths"][path][method.to_lowercase()]["x-nv-stx-roles"],
+            serde_json::json!(r.roles),
+            "{method} {path}"
+        );
+        if !r.roles.is_empty() {
+            gated += 1;
+        }
+    }
+    assert!(gated > 0, "no gated row: the test proves nothing");
+    assert!(
+        rows.iter()
+            .any(|r| matches!(r.class, RouteClass::Reserved { .. }) && !r.roles.is_empty()),
+        "no gated Reserved row: the Reserved half proves nothing"
+    );
+    let request = |r: &RouteSpec, bearer: &str, n: usize| {
+        // the node view is self only, so the admin's answer is the handler's; any other parameter is a placeholder
+        // (the role gate runs before the lookup)
+        let target = r
+            .path_template
+            .replace("{node_id}", &node(11).to_text())
+            .replace("{offset}", "0")
+            .split('/')
+            .map(|s| if s.starts_with('{') { "x" } else { s })
+            .collect::<Vec<_>>()
+            .join("/");
+        format!(
+            "{} {target} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+             idempotency-key: ik_roles{n:019}\r\ncontent-length: 0\r\n\r\n",
+            r.method.as_str()
+        )
+        .into_bytes()
+    };
+    // `holds_role`: whether the caller holds node.admin as a full session
+    let check = |h: &Arc<ClaimHost>, who: &str, bearer: &str, holds_role: bool| {
+        for (n, r) in rows.iter().enumerate() {
+            let (status, _, body) = ask(h, &request(r, bearer, n));
+            let code = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["detail_code"].as_str().map(str::to_owned));
+            let denied = (status, code.as_deref()) == (403, Some("AUZ_DENIED"));
+            let op = r.operation.0;
+            let by_rule =
+                who == "the restricted session" && RESTRICTED_REFUSED_BY_RULE.contains(&op);
+            if (!holds_role && !r.roles.is_empty()) || by_rule {
+                assert!(denied, "{op}: {who} got {status} {body}");
+            } else {
+                assert!(!denied, "{op}: {who} refused for its role: {body}");
+                assert_ne!(status, 401, "{op}: {who} not authenticated: {body}");
+                if matches!(r.class, RouteClass::Reserved { .. }) {
+                    assert_eq!(
+                        (status, code.as_deref()),
+                        (501, Some("ERR_FEATURE_PLANNED")),
+                        "{op}: {who}: {body}"
+                    );
+                }
+            }
+        }
+    };
+    let d = tmp("roles");
+    let (rt, h, journal) = served_host(&d.0);
+    let restricted = format!("Bearer {}", claim(&h, "admin"));
+    check(&h, "the restricted session", &restricted, false);
+    // every node-local role but node.admin
+    let others: Vec<&str> = NODE_LOCAL_ROLES
+        .iter()
+        .copied()
+        .filter(|r| *r != NODE_ADMIN_ROLE)
+        .collect();
+    assert!(!others.is_empty());
+    seed_account(&journal, "operator", &others, 0x51);
+    // the restart folds the new account
+    drop(h);
+    let (_poll_rt, h, _journal) = served_host_on(&d.0, journal);
+    drop(rt);
+    let operator = format!("Bearer {}", login(&h, "operator"));
+    check(&h, "the operator", &operator, false);
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    check(&h, "the administrator", &admin, true);
 }
 
 /// `GET /v1/health` (SEAM-17 §3.11, OD-MGT-27 (b); CT-MGT-70), sent as `nv-stxctl health show` sends it
@@ -2435,7 +2650,8 @@ fn capabilities_reports_the_compiled_features() {
             .map(|f| f.state)
     };
     assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
-    assert_eq!(state("API-B28"), Some(FeatureState::Planned));
+    // WP-D1-03 T6a: the plan, view and start rows are served (the list stays Reserved)
+    assert_eq!(state("API-B28"), Some(FeatureState::ImplementedUnqualified));
     // S6-R7: API-B01's node view row is served
     assert_eq!(state("API-B01"), Some(FeatureState::ImplementedUnqualified));
     assert_eq!(state("API-B02"), None, "no registry row, not reported");
