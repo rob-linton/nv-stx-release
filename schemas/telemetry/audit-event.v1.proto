@@ -294,6 +294,7 @@ message AuditDetails {
     MgtTrustUpdated mgt_trust_updated = 458760;                       // 0x00070008, SEAM-17
     MgtTrustReprovisioned mgt_trust_reprovisioned = 458761;           // 0x00070009, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
+    IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -503,6 +504,18 @@ message IoObjectPublished {
   bytes internal_generation = 2;                // 16 B, InternalGenerationId; required
   string public_version_id = 3;                 // 1-27 B, the PublicVersionId text form (SEAM-08 §3.28)
   uint64 version_seq = 4;                       // >= 1, SEAM-03 VersionSeq
+}
+
+// io.replay.record_quarantined (SEAM-05, option (A) start replay): an acknowledged record the replay quarantined. No
+// object key or payload: the bucket is target.resource_id when the record's OBJECT_META decodes, else the target is
+// the namespace and commit_id and internal_generation are empty.
+message IoReplayRecordQuarantined {
+  bytes segment_id = 1;                         // 16 B, SEAM-04 SegmentId; required
+  uint64 offset = 2;                            // the record's offset in its segment
+  uint64 len = 3;                               // the quarantined span's length; 0 = to the segment's end
+  uint32 reason_code = 4;                       // the SEAM-20 ErrorCode that refused it; never 0
+  bytes commit_id = 5;                          // empty, or 16 B SEAM-02 CommitId
+  bytes internal_generation = 6;                // empty, or 16 B InternalGenerationId
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

@@ -301,6 +301,7 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -370,6 +371,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -900,6 +902,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.public_version_id",
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::IoReplayRecordQuarantined(q) => {
+            ensure(id16(&q.segment_id), "details.segment_id")?;
+            ensure(q.reason_code != 0, "details.reason_code")?;
+            // both identities name the record's decoded OBJECT_META, or neither does (a scan-level quarantine)
+            ensure(
+                q.commit_id.is_empty() == q.internal_generation.is_empty()
+                    && opt_len(&q.commit_id, 16)
+                    && opt_len(&q.internal_generation, 16)
+                    && (q.commit_id.is_empty()
+                        || (id16(&q.commit_id) && id16(&q.internal_generation))),
+                "details.commit_id",
+            )
         }
         Details::RpcRequestRejected(r) => {
             ensure(
