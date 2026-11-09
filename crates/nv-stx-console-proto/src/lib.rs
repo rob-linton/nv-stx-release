@@ -8,7 +8,8 @@
 //! §3.10.3 feature set and the §3.14.6 limits). S1.9 C1b-1 adds [`session`] (the `GOAWAY` and `SESSION_ERROR`
 //! bodies) and makes nested maps ignore unlisted unknown keys (owner ruling R-C1). S1.9 C2a adds [`envelope`] (the
 //! §3.11 `channel-request` / `channel-response` envelopes and the §3.6.1 credential-renewal bodies; owner rulings
-//! RN-1..RN-3).
+//! RN-1..RN-3). WP-D1-01 T5 adds [`receipt`] (the §3.15.3 desired-state receipt and the `con.desired_state.put`
+//! body).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -23,6 +24,7 @@ pub mod cbor;
 pub mod envelope;
 pub mod frame;
 pub mod hello;
+pub mod receipt;
 pub mod session;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-23-console-distribution.md`).

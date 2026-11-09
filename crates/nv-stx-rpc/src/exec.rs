@@ -614,6 +614,14 @@ pub const BUCKET_OPERATION_PUT_VERSIONING: u16 = 7;
 pub const VERSIONING_ENABLED: u8 = 2;
 /// `PUT_VERSIONING`'s one-byte `document`: Suspended.
 pub const VERSIONING_SUSPENDED: u8 = 3;
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateDestinationGrant: a `Bucket`
+/// Dispatch's `op` for `CREATE_GRANT`.
+pub const BUCKET_OPERATION_CREATE_GRANT: u16 = 56;
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of RevokeDestinationGrant: a `Bucket`
+/// Dispatch's `op` for `REVOKE_GRANT`.
+pub const BUCKET_OPERATION_REVOKE_GRANT: u16 = 57;
+/// `CREATE_GRANT`'s `release_digest`: an extension release digest is 32 bytes (SEAM-19 `ArtifactDigest`).
+pub const RELEASE_DIGEST_LEN: usize = 32;
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
 pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
@@ -1069,6 +1077,8 @@ pub fn validate_dispatch(
             px::BUCKET_OP_PUT_POLICY => BUCKET_OPERATION_PUT_POLICY,
             px::BUCKET_OP_DELETE_POLICY => BUCKET_OPERATION_DELETE_POLICY,
             px::BUCKET_OP_PUT_VERSIONING => BUCKET_OPERATION_PUT_VERSIONING,
+            px::BUCKET_OP_CREATE_GRANT => BUCKET_OPERATION_CREATE_GRANT,
+            px::BUCKET_OP_REVOKE_GRANT => BUCKET_OPERATION_REVOKE_GRANT,
             _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1425,6 +1435,26 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         });
                     }
                 }
+                // WP-D2-05 task 2 PR-2: a grant create names its bucket and the release's 32-byte digest (storage
+                // mints the grant ID); a revoke names its bucket and the grant, nothing else
+                px::BUCKET_OP_CREATE_GRANT | px::BUCKET_OP_REVOKE_GRANT => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if b.op == px::BUCKET_OP_CREATE_GRANT {
+                        bounded(
+                            &b.release_digest,
+                            RELEASE_DIGEST_LEN,
+                            RELEASE_DIGEST_LEN,
+                            "target.release_digest",
+                        )?;
+                    } else {
+                        id(&b.grant_id, "target.grant_id")?;
+                    }
+                }
                 code => {
                     return Err(ExecError::BadCode {
                         field: "target.op",
@@ -1438,6 +1468,17 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             {
                 return Err(ExecError::Unexpected {
                     field: "target.document",
+                });
+            }
+            // WP-D2-05 task 2 PR-2: each grant field only on its own op, refused on every other
+            if b.op != px::BUCKET_OP_CREATE_GRANT && !b.release_digest.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.release_digest",
+                });
+            }
+            if b.op != px::BUCKET_OP_REVOKE_GRANT && !b.grant_id.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.grant_id",
                 });
             }
             Ok(TargetKind::Bucket)
@@ -2061,6 +2102,11 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         (Some(px::outcome::Kind::Bucket(b)), TargetKind::Bucket) => {
             id(&b.bucket, "bucket")?;
             id(&b.commit_id, "commit_id")?;
+            // WP-D2-05 task 2 PR-2: a CreateDestinationGrant's minted grant, a 16-byte ID when present; the lb, which
+            // knows the op it sent, requires it exactly for that op
+            if !b.grant_id.is_empty() {
+                id(&b.grant_id, "grant_id")?;
+            }
         }
         // S1.14 task 3: the new principal, its access key ID and secret, and storage's own commit (unary, no Accepted)
         (Some(px::outcome::Kind::Principal(p)), TargetKind::Principal) => {

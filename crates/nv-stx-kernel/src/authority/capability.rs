@@ -572,6 +572,9 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
         op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
         op::PUT_BUCKET_VERSIONING => (true, "s3:PutBucketVersioning"),
+        // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): a destination grant acts on its bucket, owner only
+        op::CREATE_DESTINATION_GRANT => (true, "nvstx:CreateDestinationGrant"),
+        op::REVOKE_DESTINATION_GRANT => (true, "nvstx:RevokeDestinationGrant"),
         _ => {
             return Err(refused(
                 "K2",

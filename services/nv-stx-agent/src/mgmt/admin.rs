@@ -42,6 +42,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix};
 use nv_stx_net::error::NetError;
 use nv_stx_net::registry::{ListenerId, ListenerSpec, ListenerTransport};
+use nv_stx_types::ArtifactDigest;
 use serde::Deserialize;
 
 use super::listener::{request_id, request_line};
@@ -57,7 +59,7 @@ use super::local::{
     Headers, MAX_HEAD_BYTES, parse_headers, problem_body_with, reason, response, response_with,
     valid_idempotency_key,
 };
-use super::package::{PackageHost, Reprovision};
+use super::package::{CoreUpdateRefusal, PackageHost, Reprovision};
 use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_UNROUTED};
 use crate::devmode::{DevMode, EnableRequest, Peer, Refused, printable};
 
@@ -77,6 +79,8 @@ pub(crate) fn development_action(path: &str) -> Option<u32> {
     }
 }
 
+/// `core update` (WP-D1-03): plan, journal and queue a core upgrade to a staged core.
+pub(crate) const CORE_UPDATE_PATH: &str = "/local/v1/core/update";
 /// `trust reprovision` (S1.6 S6-R27).
 pub(crate) const REPROVISION_PATH: &str = "/local/v1/trust/reprovision";
 /// The request-body cap (two short text members).
@@ -232,6 +236,13 @@ struct EnableBody {
     reason: String,
 }
 
+/// The `core update` body: the staged core's artifact digest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoreUpdateBody {
+    artifact: String,
+}
+
 /// The disable body.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -328,6 +339,10 @@ fn handle(
     if path == REPROVISION_PATH {
         let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
         return reprovision(input, rest, method, query, &headers, peer, dev, trust);
+    }
+    if target == CORE_UPDATE_PATH {
+        let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
+        return core_update(input, rest, method, &headers, peer, dev, trust);
     }
     let action = development_action(target).unwrap_or(ACTION_UNROUTED);
     // 2. a non-root peer, before its body is read: refused and audited (SEAM-19 INV-DEP-15, SEAM-17 OD-MGT-13)
@@ -488,6 +503,83 @@ fn reprovision(
             field,
             params,
         } => Err(Answer::Params(code, field, params)),
+    }
+}
+
+/// `POST /local/v1/core/update` after the head (WP-D1-03): root only, as the development routes, then the staged
+/// core's plan (`PackageHost::start_core_update`). 202 with the upgrade's ID and record seq when the request is queued.
+fn core_update(
+    input: &mut impl Read,
+    rest: &[u8],
+    method: &str,
+    headers: &Headers,
+    peer: Peer,
+    dev: &DevMode,
+    trust: &TrustRoute<'_>,
+) -> Result<Reply, Answer> {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    // as R27-e: outside the initial pid namespace SO_PEERCRED's uid is not this host's
+    // TODO(SEAM-17): the route's own audit_code; refused peers are audited as `unrouted` (1) until it is registered
+    if !trust.initial_pid_ns || peer.uid != 0 {
+        dev.refuse_peer(peer, ACTION_UNROUTED);
+        return Err(Answer::Problem(mgt::MGT_LOCAL_ONLY_OPERATION, None));
+    }
+    // uid 0 only from here
+    if method != "POST" {
+        return Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    if headers.has("transfer-encoding") || headers.has("expect") {
+        return Err(malformed());
+    }
+    let declared = match headers.all("content-length").as_slice() {
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+            .parse::<usize>()
+            .map_err(|_| Answer::Status(err::ERR_LIMIT_EXCEEDED, 413))?,
+        _ => return Err(malformed()),
+    };
+    if declared > MAX_BODY_BYTES {
+        return Err(Answer::Status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    match headers.all("idempotency-key").as_slice() {
+        [] => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED, None)),
+        [k] if valid_idempotency_key(k) => {}
+        _ => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_INVALID, None)),
+    }
+    let mut body = rest.to_vec();
+    let mut chunk = [0u8; 4096];
+    while body.len() < declared {
+        let n = input.read(&mut chunk).map_err(|_| Answer::Close)?;
+        if n == 0 {
+            return Err(Answer::Close);
+        }
+        body.extend_from_slice(chunk.get(..n).ok_or(Answer::Close)?);
+    }
+    if body.len() != declared {
+        return Err(malformed());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| malformed())?;
+    if !value.is_object() {
+        return Err(malformed());
+    }
+    let b: CoreUpdateBody = serde_json::from_value(value).map_err(|_| malformed())?;
+    let digest = ArtifactDigest::from_str(&b.artifact)
+        .map_err(|_| Answer::Problem(mgt::MGT_FIELD_INVALID, Some("artifact")))?;
+    let Some(packages) = trust.packages else {
+        return Err(Answer::Problem(err::ERR_DEPENDENCY_UNAVAILABLE, None));
+    };
+    let queue = Path::new(nv_stx_config::core_update::UPDATER_QUEUE_DIR);
+    match packages.start_core_update(&digest, queue, &crate::upgrade::start::NoSources) {
+        Ok(s) => serde_json::to_vec(&serde_json::json!({
+            "upgrade_id": s.upgrade_id.to_text(),
+            "journal_seq": s.journal_seq,
+            "state": "started",
+            "request": s.request.file_name().and_then(|n| n.to_str()),
+        }))
+        .map(Reply::Accepted)
+        .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None)),
+        Err(CoreUpdateRefusal::Code(c) | CoreUpdateRefusal::Plan { code: c, .. }) => {
+            Err(Answer::Problem(c, None))
+        }
     }
 }
 

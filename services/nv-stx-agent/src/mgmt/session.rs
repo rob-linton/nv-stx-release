@@ -506,8 +506,13 @@ async fn route<S: AsyncRead + Unpin>(
     let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
-    // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404
+    // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404.
+    // WP-M0-07 task 7: it has no handler to gate it, so the registry's roles column does, before the planned answer:
+    // a caller without the row's role learns nothing about the family.
     if matches!(row.class, RouteClass::Reserved { .. }) {
+        if let Err(r) = require_roles(row, &session, host) {
+            return Answer::Refused(r);
+        }
         return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
     }
     match row.operation.0 {
@@ -572,6 +577,23 @@ async fn refuse_development(host: &Arc<ClaimHost>, session: &VerifiedSession, ac
         *session.session_id.as_bytes(),
     );
     let _ = tokio::task::spawn_blocking(move || dev.refuse_session(principal, sid, action)).await;
+}
+
+/// The roles a registry row declares (`RouteSpec::roles`, WP-M0-07 task 7), checked for `session`: none passes, exactly
+/// `node.admin` is [`ClaimHost::require_node_admin`], and anything else is a role this host has no gate for, refused
+/// (fail closed; the generator admits no other role today).
+fn require_roles(
+    row: &route::RouteSpec,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+) -> Result<(), Refusal> {
+    match row.roles {
+        [] => Ok(()),
+        [r] if *r == nv_stx_auth::node::journal::NODE_ADMIN_ROLE => {
+            host.require_node_admin(session)
+        }
+        _ => Err(Refusal::problem(auz::AUZ_DENIED)),
+    }
 }
 
 /// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every

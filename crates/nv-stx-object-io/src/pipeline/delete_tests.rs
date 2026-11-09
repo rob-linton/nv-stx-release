@@ -106,6 +106,61 @@ fn r2_allow_unversioned_delete_of_the_current_generation_removes_it() {
     );
 }
 
+fn tags_key(g: u8) -> ObjectTagsKey {
+    ObjectTagsKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(g),
+    }
+}
+
+/// Writes generation `g`'s ObjectTags `0x15` row directly (one tag), as a tagging write would.
+fn seed_tags(md: &Mem, ctx: &RequestContext, g: u8) {
+    let body = ObjectTags {
+        bucket: bucket_ctx().bucket.as_bytes().to_vec(),
+        key: KEY.to_vec(),
+        generation: vec![g; 16],
+        tags: vec![nv_stx_metadata::records::object_tags::Tag {
+            key: b"env".to_vec(),
+            value: b"prod".to_vec(),
+        }],
+    };
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = tags_key(g).encode(&scope).unwrap();
+    let mut bytes = Vec::new();
+    body.encode_body(&mut bytes).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (bytes, 1));
+}
+
+/// ALLOW (S4.6, nv-stx6's review of #1626/#1644): a DELETE of a tagged version removes its ObjectTags `0x15` row in
+/// the same commit as the version, so no tag row outlives its version (backup would copy it). The PUT's own tags are
+/// written by `publish`. PRESERVE: another generation's tag row of the same key is left alone; an untagged version's
+/// DELETE (the R2 test above, row count unchanged) has nothing extra to remove, the tag row's delete being blind.
+#[test]
+fn r2_delete_of_a_tagged_version_removes_its_tags_row() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let tagged = Case::new(GEN_A, 0x41, &[5]).with_metadata(crate::pipeline::engine::PutMetadata {
+        tags: vec![(b"env".to_vec(), b"prod".to_vec())],
+        ..Default::default()
+    });
+    block_on(publish(&md, &tagged.req(&ctx))).unwrap();
+    seed_tags(&md, &ctx, GEN_B);
+    assert!(read::<ObjectTags>(&md, &ctx, &tags_key(GEN_A)).is_some());
+
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_A)).is_none(),
+        "the deleted version's tag row is gone"
+    );
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_B)).is_some(),
+        "another generation's tag row stays"
+    );
+}
+
 /// D9 S1.13 (bed run 1): a PUT, then the same key's DELETE, while another key's DELETE in the same bucket is in flight
 /// and holds its locks (on the bed, the eight workers' DELETEs after a PD/TiKV restart). The DELETE commits: it locks
 /// only its own key's head and version, never the bucket's one record, so it is not refused `IO_PUBLISH_CONFLICT`

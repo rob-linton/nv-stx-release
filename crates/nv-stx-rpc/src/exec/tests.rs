@@ -1497,6 +1497,8 @@ fn bucket_policy_targets_both_halves() {
             name: name.to_vec(),
             bucket: vec![0x66; 16],
             document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1564,6 +1566,8 @@ fn bucket_versioning_target_both_halves() {
             name: name.to_vec(),
             bucket,
             document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1601,6 +1605,135 @@ fn bucket_versioning_target_both_halves() {
     );
 }
 
+/// WP-D2-05 task 2 PR-2: a CREATE_GRANT names its bucket and a 32-byte `release_digest`, a REVOKE_GRANT its bucket and
+/// a 16-byte `grant_id`; their Dispatch's `op` is S3OperationId 56 or 57. PRESERVE: both. DENY: CREATE_GRANT with no,
+/// a 31- or a 33-byte digest, or with a `grant_id`; REVOKE_GRANT with no, a zero or a 15-byte grant, or with a digest;
+/// either with a name, a document, a zero bucket or the other's code; and a grant field on every other bucket op. The
+/// minted grant in `BucketDone` is a 16-byte ID when present.
+#[test]
+fn bucket_grant_targets_both_halves() {
+    let target = |op: u32, code: u16, digest: Vec<u8>, grant: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name: Vec::new(),
+            bucket: vec![0x66; 16],
+            document: Vec::new(),
+            release_digest: digest,
+            grant_id: grant,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let (create, revoke) = (BUCKET_OPERATION_CREATE_GRANT, BUCKET_OPERATION_REVOKE_GRANT);
+    assert_eq!((create, revoke), (56, 57));
+    let digest = || vec![0xD1; 32];
+    let grant = || vec![0xD8; 16];
+    // PRESERVE: each with exactly its own argument
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE_GRANT, create, digest(), vec![])),
+        Ok(TargetKind::Bucket)
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], grant())),
+        Ok(TargetKind::Bucket)
+    );
+    // DENY: CREATE_GRANT's digest is required and exactly 32 bytes; a grant ID is refused
+    for d in [vec![], vec![0xD1; 31], vec![0xD1; 33]] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_CREATE_GRANT, create, d.clone(), vec![])),
+            Err("Length"),
+            "{} bytes",
+            d.len()
+        );
+    }
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE_GRANT, create, digest(), grant())),
+        Err("Unexpected")
+    );
+    // DENY: REVOKE_GRANT's grant is required, a 16-byte non-zero ID; a digest is refused
+    for g in [vec![], vec![0; 16], vec![0xD8; 15]] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], g.clone())),
+            Err("BadId"),
+            "{g:?}"
+        );
+    }
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_REVOKE_GRANT, revoke, digest(), grant())),
+        Err("Unexpected")
+    );
+    // DENY: a name, a document, a zero bucket, the other op's code
+    let mut named = target(BUCKET_OP_CREATE_GRANT, create, digest(), vec![]);
+    if let Some(target_identity::Kind::Bucket(b)) = dmut(&mut named)
+        .target
+        .as_mut()
+        .and_then(|t| t.kind.as_mut())
+    {
+        b.name = b"abc".to_vec();
+    }
+    assert_eq!(dispatched(&named), Err("Unexpected"));
+    let mut doc = target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], grant());
+    if let Some(target_identity::Kind::Bucket(b)) =
+        dmut(&mut doc).target.as_mut().and_then(|t| t.kind.as_mut())
+    {
+        b.document = vec![2];
+    }
+    assert_eq!(dispatched(&doc), Err("Unexpected"));
+    let mut zero = target(BUCKET_OP_REVOKE_GRANT, revoke, vec![], grant());
+    if let Some(target_identity::Kind::Bucket(b)) = dmut(&mut zero)
+        .target
+        .as_mut()
+        .and_then(|t| t.kind.as_mut())
+    {
+        b.bucket = vec![0; 16];
+    }
+    assert_eq!(dispatched(&zero), Err("BadId"));
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE_GRANT, revoke, digest(), vec![])),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_REVOKE_GRANT, create, vec![], grant())),
+        Err("Inconsistent")
+    );
+    // DENY: a grant field on another bucket op (DeleteBucket, DeleteBucketPolicy)
+    for (op, code) in [
+        (BUCKET_OP_DELETE, BUCKET_OPERATION_DELETE),
+        (BUCKET_OP_DELETE_POLICY, BUCKET_OPERATION_DELETE_POLICY),
+    ] {
+        assert_eq!(
+            dispatched(&target(op, code, digest(), vec![])),
+            Err("Unexpected"),
+            "a digest on op {op}"
+        );
+        assert_eq!(
+            dispatched(&target(op, code, vec![], grant())),
+            Err("Unexpected"),
+            "a grant on op {op}"
+        );
+    }
+    // the answer: BucketDone's minted grant, a 16-byte non-zero ID when present
+    let done = |g: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                bucket: vec![0x66; 16],
+                commit_id: vec![0x77; 16],
+                grant_id: g,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(validate_completed(&done(grant()), TargetKind::Bucket, &[]).is_ok());
+    assert!(validate_completed(&done(vec![]), TargetKind::Bucket, &[]).is_ok());
+    for g in [vec![0; 16], vec![0xD8; 15], vec![0xD8; 17]] {
+        assert_eq!(
+            validate_completed(&done(g.clone()), TargetKind::Bucket, &[]).map_err(ExecError::name),
+            Err("BadId"),
+            "{g:?}"
+        );
+    }
+}
+
 /// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
 /// 63-byte name and a DELETE naming a bucket dispatch as `TargetKind::Bucket`, and `Bucket` answers it. DENY: op 0 and
 /// 3, a 2- or 64-byte name, a CREATE that also names a bucket, a DELETE with a zero bucket or a name, any `Accepted`, a
@@ -1613,6 +1746,8 @@ fn bucket_target_both_halves() {
             name: name.to_vec(),
             bucket: id,
             document: Vec::new(),
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
         }));
         // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
         dmut(&mut e).op = if op == BUCKET_OP_DELETE {
@@ -1632,8 +1767,9 @@ fn bucket_target_both_halves() {
         dispatched(&bucket(BUCKET_OP_DELETE, b"", vec![0x66; 16])),
         Ok(TargetKind::Bucket)
     );
-    // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1)
-    for op in [0, 6] {
+    // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1; 6 and 7 the destination-grant
+    // writes since WP-D2-05 task 2 PR-2)
+    for op in [0, 8] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),
@@ -1674,6 +1810,7 @@ fn bucket_target_both_halves() {
             kind: Some(outcome::Kind::Bucket(BucketDone {
                 bucket: id,
                 commit_id: commit,
+                grant_id: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -1820,6 +1957,7 @@ fn principal_target_both_halves() {
             kind: Some(outcome::Kind::Bucket(BucketDone {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
+                grant_id: Vec::new(),
             })),
         }),
         audit: audit_none(),

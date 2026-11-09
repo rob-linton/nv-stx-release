@@ -1,0 +1,14 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nv-stx-provider@.socket (SEAM-19 §3.5 and §3.9 provider sketch).
+# The nvpv/1 channel of one provider instance to its host (SEAM-16 OD-EXT-27 (a); SEAM-12 0x0062). It activates
+# nv-stx-provider@<instance>.service. SocketUser= and SocketGroup= come from the helper-rendered drop-in
+# nv-stx-provider@<instance>.socket.d/50-nv-stx.conf, because the instance name is not the account name (§3.2 account
+# rule). No [Install] section: the unit is started only by the helper's UnitControl, never at boot or on installation.
+[Unit]
+Description=nv-stx provider %i nvpv/1 socket
+
+[Socket]
+ListenStream=/run/nv-stx/providers/%i/nvpv.sock
+FileDescriptorName=nvpv
+SocketMode=0660
+# a socket unit's traffic is its own, never its service's (§3.23)
+IPAccounting=yes

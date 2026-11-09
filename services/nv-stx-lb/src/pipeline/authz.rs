@@ -89,6 +89,10 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::PutBucketPolicy => Some("s3:PutBucketPolicy"),
         S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
         S3OperationId::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
+        // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): nv-stx actions on the bucket target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
+        S3OperationId::CreateDestinationGrant => Some("nvstx:CreateDestinationGrant"),
+        S3OperationId::RevokeDestinationGrant => Some("nvstx:RevokeDestinationGrant"),
         // S4.6 writer locks (SEAM-14 names, s46-locks-nvstx7-ok): on the object target, which the bucket owner holds
         // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`), reconcile included (slice 3)
         S3OperationId::WriterLockAcquire => Some("nvstx:WriterLockAcquire"),
@@ -128,6 +132,8 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::PutBucketPolicy
             | S3OperationId::GetBucketPolicy
             | S3OperationId::DeleteBucketPolicy
+            | S3OperationId::CreateDestinationGrant
+            | S3OperationId::RevokeDestinationGrant
     )
 }
 

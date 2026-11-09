@@ -27,7 +27,9 @@
 //! - key 2 is an `https://` URL of at most [`MAX_CONSOLE_URL`] bytes, key 3 at most [`MAX_CONSOLE_IDENTITY`] bytes;
 //!   keys 11 and 12 hold §3.5.3 codes in strictly ascending order;
 //! - key 20 `transfer-pending` has no CDDL until the transfer slice (§3.7.2): the decoder refuses it and nothing writes
-//!   it.
+//!   it;
+//! - key 19 (WP-D1-01 T5 receipts) is `[revision uint >= 1, digest bstr .size 32]` ([`DesiredSeen`]), the last accepted
+//!   desired-state receipt (§3.15.3); the seam CDDL's `? 19: uint` is owed this shape.
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
     clippy::indexing_slicing,
@@ -217,6 +219,17 @@ pub struct Established {
     pub established_at: u64,
 }
 
+/// Key 19 (WP-D1-01 T5 receipts, code first): `[revision uint >= 1, digest bstr .size 32]`, the revision and the
+/// SHA-256 of the `DeviceDesiredState` CBOR of the last desired-state receipt the card accepted (§3.15.3 "journals the
+/// revision number and digest in the binding record (key 19)"). The seam CDDL's `? 19: uint` is owed this shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesiredSeen {
+    /// The receipt's `revision` (≥ 1).
+    pub revision: u64,
+    /// The receipt's digest of the `DeviceDesiredState` CBOR.
+    pub digest: [u8; 32],
+}
+
 /// A `0x8021` record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsoleBinding {
@@ -238,8 +251,8 @@ pub struct ConsoleBinding {
     pub state: BindingState,
     /// Key 15.
     pub channel_enabled: bool,
-    /// Key 19.
-    pub last_desired_revision: Option<u64>,
+    /// Key 19: the last accepted desired-state receipt's revision and digest (§3.15.3).
+    pub last_desired_revision: Option<DesiredSeen>,
     /// Key 21.
     pub revoked_credential_floor: Option<u64>,
     /// Keys 22 and 23.
@@ -893,7 +906,28 @@ fn check_binding(b: &ConsoleBinding) -> Res<()> {
         }
         (None, _) => {}
     }
+    if b.last_desired_revision.is_some_and(|d| d.revision == 0) {
+        return Err(CodecError::Rule("key 19 revision is 0"));
+    }
     Ok(())
+}
+
+/// Key 19: `[revision uint >= 1, digest bstr .size 32]` ([`DesiredSeen`]); the revision rule is [`check_binding`]'s.
+fn decode_desired_seen(v: &DValue) -> Res<DesiredSeen> {
+    let DValue::Array(items) = v else {
+        return Err(CodecError::Rule(
+            "key 19 is not [revision, digest of 32 bytes]",
+        ));
+    };
+    let [revision, digest] = items.as_slice() else {
+        return Err(CodecError::Rule(
+            "key 19 is not [revision, digest of 32 bytes]",
+        ));
+    };
+    Ok(DesiredSeen {
+        revision: uint(revision, "key 19 revision is not a uint")?,
+        digest: fixed::<32>(digest, "key 19 digest is not 32 bytes")?,
+    })
 }
 
 fn group_array(g: &[ActionGroup]) -> DValue {
@@ -953,7 +987,10 @@ pub fn encode_binding(b: &ConsoleBinding) -> Res<Vec<u8>> {
         ]);
     }
     if let Some(r) = b.last_desired_revision {
-        m.push((u(B_DESIRED_REV), u(r)));
+        m.push((
+            u(B_DESIRED_REV),
+            DValue::Array(vec![u(r.revision), DValue::Bytes(r.digest.to_vec())]),
+        ));
     }
     if let Some(r) = b.revoked_credential_floor {
         m.push((u(B_REVOKED_FLOOR), u(r)));
@@ -1063,7 +1100,7 @@ pub fn decode_binding(bytes: &[u8], payload_version: u16) -> Res<ConsoleBinding>
         state,
         channel_enabled,
         last_desired_revision: field(e, B_DESIRED_REV)
-            .map(|v| uint(v, "key 19 is not a uint"))
+            .map(decode_desired_seen)
             .transpose()?,
         revoked_credential_floor: field(e, B_REVOKED_FLOOR)
             .map(|v| uint(v, "key 21 is not a uint"))

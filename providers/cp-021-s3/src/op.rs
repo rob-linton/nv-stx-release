@@ -62,6 +62,13 @@ pub enum Op {
     /// S3 credential. An nv-stx extension of the S3 surface (`S3OperationId::CreateTenantPrincipal`, 55); its
     /// SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
     CreateTenantPrincipal,
+    /// (WP-D2-05 task 2 PR-2, pilot) `POST /{b}?x-nv-stx-destination-grants=<release digest>`: the bucket's owner grants
+    /// one extension release the right to write derived output into the bucket (`S3OperationId::CreateDestinationGrant`,
+    /// 56); its SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
+    CreateDestinationGrant,
+    /// (WP-D2-05 task 2 PR-2, pilot) `DELETE /{b}?x-nv-stx-destination-grant=<grant ID>`: its revoke
+    /// (`S3OperationId::RevokeDestinationGrant`, 57).
+    RevokeDestinationGrant,
     /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-acquire`: acquire the key's writer lock (SEAM-06
     /// §3.7; `S3OperationId::WriterLockAcquire`, 58). An nv-stx extension of the S3 surface; its SEAM-07 §3.8 row and
     /// the SEAM-06 §3.13 note (the management route form) are owed in the docs PR.
@@ -228,6 +235,14 @@ pub fn classify<'a>(
                         .all(|(n, _)| LIST_V2_PARAMS.contains(n)) =>
             {
                 Op::ListObjectsV2
+            }
+            // WP-D2-05 task 2 PR-2: exactly the one nv-stx parameter (names are case-sensitive); its value is checked by
+            // `bucket::create_destination_grant_args` / `revoke_destination_grant_args` (400, never 501)
+            b"POST" if matches!(ps.as_slice(), [(n, _)] if *n == b"x-nv-stx-destination-grants") => {
+                Op::CreateDestinationGrant
+            }
+            b"DELETE" if matches!(ps.as_slice(), [(n, _)] if *n == b"x-nv-stx-destination-grant") => {
+                Op::RevokeDestinationGrant
             }
             // `?delete` and nothing else, no value (botocore sends `delete`; `delete=` is the same empty value)
             b"POST" if matches!(ps.as_slice(), [(n, v)] if *n == b"delete" && v.is_none_or(<[u8]>::is_empty)) => {
@@ -611,6 +626,64 @@ mod tests {
             ("POST", "/", None, false),                          // a bare service POST
         ] {
             assert_eq!(op(m, p, q, copy), None, "{m} {p} {q:?}");
+        }
+    }
+
+    /// WP-D2-05 task 2 PR-2: a bucket POST with exactly `x-nv-stx-destination-grants` is CreateDestinationGrant and a
+    /// bucket DELETE with exactly `x-nv-stx-destination-grant` is RevokeDestinationGrant, whatever the value (the args
+    /// check refuses a bad one with 400); another method, the service or an object path, an extra parameter or another
+    /// spelling is not.
+    #[test]
+    fn destination_grant_writes_classify_only_as_their_bucket_parameter() {
+        for (m, q, want) in [
+            (
+                "POST",
+                "x-nv-stx-destination-grants=00ff",
+                Op::CreateDestinationGrant,
+            ),
+            (
+                "POST",
+                "x-nv-stx-destination-grants",
+                Op::CreateDestinationGrant,
+            ),
+            (
+                "DELETE",
+                "x-nv-stx-destination-grant=gt_x",
+                Op::RevokeDestinationGrant,
+            ),
+            (
+                "DELETE",
+                "x-nv-stx-destination-grant=",
+                Op::RevokeDestinationGrant,
+            ),
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), b"/b", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: want,
+                    bucket: Some(&b"b"[..]),
+                    key: None
+                },
+                "{m} {q}"
+            );
+        }
+        for (m, p, q) in [
+            ("GET", "/b", "x-nv-stx-destination-grants=00"), // another method
+            ("PUT", "/b", "x-nv-stx-destination-grants=00"),
+            ("DELETE", "/b", "x-nv-stx-destination-grants=00"), // the create's name on a DELETE
+            ("POST", "/b", "x-nv-stx-destination-grant=gt_x"),  // the revoke's name on a POST
+            ("POST", "/", "x-nv-stx-destination-grants=00"),    // the service path
+            ("POST", "/b/k", "x-nv-stx-destination-grants=00"), // an object path
+            ("DELETE", "/b/k", "x-nv-stx-destination-grant=gt_x"),
+            ("POST", "/b", "x-nv-stx-destination-grants=00&acl"), // an extra parameter
+            (
+                "DELETE",
+                "/b",
+                "x-nv-stx-destination-grant=a&x-nv-stx-destination-grant=b",
+            ),
+            ("POST", "/b", "X-NV-STX-DESTINATION-GRANTS=00"), // names are case-sensitive
+        ] {
+            assert_eq!(op(m, p, Some(q), false), None, "{m} {p} {q}");
         }
     }
 

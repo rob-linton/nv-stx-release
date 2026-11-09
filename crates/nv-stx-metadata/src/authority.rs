@@ -274,6 +274,13 @@ pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
 /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
 /// write, which the versioning provider admits.
 pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `CreateDestinationGrant` (56; `POST
+/// /{bucket}?x-nv-stx-destination-grants`): the operation a `BucketAdmin` scope carries for a DestinationGrant `0x44`
+/// create. Equal to the kernel's `op::CREATE_DESTINATION_GRANT`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
+/// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
+pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -366,14 +373,16 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, the two policy writes and the versioning write); any other operation's context
-        // never opens one
+        // context (create, delete, the two policy writes, the versioning write and the two destination-grant writes);
+        // any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
             OP_PUT_BUCKET_POLICY,
             OP_DELETE_BUCKET_POLICY,
             OP_PUT_BUCKET_VERSIONING,
+            OP_CREATE_DESTINATION_GRANT,
+            OP_REVOKE_DESTINATION_GRANT,
         ]
         .contains(&op)
         {
@@ -1481,6 +1490,68 @@ impl object_tags::ObjectTags {
             .iter()
             .map(|t| (t.key.clone(), t.value.clone()))
             .collect()
+    }
+}
+
+/// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).
+pub const FAMILY_DESTINATION_GRANT: u8 = 0x44;
+
+/// DestinationGrant `0x44` key (§3.4.4): `(grant_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DestinationGrantKey {
+    pub grant: nv_stx_types::id::DestinationGrantId,
+}
+
+impl ReadSetKey for DestinationGrantKey {
+    const FAMILY: u8 = FAMILY_DESTINATION_GRANT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.grant.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(DestinationGrantKey);
+
+impl Record for crate::records::destination_grant::DestinationGrant {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DESTINATION_GRANT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION;
+    type Key = DestinationGrantKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<DestinationGrantKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the grant it is stored under, so a revoke by grant ID finds the row a
+        // publish reads (fail closed: a row whose body names another grant is refused, never covered)
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::destination_grant::DestinationGrant {
+    fn own_key(&self) -> Result<DestinationGrantKey, MdError> {
+        let id: [u8; 16] = self
+            .grant_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("grant_id is not 16 bytes"))?;
+        Ok(DestinationGrantKey {
+            grant: nv_stx_types::id::DestinationGrantId::from_bytes(id).map_err(|_| {
+                MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
+            })?,
+        })
     }
 }
 

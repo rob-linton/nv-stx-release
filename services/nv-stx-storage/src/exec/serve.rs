@@ -22,9 +22,10 @@ use nv_stx_auth::s3cred::SECRET_LEN;
 use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
-    CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
-    PutBucketVersioningRequest, create_bucket, delete_bucket, put_bucket_policy,
-    put_bucket_versioning,
+    CreateBucketRequest, CreateDestinationGrantRequest, DeleteBucketRequest, OWNER_ONLY_POLICY,
+    PutBucketPolicyRequest, PutBucketVersioningRequest, RevokeDestinationGrantRequest,
+    create_bucket, create_destination_grant, delete_bucket, put_bucket_policy,
+    put_bucket_versioning, revoke_destination_grant,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
@@ -410,8 +411,9 @@ pub(crate) struct ExecHost {
     put_meters: PutMeters,
     /// WP-D0-13 task 6 (basic CP-017): the PUT and DELETE arms hand superseded versions to it after their commits.
     reclaim: Arc<Reclaimer>,
-    /// D9 S1.13 bed evidence: the W6 failpoints `NVSTX_BED_FAILPOINTS` armed (none when unset).
-    failpoints: Failpoints,
+    /// D9 S1.13 bed evidence: the W6 failpoints `NVSTX_BED_FAILPOINTS` armed (none when unset); E3's W7 one, in a
+    /// `dev-failpoints` build, through the PUT arm's bench state.
+    failpoints: Arc<Failpoints>,
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer the PUT arm queues committed partitions on.
     sealer: Arc<AuditSealer>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
@@ -442,9 +444,6 @@ pub(crate) struct ExecHost {
     /// ([`ExecHost::with_bench`]); `None` in every other start.
     #[cfg(feature = "bed-config-source")]
     bench: Option<Arc<super::bench_ack::BenchAck>>,
-    /// Residual (a): the same `BenchAck` for the skew guard on the MVCC lease keeper's thread ([`spawn_gc`]), which
-    /// starts before [`ExecHost::with_bench`] attaches it.
-    bench_watch: Arc<OnceLock<Arc<super::bench_ack::BenchAck>>>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -514,8 +513,7 @@ impl ExecHost {
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         spawn_lease_keeper(meta.clone(), rt.clone());
-        let bench_watch = Arc::new(OnceLock::new());
-        spawn_gc(meta.clone(), rt.clone(), Arc::clone(&bench_watch));
+        spawn_gc(meta.clone(), rt.clone());
         let warm = super::warm::WarmWorker::from_env(&rt, super::warm::SPIN_TAIL);
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
@@ -535,7 +533,7 @@ impl ExecHost {
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(Reclaimer::from_env()),
-            failpoints: Failpoints::from_env(),
+            failpoints: Arc::new(Failpoints::from_env()),
             sealer,
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
@@ -547,7 +545,6 @@ impl ExecHost {
             index: None,
             #[cfg(feature = "bed-config-source")]
             bench: None,
-            bench_watch,
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cluster: None,
             writer_lock_acquire: false,
@@ -603,9 +600,6 @@ impl ExecHost {
     /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
-        if let Some(b) = bench.as_ref() {
-            let _ = self.bench_watch.set(Arc::clone(b));
-        }
         self.bench = bench;
         self
     }
@@ -766,6 +760,7 @@ impl ExecHost {
                 refused = n.refused,
                 withdrawn = n.withdrawn,
                 replay_quarantined = n.quarantined,
+                v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
         }
@@ -863,36 +858,23 @@ impl DataSink for ExecHost {
                 |quarantine| {
                     std::thread::scope(|s| {
                         s.spawn(|| {
-                    // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
-                    // see locks of transactions begun before this start (a crashed process's); the replay settles
-                    // them first (#94 lockwait run), the sweep thread below reports what is left
-                    let upto = self
-                        .rt
-                        .block_on(self.meta.authority().bed_timestamp())
-                        .map_err(|e| {
-                            tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
+                            // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
+                            // see locks of transactions begun before this start (a crashed process's); the replay settles
+                            // them first (#94 lockwait run), the sweep thread below reports what is left
+                            // residual (a): the commit clock is seeded past every existing head (the TSO + the margin)
+                            // before any write is served (`replay_write_gate`); S6.22 slice A retired the skew guard, so
+                            // a start with no TSO is a failed attempt, retried: never served unseeded (slice A review MED-1)
+                            let upto = Some(super::bench_ack::seed_commit_clock(
+                                self.rt.block_on(self.meta.authority().bed_timestamp()),
+                            )?);
+                            let scopes =
+                                self.bench_replay(pool.store(), &allocations, upto, quarantine)?;
+                            Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
                         })
-                        .ok();
-                    // residual (a): the commit clock is seeded past every existing head (the TSO + the margin), and
-                    // the skew guard runs once, before any write is served (`replay_write_gate`); no TSO turns
-                    // one-sync off until the lease keeper's next pass reads one
-                    if let Some(ts) = upto {
-                        super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_seed_ns(ts));
-                    }
-                    if let Some(b) = self.bench.as_ref().filter(|b| b.one_sync()) {
-                        match upto {
-                            Some(ts) => b.observe_skew(
-                                crate::acceptor::bed_system_clock().0,
-                                nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(ts),
-                            ),
-                            None => b.tso_unavailable(),
-                        }
-                    }
-                    let scopes = self.bench_replay(pool.store(), &allocations, upto, quarantine)?;
-                    Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
-                })
-                .join()
-                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build().into()))
+                        .join()
+                        .unwrap_or_else(|_| {
+                            Err(NvStxError::builder(err::ERR_INTERNAL).build().into())
+                        })
                     })
                 },
                 super::bench_ack::start_replay_pause,
@@ -977,56 +959,15 @@ fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
     }
 }
 
-/// Residual (a) (option (A) promotion, XO ruling): one skew-guard pass. With one-sync on, a fresh TSO's physical time
-/// is compared with this process's wall clock (`BenchAck::observe_skew`); a failed TSO read turns one-sync off until
-/// the next pass (fail closed). Nothing to do with one-sync off or no bench start.
-fn skew_check(
-    meta: &SharedAuthority,
-    rt: &Handle,
-    watch: &OnceLock<Arc<super::bench_ack::BenchAck>>,
-) {
-    let Some(ack) = watch.get().filter(|a| a.one_sync()) else {
-        return;
-    };
-    match rt.block_on(meta.authority().bed_timestamp()) {
-        Ok(ts) => ack.observe_skew(
-            crate::acceptor::bed_system_clock().0,
-            nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(ts),
-        ),
-        Err(e) => {
-            tracing::warn!(code = %e.code(), "OPTION (A): the skew guard read no TSO");
-            ack.tso_unavailable();
-        }
-    }
-}
-
 /// SEAM-03 §3.14 (WP-D3-02 task 3): two threads for the life of the process. One renews this broker instance's MVCC
 /// lease every `broker_renew_every`; a renewal that fails leaves the lease to lapse at its own bound, after which
 /// the authority refuses new transactions (fail closed). The other ticks the GC coordinator every
 /// `coordinator_renew_every`; at most one instance of the deployment holds the coordinator epoch, and it advances the
 /// safe point once per `cycle`.
-///
-/// Residual (a): the lease keeper's thread also runs the one-sync skew guard after each renewal ([`skew_check`]: one
-/// fresh TSO). A bed with no MVCC lease gets a light thread of its own for the guard, at the same cadence.
-fn spawn_gc(
-    meta: SharedAuthority,
-    rt: Handle,
-    watch: Arc<OnceLock<Arc<super::bench_ack::BenchAck>>>,
-) {
+fn spawn_gc(meta: SharedAuthority, rt: Handle) {
     use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator, Tick};
     let cfg = GcConfig::default();
     let Some(lease) = meta.authority().gc_lease().cloned() else {
-        let spawned = std::thread::Builder::new()
-            .name("nvstx-skew-watch".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(cfg.broker_renew_every);
-                    skew_check(&meta, &rt, &watch);
-                }
-            });
-        if spawned.is_err() {
-            tracing::error!("exec: the one-sync skew guard thread did not start");
-        }
         return;
     };
     let keeper_meta = meta.clone();
@@ -1039,7 +980,6 @@ fn spawn_gc(
                 if let Some(Err(e)) = keeper_rt.block_on(keeper_meta.authority().renew_gc_lease()) {
                     tracing::warn!(code = %e.code(), "storage: MVCC broker lease renewal failed");
                 }
-                skew_check(&keeper_meta, &keeper_rt, &watch);
             }
         });
     if keeper.is_err() {
@@ -1169,7 +1109,7 @@ fn segment_hex(id: &[u8; 16]) -> String {
 ///
 /// [`POISON_ATTEMPTS`]: super::bench_ack::POISON_ATTEMPTS
 #[cfg(feature = "bed-config-source")]
-fn scan_replay(
+pub(super) fn scan_replay(
     store: &nv_stx_cp_014_xfs_store::store::XfsStore,
     read: &StoreScope,
     scope: &NamespaceScope,
@@ -2142,7 +2082,7 @@ impl SessionExec {
         let publisher = MdPublisher(
             self.host.meta.authority(),
             Some((&*self.host.reclaim, cap)),
-            Some(&self.host.failpoints),
+            Some(&*self.host.failpoints),
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
             self.host.index.as_deref(),
@@ -2180,6 +2120,8 @@ impl SessionExec {
                     }),
                     live: Some(Arc::clone(&self.host.reclaim)),
                     rt: self.host.rt.clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::clone(&self.host.failpoints),
                 }),
             early_windows,
         };
@@ -2264,6 +2206,13 @@ impl SessionExec {
                             &t.document,
                             super::versioning::installed(),
                         ),
+                    // WP-D2-05 task 2 PR-2: the grant writes act on the verified token's bucket (the context's)
+                    nv_stx_kernel::authority::op::CREATE_DESTINATION_GRANT => {
+                        self.create_destination_grant(&md_scope, *bucket, t)
+                    }
+                    nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
+                        self.revoke_destination_grant(&md_scope, *bucket, t)
+                    }
                     _ => self.delete_bucket(&md_scope, *bucket),
                 };
             }
@@ -2302,6 +2251,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2704,6 +2654,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2751,6 +2702,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2762,6 +2714,103 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// WP-D2-05 task 2 PR-2: the unary CreateDestinationGrant of the admitted bucket (SEAM-14 §3.16). Storage mints the
+    /// grant ID and the `CommitId`; CP-019's one guarded transaction writes the `Active` DestinationGrant `0x44` of the
+    /// verified token's bucket, granted by the context's principal, created at the bed clock with no expiry. The minted
+    /// grant goes back to the lb in `BucketDone.grant_id`.
+    fn create_destination_grant(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        t: &px::BucketTarget,
+    ) -> proto::ResponseEnvelope {
+        // `validate_target` admitted exactly 32 bytes; anything else here is a structure fault
+        let Some(release_digest) = super::destination_grant::release_digest(t) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-32: a call site of the `STORAGE_PILOT_ISSUED` kind DestinationGrantId (0x00D8), for
+        // CreateDestinationGrant only (WP-D2-05 task 2 PR-2 pilot); the grant ID is never taken from the request
+        let (Ok(grant), Ok(commit_id)) = (
+            ids::mint::<Storage, nv_stx_types::id::DestinationGrantKind>(&mut OsEntropy::new()),
+            ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
+        ) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        // the bed's system clock (this module exists only in a bed build), at least 1 (the body's rule)
+        let created_ms = crate::acceptor::bed_system_clock().0.max(1);
+        let req = CreateDestinationGrantRequest {
+            scope: md_scope,
+            bucket,
+            grant,
+            release_digest,
+            created_ms,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(create_destination_grant(self.host.meta.authority(), &req))
+        {
+            Ok(_) => {
+                tracing::info!(grant = %grant.to_text(), "exec: destination grant created");
+                ok_with(proto::response_envelope::Body::Completed(
+                    super::destination_grant::completed(bucket, commit_id, Some(grant)),
+                ))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: destination grant create refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// WP-D2-05 task 2 PR-2: the unary RevokeDestinationGrant of the admitted bucket. CP-019 revokes the grant only if
+    /// it is the token's bucket's (another bucket's is concealed as absent); a grant already revoked answers the same
+    /// `Completed` with nothing written.
+    fn revoke_destination_grant(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        t: &px::BucketTarget,
+    ) -> proto::ResponseEnvelope {
+        // `validate_target` admitted a 16-byte non-zero grant; anything else here is a structure fault
+        let Some(grant) = super::destination_grant::grant_of(t) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = RevokeDestinationGrantRequest {
+            scope: md_scope,
+            bucket,
+            grant,
+            now_ms: crate::acceptor::bed_system_clock().0,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(revoke_destination_grant(self.host.meta.authority(), &req))
+        {
+            Ok(written) => {
+                tracing::info!(
+                    grant = %grant.to_text(),
+                    already_revoked = written.is_none(),
+                    "exec: destination grant revoked"
+                );
+                ok_with(proto::response_envelope::Body::Completed(
+                    super::destination_grant::completed(bucket, commit_id, None),
+                ))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: destination grant revoke refused");
                 failure(status, &e)
             }
         }
@@ -2816,6 +2865,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3123,8 +3173,19 @@ impl SessionExec {
             })
             .collect();
         // E3: the process's monotonic commit clock, as a PUT's (a Complete's head is what a later answered PUT of the
-        // key is ordered against)
-        let committed_at_ns = super::route_put::committed_at_ns();
+        // key is ordered against); S6.22 slice A: with option (A) configured, a TSO taken now (no TSO, no Complete)
+        #[cfg(feature = "bed-config-source")]
+        let ordered = self.host.bench.as_ref().is_some_and(|b| b.object_meta());
+        #[cfg(not(feature = "bed-config-source"))]
+        let ordered = false;
+        let Some(committed_at_ns) =
+            super::route_put::commit_time(&self.host.reads, &self.host.rt, a.ctx.scope(), ordered)
+        else {
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        };
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
         // (S4.2 (d): an enabled content-type index consumes the same event)
         let minted = self

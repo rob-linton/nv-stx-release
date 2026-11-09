@@ -1145,6 +1145,9 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         // ... and its desired state at its revision (§3.15.2; #1287 review M1): a revision that
                         // restarted at 0 would let an If-Match taken before the re-registration match again
                         desired: previous.and_then(|p| p.desired.clone()),
+                        // a new binding has accepted no receipt: the revision's receipt is due again (§3.15.3)
+                        desired_receipt: None,
+                        desired_state_revision_seen: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,

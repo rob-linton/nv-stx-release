@@ -415,6 +415,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketTarget", "name", 2),
     ("exec", "BucketTarget", "bucket", 3),
     ("exec", "BucketTarget", "document", 4),
+    // WP-D2-05 task 2 PR-2 (pilot): the destination-grant writes
+    ("exec", "BucketTarget", "release_digest", 5),
+    ("exec", "BucketTarget", "grant_id", 6),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),
@@ -496,6 +499,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "Outcome", "bucket", 5),
     ("exec", "BucketDone", "bucket", 1),
     ("exec", "BucketDone", "commit_id", 2),
+    ("exec", "BucketDone", "grant_id", 3),
     ("exec", "Outcome", "principal", 6),
     ("exec", "PrincipalDone", "principal_id", 1),
     ("exec", "PrincipalDone", "access_key_id", 2),

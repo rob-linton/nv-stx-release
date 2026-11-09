@@ -691,6 +691,13 @@ impl<T> ExecPool<T> {
         true
     }
 
+    /// q81: whether any place's session is lost and not yet replaced (the lb is re-establishing it).
+    pub(crate) fn any_lost(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.lost.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// How many sessions the pool holds.
     pub(crate) fn len(&self) -> usize {
         self.members.len()
