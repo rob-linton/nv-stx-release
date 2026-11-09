@@ -159,12 +159,11 @@ pub(crate) fn object_meta_gate(
 /// Option (A)'s single-node rule (XO, 9 November 2026). The read barrier that hides an answered PUT's background
 /// publication ([`BenchAck::wait_bucket`], [`BenchAck::meta_barrier`]) lives in this process only: a GET or LIST that
 /// another storage node serves does not wait for it, so with more than one storage node a client could miss an
-/// acknowledged PUT until its publication commits. So `object_meta_one_sync` is refused (exit 78) whenever the bed
-/// source names more than one storage node: `holders` is the count of its `holders[]` rows, the storage nodes whose
-/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`). S6.19 (XO GO 9 November 2026; MASTER_PLAN
-/// §9.12.4 item 2, transparent: no knob, no refused start): with the switch on and more than one storage node, the
-/// start goes on and every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]) until multi-node
-/// one-sync (S6.23); `true` means that fallback applies.
+/// acknowledged PUT until its publication commits. So with the switch on (by default or explicitly) and more than
+/// one storage node, the start goes on and every PUT of the process takes two-sync ([`BenchAck::two_sync_process`])
+/// until multi-node one-sync (S6.23): S6.19 (XO GO 9 November 2026; MASTER_PLAN §9.12.4 item 2, transparent: no knob,
+/// never a refused start, never exit 78). `holders` is the count of the bed source's `holders[]` rows, the storage nodes
+/// whose records a read may be sent to (CP-019 `BedConfigSource::holder_count`); `true` means that fallback applies.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
