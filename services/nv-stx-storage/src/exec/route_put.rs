@@ -512,7 +512,7 @@ where
         entropy,
         Instant::now(),
     )?;
-    // SEAM-21 slice 2 W1 (R3): the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
+    // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
     // FAILED with nothing written
     let w1 = quota_w1(
         &mut put,
@@ -555,8 +555,8 @@ where
         Ok(()) => serve_put(&mut put, &drive, io),
         Err(r) => Err(r.into()),
     };
-    // SEAM-21 R5: a PUT that ended without committing returns its reservation, except one whose publication's outcome
-    // is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
+    // SEAM-21 INV-ADM-09: (R5) a PUT that ended without committing returns its reservation, except one whose
+    // publication's outcome is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
     if let Err(f) = &out
         && put.outcome() != Outcome::Publishing
         && f.status != RpcStatus::OutcomeUnknown

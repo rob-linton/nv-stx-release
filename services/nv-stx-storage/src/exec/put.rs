@@ -1517,7 +1517,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             etag: prepared.etag.clone(),
             committed_at_ns,
             placement_generation: self.placement,
-            // SEAM-21 slice 2 E8: the W1 decision (R4)
+            // SEAM-21 INV-ADM-02: (E8, R4) the W1 decision
             quota: self.quota,
             chunks: &chunks,
             audit_event_id,
@@ -1763,9 +1763,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let meta_ok = self.deferred.is_some() || !self.object_meta;
         #[cfg(not(feature = "bed-config-source"))]
         let meta_ok = true;
-        // SEAM-21 R6: a PUT holding a durable reservation (or admitted with a commit-time recheck) publishes in the
-        // request, so a refusal at E8 is answered and its reservation released; only an in-process admission or an
-        // unlimited bucket may be answered early
+        // SEAM-21 INV-ADM-03: (R6) a PUT holding a durable reservation (or admitted with a commit-time recheck)
+        // publishes in the request, so a refusal at E8 is answered and its reservation released; only an in-process
+        // admission or an unlimited bucket may be answered early
         let quota_ok = !matches!(
             self.quota,
             Some(QuotaCommit {

@@ -586,7 +586,8 @@ fn replay_one(
                 etag: m.etag,
                 committed_at_ns: m.committed_at_ns,
                 placement_generation: m.placement_generation,
-                // SEAM-21 R6: set below, before a publication, from the bucket's limit (`ReplayPort::quota`)
+                // SEAM-21 INV-ADM-09: (R6) set below, before a publication, from the bucket's limit
+                // (`ReplayPort::quota`)
                 quota: None,
                 hold: None,
                 audit_event_id,
@@ -608,8 +609,8 @@ fn replay_one(
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
-                    // SEAM-21 R6: the answered PUT was admitted in process; its replay commits it as AdmittedLocal
-                    // on a limited bucket (never refused), so its bytes count once
+                    // SEAM-21 INV-ADM-09: (R6) the answered PUT was admitted in process; its replay commits it as
+                    // AdmittedLocal on a limited bucket (never refused), so its bytes count once
                     let job = Job {
                         quota: port.quota(&job).map_err(|e| step_failed("quota", e))?,
                         ..job

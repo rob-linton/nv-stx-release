@@ -119,8 +119,8 @@ async fn attempt<T: GuardedTxn + Send>(
         .get_for_update::<ObjectVersion>(version_key)
         .await?
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-    // SEAM-21 slice 2 (owner ruling R7): the removed version's bytes leave a limited bucket's usage in this transaction
-    // (a bucket with no shard was never counted and writes nothing)
+    // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
+    // transaction (a bucket with no shard was never counted and writes nothing)
     *stage = "quota_free";
     super::quota::free_in(txn, req.bucket, version.record.logical_length).await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the

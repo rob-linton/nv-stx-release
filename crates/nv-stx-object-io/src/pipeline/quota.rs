@@ -459,9 +459,9 @@ async fn release_stage<Md: MetadataAuthority>(
             commit_placed(txn, MarkerPut::standalone, body).await?;
             Ok(Released::Released)
         }
-        // SEAM-21 §3.7.4, SEAM-05 G13: the release is the holder's fence, the candidate's Abandoned marker written by
-        // compare-and-swap on absence (CP-019 queues every marker expected absent), so a commit that lands first makes
-        // this a conflict, never a second outcome
+        // SEAM-21 INV-ADM-09: (§3.7.4, SEAM-05 G13) the release is the holder's fence, the candidate's Abandoned
+        // marker written by compare-and-swap on absence (CP-019 queues every marker expected absent), so a commit that
+        // lands first makes this a conflict, never a second outcome
         Ok(Some((false, Some(_)))) => {
             let abandon = MarkerPut::object_of(
                 bucket,
@@ -549,7 +549,7 @@ pub async fn convert_in<T: GuardedTxn + Send>(
 ) -> Result<(), NvStxError> {
     let (key, reservation) = ahead_keys(bucket, q);
     if let Some(r) = reservation {
-        // SEAM-05 G10: the reservation this PUT made is still held
+        // SEAM-21 INV-ADM-06: (SEAM-05 G10) the reservation this PUT made is still held
         txn.guard(Guard::QuotaReservation { key: r }).await?;
     }
     let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;

@@ -1237,7 +1237,7 @@ async fn attempt<T: GuardedTxn + Send>(
                 .map(|(k, _)| k as &dyn nv_stx_metadata::authority::RecordKey),
         );
     }
-    // SEAM-21 slice 2 (owner ruling R4): a limited bucket's shard (and its reservation) lock just before the outbox
+    // SEAM-21 INV-ADM-03: (owner ruling R4) a limited bucket's shard (and its reservation) lock just before the outbox
     // head, which stays last
     let quota_keys = req
         .quota
@@ -1303,7 +1303,7 @@ async fn attempt<T: GuardedTxn + Send>(
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
-    // SEAM-05 G10/E8 (SEAM-21 slice 2, owner ruling R4): the W1 decision converted on the head read above, in this
+    // SEAM-21 INV-ADM-02: (SEAM-05 G10/E8, owner ruling R4) the W1 decision converted on the head read above, in this
     // transaction; the ceiling is the one W1 carried, never re-read (R2)
     if let Some(q) = &req.quota {
         let unversioned = bucket

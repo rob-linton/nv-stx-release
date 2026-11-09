@@ -707,7 +707,7 @@ mod tests {
         let g = mint::<Storage, nv_stx_types::id::DestinationGrantKind>(&mut e).unwrap();
         assert_ne!(g.as_bytes(), &[0u8; 16]);
         assert!(g.to_text().starts_with("gt_"), "{}", g.to_text());
-        // SEAM-21 slice 2: a PUT's W1 quota reservation ID
+        // SEAM-02 INV-DM-32: a PUT's W1 quota reservation ID (SEAM-21 slice 2, pilot)
         let q = mint::<Storage, nv_stx_types::id::ReservationKind>(&mut e).unwrap();
         assert_ne!(q.as_bytes(), &[0u8; 16]);
         assert!(q.to_text().starts_with("qr_"), "{}", q.to_text());
