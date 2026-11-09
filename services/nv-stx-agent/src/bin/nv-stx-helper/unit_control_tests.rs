@@ -10,6 +10,9 @@
 )] // tests; SEAM-01 §3.11
 
 use super::*;
+use nv_stx_config::devmode::NodeMode;
+use nv_stx_config::devmode_record::DevelopmentModeRecord;
+use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START, Frame};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -378,7 +381,7 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
         );
         let mut r = rec(&b);
         assert_eq!(
-            drain_queue(&b.host, &mut r, &mut JournalEpoch),
+            drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
             Ok(Done::Executed)
         );
         assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
@@ -404,7 +407,7 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
     );
     let mut r = rec(&b);
     assert_eq!(
-        drain_queue(&b.host, &mut r, &mut JournalEpoch),
+        drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
         Ok(Done::Executed)
     );
     assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
@@ -600,13 +603,246 @@ fn ct_dep_40_a_stale_epoch_is_refused_and_production_fails_closed() {
         &request("nv-stx-provider@cp-023.socket", "start", &admitted(), 2),
     );
     denied(&b, "is not the persisted epoch 3");
-    // the production source has no host-journal reader yet: it refuses, never guesses
+    // the production source over a root with no host journal refuses, never guesses
     let b = bed();
     put(&b, &start());
+    journal_denied(&b, "the host journal is missing", false);
+}
+
+// The production epoch source over a host journal built with the shared NVJ1 encoder (`nv-stx-journal`) and the
+// shared `0x8050` codec (`nv_stx_config::devmode_record`), so the oracle is the real format.
+
+const NODE_ID: [u8; 16] = [0x42; 16];
+
+fn encode(
+    seq: u64,
+    flags: u16,
+    record_type: u16,
+    payload_version: u16,
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    Frame {
+        flags,
+        seq,
+        record_type,
+        payload_version,
+        payload,
+    }
+    .encode()
+    .unwrap()
+}
+
+/// A segment's `JournalHeader` at `seq`, as the agent writes it.
+fn header(seq: u64) -> Vec<u8> {
+    encode(seq, 0, JOURNAL_HEADER, 1, header_payload(&NODE_ID, seq))
+}
+
+/// A one-frame batch holding a `0x8050` record of `epoch`, under `payload_version`.
+fn mode_record(seq: u64, epoch: u64, payload_version: u16) -> Vec<u8> {
+    let payload = devmode_record::encode(&DevelopmentModeRecord {
+        mode: NodeMode::Development,
+        development_epoch: DevelopmentEpoch::new(epoch).unwrap(),
+        actor_uid: 0,
+        actor_tty: None,
+    })
+    .unwrap();
+    encode(
+        seq,
+        FLAG_BATCH_START | FLAG_BATCH_END,
+        devmode_record::RECORD_TYPE,
+        payload_version,
+        payload,
+    )
+}
+
+/// A one-frame batch of another known, non-critical record type (`0x0042`).
+fn other_record(seq: u64) -> Vec<u8> {
+    encode(
+        seq,
+        FLAG_BATCH_START | FLAG_BATCH_END,
+        0x0042,
+        1,
+        b"x".to_vec(),
+    )
+}
+
+fn journal_dir(b: &Bed) -> PathBuf {
+    b.state.join("agent/journal")
+}
+
+/// Writes the agent's journal directory with one `log-<seq>.nvj` per segment (named by its first seq).
+fn write_journal(b: &Bed, segments: &[(u64, Vec<u8>)]) {
+    let d = journal_dir(b);
+    std::fs::create_dir_all(&d).unwrap();
+    for (seq, bytes) in segments {
+        std::fs::write(d.join(format!("log-{seq:016x}.nvj")), bytes).unwrap();
+    }
+}
+
+/// A Start through the production epoch source is refused: zero systemctl calls, the cause and the class in the
+/// refusal and the recorded result, no drop-in.
+fn journal_denied(b: &Bed, cause: &str, transient: bool) {
+    let mut r = rec(b);
+    let e = drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)).unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(
+        e.detail.contains(cause),
+        "{} does not name {cause}",
+        e.detail
+    );
+    assert_eq!(e.transient, transient, "{}", e.detail);
+    assert!(r.calls.is_empty(), "systemctl ran: {:?}", r.calls);
+    let res = result(b);
+    assert_eq!(res["outcome"], "refused");
+    assert!(res["detail"].as_str().unwrap().contains(cause));
+    assert!(!dropin(b, CP023_SERVICE).exists());
+}
+
+/// ALLOW: epochs 3 then 5 (in two segments) read 5, and a Start expecting 5 starts the socket once; a journal with no
+/// `0x8050` frame reads `DevelopmentEpoch::FIRST` (the SEAM-19 floor reading).
+#[test]
+fn ct_dep_40_journal_epoch_reads_the_last_0x8050_record_and_a_start_passes() {
+    let b = bed();
+    write_journal(
+        &b,
+        &[
+            (1, [header(1), mode_record(2, 3, 1)].concat()),
+            (3, [header(3), mode_record(4, 5, 1)].concat()),
+        ],
+    );
+    assert_eq!(read_journal_epoch(&b.host).unwrap().get(), 5);
+    put(
+        &b,
+        &request("nv-stx-provider@cp-023.socket", "start", &admitted(), 5),
+    );
     let mut r = rec(&b);
-    let e = drain_queue(&b.host, &mut r, &mut JournalEpoch).unwrap_err();
-    assert!(e.detail.contains("host-journal reader owed"));
-    assert!(r.calls.is_empty());
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket]);
+    assert_eq!(result(&b)["outcome"], "executed");
+    // the journal was only read
+    assert_eq!(
+        std::fs::read(journal_dir(&b).join("log-0000000000000003.nvj")).unwrap(),
+        [header(3), mode_record(4, 5, 1)].concat()
+    );
+
+    let b = bed();
+    write_journal(&b, &[(1, [header(1), other_record(2)].concat())]);
+    assert_eq!(read_journal_epoch(&b.host), Ok(DevelopmentEpoch::FIRST));
+}
+
+/// DENY: no journal directory, or a directory with no `log-` segment, is refused (the epoch is unknown).
+#[test]
+fn ct_dep_40_journal_epoch_refuses_a_missing_journal() {
+    let b = bed();
+    put(&b, &start());
+    journal_denied(&b, "the host journal is missing", false);
+    let b = bed();
+    std::fs::create_dir_all(journal_dir(&b)).unwrap();
+    put(&b, &start());
+    journal_denied(&b, "holds no log- segment", false);
+}
+
+/// DENY: a torn last frame (cut mid-frame) is transient, and the earlier `0x8050` record is never used instead.
+#[test]
+fn ct_dep_40_journal_epoch_a_torn_last_frame_is_transient() {
+    let b = bed();
+    let mut seg = [header(1), mode_record(2, 3, 1), mode_record(3, 5, 1)].concat();
+    seg.truncate(seg.len() - 5);
+    write_journal(&b, &[(1, seg)]);
+    put(&b, &start());
+    journal_denied(&b, "torn tail at offset", true);
+}
+
+/// DENY: a CRC-bad frame (one flipped payload byte, with more frames after it) is transient; no earlier frame is used.
+#[test]
+fn ct_dep_40_journal_epoch_a_crc_bad_frame_is_transient() {
+    let b = bed();
+    let mut bad = mode_record(2, 3, 1);
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    write_journal(&b, &[(1, [header(1), bad, mode_record(3, 5, 1)].concat())]);
+    put(&b, &start());
+    journal_denied(&b, "fails its CRC", true);
+}
+
+/// DENY: a newer journal format (a `JournalHeader` of format 2, or of payload_version 2) or an unknown critical record
+/// type is refused, never read as epoch 1.
+#[test]
+fn ct_dep_40_journal_epoch_refuses_a_newer_journal_or_header_version() {
+    let mut format2 = header_payload(&NODE_ID, 1);
+    assert_eq!(&format2[..3], [0xa3, 0x01, 0x01]);
+    format2[2] = 0x02;
+    let cases: [(Vec<u8>, &str); 3] = [
+        (
+            [encode(1, 0, JOURNAL_HEADER, 1, format2), other_record(2)].concat(),
+            "is not format 1",
+        ),
+        (
+            [
+                encode(1, 0, JOURNAL_HEADER, 2, header_payload(&NODE_ID, 1)),
+                other_record(2),
+            ]
+            .concat(),
+            "is not format 1",
+        ),
+        (
+            [
+                header(1),
+                encode(
+                    2,
+                    FLAG_BATCH_START | FLAG_BATCH_END,
+                    0x80FE,
+                    1,
+                    b"x".to_vec(),
+                ),
+            ]
+            .concat(),
+            "critical record type 0x80fe is newer",
+        ),
+    ];
+    for (seg, cause) in cases {
+        let b = bed();
+        write_journal(&b, &[(1, seg)]);
+        put(&b, &start());
+        journal_denied(&b, cause, false);
+    }
+}
+
+/// DENY: a `0x8050` frame of an unknown payload_version is refused, even after a readable one.
+#[test]
+fn ct_dep_40_journal_epoch_refuses_an_unknown_0x8050_payload_version() {
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [header(1), mode_record(2, 3, 1), mode_record(3, 5, 2)].concat(),
+        )],
+    );
+    put(&b, &start());
+    journal_denied(&b, "unknown payload_version 2", false);
+}
+
+/// DENY: a journal past the read bound, and a compacted one (a snapshot), are refused without being read whole.
+#[test]
+fn ct_dep_40_journal_epoch_refuses_an_oversized_or_compacted_journal() {
+    let b = bed();
+    write_journal(&b, &[(1, [header(1), mode_record(2, 3, 1)].concat())]);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(journal_dir(&b).join("log-0000000000000001.nvj"))
+        .unwrap();
+    f.set_len(MAX_JOURNAL_BYTES + 1).unwrap();
+    put(&b, &start());
+    journal_denied(&b, "exceed", false);
+    let b = bed();
+    write_journal(&b, &[(1, [header(1), mode_record(2, 3, 1)].concat())]);
+    std::fs::write(journal_dir(&b).join("snapshot-0000000000000002.nvj"), b"").unwrap();
+    put(&b, &start());
+    journal_denied(&b, "a snapshot exists", false);
 }
 
 #[test]
