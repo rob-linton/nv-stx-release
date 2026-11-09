@@ -1238,6 +1238,7 @@ pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String
         return Err(format!("{shown} is not owned by the caller"));
     }
     let mut text = String::new();
+    // a read error's text is the OS's, never the file's bytes; invalid UTF-8 is reported without them
     file.read_to_string(&mut text)
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
     Ok(text)
