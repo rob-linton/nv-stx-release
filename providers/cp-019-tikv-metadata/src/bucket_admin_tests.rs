@@ -128,6 +128,7 @@ impl Mem {
                 etag: vec![],
                 last_modified_ns: 1,
                 storage_class: 0,
+                tso_ordered: false,
             }),
             head_revision: 1,
             last_commit_id: vec![0x72; 16],

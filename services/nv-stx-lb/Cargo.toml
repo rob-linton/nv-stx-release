@@ -146,6 +146,9 @@ nv-stx-alloc-count = { workspace = true }
 # front end's requests, never CP-021's own verifier. A T-layer crate, a dev-dependency only (SEAM-01 `layers.toml`), as
 # CP-021's tests use it
 nv-stx-scenarios = { workspace = true }
+# P3a of the product data path: the product-identity tests build a cluster PKI (a P-384 root signing the SEAM-13 §3.4
+# trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; dev edge only, [library]
+rcgen = { workspace = true }
 
 [lints]
 workspace = true
