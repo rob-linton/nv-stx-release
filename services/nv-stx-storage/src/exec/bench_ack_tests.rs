@@ -554,3 +554,33 @@ fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
     ack.finish(&later);
     assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
 }
+
+/// q87 MP2b (XO, on #1793's F3): the local window's floor, CP-017's low-water mark. DENY: an answered write still
+/// unpublished holds the mark at the floor its ticket took (the last TSO a pass saw before it was admitted), so a later
+/// pass's TSO never passes its order stamp; a ticket admitted before any pass floors at 0 (nothing due). ALLOW: with no
+/// unfinished ticket the mark is the pass's own TSO, and it rises once the ticket finishes.
+#[test]
+fn mp2b_the_window_floor_holds_below_an_unpublished_answer_and_rises_when_it_finishes() {
+    let ack = BenchAck::default();
+    let early = ack.admit(bucket(1), b"k").unwrap();
+    assert_eq!(
+        ack.window_floor(100),
+        0,
+        "admitted before any pass: nothing due"
+    );
+    ack.finish(&early);
+    assert_eq!(
+        ack.window_floor(150),
+        150,
+        "no unfinished ticket: the pass's TSO"
+    );
+    let t = ack.admit(bucket(1), b"k").unwrap();
+    assert_eq!(ack.window_floor(200), 150, "held at the ticket's floor");
+    assert_eq!(
+        ack.window_floor(300),
+        150,
+        "still held while it is unpublished"
+    );
+    ack.finish(&t);
+    assert_eq!(ack.window_floor(310), 310, "released once it finishes");
+}

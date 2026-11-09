@@ -147,6 +147,24 @@ pub(crate) trait ReplayPort {
     fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// q87 MP2b: the payload of a Complete's carrier record (its pinned ASSEMBLY root page), as the store returned it.
+    /// A port without one answers an error, which is the record's own (a Complete it cannot read is never published).
+    ///
+    /// # Errors
+    /// No payload for `receipt`'s record.
+    fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
+        let _ = receipt;
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+    /// q87 MP2b (design v2 H3): holds the upload of `m`, an answered Complete this start quarantined (never published),
+    /// so an Abort answers NoSuchUpload and CP-017 reclaims none of its parts (object-io `hold_upload`).
+    ///
+    /// # Errors
+    /// The hold's; a port without one answers an error.
+    fn hold(&self, ctx: &RequestContext, m: &ObjectMetaV1) -> Result<(), NvStxError> {
+        let _ = (ctx, m);
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
 }
 
 /// What [`settle_until_clear`] did: its sweeps, the locks the first one found and the locks the last one left.
@@ -371,6 +389,9 @@ pub(crate) fn replay_namespace_quarantining(
                  attempts; never published, its bytes kept, the replay goes on (reported at every start)"
             );
             out.quarantined = out.quarantined.saturating_add(1);
+            if m.complete.is_some() {
+                hold_quarantined(port, live, &m, deadline);
+            }
             continue;
         }
         // a conflict (the lock of a publication the crash cut short, #1503 crash test of 8 November 2026) is waited
@@ -418,6 +439,48 @@ pub(crate) fn replay_namespace_quarantining(
     Ok(out)
 }
 
+/// q87 MP2b (design v2 H3): the upload hold of a quarantined Complete `m`, under the kernel's context from the live view
+/// (as [`replay_one`] mints it). Never fails the start: the Complete is not published either way, and a refused hold is
+/// logged at ERROR (an Abort may then close the upload, the loss already named by the quarantine line).
+fn hold_quarantined(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    m: &ObjectMetaV1,
+    deadline: &dyn Fn() -> Deadline,
+) {
+    let held = named(m).and_then(|n| {
+        let ctx = mint_recovery_context(
+            live,
+            &live.local,
+            live.scope,
+            n.bucket,
+            n.key,
+            n.principal,
+            RequestId::from_bytes(m.audit.map_or(m.commit_id, |a| a.request_id))
+                .map_err(|_| integrity())?,
+            deadline(),
+        )
+        .map_err(|_| NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build())?;
+        port.hold(&ctx, m)
+    });
+    match held {
+        Ok(()) => tracing::error!(
+            namespace = %live.scope.namespace,
+            bucket = %hex16(&m.bucket),
+            commit_id = %hex16(&m.commit_id),
+            "BENCH REPLAY: a quarantined answered Complete holds its upload (an Abort answers NoSuchUpload, no part is \
+             reclaimed)"
+        ),
+        Err(e) => tracing::error!(
+            namespace = %live.scope.namespace,
+            bucket = %hex16(&m.bucket),
+            commit_id = %hex16(&m.commit_id),
+            code = %e.code(),
+            "BENCH REPLAY: a quarantined answered Complete could not hold its upload"
+        ),
+    }
+}
+
 /// The most metas one batched head read classifies (one snapshot timestamp each).
 pub(crate) const FAST_CHUNK: usize = 4096;
 
@@ -441,7 +504,8 @@ fn classify(
         for (i, (m, _)) in chunk.iter().enumerate() {
             let Ok(n) = named(m) else { continue };
             // q87 MP1: a part's meta is settled by its marker, never by a head (the per-object step)
-            if m.part.is_some() || !live.buckets.contains_key(&n.bucket) {
+            // q87 MP2b: so is a Complete's (it publishes by order over its pinned root, its marker deciding)
+            if m.part.is_some() || m.complete.is_some() || !live.buckets.contains_key(&n.bucket) {
                 continue;
             }
             at.push(c * FAST_CHUNK + i);
@@ -532,7 +596,7 @@ fn replay_one(
             checksum: (!p.checksum.is_empty()).then(|| p.checksum.clone()),
         }),
     };
-    let decision = if part.is_some() {
+    let decision = if part.is_some() || m.complete.is_some() {
         Decision::Publish
     } else {
         decide(
@@ -553,9 +617,30 @@ fn replay_one(
                 );
                 return Err(own(integrity()));
             }
+            // q87 MP2b: a Complete's carrier is its pinned root page (`sha256` is the page's, `logical_length` the
+            // assembled object's): the page is read back and must hash to the meta's digest before it is published
+            let complete = match &m.complete {
+                None => None,
+                Some(c) => {
+                    let root_page = port.carrier(&receipt).map_err(own)?;
+                    if nv_stx_object_io::pipeline::multipart::page_sha256(&root_page) != m.sha256 {
+                        return Err(own(integrity()));
+                    }
+                    Some(super::bench_ack::JobComplete {
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(c.upload_id)
+                            .map_err(|_| own(integrity()))?,
+                        root_page,
+                        logical_length: m.logical_length,
+                    })
+                }
+            };
+            let carried = if complete.is_some() {
+                receipt.logical_length
+            } else {
+                m.logical_length
+            };
             let (ready, verdict) =
-                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)
-                    .map_err(own)?;
+                PutReady::recovered(n.commit_id, carried, m.sha256, receipt).map_err(own)?;
             // SEAM-05 INV-IO-22: the publication's own tag-set rule (on a set it writes: a non-empty one), first,
             // so a carried set it would refuse is the record's own content, never a failure retried without end
             if !m.tags.is_empty() {
@@ -601,6 +686,7 @@ fn replay_one(
                 outbox_event_id,
                 handoff_event_id,
                 part,
+                complete,
             };
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {
@@ -688,6 +774,9 @@ pub(crate) struct MdReplay {
     pub(crate) rt: tokio::runtime::Handle,
     /// The lock sweeps' bound, taken before anything is served (`None`: no settle).
     pub(crate) upto: Option<u64>,
+    /// q87 MP2b: the payload of each Complete carrier of this namespace's scan, by record ID, read before the replay
+    /// (`serve`'s `read_carriers`); a carrier the store did not return is absent.
+    pub(crate) carriers: std::collections::HashMap<[u8; 16], Vec<u8>>,
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -736,6 +825,34 @@ impl ReplayPort for MdReplay {
 
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
         super::bench_ack::publish_settled(&self.publisher, &self.rt, job)
+    }
+
+    fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
+        self.carriers
+            .get(receipt.record_id.as_bytes())
+            .cloned()
+            .ok_or_else(|| NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+
+    fn hold(&self, ctx: &RequestContext, m: &ObjectMetaV1) -> Result<(), NvStxError> {
+        use nv_stx_kernel::ids::{self, Storage};
+        use nv_stx_types::id::{CommitKind, UploadId};
+        let c = m.complete.ok_or_else(integrity)?;
+        let n = named(m)?;
+        // SEAM-02 INV-DM-24: the hold's own marker commit, kernel-issued and random
+        let marker_commit = ids::mint::<Storage, CommitKind>(&mut super::entropy::OsEntropy::new())
+            .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+        self.rt
+            .block_on(nv_stx_object_io::pipeline::multipart::hold_upload(
+                self.meta.authority(),
+                ctx,
+                n.bucket,
+                &n.key,
+                UploadId::from_bytes(c.upload_id).map_err(|_| integrity())?,
+                n.commit_id,
+                m.committed_at_ns,
+                (marker_commit, n.generation),
+            ))
     }
 
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {

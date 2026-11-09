@@ -29,7 +29,7 @@
 //! ([`BenchAck::meta_barrier`]) wait until it is 0, at most [`READ_BARRIER`], then refuse with the retryable
 //! `MD_AUTHORITY_UNAVAILABLE`. Reads served by any other process do not see it (single node only).
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -37,7 +37,9 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Effect, NvStxError, io};
 use nv_stx_object_io::pipeline::engine::PutRequest;
-use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartFate, PartOutcome};
+use nv_stx_object_io::pipeline::multipart::{
+    CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
+};
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 use nv_stx_rpc::proto::exec as px;
@@ -104,6 +106,11 @@ struct State {
     two_sync_buckets: HashSet<BucketId>,
     total: usize,
     next: u64,
+    /// q87 MP2b: the latest TSO [`BenchAck::window_floor`] observed (0 before the first).
+    seen_tso: u64,
+    /// q87 MP2b: each unfinished ticket's floor, `seen_tso` when it was admitted. Its write's order stamp is a TSO taken
+    /// after its admission, so it is above its floor.
+    floors: BTreeMap<u64, u64>,
 }
 
 /// The process's background publications (one per active start).
@@ -227,6 +234,8 @@ impl BenchAck {
         let seq = s.next;
         s.next = s.next.wrapping_add(1);
         s.total = s.total.saturating_add(1);
+        let floor = s.seen_tso;
+        s.floors.insert(seq, floor);
         s.buckets.entry(bucket).or_default().insert(seq);
         s.keys
             .entry((bucket, key.to_vec()))
@@ -237,6 +246,17 @@ impl BenchAck {
             key: key.to_vec(),
             seq,
         })
+    }
+
+    /// q87 MP2b: the local window's floor (CP-017's low-water mark on one node) for a pass that took the TSO `now`: every
+    /// one-sync write answered with an order stamp below it is published. That is `now`, lowered to the floor of the
+    /// oldest unfinished ticket (an answered or answering write, whose stamp lies above its floor but may lie below
+    /// `now`). `now` is remembered, so a ticket admitted later floors at it: its own stamp is a later TSO. The start's
+    /// replay publishes every acked record before the first pass, so none is outside the window.
+    pub(crate) fn window_floor(&self, now: u64) -> u64 {
+        let mut s = self.lock();
+        s.seen_tso = s.seen_tso.max(now);
+        s.floors.values().copied().min().map_or(now, |f| f.min(now))
     }
 
     /// Blocks until every earlier publication of the ticket's key has finished.
@@ -272,6 +292,7 @@ impl BenchAck {
             s.buckets.remove(&t.bucket);
         }
         s.total = s.total.saturating_sub(1);
+        s.floors.remove(&t.seq);
         drop(s);
         self.changed.notify_all();
         self.cleared.notify_waiters();
@@ -633,6 +654,20 @@ pub(crate) struct Job {
     /// q87 MP1: `Some` for an early-answered UploadPart, whose publication is the order-ruled part commit
     /// (`multipart::commit_part_ordered`), never a version.
     pub(crate) part: Option<JobPart>,
+    /// q87 MP2b: `Some` for an early-answered CompleteMultipartUpload, whose publication is the order-ruled
+    /// `multipart::complete_upload_ordered` over its pinned root page (never `put`'s version, never a part).
+    pub(crate) complete: Option<JobComplete>,
+}
+
+/// q87 MP2b: the Complete a [`Job`] publishes. `Job.put` names its key and token-bound generation, `Job.manifest_id`
+/// its assembly manifest, `Job.etag` the multipart ETag and `Job.committed_at_ns` its order stamp `T_c`.
+#[derive(Clone, Debug)]
+pub(crate) struct JobComplete {
+    pub(crate) upload_id: UploadId,
+    /// The ASSEMBLY root page pinned before the answer (the carrier record's payload).
+    pub(crate) root_page: Vec<u8>,
+    /// The assembled object's length.
+    pub(crate) logical_length: u64,
 }
 
 /// q87 MP1: the part a [`Job`] commits.
@@ -697,6 +732,16 @@ pub(crate) trait BgPublish: Send + Sync {
         rt: &tokio::runtime::Handle,
         req: &PartCommitRequest<'_>,
     ) -> Result<(PartOutcome, PartFate), NvStxError>;
+
+    /// q87 MP2b: [`Publish::complete_upload_ordered`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The ordered Complete's.
+    fn complete_upload_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &OrderedComplete<'_>,
+    ) -> Result<(CompleteFate, bool), NvStxError>;
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
@@ -706,6 +751,14 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         req: &PartCommitRequest<'_>,
     ) -> Result<(PartOutcome, PartFate), NvStxError> {
         rt.block_on(self.commit_part_ordered(req))
+    }
+
+    fn complete_upload_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &OrderedComplete<'_>,
+    ) -> Result<(CompleteFate, bool), NvStxError> {
+        rt.block_on(self.complete_upload_ordered(req))
     }
 
     fn publish_on(
@@ -945,8 +998,16 @@ pub(crate) fn publish_settled_with(
         }
         attempt = attempt.saturating_add(1);
         let req = publish_request(job, &guarded);
-        // q87 MP1: a part commits by order; whatever its fate, its marker committed and it is settled
-        if let Some(part) = &job.part {
+        // q87 MP2b: a Complete publishes by order over its pinned root; whatever its fate, its marker committed
+        if let Some(c) = &job.complete {
+            match complete_job(publisher, rt, job, c) {
+                Ok(()) => {
+                    settled(stalled, attempt);
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        } else if let Some(part) = &job.part {
             match commit_part_job(publisher, rt, job, &req, part) {
                 Ok(()) => {
                     settled(stalled, attempt);
@@ -1016,6 +1077,9 @@ pub(crate) fn publish_job(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<(), NvStxError> {
+    if let Some(c) = &job.complete {
+        return complete_job(publisher, rt, job, c);
+    }
     let req = publish_request(job, &job.put);
     if let Some(part) = &job.part {
         return commit_part_job(publisher, rt, job, &req, part);
@@ -1083,6 +1147,43 @@ fn commit_part_job(
             );
         }
     }
+    Ok(())
+}
+
+/// q87 MP2b: the ordered publication of `job`'s Complete `c` (object-io `complete_upload_ordered`, which settles its
+/// own ambiguity through its marker). Every fate commits that marker, so each is settled: `Published` (the head),
+/// `Superseded` (a later write is current; its completion recorded), `Repeated` (a Complete of the same parts was
+/// published first). An override of an Abort in the Complete's lag is counted by object-io.
+fn complete_job(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    c: &JobComplete,
+) -> Result<(), NvStxError> {
+    let req = OrderedComplete {
+        ctx: &job.ctx,
+        bucket: job.put.bucket,
+        key: &job.put.key,
+        upload_id: c.upload_id,
+        generation: job.put.generation,
+        commit_id: job.commit_id,
+        manifest_id: job.manifest_id,
+        order_ns: job.committed_at_ns,
+        placement_generation: job.placement_generation,
+        root_page: &c.root_page,
+        logical_length: c.logical_length,
+        etag: &job.etag,
+        handoff_event_id: job.handoff_event_id,
+        // the publication port draws the object.committed event's ID when a feed or an index is on (as a PUT's)
+        committed_event_id: None,
+    };
+    let (fate, overrode) = publisher.complete_upload_ordered_on(rt, &req)?;
+    tracing::debug!(
+        upload_id = %c.upload_id.to_text(),
+        fate = ?fate,
+        overrode,
+        "q87 MP2b: an answered Complete published by order"
+    );
     Ok(())
 }
 

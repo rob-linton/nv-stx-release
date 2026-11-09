@@ -1264,6 +1264,15 @@ pub async fn complete_upload<Md: MetadataAuthority>(
     })
 }
 
+/// q87 MP2b: the SHA-256 of a pinned ASSEMBLY root page, as an ordered Complete records it (the carrier record's
+/// OBJECT_META `sha256`, checked again by the crash replay before it publishes).
+#[must_use]
+pub fn page_sha256(page: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&sha256(page));
+    out
+}
+
 /// q87 MP2: an upload's completion record.
 fn completion_of(
     commit_id: CommitId,
@@ -1591,13 +1600,23 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         let mut completed = upload.record.clone();
         completed.state = UploadState::Completed as i32;
         completed.abort_ts = 0;
-        if newer {
-            out = (CompleteFate::Superseded, overrode);
-            txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
-            return Ok(());
-        }
         if completed.completions.len() >= MAX_UPLOAD_COMPLETIONS {
             return Err(integrity(ctx, "an upload is at its completion bound"));
+        }
+        if newer {
+            // nv-stx8's MP2c review MED: a superseded Complete still records its completion, so the upload is never
+            // `Completed` with an empty set (which the upload-level gate keeps whole, as a pre-MP2 upload); its version
+            // is never written, so the gate finds that completion dead and reclaims the parts no live one names
+            out = (CompleteFate::Superseded, overrode);
+            completed.completions.push(completion_of(
+                req.commit_id,
+                req.generation,
+                req.order_ns,
+                req.manifest_id,
+                root_sha256.clone(),
+            ));
+            txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
+            return Ok(());
         }
         let root = ManifestRootRef {
             manifest_id: req.manifest_id.as_bytes().to_vec(),

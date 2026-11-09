@@ -79,6 +79,10 @@ mod bench_ack_tests;
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod bench_replay_tests;
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod complete_sync;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod complete_sync_tests;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;

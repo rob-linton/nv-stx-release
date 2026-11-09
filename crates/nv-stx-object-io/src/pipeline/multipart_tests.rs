@@ -1934,7 +1934,49 @@ fn mp2a_an_older_ordered_complete_never_replaces_a_later_head() {
         (CompleteFate::Superseded, false)
     );
     assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
-    assert_eq!(upload_row(&md, &ctx).completions.len(), 1);
+    // nv-stx8's MP2c MED: the superseded Complete is recorded too (its version never written, so the gate finds it dead)
+    let u = upload_row(&md, &ctx);
+    assert_eq!(u.completions.len(), 2);
+    assert_eq!(u.completions[1].commit_id, vec![0xD2; 16]);
+}
+
+/// q87 MP2b DENY (nv-stx8's MP2c review MED): an acked Complete superseded by a later PUT of its key (the upload's only
+/// Complete) never leaves the upload `Completed` with an empty completion set, which the upload-level gate would keep
+/// whole as a pre-MP2 upload (its parts leaked for good): the completion is recorded, and its version is never written.
+#[test]
+fn mp2b_a_complete_superseded_by_a_later_put_still_records_its_completion() {
+    use nv_stx_metadata::records::publication::ObjectVersion;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    // the PUT, ordered after the Complete's T_c (T0 + 100), published first
+    let case = Case::new(0x43, 0x83, &[5]);
+    let mut put = case.req(&ctx);
+    put.committed_at_ns = T0 + 150;
+    put.tso_ordered = true;
+    block_on(crate::pipeline::publication::publish(&md, &put)).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Superseded, false)
+    );
+    let u = upload_row(&md, &ctx);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    assert_eq!(u.completions.len(), 1, "never Completed with an empty set");
+    assert_eq!(u.completions[0].generation, vec![0xD1 ^ 0x0F; 16]);
+    assert!(
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                generation: InternalGenerationId::from_bytes([0xD1 ^ 0x0F; 16]).unwrap(),
+            },
+        )
+        .is_none(),
+        "the superseded Complete's version is never written"
+    );
 }
 
 /// q87 MP2a ALLOW (the override, design v2 §3.4 step 2): an Abort answered within an acked Complete's lag is
