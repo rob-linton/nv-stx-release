@@ -1359,6 +1359,44 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
 }
 
+/// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
+#[cfg(feature = "bed-config-source")]
+pub const NODE_WINDOW_PAGE: u32 = 256;
+/// BED ONLY (q90 Q3): the most NodeWindow rows one namespace answers (16 pages); past it the read fails closed.
+#[cfg(feature = "bed-config-source")]
+pub const NODE_WINDOW_MAX: usize = 4096;
+
+/// BED ONLY (q90 Q3): decodes one scanned page into `out` and answers where the next page starts: `None` for a short
+/// page (the range is exhausted), else just past its last key. A full page is never the end of the read (Q1 review L3).
+///
+/// # Errors
+/// `MD_BOUND_EXCEEDED` past [`NODE_WINDOW_MAX`] rows or for a page longer than [`NODE_WINDOW_PAGE`]; a row that does not
+/// decode.
+#[cfg(feature = "bed-config-source")]
+fn node_window_page(
+    page: Vec<(Vec<u8>, Vec<u8>)>,
+    out: &mut Vec<NodeWindow>,
+) -> Result<Option<Vec<u8>>, MdError> {
+    let limit = usize::try_from(NODE_WINDOW_PAGE).unwrap_or(usize::MAX);
+    // SEAM-03 INV-MD-08: bounded; INV-MD-19: never a short answer in place of the whole range
+    if page.len() > limit || out.len().saturating_add(page.len()) > NODE_WINDOW_MAX {
+        return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+    }
+    let full = page.len() == limit;
+    let mut next = None;
+    for (k, v) in page {
+        out.push(decode_record::<NodeWindow>(&k, &v)?.record);
+        next = Some(k);
+    }
+    Ok(match next {
+        Some(mut k) if full => {
+            k.push(0x00);
+            Some(k)
+        }
+        _ => None,
+    })
+}
+
 /// BED ONLY (q90 Q2): the CAS half of [`TikvAuthority::bed_put_node_window`] inside `txn`: the stored revision of `key`
 /// must be `expected`, and the row is put at the next revision.
 #[cfg(feature = "bed-config-source")]
@@ -1696,6 +1734,36 @@ impl TikvAuthority {
                 Ok(Some((r.record, r.revision)))
             }
         }
+    }
+
+    /// BED ONLY (q90 Q3): every NodeWindow `0x1B` row of `scope`'s namespace at one fresh snapshot, with that
+    /// snapshot's timestamp (the barrier's `T_R`). The rows are read in pages of [`NODE_WINDOW_PAGE`] and each passes
+    /// [`decode_record`] (owner check, R9); more than [`NODE_WINDOW_MAX`] rows is `MD_BOUND_EXCEEDED`, never a short
+    /// answer (Q1 review L3: a full page is never taken as the whole namespace).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; a row that does not decode; the metadata store's.
+    pub async fn bed_node_windows(
+        &self,
+        scope: &NamespaceScope,
+    ) -> Result<(u64, Vec<NodeWindow>), MdError> {
+        let start = nv_stx_metadata::key::KeyBuf::namespace(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+            nv_stx_metadata::authority::FAMILY_NODE_WINDOW,
+        )
+        .and_then(nv_stx_metadata::key::KeyBuf::finish)
+        .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let end = nv_stx_metadata::key::strinc(&start)
+            .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let (ts, mut snap) = self.snapshot_at(None).await?;
+        let mut rows = Vec::new();
+        let mut from = Some(start);
+        while let Some(f) = from {
+            let page = PolicySnapshot::scan(&mut snap, f, end.clone(), NODE_WINDOW_PAGE).await?;
+            from = node_window_page(page, &mut rows)?;
+        }
+        Ok((ts, rows))
     }
 
     /// BED ONLY (q90 Q2): writes `row` as its node's NodeWindow row in `scope`'s namespace, only over the revision its

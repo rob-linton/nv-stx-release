@@ -1321,3 +1321,63 @@ fn node_window_rows_scan_one_per_node_and_refuse_a_misplaced_or_foreign_row() {
     let r = scan_rows::<NodeWindow>(&a, vec![row(&a, 0x20, &window(0x20, &[])), foreign]);
     assert_eq!(code(&r.unwrap_err()), md::MD_OWNERSHIP_MISMATCH);
 }
+
+/// q90 Q3 (Q1 review L3): a NodeWindow read never takes a full page for the whole namespace. ALLOW: a full page
+/// answers where the next one starts (just past its last key), a short page ends the read. DENY: more rows than
+/// `NODE_WINDOW_MAX`, or a page longer than `NODE_WINDOW_PAGE`, fails the read closed (`MD_BOUND_EXCEEDED`).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn q90_node_window_pages_continue_past_a_full_page_and_fail_closed_past_the_bound() {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::NodeId;
+    let a = scope(1, 2);
+    let row = |i: usize| {
+        let mut id = [0x01u8; 16];
+        id[0] = u8::try_from(i >> 8).unwrap().wrapping_add(1);
+        id[1] = u8::try_from(i & 0xFF).unwrap();
+        let node = NodeId::from_bytes(id).unwrap();
+        let key = NodeWindowKey { node }.encode(&a).unwrap();
+        let w = NodeWindow {
+            node: id.to_vec(),
+            s: 10,
+            mark: 5,
+            buckets: Vec::new(),
+            epoch: 1,
+        };
+        let v = stored_record(&a, &key, &w, 0);
+        (key, v)
+    };
+    let page = |from: usize, n: usize| (from..from + n).map(row).collect::<Vec<_>>();
+    let full = usize::try_from(NODE_WINDOW_PAGE).unwrap();
+    // ALLOW: a full page continues just past its last key, a short one ends
+    let mut out = Vec::new();
+    let first = page(0, full);
+    let last = first.last().unwrap().0.clone();
+    let next = node_window_page(first, &mut out)
+        .unwrap()
+        .expect("a full page continues");
+    assert_eq!(next[..last.len()], last[..]);
+    assert_eq!(next.len(), last.len() + 1);
+    assert_eq!(node_window_page(page(full, 3), &mut out).unwrap(), None);
+    assert_eq!(out.len(), full + 3);
+    // DENY: past the bound, the read fails closed
+    let mut out = Vec::new();
+    for p in 0..NODE_WINDOW_MAX / full {
+        assert!(
+            node_window_page(page(p * full, full), &mut out)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        code(&node_window_page(page(NODE_WINDOW_MAX, 1), &mut out).unwrap_err()),
+        md::MD_BOUND_EXCEEDED
+    );
+    // DENY: a page longer than the page bound is refused, never truncated
+    let mut out = Vec::new();
+    assert_eq!(
+        code(&node_window_page(page(0, full + 1), &mut out).unwrap_err()),
+        md::MD_BOUND_EXCEEDED
+    );
+}

@@ -3,7 +3,7 @@
 //!   [`crate::config::OBJECT_META_ONE_SYNC_KEY`] ([`object_meta_gate`]). An eligible PUT's data record carries its
 //!   OBJECT_META (metadata + commit mark) and is answered after that record's one fdatasync; a crash before its
 //!   publication commits is replayed at the next start before anything is served (`super::bench_replay`). Single
-//!   storage node and unversioned buckets only: elsewhere PUTs take two-sync automatically ([`single_node_fallback`],
+//!   storage node and unversioned buckets only: elsewhere PUTs take two-sync automatically (q90: with more than one storage node, under [`cluster_window`];
 //!   [`versioned_buckets`]; S6.19, never a refused start).
 //! - BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO, 8 November 2026; §4 item 1): the answer before publication with no
 //!   OBJECT_META. Compiled only with the cargo feature `bench-ack-before-publish`, which neither `default` nor
@@ -170,22 +170,22 @@ pub(crate) fn object_meta_gate(
     tracing::warn!(
         form = "1-sync",
         "OPTION (A): each eligible PUT's data record carries its OBJECT_META (metadata + commit mark) and is answered \
-         after its fdatasync; the index is published in the background and replayed at start; single storage node only"
+         after its fdatasync; the index is published in the background and replayed at start; with more than one \
+         storage node under the q90 cross-node window"
     );
     Some(ack)
 }
 
-/// Option (A)'s single-node rule (XO, 9 November 2026). The read barrier that hides an answered PUT's background
-/// publication ([`BenchAck::wait_bucket`], [`BenchAck::meta_barrier`]) lives in this process only: a GET or LIST that
-/// another storage node serves does not wait for it, so with more than one storage node a client could miss an
-/// acknowledged PUT until its publication commits. So `object_meta_one_sync` is refused (exit 78) whenever the bed
-/// source names more than one storage node: `holders` is the count of its `holders[]` rows, the storage nodes whose
-/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`). S6.19 (XO GO 9 November 2026; MASTER_PLAN
-/// §9.12.4 item 2, transparent: no knob, no refused start): with the switch on and more than one storage node, the
-/// start goes on and every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]) until multi-node
-/// one-sync (S6.23); `true` means that fallback applies.
+/// Option (A) on more than one storage node (q90, XO ruling under the operator's standing order, 10 November 2026,
+/// amending MASTER_PLAN §9.12 A3; Rob may reverse). The per-process read barrier ([`BenchAck::wait_bucket`],
+/// [`BenchAck::meta_barrier`]) cannot see another node's answered PUTs, so with more than one storage node (`holders`,
+/// the bed source's `holders[]` rows) this node keeps its NodeWindow rows (`super::node_window`) and every read,
+/// DELETE, Complete and DeleteBucket also waits on the other nodes' rows ([`cross_node_barrier`]). `true` means that
+/// window applies. Until q90 Q3 this was S6.19's automatic two-sync fallback. Every one-sync write is single-holder:
+/// an eligible PUT holds exactly one record, on this node's pool (`PutExec::early_eligible`); a replicated profile
+/// (S6.22 slices B and C) has no one-sync writer.
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
+pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
@@ -524,7 +524,24 @@ impl BenchAck {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             #[cfg(feature = "bed-config-source")]
             Some(_) if self.replay_pending() => false,
-            Some(b) => self.wait_bucket_async(b, bound.min(READ_BARRIER)).await,
+            Some(b) => {
+                let bound = bound.min(READ_BARRIER);
+                if !self.wait_bucket_async(b, bound).await {
+                    return false;
+                }
+                // q90 Q3: then every other node's window for the bucket (its rows are read on a blocking thread)
+                match (self.window.get(), meta_scope(method, body)) {
+                    (Some(w), Some(ns)) => {
+                        let w = Arc::clone(w);
+                        tokio::task::spawn_blocking(move || {
+                            w.hold_for(&ns, b, bound, &std::thread::sleep)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    }
+                    _ => true,
+                }
+            }
             None => true,
         }
     }
@@ -632,6 +649,31 @@ pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
     }
 }
 
+/// q90 Q3: the namespace a bucket-scoped META read names (its verified context's scope), for the cross-node barrier.
+pub(crate) fn meta_scope(method: u16, body: &[u8]) -> Option<nv_stx_types::NamespaceScope> {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_metadata::lb_adapter::wire;
+    match method {
+        m::RESOLVE_READ => wire::decode_resolve_read(body).ok().map(|r| r.ctx.scope),
+        m::LIST_OBJECTS => wire::decode_list_objects(body).ok().map(|r| r.ctx.scope),
+        m::LIST_UPLOADS => wire::decode_list_uploads(body).ok().map(|r| r.ctx.scope),
+        m::LIST_PARTS => wire::decode_list_parts(body).ok().map(|r| r.ctx.scope),
+        _ => None,
+    }
+}
+
+/// q90 Q3: the cross-node half of a barrier on this node: `true` when no other node's window holds `bucket` past the
+/// request's arrival, or when there is no window (one storage node).
+pub(crate) fn cross_node_barrier(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+) -> bool {
+    ack.window
+        .get()
+        .is_none_or(|w| w.hold_for(scope, bucket, READ_BARRIER, &std::thread::sleep))
+}
+
 /// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of a key waits for that key's background
 /// publications answered before it arrived ([`READ_BARRIER`]; E4: never for the whole bucket, and never for PUTs
 /// answered after it); `false` when the bound ran out (refused as unavailable). Other kinds do not wait. Called before
@@ -640,6 +682,7 @@ pub(crate) fn read_barrier(
     ack: &BenchAck,
     target: Option<&px::target_identity::Kind>,
     bucket: Option<BucketId>,
+    scope: &nv_stx_types::NamespaceScope,
 ) -> bool {
     use px::target_identity::Kind;
     // E4: a key's reads and writes wait for that key's earlier answered PUTs only, never for the bucket to drain
@@ -650,7 +693,8 @@ pub(crate) fn read_barrier(
         _ => return true,
     };
     match bucket {
-        Some(b) => ack.wait_key(b, key, READ_BARRIER),
+        // q90 Q3: then the cross-node half (a DELETE commits only after the writer's mark passed its arrival)
+        Some(b) => ack.wait_key(b, key, READ_BARRIER) && cross_node_barrier(ack, scope, b),
         None => true,
     }
 }

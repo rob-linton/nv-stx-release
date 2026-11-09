@@ -923,7 +923,7 @@ impl DataSink for ExecHost {
             if let Some(b) = self.bench.as_ref()
                 && b.object_meta()
                 && !b.two_sync_everywhere()
-                && self.source.source().holder_count() > 1
+                && super::bench_ack::cluster_window(true, self.source.source().holder_count())
             {
                 self.start_window(b);
             }
@@ -2260,7 +2260,7 @@ impl SessionExec {
                     nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
                         self.revoke_destination_grant(&md_scope, *bucket, t)
                     }
-                    _ => self.delete_bucket(&md_scope, *bucket),
+                    _ => self.delete_bucket(&md_scope, &scope, *bucket),
                 };
             }
         };
@@ -2576,7 +2576,21 @@ impl SessionExec {
     /// start's crash replay finished (`MD_AUTHORITY_UNAVAILABLE`) and while an answered PUT of the bucket is still being
     /// published in the background (`MD_BUCKET_NOT_EMPTY`), and otherwise holds the bucket's early places closed until
     /// CP-019's transaction has ended, so no answered PUT is ever left in a deleted bucket.
-    fn delete_bucket(&self, md_scope: &MetadataScope, bucket: BucketId) -> proto::ResponseEnvelope {
+    fn delete_bucket(
+        &self,
+        md_scope: &MetadataScope,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+    ) -> proto::ResponseEnvelope {
+        // q90 Q3: another node's answered PUTs of the bucket are published first (its window passed this arrival)
+        if let Some(ack) = self.host.bench.as_deref()
+            && !super::bench_ack::cross_node_barrier(ack, scope, bucket)
+        {
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        }
         let _fence = match super::bench_ack::delete_bucket_gate(
             self.host.bench.as_ref(),
             self.host
@@ -3461,7 +3475,7 @@ impl SessionExec {
         // (and the snapshot it reads at) is taken; refused as unavailable (retryable) when they do not end in time
         #[cfg(feature = "bed-config-source")]
         if let Some(ack) = self.host.bench.as_deref()
-            && !super::bench_ack::read_barrier(ack, target, bucket)
+            && !super::bench_ack::read_barrier(ack, target, bucket, &scope)
         {
             tracing::warn!(
                 "BENCH CEILING: a read waited out the read barrier; refused as unavailable"

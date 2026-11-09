@@ -40,6 +40,10 @@ struct Inner {
     log: Vec<&'static str>,
     fail_write: bool,
     fail_read: bool,
+    /// The namespace read fails (a full page past the bound, or the store).
+    fail_rows: bool,
+    /// Other nodes' rows, by namespace.
+    others: HashMap<NamespaceScope, Vec<NodeWindow>>,
     /// The next write commits, then answers a failure (an ambiguous commit).
     land_then_fail: bool,
 }
@@ -85,6 +89,16 @@ impl WindowPort for MapPort {
             return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
         }
         Ok(self.row(n))
+    }
+    fn rows(&self, n: &NamespaceScope) -> Result<(u64, Vec<NodeWindow>), NvStxError> {
+        let t = self.tso()?;
+        let i = self.0.lock().unwrap();
+        if i.fail_rows {
+            return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+        }
+        let mut out: Vec<NodeWindow> = i.rows.get(n).map(|(w, _)| w.clone()).into_iter().collect();
+        out.extend(i.others.get(n).cloned().unwrap_or_default());
+        Ok((t, out))
     }
     fn write(
         &self,
@@ -398,4 +412,178 @@ fn q90_a_failed_settle_is_retried_by_the_ticks() {
     let (row, revision) = port.row(&ns(1)).unwrap();
     assert!(row.buckets.is_empty());
     assert_eq!((revision, row.epoch), (10, 4));
+}
+
+fn reader(port: &std::sync::Arc<MapPort>, n: u8) -> NodeWindows {
+    let w = NodeWindows::new(
+        NodeId::from_bytes([n; 16]).unwrap(),
+        std::sync::Arc::clone(port) as _,
+    );
+    w.ready();
+    w
+}
+
+/// q90 Q3 ALLOW (in-process two-node bed over one metadata map): node X lists bucket 1 and answers a write; node B's
+/// read of bucket 1 waits until X published it and rewrote its row with a mark past B's arrival, then passes (a DELETE
+/// commits only then, so X's replay can never undo it). A bucket X does not list never waits, and B's own row never
+/// holds B.
+#[test]
+fn q90_another_nodes_read_waits_for_the_writers_mark_then_passes() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let x = windows(&port);
+    let places = Places::default();
+    let floor = 105;
+    places.take(bucket(1), floor);
+    assert!(x.ensure_listed(&ns(1), bucket(1), &places));
+    let b = reader(&port, 0x6B);
+    // ALLOW: an unaffected bucket passes with no wait
+    let slept = std::cell::Cell::new(0u32);
+    let count = |_: Duration| slept.set(slept.get() + 1);
+    assert!(b.hold_for(&ns(1), bucket(2), Duration::from_millis(500), &count));
+    assert_eq!(slept.get(), 0);
+    // the hot bucket waits; while B sleeps, X publishes and its next tick moves the mark past B's arrival
+    let publish = |_: Duration| {
+        slept.set(slept.get() + 1);
+        if slept.get() == 2 {
+            places.finish(bucket(1), floor);
+            x.finished();
+            x.tick(&places, Instant::now() + ROW_PERIOD);
+        }
+    };
+    assert!(b.hold_for(&ns(1), bucket(1), Duration::from_millis(500), &publish));
+    assert_eq!(slept.get(), 2);
+    assert_eq!(b.refusal_count(), 0);
+    // X's own reads never wait on X's row
+    places.take(bucket(3), 400);
+    assert!(x.ensure_listed(&ns(1), bucket(3), &places));
+    assert!(x.hold_for(&ns(1), bucket(3), Duration::ZERO, &|_| {}));
+}
+
+/// q90 Q3 DENY (writer down): X's row lists bucket 1 and is never rewritten, so B's read (or DELETE) waits out its
+/// bound and is refused as unavailable: never served the old version, never a 404 after X's 200.
+#[test]
+fn q90_a_down_writers_bucket_is_refused_on_other_nodes() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let x = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 105);
+    assert!(x.ensure_listed(&ns(1), bucket(1), &places));
+    let b = reader(&port, 0x6B);
+    let slept = std::cell::Cell::new(0u32);
+    let count = |_: Duration| slept.set(slept.get() + 1);
+    assert!(!b.hold_for(&ns(1), bucket(1), Duration::from_millis(500), &count));
+    assert_eq!((slept.get(), b.refusal_count()), (5, 1));
+    // ALLOW: another bucket of the namespace still serves
+    assert!(b.hold_for(&ns(1), bucket(2), Duration::from_millis(500), &count));
+}
+
+/// q90 Q3 DENY (Q1 review L3): a namespace whose rows cannot be read whole (a full page past the bound, or the store
+/// down) fails the barrier closed, never passes it.
+#[test]
+fn q90_a_namespace_read_that_cannot_be_whole_fails_the_barrier_closed() {
+    let port = std::sync::Arc::new(MapPort::with(|i| i.fail_rows = true));
+    let b = reader(&port, 0x6B);
+    assert!(!b.hold_for(&ns(1), bucket(1), Duration::from_millis(500), &|_| {}));
+    assert_eq!(b.refusal_count(), 1);
+    // a read that fails while waiting is refused too
+    let port = std::sync::Arc::new(MapPort::with(|i| {
+        i.others.insert(
+            ns(1),
+            vec![NodeWindow {
+                node: vec![0x5A; 16],
+                s: 100,
+                mark: 90,
+                buckets: vec![vec![1; 16]],
+                epoch: 1,
+            }],
+        );
+    }));
+    let b = reader(&port, 0x6B);
+    let fail = |_: Duration| port.0.lock().unwrap().fail_rows = true;
+    assert!(!b.hold_for(&ns(1), bucket(1), Duration::from_millis(500), &fail));
+}
+
+/// q90 Q3 DENY (given up): a place whose publication never settles (stalled, or given up until the restart's replay
+/// settles or quarantines it) keeps its floor, so X's heartbeat rewrites never move the mark past it and every other
+/// node keeps refusing the bucket: an answered write is never hidden behind a passed mark.
+#[test]
+fn q90_an_unsettled_place_holds_the_mark_and_other_nodes_keep_refusing() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let x = windows(&port);
+    let places = Places::default();
+    places.take(bucket(1), 105);
+    assert!(x.ensure_listed(&ns(1), bucket(1), &places));
+    let b = reader(&port, 0x6B);
+    let mut now = Instant::now();
+    for _ in 0..5 {
+        now += ROW_HEARTBEAT;
+        x.tick(&places, now);
+        let (row, _) = port.row(&ns(1)).unwrap();
+        assert_eq!((listed(&row), row.mark), (vec![1], 105));
+        assert!(row.s > 105);
+        assert!(!b.hold_for(&ns(1), bucket(1), Duration::ZERO, &|_| {}));
+    }
+}
+
+/// q90 Q3, the PR's latency numbers (in-process two-node bed over one metadata map, real threads and real sleeps; no
+/// TiKV, so only the barrier's own waits are measured): a GET of a bucket the writer does not list, and of a hot bucket
+/// the writer keeps writing (each read arrives just after an answered write, its publication taking 2 ms). The barrier
+/// adds nothing to the unaffected bucket and at most one row period plus the publication to the hot one.
+#[test]
+#[allow(clippy::print_stderr)]
+fn q90_barrier_latency_unaffected_and_hot_bucket() {
+    use std::sync::Arc;
+    let port = Arc::new(MapPort::with(|_| {}));
+    let x = Arc::new(windows(&port));
+    let places: Arc<Places> = Arc::new(Places::default());
+    super::node_window::spawn_ticks(
+        Arc::clone(&x),
+        Arc::clone(&places) as Arc<dyn PendingPlaces + Send + Sync>,
+        Vec::new(),
+    )
+    .unwrap();
+    let b = reader(&port, 0x6B);
+    let pct = |mut v: Vec<Duration>| {
+        v.sort();
+        let at = |q: usize| v[(v.len() * q / 100).min(v.len() - 1)];
+        (at(50), at(99))
+    };
+    let n = 30u64;
+    let mut cold = Vec::new();
+    let mut hot = Vec::new();
+    for _ in 0..n {
+        // the place's floor: a TSO completed before it was taken
+        let floor = port.tso().unwrap();
+        places.take(bucket(1), floor);
+        assert!(x.ensure_listed(&ns(1), bucket(1), &*places));
+        let (p, w) = (Arc::clone(&places), Arc::clone(&x));
+        let publisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            p.finish(bucket(1), floor);
+            w.finished();
+        });
+        let t = Instant::now();
+        assert!(b.hold_for(
+            &ns(1),
+            bucket(2),
+            Duration::from_secs(5),
+            &std::thread::sleep
+        ));
+        cold.push(t.elapsed());
+        let t = Instant::now();
+        assert!(b.hold_for(
+            &ns(1),
+            bucket(1),
+            Duration::from_secs(5),
+            &std::thread::sleep
+        ));
+        hot.push(t.elapsed());
+        publisher.join().unwrap();
+    }
+    let ((c50, c99), (h50, h99)) = (pct(cold), pct(hot));
+    eprintln!(
+        "q90 barrier latency over {n} reads: unaffected p50 {c50:?} p99 {c99:?}; hot p50 {h50:?} p99 {h99:?}"
+    );
+    assert!(c99 < Duration::from_millis(50));
+    assert!(h99 <= ROW_PERIOD * 4);
 }

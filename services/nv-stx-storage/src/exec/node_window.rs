@@ -20,10 +20,13 @@
 //!   of the bed source is settled ([`NodeWindows::settle`]): a row the crashed process left listing buckets is
 //!   rewritten without them, so they stop holding readers elsewhere.
 //!
+//! - **The barrier** (q90 Q3, [`NodeWindows::hold_for`]): another node's read, DELETE, Complete or DeleteBucket of a
+//!   bucket waits while this node's row lists it and has not settled past the request's arrival, then is refused
+//!   (retryable 503), never served stale data.
+//!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
-//! keep waiting elsewhere). The reader barrier and the lift of the multi-node fallback are Q3: until then this
-//! process takes two-sync with more than one storage node, so nothing here runs on a bed.
+//! keep waiting elsewhere); a writer that is down holds its buckets on every other node until it restarts.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -70,6 +73,12 @@ pub(crate) trait WindowPort: Send + Sync {
         ns: &NamespaceScope,
         node: NodeId,
     ) -> Result<Option<(NodeWindow, u64)>, NvStxError>;
+    /// Every node's row of `ns` at one fresh snapshot, with its timestamp (q90 Q3, the barrier's `T_R` on the first
+    /// read). A namespace with more rows than one bounded read answers is a failure, never a short answer.
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED`; the metadata store's, or a row that does not decode.
+    fn rows(&self, ns: &NamespaceScope) -> Result<(u64, Vec<NodeWindow>), NvStxError>;
     /// Writes `row` over revision `expected` (`None`: no row); the new revision.
     ///
     /// # Errors
@@ -113,6 +122,7 @@ pub(crate) struct NodeWindows {
     /// The crash replay finished: rows may be rewritten.
     ready: AtomicBool,
     two_sync: AtomicU64,
+    refusals: AtomicU64,
 }
 
 impl core::fmt::Debug for NodeWindows {
@@ -133,6 +143,7 @@ impl NodeWindows {
             dirty: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             two_sync: AtomicU64::new(0),
+            refusals: AtomicU64::new(0),
         }
     }
 
@@ -339,6 +350,70 @@ impl NodeWindows {
     }
 }
 
+impl NodeWindows {
+    /// q90 Q3, the cross-node barrier: a read, DELETE or Complete of `bucket` in `ns` on this node waits while another
+    /// node's row lists the bucket and has not settled past `T_R` ([`NodeWindow::holds`]), where `T_R` is the timestamp
+    /// of the first read of the namespace's rows, taken after the request arrived. Every acknowledged write of another
+    /// node with order below `T_R` was listed in a row committed before it, so that row is seen; it passes once that
+    /// node rewrote its row after `T_R` with a mark above it (its writes ordered below `T_R` are then published, so a
+    /// DELETE committing after the wait is never undone by that node's replay). The rows are re-read every
+    /// [`ROW_PERIOD`], at most `bound`; `false` (refused, retryable 503) when the bound runs out or a read fails,
+    /// never a pass (fail closed).
+    pub(crate) fn hold_for(
+        &self,
+        ns: &NamespaceScope,
+        bucket: BucketId,
+        bound: Duration,
+        sleep: &dyn Fn(Duration),
+    ) -> bool {
+        let key = *bucket.as_bytes();
+        let own = self.node.as_bytes().as_slice();
+        let Ok((t_r, mut rows)) = self.port.rows(ns) else {
+            return self.refused(None);
+        };
+        let mut waited = Duration::ZERO;
+        loop {
+            let holding = rows
+                .iter()
+                .filter(|w| w.node.as_slice() != own && w.holds(&key, t_r))
+                .count();
+            if holding == 0 {
+                return true;
+            }
+            if waited.saturating_add(ROW_PERIOD) > bound {
+                return self.refused(Some(holding));
+            }
+            sleep(ROW_PERIOD);
+            waited = waited.saturating_add(ROW_PERIOD);
+            match self.port.rows(ns) {
+                Ok((_, r)) => rows = r,
+                Err(_) => return self.refused(None),
+            }
+        }
+    }
+
+    fn refused(&self, holding: Option<usize>) -> bool {
+        let n = self
+            .refusals
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n == 1 || n.is_multiple_of(100) {
+            tracing::warn!(
+                refused = n,
+                holding_nodes = holding,
+                "q90: a read waited out another node's unsettled window for its bucket (or could not read the rows); \
+                 refused as unavailable"
+            );
+        }
+        false
+    }
+
+    /// Reads refused by the cross-node barrier.
+    pub(crate) fn refusal_count(&self) -> u64 {
+        self.refusals.load(Ordering::Relaxed)
+    }
+}
+
 /// The row's mark (H4): `S`, or the least floor of its pending places when that is lower; at least 1 (a body rule).
 pub(crate) fn window_mark(s: u64, floor: Option<u64>) -> u64 {
     floor.map_or(s, |f| f.min(s)).max(1)
@@ -382,6 +457,9 @@ impl WindowPort for MdWindow {
     ) -> Result<Option<(NodeWindow, u64)>, NvStxError> {
         self.rt
             .block_on(self.meta.authority().bed_node_window(ns, node))
+    }
+    fn rows(&self, ns: &NamespaceScope) -> Result<(u64, Vec<NodeWindow>), NvStxError> {
+        self.rt.block_on(self.meta.authority().bed_node_windows(ns))
     }
     fn write(
         &self,
