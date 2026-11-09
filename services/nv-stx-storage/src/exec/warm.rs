@@ -269,17 +269,16 @@ mod tests {
     #[test]
     fn a_reply_that_never_comes_parks_the_spinner_after_the_ceiling() {
         let rt = rt();
-        let w = WarmWorker::start(rt.handle(), SPIN_CEILING, Duration::ZERO);
+        // a ceiling long enough that a loaded builder's 1 ms poll still sees the spinner awake (review L3)
+        let ceiling = Duration::from_millis(500);
+        let w = WarmWorker::start(rt.handle(), ceiling, Duration::ZERO);
         until("idle at start parks", || w.parked());
         let armed = w.arm();
         let started = Instant::now();
         let hung = awaiting().expect("armed");
         until("one awaited reply wakes it", || !w.parked());
         until("it parks once the ceiling is spent", || w.parked());
-        assert!(
-            started.elapsed() >= SPIN_CEILING,
-            "parked before the ceiling"
-        );
+        assert!(started.elapsed() >= ceiling, "parked before the ceiling");
         std::thread::sleep(Duration::from_millis(20));
         assert!(w.parked(), "spun again on the same hung wait");
         drop(hung);
@@ -293,7 +292,8 @@ mod tests {
     #[test]
     fn with_a_tail_it_spins_on_after_the_last_reply_then_parks() {
         let rt = rt();
-        let w = WarmWorker::start(rt.handle(), SPIN_CEILING, Duration::from_millis(200));
+        let tail = Duration::from_secs(1);
+        let w = WarmWorker::start(rt.handle(), Duration::from_secs(3600), tail);
         until("idle at start parks", || w.parked());
         let armed = w.arm();
         let one = awaiting().expect("armed");
@@ -301,15 +301,11 @@ mod tests {
         let ended = Instant::now();
         drop(one);
         std::thread::sleep(Duration::from_millis(20));
-        assert!(
-            w.parked() == (ended.elapsed() >= Duration::from_millis(200)),
-            "parked inside the tail"
-        );
+        // `parked` is read before `elapsed`: parked now is allowed only once the tail had passed (review L2)
+        let parked = w.parked();
+        assert!(!parked || ended.elapsed() >= tail, "parked inside the tail");
         until("it parks once the tail is spent", || w.parked());
-        assert!(
-            ended.elapsed() >= Duration::from_millis(200),
-            "parked before the tail"
-        );
+        assert!(ended.elapsed() >= tail, "parked before the tail");
         drop(armed);
     }
 
