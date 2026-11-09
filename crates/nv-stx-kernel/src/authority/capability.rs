@@ -169,7 +169,7 @@ pub struct IssueRow {
 /// three multipart steps (UploadPart, Create, Abort), `ObjectPublish` only CompleteMultipartUpload. A (kind, operation)
 /// pair without a row is refused, and LIST has none (OD-AUZ-33).
 // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST has no row in v1 (no prefix binding in CapabilityBinding); MetadataRead is HEAD only
-pub const ISSUE_TABLE: [IssueRow; 10] = [
+pub const ISSUE_TABLE: [IssueRow; 12] = [
     IssueRow {
         kind: CapKind::ObjectRead,
         operation: op::GET_OBJECT,
@@ -245,6 +245,23 @@ pub const ISSUE_TABLE: [IssueRow; 10] = [
         operation: op::DELETE_OBJECT_TAGGING,
         ops: CapOps::TAG,
         access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    // S4.6 Object Lock slice 1 (the SEAM-14 owner's OK of 10 November 2026): PutObjectLegalHold binds the version the
+    // caller resolved (`Current`, or by K1 a named `Id(t)` / `Null`), exactly `LEGAL_HOLD`; GetObjectLegalHold reads
+    // through `ObjectRead`, never a `LEGAL_HOLD` token
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::PUT_OBJECT_LEGAL_HOLD,
+        ops: CapOps::LEGAL_HOLD,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectRead,
+        operation: op::GET_OBJECT_LEGAL_HOLD,
+        ops: CapOps::READ,
+        access: AccessClass::Read,
         target: TargetForm::Resolved,
     },
 ];
@@ -936,8 +953,10 @@ fn object_version(req: &IssueRequest<'_>, row: &IssueRow) -> Result<Bound, Refus
             }
             // SEAM-14 INV-AUZ-68: an `ObjectMetadata` token binds only the current version (the SEAM-14 owner's
             // condition 2), so a resolved context whose selector names a version is refused here with nothing minted,
-            // as the unresolved path refuses it
+            // as the unresolved path refuses it; a `LEGAL_HOLD` row alone may name one (S4.6 Object Lock slice 1,
+            // keyed on the row's ops, never the request's)
             if row.kind == CapKind::ObjectMetadata
+                && row.ops != CapOps::LEGAL_HOLD
                 && !matches!(
                     target,
                     ObjectTarget::Resolved {
@@ -1028,15 +1047,16 @@ fn read_from_unresolved(
             key,
             selector: PublicVersionSelector::Current,
         } => key,
-        // the tagging slice's condition 2 (SEAM-14 owner) stands: an `ObjectMetadata` token binds `Current` only
+        // the tagging slice's condition 2 (SEAM-14 owner) stands: a `TAG` `ObjectMetadata` token binds `Current` only;
+        // a `LEGAL_HOLD` one names a version by the same K1 rule as a GET (S4.6 Object Lock slice 1, owner's condition 2)
         ObjectTarget::Unresolved {
             key,
             selector: PublicVersionSelector::Id(t),
-        } if t.generation() == generation && row.kind != CapKind::ObjectMetadata => key,
+        } if t.generation() == generation && names_versions(row) => key,
         ObjectTarget::Unresolved {
             key,
             selector: PublicVersionSelector::Null,
-        } if row.kind != CapKind::ObjectMetadata => key,
+        } if names_versions(row) => key,
         _ => return Err(refused("K1", "a read generation for a named version")),
     };
     let Some(bucket) = ctx.bucket() else {
@@ -1055,6 +1075,13 @@ fn read_from_unresolved(
         },
         generation,
     )))
+}
+
+/// Whether a row's token may bind a named version (`Id(t)` or `Null`): every kind but `ObjectMetadata`, and of that
+/// kind only the `LEGAL_HOLD` row (the SEAM-14 owner's conditions: tagging binds `Current` only, 8 November 2026;
+/// legal hold names a version, 10 November 2026). Keyed on the row, never on the request.
+fn names_versions(row: &IssueRow) -> bool {
+    row.kind != CapKind::ObjectMetadata || row.ops == CapOps::LEGAL_HOLD
 }
 
 /// B3, K1: an unresolved `Current` GET binds no generation. Only `ObjectRead` with the context's operation `GetObject`

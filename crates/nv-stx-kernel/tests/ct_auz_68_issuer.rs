@@ -346,6 +346,8 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::DELETE_OBJECT => "s3:DeleteObject",
         op::PUT_OBJECT_TAGGING => "s3:PutObjectTagging",
         op::DELETE_OBJECT_TAGGING => "s3:DeleteObjectTagging",
+        op::PUT_OBJECT_LEGAL_HOLD => "s3:PutObjectLegalHold",
+        op::GET_OBJECT_LEGAL_HOLD => "s3:GetObjectLegalHold",
         op::ABORT_MULTIPART_UPLOAD => "s3:AbortMultipartUpload",
         op::CREATE_BUCKET => "s3:CreateBucket",
         op::CREATE_PRINCIPAL => "nvstx:CreateTenantPrincipal",
@@ -500,6 +502,14 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
         op::DELETE_OBJECT_TAGGING.0,
         S3OperationId::DeleteObjectTagging.code()
     );
+    assert_eq!(
+        op::PUT_OBJECT_LEGAL_HOLD.0,
+        S3OperationId::PutObjectLegalHold.code()
+    );
+    assert_eq!(
+        op::GET_OBJECT_LEGAL_HOLD.0,
+        S3OperationId::GetObjectLegalHold.code()
+    );
     // pilot multipart: the codes storage binds the claim's operation to (the lb's issue rows land with L)
     assert_eq!(
         op::CREATE_MULTIPART_UPLOAD.0,
@@ -561,6 +571,17 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
             CapKind::ObjectMetadata,
             S3OperationId::DeleteObjectTagging,
             CapOps::TAG,
+        ),
+        // S4.6 Object Lock slice 1: exactly LEGAL_HOLD for the write, the read authority for the read
+        (
+            CapKind::ObjectMetadata,
+            S3OperationId::PutObjectLegalHold,
+            CapOps::LEGAL_HOLD,
+        ),
+        (
+            CapKind::ObjectRead,
+            S3OperationId::GetObjectLegalHold,
+            CapOps::READ,
         ),
     ];
     assert_eq!(ISSUE_TABLE.len(), expected.len());
@@ -1516,6 +1537,97 @@ fn ct_auz_68_an_object_metadata_token_binds_the_current_version_and_tag_only() {
             )
         },
         "kind 14 for DeleteObject",
+    );
+}
+
+/// S4.6 Object Lock slice 1 (the SEAM-14 owner's OK of 10 November 2026). ALLOW: a PutObjectLegalHold context at
+/// `Current`, at `Id(t)` with t's own generation, and at `Null`, unresolved or resolved, issues an `ObjectMetadata`
+/// token of exactly `LEGAL_HOLD` bound to that version, which verifies at the holder for PutObjectLegalHold. DENY:
+/// `Id(t)` with another generation; `TAG | LEGAL_HOLD` and `TAG` on the legal-hold operation; a named `TAG` token; a
+/// `LEGAL_HOLD` token for PutObjectTagging (at the issuer) and presented to PutObjectTagging (at the holder).
+#[test]
+fn ct_auz_68_a_legal_hold_token_names_a_version_by_k1() {
+    let g = guards();
+    fn with<'a>(
+        ctx: &'a RequestContext,
+        g: &'a PolicyGuardSet,
+        ops: CapOps,
+        read: InternalGenerationId,
+    ) -> IssueRequest<'a> {
+        IssueRequest {
+            read_generation: Some(read),
+            ..request(ctx, g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        }
+    }
+    let spec = |selector, operation| Spec {
+        selector,
+        ..Spec::new(operation, AccessClass::Write)
+    };
+    for selector in [
+        PublicVersionSelector::Current,
+        version_selector(),
+        PublicVersionSelector::Null,
+    ] {
+        let ctx = spec(selector, op::PUT_OBJECT_LEGAL_HOLD).unresolved();
+        let c = issued(&with(&ctx, &g, CapOps::LEGAL_HOLD, generation()));
+        let at = |op: OperationCode, ops: CapOps| {
+            at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(NS),
+                generation(),
+                range(0, 0),
+                op,
+                ops,
+            )
+        };
+        let v = at(op::PUT_OBJECT_LEGAL_HOLD, CapOps::LEGAL_HOLD).unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectMetadata, "{selector:?}");
+        assert_eq!(v.body().ops, CapOps::LEGAL_HOLD);
+        assert_eq!(v.body().binding.generation, generation().into());
+        assert!(
+            at(op::PUT_OBJECT_TAGGING, CapOps::TAG).is_err(),
+            "a legal-hold token presented to PutObjectTagging"
+        );
+        let resolved = spec(selector, op::PUT_OBJECT_LEGAL_HOLD).resolved();
+        let r = issued(&request(
+            &resolved,
+            &g,
+            CapKind::ObjectMetadata,
+            CapOps::LEGAL_HOLD,
+            range(0, 0),
+            None,
+        ));
+        let _ = r;
+    }
+    let named = spec(version_selector(), op::PUT_OBJECT_LEGAL_HOLD).unresolved();
+    refused(
+        &with(&named, &g, CapOps::LEGAL_HOLD, tid(5)),
+        "Id(t) at another generation",
+    );
+    refused(
+        &with(
+            &named,
+            &g,
+            CapOps::TAG.with(CapOps::LEGAL_HOLD),
+            generation(),
+        ),
+        "TAG | LEGAL_HOLD",
+    );
+    refused(
+        &with(&named, &g, CapOps::TAG, generation()),
+        "TAG on the legal-hold operation",
+    );
+    let tag_named = spec(version_selector(), op::PUT_OBJECT_TAGGING).unresolved();
+    refused(
+        &with(&tag_named, &g, CapOps::TAG, generation()),
+        "TAG at Id",
+    );
+    let tag = spec(PublicVersionSelector::Current, op::PUT_OBJECT_TAGGING).unresolved();
+    refused(
+        &with(&tag, &g, CapOps::LEGAL_HOLD, generation()),
+        "LEGAL_HOLD for PutObjectTagging",
     );
 }
 

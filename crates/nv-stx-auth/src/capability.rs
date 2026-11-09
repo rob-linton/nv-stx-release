@@ -111,7 +111,8 @@ impl CapKind {
             Self::MetadataRead => CapOps::HEAD.0 | CapOps::LIST.0,
             Self::ObjectDelete => CapOps::DELETE.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
-            Self::ObjectMetadata => CapOps::TAG.0,
+            // TAG or LEGAL_HOLD, never both (check_ops; the SEAM-14 owner's condition 1 for legal hold)
+            Self::ObjectMetadata => CapOps::TAG.0 | CapOps::LEGAL_HOLD.0,
             Self::WriterLock => CapOps::LOCK.0,
         })
     }
@@ -144,7 +145,10 @@ impl CapOps {
     pub const TAG: Self = Self(1 << 9);
     /// Bit 10: acquire, heartbeat or release one key's writer lock (kind 15 only; the token's operation says which).
     pub const LOCK: Self = Self(1 << 10);
-    const KNOWN: u32 = 0x7FF;
+    /// Bit 11 (S4.6 Object Lock slice 1; the SEAM-14 owner's OK of 10 November 2026): set or clear one version's legal
+    /// hold (kind 14 only, alone: PutObjectLegalHold). It authorizes no read and no tag write.
+    pub const LEGAL_HOLD: Self = Self(1 << 11);
+    const KNOWN: u32 = 0xFFF;
 
     /// The union of two sets.
     pub const fn with(self, other: Self) -> Self {
@@ -437,6 +441,10 @@ fn body_code() -> Result<StructCode, AuthError> {
 
 fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
     if ops.0 == 0 || ops.0 & !CapOps::KNOWN != 0 || !kind.allowed_ops().contains(ops) {
+        return Err(invalid());
+    }
+    // SEAM-14 INV-AUZ-68: a kind 14 token is a tag write or a legal-hold write, never both (owner's condition 1)
+    if kind == CapKind::ObjectMetadata && ops != CapOps::TAG && ops != CapOps::LEGAL_HOLD {
         return Err(invalid());
     }
     Ok(())
@@ -2201,8 +2209,33 @@ mod object_metadata_kind {
         ] {
             assert!(check_ops(kind, CapOps::TAG).is_err(), "{kind:?}");
         }
-        // DENY: LOCK (bit 10) is kind 15's alone, and the bit above it is unknown
+        // DENY: LOCK (bit 10) is kind 15's alone, and the bit above LEGAL_HOLD (11) is unknown
         assert!(check_ops(CapKind::ObjectMetadata, CapOps::LOCK).is_err());
-        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 11)).is_err());
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 12)).is_err());
+    }
+
+    /// S4.6 Object Lock slice 1 (the SEAM-14 owner's condition 1): ALLOW a kind 14 token of exactly `LEGAL_HOLD`;
+    /// DENY `TAG | LEGAL_HOLD`, `LEGAL_HOLD` with any other op, and `LEGAL_HOLD` on every other kind.
+    #[test]
+    fn kind_14_carries_legal_hold_alone_and_never_with_tag() {
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps::LEGAL_HOLD).is_ok());
+        for ops in [
+            CapOps::TAG.with(CapOps::LEGAL_HOLD),
+            CapOps::LEGAL_HOLD.with(CapOps::READ),
+            CapOps::LEGAL_HOLD.with(CapOps::DELETE),
+        ] {
+            assert!(check_ops(CapKind::ObjectMetadata, ops).is_err(), "{ops:?}");
+        }
+        for kind in [
+            CapKind::ObjectRead,
+            CapKind::ObjectStage,
+            CapKind::ObjectPublish,
+            CapKind::MetadataRead,
+            CapKind::ObjectDelete,
+            CapKind::BucketAdmin,
+            CapKind::WriterLock,
+        ] {
+            assert!(check_ops(kind, CapOps::LEGAL_HOLD).is_err(), "{kind:?}");
+        }
     }
 }

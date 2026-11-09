@@ -72,6 +72,12 @@ pub mod op {
     pub const PUT_OBJECT_TAGGING: OperationCode = OperationCode(27);
     /// SEAM-07 §3.9 `DeleteObjectTagging` (S4.6 tagging slice 2).
     pub const DELETE_OBJECT_TAGGING: OperationCode = OperationCode(28);
+    /// SEAM-07 §3.9 `PutObjectLegalHold` (S4.6 Object Lock slice 1: a kind 14 `ObjectMetadata` token of exactly
+    /// `LEGAL_HOLD`, which may name a version; the SEAM-14 owner's OK of 10 November 2026).
+    pub const PUT_OBJECT_LEGAL_HOLD: OperationCode = OperationCode(44);
+    /// SEAM-07 §3.9 `GetObjectLegalHold` (S4.6 Object Lock slice 1): an `ObjectRead` token, the read authority, never
+    /// a `LEGAL_HOLD` one (the SEAM-14 owner's condition 3).
+    pub const GET_OBJECT_LEGAL_HOLD: OperationCode = OperationCode(45);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.
