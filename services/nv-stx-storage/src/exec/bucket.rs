@@ -102,7 +102,11 @@ pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refus
             name: t.name.clone(),
         }),
         // WP-D0-17 PR-2: a policy write names an existing bucket, as a delete does (the token's operation says which)
-        px::BUCKET_OP_DELETE | px::BUCKET_OP_PUT_POLICY | px::BUCKET_OP_DELETE_POLICY => {
+        // S4.6 slice 1: so does a versioning write
+        px::BUCKET_OP_DELETE
+        | px::BUCKET_OP_PUT_POLICY
+        | px::BUCKET_OP_DELETE_POLICY
+        | px::BUCKET_OP_PUT_VERSIONING => {
             let bucket = id16(&t.bucket)
                 .and_then(|b| BucketId::from_bytes(b).ok())
                 .ok_or_else(structure)?;
@@ -121,6 +125,7 @@ pub(crate) fn operation_of(
         px::BUCKET_OP_DELETE => Ok(authority::op::DELETE_BUCKET),
         px::BUCKET_OP_PUT_POLICY => Ok(authority::op::PUT_BUCKET_POLICY),
         px::BUCKET_OP_DELETE_POLICY => Ok(authority::op::DELETE_BUCKET_POLICY),
+        px::BUCKET_OP_PUT_VERSIONING => Ok(authority::op::PUT_BUCKET_VERSIONING),
         _ => Err(structure()),
     }
 }

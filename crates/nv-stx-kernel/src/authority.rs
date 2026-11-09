@@ -84,6 +84,9 @@ pub mod op {
     pub const PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
     /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
     pub const DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
+    /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1: a kind 13 `BucketAdmin` token naming its bucket; the change
+    /// is the versioning provider's to admit).
+    pub const PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
     /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `CreateTenantPrincipal` (55; SEAM-07 row owed in nv-stx's docs
     /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
     /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.

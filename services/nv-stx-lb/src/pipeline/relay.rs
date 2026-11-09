@@ -153,6 +153,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::UploadPart
             | S3OperationId::CompleteMultipartUpload
             | S3OperationId::PutBucketPolicy
+            | S3OperationId::PutBucketVersioning
     )
 }
 

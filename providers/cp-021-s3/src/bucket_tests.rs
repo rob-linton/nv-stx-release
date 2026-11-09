@@ -621,3 +621,108 @@ fn create_tenant_principal_renders_the_secret_once_in_the_body_only() {
         assert!(r.header("content-type").is_none());
     }
 }
+
+/// S4.6 slice 1: the `VersioningConfiguration` a stock AWS SDK sends (oracle: the AWS PutBucketVersioning request
+/// shape, written as literals). PRESERVE: Enabled and Suspended, with the declaration and namespace, and with
+/// `MfaDelete` `Disabled`. DENY: no Status (nothing to change), an unknown state, a second Status, an unknown element,
+/// a DTD, trailing bytes, an over-bound and an empty body; `MfaDelete` `Enabled` is 501, never ignored.
+#[test]
+fn parse_versioning_preserve_and_deny() {
+    let ns = "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"";
+    let doc =
+        |inner: &str| format!("<VersioningConfiguration {ns}>{inner}</VersioningConfiguration>");
+    assert_eq!(
+        parse_versioning(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
+                doc("<Status>Enabled</Status>")
+            )
+            .as_bytes()
+        )
+        .expect("Enabled"),
+        VersioningStatus::Enabled
+    );
+    assert_eq!(
+        parse_versioning(doc("<Status>Suspended</Status>").as_bytes()).expect("Suspended"),
+        VersioningStatus::Suspended
+    );
+    assert_eq!(
+        parse_versioning(doc("<MfaDelete>Disabled</MfaDelete><Status>Enabled</Status>").as_bytes())
+            .expect("MfaDelete Disabled"),
+        VersioningStatus::Enabled
+    );
+    assert_eq!(VersioningStatus::Enabled.wire(), 2);
+    assert_eq!(VersioningStatus::Suspended.wire(), 3);
+    for bad in [
+        doc(""),
+        doc("<Status>enabled</Status>"),
+        doc("<Status>Enabled</Status><Status>Suspended</Status>"),
+        doc("<Status>Enabled</Status><Other>x</Other>"),
+        format!("<!DOCTYPE x>{}", doc("<Status>Enabled</Status>")),
+        format!("{}<x/>", doc("<Status>Enabled</Status>")),
+        format!("{}{}", doc("<Status>Enabled</Status>"), " ".repeat(1024)),
+    ] {
+        assert_eq!(
+            code(parse_versioning(bad.as_bytes())),
+            codes::S3_XML_MALFORMED,
+            "{bad}"
+        );
+    }
+    assert_eq!(code(parse_versioning(b"")), codes::S3_MISSING_BODY);
+    assert_eq!(
+        code(parse_versioning(
+            doc("<Status>Enabled</Status><MfaDelete>Enabled</MfaDelete>").as_bytes()
+        )),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+}
+
+/// S4.6 slice 1: PutBucketVersioning's head. PRESERVE: a body with an SDK's Content-MD5, and with none. DENY: an
+/// `x-amz-mfa` header (501), an empty body, a body over 1 KiB (from its declared length), a bad bucket name. And the
+/// success is `200` with no body.
+#[test]
+fn put_bucket_versioning_args_preserve_and_deny() {
+    let put = |bucket: &[u8], framing, headers| {
+        put_bucket_versioning_args(&req(
+            S3OperationId::PutBucketVersioning,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    let n = Framing::Length(120);
+    assert_eq!(put(b"photos", n, vec![]).expect("no digest").body_len, 120);
+    assert!(matches!(
+        put(
+            b"photos",
+            n,
+            vec![(b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg==")]
+        )
+        .map(|a| a.digest),
+        Ok(Some(BodyDigest::Md5(_)))
+    ));
+    assert_eq!(
+        code(put(b"photos", n, vec![(b"x-amz-mfa", b"1234 567890")])),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    assert_eq!(
+        code(put(b"photos", Framing::Length(0), vec![])),
+        codes::S3_MISSING_BODY
+    );
+    assert_eq!(
+        code(put(
+            b"photos",
+            Framing::Length(VERSIONING_BODY_MAX + 1),
+            vec![]
+        )),
+        codes::S3_XML_MALFORMED
+    );
+    assert!(put(b"photos", Framing::Length(VERSIONING_BODY_MAX), vec![]).is_ok());
+    assert_eq!(code(put(b"Bad_Name", n, vec![])), dm::DM_INVALID_NAME);
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let r = a.render_success(SuccessOutcome::PutBucketVersioning, &rid());
+    assert_eq!((r.status, r.body.len()), (200, 0));
+}

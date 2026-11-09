@@ -86,6 +86,9 @@ pub(crate) mod entropy;
 pub(crate) mod failpoint;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod serve;
+// S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
+#[cfg(any(test, feature = "bed-config-source"))]
+pub(crate) mod versioning;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spans;
