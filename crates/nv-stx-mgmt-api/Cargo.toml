@@ -17,6 +17,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # SEAM-18 §3.2 (CT-TEL-03): `auth::Secret` implements nv_stx_telemetry::scope::NeverEmit (the allowlisted L1 edge)
 nv-stx-telemetry = { workspace = true }
+# L1 same-layer edge (layers.toml `["nv-stx-mgmt-api", "nv-stx-config"]`): `scc::check_hello_ack` takes SEAM-19's
+# per-launch `InstanceToken` (SEAM-19 §3.6-§3.7; SEAM-17 §3.21.1)
+nv-stx-config = { workspace = true }
+# `scc`: the service-control.proto mirror (SEAM-17 §3.21.1), prost derive only (no prost-build, no protoc, no build.rs)
+prost = { workspace = true }
 
 [features]
 client = []
@@ -27,7 +32,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-17"]
-seams-consumed = ["SEAM-02", "SEAM-20"]
+seams-consumed = ["SEAM-02", "SEAM-19", "SEAM-20"]
 layer          = "codec"
 role           = "library"
 unsafe-policy  = "forbid"

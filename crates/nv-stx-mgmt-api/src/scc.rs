@@ -1,0 +1,357 @@
+//! The supervisor-channel (SCC) message set, first slice (SEAM-17 §3.21.1; packetization SEAM-19 §3.7).
+//!
+//! - **Schema.** `schemas/rpc/mgmt/v1/service-control.proto` (package `nvstx.mgmt.scc.v1`). The prost mirrors below
+//!   are hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-scc/v1/`, which
+//!   `tools/fixture-ref/mgmt_scc.py` lays without a protobuf library (`tests/ct_mgt_64_scc_messages.rs`).
+//! - **Messages.** `Hello`/`HelloAck` (session start and launch proof) and `KmsAdmin`/`KmsAdminResult` (the SEAM-22
+//!   §3.19 administration relay, carried opaquely). The other §3.21.1 messages take later `ScMessage.body` tags.
+//! - **Packets.** Exactly one [`ScMessage`] per `SOCK_SEQPACKET` packet, at most [`MAX_PACKET_BYTES`], no `nvrpc/1`
+//!   framing. [`decode_packet`] refuses a longer packet before it decodes any byte and refuses an envelope with no
+//!   known body; [`encode_packet`] refuses to produce a longer one.
+//! - **Launch proof.** [`check_hello_ack`] is the agent's pure check of a role's `HelloAck`: protocol major, role,
+//!   pid, the per-launch [`InstanceToken`] (constant-time), digest, release and capability forms.
+//! - **KMS relay.** [`may_relay_kms_admin`]: the agent relays `KmsAdmin` only to a KMS role that offered
+//!   [`CAP_KMS_ADMIN_V1`].
+//!
+//! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
+
+use core::fmt;
+
+use nv_stx_config::instance_token::{INSTANCE_TOKEN_LEN, InstanceToken};
+use prost::Message as _;
+
+/// SCC protocol major this build speaks; a `Hello`/`HelloAck` with another major is refused (SEAM-17 §5).
+pub const SCC_PROTOCOL_MAJOR: u32 = 1;
+/// SCC protocol minor this build speaks; any minor of the same major is accepted.
+pub const SCC_PROTOCOL_MINOR: u32 = 0;
+/// Largest SCC packet, in bytes: one message per packet, at most 64 KiB (SEAM-19 §3.7; SEAM-17 §3.21.1).
+pub const MAX_PACKET_BYTES: usize = 65_536;
+/// Longest `HelloAck.release_version`, in bytes.
+pub const MAX_RELEASE_VERSION_BYTES: usize = 64;
+/// Most `HelloAck.capabilities` entries.
+pub const MAX_CAPABILITIES: usize = 32;
+/// Longest `HelloAck.capabilities` entry, in bytes.
+pub const MAX_CAPABILITY_BYTES: usize = 64;
+/// Length of `HelloAck.loaded_artifact_digest` (SEAM-02 §3.7b `ArtifactDigest`, raw).
+pub const ARTIFACT_DIGEST_LEN: usize = 32;
+/// The capability a KMS role offers in `HelloAck.capabilities` when it accepts `KmsAdmin` over its SCC.
+pub const CAP_KMS_ADMIN_V1: &str = "kms-admin.v1";
+
+/// One SCC packet (`nvstx.mgmt.scc.v1.ScMessage`).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ScMessage {
+    /// The one message; `None` for an empty envelope or one whose only tag this version does not know.
+    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4")]
+    pub body: Option<ScBody>,
+}
+
+/// `ScMessage.body`. Tags 5 and up are reserved for the other §3.21.1 messages.
+#[derive(Clone, PartialEq, ::prost::Oneof)]
+pub enum ScBody {
+    /// Agent → role.
+    #[prost(message, tag = "1")]
+    Hello(Hello),
+    /// Role → agent.
+    #[prost(message, tag = "2")]
+    HelloAck(HelloAck),
+    /// Agent → nv-stx-kms.
+    #[prost(message, tag = "3")]
+    KmsAdmin(KmsAdmin),
+    /// nv-stx-kms → agent.
+    #[prost(message, tag = "4")]
+    KmsAdminResult(KmsAdminResult),
+}
+
+/// Session start, agent → role.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Hello {
+    /// Protocol major ([`SCC_PROTOCOL_MAJOR`]).
+    #[prost(uint32, tag = "1")]
+    pub protocol_major: u32,
+    /// Protocol minor.
+    #[prost(uint32, tag = "2")]
+    pub protocol_minor: u32,
+}
+
+impl Hello {
+    /// The `Hello` this build sends.
+    pub const fn current() -> Self {
+        Self {
+            protocol_major: SCC_PROTOCOL_MAJOR,
+            protocol_minor: SCC_PROTOCOL_MINOR,
+        }
+    }
+}
+
+/// `nvstx.mgmt.scc.v1.Role`: the role service answering on a supervisor socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Role {
+    /// 0: refused.
+    Unspecified = 0,
+    /// nv-stx-lb.
+    Lb = 1,
+    /// nv-stx-storage.
+    Storage = 2,
+    /// nv-stx-kms.
+    Kms = 3,
+}
+
+/// Session start and launch proof, role → agent. `Debug` prints no byte of `instance_token`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct HelloAck {
+    /// Protocol major; must equal [`SCC_PROTOCOL_MAJOR`].
+    #[prost(uint32, tag = "1")]
+    pub protocol_major: u32,
+    /// Protocol minor.
+    #[prost(uint32, tag = "2")]
+    pub protocol_minor: u32,
+    /// [`Role`] as its wire value.
+    #[prost(enumeration = "Role", tag = "3")]
+    pub role: i32,
+    /// The role process's pid; not 0.
+    #[prost(uint32, tag = "4")]
+    pub pid: u32,
+    /// The per-launch token from the unit environment: exactly 32 bytes, not all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub instance_token: Vec<u8>,
+    /// The loaded release's `ArtifactDigest`: exactly 32 bytes, not all zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub loaded_artifact_digest: Vec<u8>,
+    /// The loaded release's version text: 1..=64 bytes of printable ASCII.
+    #[prost(string, tag = "7")]
+    pub release_version: String,
+    /// Offered capabilities: at most 32, each 1..=64 bytes of printable ASCII without spaces; unknown ones ignored.
+    #[prost(string, repeated, tag = "8")]
+    pub capabilities: Vec<String>,
+}
+
+impl fmt::Debug for HelloAck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HelloAck")
+            .field("protocol_major", &self.protocol_major)
+            .field("protocol_minor", &self.protocol_minor)
+            .field("role", &self.role)
+            .field("pid", &self.pid)
+            .field(
+                "instance_token",
+                &format_args!("<redacted {} bytes>", self.instance_token.len()),
+            )
+            .field("loaded_artifact_digest", &self.loaded_artifact_digest)
+            .field("release_version", &self.release_version)
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
+}
+
+/// SEAM-22 §3.19 `KmsAdminRequest`, protobuf-encoded and opaque to the relaying agent (agent → nv-stx-kms).
+/// `Debug` prints only the length.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct KmsAdmin {
+    /// The encoded `KmsAdminRequest`, unchanged.
+    #[prost(bytes = "vec", tag = "1")]
+    pub request: Vec<u8>,
+}
+
+impl fmt::Debug for KmsAdmin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KmsAdmin {{ request: <{} bytes> }}", self.request.len())
+    }
+}
+
+/// SEAM-22 §3.19 `KmsAdminResult`, protobuf-encoded and opaque to the relaying agent (nv-stx-kms → agent).
+/// `Debug` prints only the length.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct KmsAdminResult {
+    /// The encoded `KmsAdminResult`, unchanged.
+    #[prost(bytes = "vec", tag = "1")]
+    pub result: Vec<u8>,
+}
+
+impl fmt::Debug for KmsAdminResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "KmsAdminResult {{ result: <{} bytes> }}",
+            self.result.len()
+        )
+    }
+}
+
+/// Why an SCC packet or `HelloAck` was refused. Carries no token byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SccRefusal {
+    /// The packet is longer than [`MAX_PACKET_BYTES`]; nothing was decoded (or encoded).
+    Oversize {
+        /// The packet length.
+        len: usize,
+    },
+    /// The bytes are not a valid `ScMessage` encoding.
+    Malformed,
+    /// The envelope holds no body this version knows.
+    EmptyEnvelope,
+    /// The protocol major differs from [`SCC_PROTOCOL_MAJOR`].
+    ProtocolMajor {
+        /// The major received.
+        got: u32,
+    },
+    /// `role` is 0 or not a known [`Role`].
+    RoleInvalid {
+        /// The wire value received.
+        got: i32,
+    },
+    /// `role` is valid but not the role launched on this socket.
+    RoleMismatch,
+    /// `pid` is 0.
+    PidZero,
+    /// `instance_token` is not 32 bytes, or is all zero.
+    TokenMalformed,
+    /// `instance_token` is well formed but not the current launch's token.
+    TokenMismatch,
+    /// `loaded_artifact_digest` is not 32 bytes, or is all zero.
+    DigestMalformed,
+    /// `release_version` is empty, too long or not printable ASCII.
+    ReleaseVersionMalformed,
+    /// `capabilities` has too many entries, or an entry is empty, too long or not printable ASCII without spaces.
+    CapabilitiesMalformed,
+}
+
+impl fmt::Display for SccRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Oversize { len } => {
+                write!(f, "SCC packet of {len} bytes exceeds {MAX_PACKET_BYTES}")
+            }
+            Self::Malformed => f.write_str("SCC packet is not a valid ScMessage"),
+            Self::EmptyEnvelope => f.write_str("SCC packet holds no known message"),
+            Self::ProtocolMajor { got } => write!(
+                f,
+                "SCC protocol major {got} differs from {SCC_PROTOCOL_MAJOR}"
+            ),
+            Self::RoleInvalid { got } => write!(f, "HelloAck role {got} is not a known role"),
+            Self::RoleMismatch => f.write_str("HelloAck role is not the launched role"),
+            Self::PidZero => f.write_str("HelloAck pid is 0"),
+            Self::TokenMalformed => f.write_str("HelloAck instance_token is malformed"),
+            Self::TokenMismatch => {
+                f.write_str("HelloAck instance_token is not the current launch's")
+            }
+            Self::DigestMalformed => f.write_str("HelloAck loaded_artifact_digest is malformed"),
+            Self::ReleaseVersionMalformed => f.write_str("HelloAck release_version is malformed"),
+            Self::CapabilitiesMalformed => f.write_str("HelloAck capabilities are malformed"),
+        }
+    }
+}
+
+impl std::error::Error for SccRefusal {}
+
+/// Decodes one SCC packet. A packet over [`MAX_PACKET_BYTES`] is refused before any byte is decoded; an envelope
+/// without a known body is refused.
+///
+/// # Errors
+/// [`SccRefusal::Oversize`], [`SccRefusal::Malformed`] or [`SccRefusal::EmptyEnvelope`].
+pub fn decode_packet(packet: &[u8]) -> Result<ScBody, SccRefusal> {
+    if packet.len() > MAX_PACKET_BYTES {
+        return Err(SccRefusal::Oversize { len: packet.len() });
+    }
+    let msg = ScMessage::decode(packet).map_err(|_| SccRefusal::Malformed)?;
+    msg.body.ok_or(SccRefusal::EmptyEnvelope)
+}
+
+/// Encodes one SCC packet; refuses one that would exceed [`MAX_PACKET_BYTES`].
+///
+/// # Errors
+/// [`SccRefusal::Oversize`].
+pub fn encode_packet(body: ScBody) -> Result<Vec<u8>, SccRefusal> {
+    let msg = ScMessage { body: Some(body) };
+    let len = msg.encoded_len();
+    if len > MAX_PACKET_BYTES {
+        return Err(SccRefusal::Oversize { len });
+    }
+    Ok(msg.encode_to_vec())
+}
+
+/// The role side's check of the agent's `Hello`: the major must match.
+///
+/// # Errors
+/// [`SccRefusal::ProtocolMajor`].
+pub fn check_hello(hello: &Hello) -> Result<(), SccRefusal> {
+    if hello.protocol_major != SCC_PROTOCOL_MAJOR {
+        return Err(SccRefusal::ProtocolMajor {
+            got: hello.protocol_major,
+        });
+    }
+    Ok(())
+}
+
+/// The agent's check of a role's `HelloAck` (SEAM-17 §3.21.1; SEAM-19 §3.7 peer check): it manages the role only if
+/// this passes. `expected` is the token the agent generated for the current launch of the unit behind this socket and
+/// `expected_role` the role it launched there.
+///
+/// # Errors
+/// The first rule broken, in this order: protocol major, role form, role match, pid, token form, token match (constant
+/// time over the 32 bytes), digest, release version, capabilities.
+pub fn check_hello_ack(
+    expected: &InstanceToken,
+    expected_role: Role,
+    ack: &HelloAck,
+) -> Result<(), SccRefusal> {
+    if ack.protocol_major != SCC_PROTOCOL_MAJOR {
+        return Err(SccRefusal::ProtocolMajor {
+            got: ack.protocol_major,
+        });
+    }
+    let role = match Role::try_from(ack.role) {
+        Ok(Role::Unspecified) | Err(_) => return Err(SccRefusal::RoleInvalid { got: ack.role }),
+        Ok(r) => r,
+    };
+    if role != expected_role {
+        return Err(SccRefusal::RoleMismatch);
+    }
+    if ack.pid == 0 {
+        return Err(SccRefusal::PidZero);
+    }
+    // SEAM-19 §3.7: a token of the wrong length or all zero is malformed, never compared.
+    if ack.instance_token.len() != INSTANCE_TOKEN_LEN || all_zero(&ack.instance_token) {
+        return Err(SccRefusal::TokenMalformed);
+    }
+    // SEAM-17 §3.21.1: the agent refuses to manage a role whose token differs from the current launch's.
+    if !expected.matches_wire(&ack.instance_token) {
+        return Err(SccRefusal::TokenMismatch);
+    }
+    if ack.loaded_artifact_digest.len() != ARTIFACT_DIGEST_LEN
+        || all_zero(&ack.loaded_artifact_digest)
+    {
+        return Err(SccRefusal::DigestMalformed);
+    }
+    let rv = ack.release_version.as_bytes();
+    if rv.is_empty()
+        || rv.len() > MAX_RELEASE_VERSION_BYTES
+        || !rv.iter().all(|c| (0x20..=0x7e).contains(c))
+    {
+        return Err(SccRefusal::ReleaseVersionMalformed);
+    }
+    if ack.capabilities.len() > MAX_CAPABILITIES
+        || !ack.capabilities.iter().all(|c| {
+            !c.is_empty()
+                && c.len() <= MAX_CAPABILITY_BYTES
+                && c.bytes().all(|b| b.is_ascii_graphic())
+        })
+    {
+        return Err(SccRefusal::CapabilitiesMalformed);
+    }
+    Ok(())
+}
+
+/// Whether the agent may relay `KmsAdmin` to the role behind `ack`: only a KMS role that offered exactly
+/// [`CAP_KMS_ADMIN_V1`]. Other capability strings are ignored; without it there is no relay. Use it on an ack that
+/// [`check_hello_ack`] accepted.
+pub fn may_relay_kms_admin(ack: &HelloAck) -> bool {
+    ack.role == i32::from(Role::Kms) && ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1)
+}
+
+fn all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == 0)
+}
