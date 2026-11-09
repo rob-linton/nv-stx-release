@@ -2672,7 +2672,6 @@ mod bed_rerun {
                         lb_service().admission,
                         &permit_abc(),
                         audit_ok(),
-                        LAST_MODIFIED_NS,
                         fx.at(3),
                     ));
                     assert!(
@@ -2684,23 +2683,73 @@ mod bed_rerun {
                 let store = MemStore::default();
                 let mut put = open(&mut fx, &store, 3);
                 send(&fx, &mut put, b"abc");
+                // S6.22 slice A: a TSO taken before the permit; the PUT's order stamp is its permit view's own, later
+                let before = nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso();
                 match bed_view::block(put.permit_early(
                     &fx.s,
                     &reads,
                     lb_service().admission,
                     &permit_abc(),
                     audit_ok(),
-                    LAST_MODIFIED_NS,
                     fx.at(3),
                 )) {
                     Early::Acked(c, job) => {
                         assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+                        assert!(
+                            job.committed_at_ns > super::route_put::tso_ns(before),
+                            "ordered after a TSO taken before its permit"
+                        );
                         assert_eq!(job.ready.receipts().len(), 1);
                         assert_eq!(job.commit_id, put.commit_id());
                     }
                     other => panic!("not answered: {other:?}"),
                 }
                 assert_eq!(put.state(), PutState::Committed);
+            }
+
+            /// S6.22 slice A, DENY (XO): a PUT whose permit view took no TSO of its own is refused retryable
+            /// (`AuthorityUnavailable`, `MD_AUTHORITY_UNAVAILABLE`), never answered and never stamped from a clock; and
+            /// with option (A) configured a two-sync PUT or Complete with no TSO gets no commit time (`commit_time` is
+            /// `None`: refused, never the wall clock). PRESERVE: the same PUT over a store that takes a TSO is answered
+            /// early (`a_precondition_put_is_never_answered_early`), and with option (A) off the commit time is
+            /// answered as before.
+            #[test]
+            fn a_put_with_no_tso_is_refused_retryable_and_never_stamped_from_the_wall_clock() {
+                let stand_ins = bed_view::fixture();
+                let mut store = bed_view::store(BucketState::Active);
+                store.set_no_tso(true);
+                let reads = ExecReads::new(store, &stand_ins);
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let mut put = open(&mut fx, &data, 3);
+                send(&fx, &mut put, b"abc");
+                assert!(put.early_eligible(), "harness: the stream is eligible");
+                match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &permit_abc(),
+                    audit_ok(),
+                    fx.at(3),
+                )) {
+                    Early::Answer(PutAnswer::Refused(r)) => {
+                        assert_eq!(r.status, RpcStatus::AuthorityUnavailable);
+                        assert_eq!(r.error.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+                    }
+                    other => panic!("answered with no TSO: {other:?}"),
+                }
+                assert_ne!(put.state(), PutState::Committed);
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let scope = put.read_scope().0;
+                assert_eq!(
+                    super::route_put::commit_time(&reads, rt.handle(), &scope, true),
+                    None,
+                    "option (A) configured: no TSO, no commit time"
+                );
+                assert!(
+                    super::route_put::commit_time(&reads, rt.handle(), &scope, false).is_some(),
+                    "option (A) off: the commit time as before"
+                );
             }
         }
     }

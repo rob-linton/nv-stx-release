@@ -623,13 +623,14 @@ where
             nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
         )));
     };
+    // S6.22 slice A: the PUT registered its place above (`bench.start`) before its permit view's TSO, which is its
+    // order stamp: every guard is decided at that timestamp, and its commit time is that TSO's
     match a.rt.block_on(put.permit_early(
         a.session,
         a.reads,
         a.lb_admission,
         p,
         audit,
-        committed_at_ns(),
         Instant::now(),
     )) {
         Early::Acked(c, job) => {
@@ -769,13 +770,25 @@ where
                         }
                     }
                 }
+                // S6.22 slice A: with option (A) configured a two-sync PUT is ordered by a TSO taken after its permit,
+                // as a one-sync PUT is by its view's, so the two paths' commit times share one clock (PD's)
+                #[cfg(feature = "bed-config-source")]
+                let ordered = a.bench.is_some_and(|b| b.ack.object_meta());
+                #[cfg(not(feature = "bed-config-source"))]
+                let ordered = false;
+                let Some(at_ns) = commit_time(a.reads, a.rt, &put.read_scope().0, ordered) else {
+                    return Err(failure(
+                        RpcStatus::AuthorityUnavailable,
+                        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                    ));
+                };
                 match a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
                     a.lb_admission,
                     &p,
                     audit,
-                    committed_at_ns(),
+                    at_ns,
                     a.publisher,
                     Instant::now(),
                 )) {
@@ -941,12 +954,62 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     }
 }
 
-/// A version's commit time (`committed_at_ns`, its `Last-Modified`): the bed's system clock (this module exists only in
-/// a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's [`COMMIT_CLOCK`], so it never
-/// goes backwards. Every version this process publishes takes it: a PUT on either path and a multipart Complete.
+/// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: the bed's system clock (this
+/// module exists only in a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's
+/// [`COMMIT_CLOCK`], so it never goes backwards. With option (A) configured every commit time is [`ordered_at_ns`]
+/// instead ([`commit_time`]).
 pub(crate) fn committed_at_ns() -> i64 {
     let (unix_ms, _) = crate::acceptor::bed_system_clock();
     COMMIT_CLOCK.issue(i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000)))
+}
+
+/// S6.22 slice A: PD TSO `ts` as a commit time in ns: its physical milliseconds × 10⁶ plus its logical count (18 bits,
+/// below 10⁶). Strictly increasing with the TSO, and its milliseconds are the TSO's physical time, so `Last-Modified`
+/// (`committed_at_ns / 10⁶`) is PD's time, never this host's clock (SEAM-06 INV-LK-31: nv-stx orders by no node clock).
+pub(crate) fn tso_ns(ts: u64) -> i64 {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{physical_ms, ts_at_ms};
+    let ms = physical_ms(ts);
+    let logical = ts.saturating_sub(ts_at_ms(ms));
+    i64::try_from(ms)
+        .ok()
+        .and_then(|ms| ms.checked_mul(1_000_000))
+        .zip(i64::try_from(logical).ok())
+        .and_then(|(ns, l)| ns.checked_add(l))
+        .unwrap_or(i64::MAX)
+}
+
+/// S6.22 slice A: the commit time of a write ordered at TSO `ts` (its `order_ts`), taken after the write registered:
+/// [`tso_ns`] through the process's [`COMMIT_CLOCK`] (strictly past every time it issued or observed).
+pub(crate) fn ordered_at_ns(ts: u64) -> i64 {
+    COMMIT_CLOCK.issue(tso_ns(ts))
+}
+
+/// The commit time of a write with no view TSO of its own (a two-sync PUT, whose view is folded into its publication):
+/// with option (A) configured (`ordered`), one fresh TSO from `reads` ([`ordered_at_ns`]); otherwise
+/// [`committed_at_ns`]. `None` when option (A) is configured and no TSO was read: the write is refused retryable (no
+/// TSO means no publication either), never stamped from the wall clock.
+pub(crate) fn commit_time<S, G>(
+    reads: &ExecReads<S, G>,
+    rt: &tokio::runtime::Handle,
+    scope: &nv_stx_types::scope::NamespaceScope,
+    ordered: bool,
+) -> Option<i64>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    if !ordered {
+        return Some(committed_at_ns());
+    }
+    match rt.block_on(reads.fresh_ts(scope)) {
+        Ok(Some(ts)) => Some(ordered_at_ns(ts)),
+        Ok(None) | Err(_) => {
+            tracing::warn!(
+                "OPTION (A): no TSO for a write's commit time; the write is refused (retryable)"
+            );
+            None
+        }
+    }
 }
 
 /// E3 (option (A) promotion, XO HIGH): the process's one commit clock. Option (A) orders the answered writes of a key by
@@ -965,10 +1028,11 @@ pub(crate) struct CommitClock {
 /// Residual (a) (option (A) promotion, XO ruling): the commit-clock seed of the fresh TSO the start takes before its
 /// replay (`ExecHost::hosted`'s `upto`): the TSO's physical time plus [`super::bench_ack::TSO_SKEW_MARGIN`], in ns. PD's
 /// TSO never goes back (across a PD restart or a host clock step), and every head of every path (inline, chunked,
-/// multipart, fallback, 1-sync) committed at a TSO before it, under a storage clock the skew guard holds within the
-/// margin of PD's ([`super::bench_ack::BenchAck::observe_skew`]); so a commit time issued after this seed is later
-/// than every existing head's, with no scan and no new durable state. While the wall clock is behind the seed, commit
-/// times run 1 ns apart from it (Last-Modified up to the margin ahead, right after a start).
+/// multipart, fallback, 1-sync) committed at a TSO before it. S6.22 slice A: with option (A) configured each of those
+/// heads' commit times is a TSO's ([`ordered_at_ns`]), so it is below this seed; the margin covers only heads a run
+/// with option (A) off stamped from a wall clock ahead of PD's. A commit time issued after the seed is later than
+/// every existing head's, with no scan and no new durable state (Last-Modified may lead PD's time by up to the margin
+/// right after a start, while TSOs are behind the seed).
 pub(crate) fn tso_seed_ns(tso: u64) -> i64 {
     let ms = nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(tso);
     let margin = u64::try_from(super::bench_ack::TSO_SKEW_MARGIN.as_millis()).unwrap_or(u64::MAX);
