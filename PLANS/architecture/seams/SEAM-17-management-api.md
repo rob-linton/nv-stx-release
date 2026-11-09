@@ -2915,6 +2915,12 @@ SEAM-22's draft `:rotate` spelling, and op codes are SEAM-22 §3.19's:
 `RestoreAuthority` runs through `/v1/recovery` (§3.19) and `ImportNamespaceSection` through SEAM-24 restore; neither
 has a route here.
 
+Bundle verification (S4.14 slice 1, #1619) [PROPOSED]: `nv-stx-kms backup verify --in BUNDLE --ausk-public PUBKEY` is
+local to the service binary, with no management route. Its stdout is one line, `backup verify authority=<hex>
+backup_id=<hex> recovery_generation=N sections=N signatures=ecdsa-p384-sha384 verdict=VERIFIED` or `backup verify
+verdict=REFUSED reason=<kind>` (a SEAM-22 §3.21 `RefusalKind` string), with the detail on stderr; exit codes are
+SEAM-20 §3.26's.
+
 ### 3.22 Desired configuration documents
 
 [ARCH] After enrollment the agent receives signed, versioned desired state covering networking,

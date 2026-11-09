@@ -1441,6 +1441,15 @@ ordinary TiKV/CP-023 service is unavailable (ADMIN §9.4 L320).
 the console are not needed. Sections are independently decryptable so one namespace can be restored without
 touching another [ARCH] (MVP §14 L1011; COV §9 L228).
 
+**Product reader and writer** [PROPOSED] (S4.14 slice 1, #1619): `nv-stx-kms-core::backup` holds the v1 format,
+`assemble_bundle` and `verify_bundle(bytes, ausk_public)`. Verifying needs only the bundle and the pinned AuSK public
+key: no share, no ARR, no live KMS. A bundle over 16 MiB (`BUNDLE_MAX`) is refused before parsing. Every refusal is one
+of 16 `RefusalKind` strings (`RefusalKind::as_str`): `too-large`, `bad-magic`, `unknown-format-version`, `truncated`,
+`header-field`, `section-table`, `layout`, `outside-file`, `section-digest`, `signature-block`, `trailing-bytes`,
+`unsupported-signature`, `bad-public-key`, `bad-signature`, `escrow-block`, `escrow-signature`. The service binary's
+local `nv-stx-kms backup verify` (SEAM-17 §3.21.3, SEAM-20 §3.26) is its CLI; the WP-M0-16 feasibility tool is no
+longer the only reader.
+
 **Destinations** [PROPOSED] (OD-KMS-09): (a) mandatory in M1: export to the operator through `ExportBackup`
 (`nv-stxctl keys backup export --out <file>`, a generated verb of the SEAM-17 `keys` group for `GET S/kms/backups/{backup_id}/content`; spelling SEAM-17's), stored by the operator on independent media; (b) optional: push over
 the `External` plane to a configured destination that is not this cluster's S3, TiKV or console (SFTP or HTTPS

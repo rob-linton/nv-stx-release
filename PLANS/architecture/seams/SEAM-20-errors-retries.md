@@ -1992,6 +1992,7 @@ nv-stxctl exit codes (`schemas/errors/cli-exit-codes.v1.toml`) [PROPOSED] (OD-ER
 | A suite the caller did not request (`test --host-only` leaves out the physical suite) is reported as `not_requested` and does not count toward the exit; a host-only result is labelled `unit`, records the host triple, and is generic-host unit evidence (x86_64 or arm64; D35), never card or integration evidence (SEAM-16 INV-EXT-68). A physical suite with no `D/runs` client in the build is `ERR_NOT_AVAILABLE`, so unsupported (22) | [PROPOSED] |
 | A suite that executed no test is `NO DATA`, never `PASS` (SEAM-01 §3.20: `PASS` needs at least one assertion, and every assertion passed) | [PROPOSED] |
 | Planned PDK interfaces missing in the actual build are reported `NOT_AVAILABLE` (`ERR_NOT_AVAILABLE`) | [ARCH] (DIST §3 L94) |
+| `nv-stx-kms backup verify` (the service binary's local verb, SEAM-22 §3.21, SEAM-17 §3.21.3) exits 0 verified, 1 refused, 64 usage (any other flag, share flags included), 78 input unreadable | [PROPOSED] (#1619) |
 
 ### 3.27 Error telemetry
 
