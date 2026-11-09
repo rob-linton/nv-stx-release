@@ -481,21 +481,32 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // the packages store serves the upload routes, over HTTP and (WP-D1-02 E1) over the console channel
+    let packages = mgmt::package::open_for_node(
+        bed_state,
+        platform,
+        now.saturating_mul(1000),
+        node.journal.clone(),
+        devmode.clone(),
+        &share,
+        staging_budget,
+    );
+    if let Some(p) = &packages {
+        // WP-D1-03 T6a: the channel's GET /v1/system/config reads what agent.mgmt's does
+        p.set_channel_config(mgmt::package::ChannelConfig {
+            node: node.node_id,
+            footprint: footprint.clone(),
+        });
+        // the core-upgrade records an earlier process left, reconciled by the loaded digest at start (SEAM-19 §3.18.2)
+        p.reconcile_upgrades(true);
+    }
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
         // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
         // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
         .with_resource_policy(Some(resources))
-        .with_packages(mgmt::package::open_for_node(
-            bed_state,
-            platform,
-            now.saturating_mul(1000),
-            node.journal.clone(),
-            devmode.clone(),
-            &share,
-            staging_budget,
-        ))
+        .with_packages(packages.clone())
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
         // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
@@ -513,7 +524,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )
             .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
             .ok()
-            .map(std::sync::Arc::new),
+            // T6a: the channel's HELLO reports the node's mode and development epoch
+            .map(|h| {
+                std::sync::Arc::new(
+                    h.with_devmode(devmode.clone())
+                        .with_packages(packages.clone()),
+                )
+            }),
         )
         .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]
@@ -649,6 +666,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             mgmt::session::Authority::Cluster,
         ))
     });
+    // management is ready (READY=1 sent, agent.mgmt serving): a committing core upgrade this process entered
+    // completes within its gate (SEAM-19 §3.18.2 R6)
+    if let Some(p) = &claim_host.packages {
+        p.set_management_ready();
+    }
     let at_stop = std::sync::Arc::clone(&claim_host);
     // slice 3b §6: after the listeners, resume the one eligible enrollment claim (never before READY, never delaying it)
     if let Some(console) = claim_host.console.clone() {
@@ -657,6 +679,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // S1.6 S6-R27: agent.admin.local's trust reprovision replaces the same store's policy
     let admin_packages = claim_host.packages.clone();
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
+    // WP-D3-17 B3 (operator ruling q74 (c)): agent.svcadmit.local, a supervised unit's development leaf issued here from
+    // the held root (refused outside Development). Bound only with the state machine open and a supervised unit's
+    // account installed; a missing group or a refused bind leaves it absent, the safe side
+    let svcadmit_path = devmode
+        .clone()
+        .and_then(|dev| crate::service_admission::start(&runtime_dir, dev, node.node_id));
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
     // change, which is the safe side (the socket's directory must be closed to group writes; a bed's umask may not be)
@@ -689,6 +717,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 // only this process's own socket is removed (SEAM-19 §3.9)
                 let _ = std::fs::remove_file(&local_path);
                 if let Some(p) = &admin_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &svcadmit_path {
                     let _ = std::fs::remove_file(p);
                 }
                 // a clean stop writes the refusal fold's outstanding counts (SEAM-18 §3.7)

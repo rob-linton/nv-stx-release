@@ -103,7 +103,8 @@ impl fmt::Debug for ArtifactDigest {
 /// `nv-stx-package`. SEAM-19 owns the meaning and the set; DM owns this declaration and its text/JSON form.
 ///
 /// Text and JSON: the kebab-case string of [`Self::as_str`]; any other string is refused (no catch-all variant). The
-/// set is append-only, a new kind being a SEAM-19 decision first.
+/// set is append-only, a new kind being a SEAM-19 decision first. A retired text form
+/// ([`RETIRED_ARTIFACT_KINDS`]) is never a kind again and never decodes as another one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serde",
@@ -119,13 +120,19 @@ pub enum ArtifactKind {
     Plugin,
     NativeDependency,
     ThirdPartyRuntime,
-    DebugTool,
     Profile,
 }
 
+/// `artifact_kind` text forms that were once valid and are retired: refused with
+/// [`DomainError::UnsupportedSchema`] (kind `unsupported_feature`), never with the unknown-text refusal, so an old
+/// peer's artifact of that kind is told "unsupported" rather than "malformed".
+///
+/// `debug-tool`: retired by operator ruling q78; never reuse.
+pub const RETIRED_ARTIFACT_KINDS: [&str; 1] = ["debug-tool"];
+
 impl ArtifactKind {
     /// Every kind, in SEAM-19's order.
-    pub const ALL: [ArtifactKind; 10] = [
+    pub const ALL: [ArtifactKind; 9] = [
         Self::Core,
         Self::DataService,
         Self::KmsService,
@@ -134,9 +141,13 @@ impl ArtifactKind {
         Self::Plugin,
         Self::NativeDependency,
         Self::ThirdPartyRuntime,
-        Self::DebugTool,
         Self::Profile,
     ];
+
+    /// Whether `s` is a retired `artifact_kind` text form ([`RETIRED_ARTIFACT_KINDS`]).
+    pub fn is_retired(s: &str) -> bool {
+        RETIRED_ARTIFACT_KINDS.contains(&s)
+    }
 
     /// The text and JSON form (SEAM-02 §3.7c).
     pub const fn as_str(self) -> &'static str {
@@ -149,7 +160,6 @@ impl ArtifactKind {
             Self::Plugin => "plugin",
             Self::NativeDependency => "native-dependency",
             Self::ThirdPartyRuntime => "third-party-runtime",
-            Self::DebugTool => "debug-tool",
             Self::Profile => "profile",
         }
     }
@@ -164,8 +174,12 @@ impl fmt::Display for ArtifactKind {
 impl FromStr for ArtifactKind {
     type Err = DomainError;
 
-    /// Exactly one of the ten text forms; another case, separator or value gives `DomainError::NonCanonicalText`.
+    /// Exactly one of the nine text forms; a retired form gives `DomainError::UnsupportedSchema`, and another case,
+    /// separator or value gives `DomainError::NonCanonicalText`.
     fn from_str(s: &str) -> Result<Self, DomainError> {
+        if Self::is_retired(s) {
+            return Err(DomainError::UnsupportedSchema);
+        }
         Self::ALL
             .into_iter()
             .find(|k| k.as_str() == s)
@@ -327,12 +341,13 @@ mod tests {
         assert_eq!(a.to_cbe().cmp(&c.to_cbe()), a.cmp(&c));
     }
 
-    /// CT-DM-34 PRESERVE: the ten values are SEAM-19 §3.14's `artifact_kind` list (OD-DEP-09), transcribed from the seam
-    /// text, and equal the manifest schema's enum, a second independent source.
+    /// CT-DM-34 PRESERVE: the nine values are SEAM-19 §3.14's `artifact_kind` list (OD-DEP-09), transcribed from the
+    /// seam text less `debug-tool` (retired by operator ruling q78), and equal the manifest schema's enum, a second
+    /// independent source.
     #[test]
     fn ct_dm_34_artifact_kind_wire_values() {
         let seam_19 = "core, data-service, kms-service, management-service, provider, plugin, native-dependency, \
-                       third-party-runtime, debug-tool, profile";
+                       third-party-runtime, profile";
         let ours: Vec<&str> = ArtifactKind::ALL.iter().map(|k| k.as_str()).collect();
         assert_eq!(ours, seam_19.split(", ").collect::<Vec<_>>());
         let schema: serde_json::Value = serde_json::from_str(include_str!(
@@ -367,6 +382,7 @@ mod tests {
             "kernel",
             "core ",
             "debug-tools",
+            "Debug-Tool",
         ] {
             assert_eq!(
                 bad.parse::<ArtifactKind>(),
@@ -374,6 +390,24 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// Operator ruling q78 DENY: the retired `debug-tool` is refused as unsupported (`DM_UNSUPPORTED_SCHEMA`, kind
+    /// `unsupported_feature`), never as a kind and never as another kind's spelling; with `serde` it does not decode.
+    #[test]
+    fn retired_debug_tool_is_refused_as_unsupported() {
+        assert!(ArtifactKind::is_retired("debug-tool"));
+        assert_eq!(
+            "debug-tool".parse::<ArtifactKind>(),
+            Err(DomainError::UnsupportedSchema)
+        );
+        assert!(
+            ArtifactKind::ALL
+                .iter()
+                .all(|k| !ArtifactKind::is_retired(k.as_str()))
+        );
+        #[cfg(feature = "serde")]
+        assert!(serde_json::from_str::<ArtifactKind>("\"debug-tool\"").is_err());
     }
 
     /// CT-DM-34 with the `serde` feature: the JSON form is the text form, and other spellings are refused.

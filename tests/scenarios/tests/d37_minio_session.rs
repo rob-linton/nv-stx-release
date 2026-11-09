@@ -1586,6 +1586,51 @@ fn deny_nproc_7_stops_before_staging() {
     product_shapes(&b, false);
 }
 
+/// The operator's core-count ramp (XO GO, 9 November 2026), ALLOW: `online_cores` 10 on a ramped card (no
+/// `nr_cpus`, 16 present, cpu0-9 online, bf3-cpu-limit still at 8) runs the whole session, and its label says the
+/// count and that it is not comparable with the 8-core records.
+#[test]
+fn allow_a_ramp_session_at_10_cores_runs_and_says_so() {
+    let b = Bed::new(
+        "ramp10",
+        json!({"ramp_cores": 10, "modes": {"nproc": 10}, "config": {"online_cores": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(
+        l["label"],
+        "MinIO arm only; 10 cores, not comparable with 8-core records; EX-D0-16 NOT met by this record"
+    );
+    assert_eq!(steps(&l, "pre").len(), 1, "{l}");
+}
+
+/// The ramp, DENY: a ramped card under a plan that does not say so (the default 8) stops at `pre.cmdline`, and a plan
+/// for 10 cores on a card with 12 online stops at `pre.nproc`; neither stages anything.
+#[test]
+fn deny_a_core_count_the_plan_does_not_name_stops_before_staging() {
+    let b = Bed::new(
+        "ramp-unnamed",
+        json!({"ramp_cores": 10, "modes": {"nproc": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.cmdline"), "{l}");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+    let b = Bed::new(
+        "ramp-12-for-10",
+        json!({"ramp_cores": 12, "modes": {"nproc": 12}, "config": {"online_cores": 10}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.nproc"), "{l}");
+    assert!(b.stop_detail().contains("nproc=12"), "the injection fired");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+}
+
 /// P2: a second pull-back in one tier stops the tier (NO DATA) and the session, for the XO.
 #[test]
 fn deny_a_second_pull_back_stops_the_tier_and_the_session() {
@@ -2608,6 +2653,40 @@ fn preserve_an_nvstx_session_counts_and_tears_down() {
     assert!(s["comparison_note"].as_str().unwrap().contains("to itself"));
     nvstx_clean(&b, "nvfull");
     product_shapes(&b, true);
+}
+
+/// R4 (XO, 8 November 2026): each GET window of the nv-stx arm records `proc_io`, the `/proc/<pid>/io` bytes of the
+/// lb, storage, PD and TiKV (by nvstx.pids) between the window's start and end. PRESERVE: storage's read is the bytes
+/// the stub client moved, TiKV's its metadata bytes, and the lb's 0 (readable, unchanged). DENY: PD's file is
+/// unreadable, so its fields are null, never 0.
+#[test]
+fn preserve_an_nvstx_get_window_records_proc_io_and_an_unreadable_one_is_null() {
+    let b = Bed::new(
+        "nvprocio",
+        json!({"arm": "nvstx", "config": {"tiers": get_tier()}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        let io = &s["proc_io"];
+        // the stub client's GET: 0.5 GB/s for the 1 s window, read from the drive by storage
+        assert_eq!(io["storage"]["read_bytes"], json!(500_000_000), "{s}");
+        assert_eq!(io["storage"]["write_bytes"], json!(0), "{s}");
+        assert_eq!(
+            io["tikv"],
+            json!({"read_bytes": 4096, "write_bytes": 512}),
+            "{s}"
+        );
+        assert_eq!(io["lb"], json!({"read_bytes": 0, "write_bytes": 0}), "{s}");
+        assert_eq!(
+            io["pd"],
+            json!({"read_bytes": null, "write_bytes": null}),
+            "an unreadable file is null, never 0: {s}"
+        );
+    }
 }
 
 /// DENY: the nv-stx arm's listener rows. A wildcard lb bind, a TCP row of storage (unix sockets only), and a PD row

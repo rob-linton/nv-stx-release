@@ -83,6 +83,63 @@ pub async fn reconcile_commit<Md: MetadataAuthority>(
     reconcile_paced(md, ctx, commit_id, target, &TokioPacer).await
 }
 
+/// Option (A) (`object-meta`): what `commit_id`'s marker says, read only. Unlike [`reconcile_commit`],
+/// an absent marker is reported, never withdrawn: an answered PUT whose durable OBJECT_META is its authority must stay
+/// publishable (`small-put-parity-replay.md` §3).
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerState {
+    /// No marker: nothing committed, and the commit can still happen.
+    Absent,
+    /// The commit committed.
+    Committed,
+    /// Withdrawn: the commit never happened and never will.
+    Abandoned,
+}
+
+/// BENCH ARM (A) ONLY: reads `commit_id`'s marker in one transaction that writes nothing (rolled back).
+///
+/// # Errors
+/// The store's; `IO_INTEGRITY_FAILURE` for a marker that names another bucket, key or generation (SEAM-05 INV-IO-44).
+#[cfg(feature = "object-meta")]
+pub async fn marker_state<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+) -> Result<MarkerState, NvStxError> {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let marker = txn
+        .get::<PublicationMarker>(&PublicationMarkerKey::Object {
+            bucket: target.bucket,
+            key: target.key.clone(),
+            commit: commit_id,
+        })
+        .await;
+    let _ = txn.rollback().await;
+    Ok(match marker? {
+        None => MarkerState::Absent,
+        Some(m) => {
+            if m.record.outcome == MarkerOutcome::Abandoned as i32 {
+                MarkerState::Abandoned
+            } else if m.record.bucket_id.as_slice() == target.bucket.as_bytes()
+                && m.record.key.as_slice() == target.key.as_bytes()
+                && m.record.generation.as_slice() == target.generation.as_bytes()
+            {
+                MarkerState::Committed
+            } else {
+                // SEAM-05 INV-IO-44: one CommitId names one candidate; another candidate's marker is corruption
+                return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE)
+                    .origin(ORIGIN)
+                    .build());
+            }
+        }
+    })
+}
+
 pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
     md: &Md,
     ctx: &RequestContext,
