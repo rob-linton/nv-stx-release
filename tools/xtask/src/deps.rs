@@ -1021,9 +1021,9 @@ pub(crate) fn canary_deny_args(
 /// Runs the advisory canary against the root `deny.toml` (`xtask ci` step "cargo deny (advisory canary)"). With
 /// `offline` (the network-off aarch64 leg, `ci::deny_offline`) it reads the advisory database the runner fetched before
 /// ci and never fetches, so the canary still proves that copy flags the RUSTSEC release; an absent copy is a harness
-/// failure, never a pass.
+/// failure, never a pass. Returns the verdict, so `ci` can tell a harness failure (NO DATA) from a product one.
 #[allow(clippy::print_stdout)] // CLI report
-pub fn run_canary(root: &Path, offline: bool) -> Result<bool> {
+pub fn run_canary(root: &Path, offline: bool) -> Result<CanaryVerdict> {
     let base = root.join("target/xtask/deny-canary");
     let run = |version: &str| -> Result<(bool, String)> {
         let meta = write_canary(&base.join(version), version)?;
@@ -1060,7 +1060,7 @@ pub fn run_canary(root: &Path, offline: bool) -> Result<bool> {
             );
         }
     }
-    Ok(verdict == CanaryVerdict::Pass)
+    Ok(verdict)
 }
 
 /// Options of `check-deps`.
@@ -2214,6 +2214,10 @@ mod tests {
             identity_dev("rcgen"),
             (vec!["nv-stx-identity".to_owned()], true)
         );
+        // P3a: storage and lb are rcgen dev users; a crate on neither list still is not
+        let dev_users = &policy.confined()["rcgen"];
+        assert!(dev_users.allows_dev("nv-stx-storage") && dev_users.allows_dev("nv-stx-lb"));
+        assert!(!dev_users.allows_dev("nv-stx-kms-core"));
         // yasna and time are confined on the built graph (deny.toml wrappers: only their third-party parents), not
         // here: first-party crates have local `time` modules (nv-stx-locks, CP-021 sigv4), so a `time::` source scan
         // cannot tell them from the crate
@@ -2272,6 +2276,17 @@ mod tests {
                     "tests/scenarios/Cargo.toml",
                     "[target.'cfg(unix)'.dev-dependencies]\nrcgen = { workspace = true }\n",
                 ),
+                // P3a: the storage acceptor's and lb session's product-identity tests
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/Cargo.toml",
+                    "[dev-dependencies]\nrcgen = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/Cargo.toml",
+                    "[dev-dependencies]\nrcgen = { workspace = true }\n",
+                ),
             ],
             &[
                 owned(
@@ -2283,6 +2298,11 @@ mod tests {
                     Some("nv-stx-cp-020-rack-telemetry"),
                     "providers/cp-020-rack-telemetry/tests/t.rs",
                     "let c = rcgen::generate_simple_self_signed(n);",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/t.rs",
+                    "let c = rcgen::CertificateParams::default();",
                 ),
             ],
             confined,
@@ -2327,8 +2347,8 @@ mod tests {
                     "let h = argon2::Argon2::default();",
                 ),
                 owned(
-                    Some("nv-stx-lb"),
-                    "services/nv-stx-lb/src/t.rs",
+                    Some("nv-stx-kms-core"),
+                    "crates/nv-stx-kms-core/src/t.rs",
                     "let c = rcgen::CertificateParams::default();",
                 ),
             ],
@@ -2342,7 +2362,7 @@ mod tests {
             "crates/nv-stx-kms-core/Cargo.toml names `password-hash`",
             "services/nv-stx-lb/Cargo.toml names `argon2`",
             "services/nv-stx-storage/src/x.rs calls the `argon2` API",
-            "services/nv-stx-lb/src/t.rs calls the `rcgen` API",
+            "crates/nv-stx-kms-core/src/t.rs calls the `rcgen` API",
         ] {
             assert!(f.has(want), "missing `{want}` in {f:?}");
         }

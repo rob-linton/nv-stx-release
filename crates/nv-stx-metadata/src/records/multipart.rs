@@ -44,6 +44,41 @@ pub enum UploadState {
     Completed = 3,
     Aborted = 4,
     Expired = 5,
+    /// q87 MP2: an `Aborted` upload whose staging CP-017 reclaimed; a late publication meeting it never publishes.
+    Reclaimed = 6,
+}
+
+/// The most completions (and, separately, holds) one upload records (q87 MP2).
+pub const MAX_UPLOAD_COMPLETIONS: usize = 16;
+
+/// q87 MP2: one published (or publishing) Complete of an upload: its version and its pinned ASSEMBLY root. The
+/// upload-level reclaim gate keeps the parts of the completion that is the key's current head.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UploadCompletion {
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// The version's `InternalGenerationId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub generation: Vec<u8>,
+    /// The Complete's order stamp (`T_c`, its `committed_at_ns`), > 0.
+    #[prost(uint64, tag = "3")]
+    pub order_ts: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub manifest_id: Vec<u8>,
+    /// SHA-256 of the ASSEMBLY root page (32 bytes): two Completes of one part list pin the same root.
+    #[prost(bytes = "vec", tag = "5")]
+    pub root_sha256: Vec<u8>,
+}
+
+/// q87 MP2 (design v2, H3): an acked Complete given up by the crash replay. While held, an Abort answers NoSuchUpload
+/// and CP-017 reclaims none of the upload's parts.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UploadHold {
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// The given-up Complete's order stamp, > 0.
+    #[prost(uint64, tag = "2")]
+    pub order_ts: u64,
 }
 
 /// MultipartUpload body, family `0x30`, keyed `(bucket_id, upload_id)`. The requested-headers snapshot is the
@@ -92,6 +127,21 @@ pub struct MultipartUpload {
     /// `ReservationId`; empty until quota reservations are written.
     #[prost(bytes = "vec", tag = "17")]
     pub quota_reservation_id: Vec<u8>,
+    /// q87 MP2: an upper bound of the Abort's commit TSO, stamped by CP-017's first pass that reads the upload
+    /// `Aborted` (a fresh TSO taken after that read); 0 until then. Only `Aborted` or `Reclaimed`.
+    #[prost(uint64, tag = "18")]
+    pub abort_ts: u64,
+    /// q87 MP2: an upper bound of the commit TSO of the transition into `Completed`, stamped the same way; 0 until then.
+    /// Only `Completed`.
+    #[prost(uint64, tag = "19")]
+    pub completed_ts: u64,
+    /// q87 MP2: the upload's completions (at most [`MAX_UPLOAD_COMPLETIONS`]); only `Completed`. Empty for an upload
+    /// completed before MP2.
+    #[prost(message, repeated, tag = "20")]
+    pub completions: Vec<UploadCompletion>,
+    /// q87 MP2: given-up acked Completes (at most [`MAX_UPLOAD_COMPLETIONS`]), any state.
+    #[prost(message, repeated, tag = "21")]
+    pub holds: Vec<UploadHold>,
 }
 
 impl MultipartUpload {
@@ -146,7 +196,47 @@ impl Body for MultipartUpload {
         opt_id(
             &self.quota_reservation_id,
             "quota_reservation_id is not a 16-byte non-zero id",
-        )
+        )?;
+        // SEAM-03 INV-MD-38: q87 MP2, each stamp and the completion set belong to their state; never read as absent
+        let state = self.upload_state()?;
+        if self.abort_ts != 0 && !matches!(state, UploadState::Aborted | UploadState::Reclaimed) {
+            return Err(bad("abort_ts outside Aborted or Reclaimed"));
+        }
+        if self.completed_ts != 0 && state != UploadState::Completed {
+            return Err(bad("completed_ts outside Completed"));
+        }
+        if !self.completions.is_empty() && state != UploadState::Completed {
+            return Err(bad("completions outside Completed"));
+        }
+        if self.completions.len() > MAX_UPLOAD_COMPLETIONS
+            || self.holds.len() > MAX_UPLOAD_COMPLETIONS
+        {
+            return Err(bad("more than 16 completions or holds"));
+        }
+        for c in &self.completions {
+            id(
+                &c.commit_id,
+                "completion commit_id is not a 16-byte non-zero id",
+            )?;
+            id(
+                &c.generation,
+                "completion generation is not a 16-byte non-zero id",
+            )?;
+            id(
+                &c.manifest_id,
+                "completion manifest_id is not a 16-byte non-zero id",
+            )?;
+            if c.order_ts == 0 || c.root_sha256.len() != 32 {
+                return Err(bad("completion order_ts 0 or root_sha256 not 32 bytes"));
+            }
+        }
+        for h in &self.holds {
+            id(&h.commit_id, "hold commit_id is not a 16-byte non-zero id")?;
+            if h.order_ts == 0 {
+                return Err(bad("hold order_ts is 0"));
+            }
+        }
+        Ok(())
     }
 }
 

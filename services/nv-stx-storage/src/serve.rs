@@ -475,10 +475,26 @@ async fn start_and_serve(
         time = %time.status_text(),
         "storage: trusted-time evaluator (reporting mode; gates nothing yet)"
     );
+    // P3a of the product data path: a product identity (`[identity.store]`) is checked only at SEAM-06 trusted time,
+    // which no build produces yet (P8); refused before anything is written, never on the system clock
+    if cfg.identity_store.is_some() {
+        // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
+        // SEAM-06 OD-LK-25: no qualified-time producer; the bed clock is never a product identity's fallback
+        tracing::error!(
+            rule = "DEP_CONFIG_INVALID",
+            od = "OD-LK-25",
+            "identity.store: the product identity needs SEAM-06 trusted time, which this build has no producer for \
+             (OD-LK-25); storage is not started"
+        );
+        return Err(StartError::Config(
+            "identity.store: no SEAM-06 trusted time to check the product identity at (OD-LK-25)"
+                .into(),
+        ));
+    }
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
-    let mut ident = crate::acceptor::BedIdentity::load(&cfg.identity)
+    let mut ident = crate::acceptor::Identity::load(&cfg.identity)
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
     // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed
     #[cfg(feature = "bed-file-identity")]
@@ -557,6 +573,8 @@ async fn start_and_serve(
                 b.meta.clone(),
                 b.source.clone(),
                 service,
+                // SEAM-13 INV-ID-09: the crash replay mints only while storage's own decision verifies now
+                Arc::new(ident.own_admission()),
                 digest,
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),
@@ -580,6 +598,7 @@ async fn start_and_serve(
                     let host = host.with_gate(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
+                        cfg.dev_gate_buckets.clone(),
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
