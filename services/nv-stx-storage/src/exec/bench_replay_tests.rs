@@ -814,6 +814,30 @@ fn a_withdrawn_commit_is_a_named_loss_never_a_boot_loop() {
     );
 }
 
+/// DENY (the XO, #1722 M1: a DELETE answered 204 is never undone at restart): a PUT refused after its mark became
+/// durable, whose commit exec put withdrew before the answer (its marker `Abandoned`,
+/// `put_tests::one_sync_a_refusal_after_the_mark_withdraws_its_commit_before_the_answer`); then a DELETE of the key
+/// removed its head; then the crash. The replay never publishes the mark: the key stays deleted. ALLOW: the same mark
+/// whose withdrawal could not settle (marker absent, answered outcome-unknown) and no DELETE is published once.
+#[test]
+fn a_put_refused_after_its_mark_stays_deleted_after_a_delete_and_a_crash() {
+    let md = Md::default();
+    let (refused, r) = meta(BUCKET, b"k", 2, 200);
+    md.abandoned.borrow_mut().insert(refused.commit_id);
+    let n = run(&md, vec![(refused, r)]).unwrap();
+    assert_eq!((n.published, n.withdrawn), (0, 1));
+    assert!(
+        md.published.borrow().is_empty(),
+        "never published: the key stays deleted"
+    );
+    assert!(md.heads.borrow().is_empty(), "no head comes back");
+
+    let md = Md::default();
+    let n = run(&md, vec![meta(BUCKET, b"k", 2, 200)]).unwrap();
+    assert_eq!((n.published, n.withdrawn), (1, 0));
+    assert_eq!(md.published.borrow().len(), 1, "published once");
+}
+
 /// The background publications' head-age guard (XO, 8 Nov: last writer wins). Two answered PUTs of one key whose
 /// publications complete in reverse order: the newer publishes first, then the older one is published through
 /// `publish_settled`, whose `HeadOlderThan` guard (G3 on the locked head, modelled here as the publication does) refuses

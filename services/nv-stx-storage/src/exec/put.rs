@@ -436,6 +436,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Option (A) 1-sync: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
     #[cfg(feature = "bed-config-source")]
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
+    /// Option (A) 1-sync: the held record's OBJECT_META mark is durable and the PUT was refused after it
+    /// ([`Self::mark_durable_refused`]); the route withdraws the mark ([`Self::withdraw_durable_mark`]).
+    #[cfg(feature = "bed-config-source")]
+    mark_durable: bool,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -599,6 +603,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             deferring: false,
             #[cfg(feature = "bed-config-source")]
             deferred: None,
+            #[cfg(feature = "bed-config-source")]
+            mark_durable: false,
         })
     }
 
@@ -1762,15 +1768,50 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// Option (A) 1-sync: the answer when a held record and its OBJECT_META mark are durable but a later step fails.
     /// The next start replays the mark, so the outcome is open: the unresolved `IO_COMMIT_AMBIGUOUS` with this PUT's
     /// `CommitId` (reconciled through the marker), and the stream's segments are kept (`publish_began`), as for a
-    /// publication whose outcome is open.
+    /// publication whose outcome is open. The route then withdraws the mark ([`Self::withdraw_durable_mark`]).
     #[cfg(feature = "bed-config-source")]
     fn mark_durable_refused(&mut self) -> PutRefused {
         // SEAM-05 INV-IO-23: metadata may come to reference the carrier, so nothing it shares is reclaimed
         self.publish_began = true;
-        tracing::warn!(
-            "exec put: a one-sync record's mark is durable but a later step failed; answered outcome-unknown"
-        );
+        self.mark_durable = true;
         self.unresolved()
+    }
+
+    /// Option (A) 1-sync: [`Self::mark_durable_refused`] ran, so the next start would replay this PUT's mark.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn mark_durable(&self) -> bool {
+        self.mark_durable
+    }
+
+    /// Option (A) 1-sync, a PUT refused after its mark became durable: settles its `CommitId` through the marker
+    /// before the answer, while the PUT still holds its key's place (so a DELETE of the key waits for it, its read
+    /// barrier). The reconcile writes `Abandoned` over the absent marker, the replay never publishes an `Abandoned`
+    /// commit, and the refusal is then definite; a marker the reconcile cannot settle keeps the outcome open.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) async fn withdraw_durable_mark(&mut self, publisher: &impl Publish) -> PutRefused {
+        let settled = publisher
+            .reconcile(&self.ctx, &self.req, self.commit_id)
+            .await;
+        // SEAM-18: the CommitId pairs this answer with the replay's line for the same mark
+        let commit = u128::from_be_bytes(*self.commit_id.as_bytes());
+        match settled {
+            // SEAM-05 INV-IO-21: the commit can never land (the replay skips an Abandoned marker): a definite refusal
+            Ok(Reconciled::Withdrawn | Reconciled::Abandoned) => {
+                tracing::warn!(
+                    commit_id = %format_args!("{commit:032x}"),
+                    "exec put: a one-sync PUT refused after its mark was durable; its commit is withdrawn"
+                );
+                internal(PutCheck::Order)
+            }
+            // nothing published it, and a marker that is not withdrawn may still be replayed: the outcome stays open
+            Ok(Reconciled::Committed { .. } | Reconciled::Absent) | Err(_) => {
+                tracing::error!(
+                    commit_id = %format_args!("{commit:032x}"),
+                    "exec put: a one-sync PUT's durable mark could not be withdrawn; answered outcome-unknown"
+                );
+                self.unresolved()
+            }
+        }
     }
 
     /// Option (A): this PUT's OBJECT_META value (v2), naming the record that carries it as the whole object (1-sync: no

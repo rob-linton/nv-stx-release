@@ -669,6 +669,15 @@ where
         }
         // dropping the slot ends its thread with nothing published
         Early::Answer(PutAnswer::Completed(c)) => BenchStep::Done(Ok(*c)),
+        // a refusal after the mark became durable: its commit is withdrawn while `slot` still holds the key's place,
+        // so no DELETE of the key is answered before it (its read barrier waits for the place); the replay would
+        // otherwise publish the mark after that DELETE (a deleted object back at restart)
+        #[cfg(feature = "bed-config-source")]
+        Early::Answer(PutAnswer::Refused(_)) if put.mark_durable() => {
+            let r = a.rt.block_on(put.withdraw_durable_mark(a.publisher));
+            drop(slot);
+            BenchStep::Done(Err(r.into()))
+        }
         Early::Answer(PutAnswer::Refused(r)) => BenchStep::Done(Err(r.into())),
         Early::Answer(PutAnswer::Ignored) => BenchStep::Ignored,
     }

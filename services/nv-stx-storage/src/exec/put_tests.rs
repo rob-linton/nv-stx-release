@@ -4621,18 +4621,17 @@ mod bed_rerun {
                 }
             }
 
-            /// Option (A) 1-sync (nv-stx3's E3b-2 residual; SEAM-20 INV-ERR-13): the held record and its OBJECT_META mark
-            /// are durable, then a later step fails (`push_deferred_receipt` refuses the receipt). The next start
-            /// replays that mark, so the PUT is answered outcome-unknown with its `CommitId`, never with the step's
-            /// own definite refusal; nothing is published in the background and its place is released.
+            /// Option (A) 1-sync, a PUT refused after its mark became durable (`push_deferred_receipt` refuses the
+            /// receipt): what it answers when the route's withdrawal of its `CommitId` settles as `mark`, the
+            /// `CommitId`s the route reconciled, and the one its durable mark carries.
             #[cfg(feature = "bed-config-source")]
-            #[test]
-            fn one_sync_a_step_failing_after_the_marked_write_answers_outcome_unknown() {
+            fn refused_after_the_mark(mark: Mark) -> (PutFailure, Vec<CommitId>, CommitId) {
+                use nv_stx_format::object_meta::ObjectMetaV1;
                 let rt = runtime();
                 let held = Arc::new(Held::default());
                 held.release();
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
-                let sync = Pub::new(Then::Commit);
+                let sync = Pub::new(Then::Ambiguous(mark));
                 let store = MemStore::default();
                 store
                     .meta_receipt_off
@@ -4648,21 +4647,56 @@ mod bed_rerun {
                     &store,
                 )
                 .unwrap_err();
-                assert_eq!(store.metas.lock().unwrap().len(), 1, "the mark was written");
-                assert_eq!(f.status, RpcStatus::OutcomeUnknown);
-                assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
-                assert_eq!(f.error.effect(), Effect::Unknown);
-                assert!(
-                    matches!(f.error.reconcile(), Some(ReconcileRef::Commit { .. })),
-                    "reconciled by its CommitId: {:?}",
-                    f.error.reconcile()
-                );
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "the mark was written");
+                let carried =
+                    CommitId::from_bytes(ObjectMetaV1::decode(&metas[0].1).unwrap().commit_id)
+                        .unwrap();
                 assert!(
                     ack.wait_bucket(tid(BUCKET), READ_BARRIER),
                     "its place is released"
                 );
                 assert!(held.seen().is_empty(), "no background publication");
                 assert_eq!(sync.count(), 0);
+                let reconciled = sync.reads.borrow().iter().map(|r| r.4).collect();
+                (f, reconciled, carried)
+            }
+
+            /// DENY (the XO, #1722 M1: a DELETE answered after this PUT must never be undone at restart): the route
+            /// withdraws the durable mark's `CommitId` (the marker reconcile writes `Abandoned`) before the answer,
+            /// so the replay never publishes it, and the refusal is definite, never outcome-unknown. The replay half is
+            /// `bench_replay_tests::a_put_refused_after_its_mark_stays_deleted_after_a_delete_and_a_crash`.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_refusal_after_the_mark_withdraws_its_commit_before_the_answer() {
+                for mark in [Mark::Withdrawn, Mark::Abandoned] {
+                    let (f, reconciled, carried) = refused_after_the_mark(mark);
+                    assert_eq!(reconciled, vec![carried], "the mark's own CommitId, once");
+                    assert_eq!(f.status, RpcStatus::Internal, "a definite refusal");
+                    assert_ne!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                    assert_ne!(f.error.effect(), Effect::Unknown);
+                }
+            }
+
+            /// ALLOW (SEAM-20 INV-ERR-13): a withdrawal that cannot settle the marker (it stays absent, or the store
+            /// does not answer) keeps the outcome open: outcome-unknown with the PUT's `CommitId`, never a definite
+            /// refusal, since the next start publishes the mark once (the replay half: an absent marker is published).
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_an_unsettled_withdrawal_answers_outcome_unknown() {
+                for mark in [Mark::Absent, Mark::ReadFails] {
+                    let (f, reconciled, carried) = refused_after_the_mark(mark);
+                    assert_eq!(reconciled, vec![carried]);
+                    assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                    assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                    assert_eq!(f.error.effect(), Effect::Unknown);
+                    assert_eq!(
+                        f.error.reconcile(),
+                        Some(&ReconcileRef::Commit {
+                            commit_id: u128::from_be_bytes(*carried.as_bytes()),
+                        })
+                    );
+                }
             }
 
             /// DENY (never answered early): a PUT the ceiling does not cover takes the normal synchronous path under an

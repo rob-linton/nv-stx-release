@@ -7,8 +7,9 @@
 //! - the current head is the meta's own generation: already published, skipped;
 //! - the current head is at least as new (`committed_at_ns`): a later write won, skipped (never resurrected, R2);
 //! - otherwise its marker is read, read only (a reconcile would withdraw an absent one and lose the PUT): `Committed`
-//!   (published, then deleted since) is settled; `Abandoned` (withdrawn by an older build's background arm: the commit
-//!   can never land) is a loss, logged as an error and counted, never a boot loop; absent, the meta is published with
+//!   (published, then deleted since) is settled; `Abandoned` (withdrawn by an older build's background arm, or by exec put
+//!   for a PUT refused after its mark was durable: the commit can never land) is logged as an error and counted (a
+//!   loss in the first case), never a boot loop; absent, the meta is published with
 //!   its own generation and `CommitId` by the same publication the background thread runs
 //!   ([`super::bench_ack::publish_settled`]), under a kernel recovery context
 //!   (`nv_stx_kernel::authority::mint_recovery_context`, R5).
@@ -592,6 +593,10 @@ fn replay_one(
                         namespace = %live.scope.namespace,
                         bucket = ?n.bucket,
                         generation = ?n.generation,
+                        commit_id = %hex16(n.commit_id.as_bytes()),
+                        // exec put also withdraws the mark of a PUT REFUSED after it was durable (its warn names the
+                        // same commit_id): that one is not a loss
+                        also = "or a PUT refused after its mark was durable (exec put's withdrawn warn)",
                         "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
                     );
                     out.withdrawn = out.withdrawn.saturating_add(1);
