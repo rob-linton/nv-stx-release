@@ -158,10 +158,11 @@ fn the_generated_registry_agrees_with_the_seam_document() {
     });
     let (ok, out) = check_lead(Some(&renamed));
     assert!(!ok && out.contains("namespace 0x10 differs"), "{out}");
-    // DENY: the committed registry has a row the document lacks
+    // DENY: the committed registry has a row the document lacks (the §3.4.4 family row and its §3.6.11 body row both
+    // go: a body row without its family is refused before the comparison)
     let dropped = doc_with("dropped", |d| {
         d.lines()
-            .filter(|l| !l.starts_with("| `0x1A` | ReadLease |"))
+            .filter(|l| !l.starts_with("| `0x1A` | ReadLease "))
             .map(|l| format!("{l}\n"))
             .collect()
     });
