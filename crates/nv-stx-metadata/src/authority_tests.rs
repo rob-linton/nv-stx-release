@@ -169,7 +169,7 @@ fn t2b_policy_state_keys_follow_the_registry() {
     let by_id = S3CredentialByIdKey { credential: cred }.encode(&s).unwrap();
     assert_eq!(by_id, with(0x45, &[0x43; 16]));
     assert_eq!(validate_key(&by_id).unwrap().1.name, "S3CredentialById");
-    // SEAM-21 slice 1: a bucket's limits document, BucketConfigDocument 0x0A, (bucket_id, config_kind 0x0100 big-endian)
+    // Slice 1 of SEAM-21: a bucket's limits document, BucketConfigDocument 0x0A, (bucket_id, config_kind 0x0100 big-endian)
     let limits = crate::authority::BucketLimitsKey { bucket }
         .encode(&s)
         .unwrap();

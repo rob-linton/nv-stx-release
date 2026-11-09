@@ -1432,7 +1432,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         id(&b.grant_id, "target.grant_id")?;
                     }
                 }
-                // SEAM-21 slice 1: a limits read names its bucket alone; a limits write its bucket and the JSON change
+                // Slice 1 of SEAM-21: a limits read names its bucket alone; a limits write its bucket and the JSON change
                 // (its expected generation may be 0, the "lim-0" of a bucket with no document)
                 px::BUCKET_OP_GET_LIMITS | px::BUCKET_OP_PUT_LIMITS => {
                     id(&b.bucket, "target.bucket")?;
@@ -1472,7 +1472,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     field: "target.grant_id",
                 });
             }
-            // SEAM-21 slice 1: the expected generation only on the limits write
+            // Slice 1 of SEAM-21: the expected generation only on the limits write
             if b.op != px::BUCKET_OP_PUT_LIMITS && b.expected_generation != 0 {
                 return Err(ExecError::Unexpected {
                     field: "target.expected_generation",
@@ -2046,7 +2046,7 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             if b.document.is_empty() {
                 id(&b.commit_id, "commit_id")?;
             } else {
-                // SEAM-21 slice 1: a GetBucketLimits view; a read commits nothing, so it names no commit and no grant
+                // Slice 1 of SEAM-21: a GetBucketLimits view; a read commits nothing, so it names no commit and no grant
                 bounded(&b.document, 1, MAX_LIMITS_VIEW, "document")?;
                 if !b.commit_id.is_empty() {
                     return Err(ExecError::Unexpected { field: "commit_id" });

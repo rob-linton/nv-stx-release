@@ -303,7 +303,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Ok(SuccessOutcome::RevokeDestinationGrant),
                 )
             }
-            // SEAM-21 slice 1: storage reads the bucket's limits document and renders the view
+            // Slice 1 of SEAM-21: storage reads the bucket's limits document and renders the view
             BucketWrite::GetLimits => (
                 cap_op::GET_BUCKET_LIMITS,
                 BUCKET_OPERATION_GET_LIMITS,
@@ -311,7 +311,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Vec::new(),
                 Err(FromDone::LimitsView),
             ),
-            // SEAM-21 slice 1: the change as the client sent it (storage parses it again, as the authority, and checks
+            // Slice 1 of SEAM-21: the change as the client sent it (storage parses it again, as the authority, and checks
             // it against its dimension registry) and the generation its If-Match named
             BucketWrite::PutLimits {
                 document: change,
@@ -387,7 +387,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         let done = exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         // WP-D2-05 task 2 PR-2: storage's minted grant is present exactly for a create (SEAM-08 BucketDone.grant_id);
-        // SEAM-21 slice 1: a view exactly for a GetBucketLimits, a limits generation only for the two limits ops
+        // slice 1 of SEAM-21: a view exactly for a GetBucketLimits, a limits generation only for the two limits ops
         let no_limits = done.document.is_empty() && done.limits_generation == 0;
         let rendered = match outcome {
             Ok(outcome) if done.grant_id.is_empty() && no_limits => {

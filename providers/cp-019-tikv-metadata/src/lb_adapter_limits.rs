@@ -70,7 +70,7 @@ where
             wire::decode_lookup_limits(request).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
         let scope = self.accept_context(peer, &req.ctx)?;
         screen_guards(&req.ctx)?;
-        // SEAM-21 slice 1: only a bucket's document exists; another scope kind is refused, never defaulted
+        // Slice 1 of SEAM-21: only a bucket's document exists; another scope kind is refused, never defaulted
         let [QuotaScopeRef::Bucket(bucket)] = req.scopes.as_slice() else {
             return Err(error(err::ERR_FEATURE_DISABLED));
         };
@@ -123,7 +123,7 @@ async fn bucket_terms<Q: PolicySnapshot>(
         .filter_map(|c| DimensionCode(c).row())
         .filter(|r| r.scopes.contains(Scopes::B))
         .map(|r| {
-            // SEAM-21 §3.5: an absent dimension takes the registry default, never "no limit" by omission
+            // Per SEAM-21 §3.5: an absent dimension takes the registry default, never "no limit" by omission
             let t = configured
                 .get(&r.code)
                 .copied()

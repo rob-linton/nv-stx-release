@@ -96,7 +96,7 @@ pub fn patch_refusal(r: PatchRefusal) -> MdError {
     match r {
         // SEAM-21 INV-ADM-17: a dimension this binary does not enforce never accepts a ceiling ([ARCH] ADMIN §6 L210)
         PatchRefusal::Unsupported(_) => refuse(adm::ADM_DIMENSION_UNSUPPORTED),
-        // SEAM-21 §3.17.1: no guarantee ledger yet, so a guarantee is a feature this release does not offer
+        // Per SEAM-21 §3.17.1: no guarantee ledger yet, so a guarantee is a feature this release does not offer
         PatchRefusal::GuaranteeUnsupported(_) => refuse(err::ERR_UNSUPPORTED),
         _ => refuse(adm::ADM_DIMENSION_UNSUPPORTED),
     }
@@ -116,7 +116,7 @@ pub(crate) fn configured_of(
             u16::try_from(e.dimension).map_err(|_| integrity("a limit dimension above 0xFFFF"))?;
         let d = DimensionCode(code);
         if d.row().is_none() {
-            // SEAM-21 §6.1: a stored dimension this binary cannot read is refused, never skipped or defaulted
+            // Per SEAM-21 §6.1: a stored dimension this binary cannot read is refused, never skipped or defaulted
             tracing::error!(
                 dimension = code,
                 "bucket limits name a dimension this binary does not know"
@@ -242,7 +242,7 @@ async fn stage_put<T: BucketAdminTxn>(
     // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
     doc.check()?;
     txn.put_if_revision(&key, &doc, current.map(|v| v.revision))?;
-    // SEAM-21 §3.8.3: the `limits.changed` and `bucket.config-changed` outbox events are deferred to slice 2; nothing
+    // Per SEAM-21 §3.8.3: the `limits.changed` and `bucket.config-changed` outbox events are deferred to slice 2; nothing
     // consumes them yet, and the document's generation is the change's only record
     Ok((marker(req.bucket, req.commit_id), next))
 }

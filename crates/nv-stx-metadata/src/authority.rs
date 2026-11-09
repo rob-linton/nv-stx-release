@@ -381,7 +381,7 @@ impl MetadataScope {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
         // context (create, delete, the two policy writes, the versioning write, the two destination-grant writes and,
-        // SEAM-21 slice 1, the bucket-limits read and write); any other operation's context never opens one
+        // slice 1 of SEAM-21, the bucket-limits read and write); any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,

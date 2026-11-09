@@ -109,7 +109,7 @@ pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refus
         | px::BUCKET_OP_PUT_VERSIONING
         | px::BUCKET_OP_CREATE_GRANT
         | px::BUCKET_OP_REVOKE_GRANT
-        // SEAM-21 slice 1: and the bucket-limits read and write
+        // Slice 1 of SEAM-21: and the bucket-limits read and write
         | px::BUCKET_OP_GET_LIMITS
         | px::BUCKET_OP_PUT_LIMITS => {
             let bucket = id16(&t.bucket)

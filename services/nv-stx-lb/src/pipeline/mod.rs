@@ -733,7 +733,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Err(e) => return fail(e, Stage::Parse),
                 }
             }
-            // SEAM-21 slice 1: GetBucketLimits has DeleteBucket's head; PutBucketLimits a bounded body and exactly one
+            // Slice 1 of SEAM-21: GetBucketLimits has DeleteBucket's head; PutBucketLimits a bounded body and exactly one
             // `If-Match` naming a limits ETag (none: 403 precondition required; two or another form: 412), each before
             // any lookup. A PUT's change is read after the decision (`limits_body`)
             S3OperationId::GetBucketLimits => {
@@ -1325,7 +1325,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::Relay),
                     };
                 }
-                // SEAM-21 slice 1: PutBucketLimits' change is read and parsed after the owner's decision, so a malformed
+                // Slice 1 of SEAM-21: PutBucketLimits' change is read and parsed after the owner's decision, so a malformed
                 // one is 400 whatever storage's registry enforces
                 let grant_write = if p.op() == S3OperationId::PutBucketLimits {
                     let Some(key) = body_key.as_ref() else {

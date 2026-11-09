@@ -2158,7 +2158,7 @@ impl SessionExec {
                     nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
                         self.revoke_destination_grant(&md_scope, *bucket, t)
                     }
-                    // SEAM-21 slice 1: the limits read and write act on the verified token's bucket, under the
+                    // Slice 1 of SEAM-21: the limits read and write act on the verified token's bucket, under the
                     // production registry (nothing enforced: every write is 501 ADM_DIMENSION_UNSUPPORTED)
                     nv_stx_kernel::authority::op::GET_BUCKET_LIMITS => self.get_bucket_limits(
                         &md_scope,

@@ -217,7 +217,7 @@ pub fn classify<'a>(
             b"GET" if only_flag(&ps, b"versioning") => Op::GetBucketVersioning,
             // S4.6 slice 1: the write reaches storage, whose version-lifecycle provider decides (none installed: 501)
             b"PUT" if only_flag(&ps, b"versioning") => Op::PutBucketVersioning,
-            // SEAM-21 slice 1: exactly `x-nv-stx-limits` with no value or an empty one (names are case-sensitive)
+            // Slice 1 of SEAM-21: exactly `x-nv-stx-limits` with no value or an empty one (names are case-sensitive)
             b"GET" if only_flag(&ps, b"x-nv-stx-limits") => Op::GetBucketLimits,
             b"PUT" if only_flag(&ps, b"x-nv-stx-limits") => Op::PutBucketLimits,
             b"GET"

@@ -6584,7 +6584,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::RevokeDestinationGrant {
                 nv_stx_cp_021_s3::bucket::revoke_destination_grant_args(p).map(|_| ())
             } else if p.op() == O::GetBucketLimits {
-                // SEAM-21 slice 1: a Bucket target, never normalized: CP-021's GetBucketLimits checks
+                // Slice 1 of SEAM-21: a Bucket target, never normalized: CP-021's GetBucketLimits checks
                 nv_stx_cp_021_s3::bucket::get_bucket_limits_args(p)
             } else if p.op() == O::PutBucketLimits {
                 nv_stx_cp_021_s3::bucket::put_bucket_limits_args(p).map(|_| ())

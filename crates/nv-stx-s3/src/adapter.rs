@@ -755,7 +755,7 @@ impl ErrorTarget {
             | S3OperationId::GetBucketNotificationConfiguration
             // WP-D2-05 task 2 PR-2: a grant is created on its bucket
             | S3OperationId::CreateDestinationGrant
-            // SEAM-21 slice 1: limits are the bucket's
+            // Slice 1 of SEAM-21: limits are the bucket's
             | S3OperationId::GetBucketLimits
             | S3OperationId::PutBucketLimits => S3Resource::Bucket,
             // WP-D2-05 task 2 PR-2: a revoke names a grant, so an absent one (or another bucket's, concealed alike) is

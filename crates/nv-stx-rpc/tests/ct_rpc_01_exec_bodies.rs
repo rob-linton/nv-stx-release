@@ -418,7 +418,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     // WP-D2-05 task 2 PR-2 (pilot): the destination-grant writes
     ("exec", "BucketTarget", "release_digest", 5),
     ("exec", "BucketTarget", "grant_id", 6),
-    // SEAM-21 slice 1 (pilot): the bucket-limits write's If-Match generation
+    // Slice 1 of SEAM-21 (pilot): the bucket-limits write's If-Match generation
     ("exec", "BucketTarget", "expected_generation", 7),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),

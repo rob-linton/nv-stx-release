@@ -597,7 +597,7 @@ fn run(c: &Case) -> Result<(), String> {
             assert_eq!(v, ListBuckets { ctx: ctx() }, "{}", c.name);
             assert_eq!(encode_list_buckets(&v).unwrap(), c.bytes, "{}", c.name);
         }
-        // SEAM-21 slice 1: LookupLimits (C2 method 6)
+        // Slice 1 of SEAM-21: LookupLimits (C2 method 6)
         "lookup-limits" => {
             let v = decode_lookup_limits(&c.bytes).map_err(e)?;
             let scope = match c.name.as_str() {

@@ -2568,7 +2568,7 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         // WP-D2-05 task 2 PR-2: so do the two destination-grant writes, so neither acceptance issues for the other
         (op::CREATE_DESTINATION_GRANT, "nvstx:CreateDestinationGrant"),
         (op::REVOKE_DESTINATION_GRANT, "nvstx:RevokeDestinationGrant"),
-        // SEAM-21 slice 1: the limits read and write too, so a read acceptance never issues a write token
+        // Slice 1 of SEAM-21: the limits read and write too, so a read acceptance never issues a write token
         (op::GET_BUCKET_LIMITS, "nvstx:GetBucketLimits"),
         (op::PUT_BUCKET_LIMITS, "nvstx:PutBucketLimits"),
     ];
