@@ -2028,6 +2028,7 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
+ "prost 0.14.4",
  "rustix",
  "rustls",
  "serde",
