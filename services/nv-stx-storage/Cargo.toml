@@ -53,6 +53,12 @@ dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
 # the config sets `bench_ack_before_publish = true` AND the environment carries
 # NV_STX_BENCH_MARKER=ceiling-not-crash-safe; the key without the marker refuses the start (exit 78).
 bench-ack-before-publish = ["bed-config-source"]
+# S6.20 E3 (SEAM-05 §3.29, owner condition (a) of 9 November 2026): the `io.w7.after_ack` failpoint (src/exec/failpoint.rs),
+# compiled only with this feature AND `bed-config-source` (its code sits in bed-only modules), armed only through the bed
+# fault path (`NVSTX_BED_FAILPOINTS`). Names nothing and is named by no other entry, so neither release set reaches it
+# (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
+# (`nv_stx_build::graph::forbidden_feature`).
+dev-failpoints = []
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

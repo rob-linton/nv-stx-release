@@ -16,8 +16,10 @@
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions, VersionReleaseRowKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions,
+    VersionReleaseRowKey,
 };
+use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -141,6 +143,12 @@ async fn attempt<T: GuardedTxn + Send>(
         version_seq: version.record.version_seq,
     })?;
     txn.delete::<VersionReleaseRow>(&VersionReleaseRowKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    })?;
+    // S4.6: the removed version's ObjectTags 0x15 row goes with it (none, or one per version), never left behind
+    txn.delete::<ObjectTags>(&ObjectTagsKey {
         bucket: req.bucket,
         key: req.key.clone(),
         generation: req.generation,

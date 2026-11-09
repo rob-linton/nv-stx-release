@@ -189,6 +189,33 @@ fn b1_lease_keys_cover_only_leased_namespace_families() {
     assert!(lease_key(&admin).is_none());
 }
 
+/// The lease rows CP-019 writes are keys SEAM-03's registry accepts: every family it leases is one the ReadLease
+/// `0x1A` shape takes (`families::READ_LEASED`, the registry's independent copy), and the lease row of a real
+/// ObjectTags `0x15` key (leased since #1662) passes `validate_key` as a ReadLease row. DENY: an unleased family's key
+/// has no lease row.
+#[test]
+fn b1_every_leased_family_is_a_registry_read_leased_family() {
+    use nv_stx_metadata::families::{READ_LEASED, validate_key};
+    for f in LEASED {
+        assert!(
+            READ_LEASED.contains(&f),
+            "CP-019 leases {f:#04x}, which the registry refuses"
+        );
+    }
+    let mut tags = nv_stx_metadata::key::KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x15).unwrap();
+    tags.id(&[0x5A; 16])
+        .unwrap()
+        .esc(b"a\x00/b")
+        .id(&[0x6B; 16])
+        .unwrap();
+    let row = lease_key(&tags.finish().unwrap()).expect("ObjectTags is leased");
+    assert_eq!(validate_key(&row).unwrap().1.name, "ReadLease");
+    let mut order =
+        nv_stx_metadata::key::KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x19).unwrap();
+    order.id(&[0x5A; 16]).unwrap().esc(b"k").inv_u64(5);
+    assert!(lease_key(&order.finish().unwrap()).is_none());
+}
+
 /// A grouped key (D37 K1, ObjectGroup `0xE7`) of `family` for object `b"a\x00/b"` (an escaped byte inside), with
 /// `rest` after the logical family byte.
 fn grouped(family: u8, rest: &[u8]) -> Vec<u8> {

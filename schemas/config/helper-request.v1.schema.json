@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/helper-request.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx privileged helper request /run/nv-stx/helper/queue/<request_id>.json (SEAM-19 §3.6)",
+  "description": "One envelope and one schema string for every helper verb. action is internally tagged by verb; every object is closed (unknown members are refused). This revision carries the unit_control verb (S1.18 slice 2a); core-update's fields join as another member of action.oneOf. Rules a schema cannot express are enforced by nv_stx_config::helper::HelperRequest::parse (no duplicate key at any depth, canonical ID text) and by nv-stx-helper's authority (the interim UnitControl rule: unit nv-stx-provider@cp-023.socket, op start or stop, expected_release equal to the admitted release, expected_development_epoch equal to the persisted epoch).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "request_id", "node_id", "journal_seq", "expected_development_epoch", "action"],
+  "properties": {
+    "schema": { "const": "nv-stx.helper-request.v1" },
+    "request_id": { "description": "SEAM-02 OperationId text; the file is <request_id>.json.", "type": "string", "pattern": "^op_[0-9a-z]{26}$" },
+    "node_id": { "description": "SEAM-02 NodeId text.", "type": "string", "pattern": "^nd_[0-9a-z]{26}$" },
+    "journal_seq": { "description": "The host-journal record that authorized the action.", "type": "integer", "minimum": 1 },
+    "expected_development_epoch": { "description": "OD-DEP-12; refused unless equal to the persisted epoch.", "type": "integer", "minimum": 1 },
+    "action": {
+      "oneOf": [
+        { "$ref": "#/$defs/unit_control" }
+      ]
+    }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "unit_control": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "unit", "op", "expected_release"],
+      "properties": {
+        "verb": { "const": "unit_control" },
+        "unit": { "type": "string", "maxLength": 128, "pattern": "^nv-stx-[a-z0-9@-]+\\.(service|socket)$" },
+        "op": { "enum": ["start", "stop", "restart", "reload", "reload_dropins"] },
+        "expected_release": { "$ref": "#/$defs/digest" },
+        "instance_token": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    }
+  }
+}
