@@ -47,6 +47,7 @@ L0 = [["nv-stx-types", "nv-stx-errors"],
 L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
       ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
+      ["nv-stx-kms-proto", "nv-stx-telemetry"],   # NeverEmit on the share-carrying KmsAdmin types (SEAM-18 INV-TEL-07; SEAM-01 §3.3 L1 row)
       ["nv-stx-mgmt-api", "nv-stx-config"],       # NodeMode, readiness projections (SEAM-17 §3.18.3)
       ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
       ["nv-stx-mgmt-api", "nv-stx-dcbor"],        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
@@ -142,7 +143,7 @@ allowed-literals = [
 # CredentialId 0x0018 (its password credential and its sessions) and RealmId 0x00D0 (the console's local realm)
 # WP-D1-01 C1a (nv-stx's SEAM-01 grant of 8 November 2026, code first): AuditEventId 0x00A3, one per C1 audit record the
 # console journals in the 0xC00C v2 batch of the change it records, from the OS CSPRNG through the kind's generate path
-"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x00A3", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
+"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x004E", "0x00A3", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
 # nv-stx-agent mints only kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
 # principle; 0.52, XO ruling of 4 November 2026; SEAM-02 0.30): PrincipalId 0x000F (the first node administrator),
 # NodeId 0x0010 at activation (SEAM-13 §3.5), CredentialId 0x0018 (node realm, SEAM-02 0.30 option (a)),

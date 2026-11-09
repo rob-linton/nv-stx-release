@@ -417,6 +417,9 @@ fn assemble_refuses_a_body_count_mismatch_and_kinds_are_distinct() {
         RefusalKind::BadSignature,
         RefusalKind::EscrowBlock,
         RefusalKind::EscrowSignature,
+        RefusalKind::SectionOpen,
+        RefusalKind::SectionLayout,
+        RefusalKind::MinSoftwareBelowFloor,
     ];
     let names: std::collections::BTreeSet<_> = kinds.iter().map(|k| k.as_str()).collect();
     assert_eq!(names.len(), kinds.len());

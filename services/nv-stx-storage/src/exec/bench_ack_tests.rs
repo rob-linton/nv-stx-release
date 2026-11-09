@@ -11,7 +11,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, MetaRead, READ_BARRIER, Ticket, meta_bucket, object_meta_gate,
-    read_barrier, single_node_fallback, versioned_buckets,
+    read_barrier, single_node_fallback, versioned_buckets, writer_lock_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -59,6 +59,23 @@ fn option_a_on_a_multi_node_bed_falls_back_to_two_sync() {
     ack.two_sync_process("test: 2 storage nodes");
     assert!(ack.admit(bucket(1), b"k").is_none());
     assert!(ack.admit(bucket(2), b"other").is_none());
+}
+
+/// S6.25 interim (XO ruling, 9 November 2026). DENY: writer-lock acquire on with one-sync on sends every PUT of the
+/// process to two-sync (no early place for any bucket or key), so no acknowledged write can meet a lock; the start is
+/// never refused. ALLOW: acquire off (the default) keeps one-sync's early place; with one-sync off nothing applies.
+#[test]
+fn s625_writer_lock_acquire_on_falls_back_to_two_sync() {
+    assert!(writer_lock_fallback(true, true));
+    assert!(!writer_lock_fallback(true, false));
+    assert!(!writer_lock_fallback(false, true));
+    assert!(!writer_lock_fallback(false, false));
+    let ack = object_meta_gate(None, true).expect("on");
+    ack.two_sync_process("test: writer-lock acquire on");
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    assert!(ack.admit(bucket(2), b"other").is_none());
+    let default = object_meta_gate(None, true).expect("on");
+    assert!(default.admit(bucket(1), b"k").is_some());
 }
 
 /// ALLOW: the switch on with one storage node (or none named) needs no fallback, and `object_meta_gate` then sets the
@@ -548,46 +565,54 @@ fn a_delete_bucket_in_flight_closes_its_buckets_early_places_only() {
     assert_eq!(ack.pending(bucket(1)), 0);
 }
 
-/// Residual (a) (XO HIGH, promotion), the skew guard. DENY: storage's wall clock behind the TSO's physical time by more
-/// than the margin (or no TSO at all) turns one-sync off for the process: no PUT takes an early place, so an eligible
-/// PUT takes the normal path, which publishes before its answer and after every earlier answered PUT of its key
-/// (`wait_key`), so the later PUT wins by order, not by clock. One count per transition. PRESERVE: within the margin,
-/// or a wall clock ahead of the TSO (the start's seed covers it), one-sync is on, and it comes back on when the skew is
-/// back inside.
+/// S6.22 slice A (XO MED 7: the skew guard retired). A commit time is the PUT's order TSO (`route_put::tso_ns`): strictly
+/// increasing with the TSO, its milliseconds PD's physical time (`Last-Modified`), whatever this host's wall clock says.
+/// DENY (the inversion the skew guard used to cover): a PUT answered first, ordered at TSO A, and a later one at TSO B,
+/// with the host clock stepped back between them: B's commit time is still later, and the replay's §3 rule keeps B
+/// (A's late publication is superseded, never resurrected over B). PRESERVE: no clock reading turns one-sync off; every
+/// eligible PUT still takes an early place.
 #[test]
-fn a_wall_clock_behind_the_tso_past_the_margin_turns_one_sync_off_until_it_is_back() {
-    use super::bench_ack::TSO_SKEW_MARGIN;
-    const PD: u64 = 1_762_646_400_000;
-    let margin = u64::try_from(TSO_SKEW_MARGIN.as_millis()).unwrap();
+fn order_and_last_modified_come_from_the_tso_never_the_wall_clock() {
+    use super::bench_replay::{Decision, Head, decide};
+    use super::route_put::{CommitClock, tso_ns};
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{physical_ms, ts_at_ms};
+    const PD_MS: u64 = 1_762_646_400_000;
+    let a = ts_at_ms(PD_MS) + 7;
+    // the same millisecond, a later logical count: still strictly later
+    let b = ts_at_ms(PD_MS) + 8;
+    let c = ts_at_ms(PD_MS + 1);
+    assert!(tso_ns(a) < tso_ns(b) && tso_ns(b) < tso_ns(c));
+    for ts in [a, b, c] {
+        let ms = u64::try_from(tso_ns(ts) / 1_000_000).unwrap();
+        assert_eq!(
+            ms,
+            physical_ms(ts),
+            "Last-Modified is the TSO's physical time"
+        );
+    }
+    let clock = CommitClock::new();
+    // the host clock is irrelevant: the clock is fed TSOs only, so a wall step (back or forward) has no input
+    let at_a = clock.issue(tso_ns(a));
+    let at_b = clock.issue(tso_ns(b));
+    assert!(at_a < at_b);
+    let gen_a = [0xA; 16];
+    let gen_b = [0xB; 16];
+    // B published; A's (earlier-ordered) late publication is not resurrected over it
+    let head_b = Head {
+        generation: gen_b,
+        committed_at_ns: Some(at_b),
+    };
+    assert_eq!(decide(gen_a, at_a, Some(head_b)), Decision::Superseded);
+    // and the converse: A's head is older than B's meta, so B publishes over it
+    let head_a = Head {
+        generation: gen_a,
+        committed_at_ns: Some(at_a),
+    };
+    assert_eq!(decide(gen_b, at_b, Some(head_a)), Decision::Publish);
+    // PRESERVE: one-sync stays on; a PUT takes its early place
     let ack = object_meta_gate(None, true).expect("one-sync");
-    ack.observe_skew(PD - margin, PD);
-    assert!(ack.early_open(), "at the margin");
-    // an answered PUT of k before the skew: its publication still pending
-    let earlier = ack.admit(bucket(1), b"k").expect("an early place");
-    ack.observe_skew(PD - margin - 1, PD);
-    assert!(!ack.early_open());
-    assert_eq!(ack.skew_suspensions(), 1);
-    // the next PUT of k finds no early place: the normal path, which first waits for the earlier answered PUT
-    assert!(ack.admit(bucket(1), b"k").is_none());
-    assert!(!ack.wait_key(bucket(1), b"k", STILL));
-    ack.finish(&earlier);
-    assert!(ack.wait_key(bucket(1), b"k", STILL));
-    // still skewed: no second count
-    ack.observe_skew(PD - margin - 500, PD);
-    assert_eq!(ack.skew_suspensions(), 1);
-    assert!(ack.admit(bucket(2), b"j").is_none());
-    // back inside the margin: one-sync on again
-    ack.observe_skew(PD - 10, PD);
-    assert!(ack.early_open());
-    let t = ack.admit(bucket(2), b"j").expect("on again");
+    let t = ack.admit(bucket(1), b"k").expect("an early place");
     ack.finish(&t);
-    // ahead of the TSO is never refused
-    ack.observe_skew(PD + 60_000, PD);
-    assert!(ack.early_open());
-    // no TSO could be read: fail closed, counted
-    ack.tso_unavailable();
-    assert!(!ack.early_open());
-    assert_eq!(ack.skew_suspensions(), 2);
 }
 
 /// Option (A), S6.20 E5: the replay floor's settle barrier. DENY: a publication whose ticket was taken before the
