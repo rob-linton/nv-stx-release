@@ -9,9 +9,9 @@
 L0  = ["nv-stx-errors", "nv-stx-types",
        "nv-stx-mint-seal",   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
        "nv-stx-peer-seal",   # SEAM-12 0.8: the sealed PeerCred; confined to nv-stx-net (dependency-policy, CT-WS-72)
-       "nv-stx-buffer-seal",   # 0.69 (CT-WS-66; SEAM-09 INV-TR-45): the BufferSeal; confined to nv-stx-transport and nv-stx-kernel-buffers
-       "nv-stx-kernel-clock"]   # SEAM-06 OD-LK-25 widened: one read-only adjtimex(2); nv-stx-lb only, never a core-only graph (INV-WS-09)
-L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
+       "nv-stx-buffer-seal"]   # 0.69 (CT-WS-66; SEAM-09 INV-TR-45): the BufferSeal; confined to nv-stx-transport and nv-stx-kernel-buffers
+L1  = ["nv-stx-kernel-clock",   # SEAM-06 OD-LK-25 widened: one read-only adjtimex(2) through libc ([library], so L1, not L0: INV-WS-38); nv-stx-lb only, never a core-only graph (INV-WS-09)
+       "nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
