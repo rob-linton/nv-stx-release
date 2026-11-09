@@ -961,6 +961,8 @@ pub struct TikvPolicySnapshot {
     src: SnapSrc,
     /// SEAM-03 §3.14: the snapshot's entry in the broker lease's active set (none for a leased entry: no TiKV read).
     _active: Option<crate::gc_safepoint::ActiveGuard>,
+    /// The fresh TSO this snapshot reads at ([`PolicySnapshot::read_ts`]); `None` for a pinned or leased one.
+    fresh_ts: Option<u64>,
 }
 
 enum SnapSrc {
@@ -989,6 +991,7 @@ impl TikvPolicySnapshot {
                 entry,
             },
             _active: None,
+            fresh_ts: None,
         }
     }
 }
@@ -1004,6 +1007,10 @@ fn lease_gap(leases: &crate::read_lease::ReadLeases, entry: &[u8]) -> MdError {
 }
 
 impl PolicySnapshot for TikvPolicySnapshot {
+    fn read_ts(&self) -> Option<u64> {
+        self.fresh_ts
+    }
+
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         let snap = match &mut self.src {
             SnapSrc::Tikv(s) => s,
@@ -1134,6 +1141,7 @@ impl TikvAuthority {
         at: Option<u64>,
     ) -> Result<(u64, TikvPolicySnapshot), MdError> {
         // SEAM-03 INV-MD-62: exactly one timestamp per snapshot: the caller's, or one TSO taken here
+        let fresh = at.is_none();
         let (ts, active) = match at {
             Some(v) => {
                 let active = self.gc_enter()?;
@@ -1155,6 +1163,7 @@ impl TikvAuthority {
             TikvPolicySnapshot {
                 src: SnapSrc::Tikv(Box::new(self.client.snapshot(ts, Self::snapshot_options()))),
                 _active: active,
+                fresh_ts: fresh.then_some(version),
             },
         ))
     }
@@ -1590,9 +1599,18 @@ impl TikvAuthority {
     /// # Errors
     /// As `BrokerLease::renew`.
     pub async fn renew_gc_lease(&self) -> Option<Result<crate::gc_safepoint::Renewed, MdError>> {
-        match &self.gc {
-            Some(l) => Some(l.renew(&self.client).await),
-            None => None,
+        let l = self.gc.as_ref()?;
+        match l.renew(&self.client).await {
+            // SEAM-03 INV-MD-24: the fenced lease is rotated away; the fresh one registers at once (the same SafePoint
+            // check), not at the next renewal period, so new transactions wait (retryably) for one registration, not
+            // up to `broker_renew_every` (XO defect, nv-stx8's M1 c32-major, 9 November 2026)
+            Err(e) if e.code() == nv_stx_errors::md::MD_LEASE_FENCED => {
+                tracing::warn!(
+                    "cp-019: the fenced MVCC lease was rotated; registering the fresh lease now"
+                );
+                Some(l.renew(&self.client).await)
+            }
+            other => Some(other),
         }
     }
 

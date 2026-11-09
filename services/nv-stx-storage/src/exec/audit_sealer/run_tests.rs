@@ -180,17 +180,44 @@ type Rows = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
 /// `(partition, order)` -> the event
 type Outbox = BTreeMap<(u16, u64), (OutboxEventKey, OutboxEvent)>;
 
-/// key bytes -> (revision, body); the outbox by `(partition, order)`; transaction counters.
+/// key bytes -> (revision, body); the outbox by `(partition, order)`; transaction counters. Since S6.20 E3 also the
+/// markers its commits wrote and the record type of each row a transaction put (E3's crash test runs the real
+/// publication over it and counts what that committed).
 #[derive(Default)]
 pub(crate) struct Mem {
     pub(crate) rows: Mutex<Rows>,
     pub(crate) outbox: Mutex<Outbox>,
+    /// Each committed transaction's marker, in commit order.
+    pub(crate) markers: Mutex<Vec<MarkerPut>>,
+    /// key bytes -> the record type a committed `put` wrote there (`core::any::type_name`).
+    types: Mutex<BTreeMap<Vec<u8>, &'static str>>,
     begins: AtomicUsize,
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
 }
 
 impl Mem {
+    /// Every stored row of record type `R`, decoded, in key order.
+    pub(crate) fn rows_of<R: Record>(&self) -> Vec<R> {
+        let want = core::any::type_name::<R>();
+        let types = self.types.lock().unwrap();
+        self.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| types.get(*k) == Some(&want))
+            .map(|(_, (_, b))| R::decode_body(b, R::SCHEMA_VERSION).unwrap())
+            .collect()
+    }
+    /// Removes every stored row of record type `R` (a test's "the row is gone"); answers how many went.
+    pub(crate) fn remove_all<R: Record>(&self) -> usize {
+        let want = core::any::type_name::<R>();
+        let types = self.types.lock().unwrap();
+        let mut rows = self.rows.lock().unwrap();
+        let before = rows.len();
+        rows.retain(|k, _| types.get(k) != Some(&want));
+        before - rows.len()
+    }
     /// A publication's committed outbox event (its commit is the PUT's, not this test's).
     fn publish(&self, p: u16, order: u64) {
         let (k, e) = event(p, order);
@@ -236,6 +263,8 @@ pub(crate) struct MemTxn<'a> {
     scope: MetadataScope,
     reads: Vec<(Vec<u8>, Option<u64>)>,
     writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The record type of each `put`, applied to [`Mem`]'s type map at commit.
+    typed: Vec<(Vec<u8>, &'static str)>,
 }
 
 impl MetadataAuthority for Mem {
@@ -259,6 +288,7 @@ impl MetadataAuthority for Mem {
             scope: scope.clone(),
             reads: vec![],
             writes: vec![],
+            typed: vec![],
         };
         async move { Ok(t) }
     }
@@ -308,7 +338,9 @@ impl GuardedTxn for MemTxn<'_> {
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         let mut body = Vec::new();
         v.encode_body(&mut body)?;
-        self.writes.push((k.encode(&self.scope)?, Some(body)));
+        let key = k.encode(&self.scope)?;
+        self.typed.push((key.clone(), core::any::type_name::<R>()));
+        self.writes.push((key, Some(body)));
         Ok(())
     }
     fn put_if_revision<R: Record>(
@@ -500,6 +532,8 @@ impl GuardedTxn for MemTxn<'_> {
                 }
             }
             assert!(marker.is_some(), "a sealing commit carries its marker");
+            self.mem.markers.lock().unwrap().extend(marker);
+            self.mem.types.lock().unwrap().extend(self.typed);
             for (k, v) in self.writes {
                 match v {
                     Some(b) => {

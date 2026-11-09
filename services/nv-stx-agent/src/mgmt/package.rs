@@ -301,6 +301,29 @@ pub(crate) enum StagedRefusal {
     Ineligible(ErrorCode),
 }
 
+/// A queued core update (`PackageHost::start_core_update`).
+#[derive(Debug)]
+pub(crate) struct CoreUpdateStarted {
+    /// The upgrade's operation ID (the `0x8041` record's key 1).
+    pub(crate) upgrade_id: OperationId,
+    /// The `started` record's seq, which the request names.
+    pub(crate) journal_seq: u64,
+    /// The queued request file.
+    pub(crate) request: PathBuf,
+}
+
+/// Why no core update was queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoreUpdateRefusal {
+    /// Refused before a plan was journalled.
+    Code(ErrorCode),
+    /// The plan was journalled `failed_before_boundary` with this first failing check's code.
+    Plan {
+        code: ErrorCode,
+        upgrade_id: OperationId,
+    },
+}
+
 /// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
 /// ceilings, the capability registry and SEAM-16 §3.30's sandbox maxima, standing in for SEAM-21's resource ceilings.
 /// Built once; a registry that cannot load is logged once and gives `None`, which step 8 refuses (fail closed).
@@ -1245,6 +1268,122 @@ impl PackageHost {
             return Err(StagedRefusal::Ineligible(dep::DEP_DEV_ONLY_ARTIFACT));
         }
         Ok(rec.clone())
+    }
+
+    /// `core update` (WP-D1-03; `crate::upgrade::start`): plans the upgrade to the staged core `digest`, journals its
+    /// `0x8041` record, and only when every check passes queues the updater's request in `queue` naming that record.
+    ///
+    /// # Errors
+    /// [`CoreUpdateRefusal`]: nothing is queued in any case; a refused plan is journalled first (`Planned`).
+    pub(crate) fn start_core_update(
+        &self,
+        digest: &ArtifactDigest,
+        queue: &Path,
+        sources: &dyn crate::upgrade::start::PlanSources,
+    ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
+        use crate::upgrade::request::{CoreUpdate, queue_core_update};
+        use crate::upgrade::start::{self, Check, HistoryError, PlanTarget};
+        use nv_stx_config::upgrade_record as urec;
+        // #1466 review M1: the staged record must be served and eligible at the node's mode and epoch now
+        let rec = self.staged_record(digest).map_err(|r| match r {
+            StagedRefusal::NotServed => CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND),
+            StagedRefusal::Ineligible(c) => CoreUpdateRefusal::Code(c),
+        })?;
+        if rec.kind != ArtifactKind::Core {
+            return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
+        }
+        let mut rng = OsEntropy(aws_lc_rs::rand::SystemRandom::new());
+        let upgrade_id = OperationId::generate(&mut rng)
+            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        let request_id = OperationId::generate(&mut rng)
+            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        // #1473 review M1 (XO: HIGH, fail closed): the mode's read lock, before the journal's and held across the
+        // eligibility re-check, the 0x8041 append and the queue write, so no transition lands between them
+        // (crate::devmode "Lock order"; as journal_verified); a store without one reads the mode under the journal's lock
+        let held = self.devmode.as_ref().map(|d| d.read());
+        // one upgrade at a time: the history check and the append hold the journal lock together
+        let mut j = self
+            .journal
+            .lock()
+            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
+        let mode = match held.as_deref() {
+            Some(s) => *s,
+            None => crate::identity_floors::persisted_mode(j.frames())
+                .map(|(mode, epoch)| ModeState { mode, epoch })
+                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?,
+        };
+        if !eligible(rec.mode, rec.development_epoch, Some(mode)) {
+            return Err(CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT));
+        }
+        let epoch =
+            NonZeroU64::new(mode.epoch.get()).ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        let node = j
+            .node_id()
+            .ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        let from_digest = start::from_digest(j.frames()).map_err(|e| match e {
+            HistoryError::InFlight => CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE),
+            HistoryError::Damaged => CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE),
+        })?;
+        let target = PlanTarget {
+            upgrade_id,
+            to_digest: digest.0,
+            from_digest,
+            epoch,
+            target_identity: Check::Pass("the staged record is this node's journal's".to_owned()),
+            signature_policy: Check::Pass(format!(
+                "staged {:?} at mode {}, epoch {}",
+                rec.mode,
+                mode.mode.as_str(),
+                epoch
+            )),
+        };
+        let (record, failure) = start::plan(&target, sources);
+        let payload =
+            urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        let seq = j
+            .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
+            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+        if let Some(code) = failure {
+            tracing::warn!(
+                f.upgrade_id = %upgrade_id.to_text(),
+                f.artifact = %digest,
+                f.dep_code = code.name().unwrap_or("?"),
+                "core update: the plan has a failing check; journalled failed_before_boundary, nothing queued"
+            );
+            return Err(CoreUpdateRefusal::Plan { code, upgrade_id });
+        }
+        let u = CoreUpdate {
+            request_id,
+            node_id: nv_stx_types::id::NodeId::from_bytes(node)
+                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?,
+            journal_seq: seq,
+            expected_development_epoch: mode.epoch,
+            upgrade_id,
+            artifact: *digest,
+        };
+        match queue_core_update(queue, &self.staged, &u) {
+            Ok(path) => Ok(CoreUpdateStarted {
+                upgrade_id,
+                journal_seq: seq,
+                request: path,
+            }),
+            Err(e) => {
+                // the started record must not stand without a request: fail it before the boundary
+                let mut failed = record;
+                failed.state = urec::StateCode::FailedBeforeBoundary;
+                failed.dep_code = dep::DEP_HELPER_REFUSED.name().map(str::to_owned);
+                let wrote = urec::encode(&failed)
+                    .ok()
+                    .map(|p| j.append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, p)]));
+                tracing::error!(
+                    f.upgrade_id = %upgrade_id.to_text(),
+                    error = ?e,
+                    failed_recorded = matches!(wrote, Some(Ok(_))),
+                    "core update: the request could not be queued"
+                );
+                Err(CoreUpdateRefusal::Code(err::ERR_INTERNAL))
+            }
+        }
     }
 
     /// The node's `(mode, epoch)` now: the development-mode state, or for a store without one the journal's persisted
