@@ -127,9 +127,16 @@ fn ct_ext_87_a_socket_activated_provider_serves_nvpv_on_fd_3() {
             id: ECHO.to_owned(),
             major: 1,
         }],
-        peer_uid: None,
+        // ALLOW: the parent made the listener, so SO_PEERCRED would name the parent; the HELLO's
+        // SCM_CREDENTIALS name the provider that actually serves
+        peer_uid: Some(rustix::process::getuid().as_raw()),
     };
     let mut s = HostSession::connect(&path, &expect, Timeouts::default()).expect("handshake");
+    assert_eq!(
+        s.peer_pid(),
+        Some(child.id()),
+        "the account check names the serving provider"
+    );
     let ids = DispatchIds::new(
         ReconcileRef::Operation {
             operation_id: 0x2222_2222_2222_2222_2222_2222_2222_2222,

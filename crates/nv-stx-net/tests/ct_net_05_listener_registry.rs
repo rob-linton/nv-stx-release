@@ -111,6 +111,7 @@ fn ids_are_unique_sorted_and_looked_up() {
     assert!(listener_by_name("lb.s3.nonexistent").is_none());
     // the WP-D0-16 P4a-2 rows, under their §3.3 IDs
     for (id, name) in [
+        (0x0006, "agent.admin.local"),
         (0x0010, "lb.s3"),
         (0x0021, "storage.rpc.local"),
         (0x0022, "storage.payload.local"),
@@ -232,6 +233,7 @@ fn the_table_matches_the_seam_12_rows() {
             other => panic!("{ctx}: port and socket {other:?}"),
         }
         match l.enabled_when {
+            EnableCondition::HostEnabled => assert_eq!(r[7], "Host enabled", "{ctx}"),
             EnableCondition::RoleAssigned(role) => assert!(
                 r[7].contains(&format!("{} role assigned", role_name(role))),
                 "{ctx}"

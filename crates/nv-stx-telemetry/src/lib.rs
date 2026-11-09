@@ -19,7 +19,9 @@ pub mod export;
 mod generated;
 pub mod live;
 pub mod log;
+pub mod metric;
 pub mod sampling;
+pub mod scope;
 pub mod stage;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-18-telemetry-audit.md`).

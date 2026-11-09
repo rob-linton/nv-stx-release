@@ -648,6 +648,117 @@ fn start_outcome(dir: &Path, cfg: &Path) -> (Result<(), Option<i32>>, String) {
     (r, text)
 }
 
+/// [`start_outcome`] with the bench marker variable set to `marker` (`None` removes it from the child's environment).
+fn start_outcome_marked(
+    dir: &Path,
+    cfg: &Path,
+    marker: Option<&str>,
+) -> (Result<(), Option<i32>>, String) {
+    const MARKER_ENV: &str = "NV_STX_BENCH_MARKER";
+    let p = dir.join("notify.sock");
+    let _ = std::fs::remove_file(&p);
+    let notify = UnixDatagram::bind(&p).expect("harness: notify socket");
+    notify
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("harness: timeout");
+    let mut cmd = Command::new(EXE);
+    cmd.args(["--config", cfg.to_str().expect("utf-8")])
+        .env("NOTIFY_SOCKET", &p)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match marker {
+        Some(m) => cmd.env(MARKER_ENV, m),
+        None => cmd.env_remove(MARKER_ENV),
+    };
+    let mut st = Storage {
+        child: Some(cmd.spawn().expect("harness: spawn")),
+        notify: Some(notify),
+    };
+    let err = st.child.as_mut().and_then(|c| c.stderr.take());
+    let r = st.wait_for("READY=1");
+    if r.is_ok() {
+        st.sigterm();
+        assert_eq!(st.exit_code(), Some(0));
+    }
+    let mut text = String::new();
+    if let Some(mut e) = err {
+        std::io::Read::read_to_string(&mut e, &mut text).expect("harness: stderr");
+    }
+    (r, text)
+}
+
+/// BENCH CEILING, the hard gate on the real binary, in every build without `bench-ack-before-publish`: a config naming
+/// `bench_ack_before_publish` is refused as an unknown key (78), never READY, even with the environment marker set. Its
+/// PRESERVE pair is the same config without the key.
+#[cfg(not(feature = "bench-ack-before-publish"))]
+#[test]
+fn the_bench_ceiling_key_refuses_the_start_without_the_feature() {
+    let s = scratch("bench-deny");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let cfg = config_with(&s.0, &pool, |v| {
+        v["bench_ack_before_publish"] = json!(true);
+    });
+    let (r, text) = start_outcome_marked(&s.0, &cfg, Some("ceiling-not-crash-safe"));
+    assert_eq!(r, Err(Some(78)), "{text}");
+    assert!(text.contains("DEP_CONFIG_UNKNOWN_KEY"), "{text}");
+    assert!(!text.contains("BENCH CEILING"), "{text}");
+    // PRESERVE pair: the same config without the key starts (or, unmapped, is refused for the bed files, not the key)
+    let cfg = config(&s.0, &pool);
+    let (r, text) = start_outcome_marked(&s.0, &cfg, Some("ceiling-not-crash-safe"));
+    #[cfg(feature = "bed-file-identity")]
+    if support::bed::unmapped() {
+        assert_eq!(r, Err(Some(78)));
+        assert!(!text.contains("DEP_CONFIG_UNKNOWN_KEY"), "{text}");
+        return;
+    }
+    assert_eq!(r, Ok(()), "{text}");
+    assert!(!text.contains("BENCH CEILING"), "{text}");
+}
+
+/// BENCH CEILING, the runtime marker on the real binary (a `bench-ack-before-publish` build). DENY: the config key
+/// without `NV_STX_BENCH_MARKER`, or with another value, refuses the start (78) with a message naming both, never READY.
+/// PRESERVE: with the marker the start passes the gate and logs the one WARN line (this harness has no bed source, so
+/// no PUT is served; it then starts or, unmapped, is refused for the bed files).
+#[cfg(feature = "bench-ack-before-publish")]
+#[test]
+#[allow(
+    clippy::print_stderr,
+    reason = "the harness reports why a test stopped early"
+)]
+fn the_bench_ceiling_key_needs_the_marker() {
+    let s = scratch("bench-marker");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let cfg = config_with(&s.0, &pool, |v| {
+        v["bench_ack_before_publish"] = json!(true);
+    });
+    if support::bed::unmapped() {
+        let (r, text) = start_outcome_marked(&s.0, &cfg, None);
+        assert_eq!(r, Err(Some(78)), "{text}");
+        eprintln!(
+            "unmapped user namespace: the bed identity refuses first (78); the bench gate was not reached (NO DATA)"
+        );
+        return;
+    }
+    for marker in [None, Some(""), Some("yes")] {
+        let (r, text) = start_outcome_marked(&s.0, &cfg, marker);
+        assert_eq!(r, Err(Some(78)), "{marker:?}: {text}");
+        assert!(
+            text.contains("bench_ack_before_publish") && text.contains("NV_STX_BENCH_MARKER"),
+            "{marker:?}: {text}"
+        );
+        assert!(!text.contains("BENCH CEILING: PUTs"), "{text}");
+    }
+    let (r, text) = start_outcome_marked(&s.0, &cfg, Some("ceiling-not-crash-safe"));
+    assert!(
+        text.contains("BENCH CEILING: PUTs are acknowledged before publication; not crash-safe"),
+        "{r:?}: {text}"
+    );
+    assert_eq!(r, Ok(()), "{text}");
+}
+
 /// Q8, the gate's DENY half in every build without `bed-config-source` (default, generic, bed-file-identity alone):
 /// a config naming `[metadata] bed_source` is refused as an unknown key (78), never READY, with or without the file;
 /// its PRESERVE pair is the same config without the key.

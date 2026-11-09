@@ -2024,6 +2024,12 @@ verification summary, trust anchors used, installed_at, actor, session}`; it nev
 SSH credentials and is never treated as enrollment [ARCH] SSH activity recorded in the session, not a product
 endpoint (PDE §4 L78).
 
+[PROPOSED] (#1227, lane nv-stx4) Console store family 0xC00A `core_bootstrap` (§3.24): insert by (ds, seq), PDK role
+only, JSON like 0xC005-0xC009. Its fields are the SSH host-key fingerprint (OpenSSH SHA256:), the account login name,
+the installed core package (sha256:, one of the session's D/artifacts), the verification (verified with 1..=8
+anchors, or not_required_development), the actor and the receipt time. It never holds a credential, and the batch
+holds only the record. The routes are SEAM-17 §3.18.5's `core-bootstraps` rows.
+
 Core upgrade through a job (`JobAction::CoreUpgrade`) [PROPOSED]:
 
 ```mermaid
@@ -2253,7 +2259,7 @@ pub enum CommitGuard { None, DeviceLease(DeviceSessionLease), Revision { key: St
 | `trust_policy` | singleton | console precheck policy (SEAM-19 shape) |
 | `deployment_job`, `device_rollout` | `dj`, (`dj`, `node_id`) | §3.18 |
 | `operation` | `op` | console-side operations |
-| `dev_session`, `bootstrap_record`, `os_action` | `ds`, … | PDK role only |
+| `dev_session`, `bootstrap_record`, `os_action` | `ds`, … | PDK role only; (#1227) `bootstrap_record` is family 0xC00A `core_bootstrap`, keyed (ds, seq) (§3.19 "Bootstrap record") |
 | `audit` | C1 sequence | `con.*` kinds (SEAM-18) |
 
 Never stored [ARCH] unless noted: customer objects, object names or content, tenant/namespace authorization state

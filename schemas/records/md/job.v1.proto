@@ -1,0 +1,52 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record bodies for the SEAM-16 §3.18 job substrate (WP-D2-04 task 2, slice 1): Job `0x82`
+// (`schema_id` 0x031E, `schema_version` 1), keyed by `job_id:id128`, and its JobQueueIndex `0x83` entry (`schema_id`
+// 0x031F, `schema_version` 1), keyed by `state:u8, due_ns:u64, job_id:id128`, and (slice 5) its JobIdempotencyIndex
+// `0x86` entry (`schema_id` 0x0321, `schema_version` 1), keyed by `idem_key:digest`. Decode rules R1, R2 and R4
+// (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership is in the §3.5 value header, never in the body (INV-MD-05). A job and
+// its index entry are written in one transaction, and each lease grant increments `fence` (SEAM-16 §3.18.2). Every
+// other SEAM-16 §3.18.1 `JobRecord` field (binding, idempotency key, dependencies, outputs, outcome, cancel, processing
+// revision, hop count, origin trace) is added append-only when its writer lands. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x031E, family 0x82.
+message Job {
+  bytes job_id = 1;               // JobId (SEAM-02 0x0045), 16 B, never all-zero; equal to the key's job_id
+  uint32 kind = 2;                // 1 = HookDelivery (SEAM-16 §3.18.1 JobKind); nothing else in v1
+  string hook = 3;                // HookDelivery's hook name, 1..=64 B (e.g. `object.committed`)
+  uint32 state = 4;               // SEAM-16 §3.18.1 JobState: 1 queued, 2 leased, 3 running, 4 staged-output,
+                                  // 5 succeeded, 6 retryable, 7 indeterminate, 8 dead-letter, 9 cancelled
+  uint64 fence = 5;               // 0 until the first claim; +1 on every lease grant (SEAM-16 §3.18.2)
+  bytes lease_holder = 6;         // the claimer's 16-B instance token; empty when no lease was ever granted
+  uint64 lease_expires_ms = 7;    // Unix ms; 0 when no lease was ever granted
+  uint32 attempts = 8;            // lease grants since the job was last queued (a dead-letter replay restarts it)
+  uint64 next_due_ms = 9;         // Unix ms the job is next claimable at
+  bytes progress = 10;            // the holder's checkpoint, <= 4096 B (SEAM-16 §3.18.1 `progress`)
+  uint32 input_partition = 11;    // HookDelivery input: the outbox event's partition, < the namespace's P
+  uint64 input_order = 12;        // and its commit_order, >= 1
+  bytes input_commit_id = 13;     // the event's CommitId, 16 B, or empty
+  int64 updated_ns = 14;          // advisory wall clock of the last write
+  string outcome = 15;            // (slice 4) the registered error code of the last failed attempt or of the refusal
+                                  // that ended the job (dead-letter), 0..=64 B of [A-Z0-9_]; empty when none
+  bytes idempotency_key = 16;     // (slice 5) SEAM-16 §3.18.3 IdempotencyKey, 32 B, or empty (a job written before)
+  bool exhausted = 17;            // (slice 5) dead-lettered because its attempts were spent (never for a refusal)
+  uint32 replays = 18;            // (slice 5) dead-letter replays so far
+}
+
+// 0x031F, family 0x83. The entry's key orders due jobs by `(state, due_ns)`; the body repeats the job's fence when
+// the entry was written. A dead-letter job keeps an entry under state 8 (due = when it was dead-lettered), so it can be
+// found for inspection and replay; claiming never reads that state.
+message JobQueueEntry {
+  uint64 fence = 1;
+}
+
+// 0x0321, family 0x86 JobIdempotencyIndex, keyed by `idem_key:digest` (the job's 32-B IdempotencyKey): the job that
+// holds the key, written expected-absent in the job's enqueue transaction and never removed, so a second enqueue with
+// the same key (a restart, or a crash replay re-driving the same version under a new outbox event) resolves to it.
+message JobIdempotencyEntry {
+  bytes job_id = 1;               // JobId, 16 B, never all-zero
+}

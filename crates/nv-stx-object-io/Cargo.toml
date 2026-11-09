@@ -25,6 +25,8 @@ aws-lc-rs = { workspace = true }
 # 0x20, RecordDirectory 0x22) through MetadataAuthority::read_snapshot (L2; no feature, never test-doubles).
 # X5-b2 (pipeline::publication): the publication transaction and its record bodies
 nv-stx-metadata = { workspace = true }
+# S4.6 writer locks (pipeline::writer_lock): the SEAM-06 transitions and token payload the lock transactions apply (L2)
+nv-stx-locks = { workspace = true }
 # X5-c3: SEAM-04 §3.13 manifest verify_root/decode and §3.14 locator decode; the record header the store returns (L1).
 # X5-b2: the manifest page and locator encoders
 nv-stx-format = { workspace = true }
@@ -37,6 +39,11 @@ tracing = { workspace = true }
 # PILOT multipart S2 (pipeline::multipart): the S3 multipart ETag, MD5 over the parts' binary MD5s (SEAM-07); aws-lc-rs
 # 1.18.2 has no MD5. md-5 0.11.0 is [library] (OD-S3-20), pure Rust, default features off, already in the graph (lb)
 md-5 = { workspace = true }
+
+[features]
+# Option (A) (small-put-parity.md; XO 8 and 9 November 2026): `PutSession::finish_keeping_lane` and `CommitLane`,
+# which write a PUT's OBJECT_META record (its commit mark) after the verdict. Enabled by nv-stx-storage's data path.
+object-meta = ["nv-stx-format/object-meta"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

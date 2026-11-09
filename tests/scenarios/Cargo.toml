@@ -10,6 +10,9 @@ publish.workspace = true
 # D36 client SigV4 signer (src/sigv4.rs): HMAC-SHA256 and SHA-256 only, the one crypto provider (INV-WS-10)
 aws-lc-rs = { workspace = true }
 nv-stx-testkit = { workspace = true }
+# the strict `scenario.toml` v1 type (src/scenario/; WP-D1-09 task 1): `deny_unknown_fields` derives. serde with
+# `derive` is already in this crate's graph through nv-stx-testkit, so the edge adds no crate and no feature.
+serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 # D36 T1 load driver and null sink (src/s3load/): async I/O and TLS on aws-lc-rs (INV-WS-10); md-5 only for the S3

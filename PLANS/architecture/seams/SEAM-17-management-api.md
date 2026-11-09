@@ -345,8 +345,31 @@ requested by SEAM-18 0.10 §13).
   | 2 | `local.node.claim` | `POST /local/v1/node/claim` (§3.10.5) |
   | 3 | `local.node.claim_info` | `POST /local/v1/node/claim-info` (§3.10.5) |
   | 4 | `package.upload` | `POST /v1/system/plugin-packages/uploads` and its session routes (chunks, `complete`, `DELETE` of a session; §3.14.2): the `action` of the J1 `ext.package.verified` / `ext.package.rejected` / `ext.package.upload_aborted` records (SEAM-18 kinds 0x00080001-0x00080003, SEAM-16) |
+  | 5 | `local.development.enable` | `POST /local/v1/development/enable` (agent.admin.local; in code since #1027) |
+  | 6 | `local.development.disable` | `POST /local/v1/development/disable` (agent.admin.local) |
+  | 7 | retired, never assigned | none |
   | 8 | `auth.sessions.create` | `POST /v1/auth/sessions` |
   | 9 | `auth.sessions.delete_current` | `DELETE /v1/auth/sessions/current` |
+  | 10 | `system.console_bindings.create` | `POST /v1/system/console-bindings` (#1103) |
+  | 11 | `system.trust.update` | `PUT /v1/system/trust` (#1230) |
+  | 12 | `local.trust.reprovision` | `POST /local/v1/trust/reprovision` (agent.admin.local; #1249) |
+  | 13 | `system.console_bindings.revoke` | console (C1, nv-stx4) |
+  | 14 | `system.console_bindings.delete` | console |
+  | 15 | `console.enrollment_grants.create` | console |
+  | 16 | `console.enrollment_grants.revoke` | console |
+  | 17 | `console.enrollment_grants.redeem` | console (consumed and mismatch) |
+  | 18 | `system.console_bindings.update_delegation` | console |
+  | 19 | `auth.sessions.expire` | none: a session's expiry (sweep or first refused use) |
+  | 20 | `me.login_credentials.change` | `POST /v1/me/login-credentials` |
+  | 21 | `system.registered_devices.desired_state.update` | `PUT /v1/system/registered-devices/{device_id}/desired-state` |
+  | 22 | `core.enable` | none: the offline `nv-stxctl core enable` (SEAM-19), no API route |
+
+  [PROPOSED] (SEAM-17 owner ruling, lane nv-stx3, 8 November 2026; the full register) Codes 13-21 are assigned to
+  in-flight PRs; whoever merges second renumbers and updates this row. Codes are append-only and never reused.
+  Finding: main's `core_audit.rs` writes `ACTION_CORE_ENABLE = 1` for `dep.core.enabled`, which collides with 1
+  `unrouted`; core.enable takes 22, and the one-line code change (with a test that pins the action) is owed by lane
+  nv-stx3. Records already journalled keep their bytes, and a reader tells them apart by kind (`dep.core.enabled`
+  against `mgt.local_only.refused`).
 
   Later rows take the next free code in the order they are added (§13). The other `LocalOnly` routes (`GET
   /local/v1/development`, `POST /local/v1/audit/external-evidence`, `POST /local/v1/recovery/policy`) get theirs
@@ -2551,6 +2574,7 @@ adapter use the same operations (ADMIN §9.5 L338; MVP §20 L1532-L1534; CPD §6
 | Debug sessions | `D/debug-sessions` create/list/detail/attach/stop | `dev.grants.*`, `dev.processes.*`, `dev.profiles.*`, `dev.dumps.*` |
 | Failure control | `D/faults` create/list/detail/remove | `dev.faults.*` |
 | Reproduction/export | `D/checkpoints`, `D/bundles` create/list/detail/restore/export | `dev.bundles.capture`, `dev.workspace.*` |
+| Core bootstrap records [PROPOSED] (#1227, lane nv-stx4) | `POST D/core-bootstraps`, `GET D/core-bootstraps`, `GET D/core-bootstraps/{seq}` | None: PDK console only, for a live dev session with its `core_bootstraps` operation (SEAM-23 §3.19 "Bootstrap record", family 0xC00A) |
 
 Session pin [ARCH] fields (PDE §4 L76; DIST §2.1 L55); shape [PROPOSED]:
 
@@ -3016,6 +3040,7 @@ fields [PROPOSED]:
 |---|---|---|---|
 | `GET /v1/system/audit` | node, cluster | Filtered audit records (node: host journal; cluster: CP-019/TEL store); bounded export as an operation | [ARCH] (ADMIN §4 L152) |
 | `GET /v1/tenants/{tenant_id}/audit` | cluster | Tenant-scoped audit | [ARCH] (ADMIN §4 L152) |
+| `GET /v1/system/metrics` | node | Operation `system.metrics.get`, `Builtin`, `node.admin`: the text exposition format of SEAM-18 §3.29, system scope only; not channel-delegable in v1. The namespace-scoped `/metrics` stays planned with the cluster endpoint; the registry row lands with the code | [PROPOSED] (1.0, lane nv-stx3) |
 | `GET /v1/events` | node, cluster | Server-Sent Events of administrative events visible to the caller; `Last-Event-ID` resumes; an expired position yields one `reset` event then a fresh stream; authorization re-evaluated per event | [ARCH] reliable subscriptions (ADMIN §3 L104); [PROPOSED] route and SSE |
 | `GET N/observability/racks/snapshot`, `/stream` and `S/observability/racks` | cluster (namespace scope) | Route registration and authentication only; content, cursors and replay are SEAM-18 | [ARCH] (MVP §16 L1157-L1175) |
 

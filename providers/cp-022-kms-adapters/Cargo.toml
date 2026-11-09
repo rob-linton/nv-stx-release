@@ -7,7 +7,14 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# only module `custody` of kms-core (SEAM-01 [kms-providers], CT-WS-37); aws-lc-rs for the OS-backed SystemRandom of the
+# local-software provider (SEAM-22 §3.17, INV-KMS-04)
 nv-stx-kms-core = { workspace = true }
+aws-lc-rs       = { workspace = true }
+
+[dev-dependencies]
+# tests/ct_kms_17_fail_closed.rs lowers RLIMIT_MEMLOCK in its own test process: a session refuses unlocked memory
+rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

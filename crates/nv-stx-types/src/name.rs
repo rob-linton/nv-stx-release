@@ -21,6 +21,8 @@ pub enum NameKind {
     ObjectKey,
     /// A bucket name outside the SEAM-02 §3.3 `BucketName` rule.
     BucketName,
+    /// A capability identifier: `[a-z][a-z0-9.-]{0,62}` (SEAM-02 §3.12).
+    CapabilityId,
 }
 
 impl fmt::Display for NameKind {
@@ -32,6 +34,7 @@ impl fmt::Display for NameKind {
             Self::ActionId => f.write_str("action identifier"),
             Self::ObjectKey => f.write_str("object key"),
             Self::BucketName => f.write_str("bucket name"),
+            Self::CapabilityId => f.write_str("capability identifier"),
         }
     }
 }

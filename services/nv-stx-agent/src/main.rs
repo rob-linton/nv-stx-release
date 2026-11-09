@@ -62,6 +62,10 @@ mod identity_floors;
 // and the mode the package verification policy reads.
 mod devmode;
 
+// WP-D3-17 B3 (operator ruling q74 (c)): a supervised unit's development leaf, issued on the card from the held
+// development root over agent.svcadmit.local.
+mod service_admission;
+
 // WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
 // upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
 #[allow(dead_code)]
@@ -84,6 +88,10 @@ mod log_sink;
 #[allow(dead_code, unreachable_pub)]
 #[path = "bin/nv-stx-helper/accounts.rs"]
 mod accounts;
+
+// S1.18 slice 2a (R-D): the one admitted-release rule, shared with the helper's UnitControl (no copy)
+#[path = "bin/nv-stx-helper/release.rs"]
+mod release;
 
 mod mgmt;
 

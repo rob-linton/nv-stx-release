@@ -25,7 +25,8 @@ crates = [
   # crate is #![forbid(unsafe_code)]) and its frame checksum (xxhash32 only; no build script, optional deps off)
   "lz4_flex", "twox-hash",
   # D36 WP-D0-15 (SEAM-04 OD-PF-02, approval of the SEAM-01 owner on the PR): crc-fast 1.10.0, the CRC32C of
-  # nv-stx-format (PF block, payload, prefix, trailer and descriptor checksums). It was the WP-M0-10 bench candidate
+  # nv-stx-format (PF block, payload, prefix, trailer and descriptor checksums) and, since 8 November 2026, of
+  # nv-stx-metadata (the SEAM-03 §3.5 value CRC; byte-identity KAT against the old table loop). It was the WP-M0-10 bench candidate
   # ([tool] until now); T0 measured 51.7 GB/s x86_64 and 58.9 GB/s arm64 per core. Built with default features off and
   # `std` only: no `ffi` C ABI, no `panic-handler`, so its no_std stub allocator and panic handler are compiled out.
   # Pure Rust with `unsafe` SIMD intrinsics (not [native], no build script, no `links`); CPU features are detected at

@@ -1,25 +1,25 @@
 //! S1.18 slice 1 (R3), the supervisor over a real Unix socket in a temporary bed, with CP-023's own serve loop
 //! (`nv_stx_cp_023_admin::provider`) on a thread as the provider. ALLOW: hosted and up is `running`; a provider that
 //! goes away is `unavailable`, and `running` again within the backoff once it is back. DENY: nothing hosted never
-//! dials (a counting listener sees no connection); a HELLO digest other than the measured executable's, another
-//! provider account, and a missing executable are each `unavailable`, never `running`.
+//! dials (a counting listener sees no connection); a HELLO digest other than the admitted release `<d>` (S1.18 slice
+//! 2a, R-D: the `releases/<d>` directory name, never an executable hash), another provider account, and a missing or
+//! unadmitted release are each `unavailable`, never `running`.
 
 use super::*;
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Instant;
 
 use nv_stx_cp_023_admin::provider::{self as cp023, ProviderConfig};
 
-/// The test executable's bytes; its digest is computed here, over these bytes, not through `measure`.
-const EXE: &[u8] = b"\x7fELF cp-023 test executable, release one";
+use crate::release::tests::{D, lay_out};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// A temporary bed: `releases/r1/bin/nv-stx-cp-023-admin`, `installations/cp-023/active -> ../../releases/r1`, and
-/// the run directory of the provider socket. Removed on drop.
+/// A temporary bed: `releases/<D>/bin/nv-stx-cp-023-admin`, `installations/cp-023/active -> ../../releases/<D>`
+/// (the shared layout of `release.rs`'s tests), and the run directory of the provider socket. Removed on drop.
 struct Bed(PathBuf);
 
 impl Drop for Bed {
@@ -35,10 +35,8 @@ fn bed(tag: &str) -> Bed {
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(d.join("releases/r1/bin")).unwrap();
-    std::fs::write(d.join("releases/r1/bin/nv-stx-cp-023-admin"), EXE).unwrap();
-    std::fs::create_dir_all(d.join("installations/cp-023")).unwrap();
-    std::os::unix::fs::symlink("../../releases/r1", d.join("installations/cp-023/active")).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    lay_out(&d, &[]);
     std::fs::create_dir_all(d.join("run/providers/cp-023")).unwrap();
     Bed(d)
 }
@@ -47,12 +45,13 @@ fn own_uid(b: &Bed) -> u32 {
     std::fs::metadata(&b.0).unwrap().uid()
 }
 
-/// The independent oracle: SHA-256 of the bytes the bed wrote.
+/// The independent oracle: the bytes of the hex name the bed chose, decoded here, not through `release.rs`.
 fn exe_digest() -> [u8; 32] {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, EXE)
-        .as_ref()
-        .try_into()
-        .unwrap()
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&D[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
 }
 
 fn fast(b: &Bed, uid: u32) -> SupervisorConfig {
@@ -125,19 +124,35 @@ fn never_running(status: &ProviderStatus, window: Duration) -> bool {
 }
 
 #[test]
-fn the_executable_is_measured_through_the_resolved_active_link() {
-    let b = bed("measure");
-    // ALLOW: the digest of the regular file the link resolves to, equal to the oracle's
-    assert_eq!(measure(&b.0.join(CP023_EXECUTABLE)).unwrap(), exe_digest());
-    // DENY: a dangling link, and a link to a directory, are refused
-    std::fs::remove_file(b.0.join("releases/r1/bin/nv-stx-cp-023-admin")).unwrap();
-    assert!(measure(&b.0.join(CP023_EXECUTABLE)).is_err());
-    std::fs::create_dir(b.0.join("releases/r1/bin/nv-stx-cp-023-admin")).unwrap();
-    assert!(
-        measure(&b.0.join(CP023_EXECUTABLE))
-            .unwrap_err()
-            .contains("not a regular file")
+fn the_admitted_release_is_the_name_of_the_release_dir_active_resolves_to() {
+    let b = bed("admit");
+    let cfg = SupervisorConfig::bed(&b.0, own_uid(&b));
+    // ALLOW: the release directory's name, equal to the oracle's decoding of it
+    assert_eq!(admitted(&cfg).unwrap(), exe_digest());
+    // the card configuration walks / with root as the owner
+    let card = SupervisorConfig::production(Path::new("/run/nv-stx"));
+    assert_eq!(
+        (
+            card.release_root.as_path(),
+            card.release_state,
+            card.release_owner
+        ),
+        (Path::new("/"), &["var", "lib", "nv-stx"][..], 0)
     );
+    // DENY: another owner, a group-writable release directory, an entrypoint that is a directory, a missing one
+    let mut other = SupervisorConfig::bed(&b.0, own_uid(&b));
+    other.release_owner = own_uid(&b).wrapping_add(1);
+    assert!(admitted(&other).is_err());
+    let rel = b.0.join(format!("releases/{D}"));
+    std::fs::set_permissions(&rel, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(admitted(&cfg).unwrap_err().contains("writable"));
+    std::fs::set_permissions(&rel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(admitted(&cfg).is_ok());
+    let exe = rel.join("bin/nv-stx-cp-023-admin");
+    std::fs::remove_file(&exe).unwrap();
+    assert!(admitted(&cfg).is_err());
+    std::fs::create_dir(&exe).unwrap();
+    assert!(admitted(&cfg).is_err());
 }
 
 #[test]
@@ -244,7 +259,7 @@ fn hosted_and_up_is_running_lost_is_unavailable_and_it_comes_back() {
 }
 
 #[test]
-fn a_hello_digest_other_than_the_measured_executable_is_never_running() {
+fn a_hello_digest_other_than_the_admitted_release_is_never_running() {
     let b = bed("digest");
     let uid = own_uid(&b);
     let mut other = exe_digest();
@@ -263,8 +278,11 @@ fn another_provider_account_is_never_running() {
     let b = bed("uid");
     let uid = own_uid(&b);
     let p = Provider::start(&b, exe_digest(), uid);
-    // DENY: the expected provider account is another uid than the one serving the socket
-    let (status, sup) = Supervisor::start(true, fast(&b, uid.wrapping_add(1)));
+    // DENY: the expected provider account is another uid than the one serving the socket (the release layout's owner
+    // stays the bed's, so the release is admitted and the provider is reached)
+    let mut cfg = fast(&b, uid.wrapping_add(1));
+    cfg.release_owner = uid;
+    let (status, sup) = Supervisor::start(true, cfg);
     assert!(never_running(&status, Duration::from_millis(1500)));
     assert_eq!(status.get(), ProviderState::Unavailable);
     sup.unwrap().stop();
@@ -283,7 +301,7 @@ fn a_missing_executable_is_unavailable_and_nothing_is_dialled() {
     assert_eq!(status.get(), ProviderState::Unavailable);
     assert!(
         counter.accept().is_err(),
-        "nothing is dialled without a measurement"
+        "nothing is dialled without an admitted release"
     );
     sup.unwrap().stop();
 }
