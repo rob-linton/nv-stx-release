@@ -1739,18 +1739,38 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         );
         let receipt =
             written.map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))?;
-        let Some(ready) = self.ready.as_mut() else {
-            return Err(internal(PutCheck::Order));
+        // S6.21 (q79): an inline body's record is only the commit mark, never a receipt of the body
+        let staged = match self.ready.as_mut() {
+            Some(ready) => {
+                (inline || ready.push_deferred_receipt(receipt).is_ok()) && {
+                    // MVP §9 step 4: the one record is durable now; the matched, persisted verdict makes the worker ready
+                    self.worker.manifest_staged().is_ok()
+                }
+            }
+            None => false,
         };
-        if !inline {
-            ready
-                .push_deferred_receipt(receipt)
-                .map_err(|_| internal(PutCheck::Order))?;
+        match (staged, marked) {
+            (true, _) => Ok(()),
+            // SEAM-20 INV-ERR-13 (nv-stx3's E3b-2 residual): the carrier and its mark are durable, so the next start
+            // replays this PUT. A step after the write failed: the outcome is open, never the step's own refusal
+            (false, true) => Err(self.mark_durable_refused()),
+            // a plain record (the synchronous fallback) carries no mark: nothing replays it, the refusal is definite
+            (false, false) => Err(internal(PutCheck::Order)),
         }
-        // MVP §9 step 4: the one record is durable now; the matched, persisted verdict makes the worker ready
-        self.worker
-            .manifest_staged()
-            .map_err(|_| internal(PutCheck::Order))
+    }
+
+    /// Option (A) 1-sync: the answer when a held record and its OBJECT_META mark are durable but a later step fails.
+    /// The next start replays the mark, so the outcome is open: the unresolved `IO_COMMIT_AMBIGUOUS` with this PUT's
+    /// `CommitId` (reconciled through the marker), and the stream's segments are kept (`publish_began`), as for a
+    /// publication whose outcome is open.
+    #[cfg(feature = "bed-config-source")]
+    fn mark_durable_refused(&mut self) -> PutRefused {
+        // SEAM-05 INV-IO-23: metadata may come to reference the carrier, so nothing it shares is reclaimed
+        self.publish_began = true;
+        tracing::warn!(
+            "exec put: a one-sync record's mark is durable but a later step failed; answered outcome-unknown"
+        );
+        self.unresolved()
     }
 
     /// Option (A): this PUT's OBJECT_META value (v2), naming the record that carries it as the whole object (1-sync: no
@@ -1890,7 +1910,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         };
         // option (A): the OBJECT_META record (object metadata + commit mark), durable before the answer, after
-        // every check above that can still refuse; a failure refuses the PUT, which then has no mark
+        // every check above that can still refuse; a failed write refuses the PUT, which then has no mark, and a step
+        // failing after the write answers the outcome open (the mark is durable: `mark_durable_refused`)
         // (1-sync: the held data record itself carries it, under the data's one fdatasync)
         #[cfg(feature = "bed-config-source")]
         {

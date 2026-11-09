@@ -125,6 +125,9 @@ struct MemStore {
     /// E3a: every TLV of each record that carries an OBJECT_META, in `metas` order (a test rewrites the carrier into a
     /// real CP-014 store with the product's own PROFILE_CONTEXT).
     meta_tlvs: Mutex<Vec<Vec<nv_stx_format::record::Tlv>>>,
+    /// Option (A): answer a record that carries an OBJECT_META with a receipt whose `logical_length` is off by one, a
+    /// step after the durable write that fails (`push_deferred_receipt` refuses it).
+    meta_receipt_off: std::sync::atomic::AtomicBool,
 }
 
 impl EncodedStore for MemStore {
@@ -178,6 +181,14 @@ impl EncodedStore for MemStore {
             if meta.is_some() {
                 self.meta_receipts.lock().unwrap().push(receipt.clone());
                 self.meta_tlvs.lock().unwrap().push(r.tlvs.to_vec());
+            }
+            let mut receipt = receipt;
+            if meta.is_some()
+                && self
+                    .meta_receipt_off
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                receipt.logical_length += 1;
             }
             out.push(receipt);
         }
@@ -4608,6 +4619,50 @@ mod bed_rerun {
                 for t in &full {
                     ack.finish(t);
                 }
+            }
+
+            /// Option (A) 1-sync (nv-stx3's E3b-2 residual; SEAM-20 INV-ERR-13): the held record and its OBJECT_META mark
+            /// are durable, then a later step fails (`push_deferred_receipt` refuses the receipt). The next start
+            /// replays that mark, so the PUT is answered outcome-unknown with its `CommitId`, never with the step's
+            /// own definite refusal; nothing is published in the background and its place is released.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_step_failing_after_the_marked_write_answers_outcome_unknown() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                store
+                    .meta_receipt_off
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let f = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap_err();
+                assert_eq!(store.metas.lock().unwrap().len(), 1, "the mark was written");
+                assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                assert_eq!(f.error.effect(), Effect::Unknown);
+                assert!(
+                    matches!(f.error.reconcile(), Some(ReconcileRef::Commit { .. })),
+                    "reconciled by its CommitId: {:?}",
+                    f.error.reconcile()
+                );
+                assert!(
+                    ack.wait_bucket(tid(BUCKET), READ_BARRIER),
+                    "its place is released"
+                );
+                assert!(held.seen().is_empty(), "no background publication");
+                assert_eq!(sync.count(), 0);
             }
 
             /// DENY (never answered early): a PUT the ceiling does not cover takes the normal synchronous path under an
