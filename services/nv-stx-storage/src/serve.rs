@@ -557,6 +557,8 @@ async fn start_and_serve(
                 b.meta.clone(),
                 b.source.clone(),
                 service,
+                // SEAM-13 INV-ID-09: the crash replay mints only while storage's own decision verifies now
+                Arc::new(ident.own_admission()),
                 digest,
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),
@@ -580,6 +582,7 @@ async fn start_and_serve(
                     let host = host.with_gate(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
+                        cfg.dev_gate_buckets.clone(),
                     );
                     // WP-D2-02 slice 2: object.pre-publish at W5 too, on its own session, when the bed asks for it
                     let host = if cfg.dev_gate_pre_publish {

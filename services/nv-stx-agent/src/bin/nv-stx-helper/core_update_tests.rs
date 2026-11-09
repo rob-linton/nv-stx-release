@@ -20,7 +20,9 @@ use nv_stx_types::id::OperationId;
 use rustix::fs::{Mode, OFlags};
 use serde_json::json;
 
-use super::{Done, InstallFile, Owners, Ports, Refusal, SystemPorts, Taken, core_update};
+use super::{
+    Done, InstallFile, Owners, Ports, Refusal, SystemPorts, Taken, core_update, refusal_line,
+};
 use crate::accounts::AgentIds;
 use crate::prepare::ChildStatus;
 use crate::{EX_CONFIG, EX_SOFTWARE};
@@ -663,4 +665,29 @@ fn every_run_leaves_no_request_in_the_queue() {
     s.file("run/nv-stx/updater/queue/op_zzz.json", b"{}", 0o600);
     assert_eq!(core_update(&mut p), Ok(Done::Installed));
     assert!(s.queue_is_empty());
+}
+
+/// A refusal's stderr line (what journald files under the updater unit; the helper installs no subscriber) carries
+/// its code, class, exit status and the detail, so a refusal is diagnosable on the host (S1.2 x86 attempt 4).
+#[test]
+fn a_refusal_line_carries_the_code_and_the_detail() {
+    let detail = ".deb file /usr/lib/systemd/system/x.timer is outside the core's install paths";
+    let line = refusal_line(&Refusal::refused("DEP_ARTIFACT_LAYOUT_INVALID", detail));
+    assert_eq!(
+        line,
+        format!(
+            "nv-stx-helper core-update: result=refused code=DEP_ARTIFACT_LAYOUT_INVALID transient=false \
+             exit={EX_CONFIG} detail={detail}"
+        )
+    );
+    let line = refusal_line(&Refusal::transient(
+        "DEP_HELPER_FAILED",
+        "dpkg ran out of time",
+    ));
+    assert!(
+        line.contains(&format!(
+            "transient=true exit={EX_SOFTWARE} detail=dpkg ran out of time"
+        )),
+        "{line}"
+    );
 }
