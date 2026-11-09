@@ -1264,3 +1264,60 @@ fn the_gate_holds_after_declined_and_its_stamp_is_never_zero() {
         "a transaction begun right after a decline must commit in two phases"
     );
 }
+
+/// q90 Q1: a namespace's NodeWindow `0x1B` rows come back from one scan, one per node, each checked before release.
+/// ALLOW: two nodes' rows under their own keys. DENY: a row whose body names another node (R9's rule: a barrier that
+/// lifted its wait on the wrong node's mark would serve stale data), and a row stamped for another namespace (tenancy),
+/// each fail the whole read closed; the write side refuses the misplaced body before it is stored.
+#[test]
+fn node_window_rows_scan_one_per_node_and_refuse_a_misplaced_or_foreign_row() {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::NodeId;
+    let (a, b) = (scope(1, 2), scope(1, 3));
+    let node = |n: u8| NodeId::from_bytes([n; 16]).unwrap();
+    let window = |n: u8, buckets: &[u8]| NodeWindow {
+        node: vec![n; 16],
+        s: 200,
+        mark: 150,
+        buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
+        epoch: 3,
+    };
+    let at = |s: &MetadataScope, n: u8| NodeWindowKey { node: node(n) }.encode(s).unwrap();
+    let row =
+        |s: &MetadataScope, n: u8, w: &NodeWindow| (at(s, n), stored_record(s, &at(s, n), w, 0));
+    // ALLOW: both nodes' rows, keys parsed back, bodies intact
+    let got = scan_rows::<NodeWindow>(
+        &a,
+        vec![
+            row(&a, 0x10, &window(0x10, &[1, 2])),
+            row(&a, 0x20, &window(0x20, &[])),
+        ],
+    )
+    .unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].0, NodeWindowKey { node: node(0x10) });
+    assert!(got[0].1.record.holds(&[1; 16], 150));
+    assert!(!got[0].1.record.holds(&[1; 16], 149));
+    assert_eq!(got[1].0, NodeWindowKey { node: node(0x20) });
+    assert!(got[1].1.record.buckets.is_empty());
+    // DENY: node 0x20's body stored under node 0x10's key is malformed, on read and on write
+    let misplaced = (
+        at(&a, 0x10),
+        stored_record(&a, &at(&a, 0x10), &window(0x20, &[1]), 0),
+    );
+    let r = scan_rows::<NodeWindow>(&a, vec![misplaced]);
+    assert_eq!(code(&r.unwrap_err()), md::MD_VALUE_MALFORMED);
+    assert_eq!(
+        code(&check_self_key(&a, &window(0x20, &[1]), &at(&a, 0x10)).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    check_self_key(&a, &window(0x10, &[1]), &at(&a, 0x10)).unwrap();
+    // DENY (tenancy): B's row bytes planted at A's key fail A's read closed, never returned
+    let foreign = (
+        at(&a, 0x10),
+        stored_record(&b, &at(&b, 0x10), &window(0x10, &[1]), 0),
+    );
+    let r = scan_rows::<NodeWindow>(&a, vec![row(&a, 0x20, &window(0x20, &[])), foreign]);
+    assert_eq!(code(&r.unwrap_err()), md::MD_OWNERSHIP_MISMATCH);
+}
