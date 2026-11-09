@@ -2711,6 +2711,30 @@ mod bed_rerun {
                         assert!(metas.is_empty(), "term {t}: no mark");
                         assert_eq!(sync.count(), 1, "term {t}: published before its answer");
                         assert!(held.seen().is_empty(), "term {t}");
+                        // the two-sync fallback's Completed names the publication's T1 audit record (`t1_evidence`):
+                        // required, and an AuditRef at the outbox position the publication returned (`Pub`: 3, 1)
+                        let audit = c
+                            .audit
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("term {t}: no audit evidence"));
+                        assert!(audit.required, "term {t}: required:true");
+                        let r = nv_stx_telemetry::audit::decode_audit_ref(&audit.persisted)
+                            .unwrap_or_else(|e| panic!("term {t}: AuditRef {e:?}"));
+                        let stream = r.stream.as_ref().unwrap();
+                        assert_eq!(
+                            stream.stream_kind,
+                            nv_stx_telemetry::audit::proto::StreamKind::T1 as i32,
+                            "term {t}: stream T1"
+                        );
+                        assert_eq!(stream.partition, vec![0, 3], "term {t}");
+                        assert!(
+                            matches!(
+                                r.position,
+                                Some(nv_stx_telemetry::audit::proto::audit_ref::Position::Outbox(ref at))
+                                    if at.partition == 3 && at.commit_order == 1
+                            ),
+                            "term {t}: the outbox position"
+                        );
                     }
                 }
             }
@@ -2718,17 +2742,26 @@ mod bed_rerun {
             /// S6.20 E3, DENY (SEAM-18 INV-TEL-02; SEAM-05 owner conditions (c) and (d)): a crash right after the
             /// answer. With `io.w7.after_ack` armed the one-sync PUT is answered and its background publication is held,
             /// never sent; the process state is then dropped (the job, the bench state, the failpoints), leaving only
-            /// what the store made durable: the record and its OBJECT_META. The start's replay over that record writes
-            /// exactly one publication, under the ORIGINAL CommitId and generation, with the ORIGINAL T1
-            /// `io.object.published` event ID and request ID (those the held job was about to publish: an oracle
-            /// independent of the record's bytes), and the client's acked ETag, generation and `null` version are the
-            /// published ones. A second replay (the version current) and a third (the head gone, the marker
-            /// `Committed`, as after `io.w6.after_commit_before_reply`) add no version, marker or event.
+            /// what the store made durable: the record and its OBJECT_META. The start's replay over that record runs the
+            /// REAL publication (`MdPublisher` → `publication::publish`, its E11 row built by `published_audit::draft`)
+            /// over an in-memory metadata store, and the test reads back what that store committed. Condition (c) in
+            /// full:
+            /// - exactly one publication, under the ORIGINAL CommitId and generation, with the ORIGINAL T1
+            ///   `io.object.published` event ID and request ID (those the held job was about to publish: an oracle
+            ///   independent of the record's bytes), and `trace_id == request_id` in the event and its outbox envelope
+            ///   (SEAM-18 INV-TEL-45);
+            /// - the client's acked ETag, generation, CommitId and version EQUAL the published version row's and E11
+            ///   event's (never a literal);
+            /// - after EACH replay the store holds exactly one version, one marker and one E11 row: a second replay
+            ///   (the version current) and a third (the head gone, the marker `Committed`, as after
+            ///   `io.w6.after_commit_before_reply`) add none, counted, not left to a double's panic.
             #[cfg(feature = "dev-failpoints")]
             #[test]
             fn e3_a_crash_after_the_ack_replays_the_same_audit_event_once() {
                 use nv_stx_format::object_meta::ObjectMetaV1;
                 use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+                use nv_stx_telemetry::audit::proto::audit_details::Details as AuditDetail;
                 use nv_stx_types::context::AdmissionRef;
                 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
@@ -2838,66 +2871,195 @@ mod bed_rerun {
                 };
                 let first = replay(&md);
                 assert_eq!((first.published, first.v1_audit_ids_reminted), (1, 0));
-                let e11 = md.e11.lock().unwrap().clone();
-                assert_eq!(e11.len(), 1, "exactly one io.object.published event");
-                assert_eq!(
-                    e11[0], original,
-                    "the ORIGINAL event, request, commit, generation, etag"
-                );
-                assert_eq!(
-                    answered.public_version_id, b"null",
-                    "the unversioned publication's version"
-                );
                 assert_eq!(
                     md.counts(),
                     (1, 1, 1),
-                    "one version, one marker, one E11 row"
+                    "after the first replay: one version, one marker, one E11 row"
                 );
-                // a second replay: the version is current; a third: the head gone, the marker Committed
+
+                // what the real publication committed, read back from the store
+                let outcomes = md.outcomes.lock().unwrap().clone();
+                assert_eq!(outcomes.len(), 1, "one committed publication");
+                let published = outcomes[0];
+                let version = md.mem.rows_of::<ObjectVersion>().pop().unwrap();
+                let marker = md.mem.markers.lock().unwrap()[0].clone();
+                let envelope = md.e11_rows().pop().unwrap();
+                let decoded = nv_stx_telemetry::audit::decode(&envelope.data).unwrap();
+                let event = decoded.event();
+                let Some(AuditDetail::IoObjectPublished(details)) =
+                    event.details.as_ref().and_then(|d| d.details.as_ref())
+                else {
+                    panic!("an io.object.published event");
+                };
+
+                // the ORIGINAL identities, from the held job (independent of the record's bytes)
+                assert_eq!(published.commit_id, original.2, "the ORIGINAL CommitId");
+                assert_eq!(published.generation, original.3, "the ORIGINAL generation");
+                assert_eq!(marker.key().commit(), original.2, "the marker's commit");
+                assert_eq!(version.commit_id, original.2.as_bytes().to_vec());
+                assert_eq!(version.generation, original.3.as_bytes().to_vec());
+                assert_eq!(version.etag, original.4, "the job's ETag published");
+                assert_eq!(
+                    event.kind_code,
+                    nv_stx_telemetry::audit::kinds::IO_OBJECT_PUBLISHED
+                );
+                assert_eq!(
+                    event.event_id,
+                    original.0.as_bytes().to_vec(),
+                    "the ORIGINAL event ID"
+                );
+                assert_eq!(
+                    event.request_id,
+                    original.1.as_bytes().to_vec(),
+                    "the ORIGINAL request ID"
+                );
+                // SEAM-18 INV-TEL-45: the root trace is the request ID, in the event and its outbox envelope
+                assert_eq!(event.trace_id, event.request_id, "trace_id == request_id");
+                assert_eq!(envelope.trace_id, event.request_id);
+                assert_eq!(
+                    envelope.r#type,
+                    nv_stx_metadata::records::outbox::event_type(
+                        nv_stx_metadata::outbox::EventClass::AuditRequired
+                    )
+                );
+                assert_eq!(envelope.commit_id, original.2.as_bytes().to_vec());
+                assert_eq!(details.commit_id, original.2.as_bytes().to_vec());
+                assert_eq!(details.internal_generation, original.3.as_bytes().to_vec());
+                assert_eq!(details.version_seq, published.version_seq);
+                assert_eq!(version.version_seq, published.version_seq);
+
+                // the client's ack EQUALS what the publication produced (never a literal)
+                assert_eq!(answered.etag, version.etag, "acked ETag = published");
+                assert_eq!(
+                    answered.internal_generation, version.generation,
+                    "acked generation = published"
+                );
+                assert_eq!(
+                    answered.commit_id, version.commit_id,
+                    "acked CommitId = published"
+                );
+                assert_eq!(
+                    answered.public_version_id,
+                    details.public_version_id.as_bytes(),
+                    "acked version = the published event's version"
+                );
+                assert_eq!(
+                    version.public_version,
+                    nv_stx_metadata::records::publication::PublicVersionKind::Null as i32,
+                    "the version row is the unversioned (null) version the ack names"
+                );
+
+                // a second replay: the version is current, nothing is added
                 let second = replay(&md);
                 assert_eq!((second.published, second.current), (0, 1));
-                md.versions.lock().unwrap().clear();
+                assert_eq!(
+                    md.counts(),
+                    (1, 1, 1),
+                    "after the second replay: still one version, one marker, one E11 row"
+                );
+                // a third: the head gone, the marker Committed (as after io.w6.after_commit_before_reply)
+                assert_eq!(
+                    md.mem.remove_all::<ObjectHead>(),
+                    1,
+                    "harness: the head removed"
+                );
                 let third = replay(&md);
                 assert_eq!((third.published, third.settled), (0, 1));
-                assert_eq!(md.e11.lock().unwrap().len(), 1, "no second event");
-                assert_eq!(md.markers.lock().unwrap().len(), 1, "no second marker");
+                assert_eq!(
+                    md.counts(),
+                    (1, 1, 1),
+                    "after the third replay: still one version, one marker, one E11 row"
+                );
+                assert_eq!(
+                    md.outcomes.lock().unwrap().len(),
+                    1,
+                    "no second publication"
+                );
             }
 
-            /// The replay's metadata double for E3: one key's versions, the markers committed and the
-            /// `io.object.published` (E11) rows, written by [`crate::exec::bench_ack::publish_settled`] through its
-            /// [`Publish`] half as the real publication writes them (the marker expected absent; the event from the
-            /// request's `audit_event_id` and its context's request ID, `published_audit::event`).
+            /// S6.20 E3, PRESERVE (the DENY's pair): with `io.w7.after_ack` armed for ANOTHER key prefix, a one-sync PUT
+            /// of an unarmed key is answered, nothing is held, and its background publication runs as normal: one
+            /// publication under the answered CommitId, generation and ETag, one T1 event with the record's IDs.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3_an_unarmed_key_put_completes_normally_while_another_key_is_armed_after_ack() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+
+                use crate::exec::failpoint::Failpoints;
+
+                assert!(
+                    !KEY.starts_with(b"zz-armed/"),
+                    "harness: the PUT's key is unarmed"
+                );
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let fp = Arc::new(Failpoints::parse("io.w7.after_ack=zz-armed/"));
+                let mut b = bench(&ack, &held, None, &rt);
+                b.failpoints = Arc::clone(&fp);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                assert_eq!(answered.etag, pv("etag-abc"));
+                assert!(fp.take_held().is_empty(), "nothing held for an unarmed key");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let seen = held.seen();
+                assert_eq!(seen.len(), 1, "published in the background");
+                assert_eq!(seen[0].0.as_bytes().to_vec(), answered.commit_id);
+                assert_eq!(seen[0].1.as_bytes().to_vec(), answered.internal_generation);
+                assert_eq!(seen[0].2, answered.etag);
+                assert_eq!(sync.count(), 0, "one sync: not the synchronous port");
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1);
+                let carried = ObjectMetaV1::decode(&metas[0].1)
+                    .unwrap()
+                    .audit
+                    .expect("a v2 value");
+                let events = held.events.lock().unwrap().clone();
+                assert_eq!(events.len(), 1, "exactly one T1 event");
+                assert_eq!(*events[0].0.as_bytes(), carried.audit_event_id);
+                assert_eq!(*events[0].1.as_bytes(), carried.request_id);
+            }
+
+            /// The replay's metadata port for E3: the REAL publication ([`crate::exec::route_put::MdPublisher`], so
+            /// object-io's `publication::publish` and its E11 row from `published_audit::draft`) over the storage tests'
+            /// in-memory `MetadataAuthority` ([`crate::exec::audit_sealer::run_tests::Mem`]), which keeps every
+            /// committed row, its record type and each commit's marker. The port records each committed outcome
+            /// (version, generation, CommitId); the version rows, markers and `audit.required` outbox rows are read back
+            /// from what the store committed. Test-only, never integration evidence (the real-TiKV half is the bed).
             #[cfg(feature = "dev-failpoints")]
             #[derive(Default)]
             struct Outbox {
-                versions: Mutex<Vec<VersionRow>>,
-                markers: Mutex<Vec<CommitId>>,
-                e11: Mutex<Vec<E11Row>>,
+                mem: crate::exec::audit_sealer::run_tests::Mem,
+                outcomes: Mutex<Vec<PublishOutcome>>,
             }
-
-            /// One version row of [`Outbox`]: bucket, key, generation and commit time.
-            #[cfg(feature = "dev-failpoints")]
-            type VersionRow = (BucketId, Vec<u8>, InternalGenerationId, i64);
-
-            /// One `io.object.published` row of [`Outbox`]: event ID, request ID (= trace ID), commit, generation,
-            /// ETag.
-            #[cfg(feature = "dev-failpoints")]
-            type E11Row = (
-                AuditEventId,
-                RequestId,
-                CommitId,
-                InternalGenerationId,
-                Vec<u8>,
-            );
 
             #[cfg(feature = "dev-failpoints")]
             impl Outbox {
-                /// (versions, markers, E11 rows)
+                /// The committed `audit.required` outbox rows (each an E11 event's envelope).
+                fn e11_rows(&self) -> Vec<nv_stx_metadata::records::outbox::OutboxEvent> {
+                    let class = nv_stx_metadata::records::outbox::event_type(
+                        nv_stx_metadata::outbox::EventClass::AuditRequired,
+                    );
+                    self.mem
+                        .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
+                        .into_iter()
+                        .filter(|e| e.r#type == class)
+                        .collect()
+                }
+
+                /// (version rows, markers, E11 rows) the store holds
                 fn counts(&self) -> (usize, usize, usize) {
                     (
-                        self.versions.lock().unwrap().len(),
-                        self.markers.lock().unwrap().len(),
-                        self.e11.lock().unwrap().len(),
+                        self.mem
+                            .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                            .len(),
+                        self.mem.markers.lock().unwrap().len(),
+                        self.e11_rows().len(),
                     )
                 }
             }
@@ -2908,32 +3070,12 @@ mod bed_rerun {
                     &self,
                     req: &PublishRequest<'_>,
                 ) -> Result<PublishOutcome, NvStxError> {
-                    let mut markers = self.markers.lock().unwrap();
-                    if markers.contains(&req.commit_id) {
-                        return Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build());
-                    }
-                    markers.push(req.commit_id);
-                    self.versions.lock().unwrap().push((
-                        req.put.bucket,
-                        req.put.key.as_bytes().to_vec(),
-                        req.put.generation,
-                        req.committed_at_ns,
-                    ));
-                    self.e11.lock().unwrap().push((
-                        req.audit_event_id,
-                        req.ctx.request_id(),
-                        req.commit_id,
-                        req.put.generation,
-                        req.etag.clone(),
-                    ));
-                    Ok(PublishOutcome {
-                        generation: req.put.generation,
-                        version_seq: 1,
-                        commit_id: req.commit_id,
-                        commit_ts: 7,
-                        superseded: None,
-                        audit: None,
-                    })
+                    let out =
+                        crate::exec::route_put::MdPublisher(&self.mem, None, None, None, None)
+                            .publish(req)
+                            .await?;
+                    self.outcomes.lock().unwrap().push(out);
+                    Ok(out)
                 }
 
                 async fn reconcile(
@@ -2953,7 +3095,15 @@ mod bed_rerun {
                 ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
                 {
                     use nv_stx_object_io::pipeline::reconcile::MarkerState;
-                    Ok(if self.markers.lock().unwrap().contains(&commit_id) {
+                    // a marker the store committed (every publication commit writes one, INV-MD-60)
+                    let committed = self
+                        .mem
+                        .markers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m.key().commit() == commit_id);
+                    Ok(if committed {
                         MarkerState::Committed
                     } else {
                         MarkerState::Absent
@@ -2963,27 +3113,45 @@ mod bed_rerun {
 
             #[cfg(feature = "dev-failpoints")]
             impl crate::exec::bench_replay::ReplayPort for Outbox {
+                /// The stored head of (`bucket`, `key`) and its current version's commit time, as the product's
+                /// `resolve` reads them.
                 fn head(
                     &self,
-                    _: &RequestContext,
+                    ctx: &RequestContext,
                     bucket: BucketId,
                     key: &nv_stx_types::name::ObjectKey,
                 ) -> Result<Option<crate::exec::bench_replay::Head>, NvStxError> {
-                    Ok(self
-                        .versions
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .rev()
-                        .find(|(b, k, _, _)| *b == bucket && k.as_slice() == key.as_bytes())
-                        .map(|(_, _, g, at)| crate::exec::bench_replay::Head {
-                            generation: *g.as_bytes(),
-                            committed_at_ns: Some(*at),
-                        }))
+                    use nv_stx_metadata::authority::{
+                        MetadataScope, ObjectHeadKey, ObjectVersionKey, ScopePurpose,
+                    };
+                    use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+                    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+                    let head_key = ObjectHeadKey {
+                        bucket,
+                        key: key.clone(),
+                    };
+                    let Some(head) = self.mem.get::<ObjectHead>(&scope, &head_key) else {
+                        return Ok(None);
+                    };
+                    let generation = <[u8; 16]>::try_from(head.current.as_slice()).unwrap();
+                    let version_key = ObjectVersionKey {
+                        bucket,
+                        key: key.clone(),
+                        generation: InternalGenerationId::from_bytes(generation).unwrap(),
+                    };
+                    let version = self.mem.get::<ObjectVersion>(&scope, &version_key);
+                    Ok(Some(crate::exec::bench_replay::Head {
+                        generation,
+                        committed_at_ns: version.map(|v| v.committed_at_ns),
+                    }))
                 }
 
                 fn publish(&self, job: &crate::exec::bench_ack::Job) -> Result<(), NvStxError> {
-                    let rt = runtime();
+                    // with a timer: the real publication's conflict backoff sleeps on it (SEAM-05 INV-IO-52)
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap();
                     crate::exec::bench_ack::publish_settled(self, rt.handle(), job)
                 }
 
