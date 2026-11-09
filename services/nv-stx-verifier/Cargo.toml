@@ -19,6 +19,15 @@ generic = ["provider-attest-tpm"]
 # Each enables the provider package's verifier half, its library feature `verify` (SEAM-16 §3.19.6 item 2).
 provider-attest-tpm = ["dep:nv-stx-attest-tpm", "nv-stx-attest-tpm/verify"]
 provider-attest-bf3 = ["dep:nv-stx-attest-bf3", "nv-stx-attest-bf3/verify"]
+# Operator ruling q74 (c), 9 November 2026: "The DEV identity root's private key stays on the card only; no copy is
+# ever placed on the fsp01 host or anywhere else." `serve` loads a development root from `--dir` and issues leaves
+# from it, which off its card needs a copy of that card's root, so it is compiled only with this feature. A
+# development tool: never in `default` or `generic` (CT-WS-63 checks both resolved graphs), enabled by no other
+# feature or dependency edge, and named in nv-stx-build's `forbidden_feature`, so `xtask dist` refuses it in every
+# artifact (SEAM-01 INV-WS-15). Without it `serve`
+# exits 78 with ID_DEVELOPMENT_MODE_FORBIDDEN before reading any argument. `--all-features` (ci's feature-package
+# test step) runs its tests.
+dev-host-verifier = []
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
