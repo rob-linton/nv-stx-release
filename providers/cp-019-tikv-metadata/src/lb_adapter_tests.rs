@@ -13,6 +13,7 @@ use super::*;
 use crate::record_value::credential_rows;
 use crate::test_doubles::MemPolicyStore;
 use aws_lc_rs::rand::SystemRandom;
+use core::num::NonZeroU16;
 use nv_stx_auth::s3cred::seal::{RingSecretOpener, seal_secret};
 use nv_stx_auth::s3cred::{
     Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, date_start_ms,
@@ -20,8 +21,15 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_metadata::lb_adapter::LookupCredential;
 use nv_stx_types::CredentialRef;
+use nv_stx_types::Selection;
+use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, NamespaceId, NodeId, PrincipalId, TenantId};
+use nv_stx_types::generation::{NamespaceEpoch, ProfileVersion, ProviderProfileGeneration};
+use nv_stx_types::id::{
+    CredentialId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+};
+use nv_stx_types::principal::PrincipalKind;
+use nv_stx_types::profile::{NamespaceSecurityProfile, TrustClass};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
