@@ -25,8 +25,8 @@
 //! Step 3 is not in §3.20.1's verification row; it runs before the time and nonce steps so that an assertion
 //! presented with another request never spends its nonce. Approval rules stay SEAM-22's (§3.20.1).
 //!
-//! **Codes.** §3.20.1 names one code, `AUZ_TIME_UNTRUSTED`. It names none for the other refusals, so
-//! [`AssertionRefusal::code`] answers `None` for them until SEAM-14 states them (slice 3a, the owner's ruling owed).
+//! **Codes.** Every refusal has a registered SEAM-14 code ([`AssertionRefusal::code`]): §3.20.1's own
+//! `AUZ_TIME_UNTRUSTED`, and for the rest the [PROPOSED] mapping of the SEAM-14 owner decision, 9 Nov 2026.
 //!
 //! Assertion bytes are never logged (INV-AUZ-42): this module does no I/O and has no `tracing`.
 
@@ -150,14 +150,32 @@ pub enum AssertionRefusal {
 }
 
 impl AssertionRefusal {
-    /// The SEAM-14 code §3.20.1 names for this refusal: `AUZ_TIME_UNTRUSTED` for [`AssertionRefusal::TimeUntrusted`].
-    /// §3.20.1 names no code for the others, so they answer `None` until SEAM-14 states them (owed to the SEAM-14
-    /// owner; never invented here).
+    /// The SEAM-14 code of this refusal; every refusal has one, each registered in `schemas/errors/auz.v1.toml`.
+    ///
+    /// `AUZ_TIME_UNTRUSTED` is §3.20.1's own. The rest are [PROPOSED], SEAM-14 owner decision, 9 Nov 2026 (§3.20.1
+    /// names no code for them; the seam text follows in the daily docs PR):
+    /// - a malformed payload and every binding mismatch (audience, op, op_digest, authority, approval):
+    ///   `AUZ_TOKEN_INVALID`;
+    /// - not yet valid or expired: `AUZ_TOKEN_EXPIRED`;
+    /// - a replayed nonce: `AUZ_REPLAY`;
+    /// - a full replay cache: `AUZ_DEPENDENCY_UNAVAILABLE` (fail closed: a refusal, never an admit);
+    /// - the op's role missing: `AUZ_DENIED`;
+    /// - another scope: `AUZ_NAMESPACE_MISMATCH`.
     pub fn code(&self) -> Option<&'static str> {
-        match self {
-            AssertionRefusal::TimeUntrusted => Some("AUZ_TIME_UNTRUSTED"),
-            _ => None,
-        }
+        Some(match self {
+            AssertionRefusal::Malformed(_)
+            | AssertionRefusal::AudienceMismatch
+            | AssertionRefusal::OpMismatch
+            | AssertionRefusal::OpDigestMismatch
+            | AssertionRefusal::AuthorityMismatch
+            | AssertionRefusal::ApprovalMismatch => "AUZ_TOKEN_INVALID",
+            AssertionRefusal::TimeUntrusted => "AUZ_TIME_UNTRUSTED",
+            AssertionRefusal::NotYetValid | AssertionRefusal::Expired => "AUZ_TOKEN_EXPIRED",
+            AssertionRefusal::Replay => "AUZ_REPLAY",
+            AssertionRefusal::ReplayCacheFull => "AUZ_DEPENDENCY_UNAVAILABLE",
+            AssertionRefusal::RoleMissing => "AUZ_DENIED",
+            AssertionRefusal::ScopeMismatch => "AUZ_NAMESPACE_MISMATCH",
+        })
     }
 }
 
@@ -542,8 +560,8 @@ pub fn check_payload(
     if a.audience != audience_for(exp.authority_id) {
         return Err(AssertionRefusal::AudienceMismatch);
     }
-    // SEAM-14 OD-AUZ-27: step 2, bound to this op and these exact op bytes, so it cannot be replayed onto another
-    // request
+    // SEAM-14 OD-AUZ-27: step 2, bound to this op and these exact op bytes (as received, never a re-encoding), so it
+    // cannot be replayed onto another request
     if a.op != exp.op {
         return Err(AssertionRefusal::OpMismatch);
     }

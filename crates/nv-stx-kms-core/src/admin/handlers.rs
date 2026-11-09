@@ -282,8 +282,8 @@ pub enum AdminRefusal {
     Request(FrameError),
     /// Slice 3a: the SEAM-13 §3.19.1 signer check refused; its code is [`SignerRefusal::code`].
     Signer(SignerRefusal),
-    /// Slice 3a: a SEAM-14 §3.20.1 payload check refused; its code is [`AssertionRefusal::code`] (`None` where §3.20.1
-    /// names none yet).
+    /// Slice 3a: a SEAM-14 §3.20.1 payload check refused; its code is [`AssertionRefusal::code`] (every refusal has
+    /// one, SEAM-14 owner decision, 9 Nov 2026).
     Assertion(AssertionRefusal),
 }
 

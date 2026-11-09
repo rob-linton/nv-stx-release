@@ -18,7 +18,9 @@
 //   §3.20.1), whose payload names the principal, roles, session and authority again under the minter's signature.
 // - AuthorityScope is SEAM-02 §3.6 as {kind (1 node, 2 cluster), id}; kind 3 (console) is refused.
 // - `op_body` of op 0x0225 is the protobuf encoding of KeyDestructionBody below. §3.19's envelope comment says "DM-CBE
-//   body for the op"; slice 3a follows the XO's order to carry the 0x0225 body as a message of this file.
+//   body for the op"; slice 3a follows the XO's order to carry the 0x0225 body as a message of this file (SEAM-22
+//   owner decision, 9 Nov 2026). The assertion's op_digest is SHA-256 over op_body exactly as received, never over a
+//   re-encoding of the decoded message.
 // - KmsAdminResult.status is 0 on success, 1 on refusal; `detail` then holds the SEAM-20 code name and nothing else
 //   that could tell an unknown key from a foreign one.
 
