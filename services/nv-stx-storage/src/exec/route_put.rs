@@ -614,8 +614,12 @@ where
         bench.ack.fell_back();
     }
     let Some(slot) = slot else {
-        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key)
-        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
+        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key); q90 Q3
+        // review HIGH: and after the other nodes' answered PUTs of its bucket, so a conditional PUT decides on their
+        // heads (If-None-Match / If-Match on another node), never on a view missing them
+        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER)
+            && super::bench_ack::cross_node_barrier(&bench.ack, &scope, bucket)
+        {
             return BenchStep::Normal;
         }
         return BenchStep::Done(Err(failure(
