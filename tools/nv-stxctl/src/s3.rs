@@ -19,11 +19,12 @@
 //!   canonical SEAM-02 `DestinationGrantId`, the bucket a SEAM-02 `BucketName`.
 //! - Any other answer is one stderr line: the HTTP status, the S3 `<Code>` and `x-nv-stx-error-code` when present and
 //!   well formed, never the body. Exit codes (SEAM-20 §3.26): a registered `x-nv-stx-error-code` exits by its kind and
-//!   default effect; otherwise by status (400 → 2, 401 → 3, 403 → 4, 404 → 5, 409/412 → 6, 429 → 11, 501 → 9, any
-//!   other 5xx → 10, anything else → 1). A refused handshake or connection is 13; no answer after the request was sent
-//!   is 12 (`outcome_unknown`: both verbs are mutations); usage, an unreadable CA file or a refused credentials file is
-//!   2; a `200` that is not a `CreateDestinationGrantResult` is 12 (the grant may exist: reconcile before a retry);
-//!   any other unexpected 2xx is 1.
+//!   default effect; otherwise by status (400 → 2, 401 → 3, 403 → 4, 404 → 5, 409/412 → 6, 429 or `SlowDown` → 11,
+//!   501 → 9, any other 5xx → 10 for a revoke and 12 for a create, which is not idempotent and may have committed;
+//!   anything else → 1). A refused handshake or connection is 13; no answer after the request was sent is 12
+//!   (`outcome_unknown`: both verbs are mutations); usage, an unreadable CA file or a refused credentials file is 2; a
+//!   create answered with any 2xx but a well-formed `CreateDestinationGrantResult` is 12 (the grant may exist:
+//!   reconcile before a retry); a revoke's unexpected 2xx is 1.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -548,6 +549,11 @@ pub(crate) fn classify(
                 )
             }),
         (GrantOp::Revoke { .. }, 204) => Ok(None),
+        // SEAM-20 §3.26 INV-ERR-14: any other 2xx to a create may mean the grant exists, like a malformed 200
+        (GrantOp::Create { .. }, s) if (200..300).contains(&s) => Err((
+            exit_code(ErrorKind::Internal, Effect::Unknown).unwrap_or(EXIT_INTERNAL),
+            format!("HTTP {s} is not the expected answer (the grant may exist)"),
+        )),
         (_, s) if (200..300).contains(&s) => Err((
             EXIT_INTERNAL,
             format!("HTTP {s} is not the expected answer"),
@@ -565,7 +571,25 @@ pub(crate) fn classify(
             if let Some(c) = header {
                 line.push_str(&format!(", x-nv-stx-error-code {c}"));
             }
-            Err((refused_exit(s, header), line))
+            // SEAM-20 §3.26 INV-ERR-14 (review H1): a create is not idempotent (storage mints a new grant ID each
+            // time), and a 5xx with no registered code cannot say whether it committed: S3 renders outcome_unknown,
+            // internal and integrity_failure all as 500, and a 502/503/504 may come after dispatch. So it exits 12
+            // (reconcile before any retry), never a "retry later". `SlowDown` alone is refused before any work (11).
+            let unknown = matches!(op, GrantOp::Create { .. })
+                && (500..=599).contains(&s)
+                && s != 501
+                && header
+                    .and_then(nv_stx_errors::registry::lookup_name)
+                    .is_none()
+                && s3_code(&a.body) != Some("SlowDown");
+            let exit = if unknown {
+                exit_code(ErrorKind::Internal, Effect::Unknown).unwrap_or(EXIT_INTERNAL)
+            } else if s3_code(&a.body) == Some("SlowDown") && header.is_none() {
+                exit_code(ErrorKind::Overloaded, Effect::None).unwrap_or(EXIT_INTERNAL)
+            } else {
+                refused_exit(s, header)
+            };
+            Err((exit, line))
         }
     }
 }

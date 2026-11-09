@@ -348,7 +348,7 @@ fn the_classifier_maps_answers_to_ids_and_exits() {
         classify(&create_op(), &answer(204, None, ""))
             .unwrap_err()
             .0,
-        1
+        12
     );
     assert_eq!(
         classify(&revoke_op(), &answer(200, None, ""))
@@ -363,20 +363,34 @@ fn the_classifier_maps_answers_to_ids_and_exits() {
              text</Message><Resource>/photos</Resource></Error>"
         )
     };
-    for (status, code, want) in [
-        (400, "InvalidArgument", 2),
-        (403, "AccessDenied", 4),
-        (404, "NoSuchBucket", 5),
-        (409, "OperationAborted", 6),
-        (500, "InternalError", 10),
-        (503, "SlowDown", 10),
+    // (status, code, create's exit, revoke's exit)
+    for (status, code, want_create, want_revoke) in [
+        (400, "InvalidArgument", 2, 2),
+        (403, "AccessDenied", 4, 4),
+        (404, "NoSuchBucket", 5, 5),
+        (409, "OperationAborted", 6, 6),
+        // review H1 (SEAM-20 §3.26 INV-ERR-14): a create's 5xx with no registered code may have committed: 12, never
+        // a "retry later"; a revoke is idempotent, so it keeps the retryable exit
+        (500, "InternalError", 12, 10),
+        (502, "InternalError", 12, 10),
+        (503, "ServiceUnavailable", 12, 10),
+        (504, "InternalError", 12, 10),
+        // SlowDown is refused before any work: overloaded (11) for both
+        (503, "SlowDown", 11, 11),
     ] {
-        for op in [create_op(), revoke_op()] {
+        for (op, want) in [(create_op(), want_create), (revoke_op(), want_revoke)] {
             let (exit, line) = classify(&op, &answer(status, None, &doc(code))).unwrap_err();
-            assert_eq!(exit, want, "{status}");
+            assert_eq!(exit, want, "{status} {code}");
             assert_eq!(line, format!("HTTP {status}, Code {code}"));
         }
     }
+    // a create answered with another 2xx may have committed too: 12; a revoke's unexpected 2xx stays 1
+    assert_eq!(
+        classify(&create_op(), &answer(202, None, ""))
+            .unwrap_err()
+            .0,
+        12
+    );
     // a registered x-nv-stx-error-code decides: DM_INVALID_ID is invalid_argument (2) whatever the status says
     let (exit, line) = classify(
         &revoke_op(),
