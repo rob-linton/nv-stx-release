@@ -135,6 +135,12 @@ name = "bed_seed_bucket"
 path = "tests/bed_seed_bucket.rs"
 required-features = ["bed-config-source"]
 
+# WP-D1-07 task 3: the bed binding seed and CP-019's PluginBinding write-set rule (SEAM-03 §3.6.11 R22/R23)
+[[test]]
+name = "bed_seed_binding"
+path = "tests/bed_seed_binding.rs"
+required-features = ["bed-config-source"]
+
 # SEAM-03 OD-MD-29: the real-TiKV scenarios include S9-S11, which stand in guard values through the sealed
 # `GuardStandIns` door (`test_doubles::GuardStandInsSeal`), so this target needs the test-doubles feature
 [[test]]
