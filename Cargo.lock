@@ -2319,6 +2319,7 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",

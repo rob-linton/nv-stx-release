@@ -368,6 +368,8 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::CreateTenantPrincipal => S3OperationId::CreateTenantPrincipal,
         Op::CreateDestinationGrant => S3OperationId::CreateDestinationGrant,
         Op::RevokeDestinationGrant => S3OperationId::RevokeDestinationGrant,
+        Op::GetBucketLimits => S3OperationId::GetBucketLimits,
+        Op::PutBucketLimits => S3OperationId::PutBucketLimits,
     }
 }
 
@@ -1837,6 +1839,31 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 meta_headers: Vec::new(),
                 body: Vec::new(),
             },
+            // SEAM-21 slice 1 (pilot; SEAM-07 text owed in nv-stx's docs PR): the storage-rendered view and the
+            // document's ETag, `"lim-<generation>"` (`"lim-0"` for none), the one value a PutBucketLimits If-Match names
+            SuccessOutcome::GetBucketLimits {
+                document,
+                generation,
+            } => {
+                headers.push(("Content-Type", "application/json".to_owned()));
+                headers.push(("ETag", nv_stx_admission::bucket::etag(generation)));
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: document,
+                }
+            }
+            // SEAM-21 slice 1: `200` with no body and the new document's ETag
+            SuccessOutcome::PutBucketLimits { generation } => {
+                headers.push(("ETag", nv_stx_admission::bucket::etag(generation)));
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            }
             SuccessOutcome::GetBucketPolicy { document } => {
                 headers.push(("Content-Type", "application/json".to_owned()));
                 S3Response {
