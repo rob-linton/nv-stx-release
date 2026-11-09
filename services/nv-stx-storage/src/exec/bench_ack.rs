@@ -1096,7 +1096,8 @@ impl core::fmt::Debug for BenchPut {
 /// releases its place.
 #[derive(Debug)]
 pub(crate) struct Slot {
-    jobs: mpsc::SyncSender<Box<Job>>,
+    /// The job, with the instant it was handed over (its PUT's answer, S6.23 publication lag).
+    jobs: mpsc::SyncSender<(Instant, Box<Job>)>,
 }
 
 impl Slot {
@@ -1105,7 +1106,9 @@ impl Slot {
     /// # Errors
     /// The job back when the thread is gone (it never is unless it panicked); the caller then publishes it itself.
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Box<Job>> {
-        self.jobs.send(job).map_err(|mpsc::SendError(job)| job)
+        self.jobs
+            .send((Instant::now(), job))
+            .map_err(|mpsc::SendError((_, job))| job)
     }
 }
 
@@ -1137,7 +1140,7 @@ impl BenchPut {
             ticket,
         };
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
-        let (jobs, rx) = mpsc::sync_channel::<Box<Job>>(1);
+        let (jobs, rx) = mpsc::sync_channel::<(Instant, Box<Job>)>(1);
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
@@ -1148,11 +1151,11 @@ impl BenchPut {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
                 let _hold = live.as_ref().map(|r| r.live().hold(lease));
                 let _ = held_tx.send(());
-                let Ok(job) = rx.recv() else {
+                // the job is handed over as its PUT is answered (`route_put`), stamped on the sending side, so the lag
+                // runs from the answer, never from this thread's wake-up
+                let Ok((answered, job)) = rx.recv() else {
                     return;
                 };
-                // the job is handed over as its PUT is answered (`route_put`), so the lag runs from here
-                let answered = Instant::now();
                 pending.ack.wait_turn(&pending.ticket);
                 // option (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
                 // withdrawn (an unsettled one is left to the next start's replay)
