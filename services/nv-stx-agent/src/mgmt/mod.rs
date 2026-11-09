@@ -28,5 +28,6 @@ pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
 pub(crate) mod trust_record;
+pub(crate) mod unit_requests;
 // WP-D1-03 T6a: the core-upgrade routes (plan, start, view) on agent.mgmt and over the console channel
 pub(crate) mod upgrades;

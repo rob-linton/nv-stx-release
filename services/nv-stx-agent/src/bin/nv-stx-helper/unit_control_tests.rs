@@ -726,7 +726,7 @@ fn ct_dep_40_journal_epoch_reads_the_last_0x8050_record_and_a_start_passes() {
         drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
         Ok(Done::Executed)
     );
-    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket]);
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(CP)]);
     assert_eq!(result(&b)["outcome"], "executed");
     // the journal was only read
     assert_eq!(
@@ -1185,5 +1185,44 @@ fn ct_dep_40_every_service_drop_in_names_one_execstart_in_the_admitted_release()
         assert_eq!(only("Environment="), env);
         assert_eq!(lines[0], "[Service]");
         assert_eq!(lines.len(), 4 + env.len());
+    }
+}
+
+/// WP-D3-07 slice 4d, the helper half of the agent's producer: a request written by the agent's writer
+/// (`nv_stx_config::helper::enqueue`: `.json.tmp` 0600, renamed) is drained and executed through the production epoch
+/// source over a never-entered host journal (no `0x8050` frame: the floor reading, epoch 1), which is the epoch the
+/// agent's development state machine reports on such a card (the agent half, `mgmt::unit_requests::tests`). The same
+/// request expecting epoch 2 is refused.
+#[test]
+fn ct_dep_40_an_enqueued_request_drains_under_a_never_entered_journal() {
+    for (epoch, executed) in [(1, true), (2, false)] {
+        let b = bed();
+        write_journal(&b, &[(1, [header(1), other_record(2)].concat())]);
+        let v = request("nv-stx-provider@cp-023.socket", "start", &admitted(), epoch);
+        let req =
+            nv_stx_config::helper::HelperRequest::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        nv_stx_config::helper::enqueue(&queue_dir(&b), &req).unwrap();
+        let names: Vec<String> = std::fs::read_dir(queue_dir(&b))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [format!("{OP}.json")]);
+        let m = std::fs::metadata(queue_dir(&b).join(format!("{OP}.json"))).unwrap();
+        assert_eq!(m.mode() & 0o7777, 0o600);
+        let mut r = rec(&b);
+        let got = drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host));
+        if executed {
+            assert_eq!(got, Ok(Done::Executed));
+            assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(CP)]);
+            assert_eq!(result(&b)["outcome"], "executed");
+        } else {
+            assert!(
+                got.unwrap_err()
+                    .detail
+                    .contains("is not the persisted epoch 1")
+            );
+            assert!(r.calls.is_empty());
+            assert_eq!(result(&b)["outcome"], "refused");
+        }
     }
 }

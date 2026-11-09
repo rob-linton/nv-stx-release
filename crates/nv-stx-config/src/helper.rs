@@ -254,6 +254,82 @@ impl HelperRequest {
     pub fn file_name(&self) -> String {
         format!("{}.json", self.request_id)
     }
+
+    /// The request's JSON bytes, as [`HelperRequest::parse`] reads them (keys in a fixed order; no `instance_token`
+    /// member when absent).
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        use serde_json::Value;
+        let HelperAction::UnitControl {
+            unit,
+            op,
+            expected_release,
+            instance_token,
+        } = &self.action;
+        let mut action = serde_json::Map::new();
+        action.insert("verb".into(), Value::String("unit_control".into()));
+        action.insert("unit".into(), Value::String(unit.as_str().into()));
+        action.insert("op".into(), Value::String(op.as_str().into()));
+        action.insert(
+            "expected_release".into(),
+            Value::String(expected_release.to_string()),
+        );
+        if let Some(t) = instance_token {
+            action.insert("instance_token".into(), Value::String(t.clone()));
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("schema".into(), Value::String(REQUEST_SCHEMA.into()));
+        m.insert(
+            "request_id".into(),
+            Value::String(self.request_id.to_string()),
+        );
+        m.insert("node_id".into(), Value::String(self.node_id.to_string()));
+        m.insert("journal_seq".into(), Value::from(self.journal_seq));
+        m.insert(
+            "expected_development_epoch".into(),
+            Value::from(self.expected_development_epoch.get()),
+        );
+        m.insert("action".into(), Value::Object(action));
+        Value::Object(m).to_string().into_bytes()
+    }
+}
+
+/// Puts `req` in the helper queue `queue` (SEAM-19 §3.6 step 1, after the caller persisted the authorizing journal
+/// record): `<request_id>.json.tmp` created new with mode 0600, written and `fsync`ed, renamed to `<request_id>.json`,
+/// then the directory `fsync`ed. The helper's `nv-stx-helper.path` fires on the rename; a `.json.tmp` is never taken.
+///
+/// # Errors
+/// The I/O error; a `.json.tmp` left behind is not a request.
+pub fn enqueue(queue: &std::path::Path, req: &HelperRequest) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let name = req.file_name();
+    let tmp = queue.join(format!("{name}.tmp"));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&req.to_json())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, queue.join(&name))?;
+    std::fs::File::open(queue)?.sync_all()
+}
+
+/// The `outcome`, `code` and `detail` of a result file's bytes (`HelperResult::to_json`'s form), or `None` for
+/// anything else.
+#[must_use]
+pub fn read_result(bytes: &[u8]) -> Option<(Outcome, Option<String>, String)> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let outcome = match v.get("outcome")?.as_str()? {
+        "executed" => Outcome::Executed,
+        "refused" => Outcome::Refused,
+        _ => return None,
+    };
+    let code = v.get("code").and_then(|c| c.as_str()).map(str::to_owned);
+    let detail = v.get("detail")?.as_str()?.to_owned();
+    Some((outcome, code, detail))
 }
 
 /// What the helper did with a request.
@@ -331,6 +407,31 @@ mod tests {
 
     fn parse(v: &serde_json::Value) -> Result<HelperRequest, RequestInvalid> {
         HelperRequest::parse(&serde_json::to_vec(v).unwrap())
+    }
+
+    /// WP-D3-07 slice 4d: what the agent writes is what the helper reads, byte for byte after a round trip, and the
+    /// result reader reads what the helper writes.
+    #[test]
+    fn to_json_round_trips_through_parse_and_results_read_back() {
+        let r = parse(&doc()).unwrap();
+        let again = HelperRequest::parse(&r.to_json()).unwrap();
+        assert_eq!(again, r);
+        assert_eq!(again.to_json(), r.to_json());
+        let res = HelperResult {
+            request_id: r.request_id,
+            outcome: Outcome::Refused,
+            code: Some("DEP_HELPER_REFUSED".into()),
+            detail: "why".into(),
+        };
+        assert_eq!(
+            read_result(&res.to_json()),
+            Some((
+                Outcome::Refused,
+                Some("DEP_HELPER_REFUSED".into()),
+                "why".into()
+            ))
+        );
+        assert_eq!(read_result(br#"{"outcome":"maybe","detail":""}"#), None);
     }
 
     #[test]

@@ -562,6 +562,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     let ([cp023_status, cp020_status], mut provider_supervisors) =
         mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+    // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
+    // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
+    // installed. Under the persisted development epoch; nothing without the mode state (fail closed)
+    mgmt::unit_requests::start(
+        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
+        mgmt::unit_requests::plan(&|instance| providers.hosts(instance), &provider_cfg),
+        &*node.journal,
+        devmode.as_deref(),
+    );
     // WP-D3-07 slice 4b: the node realm's provider-mechanism login, only when node.toml's interim [providers] names
     // authn-reference; the broker dials the provider on the first request, never at start
     #[cfg(feature = "bed-probe-root")]
