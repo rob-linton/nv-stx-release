@@ -13,8 +13,8 @@ use core::num::NonZeroU16;
 use core::str::FromStr;
 
 use super::{
-    CodecSelection, DedupSelection, HardwareClass, NamespaceProfileRef, ProfileRef, ProviderRef,
-    Selection, TrustClass,
+    CodecSelection, DedupSelection, EncryptedProfile, HardwareClass, NamespaceProfileRef,
+    ProfileRef, ProviderRef, Selection, TrustClass,
 };
 use crate::canon::NAME_MAX;
 use crate::context::ExtensionContext;
@@ -183,18 +183,14 @@ pub struct ProviderAdmissions {
 }
 
 /// The encryption a new bucket gets when its create request names none (SEAM-02 §3.9 `defaults.encryption`): explicit
-/// `None`, or an admitted provider and payload suite. Resolved once at bucket creation and persisted there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// `None`, or the full content of an encrypted profile (provider, payload suite, settings, key authority). Resolved
+/// once at bucket creation and persisted there (`CreateTransforms::resolve`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EncryptionDefault {
     /// New buckets default to explicit `none`.
     None,
-    /// New buckets default to this provider and suite.
-    Selected {
-        /// The provider release.
-        provider: ProviderRef,
-        /// A payload suite (§3.11).
-        suite: ReprTag,
-    },
+    /// New buckets default to this encrypted profile content; its suite is a checked `PayloadSuite`.
+    Selected(Box<EncryptedProfile>),
 }
 
 /// Creation-time defaults for new buckets (SEAM-02 §3.9; never retroactive, MVP §10 L653).
@@ -319,9 +315,6 @@ impl NamespaceSecurityProfile {
         }
         for t in &self.algorithms.compression_codecs {
             t.admitted_by(ReprTag::is_selectable_codec)?;
-        }
-        if let EncryptionDefault::Selected { suite, .. } = self.defaults.encryption {
-            suite.admitted_by(ReprTag::is_payload_suite)?;
         }
         Ok(())
     }
