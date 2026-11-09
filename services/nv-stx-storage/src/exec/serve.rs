@@ -2329,6 +2329,10 @@ impl SessionExec {
             // before its commit has ended, so none that read the old document commits after the answer
             authority
                 .drain_writers_before(commit_ts, md_scope.deadline())
+                .await?;
+            // option (A): PUTs answered under the old policy publish in the background, after their answer, where the
+            // drain above cannot see them; the change is answered only once they have finished
+            super::bench_ack::policy_drain(self.host.bench.as_deref(), bucket, md_scope.deadline())
                 .await
         });
         match outcome {
