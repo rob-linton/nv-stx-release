@@ -1444,9 +1444,11 @@ touching another [ARCH] (MVP §14 L1011; COV §9 L228).
 **Product reader and writer** [PROPOSED] (S4.14 slice 1, #1619): `nv-stx-kms-core::backup` holds the v1 format,
 `assemble_bundle` and `verify_bundle(bytes, ausk_public)`. Verifying needs only the bundle and the pinned AuSK public
 key: no share, no ARR, no live KMS. A bundle over 16 MiB (`BUNDLE_MAX`) is refused before parsing. Every refusal is one
-of 16 `RefusalKind` strings (`RefusalKind::as_str`): `too-large`, `bad-magic`, `unknown-format-version`, `truncated`,
-`header-field`, `section-table`, `layout`, `outside-file`, `section-digest`, `signature-block`, `trailing-bytes`,
-`unsupported-signature`, `bad-public-key`, `bad-signature`, `escrow-block`, `escrow-signature`. The service binary's
+of the `RefusalKind` strings (`RefusalKind::as_str`; 16 at #1619): `too-large`, `bad-magic`, `unknown-format-version`,
+`truncated`, `header-field`, `section-table`, `layout`, `outside-file`, `section-digest`, `signature-block`,
+`trailing-bytes`, `unsupported-signature`, `bad-public-key`, `bad-signature`, `escrow-block`, `escrow-signature`;
+#1641 adds `section-open`, `section-layout` and `min-software-below-floor` (19 on main,
+`crates/nv-stx-kms-core/src/backup.rs`). The service binary's
 local `nv-stx-kms backup verify` (SEAM-17 §3.21.3, SEAM-20 §3.26) is its CLI; the WP-M0-16 feasibility tool is no
 longer the only reader.
 
