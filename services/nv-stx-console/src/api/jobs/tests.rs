@@ -30,7 +30,7 @@ use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_types::id::{NodeId, PackageUploadId, PrincipalId, RequestId};
 use tokio::sync::oneshot;
 
-use super::super::channel::HttpOp;
+use super::super::channel::{HttpOp, Observed};
 use super::super::rollout::{CHUNK_BYTES, CardLink, step};
 use super::super::{Answer, Console, entropy};
 use super::*;
@@ -209,6 +209,9 @@ struct CardSession {
     total: u64,
     received: Vec<(u64, u64)>,
     state: &'static str,
+    /// The reservation's `expected_digest` and `artifact_kind`.
+    digest: String,
+    kind: String,
 }
 
 /// What the scripted card does beyond the happy path.
@@ -224,13 +227,15 @@ struct Script {
     verify_fails: Option<&'static str>,
 }
 
-/// A card serving the upload routes from memory (SEAM-17 §3.14.2 shapes), logging every call it receives.
+/// A card serving the upload routes from memory (SEAM-17 §3.14.2 shapes), logging every call it receives. WP-D1-02
+/// task 6: [`core_upgrade::CoreCard`] adds its HELLO and the `S/config` and `S/upgrades` routes (SEAM-17 §3.15, §3.22).
 #[derive(Default)]
 struct Card {
     script: Mutex<Script>,
     keys: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, CardSession>>,
     calls: Mutex<Vec<(String, String)>>,
+    core: Mutex<core_upgrade::CoreCard>,
 }
 
 impl Card {
@@ -290,10 +295,17 @@ impl CardLink for Card {
         !self.script.lock().unwrap().offline
     }
 
+    fn observed(&self, _node: &str) -> Option<Observed> {
+        if self.script.lock().unwrap().offline {
+            return None;
+        }
+        Some(self.core.lock().unwrap().hello())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn call(
         &self,
-        _node: &str,
+        node: &str,
         op: HttpOp,
     ) -> Result<oneshot::Receiver<ChannelResponse>, ErrorCode> {
         if self.script.lock().unwrap().offline {
@@ -303,6 +315,9 @@ impl CardLink for Card {
             .lock()
             .unwrap()
             .push((op.method.name().to_owned(), op.path.clone()));
+        if !op.path.starts_with(UPLOADS_PATH) {
+            return Ok(self.core_route(node, &op));
+        }
         let (tx, rx) = oneshot::channel();
         let mut sessions = self.sessions.lock().unwrap();
         let rest = op.path.strip_prefix(UPLOADS_PATH).unwrap_or_default();
@@ -319,6 +334,8 @@ impl CardLink for Card {
                     total: r["total_size"].as_u64().unwrap(),
                     received: Vec::new(),
                     state: "open",
+                    digest: r["expected_digest"].as_str().unwrap().to_owned(),
+                    kind: r["artifact_kind"].as_str().unwrap().to_owned(),
                 });
                 answer(201, &Card::view(&id, s, None))
             }
@@ -978,3 +995,5 @@ fn job_paths_parse() {
         assert_eq!(path(t), None, "{t}");
     }
 }
+
+mod core_upgrade;

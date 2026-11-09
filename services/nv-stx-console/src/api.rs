@@ -143,6 +143,9 @@ pub(crate) struct Console {
     pub(crate) skew_ms: std::sync::atomic::AtomicU64,
     /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
     pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
+    /// `core_upgrade.reconnect_timeout_s` (SEAM-23 §3.26; WP-D1-02 task 6): 600 s unless `serve` was given another
+    /// value in 60-3 600 ([`rollout::upgrade`]).
+    reconnect_timeout_s: std::sync::atomic::AtomicU64,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -220,6 +223,9 @@ impl Console {
             #[cfg(test)]
             skew_ms: std::sync::atomic::AtomicU64::new(0),
             refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
+            reconnect_timeout_s: std::sync::atomic::AtomicU64::new(
+                rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+            ),
         })
     }
 

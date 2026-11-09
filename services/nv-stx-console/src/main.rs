@@ -2,10 +2,14 @@
 //!
 //! ```text
 //! nv-stx-console init  --state-dir <dir> --admin <login>     # the password is the first line of stdin
-//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]
+//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] [--core-upgrade-reconnect-timeout-s <s>]
 //! nv-stx-console pin --state-dir <dir>                       # prints `ca_sha256 <hex>`, the pin a card registers
 //! nv-stx-console --version
 //! ```
+//!
+//! `--core-upgrade-reconnect-timeout-s` sets SEAM-23 §3.26 `core_upgrade.reconnect_timeout_s` (default 600, 60-3 600;
+//! a value outside the range is refused, exit 64, never clamped): how long a core-upgrade job's card may stay away
+//! after its restart before its rollout carries `ERR_OUTCOME_UNKNOWN` (WP-D1-02 task 6).
 //!
 //! `--name` is the host cards reach the console by (their `console_url` host, a DNS name or an IP address; default
 //! `localhost`): a SAN of the certificate, the `console_identity` and the origin of `verification_uri` (SEAM-23 §3.1,
@@ -91,7 +95,8 @@ pub(crate) const RENEW_MARGIN_S: u64 = MGMT_LEAF_LIFETIME_S / 3;
 const RENEW_CHECK_S: u64 = 3_600;
 
 const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login>  (password on stdin)\n       \
-                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]\n       \
+                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] \
+                     [--core-upgrade-reconnect-timeout-s <60-3600>]\n       \
                      nv-stx-console pin --state-dir <dir>\n       \
                      nv-stx-console --version";
 
@@ -106,6 +111,8 @@ enum Command {
         state_dir: PathBuf,
         listen: SocketAddr,
         name: Option<String>,
+        /// `core_upgrade.reconnect_timeout_s`, in 60-3 600.
+        reconnect_timeout_s: u64,
     },
     Pin {
         state_dir: PathBuf,
@@ -149,8 +156,21 @@ fn parse(args: &[String]) -> Option<Command> {
         Some((c, rest)) if c == "serve" => {
             let f = flags(rest)?;
             let name = get(&f, "--name");
-            (f.len() == 2 + usize::from(name.is_some())).then_some(())?;
+            let timeout = get(&f, "--core-upgrade-reconnect-timeout-s");
+            (f.len() == 2 + usize::from(name.is_some()) + usize::from(timeout.is_some()))
+                .then_some(())?;
+            // core_upgrade.reconnect_timeout_s (SEAM-23 §3.26): refused outside 60-3 600, never clamped; canonical
+            // decimal only
+            let reconnect_timeout_s = match timeout {
+                None => api::rollout::upgrade::RECONNECT_TIMEOUT_DEFAULT_S,
+                Some(t) => {
+                    let canonical = !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+                    canonical.then_some(())?;
+                    api::rollout::upgrade::reconnect_timeout_s(t.parse().ok()?)?
+                }
+            };
             Some(Command::Serve {
+                reconnect_timeout_s,
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
                 // the port is the origin's (`verification_uri`), so it is never 0
                 listen: get(&f, "--listen")?
@@ -661,8 +681,19 @@ pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
     Ok((hex_sha256(&der), reused))
 }
 
-fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+fn serve(
+    state_dir: &Path,
+    listen: SocketAddr,
+    name: Option<&str>,
+    reconnect_timeout_s: u64,
+) -> Result<(), Failure> {
     let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
+    if !console.set_reconnect_timeout_s(reconnect_timeout_s) {
+        return Err(Failure(
+            EX_USAGE,
+            "core_upgrade.reconnect_timeout_s must be 60-3600".into(),
+        ));
+    }
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
     ))
@@ -740,7 +771,8 @@ fn main() -> ExitCode {
             state_dir,
             listen,
             name,
-        } => serve(&state_dir, listen, name.as_deref()),
+            reconnect_timeout_s,
+        } => serve(&state_dir, listen, name.as_deref(), reconnect_timeout_s),
         Command::Pin { state_dir } => pin(&state_dir).map(|(p, reused)| {
             let _ = writeln!(stdout, "ca_sha256 {p}");
             if !reused {
