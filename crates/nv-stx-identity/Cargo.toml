@@ -83,6 +83,15 @@ name = "bed-admission-fixtures"
 required-features = ["bed-files"]
 test = true
 
+# SEAM-13 §3.4 (P2 of the product data path, XO GO 10 November 2026): provisions a product service identity (signed trust
+# bundle, svc leaf in the role's key store, decision) for `service_identity::load`; plays the offline cluster root and
+# one verifier member until the agent's RequestServiceAdmission relay exists. Never packaged. `bed-files` only for the raw
+# decision signer (INV-ID-02); its own tests run under `cargo test --all-features`.
+[[example]]
+name = "provision-identity"
+required-features = ["bed-files"]
+test = true
+
 [lints]
 workspace = true
 

@@ -851,6 +851,7 @@ fn version(gen_: &InternalGenerationId, seq: u64) -> ObjectVersion {
         owner_principal: vec![6; 16],
         payload_sha256: vec![], // R19 (0.24): absent, no whole-object digest recorded
         inline_payload: vec![], // B4: absent, the bytes are in records
+        upload_id: vec![],      // q87 MP2: absent, not a Complete's version
         provider_attachment: vec![], // R5 (0.20): absent, no versioning/lock provider bound
     }
 }
@@ -928,6 +929,7 @@ fn publish_with(
                     etag: vec![],
                     last_modified_ns: 1,
                     storage_class: 0,
+                    tso_ordered: false,
                 }),
                 head_revision: head.map_or(1, |h| h.revision + 1),
                 last_commit_id: vec![commit; 16],
@@ -1007,6 +1009,7 @@ fn t4_publication_sequence_and_conflict_through_the_traits() {
                 etag: vec![],
                 last_modified_ns: 2,
                 storage_class: 0,
+                tso_ordered: false,
             }),
             head_revision: 2,
             last_commit_id: vec![0x52; 16],
@@ -1394,6 +1397,7 @@ fn publish_other_key(mem: &Mem, s: &MetadataScope) {
                     etag: vec![],
                     last_modified_ns: 1,
                     storage_class: 0,
+                    tso_ordered: false,
                 }),
                 head_revision: 1,
                 last_commit_id: vec![0x59; 16],
@@ -2034,6 +2038,7 @@ fn t11_scan_answers_only_the_scope_and_the_lead() {
             etag: vec![],
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: 1,
         last_commit_id: vec![0x62; 16],
@@ -2237,4 +2242,33 @@ fn k2_page_and_directory_keys_sit_in_the_object_group_and_the_owner_key_is_plain
     plain.extend_from_slice(&[0x5D; 16]);
     assert_eq!(owner, plain);
     assert_eq!(validate_key(&owner).unwrap().1.name, "RecordOwner");
+}
+
+/// WP-D2-04 slice 5 review H1: every job family key validates against the generated registry (the one CP-019's
+/// commit checks every put against), so a job record family missing from `key-layout.v1.toml` fails here, not on the
+/// bed.
+#[test]
+fn job_family_keys_validate_against_the_registry() {
+    let a = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let job = nv_stx_types::id::JobId::from_bytes([0x45; 16]).unwrap();
+    let keys = [
+        (JobKey { job }.encode(&a).unwrap(), "Job"),
+        (
+            JobQueueIndexKey {
+                state: 8,
+                due_ns: 7,
+                job,
+            }
+            .encode(&a)
+            .unwrap(),
+            "JobQueueIndex",
+        ),
+        (
+            JobIdempotencyKey { key: [0xD1; 32] }.encode(&a).unwrap(),
+            "JobIdempotencyIndex",
+        ),
+    ];
+    for (k, name) in keys {
+        assert_eq!(validate_key(&k).unwrap().1.name, name);
+    }
 }

@@ -1,0 +1,41 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 1.0
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.4 TrustBundle, v1: the product trust root (the signed form the bed's unsigned admission-signers file stands
+; in for, §3.15a, INV-ID-56). The payload of an untagged COSE_Sign1 (SEAM-02 §3.16b `nvstx-dcbor-v1`, at most 65,536
+; bytes) signed ES384 by the cluster identity root, with protected header {1: -35, 3: "application/nvstx-trust-bundle+
+; cbor;v=1", 33: root certificate (DER)}, an empty unprotected header and an empty external_aad. A consumer accepts the
+; root only when SHA-256 of its SubjectPublicKeyInfo equals its pin. Codec: crates/nv-stx-identity/src/trust.rs; the
+; product loader: crates/nv-stx-identity/src/service_identity.rs; tests: crates/nv-stx-identity/tests/product_identity.rs.
+
+trust-bundle = {
+  1 => 1,                                ; version
+  2 => trust-domain,                     ; "prod" or "dev-<id>" (§3.12)
+  3 => bstr .size 16,                    ; cluster_id
+  4 => uint .ge 1,                       ; generation (TrustBundleGeneration), strictly increasing
+  5 => uint,                             ; issued_at_ms, informational (0.30 r10)
+  6 => { * plane => [ * cert ] },        ; DER issuing-CA certificates per plane, at most 16 each, distinct
+  7 => [ 1*16 member ],                  ; verifier members, ids distinct, keys distinct
+  8 => [ * spki-digest ],                ; feed_signers (0.30 r11), at most 16, distinct
+  9 => [ * spki-digest ],                ; retired, at most 16, distinct
+  10 => uint,                            ; min_peer_bundle
+  ? 11 => [ * cert ],                    ; nvidia_roots (the verifier's copy only), at most 16
+  ? 12 => { * tstr => extension },       ; this version knows none: a critical one refuses the bundle
+}
+
+trust-domain = "prod" / tstr .regexp "dev-[a-z0-9]{1,16}"
+plane = "svc" / "meta" / "kms" / "frontend"
+cert = bstr .size (1..4096)
+spki-digest = bstr .size 32              ; SHA-256 of a DER SubjectPublicKeyInfo
+
+member = {
+  1 => bstr .size 16,                    ; id (VerifierMemberId)
+  2 => bstr .size 16,                    ; node (NodeId)
+  3 => cert,                             ; the member certificate; its ECDSA P-256 key signs decisions and the feed
+  4 => [ * capability ],                 ; distinct
+}
+
+capability = "admission-sign" / "feed-sign" / "issue-svc" / "issue-meta" / "issue-kms"
+
+extension = [ critical: bool, value: any ]
