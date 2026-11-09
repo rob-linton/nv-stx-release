@@ -1736,6 +1736,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
             now_ns: T0 + 300,
+            withdraw: &[],
         },
     ))
     .unwrap();
