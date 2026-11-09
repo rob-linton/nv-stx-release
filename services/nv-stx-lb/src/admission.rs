@@ -587,7 +587,9 @@ pub(crate) fn load_product(
 pub(crate) mod product_tests;
 
 // the bed admission files' tests and fixtures (the session's tests use the fixtures too)
-#[cfg(all(test, feature = "bed-file-identity"))]
+#[cfg(feature = "bed-file-identity")]
+#[cfg(test)]
 pub(crate) mod fixtures;
-#[cfg(all(test, feature = "bed-file-identity"))]
+#[cfg(feature = "bed-file-identity")]
+#[cfg(test)]
 mod tests;
