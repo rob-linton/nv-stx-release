@@ -1021,9 +1021,9 @@ pub(crate) fn canary_deny_args(
 /// Runs the advisory canary against the root `deny.toml` (`xtask ci` step "cargo deny (advisory canary)"). With
 /// `offline` (the network-off aarch64 leg, `ci::deny_offline`) it reads the advisory database the runner fetched before
 /// ci and never fetches, so the canary still proves that copy flags the RUSTSEC release; an absent copy is a harness
-/// failure, never a pass.
+/// failure, never a pass. Returns the verdict, so `ci` can tell a harness failure (NO DATA) from a product one.
 #[allow(clippy::print_stdout)] // CLI report
-pub fn run_canary(root: &Path, offline: bool) -> Result<bool> {
+pub fn run_canary(root: &Path, offline: bool) -> Result<CanaryVerdict> {
     let base = root.join("target/xtask/deny-canary");
     let run = |version: &str| -> Result<(bool, String)> {
         let meta = write_canary(&base.join(version), version)?;
@@ -1060,7 +1060,7 @@ pub fn run_canary(root: &Path, offline: bool) -> Result<bool> {
             );
         }
     }
-    Ok(verdict == CanaryVerdict::Pass)
+    Ok(verdict)
 }
 
 /// Options of `check-deps`.

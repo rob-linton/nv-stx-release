@@ -8,7 +8,10 @@
 //!
 //! Static first (XO GO, 10 November 2026: batches 32 and 33 each went red about 38 minutes into the union on a
 //! seconds-fast check-seams and xtask unit-test failure): [`STEPS`] runs fmt, then every static check that compiles
-//! nothing, then `test (xtask)`, then the builds and tests, so a static failure shows in the first minutes.
+//! nothing, then `test (xtask)`, then the builds and tests, so a static failure shows in the first minutes. It also
+//! fails fast under every selection: a FAIL in the static block, or in `test (xtask)`, stops the run there, and every
+//! later selected step prints `== ci: <step>: NOT RUN (an earlier static step failed)` (neither pass nor FAIL). A NO
+//! DATA failure (the advisory canary's harness failure) never stops it.
 //!
 //! PROCESS: pilot (operator decision, 6 November 2026; plan-10x-pilot-speed A1): with no flag, `ci` runs
 //! [`PILOT_STEPS`] only: the builds, the tests, check-secrets, and the dependency guards that enforce the standing
@@ -440,19 +443,63 @@ pub fn without(
 struct Runner<'a> {
     select: &'a Option<Vec<&'static str>>,
     results: Vec<(&'static str, bool)>,
+    /// Failed steps whose FAIL is NO DATA, not a product failure (the advisory canary's harness failure): they never
+    /// stop a run.
+    no_data: Vec<&'static str>,
+    /// Set by [`Runner::stop_if_failed`]: every later selected step prints [`NOT_RUN`] instead of running.
+    stopped: bool,
+    /// The selected steps the stop skipped, in run order.
+    not_run: Vec<&'static str>,
 }
 
-impl Runner<'_> {
-    fn selected(&self, name: &str) -> bool {
+/// The line suffix of a selected step a fail-fast stop skipped: `== ci: <step>: NOT RUN (…)`. It is neither `pass`
+/// nor `FAIL`, so no step parser (merge_queue.py, train.sh, offcard_build.py) counts it as either.
+pub const NOT_RUN: &str = "NOT RUN (an earlier static step failed)";
+
+impl<'a> Runner<'a> {
+    fn new(select: &'a Option<Vec<&'static str>>) -> Self {
+        Runner {
+            select,
+            results: Vec::new(),
+            no_data: Vec::new(),
+            stopped: false,
+            not_run: Vec::new(),
+        }
+    }
+
+    fn chosen(&self, name: &str) -> bool {
         self.select.as_ref().is_none_or(|s| s.contains(&name))
     }
 
+    /// Whether a step's command (or the setup only it needs) is to run: selected, and no fail-fast stop yet.
+    fn selected(&self, name: &str) -> bool {
+        !self.stopped && self.chosen(name)
+    }
+
+    /// Fail fast (XO GO, 10 November 2026): once a step so far has a real FAIL (a NO DATA one excepted), stop, so a red
+    /// static step ends the run in minutes instead of after the builds and tests.
+    fn stop_if_failed(&mut self) {
+        if self
+            .results
+            .iter()
+            .any(|(n, ok)| !ok && !self.no_data.contains(n))
+        {
+            self.stopped = true;
+        }
+    }
+
     /// Runs one step if it is selected: its `== ci:` line, then its `ci-time:` line (which never starts with
-    /// `== ci:`, so the train's step parsers ignore it). CT-WS-67: an unregistered name is an error.
+    /// `== ci:`, so the train's step parsers ignore it). After a stop a selected step prints its [`NOT_RUN`] line
+    /// instead. CT-WS-67: an unregistered name is an error.
     #[allow(clippy::print_stdout)] // CLI report
     fn step(&mut self, name: &'static str, f: impl FnOnce() -> Result<bool>) -> Result<()> {
         if !STEPS.contains(&name) {
             bail!("ci: step {name:?} is not registered in ci::STEPS");
+        }
+        if self.stopped && self.chosen(name) {
+            println!("== ci: {name}: {NOT_RUN}");
+            self.not_run.push(name);
+            return Ok(());
         }
         if !self.selected(name) {
             return Ok(());
@@ -618,10 +665,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             STEPS.len()
         );
     }
-    let mut r = Runner {
-        select: &o.select,
-        results: Vec::new(),
-    };
+    let mut r = Runner::new(&o.select);
     r.step("fmt", || {
         run_status(&mut cargo(root, &["fmt", "--all", "--", "--check"], j))
     })?;
@@ -714,9 +758,16 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     })?;
     // CT-WS-05: the root policy still fails a RUSTSEC-flagged release (since the 0.4 removal of the publication-age
     // rule nothing else backs it up); the patched version must pass, or the run is a harness failure
+    // a harness failure of the canary is NO DATA (offcard_build.py reads its line so): it never stops the run
+    let canary_no_data = std::cell::Cell::new(false);
     r.step("cargo deny (advisory canary)", || {
-        crate::deps::run_canary(root, offline)
+        let v = crate::deps::run_canary(root, offline)?;
+        canary_no_data.set(matches!(v, crate::deps::CanaryVerdict::HarnessFailure(_)));
+        Ok(v == crate::deps::CanaryVerdict::Pass)
     })?;
+    if canary_no_data.get() {
+        r.no_data.push("cargo deny (advisory canary)");
+    }
     // the nested workspaces have their own lockfiles. plugins/ is checked against the root policy; the dev-only fuzz/
     // graph against fuzz/deny.toml, which check-deps holds equal to the root policy plus the single libfuzzer-sys
     // licence exception (SEAM-01 §3.14; CT ID assigned by SEAM-01 0.4)
@@ -740,6 +791,8 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     } else if r.selected("cargo deny (fuzz)") {
         println!("== ci: cargo deny (fuzz): no fuzz targets yet, so no fuzz dependency graph");
     }
+    // fail fast, stop 1 (XO GO, 10 November 2026): a static step that FAILed ends the run here, before any build
+    r.stop_if_failed();
     // the xtask unit tests alone, after the static checks and before every other build (XO GO, 10 November 2026:
     // batch 33 went red 38 minutes into its union on one). Under `--nextest`, as every test step: nextest, then the
     // doctests (xtask has a library)
@@ -760,6 +813,8 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(ok)
     })?;
+    // fail fast, stop 2: a failed xtask unit test ends the run before clippy and the workspace tests
+    r.stop_if_failed();
     r.step("clippy", || {
         run_status(
             cargo(
@@ -982,18 +1037,33 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             )
         })?;
     }
-    let results = r.results;
-    let failed: Vec<&str> = results
+    Ok(summary(&r))
+}
+
+/// The run's closing lines: `ci: N step(s), M failed [...]` over the steps that ran (the totals every step parser
+/// checks against the `pass`/`FAIL` lines), then, after a fail-fast stop, a `ci-stop:` line naming the steps it skipped
+/// (never `ci: `, so no totals parser reads it). True when no step failed.
+#[allow(clippy::print_stdout)] // CLI report
+fn summary(r: &Runner<'_>) -> bool {
+    let failed: Vec<&str> = r
+        .results
         .iter()
         .filter(|(_, ok)| !ok)
         .map(|(n, _)| *n)
         .collect();
     println!(
         "ci: {} step(s), {} failed {failed:?}",
-        results.len(),
+        r.results.len(),
         failed.len()
     );
-    Ok(failed.is_empty())
+    if !r.not_run.is_empty() {
+        println!(
+            "ci-stop: {} selected step(s) not run after a failed static step: {:?}",
+            r.not_run.len(),
+            r.not_run
+        );
+    }
+    failed.is_empty()
 }
 
 #[cfg(test)]
@@ -1460,10 +1530,7 @@ mod tests {
         want.extend(compile);
         assert_eq!(STEPS, want.as_slice());
         assert_eq!(STEPS.len(), 28);
-        let r = Runner {
-            select: &None,
-            results: Vec::new(),
-        };
+        let r = Runner::new(&None);
         assert!(STEPS.iter().all(|n| r.selected(n)));
     }
 
@@ -1909,10 +1976,7 @@ mod tests {
     #[test]
     fn ct_ws_67_unselected_steps_do_not_run_and_unregistered_names_fail() {
         let sel = selection(&s(&["check-secrets"]), false).expect("known");
-        let mut r = Runner {
-            select: &sel,
-            results: Vec::new(),
-        };
+        let mut r = Runner::new(&sel);
         let mut ran = Vec::new();
         for name in STEPS {
             r.step(name, || {
@@ -1954,6 +2018,144 @@ mod tests {
                 "{n} must be run exactly once"
             );
         }
+    }
+
+    /// Drives a Runner over `select` as `run()` does: every step of `STEPS` in order, with the two fail-fast stops
+    /// right before `test (xtask)` and right before `clippy` (`fail_fast_stops_sit_after_the_static_block_and_the_xtask_tests`
+    /// pins those places in `run()`'s source). A step in `fail` FAILs; one in `no_data` FAILs as NO DATA. Returns the
+    /// steps whose command ran, the results and the steps the stop skipped.
+    #[allow(clippy::type_complexity)]
+    fn drive(
+        select: Option<Vec<&'static str>>,
+        fail: &[&str],
+        no_data: &[&'static str],
+    ) -> (
+        Vec<&'static str>,
+        Vec<(&'static str, bool)>,
+        Vec<&'static str>,
+    ) {
+        let mut r = Runner::new(&select);
+        let mut ran = Vec::new();
+        for name in STEPS {
+            if *name == "test (xtask)" || *name == "clippy" {
+                r.stop_if_failed();
+            }
+            r.step(name, || {
+                ran.push(*name);
+                Ok(!fail.contains(name) && !no_data.contains(name))
+            })
+            .expect("registered");
+            if no_data.contains(name) && r.results.iter().any(|(n, _)| n == name) {
+                r.no_data.push(*name);
+            }
+        }
+        assert_eq!(summary(&r), r.results.iter().all(|(_, ok)| *ok));
+        (ran, r.results, r.not_run)
+    }
+
+    /// The steps after `name` in `STEPS` that `select` holds.
+    fn after(name: &str, select: &[&'static str]) -> Vec<&'static str> {
+        let at = STEPS.iter().position(|s| *s == name).expect("a step");
+        STEPS[at + 1..]
+            .iter()
+            .copied()
+            .filter(|s| select.contains(s))
+            .collect()
+    }
+
+    /// Fail fast (XO GO, 10 November 2026; pilot review MED on 95be29da1): a FAILed static step stops the run after
+    /// the static block. `test (xtask)`, clippy, the tests and the builds never run and each prints NOT RUN, under
+    /// every selection: the default (pilot), `--all` and `--only`.
+    #[test]
+    fn fail_fast_a_failed_static_step_stops_before_clippy_and_test() {
+        let pilot = resolve(&[], false, false).expect("pilot");
+        for select in [pilot.clone(), None] {
+            let (ran, results, not_run) = drive(select.clone(), &["check-seams"], &[]);
+            let chosen = select.clone().unwrap_or_else(|| STEPS.to_vec());
+            assert!(results.contains(&("check-seams", false)));
+            // the rest of the static block still runs (one red step names every red static check)
+            assert!(ran.contains(&"check-secrets") && ran.contains(&"cargo deny (fuzz)"));
+            for c in COMPILE_STEPS {
+                assert!(!ran.contains(c), "{c} must not run after a static FAIL");
+            }
+            assert_eq!(not_run, after("cargo deny (fuzz)", &chosen));
+            assert!(not_run.contains(&"clippy") && not_run.contains(&"test"));
+            assert!(not_run.contains(&"test (xtask)"));
+        }
+        // a red xtask unit test stops before clippy and the workspace tests
+        let (ran, _, not_run) = drive(pilot.clone(), &["test (xtask)"], &[]);
+        assert!(ran.contains(&"test (xtask)"));
+        assert!(!ran.contains(&"clippy") && !ran.contains(&"test"));
+        assert_eq!(
+            not_run,
+            after("test (xtask)", pilot.as_deref().unwrap_or_default())
+        );
+        // --only: the selected later steps print NOT RUN, unselected ones print nothing
+        let only = selection(&s(&["fmt", "clippy", "test"]), false).expect("only");
+        let (ran, _, not_run) = drive(only, &["fmt"], &[]);
+        assert_eq!(ran, ["fmt"]);
+        assert_eq!(not_run, ["clippy", "test"]);
+        // the NOT RUN line is neither a pass nor a FAIL line
+        let line = format!("== ci: clippy: {NOT_RUN}");
+        assert!(
+            !line.ends_with(": pass") && !line.ends_with(": FAIL"),
+            "{line}"
+        );
+    }
+
+    /// PRESERVE: a passing static block runs every selected step, with no NOT RUN line; a FAIL that is NO DATA (the
+    /// advisory canary's harness failure) never stops the run; and a later compile-step FAIL stops nothing after it.
+    #[test]
+    fn fail_fast_a_passing_static_block_still_runs_everything() {
+        let pilot = resolve(&[], false, false).expect("pilot");
+        for select in [pilot.clone(), None] {
+            let chosen = select.clone().unwrap_or_else(|| STEPS.to_vec());
+            let (ran, results, not_run) = drive(select.clone(), &[], &[]);
+            assert_eq!(ran, chosen);
+            assert!(results.iter().all(|(_, ok)| *ok));
+            assert!(not_run.is_empty());
+            let (ran, results, not_run) =
+                drive(select.clone(), &[], &["cargo deny (advisory canary)"]);
+            assert_eq!(ran, chosen, "a NO DATA canary keeps today's handling");
+            assert!(results.contains(&("cargo deny (advisory canary)", false)));
+            assert!(not_run.is_empty());
+            let (ran, _, not_run) = drive(select, &["clippy"], &[]);
+            assert_eq!(ran, chosen, "a compile-step FAIL stops nothing");
+            assert!(not_run.is_empty());
+        }
+    }
+
+    /// The fail-fast stops sit in `run()` exactly where `drive` puts them: once after the static block (after the
+    /// last static step, before `test (xtask)`) and once after `test (xtask)` (before clippy), and nowhere else.
+    #[test]
+    fn fail_fast_stops_sit_after_the_static_block_and_the_xtask_tests() {
+        let src = include_str!("ci.rs");
+        let body = src
+            .split("pub fn run(")
+            .nth(1)
+            .and_then(|b| b.split("#[cfg(test)]").next())
+            .expect("run's body");
+        let at = |pat: &str| {
+            body.find(pat)
+                .unwrap_or_else(|| panic!("{pat:?} is in run()"))
+        };
+        let stops: Vec<usize> = body
+            .match_indices("r.stop_if_failed();")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(stops.len(), 2, "two stops");
+        let last_static = at("r.step(\"cargo deny (fuzz)\"");
+        let xtask = at("r.step(\"test (xtask)\"");
+        let clippy = at("r.step(\"clippy\"");
+        assert!(last_static < stops[0] && stops[0] < xtask, "stop 1");
+        assert!(xtask < stops[1] && stops[1] < clippy, "stop 2");
+        // nothing but the static steps comes before stop 1
+        for n in STEPS {
+            let p = at(&format!("r.step(\"{n}\""));
+            assert_eq!(p < stops[0], !COMPILE_STEPS.contains(n), "{n}");
+        }
+        // the canary's harness failure is the one NO DATA step
+        assert_eq!(body.matches("r.no_data.push(").count(), 1);
     }
 
     /// CT-WS-67: the `ci-time:` line never starts with `== ci:`, so the train's step parsers ignore it.
