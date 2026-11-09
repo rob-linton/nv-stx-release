@@ -299,7 +299,7 @@ impl HelperRequest {
 /// then the directory `fsync`ed. The helper's `nv-stx-helper.path` fires on the rename; a `.json.tmp` is never taken.
 ///
 /// # Errors
-/// The I/O error; a `.json.tmp` left behind is not a request.
+/// The I/O error. A failed write, `fsync` or rename removes the `.json.tmp` before returning.
 pub fn enqueue(queue: &std::path::Path, req: &HelperRequest) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -310,10 +310,19 @@ pub fn enqueue(queue: &std::path::Path, req: &HelperRequest) -> std::io::Result<
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(&req.to_json())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, queue.join(&name))?;
+    let placed = f
+        .write_all(&req.to_json())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, queue.join(&name))
+        });
+    if let Err(e) = placed {
+        // nv-stx4's SEAM-19 condition on #1808: a stray `.json.tmp` would keep `DirectoryNotEmpty=` firing the
+        // helper until the path unit's start limit stops it serving every request, so it is removed on any failure
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::File::open(queue)?.sync_all()
 }
 
@@ -407,6 +416,36 @@ mod tests {
 
     fn parse(v: &serde_json::Value) -> Result<HelperRequest, RequestInvalid> {
         HelperRequest::parse(&serde_json::to_vec(v).unwrap())
+    }
+
+    /// nv-stx4's SEAM-19 condition on #1808: `enqueue` places exactly `<id>.json`, 0600; when the request cannot be
+    /// placed (here the rename fails, `<id>.json` being a directory) it errors and leaves no `.json.tmp` behind.
+    #[test]
+    fn enqueue_places_the_request_or_leaves_no_tmp() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let r = parse(&doc()).unwrap();
+        let dir = std::env::temp_dir().join(format!("nvstx-enqueue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        enqueue(&dir, &r).unwrap();
+        assert_eq!(names(), [r.file_name()]);
+        let m = std::fs::metadata(dir.join(r.file_name())).unwrap();
+        assert_eq!(m.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(std::fs::read(dir.join(r.file_name())).unwrap(), r.to_json());
+        std::fs::remove_file(dir.join(r.file_name())).unwrap();
+        std::fs::create_dir(dir.join(r.file_name())).unwrap();
+        assert!(enqueue(&dir, &r).is_err());
+        assert_eq!(names(), [r.file_name()]);
+        assert!(dir.join(r.file_name()).is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// WP-D3-07 slice 4d: what the agent writes is what the helper reads, byte for byte after a round trip, and the

@@ -9,7 +9,7 @@
 //! with the admitted release; an installed provider that is not hosted gets a Stop; a refusal is retried once under a
 //! new `request_id`. DENY: without the mode state, or without a journal sequence, nothing is enqueued; a hosted
 //! provider without an admitted release and an uninstalled one that is not hosted get no request; no answer within
-//! the wait is `NoResult`.
+//! the wait is `NoResult` and ends the pass, with nothing stacked beside the queued request.
 
 use super::*;
 
@@ -284,18 +284,33 @@ fn a_refused_request_is_retried_once_under_a_new_id() {
     assert_eq!(g.requests[0].action, g.requests[1].action);
 }
 
-/// No helper: no result within the wait is `NoResult`, and the request stays queued for the helper's next run.
+/// No helper (nv-stx4's SEAM-19 condition on #1808): the first request's wait ends as `NoResult`, it stays queued
+/// for the helper's next run, and nothing more is enqueued beside it (the helper would act on one and drop the other).
 #[test]
-fn no_answer_within_the_wait_is_no_result() {
-    let b = bed("wait", false);
+fn no_answer_within_the_wait_ends_the_pass_with_one_request_queued() {
+    let b = bed("wait", true);
     let mut p = producer(&b);
     p.wait = Duration::from_millis(150);
     let plan = plan_for(&b, &["cp-023"]);
+    assert_eq!(plan.len(), 2);
     let one = Some(DevelopmentEpoch::new(1).unwrap());
     let answers = run(&p, &plan, Some(7), one);
     assert_eq!(
         answers,
         [Answered::NoResult("no result within the wait".into())]
     );
-    assert!(!queue_is_empty(&b));
+    let queued: Vec<_> = std::fs::read_dir(b.0.join("run/helper/queue"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    let req = HelperRequest::parse(
+        &std::fs::read(b.0.join("run/helper/queue").join(&queued[0])).unwrap(),
+    )
+    .unwrap();
+    let HelperAction::UnitControl { unit, op, .. } = &req.action;
+    assert_eq!(
+        (unit.as_str(), op.as_str()),
+        ("nv-stx-provider@cp-023.socket", "start")
+    );
 }

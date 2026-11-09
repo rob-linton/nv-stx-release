@@ -4,7 +4,8 @@
 //! resolves (an instance removed from `hosted` is stopped at the next agent start).
 //!
 //! - **One at a time.** `nv-stx-helper drain-queue` takes one request per run and consumes the whole queue first, so
-//!   each request is enqueued only after the previous one's result arrived (or its wait ended).
+//!   each request is enqueued only after the previous one's result arrived. A request with no result within its wait
+//!   ends the pass: nothing is stacked beside it, and the next agent start retries.
 //! - **One retry, under a new ID.** The result file does not say whether a refusal was transient (a torn journal read
 //!   while the agent appends), and the helper answers a re-delivered `request_id` with its recorded refusal, so a
 //!   refused request is sent once more under a fresh `request_id` after a pause.
@@ -175,27 +176,37 @@ pub(crate) fn run(
         }
         return Vec::new();
     };
-    plan.iter()
-        .map(|(row, op, release)| {
-            let mut a = producer.request(row, *op, *release, seq, epoch);
-            if matches!(a, Answered::Refused(..)) {
-                std::thread::sleep(producer.retry);
-                a = producer.request(row, *op, *release, seq, epoch);
+    let mut answers = Vec::with_capacity(plan.len());
+    for (row, op, release) in plan {
+        let mut a = producer.request(row, *op, *release, seq, epoch);
+        if matches!(a, Answered::Refused(..)) {
+            std::thread::sleep(producer.retry);
+            a = producer.request(row, *op, *release, seq, epoch);
+        }
+        match &a {
+            Answered::Executed => {
+                tracing::info!(
+                    unit = row.socket,
+                    op = op.as_str(),
+                    "unit control: executed"
+                );
             }
-            match &a {
-                Answered::Executed => {
-                    tracing::info!(unit = row.socket, op = op.as_str(), "unit control: executed");
-                }
-                Answered::Refused(code, detail) => {
-                    tracing::warn!(unit = row.socket, op = op.as_str(), code = ?code, detail = %detail, "unit control: refused by the helper");
-                }
-                Answered::NoResult(why) => {
-                    tracing::warn!(unit = row.socket, op = op.as_str(), reason = %why, "unit control: no result");
-                }
+            Answered::Refused(code, detail) => {
+                tracing::warn!(unit = row.socket, op = op.as_str(), code = ?code, detail = %detail, "unit control: refused by the helper");
             }
-            a
-        })
-        .collect()
+            Answered::NoResult(why) => {
+                // §3.6 queue (nv-stx4's condition on #1808): the helper drains the whole queue and acts on one
+                // request per run, so a request enqueued beside one still waiting would be dropped with no result;
+                // nothing more is enqueued in this pass, and the next agent start retries
+                tracing::error!(unit = row.socket, op = op.as_str(), reason = %why, f.skipped = plan.len() - answers.len() - 1,
+                    "unit control: no result; nothing more is enqueued until the next agent start");
+                answers.push(a);
+                break;
+            }
+        }
+        answers.push(a);
+    }
+    answers
 }
 
 /// Plans and runs this start's requests on their own thread (SEAM-19 §3.6 step 1): `journal_seq` is the host
