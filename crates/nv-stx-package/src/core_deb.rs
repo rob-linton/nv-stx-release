@@ -94,8 +94,11 @@ const CONTROL_FIELDS: [&str; 8] = [
     "Description",
 ];
 
-/// The unit types the core installs (`package_core`'s `is_unit`); a timer is forbidden (INV-DEP-49).
-const UNIT_SUFFIXES: [&str; 3] = [".service", ".path", ".slice"];
+/// The unit types the core installs (`package_core`'s `is_unit`: `.socket` for `nv-stx-provider@.socket`, §3.2/§3.5,
+/// since #1383); a timer is forbidden (INV-DEP-49). The xtask test
+/// `the_packaged_core_passes_the_installers_check` builds the real packaging tree and runs this check on it, so the
+/// two lists cannot drift apart unseen.
+const UNIT_SUFFIXES: [&str; 4] = [".service", ".path", ".slice", ".socket"];
 
 /// `n` is `<stem><suffix>` with a non-empty stem.
 fn unit_named(n: &str, suffix: &str) -> bool {
