@@ -671,9 +671,18 @@ ObjectHead (`0x10`) [ARCH] "current version, deletion state and manifest root" (
 | `last_version_seq` | `VersionSeq` (u64) | Last allocated SEAM-02 `VersionSeq` for this key; the publication transaction assigns `last_version_seq + 1` (SEAM-02 §3.4) |
 | `null_version` | optional `InternalGenerationId` | Generation currently answering S3 `versionId=null` (SEAM-02 §3.4; OD-MD-05 closed) |
 | `manifest_root` | optional `ManifestRootRef` (§3.6.3) | Of the current object version |
-| `summary` | `{logical_length: u64 bytes, etag: bytes ≤ 64, last_modified_ns: i64, storage_class: u8}` | Lets LIST and HEAD answer from one record; the version record stays authoritative |
+| `summary` | `{logical_length: u64 bytes, etag: bytes ≤ 64, last_modified_ns: i64, storage_class: u8, tso_ordered: bool}` | Lets LIST and HEAD answer from one record; the version record stays authoritative. (#1711, S6.23 A2) `tso_ordered` (`HeadSummary` field 5): true only when `last_modified_ns` is this commit's own raw PD TSO stamp, which only the PUT publication under the bed's option (A) writes (a one-sync PUT's view TSO, a two-sync PUT's fresh one); every other path, a replayed carrier and multipart Complete included, writes false, and it is never copied from the head it replaces. False or absent means pre-TSO (head order below) |
 | `head_revision` | u64 | Equals `record_revision`; conditional-write guard input |
 | `last_commit_id` | `CommitId` | SEAM-02 kind `0x0006` |
+
+[PROPOSED] (#1711, S6.23 A2, operator q85; as built) **Head order for a one-sync PUT.** CP-019's
+`exec_reads::read_put_facts_at` reads a PUT's facts and TSO as `read_exec_facts_at` does, plus the key's `HeadOrder`
+from the same snapshot (the ObjectHead is primed in the facts' first batch, so no extra round trip): `Absent` for no
+head row, `Tso` for a summary with `tso_ordered` true, and `PreTso` for anything else (no summary, the flag false, or
+a row that fails decode or the §3.5 owner check, logged at `warn`); a failure is never `Tso` and never an error.
+`read_exec_facts_at` is unchanged. nv-stx-storage sends a one-sync PUT over a `PreTso` head down the two-sync path
+once, so the key's head becomes TSO-ordered, and the key's next PUT is one-sync again. The R4 decoder refuses an
+unknown field, so a build without A2 refuses a head that carries field 5 = true; only option (A), bed-only, sets it.
 
 ObjectVersion (`0x11`) [ARCH] fields from MVP §6 L474 and §7 L550; [PROPOSED] split into an immutable core section and an optional provider attachment (0.20, D37 step 2a). S3-visible versioning, lifecycle and Object Lock are provider concerns (operator directives of 3 November 2026), so the rows marked "Provider" below are owned, encoded and interpreted by the bucket's versioning/lock provider and travel inside its SEAM-02 §3.13d `ProviderAttachment` (field 64, R5). Core neither stores them in its own fields nor interprets them. `published_under`, the writer-lock "lock generation", stays core because writer locks and fencing stay core (XO ruling of 3 November 2026):
 
