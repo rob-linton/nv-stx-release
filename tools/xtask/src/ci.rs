@@ -111,8 +111,15 @@ pub(crate) const TEST_BINARY_NEEDS: &[(&str, &str)] = &[("nv-stx-pdk-mcp", "nv-s
 /// tests)`. A changed path under the prefix puts the package in scope, so a change there can never pass the train
 /// without those tests running. `nv-stx-plugin`'s `dev_pdk_probe` test builds the checked-in `plugins/pdk-probe`
 /// inside the nested `plugins/` workspace (WP-D1-08, #1672), so any `plugins/` change (the probe, a sibling plugin,
-/// the nested manifest, lockfile or toolchain pin) can break it.
-pub(crate) const TESTS_READ_PATHS: &[(&str, &str)] = &[("plugins/", "nv-stx-plugin")];
+/// the nested manifest, lockfile or toolchain pin) can break it. Three more root tests scan the real `plugins/` tree:
+/// `nv-stx-extension`'s CT-EXT-97 (`ct_ext_97_no_copying_dispatch`, no `run_batch` in `plugins/*/src`), CP-019's
+/// `cleanup_locks_guard` (no `cleanup_locks` under `plugins/`) and xtask's own allow-all and deps walks.
+pub(crate) const TESTS_READ_PATHS: &[(&str, &str)] = &[
+    ("plugins/", "nv-stx-plugin"),
+    ("plugins/", "nv-stx-extension"),
+    ("plugins/", "nv-stx-cp-019-tikv-metadata"),
+    ("plugins/", "xtask"),
+];
 
 /// PROCESS: pilot §7c item 1: the root-workspace packages whose tests a change can affect. Each package that owns a
 /// changed file, each package whose tests read a changed path ([`TESTS_READ_PATHS`]), plus every root-workspace
@@ -1398,6 +1405,41 @@ mod tests {
             root: root.clone(),
             ..Workspace::default()
         };
+        let readers = [
+            ("nv-stx-plugin", "tools/nv-stx-plugin"),
+            ("nv-stx-extension", "crates/nv-stx-extension"),
+            (
+                "nv-stx-cp-019-tikv-metadata",
+                "providers/cp-019-tikv-metadata",
+            ),
+            ("xtask", "tools/xtask"),
+        ];
+        let set = |v: &[&str]| -> Option<std::collections::BTreeSet<String>> {
+            Some(v.iter().map(|s| (*s).to_owned()).collect())
+        };
+        // one row per entry: a workspace holding only that reader selects exactly it for a plugins/ change
+        for (name, dir) in readers {
+            let mut one = Workspace {
+                root: root.clone(),
+                ..Workspace::default()
+            };
+            for p in [
+                pkg(name, dir),
+                pkg("other", "crates/other"),
+                pkg("nv-stx-pdk-probe", "plugins/pdk-probe"),
+            ] {
+                one.pkgs.insert(p.name.clone(), p);
+            }
+            assert!(
+                TESTS_READ_PATHS.contains(&("plugins/", name)),
+                "{name} has a row"
+            );
+            assert_eq!(
+                affected_packages(&one, &s(&["plugins/pdk-probe/src/main.rs"])),
+                set(&[name]),
+                "{name}"
+            );
+        }
         for p in [
             pkg("nv-stx-plugin", "tools/nv-stx-plugin"),
             pkg("other", "crates/other"),
@@ -1405,9 +1447,6 @@ mod tests {
         ] {
             ws.pkgs.insert(p.name.clone(), p);
         }
-        let set = |v: &[&str]| -> Option<std::collections::BTreeSet<String>> {
-            Some(v.iter().map(|s| (*s).to_owned()).collect())
-        };
         for f in [
             "plugins/pdk-probe/src/main.rs",
             "plugins/pdk-probe/Cargo.toml",
@@ -1445,6 +1484,20 @@ mod tests {
                 &s(&["plugins/pdk-probe/src/main.rs"])
             )),
             s(&["test", "--locked", "--no-fail-fast", "-p", "nv-stx-plugin"])
+        );
+        // every reader at once
+        for (name, dir) in readers {
+            let p = pkg(name, dir);
+            ws.pkgs.insert(p.name.clone(), p);
+        }
+        assert_eq!(
+            affected_packages(&ws, &s(&["plugins/Cargo.lock"])),
+            set(&[
+                "nv-stx-plugin",
+                "nv-stx-extension",
+                "nv-stx-cp-019-tikv-metadata",
+                "xtask"
+            ])
         );
     }
 
