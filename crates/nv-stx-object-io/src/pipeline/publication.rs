@@ -571,6 +571,26 @@ fn build_over(
     version_rows(&facts, body, head_sequence(current)?)
 }
 
+/// The generation a publication of `generation` over `current` hands to CP-017 by the provider's `supersede` (pure):
+/// the previous current version (`Previous`), the previous null version only (`NullOnly`), or none (`Nothing`); never
+/// `generation` itself (a replay), and none for no head or an empty or malformed slot.
+pub(crate) fn superseded_by(
+    supersede: Supersede,
+    current: Option<&Versioned<ObjectHead>>,
+    generation: InternalGenerationId,
+) -> Option<InternalGenerationId> {
+    let h = current?;
+    let slot = match supersede {
+        Supersede::Previous => &h.record.current,
+        Supersede::NullOnly => &h.record.null_version,
+        Supersede::Nothing => return None,
+    };
+    <[u8; 16]>::try_from(slot.as_slice())
+        .ok()
+        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+        .filter(|g| *g != generation)
+}
+
 /// R8: the version sequence the publication takes, the head revision it read (`None`: absent) and the revision the
 /// commit assigns (the stored revision + 1, or 1 when absent).
 pub(crate) fn head_sequence(
@@ -1359,20 +1379,11 @@ async fn attempt<T: GuardedTxn + Send>(
     // WP-D0-13 task 6: the generation this commit hands to CP-017, from the head read above (no extra read). S4.6
     // slice 2: the disposition says which: the previous current (unversioned), the previous null version only
     // (Suspended: a Versioned one stays noncurrent), or none (Enabled keeps every version readable)
-    let generation_of = |g: &[u8]| {
-        <[u8; 16]>::try_from(g)
-            .ok()
-            .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-            .filter(|g| *g != req.put.generation)
-    };
-    let superseded = match disposition.supersede {
-        Supersede::Previous => current
-            .as_ref()
-            .and_then(|h| generation_of(&h.record.current)),
-        Supersede::NullOnly => current
-            .as_ref()
-            .and_then(|h| generation_of(&h.record.null_version)),
-        Supersede::Nothing => None,
+    // An absent bucket record hands nothing over (#1760's PRESERVE: the rule before the versioning disposition)
+    let superseded = if bucket.is_some() {
+        superseded_by(disposition.supersede, current.as_ref(), req.put.generation)
+    } else {
+        None
     };
     // E11 (SEAM-05, WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
     // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited

@@ -3000,6 +3000,7 @@ impl SessionExec {
                             public_version_id: Vec::new(),
                             etag: Vec::new(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            delete_marker: false,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {

@@ -126,7 +126,8 @@ pub(crate) fn public_version_text(generation: InternalGenerationId, versioned: b
 
 /// The version-lifecycle provider a PUT publishes under (S4.6 slice 2): the installed one, in a build that has the
 /// versioning module; none otherwise, so only an Unversioned bucket is written (fail closed).
-fn version_policy() -> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
+pub(super) fn version_policy()
+-> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
     #[cfg(any(test, feature = "bed-config-source"))]
     {
         super::versioning::object_policy()
@@ -1910,7 +1911,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let probe = px::Completed {
             outcome: Some(px::Outcome {
                 kind: Some(px::outcome::Kind::Committed(
-                    self.committed_outcome(self.req.generation, &prepared.etag),
+                    // one-sync PUTs take only Unversioned buckets (bench_ack.rs, option (A)'s versioning rule)
+                    self.committed_outcome(self.req.generation, &prepared.etag, false),
                 )),
             }),
             audit: Some(audit.clone()),
@@ -1952,7 +1954,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         // from here metadata may reference the records: the stream's segments are kept whatever the outcome
         self.publish_began = true;
-        let outcome = self.committed_outcome(self.req.generation, &prepared.etag);
+        let outcome = self.committed_outcome(self.req.generation, &prepared.etag, false);
         // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
         match self.worker.committed(outcome, audit) {
             Ok(c) => {

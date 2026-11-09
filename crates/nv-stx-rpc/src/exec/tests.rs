@@ -896,6 +896,7 @@ fn metadata_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag,
                 commit_id: vec![0xD1; 16],
+                delete_marker: false,
             })),
         }),
         audit: Some(AuditEvidence {

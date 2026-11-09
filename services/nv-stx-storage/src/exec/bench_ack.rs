@@ -997,6 +997,9 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
         // never chunked (`PutExec::early_eligible`)
         inline: job.ready.inline(),
+        // S4.6 slice 2a: the bound provider decides as for a two-sync PUT; a bucket that became versioned since the
+        // ack fails closed rather than taking the unversioned row
+        versioning: super::put::version_policy(),
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
         tso_ordered: job.tso_ordered,

@@ -2367,6 +2367,15 @@ fn current_and_null(md: &Mem, ctx: &RequestContext) -> (Vec<u8>, Vec<u8>) {
     (h.current, h.null_version)
 }
 
+/// [`run`] with a provider bound (S4.6 slice 2a): the AWS table, as the reference provider decides it. With none, a
+/// versioned bucket's publication fails closed (501, `versioning::publish_disposition`).
+fn run_v(md: &Mem, ctx: &RequestContext, c: &Case) -> Result<PublishOutcome, NvStxError> {
+    let p = crate::pipeline::versioning::tests::Aws { attachment: false };
+    let mut req = c.req(ctx);
+    req.versioning = Some(&p);
+    block_on(publish_paced(md, &req, &TestPacer::new()))
+}
+
 /// Every `gc.handoff` event's payload, in commit order.
 fn handed_off(md: &Mem, ctx: &RequestContext) -> Vec<Handoff> {
     handoffs(md, ctx).into_iter().map(|(_, _, h)| h).collect()
@@ -2387,8 +2396,8 @@ fn unversioned_put_makes_the_new_generation_the_null_version_and_hands_the_old_o
     let ctx = context();
     let md = Mem::default();
     set_versioning(&md, &ctx, Versioning::Unversioned);
-    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
-    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
     assert_eq!(
         current_and_null(&md, &ctx),
         (vec![0x12; 16], vec![0x12; 16])
@@ -2404,14 +2413,14 @@ fn enabled_put_carries_the_previous_null_version_and_never_takes_it() {
     let ctx = context();
     let md = Mem::default();
     set_versioning(&md, &ctx, Versioning::Unversioned);
-    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
     set_versioning(&md, &ctx, Versioning::Enabled);
-    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
     assert_eq!(
         current_and_null(&md, &ctx),
         (vec![0x12; 16], vec![0x11; 16])
     );
-    run(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
     assert_eq!(
         current_and_null(&md, &ctx),
         (vec![0x13; 16], vec![0x11; 16])
@@ -2427,7 +2436,7 @@ fn enabled_first_put_publishes_with_no_null_version() {
     let ctx = context();
     let md = Mem::default();
     set_versioning(&md, &ctx, Versioning::Enabled);
-    let out = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let out = run_v(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
     assert_eq!(out.version_seq, 1);
     assert_eq!(current_and_null(&md, &ctx), (vec![0x11; 16], Vec::new()));
     assert!(handed_off(&md, &ctx).is_empty());
@@ -2441,19 +2450,19 @@ fn suspended_put_takes_the_null_version_and_hands_off_only_the_previous_null() {
     let ctx = context();
     let md = Mem::default();
     set_versioning(&md, &ctx, Versioning::Unversioned);
-    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
     set_versioning(&md, &ctx, Versioning::Enabled);
-    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
     assert!(handed_off(&md, &ctx).is_empty());
     set_versioning(&md, &ctx, Versioning::Suspended);
-    run(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
     assert_eq!(
         current_and_null(&md, &ctx),
         (vec![0x13; 16], vec![0x13; 16])
     );
     assert_eq!(handed_off(&md, &ctx), vec![superseded_of(0x11)]);
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x12)).is_some());
-    run(&md, &ctx, &Case::new(0x14, 0x64, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x14, 0x64, &[10])).unwrap();
     assert_eq!(
         current_and_null(&md, &ctx),
         (vec![0x14; 16], vec![0x14; 16])
@@ -2471,9 +2480,9 @@ fn suspended_put_without_another_previous_null_hands_nothing_off() {
     let ctx = context();
     let md = Mem::default();
     set_versioning(&md, &ctx, Versioning::Enabled);
-    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
     set_versioning(&md, &ctx, Versioning::Suspended);
-    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
     assert_eq!(
         current_and_null(&md, &ctx),
         (vec![0x12; 16], vec![0x12; 16])
@@ -2484,26 +2493,23 @@ fn suspended_put_without_another_previous_null_hands_nothing_off() {
     // the replay: the head's null version is the generation being published
     let g = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
     let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
-    assert_eq!(
-        superseded_null(Some(Versioning::Suspended), Some(&head), g),
-        None
-    );
+    assert_eq!(superseded_by(Supersede::NullOnly, Some(&head), g), None);
     let other = InternalGenerationId::from_bytes([0x13; 16]).unwrap();
     assert_eq!(
-        superseded_null(Some(Versioning::Suspended), Some(&head), other),
+        superseded_by(Supersede::NullOnly, Some(&head), other),
         Some(g),
         "the same head hands its null version off to any other generation"
     );
 }
 
-/// PRESERVE (today's behaviour): with no bucket record the new generation is the null version and nothing is handed
-/// off; an unknown versioning value is treated the same. `build` keeps the unversioned rule.
+/// PRESERVE: with no bucket record the new generation is the null version and nothing is handed off; an unknown
+/// versioning value fails closed (S4.6 slice 2a). `build` keeps the unversioned rule.
 #[test]
 fn absent_bucket_record_keeps_the_new_generation_as_null_and_hands_nothing_off() {
     let ctx = context();
     let md = Mem::default();
-    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
-    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run_v(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
     assert_eq!(
         current_and_null(&md, &ctx),
         (vec![0x12; 16], vec![0x12; 16])
@@ -2511,24 +2517,20 @@ fn absent_bucket_record_keeps_the_new_generation_as_null_and_hands_nothing_off()
     assert!(handed_off(&md, &ctx).is_empty());
 
     let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
-    let mut unknown = BucketRecord {
-        versioning: 9,
-        ..Default::default()
-    };
+    // S4.6 slice 2a: an unknown versioning value no record may hold now fails closed (ERR_INTERNAL), never a default;
+    // Enabled is the provider's Versioned row
+    let aws = crate::pipeline::versioning::tests::Aws { attachment: false };
     assert_eq!(
-        versioning_of(Some(&Versioned {
-            record: unknown.clone(),
-            revision: 1
-        })),
-        None
+        crate::pipeline::versioning::publish_disposition(Some(&aws), 9)
+            .unwrap_err()
+            .code(),
+        err::ERR_INTERNAL
     );
-    unknown.versioning = Versioning::Enabled as i32;
     assert_eq!(
-        versioning_of(Some(&Versioned {
-            record: unknown,
-            revision: 1
-        })),
-        Some(Versioning::Enabled)
+        crate::pipeline::versioning::publish_disposition(Some(&aws), Versioning::Enabled as i32)
+            .unwrap()
+            .version,
+        PublicVersion::Versioned
     );
     let c = Case::new(0x13, 0x63, &[10]);
     let set = build(&c.req(&ctx), Some(&head)).unwrap();

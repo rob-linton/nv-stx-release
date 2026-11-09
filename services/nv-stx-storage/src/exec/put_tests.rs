@@ -2373,6 +2373,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        versioned: false,
                     })
                 }
 

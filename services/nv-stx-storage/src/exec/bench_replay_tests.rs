@@ -961,6 +961,7 @@ impl super::put::Publish for Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
         })
     }
 
@@ -1757,6 +1758,7 @@ impl super::put::Publish for Heads {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
         })
     }
 

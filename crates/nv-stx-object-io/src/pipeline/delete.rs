@@ -27,7 +27,7 @@ use nv_stx_metadata::authority::{
     StripeScope, TxnOptions, VersionReleaseRowKey, stripe_from_digest, stripe_hash_input,
 };
 use nv_stx_metadata::records::object_tags::ObjectTags;
-use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
+use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
     ObjectVersionOrder, PolicyStripe, PublicVersionKind, PublicationMarker, ReleaseStateCode,
@@ -347,6 +347,8 @@ async fn write_marker<T: GuardedTxn + Send>(
             etag: Vec::new(),
             last_modified_ns: req.now_ns,
             storage_class: 1,
+            // S6.23 A2: a marker's stamp is not a raw TSO, so the key's next one-sync PUT takes two-sync
+            tso_ordered: false,
         }),
         head_revision: head
             .revision
