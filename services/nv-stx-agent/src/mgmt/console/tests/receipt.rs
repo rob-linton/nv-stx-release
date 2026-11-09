@@ -10,6 +10,8 @@
 //! - replay: a revision equal to key 19 (the identical resend included) or below it is `CON_REPLAY_REJECTED`;
 //! - binding: another node, another console, binding generation − 1 and + 1, or an unknown binding is
 //!   `CON_BINDING_STALE`;
+//! - binding state: a latest frame `transferring`, `revoked` or `removed` with key 17 still pinned, or `removed` or
+//!   `pending` with no established keys, under an otherwise valid receipt, is `CON_BINDING_STALE`;
 //! - key possession: a flipped signature byte, a stranger key, an ES384 header, payload alg ≠ −7, a wrong or empty AAD
 //!   and a digest mismatch are `ID_KEY_POSSESSION_FAILED`;
 //! - shape: a DER signature, an unknown payload key, payload key 0, a body key 0 naming an unknown key, a tagged
@@ -368,6 +370,31 @@ impl ReceiptCard {
             .unwrap()
     }
 
+    /// Journals a new `0x8021` frame of the test binding: the latest one changed by `edit` (the fold keeps the latest).
+    fn rebind(&self, edit: impl FnOnce(&mut ConsoleBinding)) {
+        let mut b = self.latest();
+        edit(&mut b);
+        self.journal
+            .lock()
+            .unwrap()
+            .append_batch(&[(
+                BINDING_RECORD_TYPE,
+                PAYLOAD_VERSION,
+                binding::encode_binding(&b).unwrap(),
+            )])
+            .unwrap();
+    }
+
+    fn audit_records(&self) -> usize {
+        self.journal
+            .lock()
+            .unwrap()
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == AUDIT_RECORD)
+            .count()
+    }
+
     fn snapshot(&self) -> Snapshot {
         let frames = self.journal.lock().unwrap().frames().to_vec();
         let mut files = BTreeMap::new();
@@ -573,6 +600,67 @@ fn ct_con_51_replays_and_stale_bindings_are_refused_with_nothing_journalled() {
     // the paired ALLOW on the same card
     assert_eq!(card.accept(&card.body(&base)), Ok(4));
     assert_eq!(card.latest().last_desired_revision, Some(4));
+}
+
+/// DENY (§3.12 check 1, the `BindingState::Active` filter): the binding's latest `0x8021` frame is `transferring`,
+/// `revoked` or `removed` with key 17 still the pinned key, or `removed` / `pending` with no established keys at all,
+/// and the receipt is otherwise valid (signed by that key 17, for this console, node and binding generation, at
+/// revision key 19 + 1): each is `CON_BINDING_STALE` with the journal byte-unchanged and no audit record. ALLOW: the
+/// same receipt is accepted once the binding is `active` again, on the same card.
+#[test]
+fn ct_con_51_a_receipt_on_a_binding_that_is_not_active_is_con_binding_stale() {
+    let card = ReceiptCard::new("receipt-not-active");
+    let established = card.latest().established.clone();
+    let valid = card.body(&ReceiptCard::fields(1));
+    let cases: [(&str, BindingState, bool); 5] = [
+        (
+            "transferring, key 17 pinned",
+            BindingState::Transferring,
+            true,
+        ),
+        ("revoked, key 17 pinned", BindingState::Revoked, true),
+        ("removed, key 17 pinned", BindingState::Removed, true),
+        ("removed, not established", BindingState::Removed, false),
+        ("pending, not established", BindingState::Pending, false),
+    ];
+    for (label, state, keyed) in cases {
+        card.rebind(|b| {
+            b.state = state;
+            b.established = if keyed { established.clone() } else { None };
+            // a pending frame carries its reservation (keys 22, 23) and only a pending frame does
+            b.reservation = (state == BindingState::Pending).then(|| {
+                nv_stx_console_proto::binding::Reservation {
+                    binding_floor: G - 1,
+                    clamps: Vec::new(),
+                }
+            });
+        });
+        let b = card.latest();
+        assert_eq!(b.state, state, "harness: {label}");
+        assert_eq!(b.last_desired_revision, None, "harness: {label}");
+        if keyed {
+            // the pinned key would verify the receipt: only the state refuses it
+            assert_eq!(
+                b.established.as_ref().map(|e| e.desired_state_key.clone()),
+                Some(spki_of(&card.signer)),
+                "harness: {label}"
+            );
+        }
+        let audits = card.audit_records();
+        card.refused(label, &valid, con::CON_BINDING_STALE);
+        assert_eq!(card.audit_records(), audits, "{label}: an audit record");
+    }
+
+    // the paired ALLOW on the same card: the identical receipt, once the binding is active with key 17 again
+    card.rebind(|b| {
+        b.state = BindingState::Active;
+        b.established = established.clone();
+        b.reservation = None;
+    });
+    let audits = card.audit_records();
+    assert_eq!(card.accept(&valid), Ok(1));
+    assert_eq!(card.latest().last_desired_revision, Some(1));
+    assert_eq!(card.audit_records(), audits + 1);
 }
 
 /// DENY: a flipped signature byte, a stranger key, an ES384 header (a P-384 key's 96-byte signature), payload alg −35
