@@ -182,7 +182,7 @@ struct Writer<'a, S> {
 impl<S: AsyncWrite + Unpin> Writer<'_, S> {
     /// Writes `bytes` when the caller is still authorized; `false` ends the stream.
     async fn send(&mut self, bytes: &[u8]) -> bool {
-        // SEAM-17 owner ruling G1-R8: authorization is re-evaluated before every write
+        // SEAM-17 INV-MGT-45: authority is re-evaluated before every write, not only at subscription (G1-R8)
         if !authorized(self.headers, self.host) {
             tracing::info!("events: the stream's session is no longer authorized; the stream ends");
             return false;
