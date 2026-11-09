@@ -41,7 +41,7 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
 # read-lease shape validates as that family's key.
 PROSE_TUPLE = {("namespace", 0x1A): ["family:u8"]}
 # The leased families the ReadLease cell lists (§3.4.4 0x1A); the read-lease shape refuses any other inner family.
-READ_LEASED = (0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x45, 0x81)  # 0x15 ObjectTags since #1662
+READ_LEASED = (0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81)
 TYPES = ("id128", "u8", "u16", "u32", "u64", "inv_u64", "esc", "digest", "typed_value")
 RUST_TY = {"id128": "Id", "u8": "U8", "u16": "U16", "u32": "U32", "u64": "U64", "inv_u64": "InvU64", "esc": "Esc",
            "digest": "Digest", "typed_value": "Typed"}
