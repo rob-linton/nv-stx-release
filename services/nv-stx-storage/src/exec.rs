@@ -1087,6 +1087,13 @@ pub(crate) fn admit(
         Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_DELETE_TAGGING => {
             Some(authority::op::DELETE_OBJECT_TAGGING)
         }
+        // S4.6 Object Lock slice 1: PutObjectLegalHold 44, GetObjectLegalHold 45
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_PUT_LEGAL_HOLD => {
+            Some(authority::op::PUT_OBJECT_LEGAL_HOLD)
+        }
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_GET_LEGAL_HOLD => {
+            Some(authority::op::GET_OBJECT_LEGAL_HOLD)
+        }
         Some(px::target_identity::Kind::Metadata(_)) => return Err(structure()),
         _ => None,
     };
@@ -1136,8 +1143,18 @@ pub(crate) fn admit(
     // grant
     // S4.6: a tag write carries an ObjectMetadata token, ops exactly TAG (SEAM-14 kind 14, nv-stx7's OK), paid from a
     // Write grant
+    // S4.6 Object Lock slice 1: a legal-hold write carries an ObjectMetadata token of exactly LEGAL_HOLD (Write grant),
+    // its read an ObjectRead token of READ (Read grant; the SEAM-14 owner's condition 3)
+    let meta_op = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Metadata(t)) => t.op,
+        _ => 0,
+    };
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
+    } else if metadata && meta_op == px::METADATA_OP_PUT_LEGAL_HOLD {
+        (CapOps::LEGAL_HOLD, CreditClass::Write)
+    } else if metadata && meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+        (CapOps::READ, CreditClass::Read)
     } else if metadata {
         (CapOps::TAG, CreditClass::Write)
     } else if complete {
@@ -1176,7 +1193,13 @@ pub(crate) fn admit(
         return Err(capability_invalid(AdmitCheck::Capability));
     }
     // S4.6: only an ObjectMetadata token writes a tag set (TAG is that kind's only op; the kind is named all the same)
-    if metadata && cap.header().kind != CapKind::ObjectMetadata {
+    // S4.6 Object Lock slice 1: a legal-hold read only with an ObjectRead token, never a LEGAL_HOLD (or TAG) one
+    let metadata_kind = if meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+        CapKind::ObjectRead
+    } else {
+        CapKind::ObjectMetadata
+    };
+    if metadata && cap.header().kind != metadata_kind {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
     // the bytes the PUBLISH re-run verifies again, copied only now that they verified (D9-3 plan §21.2)

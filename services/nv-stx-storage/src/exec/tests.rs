@@ -2947,6 +2947,7 @@ fn tagging_with(n: u8, token: &str, op: u32, operation: u16, grant: u64) -> prot
             key: KEY.to_vec(),
             generation: raw(GEN).to_vec(),
             tags,
+            legal_hold: 0,
         }),
         operation,
     );
@@ -3059,6 +3060,76 @@ fn deny_tagging_with_another_token_namespace_operation_or_grant() {
     let mut fx = Fx::std();
     let read = fx.reserve(A, 1, fx.t0);
     deny_credit(fx.admit(&tagging_with(A, "token-tag-put-a", put, 27, read), fx.at(1)));
+}
+
+// =====================================================================================================================
+// S4.6 Object Lock slice 1: PutObjectLegalHold (kind 14 LEGAL_HOLD, 44) and GetObjectLegalHold (ObjectRead, 45)
+// =====================================================================================================================
+
+/// A legal-hold write (`op` PUT_LEGAL_HOLD, ON) or read (GET_LEGAL_HOLD) of `raw(GEN)`, the claim naming `operation`.
+fn hold_with(token: &str, op: u32, operation: u16, grant: u64) -> proto::Envelope {
+    let put = op == px::METADATA_OP_PUT_LEGAL_HOLD;
+    let mut env = multipart_dispatch_as(
+        A,
+        token,
+        grant,
+        px::target_identity::Kind::Metadata(px::MetadataTarget {
+            op,
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            generation: raw(GEN).to_vec(),
+            tags: Vec::new(),
+            legal_hold: if put { px::LEGAL_HOLD_ON } else { 0 },
+        }),
+        operation,
+    );
+    let wire_op: u16 = if put { 44 } else { 45 };
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => d.op = wire_op.to_be_bytes().to_vec(),
+        _ => panic!("a Dispatch"),
+    }
+    env
+}
+
+/// ALLOW: a PutObjectLegalHold with its kind 14 `LEGAL_HOLD` token on a Write grant, and a GetObjectLegalHold with its
+/// `ObjectRead` token on a Read grant, are admitted as `Metadata` of that generation. DENY (the SEAM-14 owner's
+/// conditions 1 and 3), each spending no grant: a `TAG` token on the legal-hold write, the `LEGAL_HOLD` token on a tag
+/// write and on the legal-hold read, a GetObject token on the read (its binding names 21), the claim of the other
+/// legal-hold operation, a Read grant for the write and a Write grant for the read.
+#[test]
+fn legal_hold_admitted_only_with_its_own_token_and_grant() {
+    let put = px::METADATA_OP_PUT_LEGAL_HOLD;
+    let get = px::METADATA_OP_GET_LEGAL_HOLD;
+    let mut fx = Fx::std();
+    let w = reserve_write(&mut fx, A, 1);
+    let r = fx.reserve(A, 2, fx.t0);
+    let bound = InternalGenerationId::from_bytes(raw(GEN)).unwrap();
+    for (i, env) in [
+        hold_with("token-tag-put-a", put, 44, w),
+        tagging_with(A, "token-hold-put-a", px::METADATA_OP_PUT_TAGGING, 27, w),
+        hold_with("token-hold-put-a", get, 45, r),
+        hold_with("token-get-a", get, 45, r),
+        hold_with("token-hold-put-a", put, 45, w),
+        hold_with("token-hold-get-a", get, 44, r),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match fx.admit(env, fx.at(u64::try_from(i).unwrap() + 1)) {
+            Err(e) => assert_eq!(e.status, RpcStatus::CapabilityInvalid, "case {i}"),
+            Ok(_) => panic!("DENY case {i}: admitted"),
+        }
+    }
+    deny_credit(fx.admit(&hold_with("token-hold-put-a", put, 44, r), fx.at(10)));
+    deny_credit(fx.admit(&hold_with("token-hold-get-a", get, 45, w), fx.at(11)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let a = admitted(fx.admit(&hold_with("token-hold-put-a", put, 44, w), fx.at(12)));
+    assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
+    // the read on a session of its own (one request ID per admitted dispatch)
+    let mut fx = Fx::std();
+    let r = fx.reserve(A, 1, fx.t0);
+    let a = admitted(fx.admit(&hold_with("token-hold-get-a", get, 45, r), fx.at(1)));
+    assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
 }
 
 // =====================================================================================================================

@@ -3016,6 +3016,95 @@ impl SessionExec {
             }
         }
     }
+
+    /// S4.6 Object Lock slice 1: the unary PutObjectLegalHold (a kind 14 `LEGAL_HOLD` token) or GetObjectLegalHold (an
+    /// `ObjectRead` token). object-io's `put_legal_hold` rewrites only field 64 of the bound version (SEAM-03 R5) under a
+    /// fresh storage-minted `CommitId`, answered `Committed` as a tag write is; `get_legal_hold` reads it, answered
+    /// `LegalHoldDone`. The installed version-lifecycle provider owns the hold: none installed `ERR_FEATURE_NOT_INSTALLED`
+    /// (501), one refusing the bucket `LK_OBJECT_LOCK_NOT_ENABLED` (400). A retried write is idempotent.
+    fn legal_hold(
+        &mut self,
+        a: &Admitted,
+        t: &px::MetadataTarget,
+        generation: InternalGenerationId,
+    ) -> proto::ResponseEnvelope {
+        use nv_stx_object_io::pipeline::legal_hold::{
+            LegalHoldRequest, get_legal_hold, put_legal_hold,
+        };
+        use nv_stx_object_io::pipeline::versioning::LegalHold;
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = LegalHoldRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            generation,
+            commit_id,
+            versioning: super::versioning::object_policy(),
+        };
+        let audit = || {
+            Some(px::AuditEvidence {
+                required: false,
+                persisted: Vec::new(),
+            })
+        };
+        let md = self.host.meta.authority();
+        let answer = if t.op == px::METADATA_OP_GET_LEGAL_HOLD {
+            self.host.rt.block_on(get_legal_hold(md, &req)).map(|h| {
+                px::outcome::Kind::LegalHold(px::LegalHoldDone {
+                    internal_generation: generation.as_bytes().to_vec(),
+                    status: match h {
+                        LegalHold::Off => px::LEGAL_HOLD_OFF,
+                        LegalHold::On => px::LEGAL_HOLD_ON,
+                    },
+                })
+            })
+        } else {
+            // validate_target admitted only OFF or ON
+            let hold = if t.legal_hold == px::LEGAL_HOLD_ON {
+                LegalHold::On
+            } else {
+                LegalHold::Off
+            };
+            self.host
+                .rt
+                .block_on(put_legal_hold(md, &req, hold))
+                .map(|done| {
+                    tracing::info!(
+                        on = hold == LegalHold::On,
+                        "exec: legal-hold write committed"
+                    );
+                    px::outcome::Kind::Committed(px::CommittedOutcome {
+                        internal_generation: done.generation.as_bytes().to_vec(),
+                        public_version_id: Vec::new(),
+                        etag: Vec::new(),
+                        commit_id: commit_id.as_bytes().to_vec(),
+                        delete_marker: false,
+                    })
+                })
+        };
+        match answer {
+            Ok(kind) => ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                outcome: Some(px::Outcome { kind: Some(kind) }),
+                audit: audit(),
+            })),
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: legal hold refused");
+                failure(status, &e)
+            }
+        }
+    }
 }
 
 impl SessionExec {
@@ -3613,6 +3702,16 @@ impl SessionExec {
             }
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
+            }
+            (
+                Some(px::target_identity::Kind::Metadata(t)),
+                AdmittedTarget::Metadata { generation },
+            ) if matches!(
+                t.op,
+                px::METADATA_OP_PUT_LEGAL_HOLD | px::METADATA_OP_GET_LEGAL_HOLD
+            ) =>
+            {
+                self.legal_hold(&admitted, t, generation)
             }
             (
                 Some(px::target_identity::Kind::Metadata(t)),
