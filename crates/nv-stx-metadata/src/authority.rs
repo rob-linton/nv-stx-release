@@ -274,6 +274,13 @@ pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
 /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
 /// write, which the versioning provider admits.
 pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `CreateDestinationGrant` (56; `POST
+/// /{bucket}?x-nv-stx-destination-grants`): the operation a `BucketAdmin` scope carries for a DestinationGrant `0x44`
+/// create. Equal to the kernel's `op::CREATE_DESTINATION_GRANT`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
+/// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
+pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -366,14 +373,16 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, the two policy writes and the versioning write); any other operation's context
-        // never opens one
+        // context (create, delete, the two policy writes, the versioning write and the two destination-grant writes);
+        // any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
             OP_PUT_BUCKET_POLICY,
             OP_DELETE_BUCKET_POLICY,
             OP_PUT_BUCKET_VERSIONING,
+            OP_CREATE_DESTINATION_GRANT,
+            OP_REVOKE_DESTINATION_GRANT,
         ]
         .contains(&op)
         {
