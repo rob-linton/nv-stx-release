@@ -70,12 +70,12 @@ pub fn family_admitted(
         return false;
     }
     match purpose {
-        // SEAM-14 (S6.25 (F) ruling 3): outbox partition reads and cursor reads; no write at all
+        // SEAM-14: S6.25 (F) ruling 3, outbox partition reads and cursor reads; no write at all
         ScopePurpose::OutboxScan => matches!(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
         ),
-        // SEAM-14 (S6.25 (F) D2 = R1, condition 2): the scan's reads, the job rows, the own cursor
+        // SEAM-14: S6.25 (F) D2 = R1, condition 2, the scan's reads, the job rows, the own cursor
         ScopePurpose::FeedDelivery => matches!(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan)
@@ -216,7 +216,7 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `FeedDelivery`, a cursor write that is not this scope's own
     /// consumer's, not a compare-and-set at the revision this transaction read, or not forward of the value it read.
-    // SEAM-03 INV-MD-02; SEAM-14 (S6.25 (F) condition 2): the cursor moves forward only, by compare-and-set
+    // SEAM-03 INV-MD-02: S6.25 (F) condition 2 (SEAM-14), the cursor moves forward only, by compare-and-set
     pub fn put<R: Record>(
         &self,
         key: &[u8],

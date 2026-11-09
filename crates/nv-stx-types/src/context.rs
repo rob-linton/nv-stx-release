@@ -1412,7 +1412,7 @@ impl OutboxScanGrant {
 
 impl core::fmt::Debug for OutboxScanGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // SEAM-14 (S6.25 (F) ruling 1): the namespace and the epoch only
+        // SEAM-14: S6.25 (F) ruling 1, the namespace and the epoch only
         f.debug_struct("OutboxScanGrant")
             .field("namespace", &self.namespace)
             .field("namespace_epoch", &self.namespace_epoch)

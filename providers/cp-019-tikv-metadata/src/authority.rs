@@ -1869,7 +1869,7 @@ impl MetadataAuthority for TikvAuthority {
         at: Option<nv_stx_metadata::authority::ReadTs>,
     ) -> Result<crate::read_snapshot::ScopedSnapshot<TikvPolicySnapshot>, MdError> {
         // SEAM-03 INV-MD-62: §3.7b, one read-only snapshot at one timestamp under the caller's scope
-        // SEAM-03 INV-MD-02 (S6.25 (F) D3): never under a grant scope
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, never under a grant scope
         refuse_grant_scope(scope)?;
         crate::read_snapshot::open(self, scope, at).await
     }
@@ -1917,7 +1917,7 @@ impl MetadataAuthority for TikvAuthority {
         scope: &MetadataScope,
         sel: &ObjectSelector,
     ) -> Result<VersionRecordView, MdError> {
-        // SEAM-03 INV-MD-02 (S6.25 (F) D3): a grant scope never resolves an object
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, a grant scope never resolves an object
         refuse_grant_scope(scope)?;
         let (t, n) = owner(scope)?;
         let (ts, _active) = self.gc_tso().await?;
@@ -1995,7 +1995,7 @@ impl TikvTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
         let key = k.encode(&self.scope)?;
-        // SEAM-03 INV-MD-02 (S6.25 (F) D3): the purpose's family gate, before the store is asked
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
         self.gate.get::<R>(&key)?;
         let got = self.read_at::<R>(key.clone(), lock).await?;
         self.gate.read::<R>(&key, got.as_ref());
@@ -2176,7 +2176,7 @@ impl TikvTxn<'_> {
         expect: Expect,
     ) -> Result<(), MdError> {
         let key = k.encode(&self.scope)?;
-        // SEAM-03 INV-MD-02 (S6.25 (F) D3): every put and delete passes the purpose's family gate here, the one point
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, every put and delete passes the purpose's family gate here, the one point
         // `put`, `put_if_revision`, `delete` and `emit` share
         match v {
             Some(v) => self.gate.put(
@@ -2406,7 +2406,7 @@ impl GuardedTxn for TikvTxn<'_> {
             .iter()
             .map(|k| k.encode(&self.scope))
             .collect::<Result<Vec<_>, _>>()?;
-        // SEAM-03 INV-MD-02 (S6.25 (F) D3): every key through the purpose's family gate, before any is read
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, every key through the purpose's family gate, before any is read
         for key in &keys {
             self.gate.get::<R>(key)?;
         }

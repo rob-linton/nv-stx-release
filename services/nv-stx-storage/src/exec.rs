@@ -88,6 +88,10 @@ pub(crate) mod index_feed;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod jobs;
+// S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
+// OutboxScan probe and the FeedDelivery scope of one page)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod outbox_scan;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the bed lock-token key

@@ -1866,7 +1866,7 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
-            // SEAM-01 INV-WS-09 (S6.25 (F)): a kernel minting feature (`*-mint`: `recovery-mint`, `outbox-scan-mint`)
+            // SEAM-01 INV-WS-09: S6.25 (F), a kernel minting feature (`*-mint`: `recovery-mint`, `outbox-scan-mint`)
             // compiles a sealed constructor's only product caller, so it is enabled only by a package whose
             // [kernel-features] row lists it. A package with no row (a library) is refused too: Cargo would unify the
             // feature into every artifact that links it (the rule above checks listed packages only)

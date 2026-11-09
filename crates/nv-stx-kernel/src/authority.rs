@@ -1059,7 +1059,7 @@ fn storage_admitted_now(live: &dyn LiveAuthority, local: &LocalService) -> Resul
 ///   admission, or the namespace is unknown to the live view or not `Active` (the view answers only an active one).
 /// - `StaleGeneration`: this instance's admission is not the live one.
 // SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
-// SEAM-14 (S6.25 (F) ruling 2): an admitted storage instance, now, for an Active namespace; nothing else mints one
+// SEAM-14: S6.25 (F) ruling 2, an admitted storage instance, now, for an Active namespace; nothing else mints one
 #[cfg(feature = "outbox-scan-mint")]
 pub fn mint_outbox_scan_grant(
     live: &dyn LiveAuthority,
@@ -1093,7 +1093,7 @@ pub fn mint_outbox_scan_grant(
 ///   namespace is no longer present or not `Active`.
 /// - `StaleGeneration`: the admission moved, the namespace epoch or the policy generation advanced, or the grant's
 ///   deadline passed.
-// SEAM-14 (S6.25 (F) ruling 2): revalidated before every page, never widened
+// SEAM-14: S6.25 (F) ruling 2, revalidated before every page, never widened
 #[cfg(feature = "outbox-scan-mint")]
 pub fn revalidate_outbox_scan<'g>(
     live: &dyn LiveAuthority,

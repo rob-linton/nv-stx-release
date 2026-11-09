@@ -681,7 +681,7 @@ impl MetadataAuthority for Mem {
 impl MemTxn<'_> {
     fn read<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         let key = k.encode(&self.scope)?;
-        // SEAM-03 INV-MD-02 (S6.25 (F) D3): the purpose's family gate, before the store is asked
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
         self.gate.get::<R>(&key)?;
         let found = self.mem.rows.lock().unwrap().get(&key).cloned();
         self.reads
