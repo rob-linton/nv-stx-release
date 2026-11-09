@@ -443,7 +443,7 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
 /// `DEP_MODE_EPOCH_STALE` (SEAM-19 §3.15 "activation re-checks the epoch"). An unreadable epoch is the source's own
 /// refusal: production fails closed until the host-journal reader exists (gap 1).
 fn epoch_current(req: &HelperRequest, epoch: &mut dyn EpochSource) -> Result<(), Refusal> {
-    // SEAM-19 INV-DEP-34 helper: a stale expected_development_epoch is refused before anything is written
+    // SEAM-19 INV-DEP-13: a stale-mode request is refused before anything is written
     let persisted = epoch.persisted()?;
     if persisted != req.expected_development_epoch {
         return Err(Refusal::coded(

@@ -33,7 +33,7 @@ impl PinnedManifest {
                 "the manifest is larger than the container allows".into(),
             ));
         }
-        // SEAM-19 INV-DEP-10: the artifact digest is sha256 of the manifest bytes, so a mismatch is not the artifact
+        // SEAM-19 INV-DEP-13: the artifact digest is sha256 of the manifest bytes, so a mismatch is not the artifact
         if artifact_digest(manifest) != *pinned {
             return Err(Rejection::new(
                 DepCode::ArtifactDigestMismatch,

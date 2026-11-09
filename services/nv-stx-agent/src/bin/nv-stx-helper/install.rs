@@ -232,7 +232,7 @@ fn staged_ok(st: &Stat, o: &Owners, what: &str) -> Result<(), Refusal> {
 
 /// Opens the staged file `rel` beneath `dir` for one read (module doc, step 5).
 fn open_staged(dir: &OwnedFd, rel: &str, o: &Owners, what: &str) -> Result<File, Refusal> {
-    // SEAM-19 INV-DEP-34: no symlink in any component, and a FIFO or device is refused before it is opened
+    // SEAM-19 INV-DEP-13: no symlink in any component, and a FIFO or device is refused before it is opened
     let st = stat_beneath(dir, rel).map_err(|e| staged_err(what, e))?;
     staged_ok(&st, o, what)?;
     let fd = fsview::open_file(dir, rel).map_err(|e| staged_err(what, e))?;
@@ -264,7 +264,7 @@ fn pinned(
     f.take(MAX_MANIFEST_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| Refusal::transient(format!("{what}: {}", e.kind())))?;
-    // SEAM-19 INV-DEP-10: the manifest is the verified one only when its bytes hash to the artifact digest
+    // SEAM-19 INV-DEP-13: the manifest is the verified one only when its bytes hash to the artifact digest
     let m = PinnedManifest::open(&bytes, artifact)
         .map_err(|r| Refusal::coded(r.code.as_str(), format!("{what}: {}", r.detail)))?;
     // SEAM-19 INV-DEP-20: core goes only through the core updater; InstallRelease takes provider and plugin (Q7)
@@ -559,7 +559,7 @@ fn copy_tree(
         let mut dst = File::from(dfd);
         let (n, digest) = copy_hashed(&mut src, Some(&mut dst), f.size)
             .map_err(|e| Refusal::transient(format!("{}: {}", f.path, e.kind())))?;
-        // SEAM-19 INV-DEP-10: the copied bytes are the verified bytes, or nothing is installed
+        // SEAM-19 INV-DEP-13: the copied bytes are the verified bytes, or nothing is installed
         if n != f.size || hex(&digest) != f.sha256 {
             return Err(Refusal::coded(
                 DIGEST_MISMATCH,
@@ -710,7 +710,7 @@ fn installation_dir(state: &OwnedFd, instance: &str, o: &Owners) -> Result<Owned
         Err(Errno::EXIST) => {}
         Err(e) => return Err(errno(instance, e)),
     }
-    // SEAM-19 INV-DEP-34: a planted symlink in place of the instance directory is refused, never followed
+    // SEAM-19 INV-DEP-36: a planted symlink in place of the instance directory is refused, never followed
     dir_at(&installs, instance, o.root_uid)
 }
 

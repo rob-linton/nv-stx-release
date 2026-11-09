@@ -146,7 +146,7 @@ impl FromStr for HostedInstance {
     type Err = RequestInvalid;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // SEAM-19 INV-DEP-34: the instance is an entry of the compiled list, never the request's text
+        // SEAM-19 INV-DEP-36: the instance is an entry of the compiled list, never the request's text
         crate::bootstrap::HOSTABLE_PROVIDERS
             .iter()
             .copied()
