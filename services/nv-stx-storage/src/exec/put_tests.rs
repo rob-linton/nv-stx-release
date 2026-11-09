@@ -5382,6 +5382,121 @@ mod bed_rerun {
                 );
             }
 
+            /// E3b-2 HIGH fix, the Complete race pinned (SEAM-05 owner: "pin with a test at least the Complete race"):
+            /// the exec Complete arm's key writer step (`serve::complete_commit_time`, the fence and commit time
+            /// `SessionExec::complete` takes just before `complete_upload`; the arm itself is concrete over the TiKV
+            /// authority, so the step is driven over the in-memory reads). A one-sync PUT A of the key is answered and
+            /// its publication held.
+            /// - DENY (timeout half): a Complete of the same key with a 150 ms deadline is refused with
+            ///   `MD_AUTHORITY_UNAVAILABLE`, retry backoff, effect none, before any commit: the store holds no version and
+            ///   no marker, A's place is intact (the bucket's one pending publication), and the key's mark is cleared
+            ///   (a place of the key can be taken again).
+            /// - Wait half: a Complete with a 30 s deadline started while A is held does not take its commit time until
+            ///   A's publication has landed; then it is granted with T_C > T_A, and A's marker is Committed with its one
+            ///   E11 row and a resolving carried ref.
+            ///
+            /// Falsification: without the fence call in `complete_commit_time` the Complete takes its time at once.
+            #[test]
+            fn e3b2_a_complete_of_the_key_is_fenced_behind_an_answered_put() {
+                use crate::exec::serve::complete_commit_time;
+                use nv_stx_errors::{Deadline, Effect, RetryClass};
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (c, a) = answered_and_held(&ack, &gate, &rt);
+                let audit = c.audit.clone().unwrap();
+                let (_, a_event, a_commit) = carried_parts(&audit.persisted);
+                let stand_ins = bed_view::fixture();
+                let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                let crt = timed_runtime();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let in_ = |d: Duration| Deadline::after(std::time::Instant::now(), d);
+                // DENY: the timeout half
+                let t0 = std::time::Instant::now();
+                let e = complete_commit_time(
+                    Some(&ack),
+                    &reads,
+                    crt.handle(),
+                    a.ctx.scope(),
+                    tid(BUCKET),
+                    &key,
+                    in_(Duration::from_millis(150)),
+                )
+                .expect_err("the Complete took its commit time while A was unpublished");
+                let waited = t0.elapsed();
+                assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+                assert_eq!(e.retry(), RetryClass::Backoff, "retryable");
+                assert_eq!(e.effect(), Effect::None, "nothing written");
+                assert!(
+                    waited >= Duration::from_millis(140) && waited < READ_BARRIER,
+                    "bounded by its deadline ({waited:?})"
+                );
+                assert!(md.outcomes.lock().unwrap().is_empty(), "no publication");
+                assert!(md.mem.markers.lock().unwrap().is_empty(), "no marker");
+                assert!(
+                    md.mem
+                        .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                        .is_empty(),
+                    "no version"
+                );
+                assert_eq!(ack.pending(tid(BUCKET)), 1, "A's place is intact");
+                let t = ack
+                    .admit(tid(BUCKET), KEY)
+                    .expect("the Complete's mark is cleared");
+                ack.finish(&t);
+                assert_eq!(ack.pending(tid(BUCKET)), 1);
+                // the wait half: a Complete with time to spare waits for A, then is granted after it
+                let granted = AtomicBool::new(false);
+                let (fence, t_c, granted_at) = std::thread::scope(|sc| {
+                    let complete = sc.spawn(|| {
+                        let out = complete_commit_time(
+                            Some(&ack),
+                            &reads,
+                            crt.handle(),
+                            a.ctx.scope(),
+                            tid(BUCKET),
+                            &key,
+                            in_(Duration::from_secs(30)),
+                        );
+                        let at = std::time::Instant::now();
+                        granted.store(true, AtomicOrdering::SeqCst);
+                        let (fence, t_c) = out.expect("granted once A settled");
+                        (fence, t_c, at)
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert!(
+                        !granted.load(AtomicOrdering::SeqCst),
+                        "the Complete took its commit time while A was unpublished"
+                    );
+                    gate.release();
+                    complete.join().unwrap()
+                });
+                assert!(
+                    fence.is_some(),
+                    "the Complete holds its fence to its commit"
+                );
+                assert!(t_c > a.committed_at_ns, "T_C > T_A");
+                let landed = gate.landed.lock().unwrap().expect("A's publication landed");
+                assert!(
+                    landed <= granted_at,
+                    "granted only after A's publication landed"
+                );
+                drop(fence);
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a_commit).unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(e11_rows_of(&md, &a_event), 1);
+                assert!(matches!(
+                    resolve_carried(&md, rt.handle(), &a.ctx, &a.put, &audit.persisted),
+                    Resolved::Committed(at) if at.len() == 1
+                ));
+                assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
             /// E3b-2 owner condition 2, pinning (SEAM-18 INV-TEL-02): a DELETE takes no commit time today, so it is out
             /// of the race the key fence closes. With a one-sync PUT A answered and unpublished, a DELETE of the key's
             /// current version (object-io's `delete_current`, the exec DELETE arm's commit) commits first; A's

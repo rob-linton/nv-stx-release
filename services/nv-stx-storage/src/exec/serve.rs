@@ -3081,36 +3081,19 @@ impl SessionExec {
                 checksum: &p.checksum,
             })
             .collect();
-        // E3: the process's monotonic commit clock, as a PUT's (a Complete's head is what a later answered PUT of the
-        // key is ordered against); S6.22 slice A: with option (A) configured, a TSO taken now (no TSO, no Complete)
-        #[cfg(feature = "bed-config-source")]
-        let ordered = self.host.bench.as_ref().is_some_and(|b| b.object_meta());
-        #[cfg(not(feature = "bed-config-source"))]
-        let ordered = false;
-        // E3b-2 HIGH fix: a Complete is a key writer. Its dispatch's read barrier ran long before this point (the part
-        // list was read since), so an answered PUT of the key may have arrived meanwhile: the key is fenced here, just
-        // before the commit time, and the fence is held until this function returns (the commit ended). SEAM-05
-        // INV-IO-45: no answered PUT of the key is superseded by this Complete before its publication
-        let fence = match super::bench_ack::fence_key_writer(
+        // E3b-2 HIGH fix: the key writer's fence and commit time ([`complete_commit_time`]); the fence is held until
+        // this function returns (the commit ended)
+        let (_fence, committed_at_ns) = match complete_commit_time(
             self.host.bench.as_ref(),
-            bucket,
-            key.as_bytes(),
-            a.ctx.deadline(),
-        ) {
-            Ok(fence) => fence,
-            Err(e) => return code(RpcStatus::AuthorityUnavailable, e.code()),
-        };
-        let Some(committed_at_ns) = super::route_put::commit_time_under(
             &self.host.reads,
             &self.host.rt,
             a.ctx.scope(),
-            ordered,
-            fence.as_ref(),
-        ) else {
-            return code(
-                RpcStatus::AuthorityUnavailable,
-                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-            );
+            bucket,
+            &key,
+            a.ctx.deadline(),
+        ) {
+            Ok(timed) => timed,
+            Err(e) => return failure(RpcStatus::AuthorityUnavailable, &e),
         };
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
         // (S4.2 (d): an enabled content-type index consumes the same event)
@@ -3182,6 +3165,37 @@ impl SessionExec {
             None => code(RpcStatus::Internal, err::ERR_INTERNAL),
         }
     }
+}
+
+/// E3b-2 HIGH fix: the commit time of a CompleteMultipartUpload of `(bucket, key)`, the key writer step of
+/// `SessionExec::complete`. A Complete's dispatch read barrier runs long before this point (the part list is read
+/// since), so an answered one-sync PUT of the key may have arrived meanwhile: the key is fenced here, just before the
+/// commit time ([`super::bench_ack::fence_key_writer`], bounded by `deadline`, the request's), and the time is issued
+/// through the fence ([`super::route_put::commit_time_under`]: E3, the process's monotonic commit clock, as a PUT's;
+/// S6.22 slice A, with option (A) configured a TSO taken now). The caller holds the returned fence until its commit
+/// ended. SEAM-05 INV-IO-45: no answered PUT of the key is superseded by this Complete before its publication.
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` (retryable, effect none: nothing written) when the key's answered PUTs did not settle
+/// within the bound (the mark is cleared then) or, with option (A) configured, no TSO was read.
+pub(crate) fn complete_commit_time<S, G>(
+    bench: Option<&Arc<super::bench_ack::BenchAck>>,
+    reads: &ExecReads<S, G>,
+    rt: &Handle,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(Option<super::bench_ack::KeyWriterFence>, i64), NvStxError>
+where
+    S: nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+    G: nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns,
+{
+    let ordered = bench.is_some_and(|b| b.object_meta());
+    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    let at = super::route_put::commit_time_under(reads, rt, scope, ordered, fence.as_ref())
+        .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())?;
+    Ok((fence, at))
 }
 
 /// How long [`serving`] serves the session between checks of its operation.
