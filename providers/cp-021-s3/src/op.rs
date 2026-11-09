@@ -70,6 +70,12 @@ pub enum Op {
     WriterLockHeartbeat,
     /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-release` with a signed `x-nv-stx-lock-token`.
     WriterLockRelease,
+    /// (S4.6 writer locks slice 3, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-reconcile` with the old lock token in a
+    /// signed `x-nv-stx-lock-token` (`S3OperationId::WriterLockReconcile`, 61).
+    WriterLockReconcile,
+    /// (S4.6 writer locks slice 3, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-break` with a signed
+    /// `x-nv-stx-lock-expected-counter` and `x-nv-stx-lock-reason` (`S3OperationId::WriterLockBreak`, 62).
+    WriterLockBreak,
 }
 
 /// The query parameters ListMultipartUploads accepts besides `uploads` (`mpl_list::uploads_args` refuses the ones the
@@ -270,7 +276,7 @@ pub fn classify<'a>(
             b"POST" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::CompleteMultipartUpload
             }
-            // S4.6 writer locks: exactly one of the three flags, no value; with a copy source it is no operation
+            // S4.6 writer locks: exactly one of the five flags, no value; with a copy source it is no operation
             b"POST" if only_flag(&ps, b"x-nv-stx-lock-acquire") && !copy_source => {
                 Op::WriterLockAcquire
             }
@@ -279,6 +285,12 @@ pub fn classify<'a>(
             }
             b"POST" if only_flag(&ps, b"x-nv-stx-lock-release") && !copy_source => {
                 Op::WriterLockRelease
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-reconcile") && !copy_source => {
+                Op::WriterLockReconcile
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-break") && !copy_source => {
+                Op::WriterLockBreak
             }
             _ => return Classified::NotImplemented,
         },
@@ -495,7 +507,7 @@ mod tests {
         );
     }
 
-    /// S4.6 writer locks: an object POST with exactly one of the three lock flags (no value) is that operation, on
+    /// S4.6 writer locks: an object POST with exactly one of the five lock flags (no value) is that operation, on
     /// the object's bucket and key; a bucket or service path, another method, a value, an extra parameter, two flags
     /// or a copy source is not.
     #[test]
@@ -505,6 +517,8 @@ mod tests {
             ("x-nv-stx-lock-acquire=", Op::WriterLockAcquire),
             ("x-nv-stx-lock-heartbeat", Op::WriterLockHeartbeat),
             ("x-nv-stx-lock-release", Op::WriterLockRelease),
+            ("x-nv-stx-lock-reconcile", Op::WriterLockReconcile),
+            ("x-nv-stx-lock-break", Op::WriterLockBreak),
         ] {
             assert_eq!(
                 classify(b"POST", b"/b/k/x", Some(q.as_bytes()), false),
@@ -533,6 +547,18 @@ mod tests {
             ("POST", "/b/k", "x-nv-stx-lock", false), // another name
             ("POST", "/b/k", "X-NV-STX-LOCK-ACQUIRE", false), // names are case-sensitive
             ("POST", "/b/k", "x-nv-stx-lock-acquire", true), // a copy source
+            // slice 3: reconcile and break follow the same rules
+            ("PUT", "/b/k", "x-nv-stx-lock-reconcile", false),
+            ("GET", "/b/k", "x-nv-stx-lock-break", false),
+            ("POST", "/b", "x-nv-stx-lock-break", false),
+            ("POST", "/b/k", "x-nv-stx-lock-break=1", false),
+            (
+                "POST",
+                "/b/k",
+                "x-nv-stx-lock-break&x-nv-stx-lock-reconcile",
+                false,
+            ),
+            ("POST", "/b/k", "x-nv-stx-lock-reconcile", true),
         ] {
             assert_eq!(
                 classify(m.as_bytes(), p.as_bytes(), Some(q.as_bytes()), copy),
@@ -544,6 +570,8 @@ mod tests {
             (Op::WriterLockAcquire, 58),
             (Op::WriterLockHeartbeat, 59),
             (Op::WriterLockRelease, 60),
+            (Op::WriterLockReconcile, 61),
+            (Op::WriterLockBreak, 62),
         ] {
             assert_eq!(crate::adapter::operation_id(op).code(), code);
         }

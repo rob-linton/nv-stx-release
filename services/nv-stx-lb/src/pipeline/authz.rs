@@ -90,10 +90,14 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
         S3OperationId::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
         // S4.6 writer locks (SEAM-14 names, s46-locks-nvstx7-ok): on the object target, which the bucket owner holds
-        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`); nvstx:WriterLockBreak is never served here
+        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`), reconcile included (slice 3)
         S3OperationId::WriterLockAcquire => Some("nvstx:WriterLockAcquire"),
         S3OperationId::WriterLockHeartbeat => Some("nvstx:WriterLockHeartbeat"),
         S3OperationId::WriterLockRelease => Some("nvstx:WriterLockRelease"),
+        S3OperationId::WriterLockReconcile => Some("nvstx:WriterLockReconcile"),
+        // slice 3, the SEAM-14 owner's ruling: the administrative override; the owner-only evaluator denies it for
+        // everyone (CT-AUZ-64), so it is served only where a selected evaluator grants it
+        S3OperationId::WriterLockBreak => Some("nvstx:WriterLockBreak"),
         _ => None,
     }
 }

@@ -1,5 +1,13 @@
-//! S4.6 writer locks: the acquire, heartbeat and release transactions (SEAM-06 §3.7, §3.13; nv-stx5's SEAM-03 OK of 9
-//! November 2026, `/var/tmp/nvstx-nv-stx8/s46-locks-nvstx5-ok.md`).
+//! S4.6 writer locks: the acquire, heartbeat, release, reconcile and break transactions (SEAM-06 §3.7, §3.11, §3.13;
+//! nv-stx5's SEAM-03 OK of 9 November 2026, `/var/tmp/nvstx-nv-stx8/s46-locks-nvstx5-ok.md`, and its slice 3 interim OK
+//! of use-site orphaning).
+//!
+//! Slice 3, orphaning at the use site (§3.11 steps 2-4, INV-LK-36): a reconcile or break of an active lock first
+//! applies `nv_stx_locks::writer::orphan` in the same transaction, with the observation the caller (one storage
+//! process) passed in. It orphans only when that observation names the `heartbeat_seq` and `record_revision` read here
+//! and is at least `orphan_after_ms` old on the caller's monotonic clock; otherwise the answer is `LK_LOCK_HELD` with
+//! nothing written, and the caller refreshes its observation ([`observe`]). The orphaning and the transition are one
+//! write at the revision read, so a heartbeat that commits in between conflicts it.
 //!
 //! Each operation is one CP-019 transaction. It reads the bucket record fenced at the context's namespace epoch
 //! (`LK_NAMESPACE_EPOCH_STALE` first) with the WriterLock `0x12` key locked in the same step
@@ -13,14 +21,15 @@
 //! session is the caller's.
 //!
 //! Pilot scope: no lock-policy record exists yet, so the built-in §3.10 defaults apply (generation 1, a 10 s heartbeat
-//! interval, 60 s to orphan); the orphan sweeper, reconcile, `lock.changed` and the PUT/DELETE token check are slice 3.
+//! interval, 60 s to orphan); the orphan sweeper job, `lock.changed` and the PUT/DELETE token check are owed.
 
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_locks::time::UnixMillis;
 use nv_stx_locks::token::LockTokenPayload;
 use nv_stx_locks::writer::{
-    AcquireRequest, ClientSessionLabel, IdempotencyEntry, LockAction, LockKind, Transition,
-    WriterLockRecord, WriterLockState, acquire, heartbeat, release,
+    AcquireRequest, ClientSessionLabel, IdempotencyEntry, LockAction, LockKind, ReconcileRequest,
+    Transition, WriterLockRecord, WriterLockState, acquire, break_lock, heartbeat, orphan,
+    reconcile, release,
 };
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, NamespaceFenceKey,
@@ -96,6 +105,40 @@ pub enum LockOp<'a> {
         /// The opened token payload.
         presented: &'a LockTokenPayload,
     },
+    /// (slice 3) The owner's `reconcile(reactivate)` of an orphaned lock under its presented, opened old token: active,
+    /// counter + 1, the new session. An active lock is first orphaned in the same transaction when `observed` says so.
+    Reconcile {
+        /// The opened old token's payload.
+        presented: &'a LockTokenPayload,
+        /// A fresh CSPRNG session drawn by the caller.
+        session: LockSessionId,
+        /// SHA-256 of the request's idempotency identity.
+        idempotency_key_digest: [u8; 32],
+        /// The ring key the caller will seal the new token under.
+        token_key_generation: LockTokenKeyGeneration,
+        /// The caller's observation of this lock, if it has one.
+        observed: Option<Observed>,
+    },
+    /// (slice 3) The administrative break of an orphaned lock naming its counter: released, counter + 1. An active lock
+    /// is first orphaned in the same transaction when `observed` says so.
+    Break {
+        /// The request's expected fencing counter (already equal to the capability's at admission).
+        expected_counter: u64,
+        /// The caller's observation of this lock, if it has one.
+        observed: Option<Observed>,
+    },
+}
+
+/// What the caller (one nv-stx-storage process) last saw of an active lock, and how long ago on its own monotonic
+/// clock (SEAM-06 §3.11 step 2): the input of the use-site orphaning ([`nv_stx_locks::writer::orphan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observed {
+    /// The `heartbeat_seq` seen.
+    pub heartbeat_seq: u64,
+    /// The `record_revision` seen.
+    pub record_revision: u64,
+    /// Local elapsed milliseconds since it was seen.
+    pub elapsed_ms: u64,
 }
 
 /// The lock record the operation left, and its commit timestamp (`None` for an idempotent replay, which writes
@@ -253,6 +296,52 @@ async fn attempt<T: GuardedTxn + Send>(
             };
             step(rec, presented, req.caller, epoch, req.now).map_err(|r| refuse(r.code()))?
         }
+        LockOp::Reconcile {
+            presented,
+            session,
+            idempotency_key_digest,
+            token_key_generation,
+            observed,
+        } => {
+            // a reconcile of a key with no lock is a stale token (§3.9 row 4)
+            let Some(rec) = existing.as_ref() else {
+                return Err(refuse(nv_stx_errors::lk::LK_FENCED));
+            };
+            let rr = ReconcileRequest {
+                caller: req.caller,
+                presented,
+                session: *session,
+                idempotency_key_digest: *idempotency_key_digest,
+                namespace_epoch: epoch,
+                lock_policy_generation: LockPolicyGeneration::new(1)
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                token_key_generation: *token_key_generation,
+                now: req.now,
+            };
+            // an active lock reconciled again with the same key is the earlier reconcile's replay; any other answer on
+            // an active lock tries the use-site orphaning first
+            if rec.state == WriterLockState::Active
+                && let Ok(t) = reconcile(rec, &rr)
+            {
+                return Ok((t.record, false));
+            }
+            let base = orphaned_now(rec, *observed, req.now)?;
+            one_write(rec, reconcile(&base, &rr).map_err(|r| refuse(r.code()))?)?
+        }
+        LockOp::Break {
+            expected_counter,
+            observed,
+        } => {
+            // a break of a key with no lock names a counter that is not current
+            let Some(rec) = existing.as_ref() else {
+                return Err(refuse(nv_stx_errors::lk::LK_FENCED));
+            };
+            let base = orphaned_now(rec, *observed, req.now)?;
+            one_write(
+                rec,
+                break_lock(&base, *expected_counter, req.now).map_err(|r| refuse(r.code()))?,
+            )?
+        }
     };
     if !t.changed {
         return Ok((t.record, false));
@@ -284,6 +373,76 @@ async fn attempt<T: GuardedTxn + Send>(
         )?;
     }
     Ok((t.record, true))
+}
+
+/// SEAM-06 §3.11 steps 2-4 at the use site (slice 3; nv-stx5's interim OK of 9 November 2026): an active lock is
+/// orphaned in this transaction only when the caller's observation names the `heartbeat_seq` and `record_revision`
+/// read here (the CAS: a heartbeat or any other write since makes it fail) and is at least `orphan_after_ms` old on the
+/// caller's own monotonic clock; otherwise `LK_LOCK_HELD`, with nothing written. A lock that is not active is returned
+/// as read, and its own transition decides.
+fn orphaned_now(
+    rec: &WriterLockRecord,
+    observed: Option<Observed>,
+    now: UnixMillis,
+) -> Result<WriterLockRecord, NvStxError> {
+    if rec.state != WriterLockState::Active {
+        return Ok(rec.clone());
+    }
+    // SEAM-06 INV-LK-36: no observation (a first sight, or a restart) only starts the caller's clock; never early
+    let Some(o) = observed else {
+        return Err(refuse(lk::LK_LOCK_HELD));
+    };
+    let t = orphan(rec, o.heartbeat_seq, o.record_revision, o.elapsed_ms, now)
+        .map_err(|r| refuse(r.code()))?;
+    if !t.changed {
+        return Err(refuse(lk::LK_LOCK_HELD));
+    }
+    Ok(t.record)
+}
+
+/// The orphaning and the reconcile or break it serves are one write at the revision read (`put_if_revision`), so the
+/// stored revision becomes the read one + 1, as the store assigns it, never + 2. The `0x18` row then moves from the
+/// read state to the final one: no orphaned row is left behind.
+fn one_write(read: &WriterLockRecord, mut t: Transition) -> Result<Transition, NvStxError> {
+    if t.changed {
+        t.record.record_revision = read
+            .record_revision
+            .checked_add(1)
+            .ok_or_else(|| refuse(lk::LK_UNSUPPORTED_RECORD))?;
+    }
+    Ok(t)
+}
+
+/// What one storage process records of a lock after an operation, or after a refusal that left it active (SEAM-06
+/// §3.11 step 2): the record's current state, `heartbeat_seq` and `record_revision`, read from a fresh snapshot. A
+/// read only: nothing is written, nothing is locked. `None` when the key has no lock record.
+///
+/// # Errors
+/// As [`writer_lock`]'s reads: `ERR_CONCEALED_NOT_FOUND` for a bucket that is not the context's; a stored record that
+/// does not decode keeps its MD class; any other store error unchanged.
+pub async fn observe<Md: MetadataAuthority>(
+    md: &Md,
+    req: &LockRequest<'_>,
+) -> Result<Option<WriterLockRecord>, NvStxError> {
+    match req.ctx.bucket() {
+        Some(b) if b.bucket == req.bucket => {}
+        _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(req.ctx.deadline()))
+        .await?;
+    let read = txn
+        .get::<WriterLock>(&WriterLockKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+        })
+        .await;
+    let _ = txn.rollback().await;
+    read?
+        .as_ref()
+        .map(|v| to_record(&v.record, v.revision))
+        .transpose()
 }
 
 /// The key's current object version, read in this transaction: `None` when there is no head, no current version or a
@@ -377,6 +536,10 @@ fn to_record(b: &WriterLock, revision: u64) -> Result<WriterLockRecord, NvStxErr
                         key_digest,
                         op: LockAction::Acquire,
                     }),
+                    4 => Ok(IdempotencyEntry {
+                        key_digest,
+                        op: LockAction::Reconcile,
+                    }),
                     _ => Err(malformed("idempotency.op")),
                 }
             })
@@ -423,6 +586,8 @@ fn to_body(r: &WriterLockRecord) -> WriterLock {
                 key_digest: e.key_digest.to_vec(),
                 op: match e.op {
                     LockAction::Acquire => 1,
+                    // slice 3: the SEAM-03 0x0602 action code 4
+                    LockAction::Reconcile => 4,
                 },
             })
             .collect(),

@@ -129,9 +129,10 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectTagging and DeleteObjectTagging likewise (S4.6 tagging slice 2): their oracles are CP-021's
 /// `put_object_tagging_args` and `delete_object_tagging_args`; the current version is resolved, then the write is
 /// dispatched as a `Metadata` target under a kind 14 `ObjectMetadata` token (`tag_write`), never normalized.
-/// The three writer-lock operations likewise (S4.6 writer locks): their oracle is CP-021's `writer_lock_args`; each is
-/// dispatched as a `WriterLock` target under a kind 15 `WriterLock` token (`writer_lock`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 33] = [
+/// The five writer-lock operations likewise (S4.6 writer locks; reconcile and break since slice 3): their oracle is
+/// CP-021's `writer_lock_args`; each is dispatched as a `WriterLock` target under a kind 15 `WriterLock` token
+/// (`writer_lock`), never normalized.
+pub(crate) const SERVED: [S3OperationId; 35] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -165,6 +166,8 @@ pub(crate) const SERVED: [S3OperationId; 33] = [
     S3OperationId::WriterLockAcquire,
     S3OperationId::WriterLockHeartbeat,
     S3OperationId::WriterLockRelease,
+    S3OperationId::WriterLockReconcile,
+    S3OperationId::WriterLockBreak,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -693,13 +696,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         if let Err(e) = tagging_args {
             return fail(e, Stage::Parse);
         }
-        // S4.6 writer locks: target, no body, refused headers and the token rule, before any lookup
-        if matches!(
-            p.op(),
-            S3OperationId::WriterLockAcquire
-                | S3OperationId::WriterLockHeartbeat
-                | S3OperationId::WriterLockRelease
-        ) && let Err(e) = nv_stx_cp_021_s3::adapter::writer_lock_args(&p)
+        // S4.6 writer locks: target, no body, refused headers, the token rule and a break's headers, before any lookup
+        if writer_lock::is_lock_op(p.op())
+            && let Err(e) = nv_stx_cp_021_s3::adapter::writer_lock_args(&p)
         {
             return fail(e, Stage::Parse);
         }
@@ -1358,12 +1357,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Box::pin(self.tag_write(&exec, r, body))
                         .await
                         .map(relay::Relayed::Response)
-                } else if matches!(
-                    p.op(),
-                    S3OperationId::WriterLockAcquire
-                        | S3OperationId::WriterLockHeartbeat
-                        | S3OperationId::WriterLockRelease
-                ) {
+                } else if writer_lock::is_lock_op(p.op()) {
                     // S4.6 writer locks: one unary WriterLock dispatch, never relayed
                     let Some(pool) = self.exec.as_ref() else {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
@@ -1406,7 +1400,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // S4.6 writer locks: likewise never decided from the cache (`authz::policy_cacheable`)
                     S3OperationId::WriterLockAcquire
                     | S3OperationId::WriterLockHeartbeat
-                    | S3OperationId::WriterLockRelease => false,
+                    | S3OperationId::WriterLockRelease
+                    | S3OperationId::WriterLockReconcile
+                    | S3OperationId::WriterLockBreak => false,
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
                 let answered = match answered {

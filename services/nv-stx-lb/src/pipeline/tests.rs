@@ -5820,7 +5820,26 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     const POLICY: Headers = &[("content-length", "64")];
     // S4.6 writer locks: CP-021 checks only the token's presence and ASCII (its shape is the kernel's and storage's)
     const LOCK: Headers = &[("x-nv-stx-lock-token", "t")];
-    let cases: [Case; 33] = [
+    // slice 3: a break's two signed headers (CP-021 checks their forms)
+    const BREAK: Headers = &[
+        ("x-nv-stx-lock-expected-counter", "3"),
+        ("x-nv-stx-lock-reason", "owner host lost"),
+    ];
+    let cases: [Case; 35] = [
+        (
+            O::WriterLockReconcile,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-reconcile",
+            LOCK,
+        ),
+        (
+            O::WriterLockBreak,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-break",
+            BREAK,
+        ),
         (
             O::WriterLockAcquire,
             "POST",
@@ -5961,7 +5980,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
             } else if matches!(
                 p.op(),
-                O::WriterLockAcquire | O::WriterLockHeartbeat | O::WriterLockRelease
+                O::WriterLockAcquire
+                    | O::WriterLockHeartbeat
+                    | O::WriterLockRelease
+                    | O::WriterLockReconcile
+                    | O::WriterLockBreak
             ) {
                 // S4.6 writer locks: a WriterLock target, never normalized: CP-021's writer-lock checks
                 nv_stx_cp_021_s3::adapter::writer_lock_args(p).map(|_| ())
@@ -6003,6 +6026,16 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     assert!(
         SERVED.iter().all(|op| normalized.contains(op)) && SERVED.len() == normalized.len(),
         "SERVED {SERVED:?} against normalized {normalized:?}"
+    );
+    // S4.6 slice 3: the SEAM-14 owner's action names; the break is the administrative override the owner-only
+    // evaluator denies (CT-AUZ-64)
+    assert_eq!(
+        authz::action_of(S3OperationId::WriterLockReconcile),
+        Some("nvstx:WriterLockReconcile")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::WriterLockBreak),
+        Some("nvstx:WriterLockBreak")
     );
     assert_eq!(
         authz::action_of(S3OperationId::GetObject),

@@ -369,6 +369,8 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::WriterLockAcquire => S3OperationId::WriterLockAcquire,
         Op::WriterLockHeartbeat => S3OperationId::WriterLockHeartbeat,
         Op::WriterLockRelease => S3OperationId::WriterLockRelease,
+        Op::WriterLockReconcile => S3OperationId::WriterLockReconcile,
+        Op::WriterLockBreak => S3OperationId::WriterLockBreak,
     }
 }
 
@@ -725,45 +727,150 @@ pub fn delete_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error
     get_object_tagging_args(req)
 }
 
-/// The head checks of the three S4.6 writer-lock operations (58-60): GetObjectTagging's (a valid bucket and key, no
-/// body, no header this version cannot honour), then the `x-nv-stx-lock-token` rule. Acquire carries none; heartbeat
-/// and release carry exactly one, returned as its text. SigV4 already refused an unsigned `x-nv-stx-*` header
-/// (INV-S3-25), so a token that reaches here was signed (SEAM-06 §3.8 step 1, INV-LK-10). Only the token's shape is
-/// left to the kernel and storage (steps 2-7).
-///
-/// # Errors
-/// As [`get_object_tagging_args`]; `LK_TOKEN_INVALID` (400 `InvalidArgument`) for a token on acquire, a missing or
-/// repeated token on heartbeat or release, or one that is not ASCII.
-pub fn writer_lock_args(req: &ParsedRequest<'_>) -> Result<Option<String>, S3Error> {
-    get_object_tagging_args(req)?;
-    let mut tokens = req
+/// The break's `reason` is 1..=1,024 bytes (SEAM-06 §3.11, §3.20: "≤ 1 KiB").
+pub const LOCK_BREAK_REASON_MAX: usize = 1024;
+
+/// What a writer-lock operation's head names past its target (S4.6): the presented lock token's text (heartbeat,
+/// release and reconcile), and a break's expected fencing counter and reason. `Debug` never shows the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WriterLockArgs {
+    /// The `x-nv-stx-lock-token` text: `Some` exactly for heartbeat, release and reconcile.
+    pub token: Option<String>,
+    /// `x-nv-stx-lock-expected-counter`: `Some` (>= 1) exactly for break.
+    pub expected_counter: Option<u64>,
+    /// `x-nv-stx-lock-reason`, 1..=1,024 printable ASCII bytes: `Some` exactly for break.
+    pub reason: Option<String>,
+}
+
+impl core::fmt::Debug for WriterLockArgs {
+    // SEAM-06 INV-LK-40: a lock token never reaches Debug output; the reason is operator text, shown by length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriterLockArgs")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("expected_counter", &self.expected_counter)
+            .field("reason_len", &self.reason.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// The one header named `name`: `Ok(None)` absent, `Err(())` repeated.
+fn single_header<'a>(req: &'a ParsedRequest<'_>, name: &[u8]) -> Result<Option<&'a [u8]>, ()> {
+    let mut it = req
         .headers()
         .iter()
-        .filter(|&&(n, _)| n.eq_ignore_ascii_case(b"x-nv-stx-lock-token"))
+        .filter(|&&(n, _)| n.eq_ignore_ascii_case(name))
         .map(|&(_, v)| v);
-    let first = tokens.next();
-    let second = tokens.next();
+    let first = it.next();
+    if it.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
+}
+
+/// `x-nv-stx-lock-expected-counter`: a canonical decimal u64 >= 1 (no sign, no leading zero, no space inside).
+fn expected_counter(v: &[u8]) -> Option<u64> {
+    let v = v.trim_ascii();
+    if v.is_empty() || v.first() == Some(&b'0') || !v.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    core::str::from_utf8(v).ok()?.parse::<u64>().ok()
+}
+
+/// `x-nv-stx-lock-reason`: 1..=1,024 bytes of printable ASCII (0x20..=0x7E) after the surrounding whitespace HTTP
+/// strips.
+fn lock_reason(v: &[u8]) -> Option<String> {
+    let v = v.trim_ascii();
+    if v.is_empty()
+        || v.len() > LOCK_BREAK_REASON_MAX
+        || !v.iter().all(|c| (0x20..=0x7E).contains(c))
+    {
+        return None;
+    }
+    core::str::from_utf8(v).ok().map(str::to_owned)
+}
+
+/// The head checks of the five S4.6 writer-lock operations (58-62): GetObjectTagging's (a valid bucket and key, no
+/// body, no header this version cannot honour), then the `x-nv-stx-lock-token` rule and the break headers.
+///
+/// - The token: acquire and break carry none; heartbeat, release and reconcile carry exactly one, returned as its
+///   text. SigV4 already refused an unsigned `x-nv-stx-*` header (INV-S3-25), so a token that reaches here was signed
+///   (SEAM-06 §3.8 step 1, INV-LK-10). Only the token's shape is left to the kernel and storage (steps 2-7).
+/// - Break (slice 3): exactly one `x-nv-stx-lock-expected-counter`, a canonical decimal u64 >= 1, and exactly one
+///   `x-nv-stx-lock-reason`, 1..=1,024 printable ASCII bytes, both signed (INV-S3-25 again). Every other operation
+///   refuses either header as one it cannot honour (SEAM-07 INV-S3-22: never ignored).
+///
+/// # Errors
+/// As [`get_object_tagging_args`]; `LK_TOKEN_INVALID` (400 `InvalidArgument`) for a token on acquire or break, a
+/// missing or repeated token on heartbeat, release or reconcile, or one that is not ASCII; `DM_NON_CANONICAL_TEXT`
+/// (400 `InvalidArgument`) for a break whose expected counter or reason is missing, repeated or outside its form;
+/// `S3_HEADER_UNSUPPORTED` (501) for either break header on another operation.
+pub fn writer_lock_args(req: &ParsedRequest<'_>) -> Result<WriterLockArgs, S3Error> {
+    get_object_tagging_args(req)?;
+    let op = req.op();
+    if !matches!(
+        op,
+        S3OperationId::WriterLockAcquire
+            | S3OperationId::WriterLockHeartbeat
+            | S3OperationId::WriterLockRelease
+            | S3OperationId::WriterLockReconcile
+            | S3OperationId::WriterLockBreak
+    ) {
+        return Err(fail(err::ERR_INTERNAL));
+    }
     // SEAM-06 INV-LK-17: every token failure is the one LK_TOKEN_INVALID (§3.8), whatever the cause
     let bad = || fail(lk::LK_TOKEN_INVALID);
-    match (req.op(), first, second) {
-        (S3OperationId::WriterLockAcquire, None, None) => Ok(None),
-        (S3OperationId::WriterLockHeartbeat | S3OperationId::WriterLockRelease, Some(v), None) => {
+    let presented = single_header(req, b"x-nv-stx-lock-token").map_err(|()| bad())?;
+    let token = match (op, presented) {
+        (S3OperationId::WriterLockAcquire | S3OperationId::WriterLockBreak, None) => None,
+        (
+            S3OperationId::WriterLockHeartbeat
+            | S3OperationId::WriterLockRelease
+            | S3OperationId::WriterLockReconcile,
+            Some(v),
+        ) => {
             let text = core::str::from_utf8(v.trim_ascii()).map_err(|_| bad())?;
             if text.is_empty() || !text.is_ascii() {
                 return Err(bad());
             }
-            Ok(Some(text.to_owned()))
+            Some(text.to_owned())
         }
-        (
-            S3OperationId::WriterLockAcquire
-            | S3OperationId::WriterLockHeartbeat
-            | S3OperationId::WriterLockRelease,
-            _,
-            _,
-        ) => Err(bad()),
-        _ => Err(fail(err::ERR_INTERNAL)),
+        _ => return Err(bad()),
+    };
+    let counter = single_header(req, b"x-nv-stx-lock-expected-counter");
+    let reason = single_header(req, b"x-nv-stx-lock-reason");
+    if op != S3OperationId::WriterLockBreak {
+        // SEAM-07 INV-S3-22: a break header on another lock operation is refused, never ignored
+        if !matches!(counter, Ok(None)) || !matches!(reason, Ok(None)) {
+            return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+        }
+        return Ok(WriterLockArgs {
+            token,
+            expected_counter: None,
+            reason: None,
+        });
     }
+    // SEAM-06 INV-LK-08: a break names the counter it breaks and a reason. No registered code is specific to a
+    // malformed x-nv-stx-* value, so it is SEAM-02's "not in its canonical text form" (400 InvalidArgument), as a
+    // malformed version-id-marker reuses DM_INVALID_ID
+    let malformed = || fail(dm::DM_NON_CANONICAL_TEXT);
+    let expected = match counter {
+        Ok(Some(v)) => expected_counter(v).ok_or_else(malformed)?,
+        _ => return Err(malformed()),
+    };
+    let reason = match reason {
+        Ok(Some(v)) => lock_reason(v).ok_or_else(malformed)?,
+        _ => return Err(malformed()),
+    };
+    Ok(WriterLockArgs {
+        token,
+        expected_counter: Some(expected),
+        reason: Some(reason),
+    })
 }
+
+#[cfg(test)]
+#[path = "writer_lock_tests.rs"]
+mod writer_lock_tests;
 
 /// A CopyObject's source (SEAM-07 §3.16): a bucket the lb resolves inside the request's own namespace, and a key, both
 /// from `x-amz-copy-source` decoded once.
@@ -1833,7 +1940,8 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 }
             }
             SuccessOutcome::WriterLock { result } => {
-                // SEAM-06 INV-LK-40: the token appears only in acquire's 2xx body, never in a header, error or log
+                // SEAM-06 INV-LK-40: the token appears only in acquire's and reconcile's 2xx body, never in a header,
+                // error or log
                 headers.push(("Cache-Control", "no-store".to_owned()));
                 // The SEAM-06 §3.8 text form is exactly 280 base64url characters; anything else is a 500 with no
                 // body, never a partial document

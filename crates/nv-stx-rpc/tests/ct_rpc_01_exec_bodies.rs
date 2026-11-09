@@ -431,6 +431,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "WriterLockTarget", "bucket", 2),
     ("exec", "WriterLockTarget", "key", 3),
     ("exec", "WriterLockTarget", "lock_token", 4),
+    // S4.6 writer locks slice 3: the break's expected counter and reason
+    ("exec", "WriterLockTarget", "expected_counter", 5),
+    ("exec", "WriterLockTarget", "reason", 6),
     ("exec", "DeleteTarget", "bucket", 1),
     ("exec", "DeleteTarget", "key", 2),
     ("exec", "DeleteTarget", "generation", 3),

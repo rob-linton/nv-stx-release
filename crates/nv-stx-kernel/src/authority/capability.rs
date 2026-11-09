@@ -710,10 +710,14 @@ pub struct WriterLockIssue<'a> {
     pub accepted: &'a AcceptedDecision,
     /// The authority the context was minted from.
     pub authority: &'a AuthenticatedNamespaceAuthority,
-    /// `nv_stx_locks::token::lock_token_fp` over the client's lock token bytes: `Some` for heartbeat and release,
-    /// `None` for acquire (the SEAM-14 owner's condition (b)). The fingerprint confers nothing: storage compares it
-    /// with the token it receives before opening it.
+    /// `nv_stx_locks::token::lock_token_fp` over the client's lock token bytes: `Some` for heartbeat, release and
+    /// reconcile, `None` for acquire and break (the SEAM-14 owner's condition (b)). The fingerprint confers nothing:
+    /// storage compares it with the token it receives before opening it.
     pub token_fp: Option<[u8; 32]>,
+    /// The break's expected fencing counter from the client's signed header: `Some` (>= 1) for break, `None` for every
+    /// other operation (the SEAM-14 owner's ruling of 9 November 2026). Storage compares it with the request and the
+    /// record's counter.
+    pub expected_fencing_counter: Option<u64>,
     /// The holder (K3).
     pub holder: HolderFacts,
     /// This lb kernel's SEAM-11 instance.
@@ -737,6 +741,10 @@ fn check_writer_lock(
         op::WRITER_LOCK_ACQUIRE => ("nvstx:WriterLockAcquire", false),
         op::WRITER_LOCK_HEARTBEAT => ("nvstx:WriterLockHeartbeat", true),
         op::WRITER_LOCK_RELEASE => ("nvstx:WriterLockRelease", true),
+        // S4.6 slice 3 (the SEAM-14 owner's names): reconcile presents the old token; break is the administrative
+        // override that only a selected evaluator grants (the owner-only evaluator denies it for everyone)
+        op::WRITER_LOCK_RECONCILE => ("nvstx:WriterLockReconcile", true),
+        op::WRITER_LOCK_BREAK => ("nvstx:WriterLockBreak", false),
         _ => {
             return Err(refused(
                 "K2",
@@ -744,7 +752,7 @@ fn check_writer_lock(
             ));
         }
     };
-    // SEAM-14 INV-AUZ-21: the three operations share the object target, so the action keeps an acceptance for one
+    // SEAM-14 INV-AUZ-21: the five operations share the object target, so the action keeps an acceptance for one
     // from issuing a token for another
     if req.accepted.action().as_str() != action {
         return Err(refused(
@@ -756,6 +764,14 @@ fn check_writer_lock(
         return Err(refused(
             "K1",
             "the token fingerprint's presence does not match the lock operation",
+        ));
+    }
+    let is_break = ctx.operation() == op::WRITER_LOCK_BREAK;
+    if req.expected_fencing_counter.is_some() != is_break || req.expected_fencing_counter == Some(0)
+    {
+        return Err(refused(
+            "K1",
+            "the expected fencing counter is not present (>= 1) exactly for a break",
         ));
     }
     if ctx.access() != AccessClass::Write {
@@ -784,11 +800,12 @@ fn check_writer_lock(
     Ok((check_ttl(req.ttl_ms)?, bucket.bucket, key))
 }
 
-/// Issues one `WriterLock` token (kind 15, ops exactly `LOCK`) for `WriterLockAcquire`, `WriterLockHeartbeat` or
-/// `WriterLockRelease`. The rules, in order: the acceptance is this request's and for the operation's action; K2 the
-/// operation is one of the three; K1 the fingerprint is present exactly for heartbeat and release; K8 the access
-/// class is `Write`; K1 the context names a bucket and one unresolved current key; K8 it was minted by an lb kernel;
-/// K3 the holder; K4 the lifetime.
+/// Issues one `WriterLock` token (kind 15, ops exactly `LOCK`) for `WriterLockAcquire`, `WriterLockHeartbeat`,
+/// `WriterLockRelease`, `WriterLockReconcile` or `WriterLockBreak`. The rules, in order: the acceptance is this
+/// request's and for the operation's action; K2 the operation is one of the five; K1 the fingerprint is present exactly
+/// for heartbeat, release and reconcile; K1 the expected fencing counter is present (>= 1) exactly for break; K8 the
+/// access class is `Write`; K1 the context names a bucket and one unresolved current key; K8 it was minted by an lb
+/// kernel; K3 the holder; K4 the lifetime.
 ///
 /// # Errors
 /// `AUZ_CAPABILITY_INVALID`, with nothing minted, when a rule refuses or a field is outside `mint_writer_lock`'s
@@ -819,6 +836,7 @@ pub fn issue_writer_lock(
         key: object_key,
         operation: ctx.operation(),
         token_fp: req.token_fp,
+        expected_fencing_counter: req.expected_fencing_counter,
         worker: req.holder.service,
         policy: ctx.policy_generation(),
     };

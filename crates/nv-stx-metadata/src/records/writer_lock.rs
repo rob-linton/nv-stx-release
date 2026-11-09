@@ -34,7 +34,8 @@ pub struct IdempotencyEntry {
     /// SHA-256 of the idempotency key, 32 bytes.
     #[prost(bytes = "vec", tag = "1")]
     pub key_digest: Vec<u8>,
-    /// The action code (SEAM-06 §3.7: 1 acquire, 2 heartbeat, 3 release).
+    /// The action code (SEAM-06 §3.7: 1 acquire, 2 heartbeat, 3 release; 4 reconcile, S4.6 slice 3 pilot, the §3.6
+    /// row owed in the docs PR).
     #[prost(uint32, tag = "2")]
     pub op: u32,
 }
@@ -157,7 +158,7 @@ impl Body for WriterLock {
         if self
             .idempotency
             .iter()
-            .any(|e| e.key_digest.len() != 32 || !(1..=3).contains(&e.op))
+            .any(|e| e.key_digest.len() != 32 || !(1..=4).contains(&e.op))
         {
             return Err(bad("an idempotency entry is malformed"));
         }
@@ -241,6 +242,18 @@ mod tests {
         ] {
             assert!(decode_body::<WriterLock>(&encode_body(&newer).unwrap()).is_ok());
         }
+        // slice 3: a reconcile's idempotency entry (action 4) decodes
+        let reconciled = WriterLock {
+            idempotency: vec![IdempotencyEntry {
+                key_digest: vec![1; 32],
+                op: 4,
+            }],
+            ..active()
+        };
+        assert_eq!(
+            decode_body::<WriterLock>(&encode_body(&reconciled).unwrap()).unwrap(),
+            reconciled
+        );
         // R4: a reserved tag (20, commit_id) is an unknown field, refused
         let mut extra = bytes.clone();
         extra.extend_from_slice(&[0xA2, 0x01, 0x00]); // field 20, length-delimited, empty
@@ -298,6 +311,14 @@ mod tests {
                 idempotency: vec![IdempotencyEntry {
                     key_digest: vec![1; 31],
                     op: 1,
+                }],
+                ..active()
+            },
+            // slice 3: 4 (reconcile) is the last action code; 5 is unknown
+            WriterLock {
+                idempotency: vec![IdempotencyEntry {
+                    key_digest: vec![1; 32],
+                    op: 5,
                 }],
                 ..active()
             },

@@ -70,6 +70,10 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     (58, OTHER),
     (59, OTHER),
     (60, OTHER),
+    // SEAM-25 INV-BIL-24: the S4.6 slice 3 lock operations WriterLockReconcile 61 and WriterLockBreak 62 (pilot) are
+    // lock-record requests too, `requests.other`; the SEAM-25 §3.7 rows are owed in the docs PR
+    (61, OTHER),
+    (62, OTHER),
 ];
 
 /// The class meter of the operation with SEAM-07 code `code`; `None` for a code with no class, which is a CT-BIL-05

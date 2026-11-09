@@ -910,6 +910,146 @@ fn metadata_target_both_halves() {
     );
 }
 
+/// S4.6 writer locks: `TargetIdentity` field 11, ops 1-5 (4 RECONCILE and 5 BREAK since slice 3). PRESERVE: acquire
+/// with nothing, heartbeat, release and reconcile with a 210-byte token, break with an expected counter >= 1 and a
+/// printable reason of 1 or 1,024 bytes, each under its own S3OperationId; the members survive a prost round trip.
+/// DENY: another op's bytes; op 0 and 6; a token on acquire or break, none or 209 bytes on reconcile; a break with
+/// counter 0, an empty, 1,025-byte or non-printable reason; a counter or reason on any other op. `Completed`: ACTIVE
+/// with a token (reconcile) and RELEASED without one (break) pass; another state is refused.
+#[test]
+fn writer_lock_target_both_halves() {
+    fn lock(op: u32, wire: u16, token: Vec<u8>, counter: u64, reason: &str) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::WriterLock(WriterLockTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"logs/a.bin".to_vec(),
+                lock_token: token,
+                expected_counter: counter,
+                reason: reason.to_owned(),
+            })),
+        });
+        e
+    }
+    use crate::exec::{
+        WRITER_LOCK_OPERATION_ACQUIRE as ACQ, WRITER_LOCK_OPERATION_BREAK as BRK,
+        WRITER_LOCK_OPERATION_HEARTBEAT as HB, WRITER_LOCK_OPERATION_RECONCILE as REC,
+        WRITER_LOCK_OPERATION_RELEASE as REL,
+    };
+    let tok = || vec![0xAB; LOCK_TOKEN_LEN];
+    let r1024 = "r".repeat(1024);
+    let r1025 = "r".repeat(1025);
+    // ALLOW
+    for e in [
+        lock(WRITER_LOCK_OP_ACQUIRE, ACQ, Vec::new(), 0, ""),
+        lock(WRITER_LOCK_OP_HEARTBEAT, HB, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_RELEASE, REL, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_RECONCILE, REC, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "host lost"),
+        lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), u64::MAX, &r1024),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::WriterLock));
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            back, e,
+            "the member and its fields survive a prost round trip"
+        );
+        assert_eq!(dispatched(&back), Ok(TargetKind::WriterLock));
+    }
+    // DENY
+    for (e, why) in [
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, HB, tok(), 0, ""),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, REL, Vec::new(), 7, "x"),
+            "Inconsistent",
+        ),
+        (lock(0, BRK, Vec::new(), 7, "x"), "BadCode"),
+        (lock(6, BRK, Vec::new(), 7, "x"), "BadCode"),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, tok(), 7, "x"), "Unexpected"),
+        (
+            lock(WRITER_LOCK_OP_ACQUIRE, ACQ, tok(), 0, ""),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, Vec::new(), 0, ""),
+            "Length",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, vec![1; 209], 0, ""),
+            "Length",
+        ),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 0, "x"), "Zero"),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, ""), "Length"),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, &r1025),
+            "Length",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "tab\there"),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "café"),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, tok(), 7, ""),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_HEARTBEAT, HB, tok(), 0, "x"),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_ACQUIRE, ACQ, Vec::new(), 7, ""),
+            "Unexpected",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why), "{e:?}");
+    }
+    let done = |state: u32, token: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::WriterLock(WriterLockDone {
+                state,
+                fencing_counter: 4,
+                namespace_epoch: 2,
+                heartbeat_seq: 0,
+                lock_token: token,
+                commit_id: vec![0xD1; 16],
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(
+        validate_completed(
+            &done(WRITER_LOCK_STATE_ACTIVE, tok()),
+            TargetKind::WriterLock,
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_completed(
+            &done(WRITER_LOCK_STATE_RELEASED, Vec::new()),
+            TargetKind::WriterLock,
+            &[]
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        validate_completed(&done(2, Vec::new()), TargetKind::WriterLock, &[])
+            .map_err(ExecError::name),
+        Err("BadCode"),
+        "an orphaned state is never a committed lock operation's answer"
+    );
+}
+
 fn with_target(kind: target_identity::Kind) -> Envelope {
     let mut e = put();
     dmut(&mut e).target = Some(TargetIdentity { kind: Some(kind) });

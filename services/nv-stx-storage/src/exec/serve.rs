@@ -453,8 +453,12 @@ pub(crate) struct ExecHost {
     /// checked against ([`ExecHost::with_cluster`]); `None` refuses every writer-lock Dispatch.
     cluster: Option<nv_stx_types::id::ClusterId>,
     /// S4.6 (XO ruling, 9 November 2026): a writer-lock acquire is served ([`ExecHost::with_writer_lock_acquire`]);
-    /// false (the default) refuses every acquire until slice 3. Heartbeat and release are served either way.
+    /// false (the default) refuses every acquire until slice 3. Heartbeat, release, reconcile and break are served
+    /// either way.
     writer_lock_acquire: bool,
+    /// S4.6 slice 3: this process's observations of active writer locks, the input of the use-site orphaning a
+    /// reconcile or break runs (SEAM-06 §3.11 steps 2-4).
+    lock_seen: super::writer_lock::LockObservations,
 }
 
 impl ExecHost {
@@ -547,6 +551,7 @@ impl ExecHost {
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cluster: None,
             writer_lock_acquire: false,
+            lock_seen: super::writer_lock::LockObservations::default(),
         }
     }
 
@@ -1554,7 +1559,8 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
 
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
 /// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
-/// is read or verified; heartbeat and release always pass, so a lock taken while it was on can be released.
+/// is read or verified; heartbeat, release, reconcile and break always pass (slice 3: they only reduce a held lock or
+/// recover its owner), so a lock taken while it was on can always be released, recovered or broken.
 ///
 /// S6.25 (plan item 3): an enabled acquire is also refused `MD_AUTHORITY_UNAVAILABLE` (retryable) until the start's
 /// crash replay has finished (`replayed`, as DeleteBucket's gate): the replay republishes acked one-sync records of the
@@ -2354,12 +2360,19 @@ impl SessionExec {
         })
     }
 
-    /// S4.6 writer locks: the unary WriterLock Acquire, Heartbeat or Release. Admission
+    /// S4.6 writer locks: the unary WriterLock Acquire, Heartbeat, Release, Reconcile or Break. Admission
     /// ([`super::writer_lock::admit_writer_lock`]) verifies the kind 15 token, its fingerprint against the received
-    /// lock token before anything opens it, and re-mints the context. Then a heartbeat's or release's token passes
-    /// SEAM-06 §3.8 steps 2-6 here (plaintext, the namespace's lock-token key, the AEAD, the identity), every failure the
-    /// one `LK_TOKEN_INVALID`; the payload is checked against the record inside the lock transaction; and an acquire's
-    /// new token is sealed under the active key with a fresh nonce.
+    /// lock token before anything opens it (and a break's expected counter against the capability's), and re-mints the
+    /// context. Then a heartbeat's, release's or reconcile's token passes SEAM-06 §3.8 steps 2-6 here (plaintext, the
+    /// namespace's lock-token key, the AEAD, the identity), every failure the one `LK_TOKEN_INVALID`; the payload is
+    /// checked against the record inside the lock transaction; and an acquire's or reconcile's new token is sealed under
+    /// the active key with a fresh nonce.
+    ///
+    /// Slice 3: a reconcile or break passes this process's observation of the lock to the transaction, which orphans
+    /// an active lock first only when that observation is due (SEAM-06 §3.11 steps 2-4); every outcome, and a refusal
+    /// that left the lock active, updates the observation. A break that passed admission was granted
+    /// `nvstx:WriterLockBreak` by the decision; storage adds no owner check of its own, only the state and counter
+    /// refusals. A reconcile's caller must be the record's owner (checked in the transition).
     fn writer_lock(
         &mut self,
         env: &proto::Envelope,
@@ -2370,7 +2383,7 @@ impl SessionExec {
     ) -> proto::ResponseEnvelope {
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
-        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe, writer_lock};
         let replayed = self
             .host
             .replayed
@@ -2449,38 +2462,72 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // an acquire's and a reconcile's new session: the active key it will be sealed under, a fresh CSPRNG session
+        // and the replay digest of this request (the refusal is boxed: a ResponseEnvelope is large)
+        let new_session = |entropy: &mut OsEntropy| {
+            let Some(active) = ring
+                .active()
+                .and_then(nv_stx_types::generation::LockTokenKeyGeneration::new)
+            else {
+                tracing::error!("exec: no active lock-token key to seal a new lock session under");
+                return Err(Box::new(code(
+                    RpcStatus::AuthorityUnavailable,
+                    md::MD_AUTHORITY_UNAVAILABLE,
+                )));
+            };
+            let Ok(session) = ids::mint::<Storage, nv_stx_types::id::LockSessionKind>(entropy)
+            else {
+                return Err(Box::new(code(RpcStatus::Internal, err::ERR_INTERNAL)));
+            };
+            // the replay window keys on this request: a lost answer's retry is a new request, never a replay
+            let digest = aws_lc_rs::digest::digest(
+                &aws_lc_rs::digest::SHA256,
+                admitted.ctx.request_id().as_bytes(),
+            );
+            let mut idempotency_key_digest = [0u8; 32];
+            idempotency_key_digest.copy_from_slice(digest.as_ref());
+            Ok((session, idempotency_key_digest, active))
+        };
+        // SEAM-06 INV-LK-36: what this process saw of the lock (§3.11 step 2), for a reconcile's or break's use-site
+        // orphaning
+        let lock_id = identity.digest();
+        let observed = self.host.lock_seen.observed(&lock_id, Instant::now());
         let op = match (t.op, presented.as_ref()) {
             (px::WRITER_LOCK_OP_ACQUIRE, None) => {
-                let Some(active) = ring
-                    .active()
-                    .and_then(nv_stx_types::generation::LockTokenKeyGeneration::new)
-                else {
-                    tracing::error!("exec: no active lock-token key to seal an acquire under");
-                    return code(
-                        RpcStatus::AuthorityUnavailable,
-                        md::MD_AUTHORITY_UNAVAILABLE,
-                    );
-                };
-                let Ok(session) =
-                    ids::mint::<Storage, nv_stx_types::id::LockSessionKind>(&mut entropy)
-                else {
-                    return code(RpcStatus::Internal, err::ERR_INTERNAL);
-                };
-                // the replay window keys on this request: a lost answer's retry is a new request, never a replay
-                let digest = aws_lc_rs::digest::digest(
-                    &aws_lc_rs::digest::SHA256,
-                    admitted.ctx.request_id().as_bytes(),
-                );
-                let mut idempotency_key_digest = [0u8; 32];
-                idempotency_key_digest.copy_from_slice(digest.as_ref());
+                let (session, idempotency_key_digest, token_key_generation) =
+                    match new_session(&mut entropy) {
+                        Ok(s) => s,
+                        Err(r) => return *r,
+                    };
                 LockOp::Acquire {
                     session,
                     idempotency_key_digest,
-                    token_key_generation: active,
+                    token_key_generation,
                 }
             }
             (px::WRITER_LOCK_OP_HEARTBEAT, Some(p)) => LockOp::Heartbeat { presented: p },
             (px::WRITER_LOCK_OP_RELEASE, Some(p)) => LockOp::Release { presented: p },
+            // slice 3: the old token was opened above (after the fingerprint check of admission)
+            (px::WRITER_LOCK_OP_RECONCILE, Some(p)) => {
+                let (session, idempotency_key_digest, token_key_generation) =
+                    match new_session(&mut entropy) {
+                        Ok(s) => s,
+                        Err(r) => return *r,
+                    };
+                LockOp::Reconcile {
+                    presented: p,
+                    session,
+                    idempotency_key_digest,
+                    token_key_generation,
+                    observed,
+                }
+            }
+            // slice 3: the decision granted nvstx:WriterLockBreak (admission); the transaction checks the state and the
+            // counter, which step 5 already matched with the capability's
+            (px::WRITER_LOCK_OP_BREAK, None) => LockOp::Break {
+                expected_counter: t.expected_counter,
+                observed,
+            },
             // validate_target paired the token with the op; admission compared it with the binding
             _ => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
         };
@@ -2503,12 +2550,34 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
+                // SEAM-06 INV-LK-36: a reconcile or break refused because the lock is still held records what this
+                // process now sees of it, so a first sight starts the clock and a changed seq restarts it
+                if matches!(op, LockOp::Reconcile { .. } | LockOp::Break { .. })
+                    && e.code() == nv_stx_errors::lk::LK_LOCK_HELD
+                {
+                    match self
+                        .host
+                        .rt
+                        .block_on(observe(self.host.meta.authority(), &req))
+                    {
+                        Ok(seen) => {
+                            self.host
+                                .lock_seen
+                                .record(lock_id, seen.as_ref(), Instant::now());
+                        }
+                        Err(oe) => {
+                            tracing::debug!(code = %oe.code(), "exec: the writer-lock observation read failed; orphaning waits");
+                        }
+                    }
+                }
                 return failure(status, &e);
             }
         };
         let r = &done.record;
-        // SEAM-06 INV-LK-40: only an acquire returns a token
-        let lock_token = if matches!(op, LockOp::Acquire { .. }) {
+        // the record this process just wrote (or replayed) is its newest observation of the lock
+        self.host.lock_seen.record(lock_id, Some(r), Instant::now());
+        // SEAM-06 INV-LK-40: only an acquire and a reconcile return a token
+        let lock_token = if matches!(op, LockOp::Acquire { .. } | LockOp::Reconcile { .. }) {
             let Some(key) = super::writer_lock::lock_token_key(
                 ring,
                 r.token_key_generation.get(),
@@ -3625,9 +3694,10 @@ mod tests {
     use std::cell::Cell;
 
     /// S4.6 (XO ruling, 9 November 2026). DENY: with the switch off (the default) an acquire is refused
-    /// METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, before any read. ALLOW: with it on, an acquire passes the switch; heartbeat
-    /// and release pass it either way, so a lock taken while it was on can always be released. S6.25 item 3: DENY an
-    /// enabled acquire before the start's replay finished (retryable `MD_AUTHORITY_UNAVAILABLE`); ALLOW it after.
+    /// METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, before any read. ALLOW: with it on, an acquire passes the switch; heartbeat,
+    /// release and (slice 3) reconcile and break pass it either way, so a lock taken while it was on can always be
+    /// released, recovered or broken. S6.25 item 3: DENY an enabled acquire before the start's replay finished
+    /// (retryable `MD_AUTHORITY_UNAVAILABLE`); ALLOW it after.
     #[test]
     fn s46_writer_lock_acquire_is_refused_unless_the_switch_is_on() {
         let acquire = px::WRITER_LOCK_OP_ACQUIRE;
@@ -3647,7 +3717,14 @@ mod tests {
             Some(md::MD_AUTHORITY_UNAVAILABLE.get())
         );
         assert!(writer_lock_switch(acquire, true, true).is_none());
-        for op in [px::WRITER_LOCK_OP_HEARTBEAT, px::WRITER_LOCK_OP_RELEASE] {
+        // slice 3: reconcile and break pass the switch too (they only reduce a held lock or recover its owner), and
+        // never wait for the start's replay
+        for op in [
+            px::WRITER_LOCK_OP_HEARTBEAT,
+            px::WRITER_LOCK_OP_RELEASE,
+            px::WRITER_LOCK_OP_RECONCILE,
+            px::WRITER_LOCK_OP_BREAK,
+        ] {
             for on in [false, true] {
                 for replayed in [false, true] {
                     assert!(

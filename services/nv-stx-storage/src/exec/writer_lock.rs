@@ -4,7 +4,7 @@
 //!
 //! The rows run in [`super::bucket`]'s order with the lock's forms: 0 an authority; 1 the namespace is the peer's
 //! (SEAM-08 INV-RPC-01); a, c the route and the pinned epoch are current (INV-RPC-24); b0 the claim decodes; b1 its
-//! operation is the target's (58, 59, 60); f the presented lock token's `lock_token_fp` is computed over the received
+//! operation is the target's (58-62); f the presented lock token's `lock_token_fp` is computed over the received
 //! bytes BEFORE anything opens it (nv-stx7's condition (c)); b `verify_writer_lock` (SEAM-14 §3.15 steps 1-7), whose
 //! step 5 compares that fingerprint with the one the capability binds, so a capability for token A carried with token B
 //! is refused with nothing opened; d `revalidate` mints a fresh context (SEAM-02 INV-DM-09); d2 the context is the
@@ -100,6 +100,8 @@ fn operation_of(t: &px::WriterLockTarget) -> Result<nv_stx_types::context::Opera
         px::WRITER_LOCK_OP_ACQUIRE => Ok(authority::op::WRITER_LOCK_ACQUIRE),
         px::WRITER_LOCK_OP_HEARTBEAT => Ok(authority::op::WRITER_LOCK_HEARTBEAT),
         px::WRITER_LOCK_OP_RELEASE => Ok(authority::op::WRITER_LOCK_RELEASE),
+        px::WRITER_LOCK_OP_RECONCILE => Ok(authority::op::WRITER_LOCK_RECONCILE),
+        px::WRITER_LOCK_OP_BREAK => Ok(authority::op::WRITER_LOCK_BREAK),
         _ => Err(structure()),
     }
 }
@@ -172,9 +174,13 @@ pub(crate) fn admit_writer_lock(
         return Err(capability_invalid(AdmitCheck::TokenBinding));
     }
     // f: the SEAM-14 owner's conditions (a) and (c): the one fingerprint function over the received bytes, before
-    // anything opens them (validate_target required 210 bytes for heartbeat and release, none for acquire)
+    // anything opens them (validate_target required 210 bytes for heartbeat, release and reconcile, none for acquire
+    // and break)
     let token_fp =
         (!t.lock_token.is_empty()).then(|| nv_stx_locks::token::lock_token_fp(&t.lock_token));
+    // the break's expected counter as the request carries it (validate_target: >= 1 exactly for break, else 0); step 5
+    // compares it with the capability's, so a break capability never acts on another incarnation of the lock
+    let expected_fencing_counter = (t.expected_counter != 0).then_some(t.expected_counter);
     // b: SEAM-14 §3.15 steps 1-7 against the request the envelope names; step 5 compares the fingerprint
     let holder = holder_ctx(s.cap_key.as_ref(), &s.local, s.now_ns(received_at))
         .ok_or_else(|| capability_invalid(AdmitCheck::Capability))?;
@@ -184,6 +190,7 @@ pub(crate) fn admit_writer_lock(
         key: key.as_bytes(),
         operation,
         token_fp: token_fp.as_ref(),
+        expected_fencing_counter,
     };
     let currency = LockCurrency {
         authority: source,
@@ -269,6 +276,103 @@ pub(crate) fn admit_writer_lock(
         bucket,
         grant,
     })
+}
+
+/// The most locks one storage process keeps an observation of. Past it a new lock is not recorded, which only delays
+/// its orphaning (never brings it forward), and an entry is never evicted.
+pub(crate) const MAX_OBSERVED_LOCKS: usize = 65_536;
+
+/// One observation: the `heartbeat_seq` and `record_revision` of an active lock, and when this process saw them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    heartbeat_seq: u64,
+    record_revision: u64,
+    at: Instant,
+}
+
+/// SEAM-06 §3.11 step 2 at the use site (S4.6 slice 3; nv-stx5's interim OK of 9 November 2026): this process's
+/// observations of active locks, keyed by the SEAM-06 §3.5 identity digest, updated by every acquire, heartbeat,
+/// reconcile and break it serves (the post-transaction seq and revision) and by a break's or reconcile's refusal (a
+/// fresh read). The use-site orphaning compares them with the record inside its transaction
+/// (`nv_stx_object_io::pipeline::writer_lock`).
+///
+/// The clock is `std::time::Instant`, `CLOCK_MONOTONIC` on Linux: this crate has no `CLOCK_BOOTTIME` source (the
+/// `MonotonicClock` the SEAM-06 rule names). `CLOCK_MONOTONIC` stops while the host is suspended, so the elapsed time
+/// it measures is never more than `CLOCK_BOOTTIME`'s: orphaning can only come later, never earlier. A restart drops
+/// the table, so the first sight after it starts the clock again (later, never earlier).
+#[derive(Debug, Default)]
+pub(crate) struct LockObservations {
+    seen: std::sync::Mutex<std::collections::HashMap<[u8; 32], Seen>>,
+}
+
+impl LockObservations {
+    /// What this process saw of the lock `identity` and how long ago at `now`; `None` when it has not seen it (the
+    /// caller then refuses `LK_LOCK_HELD`, and its refusal records a first sight).
+    pub(crate) fn observed(
+        &self,
+        identity: &[u8; 32],
+        now: Instant,
+    ) -> Option<nv_stx_object_io::pipeline::writer_lock::Observed> {
+        // a poisoned table is no observation: orphaning waits, never comes early
+        let seen = self.seen.lock().ok()?;
+        let s = seen.get(identity)?;
+        let elapsed = now.saturating_duration_since(s.at).as_millis();
+        Some(nv_stx_object_io::pipeline::writer_lock::Observed {
+            heartbeat_seq: s.heartbeat_seq,
+            record_revision: s.record_revision,
+            elapsed_ms: u64::try_from(elapsed).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// Records the lock `identity` as `rec` left it, seen at `now`. An active lock seen at the same seq and revision as
+    /// before keeps its first sight (the clock keeps running); a new pair starts the clock at `now`. Any other state, or
+    /// no record, forgets the lock.
+    pub(crate) fn record(
+        &self,
+        identity: [u8; 32],
+        rec: Option<&nv_stx_locks::WriterLockRecord>,
+        now: Instant,
+    ) {
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        let Some(r) = rec.filter(|r| r.state == nv_stx_locks::WriterLockState::Active) else {
+            seen.remove(&identity);
+            return;
+        };
+        let pair = (r.heartbeat_seq, r.record_revision);
+        if let Some(s) = seen.get_mut(&identity) {
+            // SEAM-06 INV-LK-36: an unchanged pair keeps the earlier sight; a changed one restarts the clock
+            if (s.heartbeat_seq, s.record_revision) != pair {
+                *s = Seen {
+                    heartbeat_seq: pair.0,
+                    record_revision: pair.1,
+                    at: now,
+                };
+            }
+            return;
+        }
+        if seen.len() >= MAX_OBSERVED_LOCKS {
+            tracing::debug!(
+                bound = MAX_OBSERVED_LOCKS,
+                "exec: the writer-lock observation table is full; this lock's orphaning waits"
+            );
+            return;
+        }
+        seen.insert(
+            identity,
+            Seen {
+                heartbeat_seq: pair.0,
+                record_revision: pair.1,
+                at: now,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seen.lock().map(|s| s.len()).unwrap_or(0)
+    }
 }
 
 struct Len32;
@@ -357,6 +461,82 @@ mod tests {
             tenant: nv_stx_types::id::TenantId::from_bytes([1; 16]).unwrap(),
             namespace: nv_stx_types::id::NamespaceId::from_bytes([ns; 16]).unwrap(),
         }
+    }
+
+    fn active_lock(seq: u64, rev: u64) -> nv_stx_locks::WriterLockRecord {
+        use nv_stx_types::generation::{
+            FencingCounter, LockPolicyGeneration, LockTokenKeyGeneration, NamespaceEpoch,
+        };
+        nv_stx_locks::WriterLockRecord {
+            format_version: 1,
+            kind: nv_stx_locks::LockKind::Workflow,
+            state: nv_stx_locks::WriterLockState::Active,
+            owner_principal: nv_stx_types::id::PrincipalId::from_bytes([8; 16]).unwrap(),
+            owner_session: nv_stx_types::id::LockSessionId::from_bytes([9; 16]).unwrap(),
+            client_session_label: None,
+            fencing_counter: FencingCounter::new(1).unwrap(),
+            acquired_epoch: NamespaceEpoch::new(1).unwrap(),
+            base_generation: None,
+            last_published_generation: None,
+            lock_policy_generation: LockPolicyGeneration::new(1).unwrap(),
+            token_key_generation: LockTokenKeyGeneration::new(1).unwrap(),
+            heartbeat_seq: seq,
+            heartbeat_interval_ms: 10_000,
+            orphan_after_ms: 60_000,
+            acquired_at: nv_stx_locks::UnixMillis::from_millis(0),
+            last_heartbeat_at: nv_stx_locks::UnixMillis::from_millis(0),
+            state_changed_at: nv_stx_locks::UnixMillis::from_millis(0),
+            idempotency: Vec::new(),
+            record_revision: rev,
+        }
+    }
+
+    /// SEAM-06 INV-LK-36 at the use site. DENY (no early orphaning): an unseen lock has no observation (a first sight
+    /// only starts the clock), and a new seq or revision restarts it. ALLOW: an unchanged pair keeps its first sight, so
+    /// the elapsed time grows; a released lock or a vanished record is forgotten; past the bound a new lock is not
+    /// recorded (its orphaning waits) while a known one still is.
+    #[test]
+    fn lock_observations_start_keep_and_restart_the_clock() {
+        let t = LockObservations::default();
+        let id = [0x5A; 32];
+        let t0 = Instant::now();
+        let later = t0 + std::time::Duration::from_secs(61);
+        assert!(t.observed(&id, later).is_none(), "never seen");
+        t.record(id, Some(&active_lock(0, 1)), t0);
+        let o = t.observed(&id, later).unwrap();
+        assert_eq!((o.heartbeat_seq, o.record_revision), (0, 1));
+        assert_eq!(o.elapsed_ms, 61_000);
+        // the same pair seen again keeps the first sight
+        t.record(id, Some(&active_lock(0, 1)), later);
+        assert_eq!(t.observed(&id, later).unwrap().elapsed_ms, 61_000);
+        // a heartbeat (new seq and revision) restarts the clock
+        t.record(id, Some(&active_lock(1, 2)), later);
+        let o = t.observed(&id, later).unwrap();
+        assert_eq!(
+            (o.heartbeat_seq, o.record_revision, o.elapsed_ms),
+            (1, 2, 0)
+        );
+        // a released lock and an absent record are forgotten
+        let mut released = active_lock(1, 3);
+        released.state = nv_stx_locks::WriterLockState::Released;
+        t.record(id, Some(&released), later);
+        assert!(t.observed(&id, later).is_none());
+        t.record(id, Some(&active_lock(0, 4)), later);
+        t.record(id, None, later);
+        assert!(t.observed(&id, later).is_none());
+        // the bound: a new lock is not recorded once full, a known one still is
+        let full = LockObservations::default();
+        for i in 0..MAX_OBSERVED_LOCKS {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            full.record(k, Some(&active_lock(0, 1)), t0);
+        }
+        assert_eq!(full.len(), MAX_OBSERVED_LOCKS);
+        full.record([0xFF; 32], Some(&active_lock(0, 1)), t0);
+        assert!(full.observed(&[0xFF; 32], later).is_none());
+        let known = [0u8; 32];
+        full.record(known, Some(&active_lock(5, 6)), later);
+        assert_eq!(full.observed(&known, later).unwrap().heartbeat_seq, 5);
     }
 
     /// The key is per namespace and never the root itself; a verify-only member opens and never seals; a retired or

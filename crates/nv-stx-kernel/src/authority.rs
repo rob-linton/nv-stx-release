@@ -102,6 +102,12 @@ pub mod op {
     pub const WRITER_LOCK_HEARTBEAT: OperationCode = OperationCode(59);
     /// `WriterLockRelease` (60): a kind 15 token binding the presented lock token's fingerprint.
     pub const WRITER_LOCK_RELEASE: OperationCode = OperationCode(60);
+    /// (S4.6 slice 3, pilot allocation) `WriterLockReconcile` (61): a kind 15 token binding the fingerprint of the old
+    /// lock token the owner presents.
+    pub const WRITER_LOCK_RECONCILE: OperationCode = OperationCode(61);
+    /// (S4.6 slice 3) `WriterLockBreak` (62): a kind 15 token with no token fingerprint, binding the break's expected
+    /// fencing counter.
+    pub const WRITER_LOCK_BREAK: OperationCode = OperationCode(62);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the

@@ -1,13 +1,16 @@
-//! S4.6 writer locks: WriterLockAcquire (58), WriterLockHeartbeat (59) and WriterLockRelease (60) of one exact key
-//! (SEAM-06 §3.13; nv-stx7's SEAM-14 OK of 9 November 2026, `/var/tmp/nvstx-nv-stx8/s46-locks-nvstx7-ok.md`).
+//! S4.6 writer locks: WriterLockAcquire (58), WriterLockHeartbeat (59), WriterLockRelease (60) and, since slice 3,
+//! WriterLockReconcile (61) and WriterLockBreak (62) of one exact key (SEAM-06 §3.13; nv-stx7's SEAM-14 OK of 9
+//! November 2026, `/var/tmp/nvstx-nv-stx8/s46-locks-nvstx7-ok.md`, and its slice 3 ruling).
 //!
-//! After the decision (`nvstx:WriterLock{Acquire,Heartbeat,Release}`, owner-only), a heartbeat's or release's
+//! After the decision (`nvstx:WriterLock{Acquire,Heartbeat,Release,Reconcile}` owner-only; `nvstx:WriterLockBreak`
+//! only from a selected evaluator, never the owner-only one), a heartbeat's, release's or reconcile's
 //! `x-nv-stx-lock-token` passes SEAM-06 §3.8 steps 2-3 (`check_plaintext`: the cluster and the endpoint's namespace),
 //! with every failure, a foreign namespace's token included, the one `LK_TOKEN_INVALID`, before any capability. The
 //! lb holds no lock-token ring (INV-LK-15), so it never opens the token: the kernel issues one kind 15 `WriterLock`
-//! token binding the bucket, the exact key, the operation and the token's `lock_token_fp`, and one unary `WriterLock`
-//! dispatch follows. Storage compares the fingerprint before it opens the token, then runs the transition in one
-//! CP-019 transaction. Nothing is replayed: a lost session is an unknown outcome.
+//! token binding the bucket, the exact key, the operation and the token's `lock_token_fp` (a break's: its signed
+//! expected fencing counter), and one unary `WriterLock` dispatch follows. Storage compares the fingerprint before it
+//! opens the token, then runs the transition in one CP-019 transaction. Nothing is replayed: a lost session is an
+//! unknown outcome.
 
 use nv_stx_errors::{err, lk};
 use nv_stx_kernel::authority::capability::{WriterLockIssue, issue_writer_lock, op as cap_op};
@@ -16,7 +19,8 @@ use nv_stx_kernel::ids;
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_locks::token::{LockToken, TOKEN_LEN, check_plaintext, lock_token_fp};
 use nv_stx_rpc::exec::{
-    WRITER_LOCK_OPERATION_ACQUIRE, WRITER_LOCK_OPERATION_HEARTBEAT, WRITER_LOCK_OPERATION_RELEASE,
+    WRITER_LOCK_OPERATION_ACQUIRE, WRITER_LOCK_OPERATION_BREAK, WRITER_LOCK_OPERATION_HEARTBEAT,
+    WRITER_LOCK_OPERATION_RECONCILE, WRITER_LOCK_OPERATION_RELEASE,
 };
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -37,6 +41,18 @@ use super::relay::{
 };
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
+
+/// The five writer-lock operations this module serves (58-62).
+pub(super) fn is_lock_op(op: S3OperationId) -> bool {
+    matches!(
+        op,
+        S3OperationId::WriterLockAcquire
+            | S3OperationId::WriterLockHeartbeat
+            | S3OperationId::WriterLockRelease
+            | S3OperationId::WriterLockReconcile
+            | S3OperationId::WriterLockBreak
+    )
+}
 
 impl<C: MonotonicClock> Pipeline<C> {
     /// One authorized writer-lock operation (module documentation).
@@ -65,18 +81,29 @@ impl<C: MonotonicClock> Pipeline<C> {
                 WRITER_LOCK_OPERATION_RELEASE,
                 px::WRITER_LOCK_OP_RELEASE,
             ),
+            S3OperationId::WriterLockReconcile => (
+                cap_op::WRITER_LOCK_RECONCILE,
+                WRITER_LOCK_OPERATION_RECONCILE,
+                px::WRITER_LOCK_OP_RECONCILE,
+            ),
+            S3OperationId::WriterLockBreak => (
+                cap_op::WRITER_LOCK_BREAK,
+                WRITER_LOCK_OPERATION_BREAK,
+                px::WRITER_LOCK_OP_BREAK,
+            ),
             other => {
                 tracing::error!(op = ?other, "an operation that is not a lock operation reached writer_lock");
                 return Err(code(err::ERR_INTERNAL));
             }
         };
         let scope = *r.authority.scope();
+        let args = nv_stx_cp_021_s3::adapter::writer_lock_args(r.p)?;
         // SEAM-06 INV-LK-17: §3.8 steps 2-3 against this endpoint's namespace, after authorization and before any
         // capability; a foreign namespace's token is refused exactly as a malformed one
-        let token = match nv_stx_cp_021_s3::adapter::writer_lock_args(r.p)? {
+        let token = match args.token.as_deref() {
             None => None,
             Some(text) => {
-                let checked = check_plaintext(&text, self.cluster, &scope)
+                let checked = check_plaintext(text, self.cluster, &scope)
                     .map_err(|_| code(lk::LK_TOKEN_INVALID))?;
                 Some(Zeroizing::new(checked.token().as_bytes().to_vec()))
             }
@@ -135,6 +162,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 accepted: &r.decided.accepted,
                 authority: r.authority,
                 token_fp,
+                // slice 3: a break's capability binds the counter its signed header names (the SEAM-14 owner's ruling)
+                expected_fencing_counter: args.expected_counter,
                 holder: holder(peer),
                 issuer: peer.own,
                 // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
@@ -162,6 +191,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             bucket: bucket.bucket.as_bytes().to_vec(),
             key: key_bytes.to_vec(),
             lock_token: token.as_deref().cloned().unwrap_or_default(),
+            expected_counter: args.expected_counter.unwrap_or(0),
+            reason: args.reason.clone().unwrap_or_default(),
         };
         let done = exec
             .writer_lock(&eh, parts, target)
@@ -175,12 +206,18 @@ impl<C: MonotonicClock> Pipeline<C> {
     }
 }
 
-/// What a committed lock operation renders. Acquire and heartbeat leave the lock active and release leaves it
-/// released; only an acquire returns a token (SEAM-06 INV-LK-40). Anything else storage sent is a 500, never a
-/// rendering of it.
+/// What a committed lock operation renders. Acquire, heartbeat and reconcile leave the lock active, and release and
+/// break leave it released; only an acquire and a reconcile return a token (SEAM-06 INV-LK-40). Anything else storage
+/// sent is a 500, never a rendering of it.
 fn granted(target_op: u32, done: &px::WriterLockDone) -> Result<WriterLockGranted, S3Error> {
-    let acquire = target_op == px::WRITER_LOCK_OP_ACQUIRE;
-    let want = if target_op == px::WRITER_LOCK_OP_RELEASE {
+    let acquire = matches!(
+        target_op,
+        px::WRITER_LOCK_OP_ACQUIRE | px::WRITER_LOCK_OP_RECONCILE
+    );
+    let want = if matches!(
+        target_op,
+        px::WRITER_LOCK_OP_RELEASE | px::WRITER_LOCK_OP_BREAK
+    ) {
         px::WRITER_LOCK_STATE_RELEASED
     } else {
         px::WRITER_LOCK_STATE_ACTIVE
@@ -234,9 +271,9 @@ mod tests {
         }
     }
 
-    /// ALLOW: an acquire renders its token's text and an active state; a heartbeat an active state and no token; a
-    /// release a released state and no token. DENY: a token on a heartbeat or release, none on an acquire, or the wrong
-    /// state is a 500, never rendered.
+    /// ALLOW: an acquire or reconcile renders its token's text and an active state; a heartbeat an active state and no
+    /// token; a release or break a released state and no token. DENY: a token on a heartbeat, release or break, none on
+    /// an acquire or reconcile, or the wrong state is a 500, never rendered.
     #[test]
     fn a_writer_lock_done_renders_only_in_its_operations_shape() {
         let g = granted(
@@ -259,7 +296,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.state(), "released");
+        // slice 3: a reconcile renders an active lock with its new token; a break a released one without a token
+        let rc = granted(
+            px::WRITER_LOCK_OP_RECONCILE,
+            &done(px::WRITER_LOCK_STATE_ACTIVE, vec![0xAB; TOKEN_LEN]),
+        )
+        .unwrap();
+        assert_eq!(rc.state(), "active");
+        assert_eq!(rc.token().map(str::len), Some(280));
+        let b = granted(
+            px::WRITER_LOCK_OP_BREAK,
+            &done(px::WRITER_LOCK_STATE_RELEASED, Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(b.state(), "released");
+        assert!(b.token().is_none());
         for (op, d) in [
+            (
+                px::WRITER_LOCK_OP_RECONCILE,
+                done(px::WRITER_LOCK_STATE_ACTIVE, Vec::new()),
+            ),
+            (
+                px::WRITER_LOCK_OP_RECONCILE,
+                done(px::WRITER_LOCK_STATE_RELEASED, vec![0xAB; TOKEN_LEN]),
+            ),
+            (
+                px::WRITER_LOCK_OP_BREAK,
+                done(px::WRITER_LOCK_STATE_RELEASED, vec![0xAB; TOKEN_LEN]),
+            ),
+            (
+                px::WRITER_LOCK_OP_BREAK,
+                done(px::WRITER_LOCK_STATE_ACTIVE, Vec::new()),
+            ),
             (
                 px::WRITER_LOCK_OP_ACQUIRE,
                 done(px::WRITER_LOCK_STATE_ACTIVE, Vec::new()),

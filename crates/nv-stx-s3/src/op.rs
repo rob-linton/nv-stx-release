@@ -109,9 +109,16 @@ pub enum S3OperationId {
     WriterLockHeartbeat,
     /// 60 (S4.6 writer locks, pilot): `POST /{bucket}/{key}?x-nv-stx-lock-release` with the lock token.
     WriterLockRelease,
+    /// 61 (S4.6 writer locks slice 3, pilot allocation): `POST /{bucket}/{key}?x-nv-stx-lock-reconcile` with the old
+    /// lock token: the owner reactivates an orphaned lock (SEAM-06 §3.7, §3.11, `nvstx:WriterLockReconcile`).
+    WriterLockReconcile,
+    /// 62 (S4.6 writer locks slice 3, pilot allocation): `POST /{bucket}/{key}?x-nv-stx-lock-break` with the signed
+    /// `x-nv-stx-lock-expected-counter` and `x-nv-stx-lock-reason`: the administrative break of an orphaned lock
+    /// (SEAM-06 §3.7, §3.11, `nvstx:WriterLockBreak`).
+    WriterLockBreak,
 }
 
-const CODES: [(S3OperationId, u16); 44] = [
+const CODES: [(S3OperationId, u16); 46] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -156,6 +163,8 @@ const CODES: [(S3OperationId, u16); 44] = [
     (S3OperationId::WriterLockAcquire, 58),
     (S3OperationId::WriterLockHeartbeat, 59),
     (S3OperationId::WriterLockRelease, 60),
+    (S3OperationId::WriterLockReconcile, 61),
+    (S3OperationId::WriterLockBreak, 62),
 ];
 
 impl S3OperationId {
