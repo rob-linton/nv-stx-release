@@ -102,8 +102,11 @@ pub struct ScopeGate {
     /// `FeedDelivery`: the encoded key bytes of the scope's own consumer's cursor rows, up to the partition (2 bytes).
     own_cursor: Option<Vec<u8>>,
     /// `FeedDelivery`: each own cursor row this transaction read, with its `acked_order` and revision (`None`: absent).
-    cursors: Vec<(Vec<u8>, Option<(u64, u64)>)>,
+    cursors: Vec<(Vec<u8>, CursorSeen)>,
 }
+
+/// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
+type CursorSeen = Option<(u64, u64)>;
 
 impl ScopeGate {
     /// The gate of a transaction under `scope`.
