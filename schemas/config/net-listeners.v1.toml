@@ -25,6 +25,18 @@ x-nv-stx-seam-version = "1.0"
 #   | assignment-installed | reserved.
 
 [[listener]]
+id = 0x0006
+name = "agent.admin.local"
+service = "agent"
+plane = "local"
+transport = "unix-stream"
+default_socket = "agent/admin.sock"
+# §3.3.1: owner nvstx-agent, the agent's own group, 0600
+socket_mode = 0o600
+preauth = "local"
+enabled_when = "host-enabled"
+
+[[listener]]
 id = 0x0010
 name = "lb.s3"
 service = "lb"

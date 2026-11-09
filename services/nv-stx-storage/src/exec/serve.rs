@@ -47,6 +47,7 @@ use nv_stx_object_io::pipeline::multipart::{
 };
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
+use nv_stx_object_io::pipeline::tagging::{TagsRequest, write_tags};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -437,6 +438,10 @@ pub(crate) struct ExecHost {
     /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
     /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
     index: Option<Arc<IndexFeed>>,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
+    /// ([`ExecHost::with_bench`]); `None` in every other start.
+    #[cfg(feature = "bench-ack-before-publish")]
+    bench: Option<Arc<super::bench_ack::BenchAck>>,
 }
 
 impl ExecHost {
@@ -499,6 +504,8 @@ impl ExecHost {
             gate_package: None,
             committed: None,
             index: None,
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: None,
         }
     }
 
@@ -544,6 +551,122 @@ impl ExecHost {
         self.gate = gate;
         self.gate_package = Some(package);
         self
+    }
+
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `bench` is the start's `bench_ack::gate` outcome; `Some` answers eligible PUTs
+    /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
+        self.bench = bench;
+        self
+    }
+
+    /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
+    /// another, on the calling thread (it blocks on the runtime).
+    ///
+    /// Answers the namespaces of the pool (the lock sweep's scopes).
+    ///
+    /// # Errors
+    /// A scan, read or replay failure (the data path is then never served).
+    #[cfg(feature = "bench-object-meta")]
+    fn bench_replay(
+        &self,
+        store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+        allocations: &[Allocation],
+        upto: Option<u64>,
+    ) -> Result<Vec<NamespaceScope>, NvStxError> {
+        use super::bench_replay::{MdReplay, deadline, replay_namespace};
+        use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+        use nv_stx_kernel::ids::{self, Storage};
+        use nv_stx_types::id::{
+            AuditEventKind, BucketId, IdEntropy, NamespaceId, OutboxEventKind, ScopedCapabilityId,
+            TenantId,
+        };
+        let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
+        let mut entropy = super::entropy::OsEntropy::new();
+        // the scan's READ scope and the publication's CP-017 handoff name one capability of this replay
+        let mut cap = [0u8; 16];
+        entropy.fill(&mut cap).map_err(internal)?;
+        let mut scopes: Vec<NamespaceScope> = Vec::new();
+        for a in allocations {
+            let scope = NamespaceScope {
+                tenant: TenantId::from_bytes(a.tenant).map_err(internal)?,
+                namespace: NamespaceId::from_bytes(a.namespace).map_err(internal)?,
+            };
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+            let read = StoreScope {
+                capability: ScopedCapabilityId::from_bytes(cap).map_err(internal)?,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                allocation: AllocationId::from_bytes(a.id).map_err(internal)?,
+                allocation_generation: a.generation,
+                ops: StoreOps::READ,
+                writer_epoch: None,
+            };
+            let scan_started = std::time::Instant::now();
+            let metas = store.scan_object_meta_blocking(&read)?;
+            let scan_ms = scan_started.elapsed().as_millis();
+            if metas.is_empty() {
+                continue;
+            }
+            let mut buckets: Vec<BucketId> = metas
+                .iter()
+                .filter_map(|(m, _)| BucketId::from_bytes(m.bucket).ok())
+                .collect();
+            buckets.sort_unstable();
+            buckets.dedup();
+            let live = self
+                .rt
+                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
+            let port = MdReplay {
+                meta: self.meta.clone(),
+                publisher: super::route_put::MdBackground {
+                    meta: self.meta.clone(),
+                    reclaim: Arc::clone(&self.reclaim),
+                    cap,
+                    sealer: Arc::clone(&self.sealer),
+                    feed: self.committed.clone(),
+                    index: self.index.clone(),
+                },
+                rt: self.rt.clone(),
+                upto,
+            };
+            let found = metas.len();
+            let replay_started = std::time::Instant::now();
+            let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
+            let n = replay_namespace(
+                &port,
+                &live,
+                metas,
+                &deadline,
+                &mut || {
+                    Ok((
+                        ids::mint::<Storage, AuditEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                    ))
+                },
+                &mut wait,
+            )?;
+            tracing::warn!(
+                namespace = %scope.namespace,
+                found,
+                scan_ms,
+                replay_ms = replay_started.elapsed().as_millis(),
+                published = n.published,
+                current = n.current,
+                fast = n.fast,
+                superseded = n.superseded,
+                settled = n.settled,
+                refused = n.refused,
+                withdrawn = n.withdrawn,
+                "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+            );
+        }
+        Ok(scopes)
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -625,6 +748,65 @@ impl DataSink for ExecHost {
             }
             _ => (None, Vec::new()),
         };
+        // BENCH ARM (A) ONLY: the crash replay of answered PUTs whose publication never committed, before the data
+        // path serves anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed)
+        #[cfg(feature = "bench-object-meta")]
+        if self.bench.as_ref().is_some_and(|b| b.object_meta()) {
+            // both run on their own thread: this one is inside the runtime, where `block_on` panics
+            let replayed = std::thread::scope(|s| {
+                s.spawn(|| {
+                    // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
+                    // see locks of transactions begun before this start (a crashed process's); the replay settles
+                    // them first (#94 lockwait run), the sweep thread below reports what is left
+                    let upto = self
+                        .rt
+                        .block_on(self.meta.authority().bed_timestamp())
+                        .map_err(|e| {
+                            tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
+                        })
+                        .ok();
+                    let scopes = self.bench_replay(pool.store(), &allocations, upto)?;
+                    Ok::<_, NvStxError>((scopes, upto))
+                })
+                .join()
+                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
+            });
+            let (scopes, upto) = match replayed {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(
+                        code = %e.code(),
+                        "BENCH REPLAY: the crash replay failed; no Dispatch or META read is served (fail closed)"
+                    );
+                    return;
+                }
+            };
+            // R4: only now do META reads (LIST, ResolveRead) stop refusing
+            if let Some(b) = self.bench.as_ref() {
+                b.mark_replayed();
+            }
+            // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
+            // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
+            // what is left (live, unexpired locks only, never rolled back)
+            if let Some(upto) = upto {
+                let (meta, rt) = (self.meta.clone(), self.rt.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("bench-lock-sweep".into())
+                    .spawn(move || {
+                        use super::bench_replay::{SWEEP_SETTLE, lock_sweep};
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "start");
+                        }
+                        std::thread::sleep(SWEEP_SETTLE);
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "settled");
+                        }
+                    });
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "BENCH REPLAY: no lock sweep (thread)");
+                }
+            }
+        }
         tracing::info!(
             allocations = allocations.len(),
             "exec: data path ready (pilot)"
@@ -770,6 +952,8 @@ fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
             loop {
                 std::thread::sleep(INDEX_TICK);
                 rt.block_on(index.run_once(meta.authority()));
+                // S4.2 (d): then the backfill of the buckets the consumer left Building (INV-MD-28)
+                rt.block_on(index.backfill_once(meta.authority()));
             }
         });
     if spawned.is_err() {
@@ -884,6 +1068,10 @@ fn authorized_peer(
 }
 
 impl ExecServe for ExecHost {
+    fn spans(&self) -> Option<Arc<super::spans::ExecSpans>> {
+        Some(Arc::clone(&self.spans))
+    }
+
     fn open(
         self: Arc<Self>,
         lb: LbExecPeer,
@@ -1532,6 +1720,25 @@ impl SessionExec {
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
+            // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: self
+                .host
+                .bench
+                .as_ref()
+                .map(|ack| super::bench_ack::BenchPut {
+                    ack: Arc::clone(ack),
+                    publisher: Arc::new(super::route_put::MdBackground {
+                        meta: self.host.meta.clone(),
+                        reclaim: Arc::clone(&self.host.reclaim),
+                        cap,
+                        sealer: Arc::clone(&self.host.sealer),
+                        feed: self.host.committed.clone(),
+                        index: self.host.index.clone(),
+                    }),
+                    live: Some(Arc::clone(&self.host.reclaim)),
+                    rt: self.host.rt.clone(),
+                }),
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -1982,6 +2189,79 @@ impl SessionExec {
             }
         }
     }
+
+    /// S4.6 tagging slice 2: the unary PutObjectTagging or DeleteObjectTagging. object-io's `write_tags` replaces or
+    /// removes the tag set of `generation` in one transaction, only while the head still names it, under a fresh
+    /// storage-minted `CommitId`; it is answered `Committed` as a DELETE is (no etag, no version ID). Refusals: another
+    /// generation current `IO_PUBLISH_CONFLICT` (the lb re-resolves); no head, or a delete marker, `IO_NOT_FOUND`. An
+    /// undetermined commit is answered as it failed (no reconcile in the pilot; a retried tag write is idempotent).
+    fn tag_write(
+        &mut self,
+        a: &Admitted,
+        t: &px::MetadataTarget,
+        generation: InternalGenerationId,
+    ) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // validate_target ran the tag-set rule on a PUT's tags and refused tags on a DELETE; the ObjectTags body codec
+        // applies the rule once more at encode
+        let tags: Vec<(Vec<u8>, Vec<u8>)> = if t.op == px::METADATA_OP_PUT_TAGGING {
+            t.tags
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = TagsRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            generation,
+            commit_id,
+            tags: &tags,
+        };
+        match self
+            .host
+            .rt
+            .block_on(write_tags(self.host.meta.authority(), &req))
+        {
+            Ok(done) => {
+                tracing::info!(tags = tags.len(), "exec: tag write committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                            internal_generation: done.generation.as_bytes().to_vec(),
+                            // PutObjectTagging answers no version ID on the current version (no `versionId` in the
+                            // pilot)
+                            public_version_id: Vec::new(),
+                            etag: Vec::new(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: tag write refused");
+                failure(status, &e)
+            }
+        }
+    }
 }
 
 impl SessionExec {
@@ -2360,6 +2640,7 @@ impl SessionExec {
             Some(px::target_identity::Kind::Part(t)) => &t.bucket,
             Some(px::target_identity::Kind::Upload(t)) => &t.bucket,
             Some(px::target_identity::Kind::Complete(t)) => &t.bucket,
+            Some(px::target_identity::Kind::Metadata(t)) => &t.bucket,
             // answered above
             Some(
                 px::target_identity::Kind::Bucket(_) | px::target_identity::Kind::Principal(_),
@@ -2371,6 +2652,20 @@ impl SessionExec {
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
+        // BENCH CEILING ONLY: a GET, DELETE or Complete waits for the bucket's background publications before its view
+        // (and the snapshot it reads at) is taken; refused as unavailable (retryable) when they do not end in time
+        #[cfg(feature = "bench-ack-before-publish")]
+        if let Some(ack) = self.host.bench.as_deref()
+            && !super::bench_ack::read_barrier(ack, target, bucket)
+        {
+            tracing::warn!(
+                "BENCH CEILING: a read waited out the read barrier; refused as unavailable"
+            );
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        }
         let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
         // S6 B1: this GET's own success flag; its read log carries it to the lease keeper
@@ -2401,10 +2696,14 @@ impl SessionExec {
                 served: Some(&served),
             });
             self.view_held(scope, bucket, object, None)
-        } else if let Some(px::target_identity::Kind::Put(_)) = target {
+        } else if let Some(
+            px::target_identity::Kind::Put(_) | px::target_identity::Kind::Metadata(_),
+        ) = target
+        {
             // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below. The PUT
             // guard fold: the carried set (`carried`, the one decode the re-read uses too) is fetched in the view's
-            // round, so that re-read is answered from this snapshot's cache with no round of its own
+            // round, so that re-read is answered from this snapshot's cache with no round of its own. A tag write
+            // holds one for the same re-read (S4.6 slice 2)
             self.view_held(scope, bucket, None, carried.as_ref().ok())
         } else {
             (self.view(scope, bucket), None)
@@ -2509,6 +2808,10 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
             }
+            (
+                Some(px::target_identity::Kind::Metadata(t)),
+                AdmittedTarget::Metadata { generation },
+            ) => self.tag_write(&admitted, t, generation),
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
                 self.put(admitted, scope, io)
@@ -2538,11 +2841,13 @@ impl SessionExec {
 
 /// Whether this worker re-reads a `Dispatch`'s carried guard pairs in its view's snapshot before step 6 (B3): an
 /// unresolved GET (the lb made no ResolveRead) and, D37 item C (b) step 1, a PutObject (nothing later in a PUT rereads
-/// them until SEAM-05 G2 lands at publication). Every other kind holds no snapshot and is not re-read here.
+/// them until SEAM-05 G2 lands at publication). S4.6 tagging slice 2: a tag write (`Metadata`) too, for the same
+/// reason: its transaction checks no policy guard, so a revocation after the lb's decision is refused here, fail
+/// closed. Every other kind holds no snapshot and is not re-read here.
 pub(crate) fn rereads_carried_guards(target: Option<&px::target_identity::Kind>) -> bool {
     match target {
         Some(px::target_identity::Kind::Read(t)) => t.generation.is_empty(),
-        Some(px::target_identity::Kind::Put(_)) => true,
+        Some(px::target_identity::Kind::Put(_) | px::target_identity::Kind::Metadata(_)) => true,
         _ => false,
     }
 }

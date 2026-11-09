@@ -926,6 +926,11 @@ pub(crate) trait ExecServe: Send + Sync {
         permit_key: PermitKey,
         instance: ([u8; 16], u64),
     ) -> Option<Box<dyn ExecConn>>;
+
+    /// R4: the span sink META calls write their spans to (`exec::spans` "META spans"); none by default.
+    fn spans(&self) -> Option<Arc<crate::exec::spans::ExecSpans>> {
+        None
+    }
 }
 
 /// D9-4 PILOT: one session's exec requests, after `validate_envelope`.
@@ -2021,6 +2026,10 @@ struct MetaInflight {
     wake: std::os::unix::net::UnixStream,
     waker: Arc<std::os::unix::net::UnixStream>,
     pending: usize,
+    /// R4: the exec server's span sink, when this process has one; each call started here writes its META span there
+    /// (`exec::spans` "META spans") once the sink is attached.
+    #[cfg(feature = "bed-config-source")]
+    spans: Option<Arc<crate::exec::spans::ExecSpans>>,
 }
 
 /// Where one started META call's response goes. Dropped unsent (the host dropped its `done` without calling it, as a
@@ -2084,6 +2093,8 @@ impl MetaInflight {
             wake,
             waker: Arc::new(waker),
             pending: 0,
+            #[cfg(feature = "bed-config-source")]
+            spans: None,
         })
     }
 
@@ -2097,6 +2108,14 @@ impl MetaInflight {
         host: &Arc<dyn MetaServe>,
         keys: &ReadyKeys,
     ) -> bool {
+        // R4: the call's span, from the hand-off to the host to its answer (nothing is read while spans are off)
+        #[cfg(feature = "bed-config-source")]
+        let span = self
+            .spans
+            .as_ref()
+            .filter(|s| s.attached())
+            .zip(env.as_ref().ok())
+            .map(|(s, e)| (Arc::clone(s), crate::exec::spans::MetaSpan::begin(e)));
         let call = match meta_call(env, keys.negotiated, keys.lb_node) {
             Ok(c) => c,
             Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
@@ -2112,7 +2131,13 @@ impl MetaInflight {
             call.method,
             call.body,
             call.budget,
-            Box::new(move |served| answer.send(served)),
+            Box::new(move |served| {
+                #[cfg(feature = "bed-config-source")]
+                if let Some((sink, span)) = span {
+                    span.end(&sink, served.is_ok());
+                }
+                answer.send(served);
+            }),
         );
         true
     }
@@ -2704,6 +2729,11 @@ fn serve(
             })
             .ok()
     });
+    // R4: this session's META spans go to the exec server's span sink
+    #[cfg(feature = "bed-config-source")]
+    if let Some(q) = inflight.as_mut() {
+        q.spans = ctx.exec.as_ref().and_then(|e| e.spans());
+    }
     loop {
         let wake = inflight.as_ref().map(|q| q.wake.as_fd());
         match conn.recv_or_wake(stop, wake) {
@@ -4001,6 +4031,175 @@ mod tests {
         assert_ne!(r.status, RpcStatus::Ok.to_wire());
         assert_eq!(code_of(&r), "ERR_INTERNAL");
         assert!(r.body.is_none());
+    }
+
+    /// R4 instrumented cell (lane nv-stx4, XO ruling of 8 November 2026): each META call a session serves on its
+    /// concurrent path writes one span line, in the child form under the lb's root span, named by its method as the
+    /// lb's child class is, `calls` 1, with the host's time. PRESERVE: a forced `ResolveRead` answered OK is
+    /// `meta.resolve_read` `OK`; a forced `LookupCredential` the host fails is `meta.lookup_credential` `FAILED`
+    /// (`failed` 1). DENY: an unsampled, unforced success writes nothing (SEAM-18 §3.14 downstream of the root), and
+    /// no line holds a byte of a request body.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn each_served_meta_call_writes_one_span_line_under_the_lbs_root_span() {
+        use nv_stx_telemetry::trace::{TraceContext, TraceFlags, TraceScope};
+        struct Answers;
+        impl MetaServe for Answers {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                method: u16,
+                body: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                std::thread::sleep(Duration::from_millis(2));
+                if u32::from(method) == meta::method::LOOKUP_CREDENTIAL {
+                    return Err(MetaFailure::Failed(
+                        NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+                    ));
+                }
+                Ok(Zeroizing::new(body.to_vec()))
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let trace = |dev_forced: bool| {
+            TraceContext {
+                flags: TraceFlags {
+                    dev_forced,
+                    ..TraceFlags::default()
+                },
+                scope: TraceScope::Namespace,
+                trace_id: [0xab; 16],
+                parent_span_id: [0x12; 8],
+                sample_rate_ppm: 0,
+            }
+            .encode()
+            .to_vec()
+        };
+        let mount = std::env::temp_dir().join(format!("nvstx-meta-spans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mount);
+        let sink = Arc::new(crate::exec::spans::ExecSpans::default());
+        sink.attach(&mount);
+        let (me, peer) = pair("meta-spans");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let calls = [
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-resolve".to_vec(),
+                true,
+            ),
+            (
+                meta::method::LOOKUP_CREDENTIAL,
+                b"canary-body-lookup".to_vec(),
+                true,
+            ),
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-unsampled".to_vec(),
+                false,
+            ),
+        ];
+        for (method, body, forced) in &calls {
+            let id = lb.open_stream().expect("open");
+            let mut e = envelope(*method, body.clone());
+            e.trace = trace(*forced);
+            let env = e.encode_to_vec();
+            let len = u32::try_from(env.len()).expect("len");
+            let req =
+                FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&req.encode()[..], &env[..]].concat())
+                .expect("request");
+        }
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let host: Arc<dyn MetaServe> = Arc::new(Answers);
+        let mut q = MetaInflight::new().expect("the wake pair");
+        q.spans = Some(Arc::clone(&sink));
+        for _ in &calls {
+            let Recv::Frame(h, n) = conn.recv(&stop) else {
+                panic!("the lb's REQUEST");
+            };
+            assert!(!conn.feed(h, n));
+            let env = proto::Envelope::decode(conn.body(n));
+            conn.wipe(n);
+            assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
+        }
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        sink.sync();
+        let text = std::fs::read_to_string(
+            crate::pools::spool::spool_dir(&mount).join(crate::exec::spans::SPAN_FILE),
+        )
+        .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&mount);
+        let mut lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        lines.sort_by_key(|l| l["op"].as_str().unwrap_or_default().to_owned());
+        let summary: Vec<(&str, u64, u64, &str)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    l["op"].as_str().unwrap(),
+                    l["calls"].as_u64().unwrap(),
+                    l["failed"].as_u64().unwrap(),
+                    l["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("meta.lookup_credential", 1, 1, "FAILED"),
+                ("meta.resolve_read", 1, 0, "OK"),
+            ],
+            "{text}"
+        );
+        let request = nv_stx_types::id::RequestId::from_bytes([0x44; 16])
+            .map(|r| r.to_text())
+            .unwrap_or_else(|_| "invalid".to_owned());
+        for l in &lines {
+            assert_eq!(l["svc"], "storage", "{l}");
+            assert_eq!(l["request_id"], request.as_str(), "{l}");
+            assert_eq!(l["trace_id"], "ab".repeat(16), "{l}");
+            assert_eq!(
+                l["parent_span_id"],
+                "12".repeat(8),
+                "the lb's root span: {l}"
+            );
+            assert!(
+                l["duration_ns"].as_u64().unwrap() >= 2_000_000,
+                "the host's time: {l}"
+            );
+        }
+        assert!(!text.contains("canary"), "no body byte in a span: {text}");
     }
 
     /// A Ready-free connection for the send-path tests (no session state is read by a send).

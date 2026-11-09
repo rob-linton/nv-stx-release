@@ -745,6 +745,68 @@ Descriptor admission (in addition to SEAM-16 §3.19.1 provider admission) [PROPO
    credential references.
 5. Budget fits (§3.10); otherwise `NVP_INTEGRATION_UNFIT`.
 
+#### 3.11.1 Sub-types, wire spellings and the untyped-sub-tree rule
+
+**As built** (`crates/nv-stx-platform/src/descriptor.rs`, #1570, CT-NVP-14; XO ruling of 8 November 2026, option (a))
+[PROPOSED]:
+
+- **One entry point.** `SoftwareIntegrationDescriptor::admit(bytes, ceiling)` runs, in order: the 64 KiB bound on the
+  raw bytes before parsing, the strict parse (an unknown, missing or duplicated field, a wrong type and trailing
+  non-whitespace are refused), the field rules, then admission step 4 for the installation's ceiling. The type is not
+  `Deserialize` outside the crate and cannot be built from a struct literal, so no caller holds a descriptor that
+  skipped a step. Every refusal is `NVP_DESCRIPTOR_INVALID` (§6).
+- **Untyped security-relevant sub-trees are refused when filled.** Until a code PR types them, `dependencies`,
+  `known_incompatibilities`, `credentials`, `tenant_projection` and `extensions` must be absent or empty; a descriptor
+  that fills one is refused (`Untyped`). Because `credentials` cannot be filled, step 4 refuses `KubernetesApi` and
+  `BmcSession` on a system installation for now.
+- **The other untyped sub-trees are bounded and recorded, never interpreted.** `operations`, `budget`, `coverage`,
+  `evidence` and each `platforms[].evidence` are held as opaque JSON, each element at most 8 KiB serialized, lists at
+  most 32. Nothing dispatches from `operations` until `SupportedOperation` is typed (INV-NVP-35).
+- **Wire spellings.** Field names and enum labels are the Rust names in snake_case (`controller_api`, `tech_preview`,
+  `early_access`, `bf4_stx`, `nic_mode`, `dpf_managed`, `bluefield_resident`, `not_allowed`, `pass_through`,
+  `host_memory_dma`, `kubernetes_api`, `root_helper`). `Privilege` and `PlatformDeployment` are internally tagged by
+  `kind`, and every variant is a struct variant, field-less ones included (`{"kind": "net_admin"}`); a unit variant would
+  let serde drop unknown fields. `ImmutableRef` is `{"kind": "digest" | "commit", "value": ...}`: a digest is
+  `sha256:` + 64 lower-case hex, a commit 40 lower-case hex. `source_date` is `YYYY-MM-DD`.
+
+**Shapes for the typing PR** (the fields the §3.11 table names but does not shape) [PROPOSED]. Each is
+`deny_unknown_fields`, struct variants only, bounded as written; none states a vendor fact, and vendor values stay
+"qualify in M0" per descriptor:
+
+```rust
+pub struct Dependency {                        // ≤ 32 per descriptor
+    pub on: DependencyTarget,                  // Integration { id: IntegrationId } | PlatformService { name ≤ 64 }
+    pub version: Option<BoundedString<64>>,    // a version range in the vendor's own notation; None = any
+    pub required: bool,                        // false = optional: absence degrades, never refuses
+}
+pub struct SupportedOperation {                // ≤ 32; the §3.16 allowlist
+    pub id: LifecycleOpId,                     // the closed §3.16 catalogue, unique in the descriptor; an unknown
+                                               // value is refused at parse (§5), never a free-form or vendor name
+                                               // (INV-NVP-35)
+    pub correlation_support: CorrelationSupport, // ClientCorrelation | TargetScan | None (§3.16)
+    pub resources: Vec<SelectorPattern>,       // ≤ 8; each must fall inside owned_resources
+}
+pub enum CoveragePath { Covered {}, Partial { reason: BoundedString<256> }, NotCovered {}, NotApplicable {}, Unknown {} }
+pub struct PathCoverageDecl { pub path: CoveredPath, pub coverage: CoveragePath, pub bypass: Option<BoundedString<256>> }
+                                               // `coverage.inspection` holds exactly the five §3.23 paths, each once
+pub struct EvidenceRef {                       // ≤ 32 per list
+    pub run_record: Digest,                    // sha256 of a committed run record
+    pub claim: BoundedString<128>,
+    pub uri: Option<BoundedString<512>>,
+    pub date: IsoDate,
+}
+pub struct ManifestExtension {                 // ≤ 16 keys, key [a-z0-9.-]{3,64}
+    pub critical: bool,                        // true and unknown to this build ⇒ installation rejected (§5)
+    pub value: serde_json::Value,              // ≤ 4 KiB serialized; recorded, never interpreted
+}
+```
+
+The table's shapes stand for the rest, with these bounds: `Incompatibility.reason` ≤ 256 and `ref` an `EvidenceRef`;
+`CredentialRequirement.name` `[a-z0-9-]{1,64}`, `bound_destination` ≤ 128 naming a configured destination (never a URL
+with credentials), `permitted_ops` ≤ 32 `LifecycleOpId`s, each listed in `operations`; `TenantProjection` ≤ 32 field paths from the
+closed §3.12 `IntegrationStatus` set. A typing PR lifts the "refused when filled" rule only for the sub-tree it types,
+with its golden cases, and CT-NVP-14 keeps one refusal per sub-tree still untyped.
+
 ### 3.12 Integration state model and projections
 
 [ARCH] Inspection distinguishes available, installed, running, admitted and qualified state for each named node and
@@ -1480,8 +1542,10 @@ L358). Routes are registered by SEAM-17; NVP supplies bodies [PROPOSED where mar
   `Registry::snapshot()` reads the records and the generation under one read lock. On a card today that is one record:
   `clock-servo/system`, owned by `platform-os`, with nv-stx delegated `observe`.
 - **Fields.** `node_id` and `registry_generation`.
-  - `owners`: every owner id a record or delegation names, ascending by number, without 0. Only 1 `nv-stx` and 2
-    `platform-os` carry a name; the others are null.
+  - `owners`: every owner id a record or delegation names, ascending by number, without 0. The §3.4 well-known ids carry
+    their name: 1 `nv-stx`, 2 `operator-manual`, 3 `platform-os` (`nv_stx_mgmt_api::ownership::owner_name`, #1577); the
+    others are null. The M0 clock servo's owner is 3, as `nv_stx_types::platform::OwnerId::PLATFORM_OS` and the
+    committed fsp01 registry (`tests/benchmarks/m0/platform/fsp01-registry.v0.json`) record it.
   - `records`: sorted by `PlatformResourceKind::name()`, then by resource, compared as byte strings. Each record has
     `kind`, `resource`, `generation`, `state`, `owner_id` and `delegations {delegate_id, rights, active}`.
 - **Encoding.** u64 values are decimal strings. `rights` is one closed snake_case word (`observe|use|own`); future quota

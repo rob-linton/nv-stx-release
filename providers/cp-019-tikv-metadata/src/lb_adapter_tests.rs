@@ -954,6 +954,84 @@ fn stand_in(profile: u8) -> NamespaceAuthorityStandIn {
     }
 }
 
+/// A baseline `NamespaceSecurityProfile` (SEAM-02 §3.9) with profile `[profile; 16]` at version 2.
+fn profile(profile: u8) -> NamespaceSecurityProfile {
+    use nv_stx_types::profile::{
+        AlgorithmCapabilities, EncryptionDefault, KeyProfileSelection, NamespaceDefaults,
+        ProfileRef, ProviderAdmissions, SchemaVersion, TransportCapabilities,
+    };
+    NamespaceSecurityProfile {
+        schema: SchemaVersion::V1_0,
+        profile_id: NamespaceProfileId::from_bytes([profile; 16]).unwrap(),
+        profile_version: ProfileVersion::new(2).unwrap(),
+        base_profile: ProfileRef {
+            id: "trusted-infrastructure".parse().unwrap(),
+            version: 1,
+        },
+        owner: scope(0x11, 0x22),
+        trust_class: TrustClass::TrustedInfrastructure,
+        policy_generation: PolicyGeneration::new(1).unwrap(),
+        admitted_hardware: Default::default(),
+        algorithms: AlgorithmCapabilities::default(),
+        transport: TransportCapabilities {
+            allowed: Default::default(),
+            plaintext_rdma_permitted: false,
+        },
+        providers: ProviderAdmissions::default(),
+        defaults: NamespaceDefaults {
+            encryption: EncryptionDefault::None,
+            compression: Selection::None,
+            dedup: Selection::None,
+        },
+        key_profiles: KeyProfileSelection::None,
+        required: Default::default(),
+        extensions: Default::default(),
+    }
+}
+
+fn from_profile(p: &NamespaceSecurityProfile) -> Result<NamespaceAuthorityStandIn, DomainError> {
+    NamespaceAuthorityStandIn::from_profile(
+        p,
+        NamespaceEpoch::new(3).unwrap(),
+        NonZeroU16::new(1).unwrap(),
+        Selection::None,
+        ReadAudit::NotRequired,
+        ProviderProfileGeneration::new(5).unwrap(),
+    )
+}
+
+/// SEAM-02 CT-DM-11 integration (INV-DM-11), the namespace authority the adapter answers. ALLOW: a baseline profile
+/// yields the stand-in whose view carries the profile's own triple and passes the answer check. DENY: a confidential
+/// profile, by class or by base profile, and an unknown base profile refuse; none becomes a baseline view.
+#[test]
+fn the_authority_view_takes_its_profile_from_an_admitted_profile() {
+    let p = profile(0x0e);
+    let s = from_profile(&p).unwrap();
+    assert_eq!(s, stand_in(0x0e));
+    let view = s.view(PolicyGeneration::new(4).unwrap());
+    assert_eq!(view.check_shape(), Ok(()));
+    assert_eq!((view.profile_id, view.profile_version, view.trust_class), {
+        let r = p.reference();
+        (r.profile_id, r.profile_version, r.trust_class)
+    });
+    // DENY
+    let mut by_class = p.clone();
+    by_class.trust_class = TrustClass::ConfidentialNamespace;
+    let mut by_base = p.clone();
+    by_base.base_profile.id = "confidential-namespace".parse().unwrap();
+    let mut unknown = p.clone();
+    unknown.base_profile.id = "made-up".parse().unwrap();
+    assert_eq!(
+        from_profile(&by_class),
+        Err(DomainError::ProfileNotImplemented)
+    );
+    assert_eq!(
+        from_profile(&by_base),
+        Err(DomainError::ProfileNotImplemented)
+    );
+    assert_eq!(from_profile(&unknown), Err(DomainError::UnknownProfile));
+}
+
 /// The fixture's store plus namespace A's NsPolicy stripe 0 at `generation` (SEAM-03 0.25: every `ReadPolicyState`
 /// reads it).
 fn fixture_store_with_stripe0(

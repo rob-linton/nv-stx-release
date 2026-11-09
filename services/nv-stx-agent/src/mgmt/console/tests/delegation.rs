@@ -24,14 +24,19 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, DELEGATION_UPDATE_OP, DelegationUpdate, HttpMethod,
     TRANSFER_OFFER_OP,
 };
+use nv_stx_console_proto::envelope::{
+    DEV_CAPABILITIES_GET_OP, DevBinding, DevCapabilities, console_op_group,
+};
+use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::{ErrorCode, con, err};
 use nv_stx_identity::cert::MGMT_CREDENTIAL_TTL_S;
 use nv_stx_telemetry::audit::kinds::CON_DELEGATION_UPDATED;
-use nv_stx_types::id::{ConsoleId, RequestId};
+use nv_stx_types::id::{ConsoleId, DevSessionId, PrincipalId, RequestId};
 use tokio::time::Instant;
 
 use super::*;
@@ -120,7 +125,18 @@ impl DelegationCard {
                 .store
                 .current(Self::binding_id())
                 .expect("the channel target"),
+            false,
         )
+    }
+
+    /// The session view of a binding recorded with `role`, `channel.dev` negotiated or not (T6c).
+    fn dev_auth(&self, role: ConsoleRole, negotiated: bool) -> SessionAuth {
+        let mut t = self
+            .store
+            .current(Self::binding_id())
+            .expect("the channel target");
+        t.console_role = role;
+        SessionAuth::new(&t, negotiated)
     }
 
     fn frames(&self) -> usize {
@@ -187,6 +203,7 @@ fn request(
         expected_revision: None,
         headers: Vec::new(),
         ttl_ms: 30_000,
+        dev: None,
         body: BodyDescriptor::Inline(body(approval, rev + 1).encode().unwrap()),
         critical_keys: Vec::new(),
     }
@@ -204,7 +221,7 @@ fn update_req(id: u8, rev: u64) -> ChannelRequest {
 
 fn check(a: &mut SessionAuth, r: &ChannelRequest) -> Result<ConsoleOp, ErrorCode> {
     let now = Instant::now();
-    a.authorize(r, now, now)
+    a.authorize(r, now, now, (ModeCode::Production, 1))
 }
 
 #[test]
@@ -277,7 +294,12 @@ fn the_section_3_12_checks_refuse_each_case_and_serve_the_paired_one() {
     let r = update_req(11, 1);
     let received = Instant::now();
     assert_eq!(
-        a.authorize(&r, received, received + Duration::from_millis(30_001)),
+        a.authorize(
+            &r,
+            received,
+            received + Duration::from_millis(30_001),
+            (ModeCode::Production, 1)
+        ),
         Err(con::CON_REQUEST_EXPIRED)
     );
     // check 9: no operation_key
@@ -404,6 +426,252 @@ fn after_an_applied_update_the_session_refuses_the_old_revision_and_serves_the_n
     );
 }
 
+/// The node's mode and epoch in the T6c tests: `Development` at epoch 4.
+const DEV_NOW: (ModeCode, u64) = (ModeCode::Development, 4);
+
+/// `dev.capabilities.get` with request ID byte `id`: group `dev`, no operation key, key 14 for this card at g 1 and
+/// epoch 4, both TTLs 30 s.
+fn dev_req(id: u8) -> ChannelRequest {
+    ChannelRequest {
+        request_id: RequestId::from_bytes([id; 16]).unwrap(),
+        seq: NonZeroU64::new(u64::from(id)).unwrap(),
+        target: node(LAST),
+        binding_generation: NonZeroU64::MIN,
+        credential_generation: NonZeroU64::MIN,
+        delegation_revision: 1,
+        action_group: ActionGroup::Dev,
+        op: ChannelOp::Named(DEV_CAPABILITIES_GET_OP.to_owned()),
+        operation_key: None,
+        expected_revision: None,
+        headers: Vec::new(),
+        ttl_ms: 30_000,
+        dev: Some(DevBinding {
+            node_id: node(LAST),
+            binding_generation: NonZeroU64::MIN,
+            principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
+            dev_session_id: DevSessionId::from_bytes([0x62; 16]).unwrap(),
+            development_epoch: NonZeroU64::new(4).unwrap(),
+            grant_id: None,
+            ttl_ms: 30_000,
+        }),
+        body: BodyDescriptor::Empty,
+        critical_keys: Vec::new(),
+    }
+}
+
+fn dev_check(
+    a: &mut SessionAuth,
+    r: &ChannelRequest,
+    mode: (ModeCode, u64),
+) -> Result<ConsoleOp, ErrorCode> {
+    let now = Instant::now();
+    a.authorize(r, now, now, mode)
+}
+
+/// WP-D1-01 T6c, §3.12 checks 6, 7 and 8 for `dev.*` (nv-stx3's rulings; the XO's T6a MED). ALLOW: `channel.dev`
+/// negotiated on a binding recorded `pdk`, `dev` delegated, key 14 naming this card, g and the current epoch in
+/// `Development`: served, with or without an operation key (a read). DENY, each `CON_ACTION_NOT_DELEGATED` at 6/7:
+/// not negotiated; a binding recorded `production` (whatever the HELLO_ACK claimed); `dev` not delegated. DENY at 8:
+/// another card (`CON_TARGET_MISMATCH`), another g (`CON_BINDING_STALE`), `Production` or another epoch
+/// (`CON_MODE_EPOCH_STALE`), past either TTL (`CON_REQUEST_EXPIRED`).
+#[test]
+fn dev_ops_are_served_only_on_a_negotiated_pdk_binding_with_dev_delegated_at_the_current_epoch() {
+    let card = DelegationCard::new("deleg-dev");
+    let served = |r: Result<ConsoleOp, ErrorCode>| matches!(r, Ok(ConsoleOp::Dev(op)) if op.name == DEV_CAPABILITIES_GET_OP);
+    // ALLOW
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    assert!(served(dev_check(&mut a, &dev_req(1), DEV_NOW)));
+    // check 9: a read carrying an operation key is not refused
+    let mut keyed = dev_req(2);
+    keyed.operation_key = Some("con-dev-0123456789abcdef".to_owned());
+    assert!(served(dev_check(&mut a, &keyed, DEV_NOW)));
+
+    // checks 6 and 7
+    for (role, negotiated, effective) in [
+        (
+            ConsoleRole::Pdk,
+            false,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+        (
+            ConsoleRole::Production,
+            true,
+            vec![ActionGroup::Observe, ActionGroup::Dev],
+        ),
+        (ConsoleRole::Pdk, true, vec![ActionGroup::Observe]),
+    ] {
+        let mut d = card.dev_auth(role, negotiated);
+        d.effective = effective.clone();
+        assert_eq!(
+            dev_check(&mut d, &dev_req(3), DEV_NOW),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{role:?} negotiated {negotiated} {effective:?}"
+        );
+    }
+
+    // check 8
+    let mut other_card = dev_req(4);
+    other_card.dev.as_mut().unwrap().node_id = node(LAST + 1);
+    assert_eq!(
+        dev_check(&mut a, &other_card, DEV_NOW),
+        Err(con::CON_TARGET_MISMATCH)
+    );
+    let mut other_g = dev_req(5);
+    other_g.dev.as_mut().unwrap().binding_generation = NonZeroU64::new(2).unwrap();
+    assert_eq!(
+        dev_check(&mut a, &other_g, DEV_NOW),
+        Err(con::CON_BINDING_STALE)
+    );
+    assert_eq!(
+        dev_check(&mut a, &dev_req(6), (ModeCode::Production, 4)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+    assert_eq!(
+        dev_check(&mut a, &dev_req(7), (ModeCode::Development, 5)),
+        Err(con::CON_MODE_EPOCH_STALE)
+    );
+    let mut short14 = dev_req(8);
+    short14.dev.as_mut().unwrap().ttl_ms = 1_000;
+    let mut short12 = dev_req(9);
+    short12.ttl_ms = 1_000;
+    for r in [short14, short12] {
+        let received = Instant::now();
+        assert_eq!(
+            a.authorize(
+                &r,
+                received,
+                received + Duration::from_millis(1_001),
+                DEV_NOW
+            ),
+            Err(con::CON_REQUEST_EXPIRED)
+        );
+    }
+    // the same request inside both TTLs is served
+    let received = Instant::now();
+    assert!(served(a.authorize(
+        &dev_req(10),
+        received,
+        received + Duration::from_millis(999),
+        DEV_NOW
+    )));
+}
+
+/// WP-D1-01 T6c (nv-stx3's ruling): one table. Every op in `DEV_OPS` passes check 6 in group `dev` and is answered
+/// 200, and `dev.capabilities.get` lists exactly the table's names, sorted; an op not in the table is not dispatched
+/// (`dev.traces.query` is refused at check 6 until a slice lists it).
+#[test]
+fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
+    use crate::mgmt::console::dev::{DEV_OPS, DevContext, answer, capabilities, lookup};
+    let card = DelegationCard::new("deleg-dev-table");
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    let t = card.store.current(DelegationCard::binding_id()).unwrap();
+    let ctx = DevContext {
+        target: &t,
+        mode: DEV_NOW.0,
+        development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+    };
+    let mut names: Vec<&str> = DEV_OPS.iter().map(|o| o.name).collect();
+    names.sort_unstable();
+    assert_eq!(capabilities().ops, names);
+    for (i, op) in DEV_OPS.iter().enumerate() {
+        assert_eq!(
+            console_op_group(op.name),
+            Some(ActionGroup::Dev),
+            "{}",
+            op.name
+        );
+        let mut r = dev_req(20 + u8::try_from(i).unwrap());
+        r.op = ChannelOp::Named(op.name.to_owned());
+        assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
+        let resp = answer(op, r.request_id, &ctx);
+        assert_eq!(
+            (resp.http_status, resp.error.is_none()),
+            (200, true),
+            "{}",
+            op.name
+        );
+        assert!(lookup(op.name).is_some());
+    }
+    let resp = answer(
+        lookup(DEV_CAPABILITIES_GET_OP).unwrap(),
+        RequestId::from_bytes([9; 16]).unwrap(),
+        &ctx,
+    );
+    let BodyDescriptor::Inline(b) = resp.body else {
+        panic!("an inline answer")
+    };
+    assert_eq!(DevCapabilities::decode(&b).unwrap(), capabilities());
+    let mut unlisted = dev_req(40);
+    unlisted.op = ChannelOp::Named("dev.traces.query".to_owned());
+    assert!(lookup("dev.traces.query").is_none());
+    assert_eq!(
+        dev_check(&mut a, &unlisted, DEV_NOW),
+        Err(con::CON_ACTION_NOT_DELEGATED)
+    );
+}
+
+/// WP-D1-01 T6d, `dev.state.snapshot` (nv-stx3's ruling (5)): the card answers its binding as the JOURNAL holds it at
+/// the request (oracle: the latest `0x8021` record and the last frame's seq, read from the journal, never the
+/// session's target) and the mode and epoch check 8 read; after a delegation update the next snapshot carries the new
+/// revision and the higher seq. No loaded core is reported (key 8 absent).
+#[test]
+fn the_state_snapshot_reads_the_journal_at_the_request() {
+    use nv_stx_console_proto::envelope::{DEV_STATE_SNAPSHOT_OP, DevStateSnapshot};
+
+    use crate::mgmt::console::dev::{DevContext, answer, lookup};
+    let card = DelegationCard::new("deleg-dev-snapshot");
+    let op = lookup(DEV_STATE_SNAPSHOT_OP).expect("listed");
+    let read = || {
+        let t = card.store.current(DelegationCard::binding_id()).unwrap();
+        let resp = answer(
+            op,
+            RequestId::from_bytes([7; 16]).unwrap(),
+            &DevContext {
+                target: &t,
+                mode: DEV_NOW.0,
+                development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+            },
+        );
+        assert_eq!((resp.http_status, resp.error), (200, None));
+        let BodyDescriptor::Inline(b) = resp.body else {
+            panic!("an inline answer")
+        };
+        DevStateSnapshot::decode(&b).unwrap()
+    };
+    let oracle = || {
+        let b = card.latest();
+        let e = b.established.clone().unwrap();
+        let seq = card.journal.lock().unwrap().frames().last().unwrap().seq;
+        (
+            b.binding_generation,
+            e.credential_generation,
+            e.delegation_revision,
+            e.key_epoch,
+            seq,
+        )
+    };
+    let fields = |x: &DevStateSnapshot| {
+        (
+            x.binding_generation.get(),
+            x.credential_generation.get(),
+            x.delegation_revision,
+            x.key_epoch,
+            x.journal_high_seq,
+        )
+    };
+    let first = read();
+    assert_eq!(fields(&first), oracle());
+    assert_eq!(
+        (first.mode, first.development_epoch.get(), first.loaded_core),
+        (ModeCode::Development, 4, None)
+    );
+    card.update(1, &[ActionGroup::Observe], 2).unwrap();
+    let second = read();
+    assert_eq!(fields(&second), oracle());
+    assert_eq!(second.delegation_revision, 2);
+    assert!(second.journal_high_seq > first.journal_high_seq);
+}
+
 /// A console HTTP request `method path` in `group`, request ID byte `id`, with an operation key.
 fn http_req(id: u8, method: HttpMethod, path: &str, group: ActionGroup) -> ChannelRequest {
     let mut r = update_req(id, 1);
@@ -483,4 +751,84 @@ fn a_console_http_op_is_served_only_for_a_delegable_route_in_its_delegated_group
     let mut read = http_req(8, HttpMethod::Get, &get_one, ActionGroup::Packages);
     read.operation_key = None;
     assert!(matches!(check(&mut a, &read), Ok(ConsoleOp::Http(_))));
+}
+
+/// SEAM-23 §3.12 check 6 for a node route in the `dev` group (deny/allow pair; fail closed). No registry row is in
+/// that group today, so the row is the real upload-reserve row with its group set to `dev`.
+/// - DENY: without `channel.dev` on a `pdk` binding (`dev` false), the dev-group row is refused, under `dev` and
+///   under every other group.
+/// - ALLOW: with the gate open, the dev-group row passes under `dev`, and the registry's `packages` row still passes
+///   either way.
+/// - ALLOW, wired: a session with `channel.dev` on a `pdk` binding still routes the real upload reserve.
+#[test]
+fn a_dev_group_node_route_needs_channel_dev_on_a_pdk_binding() {
+    use crate::mgmt::console::delegation::node_route_delegable;
+    use nv_stx_mgmt_api::route::{self, ChannelGroup, RouteSpec};
+
+    let uploads = nv_stx_mgmt_api::package::UPLOADS_PATH;
+    let (packages, _) = route::resolve("POST", uploads).expect("the upload reserve row");
+    assert_eq!(packages.channel_group, Some(ChannelGroup::Packages));
+    let dev_row = RouteSpec {
+        channel_group: Some(ChannelGroup::Dev),
+        ..*packages
+    };
+
+    // DENY: the gate closed
+    assert!(!node_route_delegable(
+        &dev_row,
+        ActionGroup::Dev,
+        false,
+        false
+    ));
+    for g in [ActionGroup::Packages, ActionGroup::Observe] {
+        assert!(!node_route_delegable(&dev_row, g, false, false), "{g:?}");
+        assert!(!node_route_delegable(&dev_row, g, false, true), "{g:?}");
+    }
+    // ALLOW: the gate open, and a packages row with the gate open or closed
+    assert!(node_route_delegable(
+        &dev_row,
+        ActionGroup::Dev,
+        false,
+        true
+    ));
+    for dev in [false, true] {
+        assert!(node_route_delegable(
+            packages,
+            ActionGroup::Packages,
+            true,
+            dev
+        ));
+    }
+
+    // ALLOW, wired: a negotiated pdk session still routes the reserve in packages, in Production (check 8 is for the
+    // dev group only)
+    let card = DelegationCard::new("deleg-devgroup");
+    let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    a.effective.push(ActionGroup::Packages);
+    let mut reserve = http_req(1, HttpMethod::Post, uploads, ActionGroup::Packages);
+    reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
+    assert!(matches!(check(&mut a, &reserve), Ok(ConsoleOp::Http(_))));
+}
+
+/// SEAM-23 §3.12 check 8 for a node route in the `dev` group (deny/allow pair; fail closed). Check 6 already passed
+/// (`dev` true), and the session opened at epoch 3. An HTTP op carries no key 14, so the session's HELLO epoch is the
+/// one compared.
+/// - DENY: the node in Production, in any other mode, or in Development at an epoch entered after the session
+///   opened (or an older one).
+/// - ALLOW: the node in Development at the session's epoch.
+#[test]
+fn a_dev_group_node_route_needs_development_mode_at_the_session_epoch() {
+    use crate::mgmt::console::delegation::dev_route_mode_ok;
+
+    for m in [
+        ModeCode::Production,
+        ModeCode::EnteringDevelopment,
+        ModeCode::Disabling,
+        ModeCode::ProductionIneligible,
+    ] {
+        assert!(!dev_route_mode_ok((m, 3), 3), "{m:?}");
+    }
+    assert!(!dev_route_mode_ok((ModeCode::Development, 4), 3));
+    assert!(!dev_route_mode_ok((ModeCode::Development, 2), 3));
+    assert!(dev_route_mode_ok((ModeCode::Development, 3), 3));
 }

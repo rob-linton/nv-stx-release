@@ -38,27 +38,50 @@
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds` and recording an artifact
 //! needs `artifacts` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write needs a live session.
 //!
+//! - `POST /dev/v1/sessions/{ds}/start` (WP-D1-01 T6b; nv-stx3's rulings, 8 November 2026): the caller must own
+//!   the session (another administrator's, a dead or an unknown one is the concealed 404). A `created` session pins,
+//!   per card in order, the development epoch of that card's CURRENT live `nvcc/1` session's HELLO: no live session is
+//!   `CON_CHANNEL_DISCONNECTED`, `channel.dev` not enabled on it `CON_ACTION_NOT_DELEGATED`, a mode other than
+//!   `Development` `CON_MODE_EPOCH_STALE`; the first failing card refuses the start with nothing written. The pins,
+//!   the state `active` and `con.dev_session.started` (action 23) are one durable batch. A repeat on an `active`
+//!   session answers it unchanged (no re-pin, no record).
+//!   T6c: start also re-checks, per card, that the registry still delegates `dev` (`CON_ACTION_NOT_DELEGATED`, as
+//!   at create), so a delegation narrowed after create never starts.
+//! - `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` ([`capabilities`], WP-D1-01 T6c): the card's
+//!   `dev.capabilities.get` over its live `nvcc/1` session, for the session's owner, only for a card the active
+//!   session pinned; a read, not audited. `…/cards/{node_id}/state` (T6d) is the same for `dev.state.snapshot`.
+//! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
+//!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
+//!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
+//!   further. A lost channel alone invalidates nothing. No queued `dev.*` work or debug grant exists yet to discard.
+//!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): no `start`/`stop`/`reset`/`reseed` yet: `start` pins each card's `development_epoch` from
-//! its HELLO, and the `nvcc/1` channel is not served yet (so the "observed mode `Development`" half of admission
-//! waits for it); no `ssh_recovery` scope, `If-Match`, `Idempotency-Key` or `con.*` audit; expiry reads the system
-//! clock.
+//! 404. Interim (PR body): no `stop`/`reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! only `start` and the fence write `con.*` audit; expiry reads the system clock.
 
 use std::sync::Arc;
 
 use nv_stx_auth::session::VerifiedSession;
-use nv_stx_errors::{auz, con, err};
+use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{DevSessionId, NodeId};
 use serde::{Deserialize, Serialize};
 
+use nv_stx_console_proto::envelope::{
+    DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
+};
+use nv_stx_console_proto::hello::ModeCode;
+use nv_stx_telemetry::audit::kinds::{CON_DEV_SESSION_INVALIDATED, CON_DEV_SESSION_STARTED};
+use nv_stx_telemetry::audit::proto::ConDevSessionInvalidated;
+use nv_stx_telemetry::audit::proto::audit_details::Details;
+
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
-use super::{Answer, Console, entropy};
+use super::{Answer, Console, audit, entropy};
 use crate::store::{
     BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap, DevArtifact,
     DevBuild, DevBundle, DevSession, DevSessionState, Enrollment, OsAction, OsActionKind, ROLE_PDK,
-    Rec,
+    Rec, TxnError,
 };
 
 /// The session collection.
@@ -497,6 +520,358 @@ pub(crate) async fn report_os_action(
         }
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// The suffix of `POST /dev/v1/sessions/{ds}/start`.
+pub(crate) const START_SUFFIX: &str = "/start";
+
+/// `POST /dev/v1/sessions/{ds}/start` (see the module documentation).
+pub(crate) async fn start(ds: &str, session: &VerifiedSession, console: &Arc<Console>) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    };
+    let (c, ds, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let who = audit::Who::Admin {
+        principal: *session.principal_id.as_bytes(),
+        session: Some(*session.session_id.as_bytes()),
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            // the owner check first: another administrator's session is as unknown as a dead one
+            let Some(x) = e
+                .session(&ds)
+                .filter(|x| live(x, now) && x.created_by == by)
+            else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            match x.state {
+                DevSessionState::Active => return Ok((Vec::new(), x.clone())),
+                DevSessionState::Created => {}
+                _ => return Err(err::ERR_CONCEALED_NOT_FOUND),
+            }
+            // each card's CURRENT live session's HELLO, in the session's card order; the first failure refuses all.
+            // T6c (the XO's T6b MED): the registry must still delegate `dev`, as at create
+            let mut pins = Vec::with_capacity(x.cards.len());
+            for card in &x.cards {
+                if !e.device(card).is_some_and(|d| d.delegates(DEV_GROUP)) {
+                    return Err(con::CON_ACTION_NOT_DELEGATED);
+                }
+                let o = c
+                    .channels
+                    .observed(card)
+                    .ok_or(con::CON_CHANNEL_DISCONNECTED)?;
+                if !o.dev {
+                    return Err(con::CON_ACTION_NOT_DELEGATED);
+                }
+                if o.mode != ModeCode::Development {
+                    return Err(con::CON_MODE_EPOCH_STALE);
+                }
+                pins.push((card.clone(), o.epoch));
+            }
+            let next = DevSession {
+                development_epochs: pins,
+                state: DevSessionState::Active,
+                ..x.clone()
+            };
+            let record = audit::record(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &audit::Draft {
+                    kind: CON_DEV_SESSION_STARTED,
+                    action: audit::ACTION_DEV_SESSIONS_START,
+                    who,
+                    what: audit::What::DevSession(*id.as_bytes()),
+                    refused: None,
+                    details: None,
+                },
+            )?;
+            Ok((vec![Rec::Session(next.clone()), record], next))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(x)) => {
+            tracing::info!(
+                f.dev_session_id = %x.id,
+                f.principal_id = %session.principal_id.to_text(),
+                f.state = ?x.state,
+                "console: development session started"
+            );
+            json(200, &view(&x))
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// A card read of a development session (WP-D1-01 T6c, T6d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardRead {
+    /// `D/cards/{node_id}/capabilities`: `dev.capabilities.get`.
+    Capabilities,
+    /// `D/cards/{node_id}/state`: `dev.state.snapshot`.
+    State,
+}
+
+impl CardRead {
+    fn op(self) -> &'static str {
+        match self {
+            CardRead::Capabilities => DEV_CAPABILITIES_GET_OP,
+            CardRead::State => DEV_STATE_SNAPSHOT_OP,
+        }
+    }
+}
+
+/// `…/{ds}/cards/{node_id}/capabilities` or `…/state`: `(ds, node_id, read)`.
+pub(crate) fn card_read_path(target: &str) -> Option<(&str, &str, CardRead)> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (rest, what) = if let Some(r) = rest.strip_suffix(CAPABILITIES_SUFFIX) {
+        (r, CardRead::Capabilities)
+    } else {
+        (rest.strip_suffix(STATE_SUFFIX)?, CardRead::State)
+    };
+    let (ds, node) = rest.split_once(CARDS_SEGMENT)?;
+    (!ds.is_empty() && !ds.contains('/') && !node.is_empty() && !node.contains('/'))
+        .then_some((ds, node, what))
+}
+
+/// The segment before a card in a session path.
+const CARDS_SEGMENT: &str = "/cards/";
+/// The suffix of `GET D/cards/{node_id}/capabilities`.
+const CAPABILITIES_SUFFIX: &str = "/capabilities";
+/// The suffix of `GET D/cards/{node_id}/state`.
+const STATE_SUFFIX: &str = "/state";
+/// The TTL of a console `dev.*` read (keys 12 and 14.7), well inside the HTTP deadline.
+const DEV_READ_TTL_MS: u64 = 5_000;
+
+/// The JSON of a card's `dev.capabilities.get` answer (nv-stx3's ruling: the CBOR members' names).
+#[derive(Debug, Serialize)]
+struct CapabilitiesView {
+    ops: Vec<String>,
+    debug: Vec<u64>,
+    faults: Vec<String>,
+}
+
+/// The JSON of a card's `dev.state.snapshot` answer (nv-stx3's ruling (5)): every u64 a decimal string, `mode` the
+/// SEAM-19 `NodeMode` name, `loaded_core` `sha256:<hex>` or `null`.
+#[derive(Debug, Serialize)]
+struct StateView {
+    binding_generation: String,
+    credential_generation: String,
+    delegation_revision: String,
+    key_epoch: String,
+    mode: &'static str,
+    development_epoch: String,
+    journal_high_seq: String,
+    loaded_core: Option<String>,
+}
+
+/// The SEAM-19 §3.21 `NodeMode` name of a HELLO mode code (the same codes; `nv_stx_config::devmode::NodeMode`'s
+/// snake_case wire names).
+fn mode_name(m: ModeCode) -> &'static str {
+    match m {
+        ModeCode::Production => "production",
+        ModeCode::EnteringDevelopment => "entering_development",
+        ModeCode::Development => "development",
+        ModeCode::Disabling => "disabling",
+        ModeCode::ProductionIneligible => "production_ineligible",
+    }
+}
+
+/// The JSON answer of the card's 200 body `b` for `what`, or `None` when it does not decode.
+fn card_view(what: CardRead, b: &[u8]) -> Option<Answer> {
+    Some(match what {
+        CardRead::Capabilities => {
+            let c = DevCapabilities::decode(b).ok()?;
+            json(
+                200,
+                &CapabilitiesView {
+                    ops: c.ops,
+                    debug: c.debug,
+                    faults: c.faults,
+                },
+            )
+        }
+        CardRead::State => {
+            let x = DevStateSnapshot::decode(b).ok()?;
+            json(
+                200,
+                &StateView {
+                    binding_generation: x.binding_generation.to_string(),
+                    credential_generation: x.credential_generation.to_string(),
+                    delegation_revision: x.delegation_revision.to_string(),
+                    key_epoch: x.key_epoch.to_string(),
+                    mode: mode_name(x.mode),
+                    development_epoch: x.development_epoch.to_string(),
+                    journal_high_seq: x.journal_high_seq.to_string(),
+                    loaded_core: x.loaded_core.map(|d| d.to_string()),
+                },
+            )
+        }
+    })
+}
+
+/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` and `…/state` (WP-D1-01 T6c, T6d; nv-stx3's rulings): in
+/// order, the caller owns the live session (else the concealed 404, as for a dead one), it is `active` and pins the
+/// card (else the concealed 404), and the card has a live channel (`CON_CHANNEL_DISCONNECTED`). The console then
+/// sends the read's op with key 14 = {the card, its binding generation, the caller, the session, its pinned epoch, no
+/// grant, [`DEV_READ_TTL_MS`]}; a card refusal passes through with the card's code, no answer within the TTL is
+/// `CON_REQUEST_EXPIRED`. A read: no C1 record.
+pub(crate) async fn card_read(
+    ds: &str,
+    node: &str,
+    what: CardRead,
+    session: &VerifiedSession,
+    console: &Console,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    };
+    let by = session.principal_id.to_text();
+    let now = now_ms();
+    let pinned = console.store.read(|e| {
+        e.session(ds)
+            .filter(|x| live(x, now) && x.created_by == by && x.state == DevSessionState::Active)
+            .and_then(|x| x.development_epochs.iter().find(|(n, _)| n == node))
+            .map(|&(_, epoch)| epoch)
+    });
+    let epoch = match pinned {
+        Ok(Some(p)) => p,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let Some(epoch) = std::num::NonZeroU64::new(epoch) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let call = super::channel::DevCall {
+        op: what.op(),
+        principal: session.principal_id,
+        dev_session_id: id,
+        development_epoch: epoch,
+        ttl_ms: DEV_READ_TTL_MS,
+    };
+    let rx = match console.channels.send_dev(node, call) {
+        Ok(rx) => rx,
+        Err(code) => return Answer::Problem(code, None),
+    };
+    // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
+    let wait = std::time::Duration::from_millis(DEV_READ_TTL_MS + 1_000);
+    let answer = match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(a)) => a,
+        // the session ended before the card answered
+        Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
+        Err(_) => Err(con::CON_REQUEST_EXPIRED),
+    };
+    match answer {
+        Ok(b) => {
+            if let Some(a) = card_view(what, &b) {
+                tracing::info!(
+                    f.dev_session_id = %ds,
+                    f.node_id = %node,
+                    f.op = what.op(),
+                    "console: card read over the channel"
+                );
+                a
+            } else {
+                tracing::warn!(f.node_id = %node, f.op = what.op(), "console: the card's answer does not decode");
+                Answer::Problem(err::ERR_INTERNAL, None)
+            }
+        }
+        Err(code) => Answer::Problem(code, None),
+    }
+}
+
+/// SEAM-23 §3.20.1 epoch fencing on an accepted HELLO of `node` at (`mode`, `epoch`): every `active` session pinning
+/// `node` at another epoch, or any when `mode` is not `Development`, is invalidated with its
+/// `con.dev_session.invalidated` record, all in one durable batch. The number invalidated, or `Err` when the batch was
+/// not written (the caller then refuses the session: the console never acts on a HELLO it could not fence).
+pub(crate) fn fence(
+    console: &Console,
+    node: &str,
+    mode: ModeCode,
+    epoch: u64,
+) -> Result<usize, ()> {
+    let Ok(node_id) = NodeId::parse_text(node) else {
+        return Err(());
+    };
+    let now = now_ms();
+    let r: Result<usize, TxnError<ErrorCode>> = console.store.transact(|e: &Enrollment| {
+        let mut recs = Vec::new();
+        let mut drafts = Vec::new();
+        for x in e
+            .sessions
+            .iter()
+            .filter(|x| x.state == DevSessionState::Active)
+        {
+            let Some(&(_, pinned)) = x.development_epochs.iter().find(|(n, _)| n == node) else {
+                continue;
+            };
+            if pinned == epoch && mode == ModeCode::Development {
+                continue;
+            }
+            let id = DevSessionId::parse_text(&x.id).map_err(|_| err::ERR_INTERNAL)?;
+            recs.push(Rec::Session(DevSession {
+                state: DevSessionState::Invalidated,
+                ..x.clone()
+            }));
+            drafts.push(audit::Draft {
+                kind: CON_DEV_SESSION_INVALIDATED,
+                action: audit::ACTION_DEV_SESSIONS_INVALIDATE,
+                who: audit::Who::System,
+                what: audit::What::DevSession(*id.as_bytes()),
+                refused: None,
+                details: Some(Details::ConDevSessionInvalidated(
+                    ConDevSessionInvalidated {
+                        node_id: node_id.as_bytes().to_vec(),
+                        pinned_epoch: pinned,
+                        observed_epoch: epoch,
+                        observed_mode: u32::try_from(mode.code()).map_err(|_| err::ERR_INTERNAL)?,
+                    },
+                )),
+            });
+        }
+        if recs.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let n = recs.len();
+        recs.extend(audit::records(
+            e,
+            console.store.console_id_bytes(),
+            now,
+            &drafts,
+        )?);
+        Ok((recs, n))
+    });
+    match r {
+        Ok(n) => {
+            if n > 0 {
+                tracing::warn!(
+                    f.node_id = %node,
+                    f.development_epoch = epoch,
+                    f.mode = mode.code(),
+                    f.invalidated = n,
+                    "console: development sessions invalidated by the card's HELLO (epoch fence)"
+                );
+            }
+            Ok(n)
+        }
+        Err(e) => {
+            tracing::error!(f.node_id = %node, error = ?e, "console: the epoch fence could not be written");
+            Err(())
+        }
     }
 }
 

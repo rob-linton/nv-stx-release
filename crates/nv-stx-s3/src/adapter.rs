@@ -325,6 +325,18 @@ pub enum SuccessOutcome<'a> {
         /// The stored tags, `(key, value)`, in stored (ascending key) order.
         tags: &'a [(&'a [u8], &'a [u8])],
     },
+    /// `PutObjectTagging` (S4.6 tagging slice 2): `200` with no body, once the current version's new tag set is
+    /// committed.
+    PutObjectTagging {
+        /// The public version ID of the version tagged; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
+    /// `DeleteObjectTagging` (S4.6 tagging slice 2): `204` with no body, once the current version's tag set is removed
+    /// (also when it had none).
+    DeleteObjectTagging {
+        /// The public version ID of the version untagged; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
         /// The bucket name as the request named it.

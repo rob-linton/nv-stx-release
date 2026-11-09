@@ -13,6 +13,14 @@ use crate::id::{PackageId, ReleaseId};
 use crate::name::NameKind;
 use crate::repr::ReprTag;
 
+mod namespace;
+pub use namespace::{
+    AlgId, AlgorithmCapabilities, CapabilityId, CapabilityLevel, CapabilityRequirement,
+    ChangeClass, EncryptionDefault, IMMUTABLE_FIELDS, KeyProfileSelection, NamespaceDefaults,
+    NamespaceSecurityProfile, ProviderAdmissions, REGISTERED_CAPABILITIES, SchemaVersion,
+    TransportCapabilities, TransportCapabilityId,
+};
+
 /// A profile identifier such as `trusted-infrastructure` or `kms-custody-dedicated-dpu`.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProfileId(String);
@@ -187,8 +195,9 @@ impl<T: Cbe> Cbe for Selection<T> {
     }
 }
 
-/// A provider release (SEAM-02 §3.10, 0.10). The contract family is implied by the selection's kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A provider release (SEAM-02 §3.10, 0.10). The contract family is implied by the selection's kind. Ordered so a
+/// namespace's admitted providers form a set (§3.9 `providers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProviderRef {
     /// The package (SEAM-16 kind 0x0040).
     pub package: PackageId,

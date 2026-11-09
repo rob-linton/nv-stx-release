@@ -1214,6 +1214,7 @@ fn ct_md_66_one_snapshot_serves_the_get_read_set_at_one_timestamp() {
 
 /// A test-only snapshot record whose key ignores the scope it is given: the raw-bytes route §3.7b closes. It is
 /// sealed in only here, inside the crate; outside the crate it cannot exist (the `SnapshotRecord` compile-fail test).
+#[derive(Clone)]
 struct RogueHead(ObjectHead);
 
 #[derive(Clone, Debug)]

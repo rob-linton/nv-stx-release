@@ -52,6 +52,9 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::GetObject | S3OperationId::HeadObject => Some("s3:GetObject"),
         // S4.6 (AWS): its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
         S3OperationId::GetObjectTagging => Some("s3:GetObjectTagging"),
+        // S4.6 slice 2 (AWS): each its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
+        S3OperationId::PutObjectTagging => Some("s3:PutObjectTagging"),
+        S3OperationId::DeleteObjectTagging => Some("s3:DeleteObjectTagging"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2

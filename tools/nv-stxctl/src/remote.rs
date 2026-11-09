@@ -127,7 +127,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
      me show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -283,8 +283,9 @@ pub(crate) enum Command {
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
-    /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]`
-    /// (S4.2 c): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
+    /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>]
+    /// [--cursor <cursor>]` (S4.2 c; `--content-type` S4.2 (d), through the bucket's Ready content-type index): `POST
+    /// /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
     /// goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
@@ -885,6 +886,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
     let mut wait_flag = None;
+    let mut content_type = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -931,6 +933,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 retry = true;
                 continue;
             }
+            "--content-type" => &mut content_type,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1041,6 +1044,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key_prefix: prefix.unwrap_or_default().to_owned(),
                 page_size,
                 cursor: cursor.map(str::to_owned),
+                content_type: content_type.map(str::to_owned),
             })
         }
         (["trust", "show"], None) => Command::TrustShow,
@@ -1100,11 +1104,16 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--page-size and --cursor belong to `system audit list` and `search` only".to_owned(),
         );
     }
-    if (tenant.is_some() || namespace.is_some() || bucket.is_some() || prefix.is_some())
+    if (tenant.is_some()
+        || namespace.is_some()
+        || bucket.is_some()
+        || prefix.is_some()
+        || content_type.is_some())
         && !matches!(command, Command::Search(_))
     {
         return Err(
-            "--tenant, --namespace, --bucket and --prefix belong to `search` only".to_owned(),
+            "--tenant, --namespace, --bucket, --prefix and --content-type belong to `search` only"
+                .to_owned(),
         );
     }
     if (username.is_some() || password_file.is_some()) && !matches!(command, Command::Login { .. })

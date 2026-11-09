@@ -354,6 +354,8 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::GetObject => S3OperationId::GetObject,
         Op::HeadObject => S3OperationId::HeadObject,
         Op::GetObjectTagging => S3OperationId::GetObjectTagging,
+        Op::PutObjectTagging => S3OperationId::PutObjectTagging,
+        Op::DeleteObjectTagging => S3OperationId::DeleteObjectTagging,
         Op::DeleteObject => S3OperationId::DeleteObject,
         Op::DeleteObjects => S3OperationId::DeleteObjects,
         Op::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
@@ -658,6 +660,66 @@ pub fn get_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
         return Err(fail(codes::S3_HEADER_UNSUPPORTED));
     }
     Ok(())
+}
+
+/// What a PutObjectTagging names past its head (S4.6 tagging slice 2): the body's declared length and its digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutTaggingArgs {
+    /// The declared body length, 1..=[`crate::tagging::BODY_MAX`].
+    pub body_len: u64,
+    /// The digest the request names over its body (`Content-MD5` or one `x-amz-checksum-*`; current AWS SDKs always
+    /// send one), compared with the whole body by [`crate::delete::check_digest`] before the document is parsed.
+    pub digest: Option<crate::delete::BodyDigest>,
+}
+
+/// PutObjectTagging's head checks (S4.6 tagging slice 2), the lb op gate's oracle for it, before any lookup: a valid
+/// bucket and key; no §3.10 header this version cannot honour; a plain body of 1..=[`crate::tagging::BODY_MAX`]
+/// bytes; at most one body digest, which the lb verifies (SEAM-07 INV-S3-20: never accepted unchecked).
+/// `op::classify` already admitted the query `tagging` alone, so a `versionId` never reaches here.
+///
+/// # Errors
+/// `DM_INVALID_NAME`, `S3_KEY_INVALID` or `S3_KEY_TOO_LONG` for the target; `S3_HEADER_UNSUPPORTED` for a refused
+/// header; `S3_MISSING_BODY` for no body; `S3_CONTROL_TOO_LARGE` for one over the bound; `S3_OPERATION_UNSUPPORTED`
+/// for a chunked or aws-chunked body; the digest headers' own refusals.
+pub fn put_object_tagging_args(req: &ParsedRequest<'_>) -> Result<PutTaggingArgs, S3Error> {
+    target(req)?;
+    // SEAM-07 INV-S3-22: a header this version cannot honour is refused, never ignored
+    if req.headers().iter().any(|&(n, _)| {
+        conditional(n)
+            || refused_on_any_op(n)
+            || n.eq_ignore_ascii_case(b"content-encoding")
+            || n.eq_ignore_ascii_case(b"x-amz-decoded-content-length")
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    let max = u64::try_from(crate::tagging::BODY_MAX).unwrap_or(u64::MAX);
+    let body_len = match req.framing() {
+        Framing::None | Framing::Length(0) => return Err(fail(codes::S3_MISSING_BODY)),
+        Framing::Length(n) if n > max => return Err(fail(codes::S3_CONTROL_TOO_LARGE)),
+        Framing::Length(n) => n,
+        _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
+    };
+    let digest = crate::delete::named_digest(req)?;
+    let named = match &digest {
+        Some(crate::delete::BodyDigest::Checksum(alg, _)) => Some(*alg),
+        _ => None,
+    };
+    for &(n, v) in req.headers() {
+        if n.eq_ignore_ascii_case(b"x-amz-sdk-checksum-algorithm")
+            && (named.is_none() || checksum::Algorithm::from_sdk_name(v.trim_ascii()) != named)
+        {
+            return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+        }
+    }
+    Ok(PutTaggingArgs { body_len, digest })
+}
+
+/// DeleteObjectTagging's head checks (S4.6 tagging slice 2): GetObjectTagging's, since it too takes no body.
+///
+/// # Errors
+/// As [`get_object_tagging_args`].
+pub fn delete_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    get_object_tagging_args(req)
 }
 
 /// A CopyObject's source (SEAM-07 §3.16): a bucket the lb resolves inside the request's own namespace, and a key, both
@@ -1652,6 +1714,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
     }
 
     fn render_success(&self, outcome: SuccessOutcome<'_>, request_id: &RequestId) -> S3Response {
+        let put_tagging = matches!(outcome, SuccessOutcome::PutObjectTagging { .. });
         // SEAM-07 INV-S3-40: every response carries x-amz-request-id, the canonical rq_ text of the RequestId
         let mut headers = vec![("x-amz-request-id", request_id.to_text())];
         // SEAM-07 INV-S3-39: only stored, client-facing values; a value that is not a safe header value is not rendered
@@ -1914,6 +1977,21 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     headers,
                     meta_headers: Vec::new(),
                     body: body.into_bytes(),
+                }
+            }
+            // S4.6 slice 2: S3 answers PutObjectTagging 200 and DeleteObjectTagging 204, both with no body and the
+            // version's ID when the bucket is versioned
+            SuccessOutcome::PutObjectTagging { version_id }
+            | SuccessOutcome::DeleteObjectTagging { version_id } => {
+                let status = if put_tagging { 200 } else { 204 };
+                if let Some(v) = version_id.filter(|v| !v.is_empty()).and_then(header_value) {
+                    headers.push(("x-amz-version-id", v));
+                }
+                S3Response {
+                    status,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: Vec::new(),
                 }
             }
             SuccessOutcome::CreateMultipartUpload {

@@ -919,3 +919,71 @@ fn a_production_build_refuses_the_metadata_trust_bundle() {
     v["identity"] = json!({ "files": { "metadata_trust_bundle": "/etc/nvstx-bed/meta-ca.pem" } });
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
+
+/// BENCH CEILING, the hard gate's config half (a): every build without `bench-ack-before-publish` (default, generic,
+/// the bed builds) refuses `bench_ack_before_publish` as an unknown key (exit 78), true or false, so no product config
+/// can ask for an answer before publication. PRESERVE pair: the same values without the key load.
+#[cfg(not(feature = "bench-ack-before-publish"))]
+#[test]
+fn the_bench_ceiling_key_is_an_unknown_key_without_the_feature() {
+    for on in [true, false] {
+        let mut v = values("no-bench");
+        v["bench_ack_before_publish"] = json!(on);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    }
+    assert!(parse_t(&file(values("no-bench-ok"), ROLE)).is_ok());
+}
+
+/// BENCH CEILING: a `bench-ack-before-publish` build takes the key (the environment marker is checked at start,
+/// `exec::bench_ack::gate`); absent is off. DENY: a value that is not a boolean is refused.
+#[cfg(feature = "bench-ack-before-publish")]
+#[test]
+fn the_bench_build_takes_the_bench_ceiling_key() {
+    let mut v = values("bench");
+    v[BENCH_ACK_KEY] = json!(true);
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    assert!(
+        !parse_t(&file(values("bench-absent"), ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    let mut v = values("bench-bad");
+    v[BENCH_ACK_KEY] = json!("yes");
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// BENCH ARM (A), config half: every build without `bench-object-meta` refuses `bench_object_meta` as an unknown key
+/// (exit 78), true or false. PRESERVE pair: the same values without the key load.
+#[cfg(not(feature = "bench-object-meta"))]
+#[test]
+fn the_object_meta_key_is_an_unknown_key_without_the_feature() {
+    for on in [true, false] {
+        for key in ["bench_object_meta", "bench_object_meta_one_sync"] {
+            let mut v = values("no-ometa");
+            v[key] = json!(on);
+            assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+        }
+    }
+    assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
+}
+
+/// BENCH ARM (A): a `bench-object-meta` build takes the key (the active ceiling it needs is checked at start,
+/// `exec::bench_ack::object_meta_gate`); absent is off.
+#[cfg(feature = "bench-object-meta")]
+#[test]
+fn the_bench_arm_build_takes_the_object_meta_key() {
+    let mut v = values("ometa");
+    v[BENCH_OBJECT_META_KEY] = json!(true);
+    v[BENCH_OBJECT_META_ONE_SYNC_KEY] = json!(true);
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert!(c.bench_object_meta && c.bench_object_meta_one_sync);
+    assert!(
+        !parse_t(&file(values("ometa-absent"), ROLE))
+            .expect("valid")
+            .bench_object_meta
+    );
+}
