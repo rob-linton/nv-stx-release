@@ -1011,6 +1011,10 @@ Identity rules [ARCH unless marked]:
    | 8 | `issued_by` | bstr 16 (`PrincipalId`) |
    | 9 | `delegated_actions` | [+ uint] (SEAM-23 §3.5.3 `ActionGroup` codes) |
    | 10 | `extensions` | map; unknown critical ⇒ reject (INV-ID-37) |
+
+   [PROPOSED] As built (#1229, WP-D1-01 task 4, SEAM-23 §3.4.5): `nv-stx-console` signs with ES256 and emits keys 1-9
+   only. `allowed` uses map key 1 (fingerprints) only, so hardware serials are not issued, and key 10 `extensions` is
+   omitted.
 8. `/nv-dev-core` approves only the matching `/v1/system/device-authorizations` item (a console-authority route,
    SEAM-23 §3.22) after comparing card identity, fingerprint, request nonce and intended console with values read
    over trusted SSH; it reuses
@@ -1717,6 +1721,14 @@ algorithms are recorded independently of PQ transport (MVP §3 L280).
 | ALPN | per protocol (`nvrpc/1` for SEAM-08; `nvid/1` for verifier RPC) | gRPC as TiKV/PD use | per SEAM-15 | `h2`, `http/1.1` | `http/1.1` (`h2` per SEAM-07) | [PROPOSED] |
 | Trust anchors | `svc` issuing CAs of the current bundle (plus `planes["frontend"]` anchors on `lb.readiness` only) | `meta` issuing CAs only | `kms` issuing CAs (peers) and `svc` CAs (clients) | server: node `MK` pin (`agent.mgmt`) or the §3.13.1 certificate (`agent.mgmt.cluster`, OD-ID-23); clients: `svc` issuing CAs for the §3.13.1 service callers, the binding's `console_pin` for SEAM-12 E-24 | public/enterprise CAs | [PROPOSED] |
 
+**`kms-mtls-v1` trust anchors, client side** [PROPOSED] (#1484, lane nv-stx7, XO ruling):
+`tls::kms_client_config_pinned_uri(pinned_root, expected_uri, chain, key)`. The server chain verifies to exactly the
+one pinned root (EKU serverAuth required, `KMS_SIG_ALGS`, valid now), and the leaf carries exactly one URI SAN, equal
+byte for byte to the caller's `nvstx://<td>/<cluster>/node/<node>/role/kms`. The dialled name (`kms.local`) and any
+DNS SAN carry no identity, so a development-root `kms` leaf authenticates the colocated KMS (INV-ID-30, INV-ID-37,
+INV-ID-17). A constructor whose pin is unusable, or whose URI is not a §3.12 svc URI or names another role, is refused
+(`ID_CERT_CHAIN_INVALID` / `ID_TRUST_DOMAIN_MISMATCH` / `ID_ROLE_MISMATCH`).
+
 **TiKV/PD listener rule (`meta-mtls-v1`)** [PROPOSED] (0.10; OD-ID-16, closed in draft from the WP-M0-11
 qualification runs of #320, pinned TiKV/PD v8.5.8, development evidence off card). The metadata plane is
 authenticated TLS transport [ARCH] (MVP §6 L397; §18 L1339). On the pinned build:
@@ -2335,6 +2347,13 @@ member before they expire. A member's
 own signer never issues its own listener leaf (INV-ID-41). A single-card `dev-*` domain may run one verifier
 process for functional tests only (for example self-approval refusal, CT-ID-06); it issues no device decision for
 its own card and nothing in `prod`. Its development root issues `mode = development` leaves directly (OD-ID-17).
+[PROPOSED] (#1606, operator ruling q74 (c), 9 November 2026: the development root's private key stays on its card)
+The host development verifier, `nv-stx-verifier serve`, which loads a development root from `--dir` and issues
+leaves from it, compiles only with the cargo feature `dev-host-verifier`. That feature is in neither `default` nor
+`generic`, no other feature or dependency edge enables it, and it is in `nv-stx-build`'s `forbidden_feature` list, so
+`xtask dist` refuses it in every artifact (SEAM-01 INV-WS-15). Without it, `serve` exits 78 with
+`ID_DEVELOPMENT_MODE_FORBIDDEN` and one stderr line before reading any argument. The keyless `worker` is in every
+build, and the agent's own on-card development root is unaffected.
 
 **Authentication of verifier callers.** [PROPOSED] Before device admission a card has no `svc` leaf, so
 `OpenChallenge` and `SubmitEvidence` are accepted only over TLS with a client certificate self-signed by the card's

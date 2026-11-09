@@ -598,6 +598,32 @@ fingerprint is approved automatically with the grant's `delegated_actions` and c
 any mismatch leaves the authorization `pending` for a human. Grants are never wildcards (OD-CON-15 shared with
 OD-ID-10).
 
+[PROPOSED] As built (#1229, WP-D1-01 task 4, lane nv-stx4; `services/nv-stx-console/src/api/grants.rs`):
+- **Create.** `POST` takes `{allowed_fingerprints, delegated_actions, ttl_s}`: 1..=16 `NodeFingerprint` display forms,
+  1..=8 `ActionGroup` names and `ttl_s` 1..=86 400 (SEAM-13 `identity.enrollment.grant_max_ttl_s`). Anything else is
+  `ERR_MALFORMED_MESSAGE`. The 201 is the view plus `enrollment_grant`, the COSE_Sign1 (ES256, device-management CA)
+  in standard base64; this answer is the only place the signed bytes appear.
+- **Read.** `GET` (list, oldest first) and `GET /{eg}` answer the view `{enrollment_grant_id, allowed_fingerprints,
+  delegated_actions, issued_by, issued_at, not_after, state, consumed_by}`, never the bytes or their digest. `state`
+  is `active`, `consumed`, `revoked` or `expired`; `expired` is an active grant past `not_after`, derived at read and
+  never written.
+- **Revoke.** `POST /{eg}/revoke` `{reason}` (≤ 256 bytes, not stored) makes an active grant `revoked`, expired or
+  not. A repeat on a revoked grant answers the view and writes nothing; a consumed grant is
+  `CON_AUTHORIZATION_CONSUMED`; an unknown `eg` is the concealed 404.
+- **Session.** All four routes need an unrestricted console session not under `must_change`, else 403 `AUZ_DENIED`.
+- **Consumption at create (§3.4.2).** The console finds the grant by the SHA-256 of the presented bytes (≤ 4 KiB of
+  base64), so only a grant it minted can match. A usable grant is active, before `not_after`, allows the card's
+  fingerprint, shares at least one action with `requested_actions`, and the node has no registration under another
+  MK. It approves the authorization with grant ∩ requested (in request order; a production console never delegates
+  `dev`), with `approved_by` = the grant's issuer, and is consumed (`consumed_by` = the `dz`) in the same store batch.
+  Any other grant leaves the authorization pending for a human.
+- **Audit.** Each create, revoke, consumption and mismatch writes one `con.enrollment.grant_*` audit record in the
+  same store batch (kinds: SEAM-18), naming IDs and a code only, never the grant bytes or a user code. A mismatch
+  carries the nearest CON code: unknown grant `CON_AUTHORIZATION_DENIED`, consumed `CON_AUTHORIZATION_CONSUMED`,
+  revoked `CON_CREDENTIAL_REVOKED`, expired `CON_AUTHORIZATION_EXPIRED`, fingerprint not allowed
+  `CON_FINGERPRINT_MISMATCH`, no common action `CON_ACTION_NOT_DELEGATED`, another MK's registration
+  `CON_OWNER_CONFLICT`.
+
 #### 3.4.6 Pre-authentication budgets
 
 [ARCH] Enrollment preserves pre-authentication budgets and the no-0-RTT rule (MVP §15 L1023; MVP §12 L868);
@@ -1452,6 +1478,13 @@ order and codes [PROPOSED]:
 | 9 | Mutation without `operation_key` | `ERR_IDEMPOTENCY_KEY_REQUIRED` |
 | 10 | Dispatch into the node router with role `node.console-delegate` (SEAM-14 §3.19) and `origin = console_channel` (SEAM-17), `on_behalf_of` audit-only; route handlers apply their own checks (generations, If-Match, package verification) | route's own codes |
 
+[PROPOSED] As built (#1242, WP-D1-01 C3, lane nv-stx4; `services/nv-stx-agent/src/mgmt/console/delegation.rs`): the
+stream and `seq` half of check 4 is a protocol check, not a refusal. A console `REQUEST` opens an odd stream, strictly
+increasing per session, and its `seq` strictly increases from 1. Anything else, or an envelope that does not decode,
+is `SESSION_ERROR(ERR_MALFORMED_MESSAGE)` and the session closes. Check 4's RESPONSE refusal `CON_REPLAY_REJECTED`
+covers only a `request_id` among the session's last 4 096. Check 7 exempts `con.delegation.update`, the operation that
+sets the effective delegated set.
+
 ```rust
 // services/nv-stx-agent/src/console/authorize.rs (sketch)
 pub fn authorize(req: &ChannelRequest, s: &SessionState, b: &BindingRecord, mode: &ModeView,
@@ -1493,6 +1526,18 @@ SEAM-17 `dev.*` operations) [PROPOSED]:
 | `con.desired_state.put` | `observe` | verify and journal a signed desired-state receipt (§3.15.3); executes nothing |
 | `con.transfer.offer` | `transfer` | verify and store an owner-issued transfer authorization (§3.7.2) |
 | `con.delegation.update` | `observe` | carries the console's new approval set and proposed `delegation_revision`; the card intersects it with its local ceiling, journals the result in the `0x8021` record (keys 11, 13) and answers with the effective set; the console stores what the card answered. A card-side `nv-stxctl console deny` instead emits `BindingNotice` and the console adopts the card's narrower set |
+
+[PROPOSED] `con.delegation.update` as built (#1242, WP-D1-01 C3, lane nv-stx4; `nv-stx-console-proto` `envelope.rs`):
+- **Bodies.** The request body is `{1: [+ uint] approval set (§3.5.3 codes, strictly ascending), 2: uint proposed
+  delegation_revision}`. The 200 body is `{1: [* uint] effective set (approval ∩ the card's key-12 ceiling, strictly
+  ascending, possibly empty), 2: uint delegation_revision}`. The highest key of both is 2. The console waits 30 s
+  (`ttl_ms`) for the answer.
+- **The card.** Under the journal lock, the card applies a proposed revision of current + 1 by journalling the
+  `0x8021` update (key 11 the effective set, key 13 the proposed revision, every other key kept) and the
+  `con.delegation.updated` audit record (0x000B0004, SEAM-18) in one batch; with no audit record, nothing is
+  journalled. A proposed revision equal to the current one, whose effective set equals the stored key 11, is an exact
+  replay: the same answer, nothing journalled. Anything else is `CON_BINDING_STALE`. The session's own checks use the
+  new set and revision from the next request, once the batch is durable.
 
 ### 3.14 Flow control, queues, heartbeat and reconnect
 
@@ -1611,6 +1656,25 @@ authority); topology tags as reported (scheduling hint) [ARCH] rack tags never a
 installed and staged artifacts with kind, digest, state and generation; the card's selected profile identity, claim
 coverage and negotiated capabilities as published in `/v1/capabilities` [ARCH] exposed in enrollment from M1
 (MVP §4 L345); `capabilities_digest`; `inventory_revision`; `as_of`.
+
+[PROPOSED] Delegation change as built (#1244, WP-D1-01 T5b, lane nv-stx4; `services/nv-stx-console/src/api/enroll.rs`
+`patch_device`, `api/channel.rs`):
+- **The PATCH.** `PATCH /v1/system/registered-devices/{device_id}` accepts `delegated_actions` (1..=8 `ActionGroup`
+  names) beside labels and groups, under the same `If-Match: "r<revision>"`. The set must lie within the card's
+  `requested_actions`, else `CON_ACTION_NOT_DELEGATED` with nothing written. A second change while one is pending is
+  `CON_CHANNEL_BUSY`, and a revoked or removed device is 409 `CON_CREDENTIAL_REVOKED`.
+- **Pending first.** The change is stored as the device's `pending_delegation` `{approval, proposed}` at the stored
+  `delegation_revision` + 1 and narrows the console's own use of the device at once. The registered-devices view
+  shows `pending_delegation` while the card's answer is not stored.
+- **Live session.** The console sends the change as `con.delegation.update` (§3.13). The card's 200 answers 200 with
+  its effective set and the new revision. Its refusal is relayed and the pending change cleared. A timeout or a
+  disconnect answers 202 with the change still pending, before the HTTP deadline.
+- **Stale refusal.** `CON_BINDING_STALE` on a first send (key 6 the stored revision) and `ERR_OUTCOME_UNKNOWN` are not
+  refusals: the card may already hold the change from an older session whose answer was lost. The change stays
+  pending, the session closes and the next HELLO's revision settles it. A stale refusal of the replay (key 6 =
+  proposed) is a refusal.
+- **No session.** A narrowing answers 202 pending and is sent after the card's next HELLO. A widening is
+  `CON_CHANNEL_DISCONNECTED` with nothing written.
 
 #### 3.15.2 `DeviceDesiredState` [PROPOSED] (scope OD-CON-10)
 
@@ -2275,6 +2339,13 @@ Backend [PROPOSED] (OD-CON-01): M1 uses one active replica with an append-only l
 frame (`NVJ1`, deterministic CBOR payloads, record types in a console-owned `0xC0xx` range) plus snapshots, with an
 operator backup/restore procedure; replicated HA (one logical identity, several replicas) is qualified in M3. The
 backend is never the storage TiKV/PD deployment.
+
+[PROPOSED] (#1229, WP-D1-01 task 4, lane nv-stx4) Console store family `0xC00B` `enrollment_grant`
+(`services/nv-stx-console/src/store.rs`): JSON, upserted by `eg`. It holds the grant's metadata (allowed
+fingerprints, delegated actions by name, issuer, `issued_unix_ms`, `not_after_unix_ms`), its state (`active`,
+`consumed` or `revoked`), `consumed_by` (`dz`), `revoked_by` and the SHA-256 of the signed COSE bytes, by which a
+create's grant is found (§3.4.5). The signed bytes are never stored. Expiry is read from `not_after` and never
+written as a state.
 
 ### 3.25 Audit and telemetry obligations
 

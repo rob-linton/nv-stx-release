@@ -754,6 +754,10 @@ changes (MVP §10 L730; §12 L868). Prefer mutual TLS (MVP §10 L726).
 properties separately (MVP §10 L726). No ad hoc signed-JSON handshake bridges unsupported products (MVP §10 L728).
 The `rustls` APIs used to restrict groups and to read the negotiated group and suite are pinned at M0 [PROPOSED].
 
+Server authentication by identity URI [PROPOSED] (#1484, lane nv-stx7, XO ruling): with a pinned KMS trust anchor the
+client authenticates the KMS by its role `kms` identity URI, never a DNS name (`kms_client_config_pinned_uri`, SEAM-13
+§3.13). Everything else is as `kms_client_config`: TLS 1.3 only, no early data, resumption disabled.
+
 Post-handshake check (both sides) [PROPOSED; enforces ARCH MVP §10 L714]: before the first application frame, each
 side reads the negotiated version, suite and group from its TLS library, compares them with the admitted profile for
 the scope and, on mismatch, closes the connection without sending application data and emits the audit kind
