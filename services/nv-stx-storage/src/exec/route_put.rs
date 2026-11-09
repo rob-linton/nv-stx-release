@@ -469,6 +469,10 @@ where
         return Err(failure(RpcStatus::Failed, err::ERR_FEATURE_NOT_INSTALLED));
     }
     let write_scope = a.scope.clone();
+    #[cfg(feature = "bed-config-source")]
+    let limits = one_sync_limits(a.limits, a.bench.as_ref(), &a.admitted);
+    #[cfg(not(feature = "bed-config-source"))]
+    let limits = a.limits;
     let mut put = PutExec::accept(
         a.session,
         a.admitted,
@@ -476,7 +480,7 @@ where
         a.scope,
         a.lb,
         Timeouts::default(),
-        &a.limits,
+        &limits,
         entropy,
         Instant::now(),
     )?;
@@ -515,6 +519,38 @@ where
 /// (SEAM-04 0.14 §3.18 "Abandoned stream segments") Ends a chunked PUT's stream: kept when it completed or its
 /// publication began, its segments reclaimed under `reclaim` when it was abandoned before. A failed release only logs:
 /// the segments stay for CP-017, and the PUT's answer is unchanged.
+/// S6.21 (q79, objects of 16 KiB and under): the limits a PUT is accepted with. With one-sync on for good for its
+/// bucket ([`super::bench_ack::BenchAck::takes_early`]), a whole, untagged PUT is written as one record that carries its
+/// OBJECT_META, answered after that record's fdatasync, instead of B4 inline (whose body is durable only with the
+/// publication's TiKV commit, so it could never be answered before it). Everything else keeps `limits` as configured:
+/// a multipart part, a tagged PUT (OBJECT_META carries no tag set; nv-stx3's E3a adds it), and every PUT of a process
+/// or bucket that fell back to two-sync, where inline is still the cheaper synchronous form.
+#[cfg(feature = "bed-config-source")]
+fn one_sync_limits(
+    limits: EngineLimits,
+    bench: Option<&super::bench_ack::BenchPut>,
+    admitted: &super::Admitted,
+) -> EngineLimits {
+    let small_early = match &admitted.target {
+        super::AdmittedTarget::Put { metadata, .. } => {
+            metadata.tags.is_empty()
+                && admitted
+                    .ctx
+                    .bucket()
+                    .is_some_and(|b| bench.is_some_and(|p| p.ack.takes_early(b.bucket)))
+        }
+        _ => false,
+    };
+    if small_early {
+        EngineLimits {
+            inline_max: 0,
+            ..limits
+        }
+    } else {
+        limits
+    }
+}
+
 fn release_stream<St: EncodedStore, E: IdEntropy>(
     put: &PutExec<'_, St, E>,
     completed: bool,

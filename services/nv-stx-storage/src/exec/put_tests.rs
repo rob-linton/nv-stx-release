@@ -4604,6 +4604,82 @@ mod bed_rerun {
                 assert_eq!(ack.counts(), (0, 0));
             }
 
+            /// S6.21 (q79, objects of 16 KiB and under): with one-sync on, a small PUT under the server's default limits
+            /// (B4 inline on) is written as one record carrying its OBJECT_META and answered before its publication,
+            /// never inline (an inline body is durable only with the publication's commit).
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_small_put_is_its_own_record_and_answered_before_its_publication() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    EngineLimits::DEFAULT,
+                    &store,
+                )
+                .unwrap();
+                let answered = committed_put(&c).clone();
+                assert_eq!(answered.etag, pv("etag-abc"));
+                assert!(held.seen().is_empty(), "answered before the publication");
+                assert_eq!(sync.count(), 0, "no synchronous (inline) publication");
+                let written = store.written.lock().unwrap().clone();
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(written.len(), 1, "one record: {written:?}");
+                assert_eq!(written[0].1, b"abc");
+                assert_eq!(metas.len(), 1);
+                assert_eq!(metas[0].0, written[0].0, "the data record carries the mark");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert!(m.carrier_is_object && m.logical_length == 3);
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+            }
+
+            /// S6.21, PRESERVE: a small PUT of a bucket (versioned) or a process (multi-node) that fell back to
+            /// two-sync keeps B4 inline under the default limits: no record, published before its answer.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn one_sync_a_small_put_after_a_two_sync_fallback_stays_inline() {
+                for process in [false, true] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    if process {
+                        ack.two_sync_process("test: multi-node");
+                    } else {
+                        ack.two_sync_bucket(tid(BUCKET));
+                    }
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        EngineLimits::DEFAULT,
+                        &store,
+                    )
+                    .unwrap();
+                    assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+                    assert_eq!(sync.count(), 1, "published before its answer");
+                    assert!(sync.seen.borrow()[0].inline.is_some(), "inline kept");
+                    assert!(store.written.lock().unwrap().is_empty(), "no record");
+                    assert!(held.seen().is_empty());
+                }
+            }
+
             /// DENY: an eligible PUT whose permit fails (a wrong tag) is refused exactly as on the normal path, before
             /// any answer; its background publication never runs and its place is released.
             #[test]

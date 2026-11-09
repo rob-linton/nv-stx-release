@@ -349,6 +349,17 @@ impl BenchAck {
         self.object_meta.load(Ordering::Relaxed) == 2
     }
 
+    /// S6.21 (q79, objects of 16 KiB and under): whether a PUT of `bucket` can take one-sync for good: the 1-sync form
+    /// is on and neither the process (multi-node, S6.19) nor the bucket (versioned) has fallen back to two-sync. A
+    /// transient refusal of [`Self::admit`] (the pending bound, a DeleteBucket in flight) is not asked here: such a PUT
+    /// takes the synchronous publication with its record, never a lost answer.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn takes_early(&self, bucket: BucketId) -> bool {
+        self.one_sync()
+            && !self.process_two_sync.load(Ordering::Acquire)
+            && !self.lock().two_sync_buckets.contains(&bucket)
+    }
+
     /// Blocks until `ready` holds over the state, at most `bound`; whether it held.
     fn wait_until(&self, bound: Duration, ready: impl Fn(&State) -> bool) -> bool {
         let deadline = Instant::now().checked_add(bound);
