@@ -55,10 +55,11 @@ pub const SINGLE_FLIGHT_STREAK: u32 = 8;
 pub const FIRST_STEP: u64 = 4 << 20;
 /// The largest zero-ahead step: the step doubles toward it only when a writer waited for a zero step. It equals
 /// [`FIRST_STEP`] (D36, XO GO of 9 November 2026), so the step never grows: each step is one extending `O_DIRECT`
-/// write plus its `fdatasync`, and on the bed's ext4 PUT record writes into the same segment queue behind the whole
-/// step (session threads in `ext4_buffered_write_iter` and `jbd2_log_wait_commit` during the stalls, the zeroer in
-/// `blk_io_schedule`). With steps grown to 64 MiB, 64 KiB PUT c32 stalled about 95 ms every 241 MiB (p99 83 ms);
-/// grown to about 32 MiB on the bounded zeroer, 33 ms about every 30 MiB (p99 34 ms against MinIO's 26).
+/// write plus its `fdatasync`. On the bed's ext4, 64 KiB PUT c32 with grown steps stalled periodically (about 33 ms
+/// every 30 MiB written, p99 35 ms against MinIO's 25-26; a D-state sampler saw session threads in
+/// `ext4_buffered_write_iter` and `jbd2_log_wait_commit` and the zeroer in `blk_io_schedule` during the stalls). With
+/// the cap, stalls over 30 ms fell from about 170 to about 13 per 30 s and p99 to 25 ms; about 20 ms stalls remain.
+/// That record writes wait behind a step's write and sync is the working hypothesis, not yet split.
 pub const MAX_STEP: u64 = FIRST_STEP;
 
 /// Whether a batch wakes the zeroer: its largest span `max_span`, its total span bytes `batch_bytes`, and whether the
@@ -221,7 +222,7 @@ impl ZeroAhead {
     }
 
     /// Called by the lane's writer, before any record I/O, for the spans `[start, end)` it is about to write: waits
-    /// while the zeroer's claim reaches into them (and then doubles the step: the zeroer ran too close), reserves them,
+    /// while the zeroer's claim reaches into them (and then grows the step, at most to [`MAX_STEP`]), reserves them,
     /// and wakes the zeroer when `trigger` ([`wants_zeros`]) and less than one step of zeros lies ahead of `end`.
     ///
     /// # Errors
