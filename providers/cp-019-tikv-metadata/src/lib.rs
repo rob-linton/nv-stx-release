@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+/// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
+pub mod backup_coverage;
 /// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2): only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_audit;
