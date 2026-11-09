@@ -448,9 +448,33 @@ pub(crate) struct ExecHost {
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// S4.6: the cluster of this storage's admitted bed identity, the cluster a writer-lock token is sealed for and
+    /// checked against ([`ExecHost::with_cluster`]); `None` refuses every writer-lock Dispatch.
+    cluster: Option<nv_stx_types::id::ClusterId>,
+    /// S4.6 (XO ruling, 9 November 2026): a writer-lock acquire is served ([`ExecHost::with_writer_lock_acquire`]);
+    /// false (the default) refuses every acquire until slice 3. Heartbeat and release are served either way.
+    writer_lock_acquire: bool,
 }
 
 impl ExecHost {
+    /// S4.6: serve writer-lock acquires (`namespace_profiles.writer_lock_acquire`); off by default until slice 3.
+    pub(crate) fn with_writer_lock_acquire(mut self, enabled: bool) -> Self {
+        if enabled {
+            tracing::warn!(
+                key = crate::config::WRITER_LOCK_ACQUIRE_KEY,
+                "exec: writer-lock acquire is enabled (PILOT switch; a held lock refuses its key's writes until slice 3)"
+            );
+        }
+        self.writer_lock_acquire = enabled;
+        self
+    }
+
+    /// S4.6: the cluster writer-lock tokens are bound to (SEAM-06 §3.8 step 2, the header's `cluster`).
+    pub(crate) fn with_cluster(mut self, cluster: Option<nv_stx_types::id::ClusterId>) -> Self {
+        self.cluster = cluster;
+        self
+    }
+
     /// Option (A): the flag the start's crash replay sets when it finished, for the META host's object reads.
     pub(crate) fn replay_gate(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.replayed)
@@ -518,6 +542,8 @@ impl ExecHost {
             #[cfg(feature = "bed-config-source")]
             bench: None,
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cluster: None,
+            writer_lock_acquire: false,
         }
     }
 
@@ -1466,6 +1492,32 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
     failure(status, &NvStxError::builder(c).build())
 }
 
+/// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
+/// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
+/// is read or verified; heartbeat and release always pass, so a lock taken while it was on can be released.
+///
+/// S6.25 (plan item 3): an enabled acquire is also refused `MD_AUTHORITY_UNAVAILABLE` (retryable) until the start's
+/// crash replay has finished (`replayed`, as DeleteBucket's gate): the replay republishes acked one-sync records of the
+/// last run, whatever `object_meta_one_sync` says now, and a lock committed first would refuse their publication.
+fn writer_lock_switch(
+    op: u32,
+    acquire_enabled: bool,
+    replayed: bool,
+) -> Option<proto::ResponseEnvelope> {
+    if op != px::WRITER_LOCK_OP_ACQUIRE {
+        return None;
+    }
+    if !acquire_enabled {
+        return Some(code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED));
+    }
+    (!replayed).then(|| {
+        code(
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        )
+    })
+}
+
 /// `NX` and 18 RFC 4648 base32 characters from the OS CSPRNG (the bed seed tool's form; `s3cred::is_record_access_key_id`
 /// is the shape CP-019 checks).
 fn mint_access_key_id(rng: &SystemRandom) -> Option<String> {
@@ -2250,6 +2302,216 @@ impl SessionExec {
             host.rt
                 .block_on(create_principal(host.meta.authority(), &host.source, req))
         })
+    }
+
+    /// S4.6 writer locks: the unary WriterLock Acquire, Heartbeat or Release. Admission
+    /// ([`super::writer_lock::admit_writer_lock`]) verifies the kind 15 token, its fingerprint against the received
+    /// lock token before anything opens it, and re-mints the context. Then a heartbeat's or release's token passes
+    /// SEAM-06 §3.8 steps 2-6 here (plaintext, the namespace's lock-token key, the AEAD, the identity), every failure the
+    /// one `LK_TOKEN_INVALID`; the payload is checked against the record inside the lock transaction; and an acquire's
+    /// new token is sealed under the active key with a fresh nonce.
+    fn writer_lock(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::WriterLockTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
+        use nv_stx_locks::token::{LockTokenHeader, seal};
+        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+        let replayed = self
+            .host
+            .replayed
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some(refused) = writer_lock_switch(t.op, self.host.writer_lock_acquire, replayed) {
+            tracing::info!(
+                key = crate::config::WRITER_LOCK_ACQUIRE_KEY,
+                enabled = self.host.writer_lock_acquire,
+                replayed,
+                "exec: a writer-lock acquire refused: not enabled on this storage, or the start's replay has not finished"
+            );
+            return refused;
+        }
+        let Some(bucket) = <[u8; 16]>::try_from(t.bucket.as_slice())
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok())
+        else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // the view answers the bucket: the currency check reads its guard digest, and an absent bucket refuses
+        let view = self.view(scope, Some(bucket));
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::writer_lock::admit_writer_lock(
+            &mut self.session,
+            authority,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: writer-lock Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let Some(cluster) = self.host.cluster else {
+            tracing::error!("exec: a writer-lock Dispatch on a storage with no admitted cluster");
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let ring: &dyn TokenRootRing = &self.host.source;
+        let identity = nv_stx_locks::LockIdentity {
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            bucket,
+            key: admitted.key.clone(),
+        };
+        // SEAM-06 INV-LK-17: every token failure is the one LK_TOKEN_INVALID, a foreign namespace's included
+        let invalid = || {
+            let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
+            failure(engine_status(&e), &e)
+        };
+        let presented = if t.lock_token.is_empty() {
+            None
+        } else {
+            // the SEAM-14 owner's condition (c): opening takes the admission, so the fingerprint was compared first
+            let Some(payload) = super::writer_lock::open_presented(
+                &admitted,
+                &t.lock_token,
+                cluster,
+                &scope,
+                &identity,
+                ring,
+            ) else {
+                return invalid();
+            };
+            Some(payload)
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let mut entropy = OsEntropy::new();
+        let (Ok(commit_id), Ok(marker_generation)) = (
+            ids::mint::<Storage, CommitKind>(&mut entropy),
+            ids::mint::<Storage, nv_stx_types::id::InternalGenerationKind>(&mut entropy),
+        ) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let op = match (t.op, presented.as_ref()) {
+            (px::WRITER_LOCK_OP_ACQUIRE, None) => {
+                let Some(active) = ring
+                    .active()
+                    .and_then(nv_stx_types::generation::LockTokenKeyGeneration::new)
+                else {
+                    tracing::error!("exec: no active lock-token key to seal an acquire under");
+                    return code(
+                        RpcStatus::AuthorityUnavailable,
+                        md::MD_AUTHORITY_UNAVAILABLE,
+                    );
+                };
+                let Ok(session) =
+                    ids::mint::<Storage, nv_stx_types::id::LockSessionKind>(&mut entropy)
+                else {
+                    return code(RpcStatus::Internal, err::ERR_INTERNAL);
+                };
+                // the replay window keys on this request: a lost answer's retry is a new request, never a replay
+                let digest = aws_lc_rs::digest::digest(
+                    &aws_lc_rs::digest::SHA256,
+                    admitted.ctx.request_id().as_bytes(),
+                );
+                let mut idempotency_key_digest = [0u8; 32];
+                idempotency_key_digest.copy_from_slice(digest.as_ref());
+                LockOp::Acquire {
+                    session,
+                    idempotency_key_digest,
+                    token_key_generation: active,
+                }
+            }
+            (px::WRITER_LOCK_OP_HEARTBEAT, Some(p)) => LockOp::Heartbeat { presented: p },
+            (px::WRITER_LOCK_OP_RELEASE, Some(p)) => LockOp::Release { presented: p },
+            // validate_target paired the token with the op; admission compared it with the binding
+            _ => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+        };
+        let req = LockRequest {
+            ctx: &admitted.ctx,
+            bucket,
+            key: &admitted.key,
+            caller: admitted.ctx.principal().principal,
+            // informational only (SEAM-06 §3.6): no bed clock reaches a lock record
+            now: nv_stx_locks::time::UnixMillis::from_millis(0),
+            commit_id,
+            marker_generation,
+        };
+        let done = match self
+            .host
+            .rt
+            .block_on(writer_lock(self.host.meta.authority(), &req, &op))
+        {
+            Ok(done) => done,
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
+                return failure(status, &e);
+            }
+        };
+        let r = &done.record;
+        // SEAM-06 INV-LK-40: only an acquire returns a token
+        let lock_token = if matches!(op, LockOp::Acquire { .. }) {
+            let Some(key) = super::writer_lock::lock_token_key(
+                ring,
+                r.token_key_generation.get(),
+                &scope,
+                true,
+            ) else {
+                return code(
+                    RpcStatus::AuthorityUnavailable,
+                    md::MD_AUTHORITY_UNAVAILABLE,
+                );
+            };
+            let mut nonce = [0u8; 12];
+            if SystemRandom::new().fill(&mut nonce).is_err() {
+                return code(RpcStatus::Internal, err::ERR_INTERNAL);
+            }
+            let header = LockTokenHeader {
+                cluster,
+                scope,
+                bucket,
+                scope_generation: r.acquired_epoch,
+                // issued without qualified time (SEAM-06 §3.8): the lock lives by its heartbeat, not the token's clock
+                expires_at_ms: core::num::NonZeroU64::MAX,
+                sealing_key_id: r.token_key_generation,
+            };
+            match seal(&header, &r.token_payload(&identity, 0), &key, nonce) {
+                Ok(tok) => tok.as_bytes().to_vec(),
+                Err(_) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+            }
+        } else {
+            Vec::new()
+        };
+        tracing::info!(
+            op = t.op,
+            fencing_counter = r.fencing_counter.get(),
+            state = r.state.code(),
+            "exec: writer-lock operation committed"
+        );
+        ok_with(proto::response_envelope::Body::Completed(px::Completed {
+            outcome: Some(px::Outcome {
+                kind: Some(px::outcome::Kind::WriterLock(px::WriterLockDone {
+                    state: u32::from(r.state.code()),
+                    fencing_counter: r.fencing_counter.get(),
+                    namespace_epoch: r.acquired_epoch.get(),
+                    heartbeat_seq: r.heartbeat_seq,
+                    lock_token,
+                    commit_id: commit_id.as_bytes().to_vec(),
+                })),
+            }),
+            audit: Some(px::AuditEvidence {
+                required: false,
+                persisted: Vec::new(),
+            }),
+        }))
     }
 
     /// Bucket ops PR2c: the unary DeleteBucket of the admitted bucket. CP-019's one guarded transaction moves it from
@@ -3117,6 +3379,10 @@ impl SessionExec {
         if let Some(px::target_identity::Kind::Principal(t)) = target {
             return self.principal(env, d, t, scope, received_at);
         }
+        // S4.6 writer locks: a kind 15 token has its own admission (verify_writer_lock), never the object rows
+        if let Some(px::target_identity::Kind::WriterLock(t)) = target {
+            return self.writer_lock(env, d, t, scope, received_at);
+        }
         let bucket_wire = match target {
             Some(px::target_identity::Kind::Read(t)) => &t.bucket,
             Some(px::target_identity::Kind::Put(t)) => &t.bucket,
@@ -3127,7 +3393,9 @@ impl SessionExec {
             Some(px::target_identity::Kind::Metadata(t)) => &t.bucket,
             // answered above
             Some(
-                px::target_identity::Kind::Bucket(_) | px::target_identity::Kind::Principal(_),
+                px::target_identity::Kind::Bucket(_)
+                | px::target_identity::Kind::Principal(_)
+                | px::target_identity::Kind::WriterLock(_),
             )
             | None => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
@@ -3416,6 +3684,41 @@ mod tests {
     use crate::exec::route_put::StreamClosed;
     use nv_stx_types::id::TenantId;
     use std::cell::Cell;
+
+    /// S4.6 (XO ruling, 9 November 2026). DENY: with the switch off (the default) an acquire is refused
+    /// METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, before any read. ALLOW: with it on, an acquire passes the switch; heartbeat
+    /// and release pass it either way, so a lock taken while it was on can always be released. S6.25 item 3: DENY an
+    /// enabled acquire before the start's replay finished (retryable `MD_AUTHORITY_UNAVAILABLE`); ALLOW it after.
+    #[test]
+    fn s46_writer_lock_acquire_is_refused_unless_the_switch_is_on() {
+        let acquire = px::WRITER_LOCK_OP_ACQUIRE;
+        for replayed in [false, true] {
+            let refused = writer_lock_switch(acquire, false, replayed).expect("refused while off");
+            assert_eq!(refused.status, RpcStatus::MethodUnsupported.to_wire());
+            assert_eq!(
+                refused.error.as_ref().map(|e| e.code),
+                Some(err::ERR_UNSUPPORTED.get())
+            );
+            assert!(refused.body.is_none());
+        }
+        let early = writer_lock_switch(acquire, true, false).expect("refused before the replay");
+        assert_eq!(early.status, RpcStatus::AuthorityUnavailable.to_wire());
+        assert_eq!(
+            early.error.as_ref().map(|e| e.code),
+            Some(md::MD_AUTHORITY_UNAVAILABLE.get())
+        );
+        assert!(writer_lock_switch(acquire, true, true).is_none());
+        for op in [px::WRITER_LOCK_OP_HEARTBEAT, px::WRITER_LOCK_OP_RELEASE] {
+            for on in [false, true] {
+                for replayed in [false, true] {
+                    assert!(
+                        writer_lock_switch(op, on, replayed).is_none(),
+                        "op {op} switch {on} replayed {replayed}"
+                    );
+                }
+            }
+        }
+    }
 
     /// B2: the whole-object GET digest is OFF by default; a namespace the profile lists turns it back ON, and the
     /// listing of one namespace never turns it on for another.
