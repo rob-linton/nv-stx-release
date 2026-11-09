@@ -1772,6 +1772,12 @@ SHA-256; `cargo xtask codegen` regenerates and `cargo xtask codegen --check` fai
 code is not generated in `build.rs`. SEAM-10 runs a pinned `bindgen` over the shim header and commits its
 output in `nv-stx-nvidia-sys` under the same `--check` rule.
 
+As built (#1396) [PROPOSED]: a generator whose crate already has a `src/generated/` written by another generator
+writes to `src/<module>/generated/` instead. `metrics-registry`, for example, writes
+`crates/nv-stx-telemetry/src/metric/generated/metrics.rs`. The same header and `--check` rule apply, and
+`schemas/workspace/seam-derived.toml`'s `codegen-hash` row covers both forms (`crates/*/src/generated/**.rs` and
+`crates/*/src/*/generated/**.rs`).
+
 Generated outputs the architecture requires [ARCH], with their generator owner:
 
 | Output | Requirement | Owner seam |

@@ -11,7 +11,7 @@
 | Owning crates | `crates/nv-stx-telemetry/` (owner, L1: record/envelope/registry types, codecs, trace context, traffic accounting types, live-stream frame codecs, rate/merge rules, `TelemetrySource`/`Publisher`/`ExportSink` traits); `crates/nv-stx-kernel/` module `resources::audit` (co-owner: mandatory audit admission, ordering, protected spool, reserve tiers, sealing; MVP §16 L1085, §20 L1438); `providers/cp-006-telemetry-export/` (implementing provider: export, formatting, reports, alerts, audit delivery); `providers/cp-020-rack-telemetry/` (implementing provider: collectors, assignment planner, rack fast publishers, reliable 1 Hz baseline service) |
 | Consuming crates/services | Every crate that emits telemetry, notably `crates/nv-stx-runtime/` (installs the only tracing subscriber and log sink, SEAM-01 §3.13), `crates/nv-stx-object-io/`, `crates/nv-stx-metadata/`, `crates/nv-stx-format/`, `crates/nv-stx-locks/`, `crates/nv-stx-s3/`, `crates/nv-stx-rpc/` (carries `TraceContext` v1 as 32 opaque bytes and `AuditRef` as a wire message generated into `nv-stx-rpc`; no crate edge to `nv-stx-telemetry`, SEAM-08 §3.2), `crates/nv-stx-transport/` (consumes `TrafficClass`, `TransferPurpose`, `ByteBasis`), `crates/nv-stx-nvidia/`, `crates/nv-stx-topology/`, `crates/nv-stx-identity/`, `crates/nv-stx-auth/`, `crates/nv-stx-kms-client/`, `crates/nv-stx-kms-core/`, `crates/nv-stx-extension/`, `crates/nv-stx-plugin-sdk/`, `crates/nv-stx-mgmt-api/` (route payloads), `crates/nv-stx-console-proto/`, `crates/nv-stx-admission/`, `crates/nv-stx-backup/`, `crates/nv-stx-billing/` (display only), `crates/nv-stx-platform/`; providers `cp-005-backup/`, `cp-013-placement/`, `cp-014-xfs-store/`, `cp-015-nvidia-transport/`, `cp-019-tikv-metadata/`, `cp-021-s3/`, `cp-022-kms-adapters/`, `cp-023-admin/`; services `nv-stx-agent`, `nv-stx-lb`, `nv-stx-storage`, `nv-stx-kms`, `nv-stx-console`, `nv-stx-verifier`; tools `nv-stxctl`, `nv-stx-plugin`, `pdk-mcp`; `tests/scenarios/` |
 | Machine-readable schemas | golden fixtures under `schemas/telemetry/fixtures/`, `schemas/errors/tel.v1.toml` |
-| Planned schemas (created with the code that first needs them) | `schemas/telemetry/sensitivity-classes.v1.yaml`, `log-record.v1.schema.json`, `audit-event.v1.proto` (0.10), `audit-kinds.v1.toml` (0.10; written with a `.yaml` suffix before 0.10, §3.6), `audit-batch.v1.proto`, `metrics.v1.yaml`, `histogram-buckets.v1.yaml`, `prometheus-mapping.v1.yaml`, `otlp-export-profile.v1.md`, `trace-context.v1.layout.md`, `span-names.v1.yaml`, `telemetry-frames.v1.layout.md` (NVTB, NVTC, NVTF), `stage-meter.v1.schema.json` (the §3.12.1 bench line, 0.9), `racks-assignment.v1.schema.json`, `racks-snapshot.v1.schema.json`, `racks-stream.v1.schema.json`, `racks-session.v1.schema.json`, `footprint-report.v1.schema.json`, `observation.v1.schema.json`, `causal-explanation.v1.schema.json` (all to be created). `metrics.v1.yaml` (§3.11, CT-TEL-20) and `prometheus-mapping.v1.yaml` (§3.29) are each created by the first slice that emits a metric or serves `/metrics`; beside them, the CP-006 sink-configuration schema `schemas/config/telemetry-sink.v1.schema.json`: one sink, one scope, secret references only, and an `audit` flag that requires a durable-acknowledgment sink class (§6 `TEL_AUDIT_SINK_UNQUALIFIED`) (1.0, lane nv-stx3) |
+| Planned schemas (created with the code that first needs them) | `schemas/telemetry/sensitivity-classes.v1.yaml`, `log-record.v1.schema.json`, `audit-event.v1.proto` (0.10), `audit-kinds.v1.toml` (0.10; written with a `.yaml` suffix before 0.10, §3.6), `audit-batch.v1.proto`, `metrics.v1.toml` and `histogram-buckets.v1.toml` (both exist since #1396; TOML, owner ruling S422-R1; written `.yaml` before), `otlp-export-profile.v1.md`, `trace-context.v1.layout.md`, `span-names.v1.yaml`, `telemetry-frames.v1.layout.md` (NVTB, NVTC, NVTF), `stage-meter.v1.schema.json` (the §3.12.1 bench line, 0.9), `racks-assignment.v1.schema.json`, `racks-snapshot.v1.schema.json`, `racks-stream.v1.schema.json`, `racks-session.v1.schema.json`, `footprint-report.v1.schema.json`, `observation.v1.schema.json`, `causal-explanation.v1.schema.json` (the others to be created). The Prometheus mapping (§3.29) is "names unchanged" and has no mapping file (#1396); beside the registry, the CP-006 sink-configuration schema `schemas/config/telemetry-sink.v1.schema.json`: one sink, one scope, secret references only, and an `audit` flag that requires a durable-acknowledgment sink class (§6 `TEL_AUDIT_SINK_UNQUALIFIED`) (1.0, lane nv-stx3) |
 | Architecture sources | MVP §1 (L22, L24, L46, L50), §2 (L74), §3 (L82, L147-L152, L162, L171-L172, L189, L197-L206, L230-L236, L250, L260-L280), §4 (L310, L345, L349), §6 (L407, L413, L422, L434, L440, L456-L460, L482), §7 (L552, L570), §9 (L607), §10 (L649, L663, L667, L676, L678, L708, L726-L740), §11 (L762, L776-L778, L808-L814), §12 (L824, L828, L852-L854, L882, L892-L898, L910, L930, L938, L958, L973), §13 (L983), §14 (L1009), §15 (L1023-L1029, L1047, L1067, L1071, L1075), §16 (L1085-L1195), §18 (L1212, L1235, L1239, L1255, L1264, L1289, L1300-L1360), §19 (L1392, L1398, L1400), §20 (L1416, L1438, L1476-L1478, L1499, L1511, L1520, L1526, L1534-L1540), §21 (L1560-L1585), §22 (L1636-L1639), §23 (L1684-L1686, L1740); ADMIN §1 L17, §1.1 L31-L36, §1.2 L52-L54, §2 L85, §3 L97-L106, §3.1 L126, §4 L152, §5 L169, §5.1 L188, §6 L218, §7 L229-L241, §8 L254-L255, §9.3 L303-L304, §9.5 L338-L340, §9.7 L360-L364, §10 L374; MKT §1 L29-L52, §3 L79, L129, §4 L153, L165, §6 L207-L222, §8 L269, §9 L302-L454, §11 L549-L590, §12 L596-L624, §13 L669, §14 L675-L677, §16 L718-L729, §17 L753-L771; CPD intro L7-L9, L27, §1 L39, L53-L55, §2 L73, §3 L97, L123-L129, §4 L160-L163, L178-L183, §5 L194-L195, L220, §6 L261-L275; PDE §1 L17, §2 L25-L45, §3 L60-L66, §4 L74-L89, §5 L105-L125, §6 L135, §7 L139-L155, §8 L165-L171; DIST §2.1 L55-L63, §3 L86, §4 L121, §5 L134-L138; PCFG §1 L13-L15, §3 L56-L75, §4 L93-L95, §5 L107, §7 L197-L210; COV §1 L21, §2 L58-L62, §3 L73-L87, §4 L101-L120, §5 L136-L143, §6 L166-L186, §9 L220-L230; CONF §1.1 L40, §1.2 L50, §1.3 L71, §2 L86, §5.6 L241-L247, §5.7 L282, §9 L341-L353, §10 L361-L363, §12 L455-L456, §13 L499-L511, §14 L559-L585, §15.1 L617; NVI §2 L23-L97, §3 L128-L136, §4 L148, §5 L154-L160, §6 L166-L176; FPC §3 L52, §4.2 L74, §5 L100, §7 L139, §8 L160; FUTURE-FEATURES L17, FF-024 L200; CHECK §H3 L74, §Reviewed Areas L102, §Local Anchor Table L169, §External Anchor Table L224-L226; FUTURE-AI-DATA-CENTER-PLAN §1 L23, §3 L48, §4 L58; AI-DATA-FACTORY-FEATURE-GAPS §3.18 L201, §4 L267, §5 L282; for consistency only: SEAM-03 §3.4.5-§3.4.6 family registry, SEAM-12 listener registry |
 
 ## 1 Purpose and boundary
@@ -879,8 +879,8 @@ nvstx_<subsystem>_<name>[_<unit>][_total]        e.g. nvstx_s3_request_duration_
 |---|---|
 | `subsystem` is one token from the registry below; `name` is `[a-z][a-z0-9_]*`; total length ≤ 96 bytes | [PROPOSED] |
 | Units are base SI/Prometheus suffixes: `_seconds`, `_bytes`, `_ratio` (0..1 gauges only), `_total` for monotonic counters; no milliseconds or percentages in names | [PROPOSED] |
-| Every name is declared once in `schemas/telemetry/metrics.v1.yaml` with type, unit, labels, scope class, histogram set, owner seam and architecture source; code emits through a macro generated from that file, so an unregistered name does not compile (CT-TEL-20) | [PROPOSED] |
-| Owning seams contribute metrics as rows of `schemas/telemetry/metrics.v1.yaml` with `owner_seam`; there are no per-seam metric files (the same rule as audit kinds, §3.6). The per-seam files named before 31 Oct 2026 become rows of that file: SEAM-03 `md-metrics.v1.toml`, SEAM-09 `transport-metrics.v1.yaml`, SEAM-12 `net-metrics.v1.yaml`, SEAM-21 `adm-metrics.v1.toml`, and the metric entries of SEAM-15 `key-events.v1.toml` (its audit entries become rows of `audit-kinds.v1.yaml`). The owning seam fixes each row's name, labels and meaning under the rules of this section; TEL lints and generates | [PROPOSED] |
+| Every name is declared once in `schemas/telemetry/metrics.v1.toml` with type, unit, labels, scope class, histogram set, owner seam and architecture source; code emits through a macro generated from that file, so an unregistered name does not compile (CT-TEL-20) | [PROPOSED] |
+| Owning seams contribute metrics as rows of `schemas/telemetry/metrics.v1.toml` with `owner_seam`; there are no per-seam metric files (the same rule as audit kinds, §3.6). The per-seam files named before 31 Oct 2026 become rows of that file: SEAM-03 `md-metrics.v1.toml`, SEAM-09 `transport-metrics.v1.yaml`, SEAM-12 `net-metrics.v1.yaml`, SEAM-21 `adm-metrics.v1.toml`, and the metric entries of SEAM-15 `key-events.v1.toml` (its audit entries become rows of `audit-kinds.v1.yaml`). The owning seam fixes each row's name, labels and meaning under the rules of this section; TEL lints and generates | [PROPOSED] |
 | Names already proposed by neighbour seams are adopted with the registry prefix: SEAM-03 `nvstx_md_*`, SEAM-10 `nvstx_native_*`, SEAM-09 `nvstx_transport_*`; SEAM-04's `pf_*` names become `nvstx_pf_*` | [PROPOSED] |
 | Names are never reused or renamed; a replacement is added and the old one is marked deprecated for one minor version | [PROPOSED] |
 | Ratios such as compression or dedup ratio are exported as input/output byte counter pairs, never as averaged ratio gauges, because ratios cannot be aggregated | [ARCH] compression/dedup ratios required (MVP §16 L1093); form [PROPOSED] |
@@ -899,7 +899,7 @@ whose labels name an active mode, used for "active transform/provider modes with
 compatible histogram boundaries and sample counts; per-node p99 values are never averaged (MVP §16
 L1133).
 
-Histogram sets (`schemas/telemetry/histogram-buckets.v1.yaml`) [PROPOSED]:
+Histogram sets (`schemas/telemetry/histogram-buckets.v1.toml`) [PROPOSED]:
 
 | Set | Boundaries |
 |---|---|
@@ -912,7 +912,7 @@ Histogram sets (`schemas/telemetry/histogram-buckets.v1.yaml`) [PROPOSED]:
 cross-producted with object keys, chunk IDs, upload IDs, client IPs or arbitrary user metadata (MVP §16
 L1137); key IDs never form per-key series (MVP §16 L1097); no series per object (MVP §16 L1195);
 customer identifiers stay out of shared metrics (MVP §16 L1087). [PROPOSED] A label key is legal on a metric
-only when that metric's `metrics.v1.yaml` row declares it with a bounded enum (≤ 32 values, unless the row
+only when that metric's `metrics.v1.toml` row declares it with a bounded enum (≤ 32 values, unless the row
 justifies a larger closed registry, as `op` ≤ 64 does) or a bounded interned domain; the values forbidden by
 INV-TEL-08 are never label values. The keys below have registry-wide domains and scope restrictions: a metric
 that needs a different domain uses a different key, never the same key with other values:
@@ -941,10 +941,25 @@ system-scope series per node; label values ≤ 64 bytes. Overflow maps the exces
 `__overflow__` and increments `nvstx_tel_label_overflow_total{metric}`; it never drops the point or
 widens scope.
 
+[PROPOSED] As built (#1396, S4.22 step 1; owner rulings S422-R1..R6):
+
+- **Registry files.** The registry is `schemas/telemetry/metrics.v1.toml`, with the histogram sets in
+  `histogram-buckets.v1.toml`. They are TOML, not YAML, and a `metrics.v1.yaml` or `histogram-buckets.v1.yaml` named
+  anywhere means these files. The `cargo xtask codegen` generator `metrics-registry` lints them (CT-TEL-20) and writes
+  `crates/nv-stx-telemetry/src/metric/generated/metrics.rs`. `codegen --check` also fails on any `nvstx_<subsystem>_…`
+  token in Rust sources that is not a registered name.
+- **Prometheus mapping.** Names are unchanged and there is no mapping file. `nv_stx_telemetry::export::prometheus`
+  renders text format 0.0.4 for one export scope. A sample of another scope, or of a metric not exported in that
+  scope's class, fails the whole render.
+- **Overflow** (`metric::SeriesBudget`). A label value over 64 bytes, or outside its key's closed enum, becomes
+  `__overflow__`. A new series past the scope's limit becomes the metric's all-`__overflow__` series. One series per
+  metric allowed in the scope is reserved up front for that overflow series, so the active count never passes the
+  limit. Every such point counts in `nvstx_tel_label_overflow_total{metric}`.
+
 ### 3.12 Required metric catalogue
 
 [ARCH] content per the cited lines; [PROPOSED] names, types and labels. `ns` = namespace-private (S2), `sys`
-= system (S1), `opq` = opaque (S0). The full list lives in `metrics.v1.yaml`; this table is the M0 floor.
+= system (S1), `opq` = opaque (S0). The full list lives in `metrics.v1.toml`; this table is the M0 floor.
 
 | Metric | Type | Labels | Scope | Source service | Architecture basis |
 |---|---|---|---|---|---|
@@ -990,8 +1005,22 @@ and labels fixed in SEAM-21 §3.23 under the naming rules of §3.11).
 
 [PROPOSED] (0.16) The two `nvstx_auth_*` rows use the registered subsystem token `auth` (§3.11 has no `auz` token;
 names are never renamed once registered, so they are fixed here). Neither has a per-key, per-namespace, per-tenant
-or per-peer label. §3.11 requires every metric to be declared in `metrics.v1.yaml` before code emits it; until that
+or per-peer label. §3.11 requires every metric to be declared in `metrics.v1.toml` before code emits it; until that
 file exists these rows are the declaration, and no producer exports either counter before then.
+
+[PROPOSED] As built (#1396): `metrics.v1.toml` holds this table's rows, plus the three TEL self-metrics, 116 rows in
+all. Wherever this table leaves a type, histogram set, unit or label value list open (for example it says `mixed`, or
+gives a histogram without a set), the registry row's `note` records what it inferred, and each such note is owed a
+seam row. A label key that this table or §3.11 states without a value list is declared `interned:<what>` with the
+default bound 32 and marked `todo_domain = true`; its owning seam owes the domain. The registry records four reuse
+conflicts with §3.11's registry-wide domains, each registered on the registry-wide key until a seam row renames the
+key:
+
+- the erasure-coding `op` (encode, decode, reconstruct) against the registry-wide `op`;
+- `pf_disk_io`'s disk `op`, which is not an S3/MGT operation class;
+- the KMS operation label against the registry-wide `op`;
+- `md_txn`'s `outcome` (committed, conflict, ambiguous, aborted) and its transaction `class`, against the
+  registry-wide `outcome` and `TrafficClass`.
 
 #### 3.12.1 Stage meters and the bench line (0.9)
 
@@ -1878,7 +1907,7 @@ unavailable (MVP §16 L1195). Long-term history uses the authorized export path 
 |---|---|---|
 | Sink configuration | `S/observability/config`, `N/observability/config` and export/sink resources (routes SEAM-17); one sink is bound to exactly one scope; secrets are references only; namespace-owned telemetry settings use the shared schema engine on their canonical resource, never a second configuration database | [ARCH] routes (ADMIN §9.3 L303); secrets as references (ADMIN §5.1 L188); schema engine (MKT §9 L312; PCFG §3 L60) |
 | OTLP profile v1 | OTLP over HTTPS (protobuf), TLS 1.3; metrics with cumulative temporality and `start_time` = producer epoch start (resets visible); resource attributes `service.name`, `service.instance.id` = producer ID, `nvstx.scope`; logs and spans mapped field by field from §3.4/§3.13 | [ARCH] OTLP (CPD §3 L127); details [PROPOSED]; temporality/reset/overlap concerns (CHECK §External Anchor Table L226) |
-| Prometheus mapping | `prometheus-mapping.v1.yaml`: names unchanged (already Prometheus form), `_total` counters, histogram `_bucket/_sum/_count`; served by the scoped `/metrics` route of the management host in text exposition format for that scope only | [ARCH] mapping published (CPD §3 L127); route (ADMIN §9.3 L303); format [PROPOSED] |
+| Prometheus mapping | names unchanged (already Prometheus form; no mapping file, #1396 `export::prometheus`), `_total` counters, histogram `_bucket/_sum/_count`; served by the scoped `/metrics` route of the management host in text exposition format for that scope only | [ARCH] mapping published (CPD §3 L127); route (ADMIN §9.3 L303); format [PROPOSED] |
 | Spool | Per sink, bounded bytes (default 64 MiB per node, 4 MiB per namespace sink), oldest-first drop for P1/P3/P4 with a counted gap; P2 audit is never dropped (cursor-based, R1 stays until acknowledged) | [ARCH] audit never discarded (CPD §3 L129); numbers [PROPOSED] |
 | Reconnect | Exponential backoff with jitter, 1 s to 5 min | [ARCH] bounded (CPD §3 L129); numbers [PROPOSED] |
 | Alerts | Rule sets per scope; built-in rules: `IngressFailureReserveLow` (before a tier or rack pool exhausts its qualified failure reserve), `BackupRpoExceeded`, `UnderProtectedData`, `AuditReserveLow`, `AuditExportLag`, `TelemetryCoverageIncomplete`, `ClockUnqualified`, `KmsQuorumAtRisk`, `AdmissionExpiring` | [ARCH] reserve alert (MVP §16 L1101); RPO alert or throttle (MVP §14 L1009); others [PROPOSED] |
@@ -2121,7 +2150,7 @@ Code enforcing an invariant carries `// SEAM-18 INV-TEL-NN: <reason>` (brief §4
 | INV-TEL-44 | Development mode, its epoch and any signature bypass are explicit in every deployment and test record [ARCH] (MVP §3 L250; MVP §4 L310); every audit event produced in that mode also carries mode and epoch [PROPOSED] | [ARCH] / [PROPOSED] as marked | CT-TEL-18 |
 | INV-TEL-45 | The root trace ID of an external request equals its `RequestId`; a client-supplied `traceparent` is never adopted as the trace ID | [PROPOSED] (SEAM-07 INV-S3-40) | CT-TEL-01 |
 | INV-TEL-46 | No baggage or free-form context crosses a service boundary in `TraceContext` | [PROPOSED] | CT-TEL-02 |
-| INV-TEL-47 | Every emitted metric name is registered in `metrics.v1.yaml` with type, unit, labels and scope; unregistered names do not compile | [PROPOSED] | CT-TEL-20 |
+| INV-TEL-47 | Every emitted metric name is registered in `metrics.v1.toml` with type, unit, labels and scope; unregistered names do not compile | [PROPOSED] | CT-TEL-20 |
 | INV-TEL-48 | Every live frame carries schema version, scope binding, topology revision, measurement interval, observation source, coverage/freshness and publication time | [ARCH] (MVP §16 L1111, L1161, L1191) | CT-TEL-23 |
 | INV-TEL-49 | A partition produces visible stale/gap state and snapshot recovery, never a claimed delivery guarantee | [ARCH] (MVP §18 L1314; MVP §16 L1159) | CT-TEL-35 |
 | INV-TEL-50 | Access-log export output is excluded from its own input (no recursive logging), and mandatory audit is independent of owner-controlled export | [ARCH] (COV §6 L186; FPC §7 L139; FUTURE-FEATURES FF-024 L200) | CT-TEL-45 |
@@ -2139,7 +2168,7 @@ Code enforcing an invariant carries `// SEAM-18 INV-TEL-NN: <reason>` (brief §4
 | Audit envelope | `schema_version`, protobuf field numbers | Add optional fields with new numbers; add kinds | Reuse field numbers; change digest input | A reader that meets an unknown **required** feature flag in `details` rejects verification of that event and reports it, never strips it; unknown kinds are kept verbatim | [ARCH] reject unknown required (MVP §4 L333, MVP §4 L349); mechanism [PROPOSED] |
 | Audit kinds | registry code | Append | Reuse a code | Unknown code rendered as `unknown(<code>)`, retained | [PROPOSED] |
 | Audit batch | layout version in stream head | New layout version for new streams; old batches stay verifiable forever | Changing an existing batch | Verifier refuses unknown layout versions (alarm) | [PROPOSED] |
-| Metric registry | `metrics.v1.yaml` version + names | Add metrics, add enum label values | Rename, change type/unit/labels | New metric names never reuse old ones; deprecated names kept one minor version | [PROPOSED] |
+| Metric registry | `metrics.v1.toml` version + names | Add metrics, add enum label values | Rename, change type/unit/labels | New metric names never reuse old ones; deprecated names kept one minor version | [PROPOSED] |
 | Trace context | `version` byte | Use reserved flag bits with a negotiated feature | Layout change | Unknown version: start a new root with a link to nothing; count `nvstx_tel_trace_context_rejected_total` | [PROPOSED] |
 | NVTB/NVTC/NVTF frames | magic + `version` byte | New entry kinds/levels (receivers skip unknown kinds via fixed 32-byte entry size), new flag bits | Header layout change (new version) | Unknown version or entry kind: discard that frame/entry and count it; never guess | [PROPOSED] |
 | Snapshot/SSE/assignment/session JSON | `schema` / `schema_revision` | Add optional fields and event types | Removing fields; changing semantics | Clients ignore unknown event types; unknown **required** `schema_revision` → client resets and reports `TEL_SCHEMA_UNSUPPORTED` | [PROPOSED] |
@@ -2343,7 +2372,7 @@ L141). Results use `valid`/`failed`/`NO DATA` (COV §2 L62).
 | CT-TEL-17 | Every management mutation (including rejected privilege escalation) produces an audit event with all ADMIN §3 L106 fields | real-card | DEV-0, M1 |
 | CT-TEL-18 | Development mode: every deployment and test record carries mode, `development_epoch` and signature-bypass state; every audit event produced in that mode carries mode and `development_epoch` | real-card | DEV-0 |
 | CT-TEL-19 | Export failure, span ring overflow or log sink failure never changes an S3 or management outcome | real-card | DEV-1 |
-| CT-TEL-20 | Every emitted metric name exists in `metrics.v1.yaml`; registry lint (units, suffixes, label domains, scope class) | unit (CI) | M0 |
+| CT-TEL-20 | Every emitted metric name exists in `metrics.v1.toml`; registry lint (units, suffixes, label domains, scope class) | unit (CI) | M0 |
 | CT-TEL-21 | Cardinality: labels never include request/transfer/object/chunk/upload IDs, client IPs or key IDs; overflow to `__overflow__` under a synthetic million-key workload | unit + real-card | DEV-1 |
 | CT-TEL-22 | Histogram aggregation across producers equals the histogram of the union; no averaged percentiles in any API | unit | M0 |
 | CT-TEL-23 | NVTB/NVTC/NVTF golden fixtures and fuzzing (truncated, oversized, unknown version, unknown entry kind) | golden-fixture + fuzz | M0 |
@@ -2398,7 +2427,7 @@ L141). Results use `valid`/`failed`/`NO DATA` (COV §2 L62).
 |---|---|---|
 | SEAM-01 workspace-crates (WS) | Owns crate layering and dependency allowlists | `nv-stx-telemetry` at L1; only `nv-stx-runtime` installs subscribers; QUIC stack and `rustls` for CP-020 need allowlist entries (OD-TEL-06) |
 | SEAM-02 domain-model (DM) | Identity and generation types | `RequestId` (canonical `rq_` text in `x-amz-request-id` and logs), `NodeId`, `RackId`, `TopologyGeneration`, `DevelopmentEpoch`; TEL ID kinds `0x00A0`-`0x00A8` (`ProducerId`, `PublisherId`, `ShardId` and `TelemetrySessionTicketId` are ordinary `TypedId`s, §3.18); `AssignmentGeneration` requested as a §3.8 generation (§13); DM IDs do not implement `MetricLabelValue`; `ClaimClass` declared in `nv-stx-types` |
-| SEAM-03 metadata-store (MD) | Stores T1/T2 audit sources, sealed batches, assignment descriptor, baseline lease | Outbox `audit.required`, mandatory consumer `audit-sealer`, audit families allocated in SEAM-03 §3.4.4-§3.4.6 (§13), existing infrastructure family `0x11 TelemetryAssignment` with a 16-byte `shard_id` (OD-TEL-20), `nvstx_md_*` metrics of SEAM-03 §3.24 as rows of `metrics.v1.yaml`; the CP-019 LB adapter's `AppendMeterCheckpoint` carries `ProducerKind` as its `u8` code (1 = `LbRelay`, SEAM-03 §3.16), with no `nv-stx-metadata` → `nv-stx-telemetry` edge |
+| SEAM-03 metadata-store (MD) | Stores T1/T2 audit sources, sealed batches, assignment descriptor, baseline lease | Outbox `audit.required`, mandatory consumer `audit-sealer`, audit families allocated in SEAM-03 §3.4.4-§3.4.6 (§13), existing infrastructure family `0x11 TelemetryAssignment` with a 16-byte `shard_id` (OD-TEL-20), `nvstx_md_*` metrics of SEAM-03 §3.24 as rows of `metrics.v1.toml`; the CP-019 LB adapter's `AppendMeterCheckpoint` carries `ProducerKind` as its `u8` code (1 = `LbRelay`, SEAM-03 §3.16), with no `nv-stx-metadata` → `nv-stx-telemetry` edge |
 | SEAM-04 persistence-format (PF) | Metrics and isolation alarms | `nvstx_pf_*` names; `pf.ownership.mismatch` audit |
 | SEAM-05 object-io-protocol (IO) | Emits mutation audit (E11) and phase spans | `AuditAdmission::attach`, phase spans keyed by the SEAM-05 `IoStep` enum (`W1`..`W7`, `R1`..`R7`; requested, §13), `publication` state attribute. SEAM-05 OD-IO-18 is closed (SEAM-05 0.2, with this seam): a publication's audit source is its T1 `audit.required` event in the commit transaction (§3.7), and its export is this seam's R1 sealing and R2 copies |
 | SEAM-06 locking-fencing (LK) | Emits `lk.*` audit; owns time policy | `ClockQualityStamp` values; OD-LK-13 fan-out |
@@ -2415,7 +2444,7 @@ L141). Results use `valid`/`failed`/`NO DATA` (COV §2 L62).
 | SEAM-17 management-api (MGT) | Routes for audit, observability, racks, sessions, `D/` explanations | Payload schemas from this seam; route paths flagged. 0.10: `mgt.claim.renewed` and `mgt.local_only.refused` (owner SEAM-17) and their `details` (`MgtCommon`, `MgtClaimRenewed`, `MgtLocalOnlyRefused`), held in `audit-event.v1.proto` until SEAM-17 publishes them; the numeric MGT operation codes of field 10 and the refusal folding's route side are SEAM-17's (requested, §13) |
 | SEAM-19 deployment-runtime (DEP) | Process model, file paths, core state budget split, journal format | Log/audit bounds; CP-006/CP-020 processes; OD-TEL-17; `nv-stx-helper`/`nv-stx-updater` outcomes as `dep.helper.*`/`dep.upgrade.*` on J1 |
 | SEAM-20 errors-retries (ERR) | Code registry and mappings | `TEL_*` codes (§6) in `schemas/errors/tel.v1.toml` (domain `0x12`); management problem mapping (§3.21 there); log `err` object `{code, kind, retry, effect, guard?, origin?}`, `attempt` and `idem_fp` carry the SEAM-20 §3.27 values; `err` metric rows |
-| SEAM-21 admission-quotas (ADM) | Reserves, fairness, overload | Audit reserve tiers, telemetry/session ceilings, `nvstx_adm_*` rows contributed to `metrics.v1.yaml` (names and labels fixed in SEAM-21 §3.23) |
+| SEAM-21 admission-quotas (ADM) | Reserves, fairness, overload | Audit reserve tiers, telemetry/session ceilings, `nvstx_adm_*` rows contributed to `metrics.v1.toml` (names and labels fixed in SEAM-21 §3.23) |
 | SEAM-22 kms-service (KMS) | KMS audit store and quorum | `kms.*` kinds, K1 path; the K1 store follows the §3.9 reserve tiers and raises `TEL_AUDIT_RESERVE_FULL`, with KMS exemptions (revocation always commits) recorded by SEAM-22 |
 | SEAM-23 console-distribution (CON) | Console audit and channel trace propagation | `con.*` kinds, C1 path, `parent_untrusted` |
 | SEAM-24 backup-recovery (BAK) | Backup audit and RPO lag | `bak.*` kinds, `nvstx_backup_rpo_lag_seconds` |
