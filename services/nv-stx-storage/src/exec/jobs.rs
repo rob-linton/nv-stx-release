@@ -12,9 +12,12 @@
 //!
 //! Each transition logs one `ext.job` line (job, state, fence, attempt): the job's state on the storage log.
 //! Residuals of this slice (SEAM-16 §3.18): no idempotency key, binding, dependencies, outputs, cancellation or
-//! dead-letter yet (attempts are counted, never exhausted); a retry is due at once, not on the `ext.job` backoff.
+//! dead-letter yet (attempts are counted, never exhausted). Slice 3 retries on the SEAM-20 §3.12 `ext.job` backoff
+//! ([`Jobs::finish`]); past its 5 attempts the job keeps retrying, its delay still doubling up to the 5 min cap
+//! (reached at attempt 10), until dead-letter lands.
 //! [`Jobs::unfinished`] (slice 2) pages the queue index so a restarted coordinator resumes the jobs it left. The lease refusal is coded `MD_LEASE_FENCED` (kind `fenced`) until SEAM-16 §6.1's
 //! `EXT_LEASE_FENCED` is registered.
+use nv_stx_errors::backoff::EXT_JOB;
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
@@ -232,7 +235,9 @@ impl Jobs {
         .map(|_| ())
     }
 
-    /// Ends the attempt under `lease`: `succeeded` when `done` (and off the queue), else `retryable` and due now.
+    /// Ends the attempt under `lease`: `succeeded` when `done` (and off the queue), else `retryable` and due after the
+    /// SEAM-20 §3.12 `ext.job` delay for its attempt count (1 s doubling to 5 min, ±20 %); the queue index entry moves
+    /// to that due time, so no claimer takes the retry before it.
     pub(crate) async fn finish<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -242,6 +247,7 @@ impl Jobs {
         done: bool,
     ) -> Result<JobState, NvStxError> {
         let holder = self.holder;
+        let draw = jitter_draw();
         let j = self
             .step(md, scope, bucket, lease.job, |b, now| {
                 held(b, &holder, lease, now)?;
@@ -249,7 +255,10 @@ impl Jobs {
                     b.state = u32::from(JobState::Succeeded.code());
                 } else {
                     b.state = u32::from(JobState::Retryable.code());
-                    b.next_due_ms = now;
+                    // the retry waits out its `ext.job` backoff (SEAM-20 §3.12)
+                    let wait = u64::try_from(EXT_JOB.delay(b.attempts, draw).as_millis())
+                        .unwrap_or(u64::MAX);
+                    b.next_due_ms = now.saturating_add(wait);
                 }
                 Ok(())
             })
@@ -437,6 +446,19 @@ fn fenced(job: JobId, why: &'static str) -> NvStxError {
 fn internal(why: &'static str) -> NvStxError {
     tracing::warn!(why, "ext.job: a step was refused");
     NvStxError::builder(err::ERR_INTERNAL).build()
+}
+
+/// One uniform draw for the backoff jitter, from the OS CSPRNG. If the source fails, the lowest draw (the delay's
+/// lower bound, never zero for `ext.job`): only the spread is lost, never the wait.
+fn jitter_draw() -> u64 {
+    let mut b = [0u8; 16];
+    if OsEntropy::new().fill(&mut b).is_err() {
+        tracing::warn!("ext.job: no entropy for the backoff jitter; the lowest delay is used");
+        return 0;
+    }
+    let mut w = [0u8; 8];
+    w.copy_from_slice(&b[..8]);
+    u64::from_le_bytes(w)
 }
 
 fn ns(ms: u64) -> i64 {

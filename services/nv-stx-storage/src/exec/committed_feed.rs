@@ -13,8 +13,9 @@
 //!    HookDelivery job (WP-D2-04 task 2, [`super::jobs`]): the event is enqueued as a Job `0x82` (once per event while
 //!    this process runs), claimed under a lease, heartbeated (`running`) before the observer is called, checkpointed
 //!    with the observer's answer and finished `succeeded`; a refused step (a lease another holder holds, or one that
-//!    expired while the observer ran) is an undelivered event, and the job is claimed again on the next tick. Before
-//!    this process first drains a namespace, it reads the namespace's unfinished jobs from the JobQueueIndex, so after
+//!    expired while the observer ran) is an undelivered event, and the job is claimed again on a later tick (a
+//!    `retryable` job once its `ext.job` backoff is due). Before this process first drains a namespace, it reads the
+//!    namespace's unfinished jobs from the JobQueueIndex, so after
 //!    a restart an event is delivered as the job it already has (taken over once a dead holder's lease lapsed);
 //! 3. a second transaction advances `acked_order` to the last event delivered (guarded by the row's revision) and
 //!    commits.
