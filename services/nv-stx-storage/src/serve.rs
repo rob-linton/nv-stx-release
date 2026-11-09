@@ -48,6 +48,8 @@ pub(crate) enum StartError {
     Config(String),
     /// A start step failed and a restart would not fix it (a live socket at the path, a bind failure): exit 70.
     Internal(String),
+    /// A condition a restart can clear (the kernel clock not yet synchronised at a product start): exit 75.
+    Temporary(String),
 }
 
 impl StartError {
@@ -55,6 +57,7 @@ impl StartError {
         match self {
             StartError::Config(_) => 78,
             StartError::Internal(_) => 70,
+            StartError::Temporary(_) => nv_stx_runtime::exit::TEMPORARY,
         }
     }
 }
@@ -62,7 +65,9 @@ impl StartError {
 impl core::fmt::Display for StartError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            StartError::Config(s) | StartError::Internal(s) => f.write_str(s),
+            StartError::Config(s) | StartError::Internal(s) | StartError::Temporary(s) => {
+                f.write_str(s)
+            }
         }
     }
 }
@@ -477,20 +482,31 @@ async fn start_and_serve(
     );
     // S1.23 P9: a product identity (`[identity.store]`) is checked at the synchronised kernel clock (SEAM-06 OD-LK-25
     // widened to storage's start-up identity checks), its two secret rings installed and its bootstrap statement
-    // verified, before anything is written; any refusal is 78, never on the system clock and never READY
+    // verified, before anything is written; an unsynchronised clock is 75 (restarted until it syncs, XO ruling of 10
+    // November 2026) and any other refusal 78, never on the system clock and never READY
     let _product = match &cfg.identity_store {
         None => None,
         Some(store) => {
             let p = crate::product_start::check(store, crate::product_start::synced_clock)
-                .map_err(|e| {
-                    // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
-                    tracing::error!(
-                        rule = "DEP_CONFIG_INVALID",
-                        od = "OD-LK-25",
-                        reason = %e,
-                        "identity.store: the product start was refused; storage is not started"
-                    );
-                    StartError::Config(e)
+                .map_err(|e| match e {
+                    crate::product_start::Refused::Unsynced(e) => {
+                        tracing::error!(
+                            od = "OD-LK-25",
+                            reason = %e,
+                            "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
+                        );
+                        StartError::Temporary(e)
+                    }
+                    crate::product_start::Refused::Config(e) => {
+                        // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
+                        tracing::error!(
+                            rule = "DEP_CONFIG_INVALID",
+                            od = "OD-LK-25",
+                            reason = %e,
+                            "identity.store: the product start was refused; storage is not started"
+                        );
+                        StartError::Config(e)
+                    }
                 })?;
             tracing::info!(
                 rings = p.rings.len(),
