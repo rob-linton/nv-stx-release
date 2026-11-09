@@ -65,11 +65,6 @@ pub(crate) const MARKER: &str = "ceiling-not-crash-safe";
 pub(crate) const READ_BARRIER: Duration = Duration::from_secs(5);
 /// The most background publications in flight in this process; past it a PUT takes the normal path.
 pub(crate) const MAX_PENDING: usize = 256;
-/// Residual (a) (option (A) promotion, XO ruling): the margin the start's commit-clock seed adds to the TSO
-/// (`route_put::tso_seed_ns`). S6.22 slice A: with option (A) configured every commit time is a TSO's
-/// (`route_put::ordered_at_ns`), so the margin covers only heads a run with option (A) off stamped from a wall clock
-/// ahead of PD's; the skew guard it once bounded is retired (no node clock orders anything).
-pub(crate) const TSO_SKEW_MARGIN: Duration = Duration::from_secs(2);
 
 /// The start's bench gate: `Ok(None)` when the config does not ask for the ceiling; `Ok(Some(_))`, with one WARN line,
 /// when it does and `marker` (the environment's [`MARKER_ENV`]) is [`MARKER`].
@@ -101,14 +96,29 @@ pub(crate) fn gate(
 /// A key's place in its bucket.
 type KeyRef = (BucketId, Vec<u8>);
 
+/// The most keys whose highest answered stamp [`State`] keeps for [`KeyWriterFence::issue`]'s check (a bed process
+/// writes many keys; the map never grows past this). A key evicted from it has no place and no writer, so every one of
+/// its answered stamps was issued before any later writer's fence was granted and is below that writer's TSO by PD's
+/// strict monotonicity alone.
+const ANSWERED_STAMPS: usize = 16 * MAX_PENDING;
+
 #[derive(Debug, Default)]
 struct State {
     /// The tickets of each bucket's unfinished background publications (the read barrier; E4: a reader waits only for
     /// the tickets taken before it arrived, never for the bucket to drain to zero).
     buckets: HashMap<BucketId, BTreeSet<u64>>,
-    /// The tickets of each key's unfinished publications: those whose commit time was issued in issue order (which is
-    /// their publication order, [`BenchAck::issue`]), behind any not issued yet. Not sorted by ticket number.
+    /// The tickets of each key's unfinished publications, which is their publication order: the issued ones in order of
+    /// their raw stamps ([`BenchAck::issue`]), each behind every ticket not yet issued that was placed before its issue.
+    /// Not sorted by ticket number.
     keys: HashMap<KeyRef, VecDeque<u64>>,
+    /// The raw stamp ([`super::route_put::tso_ns`]) of each issued ticket still queued in [`Self::keys`].
+    stamps: HashMap<u64, i64>,
+    /// SEAM-05 ruling (b), item 3: each key's highest answered stamp, for [`KeyWriterFence::issue`]'s fail-closed check.
+    /// Bounded: at most [`ANSWERED_STAMPS`] keys, the oldest-entered key with no place and no writer evicted first
+    /// ([`State::remember_answered`]).
+    answered: HashMap<KeyRef, i64>,
+    /// The keys of [`Self::answered`] in the order they entered it.
+    answered_order: VecDeque<KeyRef>,
     /// E1: the DeleteBuckets in flight, per bucket ([`DeleteFence`]); a PUT of such a bucket takes no early place.
     deleting: HashMap<BucketId, usize>,
     /// S6.19 (automatic fallback, §9.12.4 item 2): the buckets whose PUTs take two-sync (versioned at the start's read;
@@ -119,6 +129,32 @@ struct State {
     writers: HashMap<KeyRef, usize>,
     total: usize,
     next: u64,
+}
+
+impl State {
+    /// Records `stamp` as an answered stamp of `k` (its highest one is kept), then evicts down to [`ANSWERED_STAMPS`]
+    /// keys, oldest-entered first, never a key that still has a place or a writer (those are re-queued).
+    fn remember_answered(&mut self, k: &KeyRef, stamp: i64) {
+        match self.answered.get_mut(k) {
+            Some(at) => *at = (*at).max(stamp),
+            None => {
+                self.answered.insert(k.clone(), stamp);
+                self.answered_order.push_back(k.clone());
+            }
+        }
+        let mut turns = self.answered_order.len();
+        while self.answered.len() > ANSWERED_STAMPS && turns > 0 {
+            turns -= 1;
+            let Some(old) = self.answered_order.pop_front() else {
+                break;
+            };
+            if self.keys.contains_key(&old) || self.writers.contains_key(&old) {
+                self.answered_order.push_back(old);
+            } else {
+                self.answered.remove(&old);
+            }
+        }
+    }
 }
 
 /// The process's background publications (one per active start).
@@ -137,6 +173,8 @@ pub(crate) struct BenchAck {
     /// key writer takes [`fence_key_writer`]; the name stays generic because a cluster build (S6.23) makes it a
     /// counted normal outcome. Never counted for the crash replay's Superseded.
     answered_publications_superseded: AtomicU64,
+    /// S6.22 slice A2: eligible PUTs over a head with no raw TSO stamp (`HeadOrder::PreTso`), taken two-sync once.
+    pre_tso: AtomicU64,
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
@@ -290,22 +328,36 @@ impl BenchAck {
     }
 
     /// The commit time of the one-sync PUT holding `ticket`, whose permit view (read after its place was taken,
-    /// [`Self::admit`]) carried TSO `order_ts`: `COMMIT_CLOCK.issue(tso_ns(order_ts))` under the state lock, which is
-    /// also the lock a key writer's time is issued under ([`KeyWriterFence::issue`]). Only the issue runs under the
-    /// lock, never the TSO read (an RPC). The ticket moves to the back of its key's queue, so a key's publications run
-    /// in the order of their commit times even when two PUTs of the key issue out of place order. Requires a ticket,
-    /// which only [`Self::admit`] makes; a ticket already finished is no longer queued, and only gets a time.
+    /// [`Self::admit`]) carried TSO `order_ts`: its raw stamp `tso_ns(order_ts)`, never lifted (SEAM-05 owner ruling
+    /// (b) over main's A2, q85), which `COMMIT_CLOCK` only observes. It is recorded under the state lock, which is also
+    /// the lock a key writer's time is issued under ([`KeyWriterFence::issue`]). Only the record runs under the lock,
+    /// never the TSO read (an RPC).
+    ///
+    /// The ticket moves to its stamp's position in its key's queue: in front of the first issued ticket with a later
+    /// stamp, else to the back. Tickets not issued yet are passed over, never overtaken from behind: one placed before
+    /// this issue either stays ahead of this ticket or reads a later TSO than every issued ticket ahead of it. So a
+    /// key's publications run in stamp order even when two PUTs of the key issue out of stamp order, and an answered PUT
+    /// is never superseded by a lower-stamped later publication (SEAM-18 INV-TEL-02). Requires a ticket, which only
+    /// [`Self::admit`] makes; a ticket already finished is no longer queued, and only gets its stamp.
     pub(crate) fn issue(&self, ticket: &Ticket, order_ts: u64) -> i64 {
+        let stamp = super::route_put::ordered_at_ns(order_ts);
         let mut s = self.lock();
         let k = (ticket.bucket, ticket.key.clone());
-        if let Some(q) = s.keys.get_mut(&k)
+        let State { keys, stamps, .. } = &mut *s;
+        if let Some(q) = keys.get_mut(&k)
             && let Some(i) = q.iter().position(|x| *x == ticket.seq)
         {
             q.remove(i);
-            q.push_back(ticket.seq);
+            // SEAM-05 INV-IO-45: a key's answered versions publish in the order of their raw stamps
+            let at = q
+                .iter()
+                .position(|x| stamps.get(x).is_some_and(|later| *later > stamp))
+                .unwrap_or(q.len());
+            q.insert(at, ticket.seq);
+            stamps.insert(ticket.seq, stamp);
         }
-        // SEAM-05 INV-IO-45: a key's answered versions are ordered by the commit times issued here, in queue order
-        super::route_put::COMMIT_CLOCK.issue(super::route_put::tso_ns(order_ts))
+        s.remember_answered(&k, stamp);
+        stamp
     }
 
     fn place(&self, s: &mut State, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
@@ -366,6 +418,7 @@ impl BenchAck {
         if empty {
             s.keys.remove(&k);
         }
+        s.stamps.remove(&t.seq);
         let zero = s.buckets.get_mut(&t.bucket).is_some_and(|q| {
             q.remove(&t.seq);
             q.is_empty()
@@ -458,8 +511,26 @@ impl BenchAck {
         }
     }
 
+    /// S6.22 slice A2: an eligible PUT found its key's head stamped before raw TSO ordering and took two-sync once.
+    pub(crate) fn pre_tso_two_sync(&self) {
+        let n = self
+            .pre_tso
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, "S6.22 A2: a pre-TSO head; this PUT takes two-sync once");
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// The count of [`Self::pre_tso_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn pre_tso_count(&self) -> u64 {
+        self.pre_tso.load(Ordering::Relaxed)
+    }
+
     /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path, superseded
-    /// after the answer).
+    /// after the answer, pre-TSO).
     pub(crate) fn log_counts(&self) {
         tracing::info!(
             published = self.published.load(Ordering::Relaxed),
@@ -468,6 +539,7 @@ impl BenchAck {
             answered_publications_superseded = self
                 .answered_publications_superseded
                 .load(Ordering::Relaxed),
+            pre_tso = self.pre_tso.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
     }
@@ -699,14 +771,64 @@ pub(crate) struct KeyWriterFence {
     key: KeyRef,
 }
 
+/// Where a key writer's commit time comes from: the caller says so, because a raw TSO stamp and a wall-clock time are
+/// issued differently (SEAM-05 owner ruling (b)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitAt {
+    /// A PD TSO (option (A) configured): the raw [`super::route_put::tso_ns`] stamp, never lifted; the commit clock
+    /// only observes it.
+    Tso(u64),
+    /// The bed's wall clock in ns (option (A) off): `COMMIT_CLOCK.issue`, the only path that still lifts.
+    Wall(i64),
+}
+
+/// SEAM-05 owner ruling (b), item 3: [`KeyWriterFence::issue`] refused a commit time that is not strictly later than
+/// the key's highest answered stamp. Reachable only through a bug (see [`KeyWriterFence::issue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyWriterTimeRefused {
+    /// The writer's commit time.
+    pub(crate) at: i64,
+    /// The key's highest answered stamp.
+    pub(crate) answered: i64,
+}
+
+impl KeyWriterTimeRefused {
+    /// The refusal as the writer's internal error (`ERR_INTERNAL`: nothing written), logged once at ERROR.
+    pub(crate) fn into_error(self) -> NvStxError {
+        tracing::error!(
+            at = self.at,
+            answered = self.answered,
+            "storage: a key writer's commit time is not later than the key's answered stamp; the write is refused \
+             (a bug: PD's TSO is strictly increasing and the fence's TSO is read after the grant)"
+        );
+        NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build()
+    }
+}
+
 impl KeyWriterFence {
-    /// The writer's commit time for `at_ns` (its TSO's [`super::route_put::tso_ns`], or the wall clock with option (A)
-    /// off): `COMMIT_CLOCK.issue(at_ns)` under the state lock, so it is later than every answered PUT of the key (each
-    /// issued under the same lock and settled before the fence was granted) and no one-sync PUT of the key takes a time
-    /// after it while the fence lives. The caller reads `at_ns` (an RPC) before, outside the lock.
-    pub(crate) fn issue(&self, at_ns: i64) -> i64 {
-        let _held = self.ack.lock();
-        super::route_put::COMMIT_CLOCK.issue(at_ns)
+    /// The writer's commit time from `at`, decided under the state lock, so no one-sync PUT of the key takes a time
+    /// after it while the fence lives. The caller reads the TSO (an RPC) before, outside the lock.
+    /// - [`CommitAt::Tso`]: the raw stamp `tso_ns(ts)`, observed by `COMMIT_CLOCK`, never lifted (SEAM-05 owner ruling
+    ///   (b) over main's A2, q85);
+    /// - [`CommitAt::Wall`]: `COMMIT_CLOCK.issue(wall)` (option (A) off), as `route_put::committed_at_ns`.
+    ///
+    /// # Errors
+    /// SEAM-05 INV-IO-45 (fail closed): the time is not strictly later than the key's highest answered stamp
+    /// ([`BenchAck::issue`]). This is reachable only through a bug: every answered PUT of the key issued its stamp from a
+    /// TSO read before this fence was granted (a place asked for after the mark is refused, and one taken before it is
+    /// waited for), the writer reads its TSO after the grant, and PD's TSO is strictly increasing. Refused rather than
+    /// lifted, because a lifted stamp is no longer PD's order on other nodes.
+    pub(crate) fn issue(&self, at: CommitAt) -> Result<i64, KeyWriterTimeRefused> {
+        let s = self.ack.lock();
+        let at = match at {
+            CommitAt::Tso(ts) => super::route_put::ordered_at_ns(ts),
+            CommitAt::Wall(wall) => super::route_put::COMMIT_CLOCK.issue(wall),
+        };
+        // SEAM-05 INV-IO-45: a fenced writer is strictly later than every answered PUT of its key, or it is refused
+        match s.answered.get(&self.key) {
+            Some(&answered) if at <= answered => Err(KeyWriterTimeRefused { at, answered }),
+            _ => Ok(at),
+        }
     }
 }
 
@@ -739,8 +861,9 @@ impl Drop for KeyWriterFence {
 ///
 /// E3b-2 HIGH-2 fix: a one-sync PUT takes its place before its permit view and its commit time after it
 /// ([`BenchAck::admit`], then [`BenchAck::issue`]). A place registered before the mark stays in the key's queue until
-/// its publication finished, which is after its issue, so step 2 waits for that issue too and T_A < T_C (one monotonic
-/// clock); a place asked for after the mark is refused. No place exists between a view read and its issue that this
+/// its publication finished, which is after its issue, so step 2 waits for that issue too and T_A < T_C (PD's strictly
+/// increasing TSO, both raw; a T_C that is not later is refused, [`KeyWriterFence::issue`]); a place asked for after
+/// the mark is refused. No place exists between a view read and its issue that this
 /// gate cannot see.
 ///
 /// Callers today: the normal-path PUT (`route_put::bench_permit`) and CompleteMultipartUpload (`ExecHost`'s Complete
@@ -861,6 +984,9 @@ pub(crate) struct Job {
     pub(crate) manifest_id: ManifestId,
     pub(crate) etag: Vec<u8>,
     pub(crate) committed_at_ns: i64,
+    /// S6.23 A2: `committed_at_ns` is a raw TSO stamp of this process (a live early answer); `false` for a replayed
+    /// carrier, whose stamp may predate A2 (lifted), so its head reads pre-TSO and the key's next PUT takes two-sync.
+    pub(crate) tso_ordered: bool,
     pub(crate) placement_generation: u64,
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
@@ -966,8 +1092,10 @@ pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const POISON_ATTEMPTS: u32 = 3;
 
-/// Option (A), S6.22 slice A (review MED-1): seeds the commit clock past every existing head from the start's TSO `ts`
-/// (its physical time + the margin) and answers it, the lock sweeps' bound too. No TSO is a failed start attempt
+/// Option (A), S6.22 slice A (review MED-1; A2: no margin): records the start's TSO `ts` on the commit clock (its
+/// `latest`, the replay floor's bound) and answers it, the lock sweeps' bound too. Order stamps are raw TSOs
+/// (`route_put::ordered_at_ns`), so no seed lifts them: every TSO-stamped head is below a later TSO, and a head without
+/// a TSO stamp takes two-sync at its next PUT (the permit view reads its stamp source at `T`). No TSO is a failed start attempt
 /// naming no record ([`replay_until_done`] retries it, writes stay at 503): with the skew guard retired, a start never
 /// serves a write with an unseeded clock, which could stamp an acked overwrite below an existing head.
 ///
@@ -983,7 +1111,7 @@ pub(crate) fn seed_commit_clock(
             "BENCH REPLAY: no TSO at start; the commit clock is not seeded, nothing is served yet (retried)"
         );
     })?;
-    super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_seed_ns(ts));
+    super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_ns(ts));
     Ok(ts)
 }
 
@@ -1312,10 +1440,12 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
-        // eligible PUTs are never inline and never chunked (`PutExec::early_eligible`)
-        inline: None,
+        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
+        // never chunked (`PutExec::early_eligible`)
+        inline: job.ready.inline(),
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
+        tso_ordered: job.tso_ordered,
         placement_generation: job.placement_generation,
         chunks: &[],
         audit_event_id: job.audit_event_id,

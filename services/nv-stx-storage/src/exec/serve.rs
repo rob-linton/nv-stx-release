@@ -437,6 +437,8 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
+    gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
     /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
     /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
     index: Option<Arc<IndexFeed>>,
@@ -538,6 +540,7 @@ impl ExecHost {
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
             committed: None,
+            gate_buckets: None,
             index: None,
             #[cfg(feature = "bed-config-source")]
             bench: None,
@@ -568,26 +571,32 @@ impl ExecHost {
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
     ) -> Self {
-        let feed = Arc::new(CommittedFeed::new(deliver, self.spans.clone()));
+        let feed = Arc::new(
+            CommittedFeed::new(deliver, self.spans.clone()).with_buckets(self.gate_buckets.clone()),
+        );
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
     }
 
     /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host;
-    /// `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span (task 6).
+    /// `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span (task 6). `buckets` (task 3,
+    /// interim) limits it, and a later [`ExecHost::with_committed`], to the listed buckets; `None` binds every bucket.
     #[cfg(feature = "dev-gate")]
     pub(crate) fn with_gate(
         mut self,
         gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
         package: [u8; 32],
+        buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
     ) -> Self {
         tracing::warn!(
+            only_listed_buckets = buckets.is_some(),
             "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
              isolation evidence)"
         );
         self.gate = gate;
         self.gate_package = Some(package);
+        self.gate_buckets = buckets;
         self
     }
 
@@ -3303,7 +3312,8 @@ pub(crate) fn complete_failed(
 ///
 /// # Errors
 /// `MD_AUTHORITY_UNAVAILABLE` (retryable, effect none: nothing written) when the key's answered PUTs did not settle
-/// within the bound (the mark is cleared then) or, with option (A) configured, no TSO was read.
+/// within the bound (the mark is cleared then) or, with option (A) configured, no TSO was read; `ERR_INTERNAL` when the
+/// fence refused a time not later than the key's answered stamp (SEAM-05 owner ruling (b); bug-only).
 pub(crate) fn complete_commit_time<S, G>(
     bench: Option<&Arc<super::bench_ack::BenchAck>>,
     reads: &ExecReads<S, G>,
@@ -3320,7 +3330,7 @@ where
     let ordered = bench.is_some_and(|b| b.object_meta());
     let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
     let at = super::route_put::commit_time_under(reads, rt, scope, ordered, fence.as_ref())
-        .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())?;
+        .map_err(|refused| refused.into_failure().1)?;
     Ok((fence, at))
 }
 
@@ -3709,14 +3719,24 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
-                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped
+                // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. A bucket the
+                // bed's list does not bind takes the empty plan: no provider call, no span (INV-EXT-38; task 3 interim)
                 let gate = Arc::clone(&self.host.gate);
                 let package = self.host.gate_package;
                 let ctx = Arc::clone(&admitted.ctx);
                 let early = d.early_windows;
-                match super::put_admit::then_put(&*gate, package, &ctx, t, || {
-                    self.put(admitted, scope, early, io)
-                }) {
+                let list = self.host.gate_buckets.clone();
+                let meta = self.host.meta.clone();
+                let rt = self.host.rt.clone();
+                match super::put_admit::then_put(
+                    &*gate,
+                    package,
+                    list.as_deref().map(|l| (l, meta.authority())),
+                    |f| rt.block_on(f),
+                    &ctx,
+                    t,
+                    || self.put(admitted, scope, early, io),
+                ) {
                     Ok(answer) => answer,
                     Err((status, c)) => {
                         tracing::info!(code = %c, "exec: PUT refused by put.admit");
