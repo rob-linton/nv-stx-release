@@ -72,6 +72,11 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// WP-D1-07 task 2 (t2b): the supervised local-development worker ([`DevWorkerValues`]). Only a `dev-worker` build
+    /// accepts it; every other build refuses it as an unknown key (exit 78).
+    #[cfg(feature = "dev-worker")]
+    #[serde(default)]
+    dev_worker: Option<DevWorkerValues>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
     /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
     /// (`exec::bench_ack::gate`).
@@ -136,34 +141,95 @@ fn dev_gate(
     if !socket.is_absolute() {
         return Err(field(DEV_GATE_KEY, "socket must be an absolute path"));
     }
-    let hex = v.release_digest.as_bytes();
+    let release_digest = hex_digest(DEV_GATE_KEY, &v.release_digest)?;
+    Ok(Some(nv_stx_dev_gate::DevGateConfig {
+        socket,
+        release_digest,
+        provider_uid: v.provider_uid,
+    }))
+}
+
+/// A release digest: exactly 64 lower-case hex digits.
+#[cfg(feature = "dev-gate")]
+fn hex_digest(key: &'static str, s: &str) -> Result<[u8; 32], StorageConfigError> {
+    const RULE: &str = "release_digest must be 64 lower-case hex digits";
+    let hex = s.as_bytes();
     let nibble = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    let mut release_digest = [0u8; 32];
+    let mut digest = [0u8; 32];
     if hex.len() != 64 {
-        return Err(field(
-            DEV_GATE_KEY,
-            "release_digest must be 64 lower-case hex digits",
-        ));
+        return Err(field(key, RULE));
     }
-    for (i, out) in release_digest.iter_mut().enumerate() {
+    for (i, out) in digest.iter_mut().enumerate() {
         match (nibble(hex[2 * i]), nibble(hex[2 * i + 1])) {
             (Some(h), Some(l)) => *out = (h << 4) | l,
-            _ => {
-                return Err(field(
-                    DEV_GATE_KEY,
-                    "release_digest must be 64 lower-case hex digits",
-                ));
-            }
+            _ => return Err(field(key, RULE)),
         }
     }
-    Ok(Some(nv_stx_dev_gate::DevGateConfig {
-        socket,
-        release_digest,
-        provider_uid: v.provider_uid,
+    Ok(digest)
+}
+
+/// `[dev_worker]` (bed only, `dev-worker` builds; WP-D1-07 task 2 t2b): the plugin worker executable storage's worker
+/// supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the release
+/// digest its bytes must have. Absent: no supervised worker. Present: every PutObject runs put.admit on that worker,
+/// which the supervisor starts on first use and replaces when it fails; a worker that cannot run refuses the PUT
+/// (SEAM-16 INV-EXT-18). Exclusive with `[dev_gate]`: a process has one put.admit gate.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevWorkerValues {
+    /// The worker executable (an SDK worker binary); absolute.
+    exe: String,
+    /// The worker's scratch directory; absolute.
+    scratch: String,
+    /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
+    release_digest: String,
+}
+
+/// The key path of the supervised worker's table.
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_KEY: &str = "dev_worker";
+
+/// The validated `[dev_worker]` table.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWorkerConfig {
+    /// The worker executable.
+    pub(crate) exe: PathBuf,
+    /// The worker's scratch directory.
+    pub(crate) scratch: PathBuf,
+    /// The digest the executed bytes must have.
+    pub(crate) release_digest: [u8; 32],
+}
+
+/// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
+#[cfg(feature = "dev-worker")]
+fn dev_worker(
+    v: Option<&DevWorkerValues>,
+    gate_set: bool,
+) -> Result<Option<DevWorkerConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    if gate_set {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "dev_worker and dev_gate are exclusive: a process has one put.admit gate",
+        ));
+    }
+    let exe = PathBuf::from(&v.exe);
+    let scratch = PathBuf::from(&v.scratch);
+    if !exe.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "exe and scratch must be absolute paths",
+        ));
+    }
+    Ok(Some(DevWorkerConfig {
+        exe,
+        scratch,
+        release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
     }))
 }
 
@@ -486,6 +552,9 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 task 3, interim: the buckets bound to the development gate; `None` binds every bucket.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_buckets: Option<std::sync::Arc<crate::exec::gate_buckets::GateBuckets>>,
+    /// WP-D1-07 task 2 t2b: the supervised local-development worker ([`DEV_WORKER_KEY`]); `None`: none.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) dev_worker: Option<DevWorkerConfig>,
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
@@ -877,6 +946,8 @@ fn parse_inner(
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-worker")]
+        dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]

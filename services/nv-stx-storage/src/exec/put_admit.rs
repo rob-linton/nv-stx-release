@@ -6,6 +6,10 @@
 //! `x-amz-meta-*` (SEAM-08 PutTarget fields 5 and 6) and nothing else: no body (INV-EXT-32). Storage enforces it
 //! (INV-EXT-22): a veto, a missing or failed provider, or an outcome this PUT cannot apply refuses the PUT before any
 //! byte is staged, and none of them is ever a pass (INV-EXT-18).
+//!
+//! On a bed built with `dev-worker` and a `[dev_worker]` table (WP-D1-07 task 2 t2b), the gate is instead the worker
+//! supervisor's (`nv_stx_extension::supervisor`): storage starts the plugin worker itself on first use, pinned to the
+//! release digest, and replaces it when it crashes, misses its deadline or breaks its session (SEAM-16 §3.21, §6.2).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -56,6 +60,32 @@ pub(crate) async fn admit<M: MetadataAuthority>(
     } else {
         Ok(())
     }
+}
+
+/// The binding a `[dev_worker]` worker serves: the bed has no PluginBinding record for it in this slice, so the key is
+/// this fixed binding at generation 1 and the configured release digest (SEAM-16 §3.21: one process per key).
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_BINDING: [u8; 16] = [0; 16];
+
+/// WP-D1-07 task 2 t2b: the supervised gate over the `[dev_worker]` executable, launched locally (development, never
+/// isolation evidence). The worker starts on the first PUT, not here.
+///
+/// # Errors
+/// The launcher's thread could not be started.
+#[cfg(feature = "dev-worker")]
+pub(crate) fn supervised_gate(
+    w: &crate::config::DevWorkerConfig,
+) -> std::io::Result<Arc<dyn HookDispatcher>> {
+    use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
+    let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
+    Ok(Arc::new(SupervisedGate::new(
+        launcher,
+        WorkerKey {
+            binding: DEV_WORKER_BINDING,
+            generation: 1,
+            digest: w.release_digest,
+        },
+    )))
 }
 
 /// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code. With

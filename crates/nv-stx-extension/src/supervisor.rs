@@ -280,20 +280,62 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
 
 /// The local-development launcher: `exe` under `SpawnPlan::local_dev` with `scratch` as its read-write directory,
 /// pinned to the key's digest (development, never isolation evidence; SEAM-16 §3.21 "Local development launch").
-/// The worker's parent-death signal follows the launching thread, so a host using it dispatches from one long-lived
-/// thread.
+///
+/// A worker's parent-death signal follows the thread that launched it, and a host dispatches from any thread (a
+/// storage session thread ends with its connection). So every launch runs on one thread of the launcher's own, which
+/// lives as long as the launcher: a dispatching thread that ends never takes the worker with it.
 #[cfg(feature = "local-launch")]
 pub struct LocalDevLauncher {
-    /// The worker executable (its directory is the package tree).
-    pub exe: std::path::PathBuf,
-    /// The worker's read-write directory.
-    pub scratch: std::path::PathBuf,
+    launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
+}
+
+#[cfg(feature = "local-launch")]
+type LaunchJob = (
+    [u8; 32],
+    std::sync::mpsc::Sender<
+        Result<crate::sandbox::local_dev::LocalDevWorker, crate::sandbox::local_dev::LaunchError>,
+    >,
+);
+
+#[cfg(feature = "local-launch")]
+impl LocalDevLauncher {
+    /// A launcher of `exe` (its directory is the package tree) with `scratch` as the worker's read-write directory,
+    /// and its launching thread.
+    ///
+    /// # Errors
+    /// The launching thread could not be started.
+    pub fn new(exe: std::path::PathBuf, scratch: std::path::PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<LaunchJob>();
+        std::thread::Builder::new()
+            .name("nvstx-worker-launch".into())
+            .spawn(move || {
+                // ends when the launcher is dropped; its workers' parent-death signal then ends them too
+                for (digest, reply) in rx {
+                    let _ = reply.send(crate::sandbox::local_dev::launch_pinned(
+                        &exe,
+                        &scratch,
+                        Some(digest),
+                    ));
+                }
+            })?;
+        Ok(LocalDevLauncher {
+            launches: Mutex::new(tx),
+        })
+    }
 }
 
 #[cfg(feature = "local-launch")]
 impl WorkerLauncher for LocalDevLauncher {
     fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
-        crate::sandbox::local_dev::launch_pinned(&self.exe, &self.scratch, Some(key.digest))
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.launches
+            .lock()
+            .map_err(|_| ExtError::ProviderUnavailable)?
+            .send((key.digest, reply))
+            .map_err(|_| ExtError::ProviderUnavailable)?;
+        answer
+            .recv()
+            .map_err(|_| ExtError::ProviderUnavailable)?
             .map(|w| Box::new(w) as Box<dyn LiveWorker>)
             .map_err(|_| ExtError::ProviderUnavailable)
     }

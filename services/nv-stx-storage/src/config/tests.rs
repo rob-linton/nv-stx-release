@@ -1055,3 +1055,51 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
     assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
     assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
 }
+
+/// WP-D1-07 task 2 t2b: `[dev_worker]` (bed `dev-worker` builds). ALLOW: absolute paths and a 64-digit lower-case hex
+/// digest; absent, no worker. DENY (exit 78): a relative exe or scratch, an upper-case or short digest, an unknown key,
+/// and the table beside `[dev_gate]` (a process has one put.admit gate).
+#[cfg(feature = "dev-worker")]
+#[test]
+fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
+    let d = "5a".repeat(32);
+    let ok = json!({"exe": "/opt/w/worker", "scratch": "/var/tmp/w", "release_digest": d});
+    let mut v = values("dw");
+    v["dev_worker"] = ok.clone();
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(
+        (c.exe, c.scratch, c.release_digest),
+        (
+            PathBuf::from("/opt/w/worker"),
+            PathBuf::from("/var/tmp/w"),
+            [0x5A; 32]
+        )
+    );
+    assert!(
+        parse_t(&file(values("dw-absent"), ROLE))
+            .expect("valid")
+            .dev_worker
+            .is_none()
+    );
+    for bad in [
+        json!({"exe": "w", "scratch": "/s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "s", "release_digest": d}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5A".repeat(32)}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": "5a"}),
+        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "pid": 1}),
+    ] {
+        let mut v = values("dw-bad");
+        v["dev_worker"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad}");
+    }
+    let mut v = values("dw-both");
+    v["dev_worker"] = ok;
+    v["dev_gate"] = json!({"socket": "/run/dev.sock", "release_digest": d, "provider_uid": 1000});
+    assert!(
+        matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
+        "both gates were accepted"
+    );
+}

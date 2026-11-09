@@ -337,12 +337,18 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let s2 = scratch.clone();
-    // one long-lived dispatching thread: the local-development worker's parent-death signal follows it
     std::thread::spawn(move || {
-        let gate = SupervisedGate::new(LocalDevLauncher { exe, scratch: s2 }, k1);
+        let gate = SupervisedGate::new(LocalDevLauncher::new(exe, s2).unwrap(), k1);
         let ds: &[(&[u8], &[u8])] = &[(b"dataset-id", b"ds-1")];
-        let allow = gate.gate(hook(), view(ds), DEADLINE);
+        // the first dispatch comes from a thread that then ends (a storage session closing): the worker's
+        // parent-death signal follows the launcher's own thread, so the worker outlives it
+        let allow = std::thread::scope(|sc| {
+            sc.spawn(|| gate.gate(hook(), view(ds), DEADLINE))
+                .join()
+                .unwrap()
+        });
         let pid1 = gate.supervisor().worker_pid().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
         let deny = gate.gate(hook(), view(&[]), DEADLINE);
         let same = gate.supervisor().worker_pid() == Some(pid1);
         // the worker dies outside the host's control
@@ -405,7 +411,10 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
             reason: BoundedReason::new("dataset-id metadata is required"),
         })
     );
-    assert!(same, "the healthy worker was replaced");
+    assert!(
+        same,
+        "the healthy worker was replaced (or died with its first caller's thread)"
+    );
     assert_eq!(crashed, Err(ExtError::WorkerCrashed));
     assert!(gone_after_crash, "the failed worker was kept");
     assert_eq!(fresh, Ok(GateOutcome::Continue));
