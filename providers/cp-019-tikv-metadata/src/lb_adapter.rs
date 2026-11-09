@@ -54,6 +54,7 @@ use nv_stx_metadata::records::policy_state::{
 };
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::generation::{
@@ -63,7 +64,7 @@ use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, EndpointId, NamespaceProfileId, NodeId, PrincipalId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
-use nv_stx_types::profile::TrustClass;
+use nv_stx_types::profile::{NamespaceSecurityProfile, TrustClass};
 use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{
     NamespaceScope, PolicyGuardKey, ProviderRef, Selection, ServiceInstanceRef, ServiceRole,
@@ -364,6 +365,36 @@ pub struct NamespaceAuthorityStandIn {
 }
 
 impl NamespaceAuthorityStandIn {
+    /// The stand-in for a namespace whose `NamespaceSecurityProfile` (SEAM-02 §3.9) is held in full: the profile
+    /// triple comes from the profile itself, after the baseline admission, so the view the adapter answers can never
+    /// carry a profile a baseline build refuses. The other fields are the records OD-MD-36 names, as before.
+    ///
+    /// # Errors
+    /// The profile's `admit_baseline` refusal: `ProfileNotImplemented` for the confidential class (never defaulted
+    /// to baseline), `UnknownProfile`, `UnknownRequiredCapability`, `UnsupportedSchema` or `UnknownRepresentation`.
+    pub fn from_profile(
+        profile: &NamespaceSecurityProfile,
+        namespace_epoch: NamespaceEpoch,
+        storage_format_version: NonZeroU16,
+        authz_selection: Selection<ProviderRef>,
+        read_audit: ReadAudit,
+        storage_provider_profile_generation: ProviderProfileGeneration,
+    ) -> Result<Self, DomainError> {
+        // SEAM-03 INV-MD-34 OD-MD-36: only a profile the baseline admits reaches the view (SEAM-02 INV-DM-11)
+        profile.admit_baseline()?;
+        let r = profile.reference();
+        Ok(Self {
+            profile_id: r.profile_id,
+            profile_version: r.profile_version,
+            trust_class: r.trust_class,
+            namespace_epoch,
+            storage_format_version,
+            authz_selection,
+            read_audit,
+            storage_provider_profile_generation,
+        })
+    }
+
     /// The view, with `policy_generation` as read at the snapshot.
     pub fn view(&self, policy_generation: PolicyGeneration) -> NamespaceAuthorityView {
         NamespaceAuthorityView {
