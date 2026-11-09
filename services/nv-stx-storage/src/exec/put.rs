@@ -1623,23 +1623,36 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
-    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 188 bytes since E3, the principal
-    /// at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value; each record 96). A PUT that does not
-    /// fit is never held, so it takes the synchronous publication (two syncs) and is never refused for it.
+    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
+    /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
+    /// each tag 4 + key + value; each record 96). A PUT that does not fit is never held, so it takes the synchronous
+    /// publication (two syncs) and is never refused for it. A tag the codec cannot carry does not fit either: S3
+    /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
+    /// `object_meta::MAX_TAG_KEY` (a held PUT whose value does not encode is refused, `permit_early`).
     #[cfg(feature = "bed-config-source")]
     fn object_meta_fits(&self, records: usize) -> bool {
+        use nv_stx_format::object_meta::{MAX_TAG_KEY, MAX_TAG_VALUE, MAX_TAGS};
         let m = &self.req.metadata;
+        if m.tags.len() > MAX_TAGS
+            || m.tags
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.len() > MAX_TAG_KEY || v.len() > MAX_TAG_VALUE)
+        {
+            return false;
+        }
         let entries: usize = m
             .user_metadata
             .iter()
             .map(|(n, v)| 4 + n.len() + v.len())
             .sum();
+        let tags: usize = m.tags.iter().map(|(k, v)| 4 + k.len() + v.len()).sum();
         let len = nv_stx_format::object_meta::FIXED
             + nv_stx_format::object_meta::MAX_PRINCIPAL
             + 64
             + self.req.key.as_bytes().len()
             + m.content_type.len()
             + entries
+            + tags
             + 96 * records;
         len <= nv_stx_format::object_meta::MAX_OBJECT_META_LEN
     }
@@ -1745,6 +1758,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // context for it (small-put-parity-replay.md §4)
             principal: nv_stx_types::Cbe::to_cbe_vec(self.ctx.principal()),
             user_metadata: self.req.metadata.user_metadata.clone(),
+            // S4.6 (E3a): the acked tag set rides the same fdatasync, so the replay publishes it (never none)
+            tags: self.req.metadata.tags.clone(),
             records: Vec::new(),
             carrier_is_object: true,
             // SEAM-18 INV-TEL-02: the T1 event's non-derivable inputs ride the data fdatasync (no extra write or sync)

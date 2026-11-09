@@ -149,6 +149,7 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
         content_type: b"application/octet-stream".to_vec(),
         principal: principal().to_cbe_vec(),
         user_metadata: Vec::new(),
+        tags: Vec::new(),
         records: Vec::new(),
         carrier_is_object: true,
         // E3: v2, the T1 event's request and event IDs (the PUT's own, drawn before its answer)

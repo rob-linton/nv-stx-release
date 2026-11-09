@@ -557,9 +557,9 @@ fn replay_one(
                     metadata: PutMetadata {
                         content_type: m.content_type,
                         user_metadata: m.user_metadata,
-                        // a tagged PUT is never answered early (`PutExec::early_eligible`), so no OBJECT_META names
-                        // a tag set
-                        tags: Vec::new(),
+                        // S4.6 (E3a): the acked tag set the meta carries (empty for v1), published as the live PUT
+                        // would have published it
+                        tags: m.tags,
                     },
                 },
                 verdict,

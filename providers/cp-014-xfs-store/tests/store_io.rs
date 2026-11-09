@@ -1407,6 +1407,8 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             content_type: b"text/plain".to_vec(),
             principal: vec![0x16; 59],
             user_metadata: vec![(b"k".to_vec(), b"v".to_vec())],
+            // a v1 value has no tag section
+            tags: Vec::new(),
             records: vec![MetaRecordRef {
                 record_id: *first[0].record_id.as_bytes(),
                 locator: first[0].locator,
@@ -1430,10 +1432,14 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
         ))
         .unwrap();
         // the 1-sync form: one data record carrying its own OBJECT_META (the carrier is the object), as E3 writes it
-        // (v2: with the T1 event's request and event IDs)
+        // (v2: with the T1 event's request and event IDs, and since E3a the PUT's tag set, read back from the blocks)
         let one = ObjectMetaV1 {
             key: b"obj-2".to_vec(),
             generation: [0x22; 16],
+            tags: vec![
+                (b"env".to_vec(), b"prod".to_vec()),
+                (b"team".to_vec(), Vec::new()),
+            ],
             records: Vec::new(),
             carrier_is_object: true,
             audit: Some(nv_stx_format::object_meta::MetaAudit {
