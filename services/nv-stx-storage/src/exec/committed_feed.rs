@@ -99,6 +99,9 @@ pub(crate) enum Delivery {
     Delivered,
     /// Not delivered (no provider, a broken session, a timeout): the event is delivered again later.
     Retry,
+    /// (WP-D2-04 slice 5) The provider refused it for good (a denial, a suspended or revoked binding, a call outside
+    /// its capabilities): its job is dead-lettered with that code at once and never replayed automatically.
+    Refused,
 }
 
 /// The feed's delivery port: one provider session of its own.
@@ -323,10 +326,11 @@ impl CommittedFeed {
         {
             return Settled::Retry;
         }
-        let how = if delivery == Delivery::Delivered {
-            Finish::Done
-        } else {
-            Finish::Retry(outcome)
+        let how = match delivery {
+            Delivery::Delivered => Finish::Done,
+            Delivery::Retry => Finish::Retry(outcome),
+            // slice 5: a refusal is recorded once, never retried or replayed
+            Delivery::Refused => Finish::Refused(outcome),
         };
         let settled = match jobs.finish(md, scope, bucket, &lease, how).await {
             Ok(JobState::Succeeded) => Settled::Delivered,
@@ -951,6 +955,20 @@ impl Deliver for GateDeliver {
             Err(ExtError::HookError) => {
                 tracing::warn!("object.committed feed: the observer answered an error (consumed)");
                 (Delivery::Delivered, OBSERVER_ERROR)
+            }
+            Err(
+                e @ (ExtError::HookDenied
+                | ExtError::BindingSuspended
+                | ExtError::BindingRevoked
+                | ExtError::CapabilityDenied),
+            ) => {
+                tracing::warn!(error = ?e, "object.committed feed: the provider refused the delivery; dead-lettered (the PUT stands)");
+                let name = if e == ExtError::HookDenied {
+                    "EXT_HOOK_DENIED"
+                } else {
+                    failure_name(e)
+                };
+                (Delivery::Refused, name)
             }
             Err(e) => {
                 tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");

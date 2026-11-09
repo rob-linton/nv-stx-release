@@ -1065,4 +1065,46 @@ mod jobs {
         );
         assert_eq!(acked(&mem, &c), 2);
     }
+    /// Slice 5 (XO, slice 5 review M1): a provider that answers EXT_BINDING_REVOKED refuses the delivery for good.
+    /// DENY: its job is dead-lettered at once (one attempt, outcome EXT_BINDING_REVOKED, not exhausted), is never
+    /// retried, and is never replayed automatically, even two days later. ALLOW: the cursor moves past it as a recorded
+    /// outcome, and the next event is delivered.
+    #[test]
+    fn a_revoked_binding_dead_letters_the_delivery_once_and_is_never_replayed() {
+        static NOW: AtomicU64 = AtomicU64::new(170_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers
+            .lock()
+            .unwrap()
+            .push_back((Delivery::Refused, "EXT_BINDING_REVOKED"));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (1, 0, 1));
+        let k1 = enqueued(&f)[0];
+        let j = job(&mem, &c, k1);
+        assert_eq!(j.job_state(), Some(JobState::DeadLetter));
+        assert_eq!(
+            (j.attempts, j.outcome.as_str(), j.exhausted),
+            (1, "EXT_BINDING_REVOKED", false)
+        );
+        assert_eq!(acked(&mem, &c), 2);
+        for _ in 0..3 {
+            NOW.fetch_add(16 * 3_600_000, Ordering::SeqCst);
+            f.committed(&c, bucket(), P);
+            assert_eq!(block_on(f.run_once(&mem)).revived, 0);
+        }
+        assert_eq!(
+            keys(&s),
+            vec![b"k1".to_vec(), b"k2".to_vec()],
+            "k1 once, never again"
+        );
+        assert_eq!(job(&mem, &c, k1).job_state(), Some(JobState::DeadLetter));
+        assert_eq!(acked(&mem, &c), 2);
+    }
 }

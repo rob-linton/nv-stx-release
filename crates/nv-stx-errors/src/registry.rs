@@ -481,8 +481,9 @@ mod tests {
                 "EXT_",
                 0x10,
                 // 1-5, then EXT_HOOK_DENIED (6), WP-D1-07 slice 2; EXT_HOOK_TIMEOUT (7) and EXT_WORKER_CRASHED (8),
-                // WP-D1-07 task 7 slice 2
-                8,
+                // WP-D1-07 task 7 slice 2; EXT_BINDING_SUSPENDED (9), EXT_BINDING_REVOKED (10) and
+                // EXT_CAPABILITY_DENIED (11), WP-D2-04 slice 5
+                11,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),
