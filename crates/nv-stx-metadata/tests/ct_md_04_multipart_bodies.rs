@@ -24,7 +24,7 @@ use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::records::multipart::{
     MULTIPART_PART_SCHEMA_ID, MULTIPART_UPLOAD_SCHEMA_ID, MultipartPart, MultipartUpload,
-    UploadState,
+    UploadCompletion, UploadHold, UploadState,
 };
 use nv_stx_metadata::records::publication::{
     Checksum, ChecksumScope, MetadataEntry, decode_body, encode_body,
@@ -59,6 +59,123 @@ fn upload() -> MultipartUpload {
         checksum_alg: 0,
         staging_id: Vec::new(),
         quota_reservation_id: Vec::new(),
+        abort_ts: 0,
+        completed_ts: 0,
+        completions: Vec::new(),
+        holds: Vec::new(),
+    }
+}
+
+fn completion(c: u8) -> UploadCompletion {
+    UploadCompletion {
+        commit_id: vec![c; 16],
+        generation: vec![c ^ 0x0F; 16],
+        order_ts: 1_762_400_000_000_000_100,
+        manifest_id: vec![c ^ 0x60; 16],
+        root_sha256: vec![c; 32],
+    }
+}
+
+/// q87 MP2: the completion set, the holds and the two stamps round-trip in their states; ALLOW: an upload completed
+/// before MP2 (no completion) still decodes. DENY: a stamp or a completion outside its state, a 17th completion or
+/// hold, a zero order stamp, a short root digest or a zero id is `MD_VALUE_MALFORMED`.
+#[test]
+fn mp2_upload_completions_holds_and_stamps_belong_to_their_state() {
+    let mut done = upload();
+    done.state = UploadState::Completed as i32;
+    done.completed_ts = 9;
+    done.completions = vec![completion(0xC1), completion(0xC2)];
+    done.holds = vec![UploadHold {
+        commit_id: vec![0xC3; 16],
+        order_ts: 5,
+    }];
+    let bytes = encode_body(&done).unwrap();
+    assert_eq!(decode_body::<MultipartUpload>(&bytes).unwrap(), done);
+    let mut legacy = upload();
+    legacy.state = UploadState::Completed as i32;
+    decode_body::<MultipartUpload>(&legacy.encode_to_vec()).unwrap();
+    let mut gone = upload();
+    gone.state = UploadState::Reclaimed as i32;
+    gone.abort_ts = 7;
+    decode_body::<MultipartUpload>(&encode_body(&gone).unwrap()).unwrap();
+    let bad: Vec<(&str, MultipartUpload)> = vec![
+        (
+            "abort_ts while Initiated",
+            MultipartUpload {
+                abort_ts: 1,
+                ..upload()
+            },
+        ),
+        (
+            "completed_ts while Initiated",
+            MultipartUpload {
+                completed_ts: 1,
+                ..upload()
+            },
+        ),
+        (
+            "a completion while Initiated",
+            MultipartUpload {
+                completions: vec![completion(0xC1)],
+                ..upload()
+            },
+        ),
+        (
+            "17 completions",
+            MultipartUpload {
+                completions: (0..17u8).map(|i| completion(0x20 + i)).collect(),
+                ..done.clone()
+            },
+        ),
+        (
+            "17 holds",
+            MultipartUpload {
+                holds: (0..17u8)
+                    .map(|i| UploadHold {
+                        commit_id: vec![0x20 + i; 16],
+                        order_ts: 1,
+                    })
+                    .collect(),
+                ..upload()
+            },
+        ),
+        (
+            "order_ts 0",
+            MultipartUpload {
+                completions: vec![UploadCompletion {
+                    order_ts: 0,
+                    ..completion(0xC1)
+                }],
+                ..done.clone()
+            },
+        ),
+        (
+            "a 31-byte root",
+            MultipartUpload {
+                completions: vec![UploadCompletion {
+                    root_sha256: vec![1; 31],
+                    ..completion(0xC1)
+                }],
+                ..done.clone()
+            },
+        ),
+        (
+            "a zero commit",
+            MultipartUpload {
+                holds: vec![UploadHold {
+                    commit_id: vec![0; 16],
+                    order_ts: 1,
+                }],
+                ..upload()
+            },
+        ),
+    ];
+    for (what, u) in bad {
+        assert_eq!(
+            code(decode_body::<MultipartUpload>(&u.encode_to_vec()).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "{what}"
+        );
     }
 }
 
@@ -192,8 +309,9 @@ fn multipart_decode_rejects_bad_ids_and_codes() {
             state: UploadState::Unspecified as i32,
             ..upload()
         },
+        // the first unknown state code (6 is q87 MP2's Reclaimed)
         MultipartUpload {
-            state: 6,
+            state: 7,
             ..upload()
         },
         MultipartUpload {
