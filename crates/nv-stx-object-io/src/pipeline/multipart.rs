@@ -11,8 +11,8 @@
 //! An undetermined commit is `IO_COMMIT_AMBIGUOUS` with that `CommitId`; the pilot does not reconcile it (the caller
 //! answers it as an unresolved failure, never as a success).
 //!
-//! - [`create_upload`] writes MultipartUpload `Initiated`, expected absent, on an unversioned bucket only (as the
-//!   DELETE: a versioned or suspended bucket is `ERR_UNSUPPORTED`). Pinned from the kernel-minted context: the owner
+//! - [`create_upload`] writes MultipartUpload `Initiated`, expected absent (S4.6 slice 2b: a versioned or suspended
+//!   bucket needs a bound version-lifecycle provider, as a PUT does, else 501). Pinned from the kernel-minted context: the owner
 //!   (the context's principal, which is also the initiator, so `initiator` stays empty), the policy generation, and the
 //!   bucket context's pipeline generation and encryption profile (the values a publication of the same context writes
 //!   into its version); the placement generation from the Dispatch's pins. Pilot stand-ins: no writer fence (no
@@ -31,7 +31,7 @@
 //!   replacement); the g records become unreferenced staging.
 //! - [`complete_upload`] (S2) publishes the assembled object in one transaction, C1-C8 of SEAM-05 §3.17 as the
 //!   pilot runs them:
-//!   - C1: the bucket is unversioned (else `ERR_UNSUPPORTED`) and this key's upload is `Initiated`, read for update
+//!   - C1: the bucket's versioning state is decided as a PUT's (S4.6 slice 2b) and this key's upload is `Initiated`, read for update
 //!     (else the concealed miss);
 //!   - C2: the upload's pinned encryption profile and pipeline generation still equal the context's (the current
 //!     authority re-checked by the lb kernel's token at this request; the policy generation is the context's own).
@@ -96,6 +96,7 @@ use super::publication::{
     TokioPacer, VersionBody, VersionFacts, backoff, commit_ambiguous, deadline_exceeded,
     head_sequence, precheck, sha256, staged_manifest, version_absent, version_rows,
 };
+use super::versioning::Supersede;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.multipart";
 
@@ -129,6 +130,10 @@ pub struct UploadRequest<'a> {
     /// (WP-D0-13 task 6) Abort: the ID of the `gc.handoff` outbox event it commits with (SEAM-02 0x0022),
     /// kernel-minted by the caller. Unused by Create.
     pub handoff_event_id: OutboxEventId,
+    /// S4.6 slice 2b: the bound version-lifecycle provider. Create asks it on the BucketRecord it read, so a versioned
+    /// bucket with no provider refuses at Create, as the Complete would. `None` serves only an unversioned bucket.
+    /// Unused by Abort.
+    pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
 }
 
 /// One part's commit: its staged candidate as a publication would carry it, and the upload and part it belongs to.
@@ -312,7 +317,9 @@ where
 ///
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record.
-/// - `ERR_UNSUPPORTED`: the bucket is not unversioned.
+/// - `ERR_FEATURE_NOT_INSTALLED`, `ERR_PROVIDER_UNAVAILABLE`, `ERR_INTERNAL`: a versioned or suspended bucket with no
+///   provider bound, with one that cannot decide, or with one declaring an attachment
+///   ([`super::versioning::publish_disposition`]).
 /// - `ERR_INTERNAL`: an upload already exists under this ID (the lb mints a fresh 128-bit one, so it is a replay or a
 ///   wiring fault, never overwritten), or `now_ns` is 0.
 /// - `IO_PUBLISH_CONFLICT`, `IO_COMMIT_AMBIGUOUS` and any other store error, as in the module doc.
@@ -359,12 +366,11 @@ pub async fn create_upload<Md: MetadataAuthority>(
         part: 0,
     };
     run(md, req.ctx, &marker, req.commit_id, site, async |txn| {
-        // as the DELETE: only an unversioned bucket (versioned multipart is out of the pilot's scope). Read in this
+        // S4.6 slice 2b: the bucket's versioning state is decided as the PUT's is (publish_disposition): a versioned
+        // bucket needs a bound, available provider, else 501 (or 503) here rather than at Complete. Read in this
         // transaction and checked on every attempt, never locked: every Create and Complete in the bucket would
-        // otherwise queue on its one BucketRecord lock, and concurrent uploads of different keys conflict and retry
-        // (#836's DELETE finding). Nothing changes a bucket's versioning today (CreateBucket writes Unversioned and no
-        // other writer exists); the versioning writer, when it comes, must fence in-flight multipart Creates and
-        // Completes itself rather than through this lock
+        // otherwise queue on its one BucketRecord lock (#836's DELETE finding). Create's decision is advisory only:
+        // Complete decides again on the state it reads, so a versioning change between them is honoured there
         let b = txn
             .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
             .await?
@@ -374,9 +380,7 @@ pub async fn create_upload<Md: MetadataAuthority>(
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
-        if b.record.versioning != Versioning::Unversioned as i32 {
-            return Err(refuse(err::ERR_UNSUPPORTED));
-        }
+        super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
         if txn
             .get_for_update::<MultipartUpload>(&upload_key)
             .await?
@@ -637,6 +641,9 @@ pub struct CompleteRequest<'a> {
     /// (WP-D1-07 task 5) The ID of the `object.committed` outbox event the Complete commits with
     /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no consumer).
     pub committed_event_id: Option<OutboxEventId>,
+    /// S4.6 slice 2b: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read, as
+    /// a PUT publication asks it ([`super::versioning::publish_disposition`]); `None` serves only an unversioned bucket.
+    pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
 }
 
 /// A committed CompleteMultipartUpload.
@@ -654,6 +661,9 @@ pub struct CompleteOutcome {
     pub logical_length: u64,
     /// The multipart ETag, `"<hex>-<N>"` with its quotes.
     pub etag: Vec<u8>,
+    /// S4.6 slice 2b: the published version's kind in an Enabled or Suspended bucket, so the answer names it
+    /// (`x-amz-version-id`); `None` in an unversioned bucket, which names no version.
+    pub public_version: Option<super::versioning::PublicVersion>,
 }
 
 /// An ETag with one surrounding pair of `"` removed (S3 clients send the ETag quoted or not).
@@ -961,7 +971,8 @@ async fn assemble<T: GuardedTxn>(
 /// - Before any transaction: `ERR_CONCEALED_NOT_FOUND` (the context names another bucket), `S3_PART_ORDER_INVALID`
 ///   (a part number outside 1..=10,000 or not strictly ascending) and `ERR_INTERNAL` (an empty list,
 ///   `committed_at_ns` not positive, placement generation 0: wiring faults).
-/// - C1: `ERR_UNSUPPORTED` for a versioned or suspended bucket; `ERR_CONCEALED_NOT_FOUND` for no bucket record, or an
+/// - C1: as Create's for a versioned or suspended bucket ([`super::versioning::publish_disposition`]);
+///   `ERR_CONCEALED_NOT_FOUND` for no bucket record, or an
 ///   upload that is absent, another key's or not `Initiated`.
 /// - C2: `ERR_UNSUPPORTED` (the pipeline generation moved), `IO_INTEGRITY_FAILURE` (another encryption profile).
 /// - C3: `S3_PART_INVALID` (a listed part is absent or its ETag differs); `IO_INTEGRITY_FAILURE` (a stored part names
@@ -993,15 +1004,16 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         generation: req.generation,
     };
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
-    let mut out: Option<(u64, u64, Vec<u8>)> = None;
+    type Out = (u64, u64, Vec<u8>, Option<super::versioning::PublicVersion>);
+    let mut out: Option<Out> = None;
     let site = Site {
         op: "complete",
         upload: req.upload_id,
         part: 0,
     };
     let commit_ts = run(md, ctx, &marker, req.commit_id, site, async |txn| {
-        // C1: as Create, only an unversioned bucket, read and checked on every attempt but never locked (the bucket's
-        // one record would serialize every Complete in it; the future versioning writer fences these itself).
+        // C1: the BucketRecord, read on every attempt but never locked (the bucket's one record would serialize every
+        // Complete in it); S4.6 slice 2b: its versioning state is decided below as a PUT publication's is.
         // WP-D0-13 task 5: Complete publishes, so it carries the namespace fence (read with the BucketRecord, one round
         // trip) and the empty writer-lock read
         let b = super::publication::fenced_bucket(
@@ -1016,9 +1028,10 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
-        if b.record.versioning != Versioning::Unversioned as i32 {
-            return Err(refuse(err::ERR_UNSUPPORTED));
-        }
+        // S4.6 slice 2b (SEAM-05 destructive_gate): the bound provider decides on the state this attempt read, before
+        // any write, as for a PUT; with none, a versioned record fails closed (501). Pure (SEAM-16 INV-EXT-17)
+        let disposition =
+            super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
         // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort or Complete conflicts (a part
         // commit reads it without a lock; C3's locks on the listed parts are what conflict a re-upload of one)
         let upload = initiated_upload(txn, &upload_key, req.key, UploadRead::ForUpdate).await?;
@@ -1061,9 +1074,13 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             payload_sha256: Vec::new(),
             // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none
             metadata: &no_metadata,
-            // S4.6 slice 2: Complete still serves only an unversioned bucket (refused above), so the null row
-            version: super::versioning::PublicVersion::Null,
-            prior_null: Vec::new(),
+            // S4.6 slice 2b: the version kind the disposition decided, as a PUT's; a Versioned one keeps the head's
+            // null version
+            version: disposition.version,
+            prior_null: current
+                .as_ref()
+                .map(|h| h.record.null_version.clone())
+                .unwrap_or_default(),
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -1099,13 +1116,24 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         completed.state = UploadState::Completed as i32;
         txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
         // WP-D0-13 task 6: a Complete that replaces an existing object hands the version it supersedes to CP-017, as
-        // a PUT publication does (the bucket is unversioned, checked above), in the same commit, its partition head
-        // locked last (SEAM-03 §3.12, OD-MD-06); without it the old version's records (or inline bytes) leak
-        let superseded = current
-            .as_ref()
-            .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
-            .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-            .filter(|g| *g != req.generation);
+        // a PUT publication does, in the same commit, its partition head locked last (SEAM-03 §3.12, OD-MD-06); without
+        // it the old version's records (or inline bytes) leak. S4.6 slice 2b: the disposition says which, as for a PUT:
+        // the previous current (unversioned), the previous null version only (Suspended), or none (Enabled)
+        let generation_of = |g: &[u8]| {
+            <[u8; 16]>::try_from(g)
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+                .filter(|g| *g != req.generation)
+        };
+        let superseded = match disposition.supersede {
+            Supersede::Previous => current
+                .as_ref()
+                .and_then(|h| generation_of(&h.record.current)),
+            Supersede::NullOnly => current
+                .as_ref()
+                .and_then(|h| generation_of(&h.record.null_version)),
+            Supersede::Nothing => None,
+        };
         let mut events = Vec::new();
         if let Some(generation) = superseded {
             let h = Handoff::Superseded {
@@ -1143,11 +1171,15 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if !events.is_empty() {
             txn.emit_all(events).await?;
         }
-        out = Some((set.version.version_seq, a.total, a.etag));
+        // S4.6 slice 2b: an Enabled or Suspended bucket's answer names the version (an unversioned one's none)
+        let public =
+            (b.record.versioning != Versioning::Unversioned as i32).then_some(disposition.version);
+        out = Some((set.version.version_seq, a.total, a.etag, public));
         Ok(())
     })
     .await?;
-    let (version_seq, logical_length, etag) = out.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let (version_seq, logical_length, etag, public_version) =
+        out.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     Ok(CompleteOutcome {
         generation: req.generation,
         version_seq,
@@ -1155,6 +1187,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         commit_ts,
         logical_length,
         etag,
+        public_version,
     })
 }
 

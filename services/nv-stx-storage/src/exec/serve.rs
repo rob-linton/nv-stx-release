@@ -2051,6 +2051,8 @@ impl SessionExec {
             placement_generation: a.placement,
             checksum_alg: t.checksum_alg,
             handoff_event_id,
+            // S4.6 slice 2b: a Create on a versioned bucket needs the bound provider, as the Complete does
+            versioning: super::versioning::object_policy(),
         };
         let md = self.host.meta.authority();
         let done = match op {
@@ -2135,6 +2137,8 @@ impl SessionExec {
             placement_generation: a.placement,
             handoff_event_id,
             committed_event_id,
+            // S4.6 slice 2b: the assembled version is published under the bound provider's disposition, as a PUT's
+            versioning: super::versioning::object_policy(),
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
@@ -2215,8 +2219,8 @@ pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + S
     })
 }
 
-/// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an
-/// unversioned bucket names no version), etag, commit_id } }` with no audit required, or the refusal mapped as the
+/// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id (empty in
+/// an unversioned bucket; S4.6 slice 2b: `null` or the version's ID in a Suspended or Enabled one), etag, commit_id } }` with no audit required, or the refusal mapped as the
 /// DELETE maps its own: `ERR_UNSUPPORTED` is METHOD_UNSUPPORTED (8: a versioned bucket, a pipeline that moved, a
 /// zero-length part); everything else by `engine_status`: `ERR_CONCEALED_NOT_FOUND` (no such upload),
 /// `S3_PART_INVALID`, `S3_PART_ORDER_INVALID`, `S3_PART_TOO_SMALL`, `S3_ENTITY_TOO_LARGE` and `IO_PUBLISH_CONFLICT`
@@ -2234,7 +2238,14 @@ fn complete_answer(done: Result<CompleteOutcome, NvStxError>) -> proto::Response
                 outcome: Some(px::Outcome {
                     kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
                         internal_generation: o.generation.as_bytes().to_vec(),
-                        public_version_id: Vec::new(),
+                        // S4.6 slice 2b: in an Enabled or Suspended bucket the version's SEAM-02 text, as a PUT's
+                        // (`null`, or its own ID); an unversioned bucket's names none
+                        public_version_id: o.public_version.map_or_else(Vec::new, |v| {
+                            super::put::public_version_text(
+                                o.generation,
+                                v == PublicVersion::Versioned,
+                            )
+                        }),
                         etag: o.etag,
                         commit_id: o.commit_id.as_bytes().to_vec(),
                         delete_marker: false,
@@ -2854,7 +2865,34 @@ mod tests {
             commit_ts: 42,
             logical_length: 5 * 1024 * 1024 + 7,
             etag: b"\"b871e39d1a3258ca21654616395f5079-2\"".to_vec(),
+            public_version: None,
         };
+        // S4.6 slice 2b: a versioned bucket's Complete names its version, as a PUT does (`null` when Suspended)
+        for v in [PublicVersion::Versioned, PublicVersion::Null] {
+            let r = complete_answer(Ok(CompleteOutcome {
+                public_version: Some(v),
+                ..o.clone()
+            }));
+            let Some(proto::response_envelope::Body::Completed(c)) = r.body.as_ref() else {
+                panic!("no Completed");
+            };
+            nv_stx_rpc::exec::validate_completed(c, TargetKind::Complete, &[]).unwrap();
+            let Some(px::outcome::Kind::Committed(k)) =
+                c.outcome.as_ref().and_then(|o| o.kind.as_ref())
+            else {
+                panic!("not Committed");
+            };
+            // the version-ID text form, checked independently of public_version_text: `null`, or `1` + 26 base32 digits
+            let id = &k.public_version_id;
+            match v {
+                PublicVersion::Null => assert_eq!(id, b"null"),
+                PublicVersion::Versioned => {
+                    assert_eq!(id.len(), 27);
+                    assert_eq!(id[0], b'1');
+                    assert!(id[1..].iter().all(u8::is_ascii_alphanumeric));
+                }
+            }
+        }
         let r = complete_answer(Ok(o));
         assert_eq!(r.status, RpcStatus::Ok.to_wire());
         let Some(proto::response_envelope::Body::Completed(c)) = r.body.as_ref() else {
