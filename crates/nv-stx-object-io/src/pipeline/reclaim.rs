@@ -1746,9 +1746,6 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 };
                 reclaim_upload(md, scope, &u, lwm, now_ms, &mut mint).await
             }
-            // q87 MP2 (design v2 H1): the removed version owned no record; its parts are its upload's, and only the
-            // upload-level gate (MP2c) reclaims them
-            Handoff::CompletionRemoved { .. } => Ok(Some(0)),
             Handoff::StagedChunks {
                 bucket,
                 key,
