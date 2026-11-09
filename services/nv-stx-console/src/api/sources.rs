@@ -90,9 +90,20 @@ struct Document {
     credential_ref: Option<CredentialRef>,
 }
 
+/// Whether a host's last label makes it an IPv4 address to a URL parser or a resolver: the WHATWG "ends in a number"
+/// rule, a label of decimal digits only (`127.0.0.1`, `127.1`, `0177.0.0.1`, `2130706433`) or `0x` followed by hex
+/// digits only (`0x7f000001`, `a.0x1`, `0x`). glibc `inet_aton` reads every such form, so each is an IP literal.
+fn ends_in_a_number(h: &str) -> bool {
+    let last = h.rsplit('.').next().unwrap_or(h);
+    last.bytes().all(|c| c.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// A lowercase DNS name: labels of 1-63 `[a-z0-9-]` not starting or ending with `-`, at most 253 bytes, and not an IPv4
-/// literal (a last label of digits only). `:`, `[`, `*` and uppercase are outside the alphabet, so IPv6 literals and
-/// wildcards are refused too.
+/// literal in any numeric form ([`ends_in_a_number`]). `:`, `[`, `*` and uppercase are outside the alphabet, so IPv6
+/// literals and wildcards are refused too.
 fn dns_name_ok(h: &str) -> bool {
     (1..=MAX_HOST_LEN).contains(&h.len())
         && h.split('.').all(|l| {
@@ -103,9 +114,7 @@ fn dns_name_ok(h: &str) -> bool {
                 && b.first() != Some(&b'-')
                 && b.last() != Some(&b'-')
         })
-        && h.rsplit('.')
-            .next()
-            .is_some_and(|l| !l.bytes().all(|c| c.is_ascii_digit()))
+        && !ends_in_a_number(h)
 }
 
 /// The host of an acceptable `base_url`: `https://`, printable ASCII, no userinfo, query, fragment or backslash, an
@@ -145,8 +154,16 @@ pub(crate) fn credential_name_ok(n: &str) -> bool {
         })
 }
 
-/// R3: whether `<state_dir>/sources/credentials/<name>` is a regular file owned by this process's effective uid with
-/// mode 0600. `sources` and `credentials` are each opened beneath their parent's fd with `O_DIRECTORY|O_NOFOLLOW`, so a
+/// Slice 1b (#1423 review LOW-1): a directory on the credential walk is the console's own and writable by no one
+/// else, so no other local account can rename one credential file onto another source's name.
+#[cfg(target_os = "linux")]
+fn walked_dir_ok(st_uid: u32, st_mode: u32, uid: u32) -> bool {
+    st_uid == uid && st_mode & 0o022 == 0
+}
+
+/// R3: whether `<state_dir>/sources/credentials/<name>` is a regular file with one link, owned by this process's
+/// effective uid with mode 0600, beneath state, sources and credentials directories that each pass `walked_dir_ok`.
+/// `sources` and `credentials` are each opened beneath their parent's fd with `O_DIRECTORY|O_NOFOLLOW`, so a
 /// symlink anywhere below the state directory refuses, and the file with `O_PATH|O_NOFOLLOW`, so its contents are never
 /// read and a symlink is seen as one (`fstat` on that fd).
 #[cfg(target_os = "linux")]
@@ -155,6 +172,10 @@ fn credential_file_ok(state_dir: &Path, name: &str) -> bool {
     if !credential_name_ok(name) {
         return false;
     }
+    let uid = rustix::process::geteuid().as_raw();
+    let owned_dir = |fd: &rustix::fd::OwnedFd| {
+        fstat(fd).is_ok_and(|st| walked_dir_ok(st.st_uid, st.st_mode, uid))
+    };
     let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let Ok(state) = open(
         state_dir,
@@ -169,6 +190,9 @@ fn credential_file_ok(state_dir: &Path, name: &str) -> bool {
     let Ok(credentials) = openat(&sources, CREDENTIALS_DIR, dir, Mode::empty()) else {
         return false;
     };
+    if ![&state, &sources, &credentials].into_iter().all(owned_dir) {
+        return false;
+    }
     // SEAM-17 INV-MGT-13: O_PATH: the console checks the file and never reads the secret it holds
     let Ok(file) = openat(
         &credentials,
@@ -181,9 +205,11 @@ fn credential_file_ok(state_dir: &Path, name: &str) -> bool {
     let Ok(st) = fstat(&file) else {
         return false;
     };
+    // one link only: a hard link to another console-owned 0600 file (a key) is never a credential reference
     FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
-        && st.st_uid == rustix::process::geteuid().as_raw()
+        && st.st_uid == uid
         && st.st_mode & 0o7777 == 0o600
+        && st.st_nlink == 1
 }
 
 /// Off Linux there is no `O_PATH`: every credential reference is refused (fail closed).
@@ -582,6 +608,29 @@ pub(crate) async fn delete(
 #[cfg(test)]
 mod tests {
     use super::{base_url_host, credential_name_ok, dns_name_ok};
+
+    /// The ownership half of the walk rule, which a test cannot stage without root (a directory owned by another
+    /// uid): DENY another owner, at any mode, and group or other write; ALLOW the console's own 0700 and 0750.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walked_directory_must_be_the_consoles_and_writable_by_no_one_else() {
+        use super::walked_dir_ok;
+        const DIR: u32 = 0o040_000;
+        let uid = 1000;
+        for (owner, mode) in [
+            (uid + 1, 0o700),
+            (uid + 1, 0o755),
+            (0, 0o700),
+            (uid, 0o720),
+            (uid, 0o702),
+            (uid, 0o777),
+        ] {
+            assert!(!walked_dir_ok(owner, DIR | mode, uid), "{owner} {mode:o}");
+        }
+        for mode in [0o700, 0o750, 0o755, 0o500] {
+            assert!(walked_dir_ok(uid, DIR | mode, uid), "{mode:o}");
+        }
+    }
 
     #[test]
     fn base_urls_and_hosts_follow_r2() {
