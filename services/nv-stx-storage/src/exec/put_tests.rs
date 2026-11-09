@@ -3070,10 +3070,11 @@ mod bed_rerun {
                     &self,
                     req: &PublishRequest<'_>,
                 ) -> Result<PublishOutcome, NvStxError> {
-                    let out =
-                        crate::exec::route_put::MdPublisher(&self.mem, None, None, None, None)
-                            .publish(req)
-                            .await?;
+                    let out = crate::exec::route_put::MdPublisher(
+                        &self.mem, None, None, None, None, None,
+                    )
+                    .publish(req)
+                    .await?;
                     self.outcomes.lock().unwrap().push(out);
                     Ok(out)
                 }
