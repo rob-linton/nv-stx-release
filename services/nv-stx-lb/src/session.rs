@@ -652,7 +652,10 @@ impl Sock {
     /// While the poll window of a Dispatch is open (until storage's first packet back, at most
     /// [`poll_window`](Self::poll_window)) and at most [`POLL_MAX_WAITING`] sessions of the process wait on storage, it
     /// first spins on the socket ([`spin`](Self::spin)) instead of parking its worker; else, and once the window has
-    /// passed with nothing, it waits for readiness. Cancel-safe: the only await is the readiness wait, and a packet
+    /// passed with nothing, it waits for readiness. A body-phase tail ([`arm_tail`](Self::arm_tail)) polls the same
+    /// way, yielding between tries ([`tail_poll`](Self::tail_poll)); a receive that parks while a tail is still open
+    /// (over the bound) leaves [`waiting`](Self::waiting) when the tail's window ends, so a stalled stream never keeps
+    /// the count up. Cancel-safe: the awaits are the yield, the readiness wait and the tail's deadline, and a packet
     /// received is returned with no await after it, so a dropped `recv` has consumed nothing.
     async fn recv(&mut self) -> Rx {
         if let Some(ev) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
@@ -674,11 +677,18 @@ impl Sock {
                 // the window passed with nothing, or more sessions now wait: wait for readiness, as before
                 continue;
             }
-            if self.tail.load(Ordering::Relaxed) && !self.polling() {
-                // a tail that passed with nothing: storage owes nothing yet, so the session leaves the count
-                self.settle();
-            }
-            let Ok(mut ready) = self.fd.readable().await else {
+            let ready = match self.tail_left() {
+                // a tail still open but over the bound: park, and leave the count when its window ends
+                Some(left) => tokio::select! {
+                    r = self.fd.readable() => r,
+                    () = tokio::time::sleep(left) => {
+                        self.settle();
+                        continue;
+                    }
+                },
+                None => self.fd.readable().await,
+            };
+            let Ok(mut ready) = ready else {
                 self.done.store(true, Ordering::Relaxed);
                 return Rx::Failed;
             };
@@ -736,6 +746,23 @@ impl Sock {
                 Take::Empty => return None,
             }
         }
+    }
+
+    /// How long the open tail has left; `None` with no tail. A tail that passed with nothing leaves the count here:
+    /// storage owes nothing yet.
+    fn tail_left(&self) -> Option<Duration> {
+        if !self.tail.load(Ordering::Relaxed) {
+            return None;
+        }
+        let left = self
+            .poll_until
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.since_epoch());
+        if left == 0 {
+            self.settle();
+            return None;
+        }
+        Some(Duration::from_nanos(left))
     }
 
     /// A tail's poll: like [`spin`](Self::spin), but it yields to the runtime between tries, because the packet that
@@ -799,10 +826,11 @@ impl Sock {
         self.open_window(self.poll_window, false);
     }
 
-    /// After a packet that left one of the lb's streams open (the body phase of a GET or a PUT): the window opens
-    /// again for [`tail_window`](Self::tail_window), as a tail ([`tail_poll`](Self::tail_poll)), and the session
-    /// counts in [`waiting`](Self::waiting) until the next packet or until the tail passes. Nothing when the tail is
-    /// off, and never over an open Dispatch window (its spin and count stay as they are).
+    /// After a packet from storage (a stream's window, or its end, after which the client's next request is likely
+    /// soon): the window opens again for [`tail_window`](Self::tail_window), as a tail ([`tail_poll`](Self::tail_poll)),
+    /// and the session counts in [`waiting`](Self::waiting) until the next packet or until the tail passes, polling or
+    /// parked. Nothing when the tail is off, and never over an open Dispatch window (its spin and count stay as they
+    /// are).
     fn arm_tail(&self) {
         if self.tail_window.is_zero() || (self.polling() && !self.tail.load(Ordering::Relaxed)) {
             return;
