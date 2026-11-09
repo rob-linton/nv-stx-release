@@ -11,6 +11,10 @@
 //! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
 //!   [--key-name service] [--ttl-s 86400]
+//! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- ring \
+//!   --pki <dir> --identity <issue's --out> --key-store <dir> --purpose <s3-credential-seal|cp019-token-root> \
+//!   --generation <n> --out-file <new file> --now-ms "$(date +%s%3N)" [--key-name service] \
+//!   [--ring-key-name ring-recipient] [--key-id 1] [--ttl-s 604800]
 //! ```
 //!
 //! - `init` writes `root.p8`, `root.der`, `svc-ca.p8`, `svc-ca.der`, `member.p8` and `member.der`. It also writes
@@ -21,6 +25,12 @@
 //!   URI and signs the service decision with the member key. It writes `chain.pem`, `admission.cbor` and a copy of
 //!   `trust-bundle.cbor` into `--out`. Before it returns, it loads the result with `service_identity::load`, so it
 //!   never leaves an identity the service would refuse.
+//! - `ring` (P9r 9r-2, SEAM-13 §3.19) makes the storage role's cluster ring of `--purpose` at `--generation`: one
+//!   fresh `Active` AES-256-GCM key `--key-id`, valid for `--ttl-s` (7 days by default, the §3.19 rotation). It
+//!   generates the ring-recipient key `--ring-key-name` in the role's key store when absent; that key is never the
+//!   service key `--key-name` (INV-ID-50). It seals the ring to that key and the leaf serial of `--identity`'s
+//!   `chain.pem`, signs the envelope with the member key, and writes it to `--out-file`. Before it returns, it loads
+//!   the identity and opens the envelope as storage does (without moving the store's generation floor).
 //! - Times are arguments; the tool reads no clock. Files are created 0600 and never overwrite an existing path. Exit 0 on
 //!   success, 2 on a usage error, 1 on any other failure (the message names the file, never key bytes).
 //! - Built with `bed-files` only for the raw decision signer (`decision::sign_decision`, INV-ID-02). The decisions it
@@ -44,9 +54,13 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_identity::decision::codec::{NamespaceScope, Separation, ServiceScope, ServiceTerms};
 use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, DecisionMode, sign_decision};
-use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::keystore::{FileKeyStore, KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::secrets::{
+    RingKey, RingKeyState, RingPurpose, RingRecipient, RingScope, ServiceSecretRing, open_ring,
+    seal_ring,
+};
 use nv_stx_identity::service_identity::{ServiceIdentitySource, load};
 use nv_stx_identity::trust::{
     BundleMember, Capability, Plane, TrustBundleContent, cert_spki_sha256, verify_trust_bundle,
@@ -63,7 +77,9 @@ fn usage(msg: &str) -> ExitCode {
     eprintln!(
         "usage: provision-identity init --pki <dir> --trust-domain <td> --cluster-id <32 hex> --now-ms <ms>\n       \
          provision-identity issue --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <dir> \
-         --now-ms <ms> [--key-name <name>] [--ttl-s <n>]"
+         --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
+         provision-identity ring --pki <dir> --identity <dir> --key-store <dir> --purpose <p> --generation <n> \
+         --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>]"
     );
     ExitCode::from(2)
 }
@@ -332,6 +348,107 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+fn ring(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let ident = PathBuf::from(get(f, "--identity")?);
+    let store_dir = PathBuf::from(get(f, "--key-store")?);
+    let out_file = PathBuf::from(get(f, "--out-file")?);
+    let purpose = match get(f, "--purpose")? {
+        "s3-credential-seal" => RingPurpose::S3CredentialSeal,
+        "cp019-token-root" => RingPurpose::Cp019TokenRoot,
+        p => {
+            return Err(format!(
+                "--purpose {p}: s3-credential-seal or cp019-token-root"
+            ));
+        }
+    };
+    let num = |k: &str, default: Option<u64>| -> Result<u64, String> {
+        match (get(f, k), default) {
+            (Ok(v), _) => v.parse().map_err(|_| format!("{k}: a number")),
+            (Err(_), Some(d)) => Ok(d),
+            (Err(e), None) => Err(e),
+        }
+    };
+    let generation = num("--generation", None)?;
+    let now_ms = num("--now-ms", None)?;
+    let key_id =
+        u32::try_from(num("--key-id", Some(1))?).map_err(|_| "--key-id: a u32".to_owned())?;
+    let ttl_s = num("--ttl-s", Some(7 * 86_400))?;
+    let key_name = get(f, "--key-name").unwrap_or("service").to_owned();
+    let ring_key_name = get(f, "--ring-key-name")
+        .unwrap_or("ring-recipient")
+        .to_owned();
+    // SEAM-13 INV-ID-50: the ring-recipient key is its own key, never the service key
+    if ring_key_name == key_name {
+        return Err("--ring-key-name: must differ from the service key name".to_owned());
+    }
+    let root_der = read(&pki.join("root.der"))?;
+    let src = ServiceIdentitySource {
+        root_spki_sha256: cert_spki_sha256(&root_der).ok_or("root.der")?,
+        trust_bundle: ident.join("trust-bundle.cbor"),
+        service_cert_chain: ident.join("chain.pem"),
+        key_store: store_dir.clone(),
+        key_name,
+        admission_result: ident.join("admission.cbor"),
+        min_bundle_generation: 0,
+    };
+    let id = load(&src, ServiceRole::Storage, now_ms).map_err(|e| format!("identity: {e}"))?;
+    let store =
+        FileKeyStore::open(&store_dir).map_err(|e| format!("{}: {e}", store_dir.display()))?;
+    let spki = match store.generate(&ring_key_name) {
+        Ok(spki) => spki,
+        Err(KeyStoreError::Exists) => store
+            .public_key_spki(&ring_key_name)
+            .map_err(|e| format!("key {ring_key_name}: {e}"))?,
+        Err(e) => return Err(format!("key {ring_key_name}: {e}")),
+    };
+    let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+    let rng = SystemRandom::new();
+    rng.fill(&mut secret[..])
+        .map_err(|_| "randomness".to_owned())?;
+    let r = ServiceSecretRing {
+        purpose,
+        scope: RingScope::Cluster,
+        generation,
+        keys: vec![RingKey {
+            key_id,
+            state: RingKeyState::Active,
+            not_after_ms: now_ms.saturating_add(ttl_s.saturating_mul(1000)),
+            secret,
+        }],
+    };
+    let member_p8 = zeroize::Zeroizing::new(read(&pki.join("member.p8"))?);
+    let member = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &member_p8)
+        .map_err(|_| "member.p8: not a P-256 key".to_owned())?;
+    let envelope = seal_ring(&r, &spki, id.leaf_serial(), |tbs| {
+        member.sign(&rng, tbs).ok().map(|s| s.as_ref().to_vec())
+    })
+    .map_err(|e| format!("ring: {e}"))?;
+    // the same open storage runs, without the floor: the store's floor moves only when storage installs it
+    let recipient = RingRecipient {
+        store: id.keystore(),
+        key_name: &ring_key_name,
+        leaf_serial: id.leaf_serial(),
+    };
+    open_ring(
+        &envelope,
+        id.bundle(),
+        &recipient,
+        purpose,
+        RingScope::Cluster,
+        now_ms,
+        None,
+    )
+    .map_err(|e| format!("self-check refused: {e}"))?;
+    write_new(&out_file, &envelope)?;
+    println!(
+        "{} ring generation {generation} (key {key_id}) for the storage leaf of node {}",
+        purpose.name(),
+        id.node_id().to_text()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -344,6 +461,7 @@ fn main() -> ExitCode {
     let r = match cmd.as_str() {
         "init" => init(&f),
         "issue" => issue(&f),
+        "ring" => ring(&f),
         c => return usage(&format!("unknown command {c}")),
     };
     match r {
@@ -360,6 +478,9 @@ fn main() -> ExitCode {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use nv_stx_identity::evidence::IdCode;
+    use nv_stx_identity::secrets::RingInstall;
+    use nv_stx_identity::service_identity::install_ring_file;
 
     fn s(v: &[&str]) -> Vec<(String, String)> {
         flags(&v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>()).unwrap()
@@ -419,6 +540,86 @@ mod tests {
         };
         load(&src, ServiceRole::Storage, 1_800_000_000_000).unwrap();
         assert!(load(&src, ServiceRole::Lb, 1_800_000_000_000).is_err());
+
+        // P9r 9r-2: a ring for the storage identity, then storage's install path
+        let ring_args = |generation: &str, file: &str, ring_key: &str| {
+            s(&[
+                "--pki",
+                pki.to_str().unwrap(),
+                "--identity",
+                dir.join("out-storage").to_str().unwrap(),
+                "--key-store",
+                dir.join("keys-storage").to_str().unwrap(),
+                "--purpose",
+                "s3-credential-seal",
+                "--generation",
+                generation,
+                "--out-file",
+                dir.join(file).to_str().unwrap(),
+                "--now-ms",
+                now,
+                "--ring-key-name",
+                ring_key,
+            ])
+        };
+        // DENY: the ring key is never the service key
+        assert!(ring(&ring_args("1", "ring-svc.cose", "service")).is_err());
+        assert!(!dir.join("ring-svc.cose").exists());
+        ring(&ring_args("2", "ring-2.cose", "ring-recipient")).unwrap();
+        assert!(
+            ring(&ring_args("2", "ring-2.cose", "ring-recipient")).is_err(),
+            "never overwrites"
+        );
+        ring(&ring_args("1", "ring-1.cose", "ring-recipient")).unwrap();
+        let id = load(&src, ServiceRole::Storage, 1_800_000_000_000).unwrap();
+        let install = |file: &str, key: &str| {
+            install_ring_file(
+                &id,
+                &dir.join(file),
+                key,
+                RingPurpose::S3CredentialSeal,
+                RingScope::Cluster,
+                1_800_000_000_000,
+            )
+        };
+        // ALLOW: generation 2 installs, the same file again is unchanged
+        let r = install("ring-2.cose", "ring-recipient").unwrap();
+        assert!(matches!(r, RingInstall::Advanced(_)));
+        assert_eq!(r.ring().keys.len(), 1);
+        assert!(matches!(
+            install("ring-2.cose", "ring-recipient").unwrap(),
+            RingInstall::Unchanged(_)
+        ));
+        // DENY: the older generation, the service key as the ring key, a missing file, a symlink
+        assert_eq!(
+            install("ring-1.cose", "ring-recipient").unwrap_err().code(),
+            IdCode::FloorRollback
+        );
+        assert!(install("ring-2.cose", "service").is_err());
+        assert!(install("absent.cose", "ring-recipient").is_err());
+        std::os::unix::fs::symlink(dir.join("ring-2.cose"), dir.join("link.cose")).unwrap();
+        assert!(install("link.cose", "ring-recipient").is_err());
+        // DENY: the lb identity's leaf is not the recipient (another serial and another store)
+        let lb_src = ServiceIdentitySource {
+            trust_bundle: dir.join("out-lb/trust-bundle.cbor"),
+            service_cert_chain: dir.join("out-lb/chain.pem"),
+            key_store: dir.join("keys-lb"),
+            admission_result: dir.join("out-lb/admission.cbor"),
+            ..src.clone()
+        };
+        let lb = load(&lb_src, ServiceRole::Lb, 1_800_000_000_000).unwrap();
+        assert_ne!(lb.leaf_serial(), id.leaf_serial());
+        assert!(
+            install_ring_file(
+                &lb,
+                &dir.join("ring-2.cose"),
+                "ring-recipient",
+                RingPurpose::S3CredentialSeal,
+                RingScope::Cluster,
+                1_800_000_000_000,
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

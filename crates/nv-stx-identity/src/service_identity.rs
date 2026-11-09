@@ -96,6 +96,7 @@ pub struct ServiceIdentity {
     node_id: NodeId,
     device_admission: [u8; 16],
     service_key_spki_sha256: [u8; 32],
+    leaf_serial: Vec<u8>,
 }
 
 impl core::fmt::Debug for ServiceIdentity {
@@ -146,6 +147,10 @@ impl ServiceIdentity {
     /// The device decision the service decision derives from.
     pub fn device_admission(&self) -> [u8; 16] {
         self.device_admission
+    }
+    /// The leaf's serial number content octets (a ring envelope's recipient, SEAM-13 §3.19 rule 2).
+    pub fn leaf_serial(&self) -> &[u8] {
+        &self.leaf_serial
     }
     /// The SPKI digest the decision binds.
     pub fn service_key_spki_sha256(&self) -> [u8; 32] {
@@ -219,6 +224,13 @@ pub fn load(
             )
         })?;
     let leaf = leaf.as_ref().to_vec();
+    let leaf_serial = crate::cert::leaf_serial(&leaf).ok_or_else(|| {
+        refused(
+            "service_cert_chain",
+            "leaf serial",
+            IdCode::CertChainInvalid,
+        )
+    })?;
     let uri = names::svc_uri_of(&leaf)
         .map_err(|c| refused("service_cert_chain", "leaf identity URI", c))?;
     if uri.trust_domain() != bundle.trust_domain()
@@ -307,5 +319,39 @@ pub fn load(
         node_id,
         device_admission,
         service_key_spki_sha256,
+        leaf_serial,
     })
+}
+
+/// Installs the ring envelope at `path` for this identity (SEAM-13 §3.19; P9r 9r-2): the file is read under the
+/// identity files' rules (regular, never a symlink, at most `secrets::RING_CAP` bytes); the envelope must verify under
+/// the identity's bundle, be addressed to its leaf serial and open with key `ring_key_name` of its key store, which is
+/// never the service key (INV-ID-50: the ring-recipient key opens ring envelopes and does nothing else); and it is
+/// installed against the persisted floor ([`crate::secrets::install_ring`]). `now_ms` is the caller's trusted time.
+///
+/// # Errors
+/// [`crate::secrets::RingError`]: `Malformed` for an unreadable file or a ring key that is the service key; every
+/// refusal of [`crate::secrets::install_ring`].
+pub fn install_ring_file(
+    identity: &ServiceIdentity,
+    path: &Path,
+    ring_key_name: &str,
+    purpose: crate::secrets::RingPurpose,
+    scope: crate::secrets::RingScope,
+    now_ms: u64,
+) -> Result<crate::secrets::RingInstall, crate::secrets::RingError> {
+    use crate::secrets::{RingError, RingRecipient, install_ring};
+    // SEAM-13 INV-ID-50: one key per purpose; the svc key never opens a ring
+    if ring_key_name == identity.key_name {
+        return Err(RingError::Malformed("the ring key is the service key"));
+    }
+    let cap = u64::try_from(crate::secrets::RING_CAP).unwrap_or(u64::MAX);
+    let bytes = read_regular(path, cap, "secret_rings")
+        .map_err(|_| RingError::Malformed("ring file is not a regular file within the cap"))?;
+    let recipient = RingRecipient {
+        store: &identity.keystore,
+        key_name: ring_key_name,
+        leaf_serial: &identity.leaf_serial,
+    };
+    install_ring(&bytes, &identity.bundle, &recipient, purpose, scope, now_ms)
 }

@@ -708,3 +708,41 @@ fn the_floor_survives_a_recipient_key_rotation() {
     ));
     assert_eq!(w.floor(), Some(5));
 }
+
+/// P9r 9r-2: `cert::leaf_serial` (the ring recipient) against an independent parser, x509-parser's `raw_serial`, on a
+/// version-3 leaf and the CA certificates; and refusals of non-certificates.
+#[test]
+fn the_leaf_serial_matches_an_independent_parser() {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let root = pki::new_root(NOW_S - 3600, NOW_S + 86_400).unwrap();
+    let ca = root
+        .issue_ca(pki::SVC_CA_CN, NOW_S - 3600, NOW_S + 86_400)
+        .unwrap();
+    let leaf = ca
+        .issue_leaf(
+            key().public_key().as_ref(),
+            "leaf",
+            None,
+            NOW_S - 3600,
+            NOW_S + 86_400,
+        )
+        .unwrap();
+    for der in [leaf.as_slice(), ca.cert_der(), root.cert_der()] {
+        let (_, c) = X509Certificate::from_der(der).unwrap();
+        let ours = nv_stx_identity::cert::leaf_serial(der).unwrap();
+        assert_eq!(ours.as_slice(), c.tbs_certificate.raw_serial());
+        assert!(!ours.is_empty() && ours.len() <= 20);
+    }
+    assert_ne!(
+        nv_stx_identity::cert::leaf_serial(&leaf),
+        nv_stx_identity::cert::leaf_serial(ca.cert_der())
+    );
+    for bad in [
+        &[][..],
+        &[0x30, 0x00],
+        &[0x30, 0x03, 0x30, 0x01, 0x05],
+        &leaf[..10],
+    ] {
+        assert_eq!(nv_stx_identity::cert::leaf_serial(bad), None);
+    }
+}
