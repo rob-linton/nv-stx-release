@@ -59,9 +59,9 @@ use crate::state::families::{
 use crate::state::records::{
     AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
     DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord,
-    KeyVersionRecord, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
-    PolicySignature, RevocationClass, RevocationReason, RevocationRecord, StoreMetaRecord,
-    TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
+    KeyVersionRecord, MAX_SEAL_NONCES, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool,
+    PolicyRate, PolicySignature, RevocationClass, RevocationReason, RevocationRecord,
+    StoreMetaRecord, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
     EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, OpenOptions, STORE_FILE,
@@ -834,6 +834,51 @@ fn destroy_intent_codec() {
     assert_eq!(
         bad.to_record_bytes().unwrap_err(),
         RecordError::Invalid("destroy.approvers")
+    );
+}
+
+/// The seal-nonce log (struct 0x221A): the round trip, the refusals, and the overflow that marks it incomplete.
+#[test]
+fn version_seal_log_codec() {
+    let log = VersionSealLog {
+        complete: true,
+        nonces: vec![[0x11; 12], [0x22; 12], [0x11; 12]],
+    };
+    let bytes = round_trip(&log);
+    common_refusals::<VersionSealLog>(&bytes);
+    // layout: header, complete, u32 count, the nonces in write order
+    let mut want = vec![0x22, 0x1A, 0, 1, 1, 0, 0, 0, 3];
+    for n in &log.nonces {
+        want.extend_from_slice(n);
+    }
+    assert_eq!(bytes, want);
+    round_trip(&VersionSealLog::created());
+    round_trip(&VersionSealLog::legacy());
+    // a bad bool tag; a count beyond the bound, and beyond the bytes left
+    refused_at::<VersionSealLog>(&bytes, 4, &[2], RecordError::Malformed);
+    refused_at::<VersionSealLog>(&bytes, 5, &[0, 0, 4, 1], RecordError::Malformed);
+    refused_at::<VersionSealLog>(&bytes, 5, &[0, 0, 0, 4], RecordError::Malformed);
+    let mut oversized = vec![0x22, 0x1A, 0, 1, 1];
+    oversized.extend_from_slice(&1025u32.to_be_bytes());
+    oversized.extend(std::iter::repeat_n(0x33, 1025 * 12));
+    assert_eq!(
+        VersionSealLog::from_record_bytes(&oversized).unwrap_err(),
+        RecordError::Malformed
+    );
+    // overflow: at the bound a write marks the log incomplete and drops nothing already listed
+    let mut full = VersionSealLog {
+        complete: true,
+        nonces: vec![[0x44; 12]; MAX_SEAL_NONCES],
+    };
+    round_trip(&full);
+    full.record([0x55; 12]);
+    assert!(!full.complete);
+    assert_eq!(full.nonces.len(), MAX_SEAL_NONCES);
+    let mut too_many = full.clone();
+    too_many.nonces.push([0x55; 12]);
+    assert_eq!(
+        too_many.to_record_bytes().unwrap_err(),
+        RecordError::Invalid("nonces")
     );
 }
 

@@ -49,7 +49,9 @@ use redb::{
 };
 use zeroize::Zeroizing;
 
-use crate::hierarchy::{Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal};
+use crate::hierarchy::{
+    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal, store_value_nonce,
+};
 use crate::policy::{
     AuditIndex, AuditReserveTier, BepView, DomainView, KeyVersionState, LeaseRecord, PolicyView,
     Recipient, RevocationSeq, StateView, VersionView,
@@ -65,13 +67,13 @@ use crate::state::families::{
     Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admission_feed_key, admission_floor_key,
     assignment_key, assignment_prefix, ausk_key, authority_key, bep_key, domain_key,
     i64_from_ordered, lease_expiry_key, lease_key, lease_prefix, lineage_key, lineage_prefix,
-    meta_key, policy_key, revocation_key, version_key,
+    meta_key, policy_key, revocation_key, seal_log_key, version_key,
 };
 use crate::state::records::{
     AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
     DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord,
     KeyVersionRecord, MAX_DESTROY_APPROVERS, NamespaceKeyDomainRecord, RevocationReason,
-    RevocationRecord, StoreMetaRecord,
+    RevocationRecord, StoreMetaRecord, VersionSealLog,
 };
 
 /// The store file inside the caller's directory.
@@ -932,9 +934,6 @@ impl Store {
     /// the record's state and intent against the step. `decide` runs inside the transaction, so the guards it evaluates
     /// see exactly the state the step writes over. An `Err` from `decide`, or a refused step, writes nothing.
     ///
-    /// For an applied [`DestroyStep::Complete`] it also returns the version's stored (sealed) value as it was before
-    /// the write, so the caller can check that no copy of it is left in the file ([`Store::compact_and_scan`]).
-    ///
     /// # Errors
     /// `decide`'s error; [`StoreError::IllegalTransition`] or `Conflict` when the step does not fit the stored record;
     /// `Unsupported` to complete provider-held material (CP-022 `ProviderOperation::Destroy`, a later slice).
@@ -945,56 +944,138 @@ impl Store {
         key_id: &KeyId,
         version: KeyVersion,
         decide: impl FnOnce(Option<&DestroyRead>) -> Result<(Option<DestroyStep>, T), E>,
-    ) -> Result<(T, ReplacedValue), E> {
+    ) -> Result<T, E> {
         self.write_or(e, |txn| {
             let vkey = version_key(scope, key_id, version.get());
             let found = {
                 let vt = Self::open_table(txn, Family::Version)?;
-                match vt.get(vkey.as_slice()).map_err(io)? {
-                    None => None,
-                    Some(v) => {
-                        let sealed = Zeroizing::new(v.value().to_vec());
-                        let rec: KeyVersionRecord = self.open_value(&vkey, &sealed)?;
-                        Some((rec, sealed))
-                    }
-                }
+                self.get_in::<KeyVersionRecord>(&vt, &vkey)?
             };
-            let (read, sealed) = match found {
-                Some((rec, sealed)) => (Some(self.destroy_read(txn, rec)?), Some(sealed)),
-                None => (None, None),
+            let read = match found {
+                Some(rec) => Some(self.destroy_read(txn, rec)?),
+                None => None,
             };
             let (step, out) = decide(read.as_ref())?;
             let (Some(step), Some(read)) = (step, read) else {
-                return Ok((out, None));
+                return Ok(out);
             };
-            let completes = step == DestroyStep::Complete;
             let rec = apply_destroy_step(read.record, step, e)?;
             let mut vt = Self::open_table(txn, Family::Version)?;
-            self.put_in(&mut vt, &vkey, &rec)?;
-            Ok((out, sealed.filter(|_| completes)))
+            self.put_version(txn, &mut vt, scope, key_id, version.get(), &rec, false)?;
+            Ok(out)
         })
     }
 
-    /// Compacts the database file (redb `Database::compact`, which needs no live transaction: `&mut self` proves none
-    /// is open through this store) and then scans the raw file for `sealed`. Returns `Ok(true)` only when the
-    /// compaction ran and the file holds no copy of `sealed`.
-    ///
-    /// Residual: only the last sealed value is searched for. Earlier sealed copies of the same record (each write
-    /// seals afresh) are not known here; compaction removes the free pages that hold them in the cases tested, but
-    /// their absence is not proven by this scan.
+    /// Writes a version record. When the record holds key material (anything but `Destroyed`), the
+    /// `kms-store-gcm-v1` nonce of this very write is appended to the version's [`VersionSealLog`] in the same
+    /// transaction, so every sealed copy of the material the store ever wrote can be searched for later. `created`
+    /// starts a complete log; a version without a log (written before the log existed) gets an incomplete one.
+    #[allow(clippy::too_many_arguments)]
+    fn put_version(
+        &self,
+        txn: &WriteTransaction,
+        vt: &mut Table<'_, &'static [u8], &'static [u8]>,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: u64,
+        rec: &KeyVersionRecord,
+        created: bool,
+    ) -> Result<(), StoreError> {
+        let vkey = version_key(scope, key_id, version);
+        let sealed = self.seal(&vkey, rec)?;
+        vt.insert(vkey.as_slice(), sealed.as_slice()).map_err(io)?;
+        if matches!(rec.material, KeyMaterialRef::Destroyed { .. }) {
+            return Ok(());
+        }
+        // SEAM-22 INV-KMS-19: (§3.20 erasure_state) every sealed copy of the material is accounted for by its nonce.
+        let nonce = store_value_nonce(&sealed).ok_or(StoreError::Crypto)?;
+        let mut lt = Self::open_table(txn, Family::VersionSealLog)?;
+        let lkey = seal_log_key(scope, key_id, version);
+        let mut log = if created {
+            VersionSealLog::created()
+        } else {
+            self.get_in::<VersionSealLog>(&lt, &lkey)?
+                .unwrap_or_else(VersionSealLog::legacy)
+        };
+        log.record(nonce);
+        self.put_in(&mut lt, &lkey, &log)
+    }
+
+    /// Whether the destroyed version's key material is proven gone from the store file. Compacts the database (redb
+    /// `Database::compact`, which needs no live transaction: `&mut self` proves none is open through this store),
+    /// then searches the raw file for every nonce in the version's [`VersionSealLog`]. `Ok(true)` only when the
+    /// version is `Destroyed`, its log is complete (it lists every write since the version was created) and no logged
+    /// nonce is found; it can be called again later to re-check.
     ///
     /// # Errors
     /// `Io` when the compaction or the file read fails (the caller then reports the erasure as not proven).
-    pub(crate) fn compact_and_scan(&mut self, sealed: &[u8]) -> Result<bool, StoreError> {
+    pub(crate) fn prove_erased(
+        &mut self,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+    ) -> Result<bool, StoreError> {
+        let (destroyed, log) = {
+            let rtx = self.db.begin_read().map_err(io)?;
+            let vkey = version_key(scope, key_id, version.get());
+            let rec = match read_raw(&rtx, Family::Version, &vkey)? {
+                Some(v) => Some(self.open_value::<KeyVersionRecord>(&vkey, &v)?),
+                None => None,
+            };
+            let lkey = seal_log_key(scope, key_id, version.get());
+            let log = match read_raw(&rtx, Family::VersionSealLog, &lkey)? {
+                Some(v) => Some(self.open_value::<VersionSealLog>(&lkey, &v)?),
+                None => None,
+            };
+            (
+                rec.is_some_and(|r| r.state == KeyVersionState::Destroyed),
+                log,
+            )
+        };
         self.db.compact().map_err(io)?;
-        Ok(!file_contains(&self.path, sealed).map_err(io)?)
+        let Some(log) = log.filter(|l| l.complete && destroyed) else {
+            return Ok(false);
+        };
+        for nonce in &log.nonces {
+            if file_contains(&self.path, nonce).map_err(io)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// The stored (sealed) value bytes at `key` of family `f` (tests: the bytes a raw scan of the file looks for).
+    /// The seal-nonce log of a version (tests).
     #[cfg(test)]
-    pub(crate) fn raw_value(&self, f: Family, key: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn seal_log(
+        &self,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+    ) -> Option<VersionSealLog> {
         let rtx = self.db.begin_read().ok()?;
-        read_raw(&rtx, f, key).ok().flatten()
+        let lkey = seal_log_key(scope, key_id, version.get());
+        let v = read_raw(&rtx, Family::VersionSealLog, &lkey).ok()??;
+        self.open_value(&lkey, &v).ok()
+    }
+
+    /// Replaces (`Some`) or removes (`None`) the seal-nonce log of a version (tests: a pre-log version, an overflow).
+    #[cfg(test)]
+    pub(crate) fn set_seal_log(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        log: Option<&VersionSealLog>,
+    ) -> Result<(), StoreError> {
+        self.write(e, |txn| {
+            let mut lt = Self::open_table(txn, Family::VersionSealLog)?;
+            let lkey = seal_log_key(scope, key_id, version.get());
+            match log {
+                Some(l) => self.put_in(&mut lt, &lkey, l),
+                None => lt.remove(lkey.as_slice()).map(|_| ()).map_err(io),
+            }
+        })
     }
 
     fn require_domain(
@@ -1366,7 +1447,7 @@ impl Store {
                     .checked_add(1)
                     .ok_or(StoreError::Invalid("state_generation"))?;
                 p.state_stamp = e.stamp;
-                self.put_in(&mut vt, &pkey, &p)?;
+                self.put_version(txn, &mut vt, scope, key_id, prev.get(), &p, false)?;
             }
             let key = KeyRef::new(self.authority, lineage.domain, *key_id, v);
             let rec = KeyVersionRecord {
@@ -1382,7 +1463,7 @@ impl Store {
                 backup_coverage: None,
                 destroy: None,
             };
-            self.put_in(&mut vt, &version_key(scope, key_id, v.get()), &rec)?;
+            self.put_version(txn, &mut vt, scope, key_id, v.get(), &rec, true)?;
             lineage.current_active = Some(v);
             lineage.next_version = next;
             self.put_in(&mut lt, &lkey, &lineage)?;
@@ -1443,7 +1524,7 @@ impl Store {
                 .checked_add(1)
                 .ok_or(StoreError::Invalid("state_generation"))?;
             rec.state_stamp = e.stamp;
-            self.put_in(&mut vt, &vkey, &rec)?;
+            self.put_version(txn, &mut vt, scope, key_id, version.get(), &rec, false)?;
             if from == Active {
                 let mut lt = Self::open_table(txn, Family::Lineage)?;
                 let lkey = lineage_key(scope, key_id);
@@ -1627,6 +1708,13 @@ impl Store {
         n = n.saturating_add(self.check_family::<KeyPolicyRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyLineageRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyVersionRecord>(&rtx, |_| true)?);
+        // Family 0x1A is new in WP-D3-14 task 6: a store created before it has no such table, which is not an error.
+        match rtx.open_table(table(Family::VersionSealLog)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            _ => {
+                n = n.saturating_add(self.check_family::<VersionSealLog>(&rtx, |_| true)?);
+            }
+        }
         n = n.saturating_add(self.check_family::<BepRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<AssignmentRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<LeaseRecord>(&rtx, |_| true)?);
@@ -1677,10 +1765,6 @@ impl Store {
         Ok(n)
     }
 }
-
-/// The stored (sealed) value a completing [`DestroyStep::Complete`] replaced, zeroized on drop; `None` for every
-/// other step.
-pub(crate) type ReplacedValue = Option<Zeroizing<Vec<u8>>>;
 
 /// What a destruction step reads inside its write transaction (SEAM-22 §3.20).
 #[derive(Debug, Clone, PartialEq, Eq)]

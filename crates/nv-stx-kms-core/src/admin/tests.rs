@@ -42,11 +42,10 @@ use crate::policy::{
 use crate::seal::manifest::{PinnedKey, ReleaseFloor};
 use crate::secret_memory::SecretArena;
 use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
-use crate::state::families::{Family, version_key};
 use crate::state::records::{
     AuthorityRecord, DestroyStage, KeyClass, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
-    NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate, RevocationClass,
-    RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
+    MAX_SEAL_NONCES, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
+    RevocationClass, RevocationReason, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
     EntryContext, LineageCreate, OpenOptions, STORE_FILE, SekSource, Store, StoreError,
@@ -426,11 +425,14 @@ impl Bed {
         handle_destroy(self.store.as_mut().unwrap(), ctx, &op)
     }
 
-    /// The stored (sealed) value of v`n` in namespace A, as the store holds it.
-    fn sealed(&self, n: u64) -> Vec<u8> {
-        self.store()
-            .raw_value(Family::Version, &version_key(&scope_a(), &kid_a(), n))
-            .unwrap()
+    /// The seal-nonce log of v`n` in namespace A.
+    fn log(&self, n: u64) -> Option<VersionSealLog> {
+        self.store().seal_log(&scope_a(), &kid_a(), v(n))
+    }
+
+    /// Which logged nonces of v`n` the raw file still holds.
+    fn nonces_present(&self, log: &VersionSealLog) -> Vec<bool> {
+        log.nonces.iter().map(|n| self.file_has(n)).collect()
     }
 
     /// The oracle of H3: a raw read of the redb file (not the store API) searched for `needle`.
@@ -595,13 +597,19 @@ fn allow_walk_request_approve_commit_complete_and_reopen() {
         vec![admin(1), admin(2)]
     );
 
-    // Positive control of the H3 oracle: before Complete, the raw file holds the version's sealed value.
-    let sealed = bed.sealed(1);
-    assert!(sealed.len() > BLOB.len());
+    // The seal-nonce log lists every write of v1 since its creation: created Active, DecryptOnly (rotation), Retired,
+    // the intent, the two approvals, the commit.
+    let log = bed.log(1).unwrap();
+    assert!(log.complete);
+    assert_eq!(log.nonces.len(), 7);
+    // Positive control of the raw-file oracle: before compaction an EARLIER copy (an approval write, not the last
+    // write) is still in the file, found by its nonce.
+    let earlier = bed.nonces_present(&log);
     assert!(
-        bed.file_has(&sealed),
-        "the raw scan finds the live sealed record"
+        earlier[4] || earlier[5],
+        "an approval-write copy is in the raw file before compaction: {earlier:?}"
     );
+    assert!(earlier[6], "the live copy is in the raw file");
 
     // Complete after cooling: Destroyed, the blob replaced by its commitment, the intent cleared.
     let out = bed
@@ -616,15 +624,23 @@ fn allow_walk_request_approve_commit_complete_and_reopen() {
         panic!("not destroyed: {out:?}");
     };
     assert_eq!(got, commitment);
-    // H3: LiveDestroyed only when the raw file holds no copy of the old sealed record; otherwise PendingCompaction and
-    // the raw scan still finds it. Never a clean state over recoverable bytes.
-    let left = bed.file_has(&sealed);
+    // The destroyed record's own write holds no material and is not logged; the log is kept for a later re-check.
+    assert_eq!(bed.log(1), Some(log.clone()));
+    // LiveDestroyed only when no logged nonce is left in the raw file; otherwise PendingCompaction and the raw scan
+    // still finds one. Whichever the file shows, never both.
+    let left = bed.nonces_present(&log);
     match erasure {
         ErasureState::LiveDestroyed => {
-            assert!(!left, "LiveDestroyed with the old record in the file")
+            assert!(
+                left.iter().all(|p| !p),
+                "LiveDestroyed with a copy in the file: {left:?}"
+            );
         }
         ErasureState::PendingCompaction { kms_backup_ids } => {
-            assert!(left, "PendingCompaction although the file is clean");
+            assert!(
+                left.iter().any(|p| *p),
+                "PendingCompaction over a clean file"
+            );
             assert!(kms_backup_ids.is_empty());
         }
         other => panic!("unexpected erasure state {other:?}"),
@@ -652,6 +668,100 @@ fn allow_walk_request_approve_commit_complete_and_reopen() {
     assert_eq!(
         err,
         AdminRefusal::Guard(DestroyRefusal::VersionState(KeyVersionState::Destroyed))
+    );
+}
+
+/// Commits and completes v1 (the cooling of `Bed::commit`), returning the erasure state.
+fn destroy_v1(bed: &mut Bed) -> ErasureState {
+    bed.commit(1);
+    match bed
+        .run(&bed.ctx(requester(), 1, AFTER_COOLING), complete_op(1))
+        .unwrap()
+    {
+        DestroyOutcome::Destroyed { erasure, .. } => erasure,
+        other => panic!("not destroyed: {other:?}"),
+    }
+}
+
+#[test]
+fn deny_an_incomplete_seal_log_is_never_reported_erased() {
+    // A log whose flag is cleared (as for a version that lived before the log): PendingCompaction even though no
+    // listed nonce is left in the file after compaction.
+    let mut bed = Bed::new("log-incomplete");
+    bed.commit(1);
+    let mut log = bed.log(1).unwrap();
+    log.complete = false;
+    bed.store()
+        .set_seal_log(&bed.entry(T0 + DAY), &scope_a(), &kid_a(), v(1), Some(&log))
+        .unwrap();
+    let erasure = match bed
+        .run(&bed.ctx(requester(), 1, AFTER_COOLING), complete_op(1))
+        .unwrap()
+    {
+        DestroyOutcome::Destroyed { erasure, .. } => erasure,
+        other => panic!("not destroyed: {other:?}"),
+    };
+    assert_eq!(
+        bed.nonces_present(&log),
+        vec![false; log.nonces.len()],
+        "every listed nonce is gone"
+    );
+    assert_eq!(
+        erasure,
+        ErasureState::PendingCompaction {
+            kms_backup_ids: vec![]
+        }
+    );
+}
+
+#[test]
+fn deny_a_version_from_before_the_seal_log_is_never_reported_erased() {
+    // No log at all for v1 (its earlier writes were never logged): the next write starts an incomplete log.
+    let mut bed = Bed::new("log-legacy");
+    bed.store()
+        .set_seal_log(&bed.entry(T0 - DAY), &scope_a(), &kid_a(), v(1), None)
+        .unwrap();
+    assert_eq!(bed.log(1), None);
+    let erasure = destroy_v1(&mut bed);
+    let log = bed.log(1).unwrap();
+    assert!(!log.complete);
+    assert_eq!(log.nonces.len(), 4, "intent, two approvals, commit");
+    assert_eq!(
+        erasure,
+        ErasureState::PendingCompaction {
+            kms_backup_ids: vec![]
+        }
+    );
+}
+
+#[test]
+fn deny_an_overflowing_seal_log_is_never_reported_erased() {
+    let mut bed = Bed::new("log-overflow");
+    let full = VersionSealLog {
+        complete: true,
+        nonces: vec![[0x5a; 12]; MAX_SEAL_NONCES],
+    };
+    bed.store()
+        .set_seal_log(
+            &bed.entry(T0 - DAY),
+            &scope_a(),
+            &kid_a(),
+            v(1),
+            Some(&full),
+        )
+        .unwrap();
+    let erasure = destroy_v1(&mut bed);
+    let log = bed.log(1).unwrap();
+    assert!(
+        !log.complete,
+        "the write past the bound marks it incomplete"
+    );
+    assert_eq!(log.nonces, full.nonces, "nothing listed is dropped");
+    assert_eq!(
+        erasure,
+        ErasureState::PendingCompaction {
+            kms_backup_ids: vec![]
+        }
     );
 }
 

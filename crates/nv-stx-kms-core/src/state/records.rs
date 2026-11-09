@@ -1237,6 +1237,84 @@ impl Record for KeyVersionRecord {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 0x221A VersionSealLog (family 0x1A): chosen here
+
+/// Most seal nonces one [`VersionSealLog`] holds; a write beyond it marks the log incomplete.
+pub const MAX_SEAL_NONCES: usize = 1024;
+
+/// The `kms-store-gcm-v1` nonces of every write of one version's record while it held key material (struct 0x221A,
+/// family 0x1A; chosen here, WP-D3-14 task 6). A destruction reports the material erased only when the log is complete
+/// and none of these nonces is left in the store file (SEAM-22 §3.20 `erasure_state`). It holds only nonces: no
+/// ciphertext and nothing derived from a key. Its own value is SEK-sealed, so the nonces never appear in the clear.
+///
+/// DM-CBE/1: `complete` (bool), then a u32 count ≤ [`MAX_SEAL_NONCES`] and the 12-byte nonces in write order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionSealLog {
+    /// Every write of the version's record since it was created is listed. False for a version created before the
+    /// log existed (its log starts at its first later write) and after an overflow.
+    pub complete: bool,
+    /// The nonces, in write order.
+    pub nonces: Vec<[u8; 12]>,
+}
+
+impl VersionSealLog {
+    /// The log of a version created now: complete and empty.
+    pub fn created() -> Self {
+        VersionSealLog {
+            complete: true,
+            nonces: Vec::new(),
+        }
+    }
+
+    /// The log of a version written before the log existed: its earlier writes are unknown, so it is incomplete.
+    pub fn legacy() -> Self {
+        VersionSealLog {
+            complete: false,
+            nonces: Vec::new(),
+        }
+    }
+
+    /// Records the nonce of one write. At [`MAX_SEAL_NONCES`] the log is marked incomplete instead: an entry is never
+    /// dropped silently.
+    pub fn record(&mut self, nonce: [u8; 12]) {
+        if self.nonces.len() >= MAX_SEAL_NONCES {
+            self.complete = false;
+        } else {
+            self.nonces.push(nonce);
+        }
+    }
+}
+
+impl Record for VersionSealLog {
+    const FAMILY: Family = Family::VersionSealLog;
+    const STRUCT_CODE: u16 = 0x221A;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let count = seq_len(
+            self.nonces.len(),
+            u32::try_from(MAX_SEAL_NONCES).unwrap_or(u32::MAX),
+            "nonces",
+        )?;
+        let mut w = writer_for::<Self>();
+        w.bool(self.complete);
+        w.u32(count);
+        for n in &self.nonces {
+            w.raw(n);
+        }
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let complete = prim(r.bool())?;
+        let max = u32::try_from(MAX_SEAL_NONCES).map_err(|_| RecordError::Malformed)?;
+        let nonces = read_seq(&mut r, max, 12, |r| prim(r.array::<12>()))?;
+        finish(&r)?;
+        Ok(VersionSealLog { complete, nonces })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 0x2218 BEP projection (family 0x18) and 0x2219 assignment (family 0x19): chosen here
 
 /// The `BucketEncryptionProfile` projection (SEAM-02 §3.10) pool batches and remote unwraps are checked against

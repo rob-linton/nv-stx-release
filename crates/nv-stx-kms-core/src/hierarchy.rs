@@ -505,6 +505,22 @@ fn store_seal_with(
     Ok(out)
 }
 
+/// Length of the `kms-store-gcm-v1` nonce.
+pub const STORE_GCM_V1_NONCE_LEN: usize = 12;
+/// Offset of the nonce in a `kms-store-gcm-v1` value (`0x01 ‖ g u32 ‖ salt[16] ‖ nonce[12] ‖ ct ‖ tag[16]`).
+const STORE_GCM_V1_NONCE_AT: usize = 1 + 4 + 16;
+
+/// The nonce of a `kms-store-gcm-v1` value: the 12 bytes after version, generation and salt, stored in the clear and
+/// drawn fresh from the random generator by every [`store_seal`]. `None` for anything that is not such a value.
+pub fn store_value_nonce(value: &[u8]) -> Option<[u8; STORE_GCM_V1_NONCE_LEN]> {
+    if value.first() != Some(&STORE_GCM_V1) || value.len() < STORE_GCM_V1_OVERHEAD {
+        return None;
+    }
+    value
+        .get(STORE_GCM_V1_NONCE_AT..STORE_GCM_V1_NONCE_AT + STORE_GCM_V1_NONCE_LEN)
+        .and_then(|b| <[u8; STORE_GCM_V1_NONCE_LEN]>::try_from(b).ok())
+}
+
 /// `kms-store-gcm-v1` seal of one state-store value under the SEK of generation `sek_generation`, bound to `ctx`.
 /// Salt and nonce are fresh from `rng` (the OS-backed `SystemRandom` in production).
 pub fn store_seal(
@@ -885,6 +901,19 @@ mod tests {
             )
             .expect("seal");
             assert_eq!(ours, c["sealed"]);
+            // The nonce of the reference value is read back in the clear (the destruction scan's needle).
+            assert_eq!(store_value_nonce(&c["sealed"]), Some(nonce));
+            let mut other = c["sealed"].clone();
+            other[0] = 0x02;
+            assert_eq!(
+                store_value_nonce(&other),
+                None,
+                "not a kms-store-gcm-v1 value"
+            );
+            assert_eq!(
+                store_value_nonce(&c["sealed"][..STORE_GCM_V1_OVERHEAD - 1]),
+                None
+            );
             // The Rust open recovers the reference plaintext.
             let opened = store_open(|g| (g == generation).then_some(&sek), &ctx, &c["sealed"])
                 .expect("open");

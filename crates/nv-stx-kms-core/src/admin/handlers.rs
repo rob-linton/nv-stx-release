@@ -10,7 +10,8 @@
 //!    count; on a pass the version is `DestroyPending`, the intent `Cooling` from the entry's trusted-time upper bound,
 //!    and those approvals are frozen into it.
 //! 4. `Complete` runs `evaluate(CoolingEnded)` and then `evaluate(ProviderDestroy)` immediately before the material
-//!    write, then compacts the store and scans its file for the old sealed record ([`ErasureState`]). `Cancel` drops
+//!    write, then compacts the store and scans its file for the seal nonce of every write of the version's record
+//!    ([`ErasureState`]). `Cancel` drops
 //!    an intent awaiting approvals or returns a cooling version to its prior state.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,22 +150,23 @@ impl DestroyOp {
 /// How honestly erased a destroyed version is (SEAM-22 §3.20 `erasure_state`).
 ///
 /// Precedence (never a state that claims more erasure than is true): `PendingCompaction` when the store file is not
-/// proven free of the old sealed record, whatever the backups; else `PendingBackupExpiry` when a KMS backup is known to
-/// hold the version; else `LiveDestroyed`. Every pending state lists the backups known to hold the version.
+/// proven free of every sealed copy of the material, whatever the backups; else `PendingBackupExpiry` when a KMS
+/// backup is known to hold the version; else `LiveDestroyed`. Every pending state lists the backups known to hold the
+/// version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErasureState {
-    /// The live record is destroyed, a raw scan of the compacted store file found no copy of its last sealed value,
-    /// and no KMS backup is known to hold the version.
+    /// The live record is destroyed, the version's seal-nonce log is complete since the version was created, a raw
+    /// scan of the compacted store file found none of its nonces, and no KMS backup is known to hold the version.
     LiveDestroyed,
-    /// The store file is proven free of the old sealed record, but KMS backups made before destruction still hold the
-    /// escrowed version until they are deleted.
+    /// The store file is proven free of every sealed copy of the material, but KMS backups made before destruction
+    /// still hold the escrowed version until they are deleted.
     PendingBackupExpiry {
         /// The backups known to hold it (the version's `backup_coverage`).
         kms_backup_ids: Vec<KmsBackupId>,
     },
     /// `pending_compaction` [PROPOSED] (an addition to the §3.20 `erasure_state` list): the version is `Destroyed`,
-    /// but the store file may still hold the old sealed record (compaction did not run, or a raw scan after it still
-    /// found the bytes), recoverable by whoever holds the SEK.
+    /// but the store file may still hold a sealed copy of its material (a logged seal nonce is still in the file, the
+    /// log is incomplete, or compaction or the scan failed), recoverable by whoever holds the SEK.
     PendingCompaction {
         /// The backups known to hold it as well (the version's `backup_coverage`).
         kms_backup_ids: Vec<KmsBackupId>,
@@ -290,23 +292,21 @@ pub fn handle_destroy(
 ) -> Result<DestroyOutcome, AdminRefusal> {
     let key = op.key();
     let authority = store.authority();
-    let (outcome, replaced) =
-        store.destroy_step(&ctx.entry, &ctx.scope, &key.key_id, key.version, |read| {
-            decide(ctx, op, authority, read)
-        })?;
-    match (outcome, replaced) {
-        (
-            DestroyOutcome::Destroyed {
-                commitment,
-                erasure,
-            },
-            Some(sealed),
-        ) => {
-            // SEAM-22 INV-KMS-19: (§3.20 erasure_state) never report the live copy destroyed while the old sealed
-            // record may still be read from the store file. The destruction has committed; a failed compaction or
-            // scan leaves it reported as PendingCompaction, never as an error or a clean state.
-            let file_clean = store.compact_and_scan(&sealed).unwrap_or(false);
-            drop(sealed);
+    let outcome = store.destroy_step(&ctx.entry, &ctx.scope, &key.key_id, key.version, |read| {
+        decide(ctx, op, authority, read)
+    })?;
+    match outcome {
+        DestroyOutcome::Destroyed {
+            commitment,
+            erasure,
+        } => {
+            // SEAM-22 INV-KMS-19: (§3.20 erasure_state) never report the material destroyed while any sealed copy of
+            // it the store ever wrote may still be read from the store file: every logged seal nonce must be absent
+            // after compaction, from a log complete since the version was created. The destruction has committed; an
+            // incomplete log, a hit, a failed compaction or a failed scan is PendingCompaction, never a clean state.
+            let file_clean = store
+                .prove_erased(&ctx.scope, &key.key_id, key.version)
+                .unwrap_or(false);
             let backups = match erasure {
                 ErasureState::PendingCompaction { kms_backup_ids }
                 | ErasureState::PendingBackupExpiry { kms_backup_ids } => kms_backup_ids,
@@ -317,7 +317,7 @@ pub fn handle_destroy(
                 erasure: ErasureState::of(file_clean, backups),
             })
         }
-        (outcome, _) => Ok(outcome),
+        outcome => Ok(outcome),
     }
 }
 
@@ -631,7 +631,8 @@ fn complete(ctx: &AdminContext, read: &DestroyRead) -> Decision {
         )));
     };
     evaluate(DestroyPhase::ProviderDestroy, &f).map_err(AdminRefusal::Guard)?;
-    // Not proven yet: `handle_destroy` upgrades this only after a compaction and a raw scan of the store file.
+    // Not proven yet: `handle_destroy` upgrades this only through `Store::prove_erased` (compaction, then a raw scan
+    // of the store file for every logged seal nonce).
     let erasure = ErasureState::PendingCompaction {
         kms_backup_ids: rec.backup_coverage.into_iter().collect(),
     };
