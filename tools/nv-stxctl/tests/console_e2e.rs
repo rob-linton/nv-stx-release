@@ -151,8 +151,14 @@ impl Drop for RealConsole {
 
 impl RealConsole {
     fn start() -> Self {
+        Self::start_in("list")
+    }
+
+    /// [`RealConsole::start`] in a directory of its own per `tag`, so two tests of this binary never share one.
+    fn start_in(tag: &str) -> Self {
         let bin = build_console();
-        let dir = std::env::temp_dir().join(format!("nvstxctl-console-e2e-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nvstxctl-console-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join("state");
@@ -515,6 +521,214 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         "{stderr}"
     );
     assert_eq!(cache().len(), 1);
+}
+
+/// Standard base64 with padding (the console's `b64(_, false)`), for the card's create and redeem bodies.
+fn b64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= c.len() {
+                out.push(char::from(A[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Registers a card with `console` through its real ceremony (SEAM-23 §3.4): the card's create (its `MK` in a key
+/// store of its own, a CSR over the request digest), `nv-stxctl console authorizations approve` by the administrator,
+/// and the card's MK-signed redeem. Returns the card's node ID.
+fn register_card(console: &RealConsole, auth: &dyn Fn(&[&str]) -> Output) -> String {
+    use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr, redeem_digest};
+    use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+    use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
+    use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
+
+    let keys = FileKeyStore::create(console.dir.join("card-keys")).unwrap();
+    let spki = keys.generate(MK_KEY_NAME).unwrap();
+    let node = NodeId::from_bytes([0x31; 16]).unwrap();
+    let nonce = [7u8; 32];
+    let fingerprint = NodeFingerprint::compute(node.as_bytes(), &spki)
+        .unwrap()
+        .display();
+    let csr = enrollment_csr(&keys, &node, &enroll_request_digest(&nonce, 0)).unwrap();
+    let create = serde_json::json!({
+        "schema": "nv-stx.device-authorization-request.v1",
+        "request_id": "rq-card-1",
+        "node_id": node.to_text(),
+        "key_epoch": 1,
+        "csr_der_b64": b64(&csr),
+        "request_nonce_b64": b64(&nonce),
+        "binding_floor": 0,
+        "fingerprint": fingerprint,
+        "expected_console_identity": NAME,
+        "requested_actions": ["observe"],
+    })
+    .to_string();
+    let post = |path: &str, body: &str| {
+        console.ask(&format!(
+            "POST {path} HTTP/1.1\r\nhost: {NAME}:{}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ))
+    };
+    let auths = "/v1/system/device-authorizations";
+    let (st, body) = post(auths, &create);
+    assert_eq!(st, 201, "the card's create: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let dz = created["device_authorization_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let user_code = created["user_code"].as_str().unwrap().to_owned();
+    let device_code = created["device_code"].as_str().unwrap().to_owned();
+    // the administrator approves it with the CLI, by the user code and the fingerprint the card shows
+    let o = auth(&[
+        "console",
+        "authorizations",
+        "approve",
+        &user_code,
+        "--fingerprint",
+        &fingerprint,
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "approve: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let dz_id = DeviceAuthorizationId::parse_text(&dz).unwrap();
+    let sig = keys
+        .sign(MK_KEY_NAME, &redeem_digest(dz_id.as_bytes(), &nonce, 1))
+        .unwrap();
+    let redeem = serde_json::json!({
+        "device_code": device_code,
+        "poll_seq": 1,
+        "pop": {"alg": "ecdsa-p256-sha256", "sig_b64": b64(&sig)},
+    })
+    .to_string();
+    let (st, body) = post(&format!("{auths}/{dz}/redeem"), &redeem);
+    assert_eq!(st, 200, "the card's redeem: {body}");
+    node.to_text()
+}
+
+/// S2.1 task 5, end to end: `console devices desired-state get|put` against the REAL console's §3.15.2 routes, for a
+/// card registered through the real ceremony.
+///
+/// - ALLOW: `get` prints the console's own view (byte for byte the oracle's answer to the same GET over this test's
+///   client) at revision 0 and names its ETag `"r0"`; `put --if-match r0 --file …` exits 0 with revision 1 and ETag
+///   `"r1"`; a second `get` shows the new document and the new ETag.
+/// - DENY: a `put` at the now-stale `"r0"` is the console's 412 `ERR_REVISION_CONFLICT`, exit 6, and a later `get` (and
+///   the oracle) still shows revision 1 with the first document, unchanged.
+#[test]
+fn console_devices_desired_state_get_and_put_with_if_match_on_the_real_console() {
+    const A1: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B2: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let console = RealConsole::start_in("desired");
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let auth = |verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        a.extend(["--token-file", tf, "--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    let nd = register_card(&console, &auth);
+    let item = format!("/v1/system/registered-devices/{nd}/desired-state");
+    // the oracle: the same GET over this test's own pinned client
+    let oracle = || {
+        let (st, body) = console.ask(&format!(
+            "GET {item} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ));
+        assert_eq!(st, 200, "{body}");
+        body
+    };
+    let get = || {
+        let o = auth(&["console", "devices", "desired-state", "get", &nd]);
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(0), "get: {stderr}");
+        let stdout = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(stdout, oracle(), "get prints the console's own view");
+        (
+            serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+            stderr,
+        )
+    };
+    let put = |if_match: &str, doc: &serde_json::Value, name: &str| {
+        let f = console.dir.join(name);
+        std::fs::write(&f, doc.to_string()).unwrap();
+        auth(&[
+            "console",
+            "devices",
+            "desired-state",
+            "put",
+            &nd,
+            "--if-match",
+            if_match,
+            "--file",
+            f.to_str().unwrap(),
+        ])
+    };
+
+    // ALLOW: a card no PUT has written is at revision 0, ETag "r0"
+    let (v, stderr) = get();
+    assert_eq!(v["node_id"], nd.as_str());
+    assert_eq!(v["revision"], 0, "{v}");
+    assert_eq!(v["staged"], serde_json::json!([]), "{v}");
+    assert!(stderr.contains("etag \"r0\""), "{stderr}");
+
+    // ALLOW: the PUT at that ETag replaces the document; the answer is revision 1, ETag "r1"
+    let o = put("r0", &serde_json::json!({ "staged": [A1] }), "first.json");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "put: {stderr}");
+    assert!(stderr.contains("etag \"r1\""), "{stderr}");
+    let answered: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(answered["revision"], 1, "{answered}");
+    assert_eq!(answered["staged"], serde_json::json!([A1]), "{answered}");
+
+    // ALLOW: a second get shows the new document and the new ETag
+    let (v, stderr) = get();
+    assert_eq!(v["revision"], 1, "{v}");
+    assert_eq!(v["staged"], serde_json::json!([A1]), "{v}");
+    assert!(stderr.contains("etag \"r1\""), "{stderr}");
+    let after_first = oracle();
+
+    // DENY: the stale ETag "r0" is the console's 412, exit 6 by its problem, no ETag named
+    let o = put("r0", &serde_json::json!({ "staged": [B2] }), "stale.json");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(6), "stale put: {stderr}");
+    assert!(stderr.contains("HTTP 412"), "{stderr}");
+    assert!(!stderr.contains("etag"), "{stderr}");
+    let problem = String::from_utf8(o.stdout).unwrap();
+    assert!(problem.contains("ERR_REVISION_CONFLICT"), "{problem}");
+
+    // DENY: the state is unchanged: still revision 1 with the first document, byte for byte
+    let (v, stderr) = get();
+    assert_eq!(v["revision"], 1, "{v}");
+    assert_eq!(v["staged"], serde_json::json!([A1]), "{v}");
+    assert!(stderr.contains("etag \"r1\""), "{stderr}");
+    assert_eq!(oracle(), after_first, "the refused PUT changed nothing");
 }
 
 /// The packed binary's tail, to find it in the `.nvx` (the writer stores files uncompressed).

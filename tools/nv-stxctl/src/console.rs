@@ -14,6 +14,10 @@
 //! - `console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups]
 //!   [--actions a,b,…]`: `PATCH /v1/system/registered-devices/{node_id}`; each member given replaces that set whole
 //!   ([`devices_set`]).
+//! - `console devices desired-state get <node_id>` and `console devices desired-state put <node_id> --if-match <rev>
+//!   --file <json>` (S2.1 task 5; SEAM-23 §3.15.2): `GET` and `PUT /v1/system/registered-devices/{node_id}/desired-state`,
+//!   the card's desired state and its ETag `"r<revision>"`; the `PUT` replaces the whole document under `If-Match`
+//!   ([`devices_desired`]).
 //! - `console devices revoke <node_id> [--reason <text>]` (slice 5; SEAM-23 §3.6.2, §3.23):
 //!   `POST /v1/system/registered-devices/{node_id}/credentials/revoke` `{reason}`, and
 //!   `console devices remove <node_id>` (§3.7.3): `DELETE /v1/system/registered-devices/{node_id}` with no body. Each
@@ -133,6 +137,8 @@ pub(crate) enum ConsoleCommand {
     DevicesShow(String),
     /// `console devices set <node_id> --if-match <rev> …` ([`devices_set`]).
     DevicesSet(devices_set::SetCommand),
+    /// `console devices desired-state get|put …` ([`devices_desired`]).
+    DevicesDesired(devices_desired::DesiredCommand),
     /// `console devices revoke <node_id> [--reason …]`: `POST …/{node_id}/credentials/revoke`.
     DevicesRevoke {
         /// The card's `nd_…` ID.
@@ -209,6 +215,7 @@ impl ConsoleCommand {
             Self::AuthorizationsApprove { .. }
                 | Self::AuthorizationsDeny { .. }
                 | Self::DevicesSet(_)
+                | Self::DevicesDesired(devices_desired::DesiredCommand::Put { .. })
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
@@ -466,6 +473,9 @@ pub(crate) fn parse_argv_with(
             actions_flag.take(),
             &std::mem::take(&mut set_flags),
         )?),
+        ["console", "devices", "desired-state", rest @ ..] => ConsoleCommand::DevicesDesired(
+            devices_desired::parse(rest, if_match.take(), doc_file.take())?,
+        ),
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
@@ -557,7 +567,8 @@ pub(crate) fn parse_argv_with(
                 "console authority serves `console devices list [--label <key>:<value>]... [--group gp_…]...`, \
                  `console devices show|remove <node_id>`, `console devices set <node_id> \
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
-                 `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
+                 `console devices desired-state get <node_id>`, `console devices desired-state put <node_id> \
+                 --if-match <rev> --file <json>`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
                  <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
@@ -581,7 +592,8 @@ pub(crate) fn parse_argv_with(
     }
     if if_match.is_some() {
         return Err(
-            "--if-match belongs to `console groups rename|delete`, `console sources update|delete` and `console devices set` only"
+            "--if-match belongs to `console groups rename|delete`, `console sources update|delete`, `console devices \
+             set` and `console devices desired-state put` only"
                 .to_owned(),
         );
     }
@@ -601,7 +613,10 @@ pub(crate) fn parse_argv_with(
         );
     }
     if doc_file.is_some() {
-        return Err("--file belongs to `console sources create|update` only".to_owned());
+        return Err(
+            "--file belongs to `console sources create|update` and `console devices desired-state put` only"
+                .to_owned(),
+        );
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
@@ -984,6 +999,9 @@ pub(crate) fn run(
         ConsoleCommand::DevicesSet(s) => {
             return devices_set::run(c, s, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevicesDesired(d) => {
+            return devices_desired::run(c, d, &host, token.as_deref(), out, err);
+        }
         // run above, before the token was read
         ConsoleCommand::Login { .. } | ConsoleCommand::Logout => return EXIT_INTERNAL,
         ConsoleCommand::Administrators(a) => {
@@ -1082,6 +1100,7 @@ pub(crate) fn run(
 }
 
 mod admins;
+mod devices_desired;
 mod devices_set;
 mod grant_writes;
 mod groups;
