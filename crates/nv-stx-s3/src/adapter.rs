@@ -269,6 +269,20 @@ pub enum SuccessOutcome<'a> {
     /// `RevokeDestinationGrant` (WP-D2-05 task 2 PR-2, operation 57): `204` with no body, also for a grant already
     /// revoked.
     RevokeDestinationGrant,
+    /// `GetBucketLimits` (SEAM-21 slice 1, operation 63; pilot, SEAM-07 text owed in nv-stx's docs PR): `200` with the
+    /// SEAM-21 limits view storage rendered, `application/json`, and the document's `ETag` (`"lim-<generation>"`).
+    GetBucketLimits {
+        /// The JSON view, rendered verbatim.
+        document: Vec<u8>,
+        /// The limits document's generation (0: none).
+        generation: u64,
+    },
+    /// `PutBucketLimits` (SEAM-21 slice 1, operation 64): `200` with no body and the new document's `ETag`. Only after
+    /// storage committed the change.
+    PutBucketLimits {
+        /// The new generation.
+        generation: u64,
+    },
     /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
     GetBucketPolicy {
         /// The stored document, rendered verbatim.
@@ -740,7 +754,10 @@ impl ErrorTarget {
             | S3OperationId::PutBucketNotificationConfiguration
             | S3OperationId::GetBucketNotificationConfiguration
             // WP-D2-05 task 2 PR-2: a grant is created on its bucket
-            | S3OperationId::CreateDestinationGrant => S3Resource::Bucket,
+            | S3OperationId::CreateDestinationGrant
+            // SEAM-21 slice 1: limits are the bucket's
+            | S3OperationId::GetBucketLimits
+            | S3OperationId::PutBucketLimits => S3Resource::Bucket,
             // WP-D2-05 task 2 PR-2: a revoke names a grant, so an absent one (or another bucket's, concealed alike) is
             // `NoSuchKey`, never a hint that the bucket exists
             S3OperationId::RevokeDestinationGrant => S3Resource::Object,

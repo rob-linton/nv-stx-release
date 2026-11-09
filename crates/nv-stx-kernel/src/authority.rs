@@ -101,6 +101,11 @@ pub mod op {
     pub const CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
     /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57): likewise.
     pub const REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; SEAM-07 row owed in nv-stx's docs PR):
+    /// a kind 13 `BucketAdmin` token naming its bucket. Equal to nv-stx-metadata's `OP_GET_BUCKET_LIMITS`.
+    pub const GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64): likewise.
+    pub const PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the

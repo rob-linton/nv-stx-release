@@ -108,9 +108,17 @@ pub enum S3OperationId {
     /// 57 (WP-D2-05 task 2 PR-2, pilot allocation): `DELETE /{bucket}?x-nv-stx-destination-grant=<grant ID>`, its
     /// revoke, likewise the bucket owner's alone.
     RevokeDestinationGrant,
+    /// 63 (SEAM-21 slice 1, pilot allocation; 58-62 are held by in-flight pilot operations): `GET
+    /// /{bucket}?x-nv-stx-limits`, an nv-stx extension of the S3 surface: the bucket's owner reads its SEAM-21 limits
+    /// (every bucket-scope dimension, configured or default, with the document's ETag). The SEAM-07 §3.8/§3.9 rows are
+    /// owed in lane nv-stx's docs PR.
+    GetBucketLimits,
+    /// 64 (SEAM-21 slice 1, pilot allocation): `PUT /{bucket}?x-nv-stx-limits`, its typed `set`/`unset` change under
+    /// `If-Match`, likewise the bucket owner's alone.
+    PutBucketLimits,
 }
 
-const CODES: [(S3OperationId, u16); 43] = [
+const CODES: [(S3OperationId, u16); 45] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -154,6 +162,8 @@ const CODES: [(S3OperationId, u16); 43] = [
     (S3OperationId::CreateTenantPrincipal, 55),
     (S3OperationId::CreateDestinationGrant, 56),
     (S3OperationId::RevokeDestinationGrant, 57),
+    (S3OperationId::GetBucketLimits, 63),
+    (S3OperationId::PutBucketLimits, 64),
 ];
 
 impl S3OperationId {

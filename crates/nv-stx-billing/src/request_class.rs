@@ -69,6 +69,10 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     // requests, `requests.other` like CreateTenantPrincipal; their SEAM-25 §3.7 rows are owed in nv-stx's docs PR
     (56, OTHER),
     (57, OTHER),
+    // SEAM-25 INV-BIL-24: GetBucketLimits and PutBucketLimits (SEAM-21 slice 1, pilot) are admin requests,
+    // `requests.other` like GetBucketPolicy and PutBucketPolicy; their SEAM-25 §3.7 rows are owed in nv-stx's docs PR
+    (63, OTHER),
+    (64, OTHER),
 ];
 
 /// The class meter of the operation with SEAM-07 code `code`; `None` for a code with no class, which is a CT-BIL-05

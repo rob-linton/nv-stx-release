@@ -1359,6 +1359,7 @@ fn bucket_policy_targets_both_halves() {
             document: doc,
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            expected_generation: 0,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1428,6 +1429,7 @@ fn bucket_versioning_target_both_halves() {
             document: doc,
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            expected_generation: 0,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1480,6 +1482,7 @@ fn bucket_grant_targets_both_halves() {
             document: Vec::new(),
             release_digest: digest,
             grant_id: grant,
+            expected_generation: 0,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1579,6 +1582,8 @@ fn bucket_grant_targets_both_halves() {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
                 grant_id: g,
+                document: Vec::new(),
+                limits_generation: 0,
             })),
         }),
         audit: audit_none(),
@@ -1592,6 +1597,148 @@ fn bucket_grant_targets_both_halves() {
             "{g:?}"
         );
     }
+}
+
+/// SEAM-21 slice 1 (pilot ops 8 and 9, Dispatch op 63 and 64): GET_LIMITS names its bucket alone, PUT_LIMITS its bucket,
+/// a 1..=4,096-byte change and its expected generation (0 allowed). PRESERVE: both, with generation 0 and 7. DENY:
+/// GET_LIMITS with a document or an expected generation, PUT_LIMITS with no or a 4,097-byte document, a name or a zero
+/// bucket, the other op's code, an expected generation on another bucket op. The answer: a view with no commit, a
+/// write's commit; a view with a commit or a grant, an oversize view, and a write with no commit are refused.
+#[test]
+fn bucket_limits_targets_both_halves() {
+    let target = |op: u32, code: u16, doc: Vec<u8>, generation: u64| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name: Vec::new(),
+            bucket: vec![0x66; 16],
+            document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
+            expected_generation: generation,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let (get, put) = (BUCKET_OPERATION_GET_LIMITS, BUCKET_OPERATION_PUT_LIMITS);
+    assert_eq!((get, put), (63, 64));
+    let change = || br#"{"unset":["request_rate"]}"#.to_vec();
+    // PRESERVE
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_GET_LIMITS, get, vec![], 0)),
+        Ok(TargetKind::Bucket)
+    );
+    for g in [0, 7] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_PUT_LIMITS, put, change(), g)),
+            Ok(TargetKind::Bucket),
+            "generation {g}"
+        );
+    }
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OP_PUT_LIMITS,
+            put,
+            vec![b' '; MAX_LIMITS_CHANGE],
+            0
+        )),
+        Ok(TargetKind::Bucket)
+    );
+    // DENY: GET_LIMITS carries nothing but its bucket
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_GET_LIMITS, get, change(), 0)),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_GET_LIMITS, get, vec![], 1)),
+        Err("Unexpected")
+    );
+    // DENY: PUT_LIMITS needs a bounded change
+    for d in [vec![], vec![b' '; MAX_LIMITS_CHANGE + 1]] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_PUT_LIMITS, put, d.clone(), 0)),
+            Err("Length"),
+            "{} bytes",
+            d.len()
+        );
+    }
+    // DENY: a name, a zero bucket, the other op's code
+    for op in [BUCKET_OP_GET_LIMITS, BUCKET_OP_PUT_LIMITS] {
+        let code = if op == BUCKET_OP_GET_LIMITS { get } else { put };
+        let doc = if op == BUCKET_OP_GET_LIMITS {
+            vec![]
+        } else {
+            change()
+        };
+        let mut named = target(op, code, doc.clone(), 0);
+        let mut zero = target(op, code, doc.clone(), 0);
+        for (e, f) in [(&mut named, 0), (&mut zero, 1)] {
+            if let Some(target_identity::Kind::Bucket(b)) =
+                dmut(e).target.as_mut().and_then(|t| t.kind.as_mut())
+            {
+                if f == 0 {
+                    b.name = b"abc".to_vec();
+                } else {
+                    b.bucket = vec![0; 16];
+                }
+            }
+        }
+        assert_eq!(dispatched(&named), Err("Unexpected"), "op {op}");
+        assert_eq!(dispatched(&zero), Err("BadId"), "op {op}");
+        let other = if op == BUCKET_OP_GET_LIMITS { put } else { get };
+        assert_eq!(
+            dispatched(&target(op, other, doc, 0)),
+            Err("Inconsistent"),
+            "op {op}"
+        );
+    }
+    // DENY: an expected generation on another bucket op
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OP_DELETE,
+            BUCKET_OPERATION_DELETE,
+            vec![],
+            1
+        )),
+        Err("Unexpected")
+    );
+    // the answer
+    let done = |doc: Vec<u8>, commit: Vec<u8>, grant: Vec<u8>, g: u64| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                bucket: vec![0x66; 16],
+                commit_id: commit,
+                grant_id: grant,
+                document: doc,
+                limits_generation: g,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    let check =
+        |c: Completed| validate_completed(&c, TargetKind::Bucket, &[]).map_err(ExecError::name);
+    let view = || br#"{"scope":"bucket"}"#.to_vec();
+    // PRESERVE: the read's view (generation 0 or later) with no commit; the write's commit and new generation
+    assert_eq!(check(done(view(), vec![], vec![], 0)), Ok(()));
+    assert_eq!(check(done(view(), vec![], vec![], 3)), Ok(()));
+    assert_eq!(check(done(vec![], vec![0x77; 16], vec![], 4)), Ok(()));
+    assert_eq!(
+        check(done(vec![b' '; MAX_LIMITS_VIEW], vec![], vec![], 0)),
+        Ok(())
+    );
+    // DENY
+    assert_eq!(
+        check(done(view(), vec![0x77; 16], vec![], 0)),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        check(done(view(), vec![], vec![0xD8; 16], 0)),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        check(done(vec![b' '; MAX_LIMITS_VIEW + 1], vec![], vec![], 0)),
+        Err("Length")
+    );
+    assert_eq!(check(done(vec![], vec![], vec![], 4)), Err("BadId"));
 }
 
 /// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
@@ -1608,6 +1755,7 @@ fn bucket_target_both_halves() {
             document: Vec::new(),
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            expected_generation: 0,
         }));
         // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
         dmut(&mut e).op = if op == BUCKET_OP_DELETE {
@@ -1628,8 +1776,8 @@ fn bucket_target_both_halves() {
         Ok(TargetKind::Bucket)
     );
     // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1; 6 and 7 the destination-grant
-    // writes since WP-D2-05 task 2 PR-2)
-    for op in [0, 8] {
+    // writes since WP-D2-05 task 2 PR-2; 8 and 9 the bucket-limits read and write since SEAM-21 slice 1)
+    for op in [0, 10] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),
@@ -1671,6 +1819,8 @@ fn bucket_target_both_halves() {
                 bucket: id,
                 commit_id: commit,
                 grant_id: Vec::new(),
+                document: Vec::new(),
+                limits_generation: 0,
             })),
         }),
         audit: audit_none(),
@@ -1818,6 +1968,8 @@ fn principal_target_both_halves() {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
                 grant_id: Vec::new(),
+                document: Vec::new(),
+                limits_generation: 0,
             })),
         }),
         audit: audit_none(),
