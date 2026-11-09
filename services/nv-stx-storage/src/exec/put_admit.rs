@@ -83,6 +83,20 @@ fn gate_answer(
     }
 }
 
+/// `put.admit`, then the PUT arm `put`, which is the first to read the Dispatch stream (D36 (c): its early windows
+/// included). A Deny or a failed gate answers without calling `put`, so no held window ever reaches a hook, worker or
+/// transform before Continue (nv-stx6's SEAM-16 condition); the refused stream's held windows are wiped when it drops.
+pub(crate) fn then_put<R>(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce() -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    run(gate, package, ctx, t)?;
+    Ok(put())
+}
+
 /// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed
 /// (WP-D1-07 task 7, both `gate_indeterminate`), and every other failure as unavailable. All of them refuse.
 pub(crate) fn gate_failure(e: ExtError) -> ErrorCode {

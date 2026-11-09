@@ -654,3 +654,386 @@ fn dev_state_snapshot_round_trips_and_refuses_zero_generations_and_unknown_modes
         );
     }
 }
+
+// ---- WP-D1-11: dev.faults.arm
+
+mod fault_arm {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_FAULTS_ARM_OP, DevFaultArm, DevFaultArmed, FaultAction, FaultArmState, FaultCleanup,
+        FaultLifetime, FaultTarget, FaultTrigger, console_op_group, valid_error_code,
+        valid_failpoint, valid_instance, valid_probability, valid_service,
+    };
+    use nv_stx_dcbor::DValue;
+    use nv_stx_types::id::NodeId;
+
+    fn node() -> NodeId {
+        NodeId::from_bytes([0x42; 16]).unwrap()
+    }
+
+    fn arm() -> DevFaultArm {
+        DevFaultArm {
+            seq: NonZeroU32::new(7).unwrap(),
+            failpoint: "io.w6.before_commit".to_owned(),
+            target: FaultTarget {
+                node_id: node(),
+                service: "nv-stx-storage".to_owned(),
+                instance: Some("w-1".to_owned()),
+            },
+            action: FaultAction::Delay { ms: 5 },
+            trigger: FaultTrigger::Probability {
+                p: "0.25".to_owned(),
+                seed: 9,
+            },
+            lifetime: FaultLifetime {
+                max_hits: 10,
+                expires_ms: 60_000,
+            },
+            cleanup: FaultCleanup::OnSessionStop,
+            critical_keys: Vec::new(),
+        }
+    }
+
+    fn u(n: u64) -> DValue {
+        DValue::Uint(n)
+    }
+
+    fn t(s: &str) -> DValue {
+        DValue::Text(s.to_owned())
+    }
+
+    fn map(e: Vec<(u64, DValue)>) -> DValue {
+        DValue::Map(e.into_iter().map(|(k, v)| (u(k), v)).collect())
+    }
+
+    /// The reference map of [`arm`], written from the section comment's key table (never through the body encoder).
+    fn arm_value() -> Vec<(u64, DValue)> {
+        vec![
+            (1, u(7)),
+            (2, t("io.w6.before_commit")),
+            (
+                3,
+                map(vec![
+                    (1, DValue::Bytes(vec![0x42; 16])),
+                    (2, t("nv-stx-storage")),
+                    (3, t("w-1")),
+                ]),
+            ),
+            (4, map(vec![(1, u(1)), (2, u(5))])),
+            (5, map(vec![(1, u(3)), (2, t("0.25")), (3, u(9))])),
+            (6, map(vec![(1, u(10)), (2, u(60_000))])),
+            (7, u(2)),
+        ]
+    }
+
+    fn with(k: u64, v: Option<DValue>) -> Vec<u8> {
+        let e: Vec<(u64, DValue)> = arm_value()
+            .into_iter()
+            .filter_map(|(i, x)| {
+                if i == k {
+                    v.clone().map(|v| (i, v))
+                } else {
+                    Some((i, x))
+                }
+            })
+            .collect();
+        nv_stx_dcbor::encode(&map(e)).unwrap()
+    }
+
+    /// ALLOW: the op carries group `dev`; the body encodes to the reference map byte for byte (CT-CON-44: one
+    /// encoding), and every action, trigger and cleanup variant, with and without an instance, round trips
+    /// byte-exactly at its bounds.
+    #[test]
+    fn dev_fault_arm_encodes_to_the_reference_and_every_variant_round_trips() {
+        assert_eq!(console_op_group(DEV_FAULTS_ARM_OP), Some(ActionGroup::Dev));
+        assert_eq!(
+            arm().encode().unwrap(),
+            nv_stx_dcbor::encode(&map(arm_value())).unwrap()
+        );
+        let actions = [
+            FaultAction::Delay { ms: 1 },
+            FaultAction::Delay { ms: 60_000 },
+            FaultAction::Error {
+                code: "IO_COMMIT_AMBIGUOUS".to_owned(),
+            },
+            FaultAction::KillProcess,
+            FaultAction::DropConnection,
+            FaultAction::ExhaustBudget {
+                resource: "adm.credits".to_owned(),
+            },
+            FaultAction::WithholdDestination,
+            FaultAction::Reorder { window: 1 },
+            FaultAction::Reorder { window: 1024 },
+            FaultAction::Crash,
+        ];
+        let triggers = [
+            FaultTrigger::Always,
+            FaultTrigger::Nth { n: 1 },
+            FaultTrigger::Nth { n: 1_000_000 },
+            FaultTrigger::Probability {
+                p: "1".to_owned(),
+                seed: u64::MAX,
+            },
+            FaultTrigger::Probability {
+                p: "0.000001".to_owned(),
+                seed: 0,
+            },
+            FaultTrigger::After { ms: 3_600_000 },
+        ];
+        for (i, action) in actions.iter().enumerate() {
+            for trigger in &triggers {
+                let mut f = arm();
+                f.action = action.clone();
+                f.trigger = trigger.clone();
+                f.cleanup = if i % 2 == 0 {
+                    FaultCleanup::Auto
+                } else {
+                    FaultCleanup::OnSessionStop
+                };
+                if i % 3 == 0 {
+                    f.target.instance = None;
+                }
+                f.validate().unwrap();
+                let b = f.encode().unwrap();
+                let back = DevFaultArm::decode(&b).unwrap();
+                assert_eq!(back, f);
+                assert_eq!(back.encode().unwrap(), b);
+            }
+        }
+    }
+
+    /// The decoder leaves exactly two checks to the card, in its order: the lifetime bounds and the failpoint form
+    /// (an out-of-bounds lifetime and a bad name decode and encode, and `validate` refuses them); everything else out
+    /// of form or bounds is refused on decode and on encode.
+    #[test]
+    fn dev_fault_arm_leaves_the_lifetime_and_the_failpoint_to_the_card() {
+        for (max_hits, expires_ms) in [(10, 0), (10, 3_600_001), (0, 60_000), (1_000_001, 60_000)] {
+            let mut f = arm();
+            f.lifetime = FaultLifetime {
+                max_hits,
+                expires_ms,
+            };
+            let back = DevFaultArm::decode(&f.encode().unwrap()).unwrap();
+            assert!(!back.lifetime.within_bounds());
+            assert_eq!(f.validate().unwrap_err().class(), "Rule");
+        }
+        for (max_hits, expires_ms) in [(1, 1), (1_000_000, 3_600_000)] {
+            assert!(
+                FaultLifetime {
+                    max_hits,
+                    expires_ms
+                }
+                .within_bounds()
+            );
+        }
+        let mut f = arm();
+        f.failpoint = "IO.before".to_owned();
+        let back = DevFaultArm::decode(&f.encode().unwrap()).unwrap();
+        assert!(!valid_failpoint(&back.failpoint));
+        assert_eq!(f.validate().unwrap_err().class(), "Rule");
+    }
+
+    /// DENY on decode (each with its class) and, where the struct can express it, on encode: a `seq` of 0 or above
+    /// `u32::MAX`, an all-zero node, a bad service or instance, an unknown action, trigger or cleanup code, an
+    /// argument on a unit variant or missing on one that needs it, an argument out of bounds, a seed outside
+    /// `probability`, a zero, over-precise or non-text `p`, an unknown key in a nested map, a missing key.
+    #[test]
+    fn dev_fault_arm_refuses_what_is_out_of_form() {
+        let target = |e: Vec<(u64, DValue)>| Some(map(e));
+        let tgt = |svc: DValue| target(vec![(1, DValue::Bytes(vec![0x42; 16])), (2, svc)]);
+        for (k, v, class) in [
+            (1, Some(u(0)), "Rule"),
+            (1, Some(u(u64::from(u32::MAX) + 1)), "Rule"),
+            (2, Some(u(1)), "Rule"),
+            (
+                3,
+                target(vec![(1, DValue::Bytes(vec![0; 16])), (2, t("svc"))]),
+                "Rule",
+            ),
+            (3, tgt(t("Svc")), "Rule"),
+            (3, tgt(t("1svc")), "Rule"),
+            (3, tgt(t(&"s".repeat(65))), "Rule"),
+            (
+                3,
+                target(vec![
+                    (1, DValue::Bytes(vec![0x42; 16])),
+                    (2, t("svc")),
+                    (3, t("W")),
+                ]),
+                "Rule",
+            ),
+            (
+                3,
+                target(vec![
+                    (1, DValue::Bytes(vec![0x42; 16])),
+                    (2, t("svc")),
+                    (4, u(1)),
+                ]),
+                "UnknownKey",
+            ),
+            (4, Some(map(vec![(1, u(9))])), "Rule"),
+            (4, Some(map(vec![(1, u(3)), (2, u(1))])), "Rule"),
+            (4, Some(map(vec![(1, u(1))])), "Rule"),
+            (4, Some(map(vec![(1, u(1)), (2, u(60_001))])), "Rule"),
+            (4, Some(map(vec![(1, u(1)), (2, u(0))])), "Rule"),
+            (4, Some(map(vec![(1, u(7)), (2, u(1025))])), "Rule"),
+            (4, Some(map(vec![(1, u(2)), (2, t("io_x"))])), "Rule"),
+            (4, Some(map(vec![(1, u(5)), (2, t("A"))])), "Rule"),
+            (
+                4,
+                Some(map(vec![(1, u(1)), (2, u(5)), (3, u(1))])),
+                "UnknownKey",
+            ),
+            (5, Some(map(vec![(1, u(5))])), "Rule"),
+            (5, Some(map(vec![(1, u(1)), (2, u(1))])), "Rule"),
+            (5, Some(map(vec![(1, u(2)), (2, u(1)), (3, u(1))])), "Rule"),
+            (5, Some(map(vec![(1, u(3)), (2, t("0.5"))])), "Rule"),
+            (
+                5,
+                Some(map(vec![(1, u(3)), (2, t("0")), (3, u(1))])),
+                "Rule",
+            ),
+            (
+                5,
+                Some(map(vec![(1, u(3)), (2, t("1.0000001")), (3, u(1))])),
+                "Rule",
+            ),
+            // a `p` that is not text (nvstx-dcbor-v1 has no float, so a number is never a probability)
+            (5, Some(map(vec![(1, u(3)), (2, u(1)), (3, u(1))])), "Rule"),
+            (5, Some(map(vec![(1, u(2)), (2, u(1_000_001))])), "Rule"),
+            (5, Some(map(vec![(1, u(4)), (2, u(3_600_001))])), "Rule"),
+            (
+                6,
+                Some(map(vec![(1, u(1)), (2, u(1)), (3, u(1))])),
+                "UnknownKey",
+            ),
+            (6, Some(map(vec![(1, u(1))])), "Rule"),
+            (7, Some(u(3)), "Rule"),
+            (7, None, "Rule"),
+            (4, None, "Rule"),
+        ] {
+            assert_eq!(
+                DevFaultArm::decode(&with(k, v.clone()))
+                    .unwrap_err()
+                    .class(),
+                class,
+                "key {k} = {v:?}"
+            );
+        }
+        // the encoder refuses what the decoder refuses
+        let mut bad: Vec<DevFaultArm> = Vec::new();
+        let mut f = arm();
+        f.target.service = "Svc".to_owned();
+        bad.push(f);
+        let mut f = arm();
+        f.target.instance = Some(String::new());
+        bad.push(f);
+        let mut f = arm();
+        f.action = FaultAction::Delay { ms: 60_001 };
+        bad.push(f);
+        let mut f = arm();
+        f.action = FaultAction::Error {
+            code: "lower".to_owned(),
+        };
+        bad.push(f);
+        let mut f = arm();
+        f.trigger = FaultTrigger::Probability {
+            p: "0.0".to_owned(),
+            seed: 1,
+        };
+        bad.push(f);
+        let mut f = arm();
+        f.trigger = FaultTrigger::After { ms: 0 };
+        bad.push(f);
+        for f in bad {
+            assert_eq!(f.encode().unwrap_err().class(), "Rule", "{f:?}");
+        }
+    }
+
+    /// The validators the console's `D/faults` create uses (moved here, unchanged): both halves of each.
+    #[test]
+    fn the_fault_validators_keep_the_console_forms() {
+        for ok in [
+            "io.w6.before_commit",
+            "a.b.c",
+            "mgt.journal.after_persist_before_reply",
+            "a1.b_2.c3",
+        ] {
+            assert!(valid_failpoint(ok), "{ok}");
+        }
+        let long = |mid: usize| format!("{}.{}.c", "a".repeat(64), "b".repeat(mid));
+        assert!(valid_failpoint(&long(61)));
+        for bad in [
+            "io.before".to_owned(),
+            "a.b.c.d".to_owned(),
+            "IO.w6.x".to_owned(),
+            "1o.w6.x".to_owned(),
+            "io..x".to_owned(),
+            "io.w6.x-y".to_owned(),
+            String::new(),
+            long(62),
+            format!("{}.b.c", "a".repeat(65)),
+        ] {
+            assert!(!valid_failpoint(&bad), "{bad}");
+        }
+        assert!(valid_service("nv-stx-provider@cp-019") && !valid_service("-svc"));
+        assert!(valid_instance("0.w_1-x") && !valid_instance("W"));
+        assert!(
+            valid_error_code("ERR_X1") && !valid_error_code("1ERR") && !valid_error_code("err")
+        );
+        for ok in ["1", "1.0", "1.000000", "0.5", "0.000001"] {
+            assert!(valid_probability(ok), "{ok}");
+        }
+        for bad in [
+            "0",
+            "0.0",
+            "0.000000",
+            "1.0000001",
+            "0.1234567",
+            "1.1",
+            "2",
+            ".5",
+            "0.",
+            "-0.5",
+            "0.5e0",
+        ] {
+            assert!(!valid_probability(bad), "{bad}");
+        }
+    }
+
+    /// The answer: ALLOW a byte-exact round trip to the reference map; DENY (`Rule`) an `armed_id` of 0, an
+    /// `expires_in_ms` above 3 600 000 (on decode and on encode), an unknown state and a missing key.
+    #[test]
+    fn dev_fault_armed_round_trips_and_refuses_out_of_range() {
+        let a = DevFaultArmed {
+            armed_id: NonZeroU64::new(3).unwrap(),
+            expires_in_ms: 3_600_000,
+            state: FaultArmState::Armed,
+            critical_keys: Vec::new(),
+        };
+        let b = a.encode().unwrap();
+        assert_eq!(
+            b,
+            nv_stx_dcbor::encode(&map(vec![(1, u(3)), (2, u(3_600_000)), (3, u(1))])).unwrap()
+        );
+        assert_eq!(DevFaultArmed::decode(&b).unwrap(), a);
+        let mut over = a.clone();
+        over.expires_in_ms = 3_600_001;
+        assert_eq!(over.encode().unwrap_err().class(), "Rule");
+        for e in [
+            vec![(1, u(0)), (2, u(1)), (3, u(1))],
+            vec![(1, u(1)), (2, u(3_600_001)), (3, u(1))],
+            vec![(1, u(1)), (2, u(1)), (3, u(2))],
+            vec![(1, u(1)), (3, u(1))],
+        ] {
+            let raw = nv_stx_dcbor::encode(&map(e.clone())).unwrap();
+            assert_eq!(
+                DevFaultArmed::decode(&raw).unwrap_err().class(),
+                "Rule",
+                "{e:?}"
+            );
+        }
+    }
+}

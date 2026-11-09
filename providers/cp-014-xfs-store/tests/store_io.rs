@@ -1345,9 +1345,9 @@ fn object_meta_tlv(value: Vec<u8>) -> Tlv {
     }
 }
 
-/// BENCH ARM (option (A)), DENY half: a build without `bench-object-meta` refuses a record carrying the OBJECT_META
-/// TLV before any byte is written, as an unknown critical TLV (INV-PF-04), so no product writer or reader takes one.
-#[cfg(not(feature = "bench-object-meta"))]
+/// Option (A), DENY half: a build without `object-meta` refuses a record carrying the OBJECT_META TLV before any byte
+/// is written, as an unknown critical TLV (INV-PF-04), so no writer or reader outside the data path takes one.
+#[cfg(not(feature = "object-meta"))]
 #[test]
 fn without_the_bench_feature_an_object_meta_record_is_refused_before_any_write() {
     let pool = pool_with(AllocationState::Active);
@@ -1376,7 +1376,7 @@ fn without_the_bench_feature_an_object_meta_record_is_refused_before_any_write()
 /// (empty payload, the commit mark), both durable; a fresh store over the same pool (as after a crash) scans the
 /// allocation and returns exactly that object's metadata, naming the data record by its ID and locator. The paired
 /// negative: a data record with no OBJECT_META record (a PUT whose verdict never passed) lists nothing.
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 #[test]
 fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
     use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};

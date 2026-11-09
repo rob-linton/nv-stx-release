@@ -71,13 +71,13 @@ pub(crate) mod audit_sealer;
 pub(crate) mod bed_authority;
 // BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): PUTs answered before their publication; never in a release
 // feature set, refused by `xtask dist`, and active only with the config key and the environment marker
-#[cfg(feature = "bench-ack-before-publish")]
+#[cfg(feature = "bed-config-source")]
 pub(crate) mod bench_ack;
-#[cfg(all(test, feature = "bench-ack-before-publish"))]
+#[cfg(all(test, feature = "bed-config-source"))]
 mod bench_ack_tests;
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "bed-config-source")]
 pub(crate) mod bench_replay;
-#[cfg(all(test, feature = "bench-object-meta"))]
+#[cfg(all(test, feature = "bed-config-source"))]
 mod bench_replay_tests;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]

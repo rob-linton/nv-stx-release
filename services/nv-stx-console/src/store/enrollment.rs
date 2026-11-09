@@ -153,6 +153,39 @@ pub(crate) struct RegisteredDevice {
     /// `PUT …/desired-state`, and left out of the JSON while absent, so older records encode unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) desired: Option<Box<DesiredState>>,
+    /// The signed receipt of the desired state's revision (WP-D1-01 T5; SEAM-23 §3.15.3): what became of
+    /// `con.desired_state.put` for that revision and binding generation. Absent until the first receipt is due, and
+    /// left out of the JSON while absent, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired_receipt: Option<DesiredReceipt>,
+    /// The card's last accepted desired-state revision, as its last admitted HELLO reported it (key 24,
+    /// `desired_state_revision_seen`). Absent while no HELLO carried it, and left out of the JSON while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired_state_revision_seen: Option<u64>,
+}
+
+/// What became of a desired-state receipt (WP-D1-01 T5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReceiptState {
+    /// Signed or to be signed, and not yet answered: sent when the device's session next opens, or now.
+    Pending,
+    /// The card answered 200, or a later HELLO reported the revision (key 24).
+    Delivered,
+    /// The card refused it with `code`; it is not sent again for that revision and binding generation.
+    Refused,
+}
+
+/// The receipt of desired-state `revision` for binding generation `binding_generation`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredReceipt {
+    pub(crate) revision: u64,
+    pub(crate) binding_generation: u64,
+    pub(crate) state: ReceiptState,
+    /// The card's refusal code (its registry name), only when `refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<String>,
 }
 
 /// A registered card's desired state (SEAM-23 §3.15.2; OD-CON-10 default: the node-authority items only) at its own

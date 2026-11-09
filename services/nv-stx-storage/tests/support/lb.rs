@@ -342,6 +342,7 @@ impl Initiator {
             trust_bundle_generation: 1,
             service_cert_chain: lb.chain.clone(),
             cap_key_share: self.share_pub.to_vec(),
+            max_early_windows: 0,
         }
         .encode_to_vec()
     }

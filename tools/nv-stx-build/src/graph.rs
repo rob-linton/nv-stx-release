@@ -67,20 +67,15 @@ pub fn forbidden_feature(name: &str) -> bool {
             // storage's bench ceiling (XO GO 8 November 2026): acknowledges a PUT before its publication, not
             // crash-safe; a bench build is a plain `cargo build`, never an artifact
             "bench-ack-before-publish",
-            // option (A)'s bench arm (XO 8 November 2026): the OBJECT_META TLV and its commit record, on the
-            // format, object-io, CP-014 and storage
-            "bench-object-meta",
-            // its crash replay's kernel recovery mint (small-put-parity-replay.md §4), enabled only by storage's
-            // `bench-object-meta`
-            "bench-recovery-mint",
         ]
         .contains(&name)
 }
 
-/// A fault-point feature: the name rule `nv-stx-package::assemble::is_development_only` uses (`failpoint*`). Such a
-/// build is `development_only`, so a release artifact never resolves one on any package of its graph.
+/// A fault-point feature: the name rule `nv-stx-package::assemble::is_development_only` uses (`failpoint*`, and
+/// `dev-failpoints`, the feature SEAM-17 §3.18.6 names, WP-D1-11). Such a build is `development_only`, so a release
+/// artifact never resolves one on any package of its graph.
 pub fn failpoint_feature(name: &str) -> bool {
-    name.starts_with("failpoint")
+    name.starts_with("failpoint") || name == "dev-failpoints"
 }
 
 /// Third-party crates of the test tier only (SEAM-01 0.33, INV-WS-59): the AWS SDK for Rust of the DEV-0 S3 test
