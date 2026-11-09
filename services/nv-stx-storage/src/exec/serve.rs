@@ -1555,9 +1555,27 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
 /// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
 /// is read or verified; heartbeat and release always pass, so a lock taken while it was on can be released.
-fn writer_lock_switch(op: u32, acquire_enabled: bool) -> Option<proto::ResponseEnvelope> {
-    (op == px::WRITER_LOCK_OP_ACQUIRE && !acquire_enabled)
-        .then(|| code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED))
+///
+/// S6.25 (plan item 3): an enabled acquire is also refused `MD_AUTHORITY_UNAVAILABLE` (retryable) until the start's
+/// crash replay has finished (`replayed`, as DeleteBucket's gate): the replay republishes acked one-sync records of the
+/// last run, whatever `object_meta_one_sync` says now, and a lock committed first would refuse their publication.
+fn writer_lock_switch(
+    op: u32,
+    acquire_enabled: bool,
+    replayed: bool,
+) -> Option<proto::ResponseEnvelope> {
+    if op != px::WRITER_LOCK_OP_ACQUIRE {
+        return None;
+    }
+    if !acquire_enabled {
+        return Some(code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED));
+    }
+    (!replayed).then(|| {
+        code(
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        )
+    })
 }
 
 /// `NX` and 18 RFC 4648 base32 characters from the OS CSPRNG (the bed seed tool's form; `s3cred::is_record_access_key_id`
@@ -2353,10 +2371,16 @@ impl SessionExec {
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
         use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
-        if let Some(refused) = writer_lock_switch(t.op, self.host.writer_lock_acquire) {
+        let replayed = self
+            .host
+            .replayed
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some(refused) = writer_lock_switch(t.op, self.host.writer_lock_acquire, replayed) {
             tracing::info!(
                 key = crate::config::WRITER_LOCK_ACQUIRE_KEY,
-                "exec: a writer-lock acquire refused: acquire is not enabled on this storage"
+                enabled = self.host.writer_lock_acquire,
+                replayed,
+                "exec: a writer-lock acquire refused: not enabled on this storage, or the start's replay has not finished"
             );
             return refused;
         }
@@ -3602,21 +3626,35 @@ mod tests {
 
     /// S4.6 (XO ruling, 9 November 2026). DENY: with the switch off (the default) an acquire is refused
     /// METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, before any read. ALLOW: with it on, an acquire passes the switch; heartbeat
-    /// and release pass it either way, so a lock taken while it was on can always be released.
+    /// and release pass it either way, so a lock taken while it was on can always be released. S6.25 item 3: DENY an
+    /// enabled acquire before the start's replay finished (retryable `MD_AUTHORITY_UNAVAILABLE`); ALLOW it after.
     #[test]
     fn s46_writer_lock_acquire_is_refused_unless_the_switch_is_on() {
-        let refused =
-            writer_lock_switch(px::WRITER_LOCK_OP_ACQUIRE, false).expect("refused while off");
-        assert_eq!(refused.status, RpcStatus::MethodUnsupported.to_wire());
+        let acquire = px::WRITER_LOCK_OP_ACQUIRE;
+        for replayed in [false, true] {
+            let refused = writer_lock_switch(acquire, false, replayed).expect("refused while off");
+            assert_eq!(refused.status, RpcStatus::MethodUnsupported.to_wire());
+            assert_eq!(
+                refused.error.as_ref().map(|e| e.code),
+                Some(err::ERR_UNSUPPORTED.get())
+            );
+            assert!(refused.body.is_none());
+        }
+        let early = writer_lock_switch(acquire, true, false).expect("refused before the replay");
+        assert_eq!(early.status, RpcStatus::AuthorityUnavailable.to_wire());
         assert_eq!(
-            refused.error.as_ref().map(|e| e.code),
-            Some(err::ERR_UNSUPPORTED.get())
+            early.error.as_ref().map(|e| e.code),
+            Some(md::MD_AUTHORITY_UNAVAILABLE.get())
         );
-        assert!(refused.body.is_none());
-        assert!(writer_lock_switch(px::WRITER_LOCK_OP_ACQUIRE, true).is_none());
+        assert!(writer_lock_switch(acquire, true, true).is_none());
         for op in [px::WRITER_LOCK_OP_HEARTBEAT, px::WRITER_LOCK_OP_RELEASE] {
             for on in [false, true] {
-                assert!(writer_lock_switch(op, on).is_none(), "op {op} switch {on}");
+                for replayed in [false, true] {
+                    assert!(
+                        writer_lock_switch(op, on, replayed).is_none(),
+                        "op {op} switch {on} replayed {replayed}"
+                    );
+                }
             }
         }
     }

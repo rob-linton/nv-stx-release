@@ -827,17 +827,6 @@ fn parse_inner(
         Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };
-    // S6.25 hard gate (XO ruling, 9 November 2026): one-sync acks a PUT before its publication, and only the
-    // publication checks the key's writer lock, so a held lock would refuse an acknowledged write. That combination is
-    // never a setting: the start is refused (exit 78). S6.25 slice 1 (the pre-ack lock read) lifts this with its test.
-    #[cfg(feature = "bed-config-source")]
-    if v.namespace_profiles.writer_lock_acquire && v.object_meta_one_sync {
-        return Err(field(
-            WRITER_LOCK_ACQUIRE_KEY,
-            "must be false while `object_meta_one_sync` is on (the default): a held writer lock would refuse an \
-             acknowledged one-sync PUT's publication; S6.25 slice 1 lifts this",
-        ));
-    }
     Ok(StorageConfig {
         pools,
         pd_endpoints,

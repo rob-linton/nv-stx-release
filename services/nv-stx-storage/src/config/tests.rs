@@ -843,28 +843,21 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
-/// S6.25 hard gate (XO ruling, 9 November 2026): writer-lock acquire with one-sync on could lose an acknowledged write
-/// (only the publication checks the lock), so the start is refused. DENY: acquire on with one-sync on, explicitly or
-/// by its q76 default, is refused naming both keys and S6.25. PRESERVE: acquire on with one-sync off starts, and the
-/// default config (acquire off, one-sync on) starts as before. S6.25 slice 1 removes this test with the gate.
+/// S6.25 interim (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never
+/// refuses the start; the process falls back to two-sync instead (`bench_ack::writer_lock_fallback`, tested in
+/// `bench_ack_tests`). PRESERVE: both on, one-sync explicitly or by its q76 default, load; acquire on with one-sync off
+/// loads; the default config (acquire off, one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
 #[test]
-fn s625_writer_lock_acquire_with_one_sync_on_refuses_the_start() {
+fn s625_writer_lock_acquire_with_one_sync_on_starts() {
     for explicit in [true, false] {
         let mut v = values("wl-1sync");
         if explicit {
             v[OBJECT_META_ONE_SYNC_KEY] = json!(true);
         }
         v["namespace_profiles"] = json!({ "writer_lock_acquire": true });
-        let e = parse_t(&file(v, ROLE)).expect_err("both on: the start is refused");
-        assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
-        let text = e.to_string();
-        assert!(
-            text.contains(WRITER_LOCK_ACQUIRE_KEY)
-                && text.contains(OBJECT_META_ONE_SYNC_KEY)
-                && text.contains("S6.25"),
-            "{text}"
-        );
+        let c = parse_t(&file(v, ROLE)).expect("both on: the start goes on (two-sync fallback)");
+        assert!(c.writer_lock_acquire && c.object_meta_one_sync);
     }
     let mut v = values("wl-2sync");
     v[OBJECT_META_ONE_SYNC_KEY] = json!(false);
