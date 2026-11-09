@@ -410,6 +410,32 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     assert_eq!(o.status.code(), Some(5), "{stderr}");
     assert!(stderr.contains("nothing denied"), "{stderr}");
 
+    // the filters, ALLOW: the real console parses the query `devices list --label … --group …` sends (a malformed one
+    // would be its 400 `ERR_MALFORMED_MESSAGE`), and stdout is its own filtered answer, byte for byte
+    let gp = "gp_00000000000000000000000001";
+    let o = auth(&[
+        "console", "devices", "list", "--label", "env:lab", "--group", gp, "--label", "rack:",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    let (st, oracle) = console.ask(&format!(
+        "GET /v1/system/registered-devices?label=env:lab&group={gp}&label=rack: HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+    // the oracle discriminates: the same console refuses a key outside its rule
+    let (st, refused) = console.ask(&format!(
+        "GET /v1/system/registered-devices?label=Env:lab HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 400, "{refused}");
+    assert!(refused.contains("ERR_MALFORMED_MESSAGE"), "{refused}");
+
     // slice 5, DENY: revoking or removing a card the console has not registered is its concealed 404 (5)
     for verb in ["revoke", "remove"] {
         let o = auth(&["console", "devices", verb, "nd_00000000000000000000000001"]);
