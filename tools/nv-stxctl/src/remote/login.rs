@@ -2,19 +2,20 @@
 //! and the secret rule).
 //!
 //! `nv-stxctl [--profile <name>] [--endpoint ... --ca-file ...] [--token-file <path>] login --username <name>
-//! --password-file <path>` and `nv-stxctl [...] logout`, at node authority on the same verified connection the other
+//! [--password-file <path>]` and `nv-stxctl [...] logout`, at node authority on the same verified connection the other
 //! remote verbs use ([`super::exchange`]).
 //!
 //! - **The token file** is the profile's `$XDG_STATE_HOME/nv-stxctl/<name>.token` ([`crate::profile::token_path`]),
 //!   or the path `--token-file` names; with neither, `login` and `logout` are usage errors before any connection.
 //!   Per SEAM-17 §3.24.1 this is the one place the CLI writes a token (`login`) or removes one (`logout`); every
 //!   other verb only reads it, through [`super::load_token`]'s rules.
-//! - **The password** is read only from `--password-file`: opened with `O_NOFOLLOW` and `O_NONBLOCK`, then the
-//!   descriptor's own `fstat` must show a regular file the caller owns, of mode 0600 or stricter and at most 4 KiB.
-//!   One trailing `\n` is stripped, and the rest must be non-empty UTF-8. `--password`, `--password=…` and any
-//!   argument shaped like a token (`nvx1?_…`) are usage errors (per SEAM-17 §3.24.1, INV-MGT-37). The terminal prompt
-//!   §3.24.1 also allows is not built: echo control needs termios, which takes a new dependency or `unsafe`, and the
-//!   usage error says so. The password is never in argv, the environment, an output or a log; its buffers are zeroed
+//! - **The password** is read from `--password-file` when it is given: opened with `O_NOFOLLOW` and `O_NONBLOCK`,
+//!   then the descriptor's own `fstat` must show a regular file the caller owns, of mode 0600 or stricter and at most
+//!   4 KiB. One trailing `\n` is stripped, and the rest must be non-empty UTF-8. Without `--password-file`, per SEAM-17
+//!   §3.24.1 it is typed at a `Password: ` prompt on stdin with the terminal's echo off ([`prompt`], rustix's safe
+//!   termios), and only when stdin is a terminal: otherwise `login` is a usage error (exit 2) before any connection.
+//!   `--password`, `--password=…` and any argument shaped like a token (`nvx1?_…`) are usage errors (per SEAM-17
+//!   §3.24.1, INV-MGT-37). The password is never in argv, the environment, an output or a log; its buffers are zeroed
 //!   after use, best effort ([`Wiped`]).
 //! - **`login`** sends `POST /v1/auth/sessions` with the JSON `LoginRequest {mechanism: "local", username, password}`
 //!   and no `Authorization`. On a 2xx `LoginResponse` whose access token starts `nvx1a_`, it writes exactly that token
@@ -35,6 +36,7 @@
 
 use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -48,9 +50,11 @@ use super::{
     load_token, print_body, print_identity, problem_exit, report_failure, transport_exit,
 };
 
+mod prompt;
+
 /// `O_NOFOLLOW` from the Linux UAPI: `asm-generic/fcntl.h` defines 0o400000, and arm64 overrides it to 0o100000. std
-/// has no such constant and nv-stxctl takes no libc or rustix edge, so the value is per architecture; the test
-/// `the_password_file_open_refuses_a_symlink_itself` checks it (ELOOP) on each target the crate is built for.
+/// has no such constant and nv-stxctl's rustix edge is the prompt's termios only, so the value is per architecture;
+/// the test `the_password_file_open_refuses_a_symlink_itself` checks it (ELOOP) on each target the crate is built for.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -110,8 +114,8 @@ pub(crate) fn username(s: &str) -> Result<String, String> {
 
 /// The usage error for a password given as an argument (per SEAM-17 §3.24.1, INV-MGT-37).
 pub(crate) const PASSWORD_ARGUMENT: &str = "a password is never an argument (SEAM-17 §3.24.1): give --password-file \
-     <path>, a regular 0600 file you own (one line; one trailing newline is stripped); this nv-stxctl has no terminal \
-     prompt yet (echo control needs termios, a new dependency)";
+     <path>, a regular 0600 file you own (one line; one trailing newline is stripped), or leave it out to be prompted \
+     on a terminal with echo off";
 
 /// `POST /v1/auth/sessions`'s head for a JSON body of `len` bytes: no `Authorization`, as the login route is the one
 /// route served without a session (SEAM-17 OD-MGT-27).
@@ -380,12 +384,16 @@ fn token_destination<'a>(r: &'a Remote, verb: &str, err: &mut impl Write) -> Opt
     d
 }
 
-/// `login --username <u> --password-file <p>`: everything that can be refused is refused before the connection.
+/// `login --username <u> [--password-file <p>]`: everything that can be refused is refused before the connection.
+/// Without `password_file` the password is typed on `terminal` (stdin in the CLI) with echo off, and a `terminal`
+/// that is not a terminal is refused ([`prompt::prompt_password`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_login(
     r: &Remote,
     pin: MgmtPin,
     username: &str,
-    password_file: &Path,
+    password_file: Option<&Path>,
+    terminal: BorrowedFd<'_>,
     owned: &OwnerCheck,
     out: &mut impl Write,
     err: &mut impl Write,
@@ -393,7 +401,12 @@ pub(crate) fn run_login(
     let Some(dest) = token_destination(r, "login", err) else {
         return EXIT_USAGE;
     };
-    let password = match read_password(password_file, owned) {
+    // per SEAM-17 §3.24.1, the file wins when given; otherwise only a terminal with echo off, never a pipe
+    let read = match password_file {
+        Some(path) => read_password(path, owned),
+        None => prompt::prompt_password(terminal, err),
+    };
+    let password = match read {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");

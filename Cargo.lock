@@ -3005,6 +3005,7 @@ dependencies = [
  "nv-stx-mgmt-api",
  "nv-stx-package",
  "nv-stx-types",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

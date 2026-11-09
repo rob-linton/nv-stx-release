@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::fs::{Metadata, Permissions};
 use std::net::TcpListener;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -233,8 +234,8 @@ fn no_token(out: &str, err: &str) {
     assert!(!out.contains(PASSWORD) && !err.contains(PASSWORD));
 }
 
-/// Parse tests for both verbs. ALLOW: `login --username --password-file` and `logout` parse, the token file from
-/// `--token-file`. DENY (usage, the value never echoed): no `--password-file`, `--password <v>`, `--password=<v>`,
+/// Parse tests for both verbs. ALLOW: `login --username [--password-file]` and `logout` parse, the token file from
+/// `--token-file`. DENY (usage, the value never echoed): no `--username`, `--password <v>`, `--password=<v>`,
 /// `--password-file=<p>`, any `--name=<v>`, a token-shaped username or argument, an extra word, and `--username` or
 /// `--password-file` on another verb.
 #[test]
@@ -264,15 +265,24 @@ fn login_and_logout_parse() {
         ok.command,
         Command::Login {
             username: "admin".to_owned(),
-            password_file: PathBuf::from("/p"),
+            password_file: Some(PathBuf::from("/p")),
         }
     );
     assert_eq!(ok.token_file.as_deref(), Some(Path::new("/t")));
     assert_eq!(with(&["logout"]).unwrap().command, Command::Logout);
+    // WP-D1-14 (15): no --password-file parses to the terminal prompt; whether stdin is a terminal is decided at run
+    // time, before any connection (`login_off_a_terminal_without_a_password_file_is_refused_before_any_connection`)
+    assert_eq!(
+        with(&["login", "--username", "admin"]).unwrap().command,
+        Command::Login {
+            username: "admin".to_owned(),
+            password_file: None,
+        }
+    );
 
     let secret = "hunter2fake";
     for bad in [
-        vec!["login", "--username", "admin"],
+        vec!["login"],
         vec!["login", "--password-file", "/p"],
         vec!["login", "--username", "admin", "--password", secret],
         vec!["login", "--username", "admin", "--password=hunter2fake"],
@@ -321,10 +331,10 @@ fn login_and_logout_parse() {
             assert!(e.contains("--password-file"), "{bad:?}: {e}");
         }
     }
-    // the --password refusal names --password-file and says there is no prompt yet
+    // the --password refusal names --password-file and the terminal prompt (echo off)
     let e = with(&["login", "--username", "a", "--password", secret]).unwrap_err();
     assert!(
-        e.contains("--password-file <path>") && e.contains("no terminal"),
+        e.contains("--password-file <path>") && e.contains("prompted on a terminal with echo off"),
         "{e}"
     );
 }
@@ -622,6 +632,104 @@ fn a_symlinked_password_file_is_refused_before_connecting() {
     assert_eq!(code, EXIT_USAGE, "{err}");
     assert!(err.contains("symbolic link"), "{err}");
     no_connection(&l);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// `run_login` as `run_with` calls it for `login --username admin` (no `--password-file`) under the profile in `d`, with
+/// `terminal` in the place of stdin: (exit, stdout, stderr).
+fn login_on(d: &Path, terminal: BorrowedFd<'_>) -> (u8, String, String) {
+    let crate::profile::Invocation::Remote(r) =
+        crate::profile::parse(&["login", "--username", "admin"], &xdg(d)).unwrap()
+    else {
+        panic!("login is a remote invocation");
+    };
+    let Command::Login {
+        username,
+        password_file,
+    } = &r.command
+    else {
+        panic!("login parses to Command::Login");
+    };
+    assert!(password_file.is_none());
+    let pin = crate::remote::load_pin(&r).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_login(
+        &r,
+        pin,
+        username,
+        password_file.as_deref(),
+        terminal,
+        &process_owns,
+        &mut out,
+        &mut err,
+    );
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// DENY (authn, per SEAM-17 §3.24.1): `login --username` with no `--password-file` whose stdin is not a terminal (a
+/// pipe holding a password line, /dev/null) exits 2 with "stdin is not a terminal" before any connection (the listener
+/// has nothing to accept), prompts nothing, writes no token and reads nothing from the pipe.
+#[test]
+fn login_off_a_terminal_without_a_password_file_is_refused_before_any_connection() {
+    let d = tmp("notty");
+    let (_cfg, ca) = card(&d);
+    let (l, port) = silent();
+    profile(&d, port, &ca);
+    let line = format!("{PASSWORD}\n");
+    let (mut pipe, mut w) = std::io::pipe().unwrap();
+    w.write_all(line.as_bytes()).unwrap();
+    drop(w);
+    let null = File::open("/dev/null").unwrap();
+    for fd in [pipe.as_fd(), null.as_fd()] {
+        let (code, out, err) = login_on(&d, fd);
+        assert_eq!(code, EXIT_USAGE, "{err}");
+        assert!(err.contains("stdin is not a terminal"), "{err}");
+        assert!(!err.contains(prompt::PROMPT), "{err}");
+        assert!(out.is_empty(), "{out}");
+        no_token(&out, &err);
+        no_connection(&l);
+        assert!(!token_of(&d).exists());
+    }
+    let mut rest = Vec::new();
+    pipe.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, line.as_bytes(), "nothing was read from stdin");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// ALLOW (authn): the same `login --username` on a real pty (rustix `pty`) logs in with the line typed on the master:
+/// it is the password the node receives, the token is written, stderr starts with the prompt, and neither the password
+/// nor a token reaches an output. The line is typed before the prompt turns echo off, so this test checks no echo;
+/// `prompt::tests` does.
+#[test]
+fn login_on_a_terminal_sends_the_typed_password() {
+    let d = tmp("tty");
+    let (cfg, ca) = card(&d);
+    let (port, rx) = serve(cfg, vec![Answer::Reply(201, login_ok(ACCESS))]);
+    profile(&d, port, &ca);
+    let (master, slave) = prompt::tests::pty();
+    prompt::tests::write_all(master.as_fd(), format!("{PASSWORD}\n").as_bytes());
+    let (code, out, err) = login_on(&d, slave.as_fd());
+    assert_eq!(code, 0, "{err}");
+    assert!(err.starts_with(prompt::PROMPT), "{err}");
+    no_token(&out, &err);
+    assert_eq!(
+        std::fs::read(token_of(&d)).unwrap(),
+        format!("{ACCESS}\n").as_bytes()
+    );
+    let (head, body) = next(&rx);
+    assert!(
+        head.starts_with("POST /v1/auth/sessions HTTP/1.1\r\n"),
+        "{head}"
+    );
+    let sent: LoginRequest = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (sent.username.as_str(), sent.password.expose()),
+        ("admin", PASSWORD)
+    );
     let _ = std::fs::remove_dir_all(d);
 }
 
