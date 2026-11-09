@@ -1185,6 +1185,15 @@ impl PublishGate for RerunGate<'_> {
 }
 
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// S6.23 A2: whether this PUT's commit time is a raw TSO stamp: exactly when option (A) is configured, whose route
+    /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
+    fn tso_ordered(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        return self.object_meta;
+        #[cfg(not(feature = "bed-config-source"))]
+        false
+    }
+
     /// Steps 5, 5a and 6 of §7.2: publish once, reconcile an ambiguous outcome by `CommitId`, build `Completed`.
     /// `committed_at_ns` is for `Last-Modified` only: informational, never a decision (SEAM-06 INV-LK-31).
     pub(crate) async fn publish_prepared(
@@ -1295,6 +1304,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 inline: None,
                 etag: prepared.etag.clone(),
                 committed_at_ns,
+                tso_ordered: self.tso_ordered(),
                 placement_generation: self.placement,
                 chunks: &[],
                 audit_event_id,
@@ -1359,6 +1369,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             inline: ready.inline(),
             etag: prepared.etag.clone(),
             committed_at_ns,
+            tso_ordered: self.tso_ordered(),
             placement_generation: self.placement,
             chunks: &chunks,
             audit_event_id,
@@ -1573,6 +1584,10 @@ pub(crate) enum Early {
     Acked(Box<px::Completed>, Box<super::bench_ack::Job>),
     /// What [`PutExec::permit`] would answer (a refusal or `Ignored`); nothing was published.
     Answer(PutAnswer),
+    /// S6.22 slice A2: the key's head carries no raw TSO stamp (`HeadOrder::PreTso`), so its age cannot be compared
+    /// with this PUT's; nothing was prepared or published, and the PUT takes the two-sync path once (no head-age guard),
+    /// whose publication writes a TSO-ordered head.
+    Normal,
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -1795,11 +1810,15 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let (scope, bucket) = self.read_scope();
         let t = super::spans::Timer::start();
         let view = reads
-            .view_at(&session.peer, peer_admission, scope, Some(bucket))
+            .view_for_put(&session.peer, peer_admission, scope, bucket, &self.req.key)
             .await;
         t.end("cp019.permit_view", view.is_ok());
         let (view, order_ts) = match view {
-            Ok((v, ts)) => (Some(v), ts),
+            // S6.22 slice A2: a head stamped before raw TSO ordering is replaced by one two-sync write, never compared
+            Ok((_, _, nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeadOrder::PreTso)) => {
+                return Early::Normal;
+            }
+            Ok((v, ts, _)) => (Some(v), ts),
             Err(_) => (None, None),
         };
         // PILOT (D9-4): step 6 over the admitted guard digest, as permit_over_reads' unfolded path
@@ -1897,6 +1916,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                         manifest_id: self.manifest_id,
                         etag: prepared.etag,
                         committed_at_ns,
+                        // S6.23 A2: an early answer's stamp is always its view's raw TSO (`ordered_at_ns`)
+                        tso_ordered: true,
                         placement_generation: self.placement,
                         audit_event_id,
                         outbox_event_id,
