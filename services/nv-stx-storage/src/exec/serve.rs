@@ -3110,8 +3110,7 @@ impl SessionExec {
                         req.committed_event_id.is_some(),
                     );
                 } else if let Err(e) = &done {
-                    // a failure that names a reconcile may have committed: the namespace's T1 reserve turns Unknown
-                    self.host.sealer.publish_failed(&a.ctx, bucket, e);
+                    complete_failed(&self.host.sealer, &a.ctx, bucket, e);
                 }
                 // WP-D1-07 task 5: the event's partition is queued for delivery, as after a PUT (a failure that names a
                 // reconcile may have committed: its namespace is queued)
@@ -3280,6 +3279,18 @@ pub(crate) fn complete_committed(
     for _ in 0..1 + usize::from(minted) {
         sealer.committed(ctx, bucket, partition);
     }
+}
+
+/// The exec Complete arm's T1 reserve step after a failed commit (`SessionExec::complete`, the arm itself is concrete
+/// over TiKV; S6.20 E3b-3, extracted with no behaviour change, as [`complete_committed`]).
+pub(crate) fn complete_failed(
+    sealer: &AuditSealer,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    e: &NvStxError,
+) {
+    // a failure that names a reconcile may have committed: the namespace's T1 reserve turns Unknown
+    sealer.publish_failed(ctx, bucket, e);
 }
 
 /// E3b-2 HIGH fix: the commit time of a CompleteMultipartUpload of `(bucket, key)`, the key writer step of

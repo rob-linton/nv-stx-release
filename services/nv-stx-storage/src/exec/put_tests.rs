@@ -5965,6 +5965,167 @@ mod bed_rerun {
                 assert!(ack.wait_bucket(b, READ_BARRIER));
             }
 
+            /// S6.20 E3b-3 (SEAM-20 INV-ERR-13, no guessed count): a DELETE whose outcome is undetermined and whose
+            /// reconcile then fails may have committed its gc.handoff at an unknown outbox position, so its
+            /// namespace's T1 reserve reading turns Unknown at once, before any sealer pass runs (no sealer thread
+            /// exists here). `serve::delete_commit` runs over the in-memory store: the W6 `BeforeCommit` failpoint
+            /// leaves the outcome Unknown, and a Committed marker under the DELETE's `CommitId` that names another
+            /// generation makes the reconcile refuse with `IO_INTEGRITY_FAILURE` (SEAM-05 INV-IO-44; not retried).
+            /// Falsification: without the `sealer.committed_somewhere` call in `delete_commit` the reading stays known.
+            #[test]
+            fn e3b3_a_delete_whose_reconcile_fails_turns_the_reserve_unknown_before_any_seal() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::audit_sealer::run_tests::{Mem, ctx};
+                use crate::exec::failpoint::W6;
+                use crate::exec::serve::delete_commit;
+                use nv_stx_metadata::authority::{
+                    GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, PublicationMarkerKey,
+                    ScopePurpose, TxnOptions, commit_placed,
+                };
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::delete::DeleteRequest;
+                let mrt = timed_runtime();
+                let mem = Mem::default();
+                let c = ctx();
+                let b: BucketId = tid(BUCKET);
+                let commit: CommitId = tid(0x65);
+                let generation = InternalGenerationId::from_bytes(raw(0x63)).unwrap();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                // harness: the DELETE's CommitId already names another candidate (generation 0x64). The double keeps
+                // a commit's own marker apart from its rows, so the marker is put as the row the reconcile reads; the
+                // transaction carries a standalone seed marker, as the double's commit requires one.
+                {
+                    let sc = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = mrt
+                        .block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    t.put(
+                        &PublicationMarkerKey::Object {
+                            bucket: b,
+                            key: key.clone(),
+                            commit,
+                        },
+                        &PublicationMarker {
+                            commit_id: commit.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: KEY.to_vec(),
+                            generation: raw(0x64).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    )
+                    .unwrap();
+                    let seed: CommitId = tid(0x67);
+                    mrt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: seed.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                // the reserve: known, with no sealer thread (nothing seals or reloads between the two readings)
+                let sealer = AuditSealer::new([1; 16], None, None);
+                sealer.reserve().preload(0);
+                sealer.reserve().note(&c, b);
+                let ns = ns_key(&c);
+                assert!(
+                    sealer.reserve().unsealed(ns).is_some(),
+                    "harness: the reading is known"
+                );
+                let reclaim = Reclaimer::new(Duration::from_secs(60));
+                let e = delete_commit(
+                    &mem,
+                    mrt.handle(),
+                    Some(W6::BeforeCommit),
+                    &reclaim,
+                    &sealer,
+                    [0x5A; 16],
+                    &DeleteRequest {
+                        ctx: &c,
+                        bucket: b,
+                        key: &key,
+                        generation,
+                        commit_id: commit,
+                        handoff_event_id: tid(0x66),
+                        now_ns: 0,
+                    },
+                )
+                .expect_err("the DELETE's reconcile fails");
+                // the independent oracle: the error is the reconcile's own refusal, not the failpoint's
+                assert_eq!(
+                    e.code(),
+                    io::IO_INTEGRITY_FAILURE,
+                    "harness: the reconcile failed"
+                );
+                assert_eq!(
+                    sealer.reserve().unsealed(ns),
+                    None,
+                    "a DELETE whose reconcile failed left the reserve reading known before any seal"
+                );
+            }
+
+            /// S6.20 E3b-3 (SEAM-20 INV-ERR-13, no guessed count): a CompleteMultipartUpload whose commit failed with
+            /// an error naming a reconcile may have committed its outbox events, so its namespace's T1 reserve reading
+            /// turns Unknown at once, before any sealer pass runs (no sealer thread exists here). The exec Complete
+            /// arm's error step (`serve::complete_failed`, extracted from the arm, which is concrete over TiKV) runs
+            /// on the W6 failpoint's ambiguous error, the one a lost commit answer gives. PRESERVE: a definite failure
+            /// (no reconcile) committed nothing and leaves the reading known. Falsification: without the
+            /// `sealer.publish_failed` call in `complete_failed` the reading stays known.
+            #[test]
+            fn e3b3_an_ambiguous_complete_turns_the_reserve_unknown_before_any_seal() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::failpoint::{W6, ambiguous};
+                use crate::exec::serve::complete_failed;
+                let c = ctx();
+                let b: BucketId = tid(BUCKET);
+                let known = || {
+                    let sealer = AuditSealer::new([1; 16], None, None);
+                    sealer.reserve().preload(0);
+                    sealer.reserve().note(&c, b);
+                    assert!(
+                        sealer.reserve().unsealed(ns_key(&c)).is_some(),
+                        "harness: the reading is known"
+                    );
+                    sealer
+                };
+                // PRESERVE: a definite refusal committed nothing; the reading stays known
+                let sealer = known();
+                complete_failed(
+                    &sealer,
+                    &c,
+                    b,
+                    &NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build(),
+                );
+                assert_eq!(
+                    sealer.reserve().unsealed(ns_key(&c)),
+                    Some(0),
+                    "a definite Complete failure moved the reserve reading"
+                );
+                // the ambiguous commit: Unknown at once
+                let sealer = known();
+                let e = ambiguous(W6::BeforeCommit, tid(0x65));
+                assert!(
+                    e.reconcile().is_some(),
+                    "harness: the error names a reconcile"
+                );
+                complete_failed(&sealer, &c, b, &e);
+                assert_eq!(
+                    sealer.reserve().unsealed(ns_key(&c)),
+                    None,
+                    "a Complete whose commit is ambiguous left the reserve reading known before any seal"
+                );
+            }
+
             /// S6.20 E3b-2, DENY (false-safe, owner ruling B4): with OBJECT_META off (the bench ceiling: no carrier
             /// record is written) an early answer claims no reference: `required: false`, `persisted` empty. PRESERVE
             /// (the paired positive): the same PUT with OBJECT_META on writes its carrier and claims the carried ref.
