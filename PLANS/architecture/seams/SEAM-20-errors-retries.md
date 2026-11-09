@@ -1993,6 +1993,7 @@ nv-stxctl exit codes (`schemas/errors/cli-exit-codes.v1.toml`) [PROPOSED] (OD-ER
 | A suite that executed no test is `NO DATA`, never `PASS` (SEAM-01 §3.20: `PASS` needs at least one assertion, and every assertion passed) | [PROPOSED] |
 | Planned PDK interfaces missing in the actual build are reported `NOT_AVAILABLE` (`ERR_NOT_AVAILABLE`) | [ARCH] (DIST §3 L94) |
 | `nv-stx-kms backup verify` (the service binary's local verb, SEAM-22 §3.21, SEAM-17 §3.21.3) exits 0 verified, 1 refused, 64 usage (any other flag, share flags included), 78 input unreadable | [PROPOSED] (#1619) |
+| `nv-stx-kms backup export` (the service binary's local verb, SEAM-22 §3.21, SEAM-17 §3.21.3) exits 0 exported, 1 refused (`verdict=REFUSED reason=<kind>`), 64 usage (any other flag, or a share-looking argument), 78 an unreadable state directory, manifest or share descriptor, or an `--out` that exists or cannot be written, 70 a local failure (no locked memory, the clock) | [PROPOSED] (#1641) |
 
 ### 3.27 Error telemetry
 

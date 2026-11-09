@@ -2921,6 +2921,13 @@ backup_id=<hex> recovery_generation=N sections=N signatures=ecdsa-p384-sha384 ve
 verdict=REFUSED reason=<kind>` (a SEAM-22 §3.21 `RefusalKind` string), with the detail on stderr; exit codes are
 SEAM-20 §3.26's.
 
+Bundle export (S4.14 slice 2, #1641) [PROPOSED]: `nv-stx-kms backup export --state DIR --out FILE --share-fd N
+[--share-fd N ...]` is also local to the service binary, with no management route. Shares come only from the
+inherited descriptors that `--share-fd` names, never from an argument (SEAM-22 INV-KMS-13). Its stdout is one line,
+`backup export ... verdict=EXPORTED` or `backup export verdict=REFUSED reason=<kind>` (a SEAM-22 §3.21
+`ExportRefusalKind` string). Exit codes are SEAM-20 §3.26's. This is not the `nv-stxctl keys backup export` route
+verb of SEAM-22 §3.21's destination (a).
+
 ### 3.22 Desired configuration documents
 
 [ARCH] After enrollment the agent receives signed, versioned desired state covering networking,
