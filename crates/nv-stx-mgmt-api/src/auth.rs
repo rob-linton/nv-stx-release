@@ -21,6 +21,8 @@ pub const SESSIONS_PATH: &str = "/v1/auth/sessions";
 pub const CURRENT_SESSION_PATH: &str = "/v1/auth/sessions/current";
 /// The caller's identity (SEAM-17 §3.10.1).
 pub const ME_PATH: &str = "/v1/me";
+/// The caller's own credential change (SEAM-17 §3.10.1; ADMIN §3 L97): `POST` [`LoginCredentialChange`], `204`.
+pub const LOGIN_CREDENTIALS_PATH: &str = "/v1/me/login-credentials";
 /// The local-password mechanism.
 pub const MECHANISM_LOCAL: &str = "local";
 
@@ -35,6 +37,17 @@ pub struct LoginRequest {
     pub username: String,
     /// The password; it travels only in the body.
     pub password: Secret,
+}
+
+/// `POST /v1/me/login-credentials` body (SEAM-14 §3.4 "Own change": the current password is required): the local
+/// password changed to `new_password` (15-256 bytes of UTF-8, never the current one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginCredentialChange {
+    /// The current password; it travels only in the body.
+    pub current_password: Secret,
+    /// The new password; it travels only in the body.
+    pub new_password: Secret,
 }
 
 /// `GET /v1/me` body, **interim** (XO ruling Q3, 6 November 2026): the principal, its login, the session's audience,

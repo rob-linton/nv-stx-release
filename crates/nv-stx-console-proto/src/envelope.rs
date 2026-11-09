@@ -5,9 +5,17 @@
 //! critical-keys array, unlisted unknown keys ignored, nested maps under owner ruling R-C1. The 64 KiB structured-body
 //! cap of R-C2 ([`crate::cbor::MAX_BODY_CBOR`]) applies to the whole envelope, inline body included.
 //!
-//! Scope (SEAM-23 owner ruling RN-1, 7 November 2026): request keys 1-12 and 16, response keys 1-6. The inline body
-//! form only (`{1: bstr ≤ 65 536}`); the streamed form (`{2, 3}`) and request keys 13 `on_behalf_of`, 14 `dev` and 15
+//! Scope (SEAM-23 owner ruling RN-1, 7 November 2026): request keys 1-12, 14 and 16, response keys 1-6. The inline
+//! body form only (`{1: bstr ≤ 65 536}`); the streamed form (`{2, 3}`) and request keys 13 `on_behalf_of` and 15
 //! `trace` are refused when present (and when key 0 lists them), fail closed, until the slice that uses them.
+//!
+//! Request key 14 `dev` ([`DevBinding`], WP-D1-01 T6a; nv-stx3's ruling as SEAM-23/SEAM-17 owner, 8 November 2026):
+//! `{1: node_id id128, 2: binding_generation uint ≥ 1, 3: principal id128 (PrincipalId), 4: dev_session_id id128,
+//! 5: development_epoch uint ≥ 1, ? 6: grant_id id128, 7: ttl_ms 1000-900000}`. Key 6 was a `DebugGrantId`; that kind
+//! (SEAM-02 0x001E `db`) is retired by operator ruling q78 with no Rust type, so key 6 is carried as an untyped
+//! [`Id128`] (non-zero), never minted or interpreted by this crate. It is present exactly
+//! when key 8 is a named `dev.*` operation. Unlike every other nested map here, an unknown key in it is refused, never
+//! ignored: it carries authority, so a new key comes with a new feature bit.
 //!
 //! Choices of this crate the seam text owes a row for:
 //! - Request key 8 `op.method` codes: 1 GET, 2 HEAD, 3 POST, 4 PUT, 5 PATCH, 6 DELETE ([`HttpMethod`]).
@@ -30,7 +38,8 @@ use std::num::NonZeroU64;
 
 use nv_stx_dcbor::DValue;
 use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
-use nv_stx_types::id::{NodeId, OperationId, RequestId};
+use nv_stx_types::id::{DevSessionId, NodeId, OperationId, PrincipalId, RequestId};
+use nv_stx_types::{ArtifactDigest, Id128};
 
 use crate::action_groups::ActionGroup;
 use crate::cbor::{
@@ -49,9 +58,19 @@ const RENEW_REQUEST_LAST: u64 = 5;
 const RENEW_RESPONSE_LAST: u64 = 3;
 /// The `con.delegation.update` request and answer bodies' highest key (nv-stx3's ruling R-C3-5).
 const DELEGATION_LAST: u64 = 2;
+/// The `dev.capabilities.get` answer's highest key.
+const DEV_CAPABILITIES_LAST: u64 = 3;
+/// The `dev.state.snapshot` answer's highest key.
+const DEV_STATE_LAST: u64 = 8;
+/// The most entries in each list of a `dev.capabilities.get` answer.
+pub const MAX_DEV_CAPABILITIES: usize = 64;
 
-/// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 14 `dev`, 15 `trace`.
-pub const UNBUILT_REQUEST_KEYS: [u64; 3] = [13, 14, 15];
+/// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 15 `trace`.
+pub const UNBUILT_REQUEST_KEYS: [u64; 2] = [13, 15];
+/// [`DevBinding`]'s highest key.
+const DEV_BINDING_LAST: u64 = 7;
+/// The named operations that carry a [`DevBinding`] (key 14) start with this.
+pub const DEV_OP_PREFIX: &str = "dev.";
 /// The longest route path, in bytes (key 8).
 pub const MAX_PATH: usize = 2048;
 /// The longest query, in bytes (key 8).
@@ -85,11 +104,19 @@ pub const TRANSFER_OFFER_OP: &str = "con.transfer.offer";
 /// How long the console waits for the card's answer to `con.delegation.update` (`ttl_ms`, key 12).
 pub const DELEGATION_TTL_MS: u64 = 30_000;
 
-/// The fixed action group of a §3.13 console-originated named operation; `None` for any other name.
+/// SEAM-17 §3.18.4 (WP-D1-01 T6c): which debug, trace and fault capabilities this card build has. A read; no grant.
+pub const DEV_CAPABILITIES_GET_OP: &str = "dev.capabilities.get";
+/// SEAM-17 §3.18.4 (WP-D1-01 T6d): a bounded card state snapshot (generations, digests, journal summary). A read; no
+/// grant.
+pub const DEV_STATE_SNAPSHOT_OP: &str = "dev.state.snapshot";
+
+/// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
+/// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
 pub fn console_op_group(name: &str) -> Option<ActionGroup> {
     match name {
         DELEGATION_UPDATE_OP | DESIRED_STATE_PUT_OP => Some(ActionGroup::Observe),
         TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
+        DEV_CAPABILITIES_GET_OP | DEV_STATE_SNAPSHOT_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -303,10 +330,111 @@ pub struct ChannelRequest {
     pub headers: Vec<(RequestHeader, String)>,
     /// Key 12: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`].
     pub ttl_ms: u64,
+    /// Key 14: exactly when `op` is a named `dev.*` operation.
+    pub dev: Option<DevBinding>,
     /// Key 16.
     pub body: BodyDescriptor,
     /// Key 0: strictly ascending, known built keys only; empty = absent.
     pub critical_keys: Vec<u64>,
+}
+
+/// Request key 14 `dev` (SEAM-17 §3.18.4 `DevBinding`; keys by nv-stx3's ruling, 8 November 2026). The card checks it
+/// in §3.12 check 8 (a later slice): `node_id` is the target, `binding_generation` is key 4, the card is in
+/// development mode at `development_epoch`, and the deadline is the earlier of key 12 and `ttl_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBinding {
+    /// Key 1.
+    pub node_id: NodeId,
+    /// Key 2.
+    pub binding_generation: NonZeroU64,
+    /// Key 3.
+    pub principal: PrincipalId,
+    /// Key 4.
+    pub dev_session_id: DevSessionId,
+    /// Key 5.
+    pub development_epoch: NonZeroU64,
+    /// Key 6: required by process-affecting operations only. Untyped: its kind, `DebugGrantId`, is retired (q78).
+    pub grant_id: Option<Id128>,
+    /// Key 7: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`], relative to receipt.
+    pub ttl_ms: u64,
+}
+
+impl DevBinding {
+    fn value(&self) -> DValue {
+        let mut m = vec![
+            (u(1), bytes(self.node_id.as_bytes())),
+            (u(2), u(self.binding_generation.get())),
+            (u(3), bytes(self.principal.as_bytes())),
+            (u(4), bytes(self.dev_session_id.as_bytes())),
+            (u(5), u(self.development_epoch.get())),
+        ];
+        if let Some(g) = &self.grant_id {
+            m.push((u(6), bytes(g.as_bytes())));
+        }
+        m.push((u(7), u(self.ttl_ms)));
+        DValue::Map(m)
+    }
+
+    fn decode(v: &DValue) -> Res<DevBinding> {
+        let e = nested_map(v, "key 14 dev is not a map")?;
+        // nv-stx3's ruling: an unknown key in a DevBinding is refused, never ignored (it carries authority)
+        if e.iter()
+            .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=DEV_BINDING_LAST).contains(n)))
+        {
+            return Err(BodyError::UnknownKey);
+        }
+        const NODE: &str = "key 14.1 node_id is not a 16-byte ID";
+        const PRIN: &str = "key 14.3 principal is not a 16-byte ID";
+        const SESS: &str = "key 14.4 dev_session_id is not a 16-byte ID";
+        const GRANT: &str = "key 14.6 grant_id is not a 16-byte ID";
+        let ttl_ms = uint(
+            need(e, 7, "key 14.7 ttl_ms is missing")?,
+            "key 14.7 is not a uint",
+        )?;
+        if !(MIN_TTL_MS..=MAX_TTL_MS).contains(&ttl_ms) {
+            return Err(BodyError::Rule("key 14.7 ttl_ms is not 1000-900000"));
+        }
+        Ok(DevBinding {
+            node_id: NodeId::from_bytes(id16(need(e, 1, "key 14.1 node_id is missing")?, NODE)?)
+                .map_err(|_| BodyError::Rule(NODE))?,
+            binding_generation: nonzero(
+                need(e, 2, "key 14.2 binding_generation is missing")?,
+                "key 14.2 binding_generation is not a uint >= 1",
+            )?,
+            principal: PrincipalId::from_bytes(id16(
+                need(e, 3, "key 14.3 principal is missing")?,
+                PRIN,
+            )?)
+            .map_err(|_| BodyError::Rule(PRIN))?,
+            dev_session_id: DevSessionId::from_bytes(id16(
+                need(e, 4, "key 14.4 dev_session_id is missing")?,
+                SESS,
+            )?)
+            .map_err(|_| BodyError::Rule(SESS))?,
+            development_epoch: nonzero(
+                need(e, 5, "key 14.5 development_epoch is missing")?,
+                "key 14.5 development_epoch is not a uint >= 1",
+            )?,
+            grant_id: field(e, 6)
+                .map(|g| Id128::from_bytes(id16(g, GRANT)?).map_err(|_| BodyError::Rule(GRANT)))
+                .transpose()?,
+            ttl_ms,
+        })
+    }
+}
+
+/// Key 14 is present exactly when key 8 is a named `dev.*` operation.
+fn check_dev(op: &ChannelOp, dev: Option<&DevBinding>) -> Res<()> {
+    let dev_op = matches!(op, ChannelOp::Named(n) if n.starts_with(DEV_OP_PREFIX));
+    if dev_op != dev.is_some() {
+        return Err(BodyError::Rule(
+            "key 14 dev is present exactly for a named dev.* operation",
+        ));
+    }
+    if dev.is_some_and(|d| !(MIN_TTL_MS..=MAX_TTL_MS).contains(&d.ttl_ms)) {
+        return Err(BodyError::Rule("key 14.7 ttl_ms is not 1000-900000"));
+    }
+    Ok(())
 }
 
 /// The `channel-response` envelope (§3.11.2 keys 1-6).
@@ -734,6 +862,7 @@ impl ChannelRequest {
         }
         check_headers(&self.headers)?;
         check_ttl(self.ttl_ms)?;
+        check_dev(&self.op, self.dev.as_ref())?;
         check_body(&self.body)
     }
 
@@ -764,6 +893,9 @@ impl ChannelRequest {
         if let Some(r) = &self.expected_revision {
             f.push((u(10), DValue::text(r)));
         }
+        if let Some(d) = &self.dev {
+            f.push((u(14), d.value()));
+        }
         encode_body(f, &self.critical_keys, REQUEST_LAST)
     }
 
@@ -777,10 +909,10 @@ impl ChannelRequest {
         let v = decode_value(bytes_in)?;
         let b = body(&v, REQUEST_LAST, "the channel-request is not a map")?;
         check_request_critical(&b.critical)?;
-        // SEAM-23 INV-CON-41: owner ruling RN-1, keys 13 on_behalf_of, 14 dev and 15 trace are refused until built
+        // SEAM-23 INV-CON-41: owner ruling RN-1, keys 13 on_behalf_of and 15 trace are refused until built
         // (fail closed)
         if UNBUILT_REQUEST_KEYS.iter().any(|k| b.get(*k).is_some()) {
-            return Err(BodyError::Rule("keys 13, 14 and 15 are not built"));
+            return Err(BodyError::Rule("keys 13 and 15 are not built"));
         }
         const RID: &str = "key 1 request_id is not a 16-byte ID";
         let request_id =
@@ -828,6 +960,7 @@ impl ChannelRequest {
                 b.need(12, "key 12 ttl_ms is missing")?,
                 "key 12 is not a uint",
             )?,
+            dev: b.get(14).map(DevBinding::decode).transpose()?,
             body: decode_body_descriptor(b.need(16, "key 16 body is missing")?)?,
             critical_keys: b.critical.clone(),
         };
@@ -1264,5 +1397,214 @@ mod tests {
             Some(ActionGroup::Transfer)
         );
         assert_eq!(console_op_group(RENEW_OP), None);
+    }
+}
+
+// ---- dev.capabilities.get (WP-D1-01 T6c)
+
+/// The `dev.capabilities.get` 200 body (nv-stx3's T6c ruling): `{1: [* tstr] ops, 2: [* uint] debug, 3: [* tstr]
+/// faults}`, each strictly ascending (sorted, no repeats) and at most [`MAX_DEV_CAPABILITIES`] long; `ops` are the
+/// `dev.*` operations this card build serves, `debug` its SEAM-17 `DebugCapability` codes, `faults` its named
+/// failpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevCapabilities {
+    /// Key 1: every name starts with `dev.` and is at most [`MAX_OP_NAME`] bytes.
+    pub ops: Vec<String>,
+    /// Key 2.
+    pub debug: Vec<u64>,
+    /// Key 3: 1-[`MAX_OP_NAME`] bytes each.
+    pub faults: Vec<String>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+fn strictly_ascending<T: Ord>(v: &[T]) -> bool {
+    v.windows(2).all(|w| matches!(w, [a, b] if a < b))
+}
+
+impl DevCapabilities {
+    fn check(&self) -> Res<()> {
+        let names_ok = |v: &[String]| {
+            v.len() <= MAX_DEV_CAPABILITIES
+                && strictly_ascending(v)
+                && v.iter().all(|n| !n.is_empty() && n.len() <= MAX_OP_NAME)
+        };
+        if !names_ok(&self.ops) || !self.ops.iter().all(|n| n.starts_with(DEV_OP_PREFIX)) {
+            return Err(BodyError::Rule(
+                "key 1 ops is not a strictly ascending list of dev.* names",
+            ));
+        }
+        if self.debug.len() > MAX_DEV_CAPABILITIES || !strictly_ascending(&self.debug) {
+            return Err(BodyError::Rule(
+                "key 2 debug is not a strictly ascending list of codes",
+            ));
+        }
+        if !names_ok(&self.faults) {
+            return Err(BodyError::Rule(
+                "key 3 faults is not a strictly ascending list of names",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a list that is unordered, repeats, is too long or holds a bad name; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let names =
+            |v: &[String]| DValue::Array(v.iter().map(|n| DValue::Text(n.clone())).collect());
+        encode_body(
+            vec![
+                (u(1), names(&self.ops)),
+                (
+                    u(2),
+                    DValue::Array(self.debug.iter().map(|c| u(*c)).collect()),
+                ),
+                (u(3), names(&self.faults)),
+            ],
+            &self.critical_keys,
+            DEV_CAPABILITIES_LAST,
+        )
+    }
+
+    /// Decode a `dev.capabilities.get` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, a list breaking the encode rules).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevCapabilities, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_CAPABILITIES_LAST,
+            "the capabilities answer is not a map",
+        )?;
+        let names = |k: u64, missing: &'static str, what: &'static str| -> Res<Vec<String>> {
+            array(b.need(k, missing)?, what)?
+                .iter()
+                .map(|n| text(n, what).map(str::to_owned))
+                .collect()
+        };
+        let r = DevCapabilities {
+            ops: names(
+                1,
+                "key 1 ops is missing",
+                "key 1 ops is not an array of text",
+            )?,
+            debug: array(
+                b.need(2, "key 2 debug is missing")?,
+                "key 2 debug is not an array",
+            )?
+            .iter()
+            .map(|c| uint(c, "key 2 debug is not an array of uints"))
+            .collect::<Res<Vec<_>>>()?,
+            faults: names(
+                3,
+                "key 3 faults is missing",
+                "key 3 faults is not an array of text",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.state.snapshot (WP-D1-01 T6d)
+
+/// The `dev.state.snapshot` 200 body (nv-stx3's T6 ruling (5)): `{1: binding_generation, 2: credential_generation,
+/// 3: delegation_revision, 4: key_epoch, 5: mode (the SEAM-19 code, 0-4), 6: development_epoch, 7: journal_high_seq,
+/// ? 8: loaded_core (32-byte SHA-256)}`, all uints as the card reads them at the request; key 8 is absent while the
+/// card does not know its loaded core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevStateSnapshot {
+    /// Key 1.
+    pub binding_generation: NonZeroU64,
+    /// Key 2.
+    pub credential_generation: NonZeroU64,
+    /// Key 3.
+    pub delegation_revision: u64,
+    /// Key 4.
+    pub key_epoch: u64,
+    /// Key 5.
+    pub mode: crate::hello::ModeCode,
+    /// Key 6.
+    pub development_epoch: NonZeroU64,
+    /// Key 7.
+    pub journal_high_seq: u64,
+    /// Key 8.
+    pub loaded_core: Option<ArtifactDigest>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevStateSnapshot {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        let mut m = vec![
+            (u(1), u(self.binding_generation.get())),
+            (u(2), u(self.credential_generation.get())),
+            (u(3), u(self.delegation_revision)),
+            (u(4), u(self.key_epoch)),
+            (u(5), u(self.mode.code())),
+            (u(6), u(self.development_epoch.get())),
+            (u(7), u(self.journal_high_seq)),
+        ];
+        if let Some(d) = &self.loaded_core {
+            m.push((u(8), bytes(d.as_bytes())));
+        }
+        encode_body(m, &self.critical_keys, DEV_STATE_LAST)
+    }
+
+    /// Decode a `dev.state.snapshot` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a generation or epoch of 0, a mode outside 0-4, a
+    /// digest that is not 32 bytes).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevStateSnapshot, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_STATE_LAST, "the state snapshot is not a map")?;
+        Ok(DevStateSnapshot {
+            binding_generation: nonzero(
+                b.need(1, "key 1 binding_generation is missing")?,
+                "key 1 binding_generation is not a uint >= 1",
+            )?,
+            credential_generation: nonzero(
+                b.need(2, "key 2 credential_generation is missing")?,
+                "key 2 credential_generation is not a uint >= 1",
+            )?,
+            delegation_revision: uint(
+                b.need(3, "key 3 delegation_revision is missing")?,
+                "key 3 delegation_revision is not a uint",
+            )?,
+            key_epoch: uint(
+                b.need(4, "key 4 key_epoch is missing")?,
+                "key 4 key_epoch is not a uint",
+            )?,
+            mode: crate::hello::ModeCode::from_code(uint(
+                b.need(5, "key 5 mode is missing")?,
+                "key 5 mode is not a uint",
+            )?)
+            .ok_or(BodyError::Rule("key 5 mode is not 0-4"))?,
+            development_epoch: nonzero(
+                b.need(6, "key 6 development_epoch is missing")?,
+                "key 6 development_epoch is not a uint >= 1",
+            )?,
+            journal_high_seq: uint(
+                b.need(7, "key 7 journal_high_seq is missing")?,
+                "key 7 journal_high_seq is not a uint",
+            )?,
+            loaded_core: b
+                .get(8)
+                .map(|d| {
+                    fixed::<32>(d, "key 8 loaded_core is not a 32-byte digest").map(ArtifactDigest)
+                })
+                .transpose()?,
+            critical_keys: b.critical.clone(),
+        })
     }
 }
