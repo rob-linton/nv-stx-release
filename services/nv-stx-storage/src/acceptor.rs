@@ -323,7 +323,7 @@ impl OwnAdmission {
 impl OwnAdmission {
     /// A probe over a unit test's decision and signers, with no feed (the feed's paths are tested on
     /// [`own_admission::admitted_at`] directly).
-    pub(crate) fn for_test(
+    pub(crate) fn unit_probe(
         admission_result: Vec<u8>,
         signers: AdmissionSigners,
         presented_spki_sha256: [u8; 32],

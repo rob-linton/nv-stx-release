@@ -1765,8 +1765,8 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     assert_eq!(n.published, 1);
 }
 
-// SEAM-13 INV-ID-09/10/56: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the
-// answer a recovery view's `admission` takes. Each DENY is paired with an ALLOW on the same decision.
+// SEAM-13 INV-ID-09: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the answer
+// a recovery view's `admission` takes (INV-ID-10 feed, INV-ID-56 no feed). Each DENY is paired with an ALLOW.
 
 const OWN_TD: &str = "dev-bed";
 const OWN_CLUSTER: [u8; 16] = [0xC1; 16];
@@ -1890,7 +1890,7 @@ fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
         Revocation::NotConfigured,
     );
     assert_eq!(pure, Ok(local().admission));
-    let probe = OwnAdmission::for_test(bytes, s.signers.clone(), OWN_SPKI, 2);
+    let probe = OwnAdmission::unit_probe(bytes, s.signers.clone(), OWN_SPKI, 2);
     let a = probe.admitted_now();
     assert_eq!(a, Some(local().admission));
     assert_eq!(mint_under(a), Ok(()));
@@ -1917,7 +1917,7 @@ fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
         Ok(local().admission)
     );
     // a decision already past its not_after on the bed clock, through the wrapper the replay calls
-    let past = OwnAdmission::for_test(
+    let past = OwnAdmission::unit_probe(
         own_decision(&s, now - 2 * HOUR_MS, now - 1_000),
         s.signers.clone(),
         OWN_SPKI,
