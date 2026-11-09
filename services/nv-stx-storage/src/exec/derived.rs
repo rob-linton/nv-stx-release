@@ -4,11 +4,14 @@
 //! An `object.committed` job whose provider answered one inline output publishes it here, as a new object in the source
 //! object's bucket under `.nvstx-derived/`, through the ordinary SEAM-05 publication: the same final gates as a PUT. A
 //! derived write skips nv-stx-lb, so storage holds the gates itself (XO ruling, 9 November 2026):
-//! - **Authority.** The job's authority is the bed-config grant alone ([`OutputGrant`], `[dev_gate] outputs`): absent,
-//!   or naming another tenant, namespace or bucket, refuses with `EXT_CAPABILITY_DENIED` and the job dead-letters,
-//!   never `Done`. The grant is checked before any work and again on the locked job row inside every publication attempt
-//!   ([`StorageJob`]), so a grant removed mid-job refuses (the revocation point; SEAM-14, nv-stx7). Product builds hold
-//!   no grant until the DestinationGrant record (WP-D2-05 task 2): no derived output outside the bed yet.
+//! - **Authority (WP-D2-05 slice D).** The job's authority is the DestinationGrant `0x44` record (SEAM-14 §3.16) that
+//!   `[dev_gate] output_grant` names (a pointer only; the product's pointer is the PluginBinding's, not built yet). No
+//!   grant named refuses before any work. Otherwise every publication attempt reads the grant row with
+//!   `get_for_update` in its own transaction, under the output's namespace scope, beside the locked job row, and
+//!   [`StorageJob`] admits it only if it exists and `covers` the output's bucket and release now: absent (or another
+//!   tenant's, which the scoped read conceals), revoked, expired, another bucket or release, or no
+//!   `nvstx:derived.create` refuses with `EXT_CAPABILITY_DENIED` and the job dead-letters, never `Done`. A revoke
+//!   committed before the read refuses; one racing it conflicts (the revocation point; SEAM-14, nv-stx7).
 //! - **Context.** `kernel::authority::mint_job_context`: the source event's tenant, namespace and epoch only, this
 //!   publication's fresh namespace and bucket read, the extension job's own principal ([`job_principal`]), a fresh
 //!   deadline. A moved epoch mints nothing.
@@ -22,7 +25,7 @@
 //! - **Bounds.** Slice 1 publishes inline only: an output above the engine's inline bound (B4, 128 KiB by default) is
 //!   refused `ERR_UNSUPPORTED`, so no record is written and a failed publication leaves nothing to reclaim.
 
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, ext};
@@ -34,17 +37,19 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::JobKey;
+use nv_stx_metadata::authority::{DestinationGrantKey, JobKey};
+use nv_stx_metadata::records::destination_grant::DestinationGrant;
 use nv_stx_metadata::records::job::Job;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::publication::{
-    JobRowRefusal, PublishJob, PublishRequest, admit_job_row,
+    GrantRefusal, JobRowRefusal, PublishJob, PublishRequest, admit_grant_row, admit_job_row,
 };
 use nv_stx_types::DomainError;
 use nv_stx_types::context::{RequestContext, StorageFormatVersion};
 use nv_stx_types::id::{
-    AuditEventKind, BucketId, CommitKind, InternalGenerationId, InternalGenerationKind, JobId,
-    ManifestKind, OutboxEventKind, PrincipalId, RequestKind, StagingLeaseKind,
+    AuditEventKind, BucketId, CommitKind, DestinationGrantId, InternalGenerationId,
+    InternalGenerationKind, JobId, ManifestKind, OutboxEventKind, PrincipalId, RequestKind,
+    StagingLeaseKind,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::NamespaceProfileRef;
@@ -63,35 +68,6 @@ use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 
 /// How long one derived publication may take, from its fresh read to its commit.
 const PUBLISH_DEADLINE: Duration = Duration::from_secs(10);
-
-/// `[dev_gate] outputs`: the one bucket the development extension may publish derived output into (opaque IDs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OutputGrant {
-    pub(crate) tenant: [u8; 16],
-    pub(crate) namespace: [u8; 16],
-    pub(crate) bucket: [u8; 16],
-}
-
-impl OutputGrant {
-    /// Whether the grant covers an output into `bucket` of `scope`.
-    pub(crate) fn covers(&self, scope: &NamespaceScope, bucket: BucketId) -> bool {
-        self.tenant == *scope.tenant.as_bytes()
-            && self.namespace == *scope.namespace.as_bytes()
-            && self.bucket == *bucket.as_bytes()
-    }
-}
-
-/// The grant as the sink reads it: `None` grants nothing. Shared so that a removal is seen by the next attempt.
-pub(crate) type SharedGrant = Arc<RwLock<Option<OutputGrant>>>;
-
-/// Whether `grant` covers an output into `bucket` of `scope`; an unreadable grant covers nothing.
-fn granted(grant: &SharedGrant, scope: &NamespaceScope, bucket: BucketId) -> bool {
-    grant
-        .read()
-        .ok()
-        .and_then(|g| *g)
-        .is_some_and(|g| g.covers(scope, bucket))
-}
 
 /// The extension a derived output comes from, as its job principal is keyed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,18 +104,23 @@ enum JobSeen {
     Fenced,
     /// The job already recorded this generation as its output: nothing is published again.
     Published([u8; 16]),
-    /// The grant no longer covers the output.
-    Denied,
+    /// The destination grant does not cover the output (absent, revoked, expired, another bucket or release).
+    Denied(GrantRefusal),
 }
 
-/// The publication's job check (SEAM-05 `PublishJob`): run on the locked job row in every attempt.
+/// The publication's job check (SEAM-05 `PublishJob`): run on the locked job row and the locked DestinationGrant row in
+/// every attempt.
 #[derive(Debug)]
 pub(crate) struct StorageJob {
     job: JobId,
     fence: u64,
-    scope: NamespaceScope,
     bucket: BucketId,
-    grant: SharedGrant,
+    /// The DestinationGrant `0x44` row that authorises the output (`[dev_gate] output_grant`).
+    grant: DestinationGrantId,
+    /// The release the output comes from, which the grant must name.
+    release_digest: [u8; 32],
+    /// The grant check's clock, Unix ms (the grant writer's own clock: the bed's).
+    now_ms: fn() -> u64,
     seen: Mutex<Option<JobSeen>>,
 }
 
@@ -147,16 +128,18 @@ impl StorageJob {
     fn new(
         job: JobId,
         fence: u64,
-        scope: NamespaceScope,
         bucket: BucketId,
-        grant: SharedGrant,
+        grant: DestinationGrantId,
+        release_digest: [u8; 32],
+        now_ms: fn() -> u64,
     ) -> Self {
         Self {
             job,
             fence,
-            scope,
             bucket,
             grant,
+            release_digest,
+            now_ms,
             seen: Mutex::new(None),
         }
     }
@@ -165,7 +148,7 @@ impl StorageJob {
         if let Ok(mut s) = self.seen.lock() {
             *s = Some(why);
         }
-        let code = if why == JobSeen::Denied {
+        let code = if matches!(why, JobSeen::Denied(_)) {
             ext::EXT_CAPABILITY_DENIED
         } else {
             err::ERR_INTERNAL
@@ -183,9 +166,14 @@ impl PublishJob for StorageJob {
         JobKey { job: self.job }
     }
 
+    fn grant(&self) -> DestinationGrantKey {
+        DestinationGrantKey { grant: self.grant }
+    }
+
     fn admit(
         &self,
         row: Option<&Job>,
+        grant: Option<&DestinationGrant>,
         generation: InternalGenerationId,
     ) -> Result<Job, NvStxError> {
         // SEAM-16 INV-EXT-33: only the lease this publication runs under publishes, and a job that recorded its output
@@ -196,9 +184,14 @@ impl PublishJob for StorageJob {
                 JobRowRefusal::Published(g) => JobSeen::Published(g),
             })
         })?;
-        // the revocation point: the grant is read again in every attempt
-        if !granted(&self.grant, &self.scope, self.bucket) {
-            return Err(self.refuse(JobSeen::Denied));
+        // SEAM-14 INV-AUZ-36: the revocation point. The grant row this attempt read locked, under the output's own
+        // namespace scope, must cover the output now (object-io's shared rule over `DestinationGrant::covers`)
+        if let Err(r) = admit_grant_row(grant, self.bucket, &self.release_digest, (self.now_ms)()) {
+            tracing::warn!(
+                reason = ?r,
+                "exec: a derived output is refused: its destination grant does not cover it (EXT_CAPABILITY_DENIED)"
+            );
+            return Err(self.refuse(JobSeen::Denied(r)));
         }
         Ok(next)
     }
@@ -220,7 +213,11 @@ pub(crate) struct DerivedSink {
     pub(crate) sealer: Arc<AuditSealer>,
     pub(crate) index: Option<Arc<IndexFeed>>,
     pub(crate) reclaim: Arc<Reclaimer>,
-    pub(crate) grant: SharedGrant,
+    /// `[dev_gate] output_grant`: the DestinationGrant every output is published under (`None`: every output is
+    /// refused). A pointer only: the authority is the record, read in each publication attempt.
+    pub(crate) grant: Option<DestinationGrantId>,
+    /// The grant check's clock, Unix ms.
+    pub(crate) now_ms: fn() -> u64,
     pub(crate) ext: ExtensionRef,
     /// S6.22 slice A: the bench gate whose option (A) flag says commit times come from PD's TSO (read at each publish,
     /// as a PUT's; `None`: never configured, the commit clock's wall time).
@@ -249,24 +246,23 @@ pub(super) fn ordered_commit_time<E>(ts: Result<Option<u64>, E>) -> Result<i64, 
     }
 }
 
-/// The checks a derived output passes before any read or write: the grant, the bounds the provider side checked,
-/// and slice 1's inline bound.
+/// The checks a derived output passes before any read or write: a grant is named (its record is checked in the
+/// publication's own transaction, [`StorageJob`]), the bounds the provider side checked, and slice 1's inline bound.
 fn precheck(
-    grant: &SharedGrant,
+    grant: Option<DestinationGrantId>,
     limits: &EngineLimits,
-    scope: &NamespaceScope,
     p: &DerivedOutputProposal,
-) -> Result<(), PublishFailure> {
-    if !granted(grant, scope, p.bucket) {
+) -> Result<DestinationGrantId, PublishFailure> {
+    let Some(grant) = grant else {
         return Err(refused(ext::EXT_CAPABILITY_DENIED));
-    }
+    };
     if p.output.check(&p.source_key).is_err() {
         return Err(refused(ext::EXT_PROVIDER_UNAVAILABLE));
     }
     if u64::try_from(p.output.body.len()).map_or(true, |n| n > limits.inline_max) {
         return Err(refused(err::ERR_UNSUPPORTED));
     }
-    Ok(())
+    Ok(grant)
 }
 
 /// The job context's fresh read, as the kernel takes it.
@@ -343,7 +339,7 @@ fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>,
     match seen {
         Some(JobSeen::Fenced) => Err(PublishFailure::Fenced),
         Some(JobSeen::Published(g)) => Ok(Some(g)),
-        Some(JobSeen::Denied) => Err(refused(ext::EXT_CAPABILITY_DENIED)),
+        Some(JobSeen::Denied(_)) => Err(refused(ext::EXT_CAPABILITY_DENIED)),
         None => {
             let code = e.code();
             // an undecided or retryable outcome is retried: the job row carries the output if the commit happened
@@ -365,7 +361,7 @@ impl DerivedSink {
         p: &DerivedOutputProposal,
     ) -> Result<PublishedVersion, PublishFailure> {
         let scope = *source.scope();
-        precheck(&self.grant, &self.limits, &scope, p)?;
+        let grant = precheck(self.grant, &self.limits, p)?;
         let facts = self
             .reads
             .job_facts(&scope, p.bucket)
@@ -433,7 +429,14 @@ impl DerivedSink {
         };
         let verdict = ready.kernel_verdict(commit_id);
         let job_id = JobId::from_bytes(p.job.job).map_err(|_| refused(err::ERR_INTERNAL))?;
-        let job = StorageJob::new(job_id, p.job.fence, scope, p.bucket, self.grant.clone());
+        let job = StorageJob::new(
+            job_id,
+            p.job.fence,
+            p.bucket,
+            grant,
+            self.ext.release_digest,
+            self.now_ms,
+        );
         let ids4 = (
             ids::mint::<Storage, AuditEventKind>(&mut entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut entropy),

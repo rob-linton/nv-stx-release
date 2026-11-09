@@ -116,26 +116,16 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
-    /// (WP-D2-05 slice 1) The one bucket the extension may publish derived output into ([`OutputsValues`]). Absent:
-    /// every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
+    /// (WP-D2-05 slice D) The DestinationGrant `0x44` the extension's derived outputs are published under: its ID, 32
+    /// lower-case hex digits. A pointer only, never authority: the grant record is read and checked in each
+    /// publication. Absent: every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
     #[serde(default)]
-    outputs: Option<OutputsValues>,
+    output_grant: Option<String>,
 }
 
-/// `[dev_gate.outputs]`: the bed's interim derived-output grant (the XO's ruling, 9 November 2026), until the
-/// DestinationGrant record (WP-D2-05 task 2). Opaque IDs, 32 lower-case hex digits each.
+/// The key path of the derived-output grant's ID.
 #[cfg(feature = "dev-gate")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OutputsValues {
-    tenant: String,
-    namespace: String,
-    bucket: String,
-}
-
-/// The key path of the derived-output grant.
-#[cfg(feature = "dev-gate")]
-pub(crate) const OUTPUTS_KEY: &str = "dev_gate.outputs";
+pub(crate) const OUTPUT_GRANT_KEY: &str = "dev_gate.output_grant";
 
 /// A 16-byte opaque ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
 #[cfg(feature = "dev-gate")]
@@ -151,25 +141,23 @@ fn id16(hex: &str) -> Option<[u8; 16]> {
     (out != [0u8; 16]).then_some(out)
 }
 
-/// The validated `[dev_gate.outputs]` grant.
+/// The validated `[dev_gate] output_grant`.
 #[cfg(feature = "dev-gate")]
-fn outputs(
+fn output_grant(
     v: Option<&DevGateValues>,
-) -> Result<Option<crate::exec::derived::OutputGrant>, StorageConfigError> {
-    let Some(o) = v.and_then(|v| v.outputs.as_ref()) else {
+) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
+    let Some(hex) = v.and_then(|v| v.output_grant.as_deref()) else {
         return Ok(None);
     };
-    let rule = "tenant, namespace and bucket must each be 32 lower-case hex digits, not all zero";
-    match (id16(&o.tenant), id16(&o.namespace), id16(&o.bucket)) {
-        (Some(tenant), Some(namespace), Some(bucket)) => {
-            Ok(Some(crate::exec::derived::OutputGrant {
-                tenant,
-                namespace,
-                bucket,
-            }))
-        }
-        _ => Err(field(OUTPUTS_KEY, rule)),
-    }
+    id16(hex)
+        .and_then(|b| nv_stx_types::id::DestinationGrantId::from_bytes(b).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            field(
+                OUTPUT_GRANT_KEY,
+                "must be a DestinationGrant ID: 32 lower-case hex digits, not all zero",
+            )
+        })
 }
 
 /// The key path of the development gate's table.
@@ -526,9 +514,10 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
-    /// (WP-D2-05 slice 1) The derived-output grant ([`OUTPUTS_KEY`]); `None` grants nothing.
+    /// (WP-D2-05 slice D) The DestinationGrant derived outputs are published under ([`OUTPUT_GRANT_KEY`]); `None`
+    /// names none and every output is refused.
     #[cfg(feature = "dev-gate")]
-    pub(crate) dev_gate_outputs: Option<crate::exec::derived::OutputGrant>,
+    pub(crate) dev_gate_output_grant: Option<nv_stx_types::id::DestinationGrantId>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -917,7 +906,7 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
         #[cfg(feature = "dev-gate")]
-        dev_gate_outputs: outputs(v.dev_gate.as_ref())?,
+        dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
         generation: eff.generation,
     })
 }

@@ -2364,9 +2364,13 @@ impl PublishJob for ScriptJob {
     fn key(&self) -> nv_stx_metadata::authority::JobKey {
         job_key()
     }
+    fn grant(&self) -> DestinationGrantKey {
+        grant_key()
+    }
     fn admit(
         &self,
         row: Option<&nv_stx_metadata::records::job::Job>,
+        _grant: Option<&DestinationGrant>,
         generation: InternalGenerationId,
     ) -> Result<nv_stx_metadata::records::job::Job, NvStxError> {
         let mut n = self.runs.lock().unwrap();
@@ -2476,9 +2480,13 @@ impl PublishJob for RuleJob {
     fn key(&self) -> nv_stx_metadata::authority::JobKey {
         job_key()
     }
+    fn grant(&self) -> DestinationGrantKey {
+        grant_key()
+    }
     fn admit(
         &self,
         row: Option<&nv_stx_metadata::records::job::Job>,
+        _grant: Option<&DestinationGrant>,
         generation: InternalGenerationId,
     ) -> Result<nv_stx_metadata::records::job::Job, NvStxError> {
         admit_job_row(row, self.fence, generation).map_err(|r| {
@@ -2620,4 +2628,281 @@ fn deny_a_kernel_verdict_and_a_job_only_come_together() {
     assert!(!crate::pipeline::committed_event::Committed::is_derived(
         &events[0]
     ));
+}
+
+// ---------------------------------------------------------------- WP-D2-05 slice D: the destination grant
+
+use nv_stx_metadata::authority::{DestinationGrantKey, NamespaceKey};
+use nv_stx_metadata::records::destination_grant::{
+    ACTION_DERIVED_CREATE, DestinationGrant, GrantDenied, GrantState,
+};
+
+const GRANT: [u8; 16] = [0xD8; 16];
+const RELEASE: [u8; 32] = [0xD1; 32];
+/// The grant check's clock in these tests: after the grant's creation (1 000 ms).
+const NOW_MS: u64 = 5_000;
+
+fn grant_key() -> DestinationGrantKey {
+    DestinationGrantKey {
+        grant: nv_stx_types::id::DestinationGrantId::from_bytes(GRANT).unwrap(),
+    }
+}
+
+/// An active grant for the cases' bucket (`[3; 16]`) and [`RELEASE`], naming `nvstx:derived.create`.
+fn active_grant() -> DestinationGrant {
+    DestinationGrant {
+        grant_id: GRANT.to_vec(),
+        bucket: vec![3; 16],
+        release_digest: RELEASE.to_vec(),
+        binding_id: Vec::new(),
+        binding_generation: 0,
+        actions: vec![ACTION_DERIVED_CREATE.into()],
+        granted_by: vec![0x08; 16],
+        created_ms: 1_000,
+        expires_at_ms: 0,
+        generation: 1,
+        state: u32::from(GrantState::Active.code()),
+        revoked_ms: 0,
+    }
+}
+
+/// The grant as the revoke writes it: state `Revoked`, `revoked_ms` set, generation + 1.
+fn revoked_grant() -> DestinationGrant {
+    let mut g = active_grant();
+    g.state = u32::from(GrantState::Revoked.code());
+    g.revoked_ms = 2_000;
+    g.generation = 2;
+    g
+}
+
+fn grant_body(g: &DestinationGrant) -> Vec<u8> {
+    let mut body = Vec::new();
+    g.encode_body(&mut body).unwrap();
+    body
+}
+
+/// Stores `g` under the namespace `ns` at revision `rev`, as CP-019's grant writer would.
+fn seed_grant_in(md: &Mem, ns: &NamespaceScope, g: &DestinationGrant, rev: u64) {
+    let key = grant_key().encode_in(ns).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (grant_body(g), rev));
+}
+
+fn seed_grant(md: &Mem, ctx: &RequestContext, g: &DestinationGrant) {
+    seed_grant_in(md, ctx.scope(), g, 1);
+}
+
+/// The storage kernel's job check in full, from object-io's two shared rules: the job row's fence and replay rule
+/// ([`admit_job_row`]) and the grant row's cover rule ([`admit_grant_row`]) for the cases' bucket and [`RELEASE`] at
+/// [`NOW_MS`], recording each run and the grant refusal.
+#[derive(Debug, Default)]
+struct GrantJob {
+    runs: Mutex<usize>,
+    refused: Mutex<Option<GrantRefusal>>,
+}
+
+impl PublishJob for GrantJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        job_key()
+    }
+    fn grant(&self) -> DestinationGrantKey {
+        grant_key()
+    }
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&DestinationGrant>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError> {
+        *self.runs.lock().unwrap() += 1;
+        let next = admit_job_row(row, 3, generation).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        admit_grant_row(
+            grant,
+            BucketId::from_bytes([3; 16]).unwrap(),
+            &RELEASE,
+            NOW_MS,
+        )
+        .map_err(|r| {
+            *self.refused.lock().unwrap() = Some(r);
+            refuse(nv_stx_errors::ext::EXT_CAPABILITY_DENIED)
+        })?;
+        Ok(next)
+    }
+}
+
+/// A grant DENY case: its name, the grant row and the namespace it is stored under (`None`: no row), and the refusal.
+type GrantCase = (
+    &'static str,
+    Option<(NamespaceScope, DestinationGrant)>,
+    GrantRefusal,
+);
+
+/// One derived publication of a fresh output under a [`GrantJob`].
+fn publish_granted(
+    md: &Mem,
+    ctx: &RequestContext,
+    job: &GrantJob,
+) -> Result<PublishOutcome, NvStxError> {
+    let c = derived_if_absent(0x11, 0x61);
+    let mut req = c.req(ctx);
+    req.job = Some(job);
+    block_on(publish_paced(md, &req, &TestPacer::new()))
+}
+
+/// No marker, no `object.committed` event and the job row as seeded: the output was never published.
+fn nothing_published(md: &Mem, ctx: &RequestContext) -> bool {
+    let (_, _, markers, _) = counts(md);
+    markers == 0 && committed_payloads(md, ctx).is_empty() && read_job(md, ctx) == job_row()
+}
+
+/// WP-D2-05 slice D (SEAM-14 §3.16, INV-AUZ-36), the grant read in the publication's own transaction. ALLOW: an active
+/// grant for the output's bucket and release publishes it and records its generation on the job. DENY, each with
+/// `EXT_CAPABILITY_DENIED` and nothing published: a revoked grant, an expired one, one for another bucket, one for
+/// another release, no grant row, and another tenant's grant at the same grant ID (the namespace-scoped read conceals
+/// it: absent). (A row without `nvstx:derived.create` cannot be stored: the body codec refuses it; storage's unit tests
+/// deny it on the check.)
+#[test]
+fn allow_a_granted_output_and_deny_every_grant_that_does_not_cover_it() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    seed_grant(&md, &ctx, &active_grant());
+    let job = GrantJob::default();
+    assert_eq!(publish_granted(&md, &ctx, &job).unwrap().version_seq, 1);
+    assert_eq!(*job.refused.lock().unwrap(), None);
+    assert_eq!(
+        read_job(&md, &ctx).output_generation,
+        derived_if_absent(0x11, 0x61)
+            .put
+            .generation
+            .as_bytes()
+            .to_vec()
+    );
+
+    let mut expired = active_grant();
+    expired.expires_at_ms = NOW_MS;
+    let mut other_bucket = active_grant();
+    other_bucket.bucket = vec![4; 16];
+    let mut other_release = active_grant();
+    other_release.release_digest = vec![0xD2; 32];
+    let other_tenant = NamespaceScope {
+        tenant: TenantId::from_bytes([9; 16]).unwrap(),
+        namespace: ctx.scope().namespace,
+    };
+    let cases: Vec<GrantCase> = vec![
+        (
+            "revoked",
+            Some((*ctx.scope(), revoked_grant())),
+            GrantRefusal::Denied(GrantDenied::Revoked),
+        ),
+        (
+            "expired",
+            Some((*ctx.scope(), expired)),
+            GrantRefusal::Denied(GrantDenied::Expired),
+        ),
+        (
+            "other bucket",
+            Some((*ctx.scope(), other_bucket)),
+            GrantRefusal::Denied(GrantDenied::OtherBucket),
+        ),
+        (
+            "other release",
+            Some((*ctx.scope(), other_release)),
+            GrantRefusal::Denied(GrantDenied::OtherRelease),
+        ),
+        ("absent", None, GrantRefusal::Absent),
+        (
+            "another tenant's grant",
+            Some((other_tenant, active_grant())),
+            GrantRefusal::Absent,
+        ),
+    ];
+    for (what, grant, why) in cases {
+        let md = Mem::default();
+        seed_job(&md, &ctx);
+        if let Some((ns, g)) = &grant {
+            seed_grant_in(&md, ns, g, 1);
+        }
+        let job = GrantJob::default();
+        let e = publish_granted(&md, &ctx, &job).unwrap_err();
+        assert_eq!(
+            e.code(),
+            nv_stx_errors::ext::EXT_CAPABILITY_DENIED,
+            "{what}"
+        );
+        assert_eq!(*job.refused.lock().unwrap(), Some(why), "{what}");
+        assert_eq!(counts(&md).1, 0, "{what}: no commit");
+        assert!(nothing_published(&md, &ctx), "{what}");
+    }
+}
+
+/// RACE (the XO's slice-D test): the grant is revoked between the attempt's start and its publish. The first attempt
+/// reads the grant active and is admitted; the revoke commits before that attempt commits, and TiKV's lock on the
+/// grant row (`get_for_update`) makes the attempt conflict (the double scripts the conflict and applies the revoke at
+/// that commit). The retry reads the grant again, in its own transaction, sees it revoked and refuses: nothing is
+/// published and the job row is as it was. A grant read once, before the transaction, would publish here.
+#[test]
+fn race_a_revoke_committed_during_the_attempt_refuses_the_retry_and_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    seed_grant(&md, &ctx, &active_grant());
+    let key = grant_key().encode(&scope(&ctx)).unwrap();
+    let revoked = grant_body(&revoked_grant());
+    {
+        let mut s = md.0.lock().unwrap();
+        s.conflict_on.insert(1);
+        s.before_commit = Some(Box::new(move |n, rows| {
+            if n == 1 {
+                rows.insert(key.clone(), (revoked.clone(), 2));
+            }
+        }));
+    }
+    let job = GrantJob::default();
+    let e = publish_granted(&md, &ctx, &job).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
+    assert_eq!(
+        *job.runs.lock().unwrap(),
+        2,
+        "the grant is read again in the retry"
+    );
+    assert_eq!(
+        *job.refused.lock().unwrap(),
+        Some(GrantRefusal::Denied(GrantDenied::Revoked))
+    );
+    assert_eq!(counts(&md).1, 1, "only the conflicted commit");
+    assert!(nothing_published(&md, &ctx));
+}
+
+/// RACE, the other order: the revoke's transaction holds the grant row locked while the publication runs. Every
+/// attempt's locking read of the grant conflicts (a plain read would pass it and publish), so the publication ends
+/// `IO_PUBLISH_CONFLICT` with nothing admitted or published; once the revoke commits, the redelivered publication reads
+/// the grant revoked and refuses with `EXT_CAPABILITY_DENIED`.
+#[test]
+fn race_a_revoke_holding_the_grant_row_conflicts_the_publication_and_then_refuses_it() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    seed_grant(&md, &ctx, &active_grant());
+    let key = grant_key().encode(&scope(&ctx)).unwrap();
+    md.0.lock().unwrap().held.insert(key.clone());
+    let job = GrantJob::default();
+    let e = publish_granted(&md, &ctx, &job).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    assert_eq!(*job.runs.lock().unwrap(), 0, "never admitted");
+    assert_eq!(counts(&md).1, 0, "no commit");
+    assert!(nothing_published(&md, &ctx));
+    // the revoke commits and releases the row
+    {
+        let mut s = md.0.lock().unwrap();
+        s.held.remove(&key);
+        s.rows.insert(key, (grant_body(&revoked_grant()), 2));
+    }
+    let job = GrantJob::default();
+    let e = publish_granted(&md, &ctx, &job).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_CAPABILITY_DENIED);
+    assert_eq!(
+        *job.refused.lock().unwrap(),
+        Some(GrantRefusal::Denied(GrantDenied::Revoked))
+    );
+    assert!(nothing_published(&md, &ctx));
 }

@@ -156,16 +156,53 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
     /// The job's row key.
     fn key(&self) -> nv_stx_metadata::authority::JobKey;
 
-    /// Admits this attempt for the job row as the attempt read it (locked; `None` when absent) and returns the row to
-    /// write in its place: the caller's fence and grant checks, and the output `generation` recorded on the job.
+    /// (WP-D2-05 slice D; SEAM-14 §3.16) The DestinationGrant `0x44` row that authorises this output. Every attempt
+    /// reads it with `get_for_update` under the publication's namespace scope, after the job row, so a revoke committed
+    /// before the read is seen and one racing it conflicts: a revoked grant never publishes.
+    fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey;
+
+    /// Admits this attempt for the job row and the grant row as the attempt read them (both locked; `None` when absent)
+    /// and returns the job row to write in its place: the caller's fence and grant checks, and the output `generation`
+    /// recorded on the job.
     ///
     /// # Errors
     /// The refusal; nothing is written and the publication ends with it (never `MD_CONFLICT`).
     fn admit(
         &self,
         row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
         generation: InternalGenerationId,
     ) -> Result<nv_stx_metadata::records::job::Job, NvStxError>;
+}
+
+/// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantRefusal {
+    /// No grant row under the output's namespace scope: never created, or another tenant's or namespace's (the scoped
+    /// read conceals it, SEAM-03 INV-MD-02).
+    Absent,
+    /// The grant row does not cover the output ([`DestinationGrant::covers`]).
+    ///
+    /// [`DestinationGrant::covers`]: nv_stx_metadata::records::destination_grant::DestinationGrant::covers
+    Denied(nv_stx_metadata::records::destination_grant::GrantDenied),
+}
+
+/// (WP-D2-05 slice D; SEAM-14 §3.16, INV-AUZ-36) The grant rule of a derived publication, for a [`PublishJob::admit`]:
+/// the grant row this attempt read (locked) must exist and cover an output of `release_digest` into `bucket` at
+/// `now_ms`. Fail closed: absent, revoked, expired, another bucket or release, or no `nvstx:derived.create`.
+///
+/// # Errors
+/// The refusal; the caller refuses the attempt with `EXT_CAPABILITY_DENIED`.
+pub fn admit_grant_row(
+    grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+    bucket: nv_stx_types::id::BucketId,
+    release_digest: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), GrantRefusal> {
+    let grant = grant.ok_or(GrantRefusal::Absent)?;
+    grant
+        .covers(bucket.as_bytes(), release_digest, now_ms)
+        .map_err(GrantRefusal::Denied)
 }
 
 /// (WP-D2-05 slice 1) Why [`admit_job_row`] refused an attempt.
@@ -1304,6 +1341,11 @@ async fn attempt<T: GuardedTxn + Send>(
     if let Some(k) = &job_key {
         ahead.push(k);
     }
+    // WP-D2-05 slice D (SEAM-14 §3.16): and so does the grant row that authorises its output
+    let grant_key = req.job.map(|j| j.grant());
+    if let Some(k) = &grant_key {
+        ahead.push(k);
+    }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
@@ -1351,12 +1393,22 @@ async fn attempt<T: GuardedTxn + Send>(
     bucket_accepts_writes(bucket.as_ref())?;
     // WP-D2-05 slice 1 (SEAM-16 §3.18.2, INV-EXT-33): the job fence (and the caller's grant) is checked on the locked
     // job row inside this transaction, before the first write, and the row commits with the version or not at all
-    if let (Some(job), Some(k)) = (req.job, &job_key) {
+    if let (Some(job), Some(k), Some(g)) = (req.job, &job_key, &grant_key) {
         let row = txn
             .get_for_update::<nv_stx_metadata::records::job::Job>(k)
             .await?;
+        // SEAM-14 INV-AUZ-36: the destination grant row is read locked in this attempt, under the output's own namespace
+        // scope, and checked with the job row before the first write: a revoke committed before this read refuses, one
+        // racing it conflicts, so a revoked grant never publishes (WP-D2-05 slice D, §3.16)
+        let grant = txn
+            .get_for_update::<nv_stx_metadata::records::destination_grant::DestinationGrant>(g)
+            .await?;
         let next = job
-            .admit(row.as_ref().map(|r| &r.record), req.put.generation)
+            .admit(
+                row.as_ref().map(|r| &r.record),
+                grant.as_ref().map(|r| &r.record),
+                req.put.generation,
+            )
             .map_err(gate_refused)?;
         txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
     }

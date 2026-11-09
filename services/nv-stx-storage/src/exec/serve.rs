@@ -581,17 +581,18 @@ impl ExecHost {
     }
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
-    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under `grant` (`None` grants nothing:
-    /// every output is refused). Build it after [`Self::with_inline_max`] and [`Self::with_content_type_index`].
+    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
+    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_inline_max`] and
+    /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
         &self,
-        grant: Option<super::derived::OutputGrant>,
+        grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
     ) -> Arc<super::derived::DerivedSink> {
-        if grant.is_some() {
+        if grant.is_none() {
             tracing::warn!(
-                "exec: derived outputs are granted into one bucket ([dev_gate.outputs]; bed only, never a product grant)"
+                "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
             );
         }
         Arc::new(super::derived::DerivedSink {
@@ -604,7 +605,8 @@ impl ExecHost {
             sealer: self.sealer.clone(),
             index: self.index.clone(),
             reclaim: self.reclaim.clone(),
-            grant: Arc::new(std::sync::RwLock::new(grant)),
+            grant,
+            now_ms: super::jobs::bed_now_ms,
             ext,
             bench: self.bench.clone(),
         })

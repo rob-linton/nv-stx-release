@@ -10,6 +10,7 @@
 
 use nv_stx_extension_api::publication::{DerivedOutput, JobFence};
 use nv_stx_kernel::authority::LocalService;
+use nv_stx_metadata::records::destination_grant::{ACTION_DERIVED_CREATE, GrantDenied, GrantState};
 use nv_stx_metadata::records::job::{JOB_KIND_HOOK_DELIVERY, Job, JobState};
 use nv_stx_types::context::{
     AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary, PayloadSuite,
@@ -30,17 +31,34 @@ const SOURCE_KEY: &[u8] = b"photos/a.jpg";
 const OUT_KEY: &[u8] = b".nvstx-derived/photos/a.jpg.txt";
 const FENCE: u64 = 3;
 
-/// The source context's tenant (0x01) and namespace (0x02), and its bucket.
-fn grant() -> OutputGrant {
-    OutputGrant {
-        tenant: *tid::<nv_stx_types::id::TenantKind>(0x01).as_bytes(),
-        namespace: *tid::<nv_stx_types::id::NamespaceKind>(0x02).as_bytes(),
-        bucket: *bucket().as_bytes(),
-    }
+const GRANT: [u8; 16] = [0xD8; 16];
+/// The grant check's clock in these tests.
+const NOW_MS: u64 = 5_000;
+
+fn now() -> u64 {
+    NOW_MS
 }
 
-fn shared(g: Option<OutputGrant>) -> SharedGrant {
-    Arc::new(RwLock::new(g))
+fn grant_id() -> DestinationGrantId {
+    DestinationGrantId::from_bytes(GRANT).unwrap()
+}
+
+/// An active grant on the source's bucket for the extension's release, naming `nvstx:derived.create`.
+fn active_grant() -> DestinationGrant {
+    DestinationGrant {
+        grant_id: GRANT.to_vec(),
+        bucket: bucket().as_bytes().to_vec(),
+        release_digest: ext().release_digest.to_vec(),
+        binding_id: Vec::new(),
+        binding_generation: 0,
+        actions: vec![ACTION_DERIVED_CREATE.into()],
+        granted_by: vec![0x08; 16],
+        created_ms: 1_000,
+        expires_at_ms: 0,
+        generation: 1,
+        state: u32::from(GrantState::Active.code()),
+        revoked_ms: 0,
+    }
 }
 
 fn scope() -> NamespaceScope {
@@ -143,74 +161,134 @@ fn job_row(state: JobState, fence: u64) -> Job {
     }
 }
 
-fn storage_job(grant: SharedGrant) -> StorageJob {
+fn storage_job_at(now_ms: fn() -> u64) -> StorageJob {
     StorageJob::new(
         JobId::from_bytes([0x6A; 16]).unwrap(),
         FENCE,
-        scope(),
         bucket(),
-        grant,
+        grant_id(),
+        ext().release_digest,
+        now_ms,
     )
+}
+
+fn storage_job() -> StorageJob {
+    storage_job_at(now)
 }
 
 fn generation(n: u8) -> InternalGenerationId {
     InternalGenerationId::from_bytes([n; 16]).unwrap()
 }
 
-/// The XO's grant tests (9 November 2026). ALLOW: the granted tenant, namespace and bucket pass. DENY: no grant, a
-/// grant naming another tenant or another namespace, and an output into another bucket each refuse with
-/// `EXT_CAPABILITY_DENIED` before any read or write.
+/// WP-D2-05 slice D (SEAM-14 §3.16, INV-AUZ-36): the DestinationGrant record is the authority. The job names the
+/// configured grant's row, which the publication reads locked in each attempt. ALLOW: an active grant on the output's
+/// bucket for the extension's release, naming `nvstx:derived.create`, admits the attempt and records its generation.
+/// DENY, each `EXT_CAPABILITY_DENIED` with the reason seen, and mapped to a refusal for good (the job dead-letters,
+/// never `Done`): revoked, expired, another bucket, another release, no `nvstx:derived.create` action, and no grant
+/// row (never created, or another tenant's, which the namespace-scoped read conceals; object-io's publication tests
+/// prove the scoped read). And no grant named at all refuses before any read or write.
 #[test]
-fn deny_an_output_the_grant_does_not_cover_and_allow_one_it_does() {
+fn deny_every_grant_that_does_not_cover_the_output_and_allow_one_that_does() {
+    let job = storage_job();
+    assert_eq!(job.grant(), DestinationGrantKey { grant: grant_id() });
+    let row = job_row(JobState::Running, FENCE);
+    let next = job
+        .admit(Some(&row), Some(&active_grant()), generation(0x44))
+        .unwrap();
+    assert_eq!(next.output_generation, vec![0x44; 16]);
+    assert_eq!(job.seen(), None);
+
+    let mut revoked = active_grant();
+    revoked.state = u32::from(GrantState::Revoked.code());
+    revoked.revoked_ms = 2_000;
+    let mut expired = active_grant();
+    expired.expires_at_ms = NOW_MS;
+    let mut other_bucket = active_grant();
+    other_bucket.bucket = tid::<nv_stx_types::id::BucketKind>(0x15)
+        .as_bytes()
+        .to_vec();
+    let mut other_release = active_grant();
+    other_release.release_digest = vec![0xD2; 32];
+    let mut no_action = active_grant();
+    no_action.actions = vec!["s3:PutObject".into()];
+    let cases = [
+        (Some(revoked), GrantRefusal::Denied(GrantDenied::Revoked)),
+        (Some(expired), GrantRefusal::Denied(GrantDenied::Expired)),
+        (
+            Some(other_bucket),
+            GrantRefusal::Denied(GrantDenied::OtherBucket),
+        ),
+        (
+            Some(other_release),
+            GrantRefusal::Denied(GrantDenied::OtherRelease),
+        ),
+        (Some(no_action), GrantRefusal::Denied(GrantDenied::NoAction)),
+        (None, GrantRefusal::Absent),
+    ];
+    for (grant, why) in cases {
+        let job = storage_job();
+        let e = job
+            .admit(Some(&row), grant.as_ref(), generation(0x45))
+            .unwrap_err();
+        assert_eq!(e.code(), ext::EXT_CAPABILITY_DENIED, "{why:?}");
+        assert_eq!(job.seen(), Some(JobSeen::Denied(why)));
+        assert_eq!(
+            failure_of(&e, job.seen()),
+            Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED)),
+            "{why:?}"
+        );
+    }
+
     let p = proposal(bucket(), OUT_KEY, 4);
+    assert_eq!(precheck(Some(grant_id()), &limits(), &p), Ok(grant_id()));
     assert_eq!(
-        precheck(&shared(Some(grant())), &limits(), &scope(), &p),
-        Ok(())
-    );
-    let denied = Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED));
-    assert_eq!(precheck(&shared(None), &limits(), &scope(), &p), denied);
-    let other_tenant = OutputGrant {
-        tenant: [0x77; 16],
-        ..grant()
-    };
-    assert_eq!(
-        precheck(&shared(Some(other_tenant)), &limits(), &scope(), &p),
-        denied
-    );
-    let other_namespace = OutputGrant {
-        namespace: [0x77; 16],
-        ..grant()
-    };
-    assert_eq!(
-        precheck(&shared(Some(other_namespace)), &limits(), &scope(), &p),
-        denied
-    );
-    let elsewhere = proposal(tid(0x15), OUT_KEY, 4);
-    assert_eq!(
-        precheck(&shared(Some(grant())), &limits(), &scope(), &elsewhere),
-        denied
+        precheck(None, &limits(), &p),
+        Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED))
     );
 }
 
-/// The revocation point (SEAM-14, nv-stx7): the grant is read again inside every publication attempt. ALLOW: a
-/// granted, leased job records the attempt's generation as its output. DENY: the same job after the grant was removed
-/// (between the job's start and its publication) is refused `EXT_CAPABILITY_DENIED`, and the publication maps it to a
-/// refusal for good (the job dead-letters, never `Done`).
+/// The revocation point is the attempt (SEAM-14, nv-stx7): the grant is checked at the attempt's own time, on the row
+/// that attempt read. ALLOW: a grant expiring at 5 000 ms admits an attempt at 4 999. DENY: the same grant refuses an
+/// attempt at 5 000 (expired between the job's start and its publication), and the same job refuses once the row it
+/// reads is revoked; a grant read once at the job's start would publish both.
 #[test]
-fn deny_a_grant_removed_after_the_job_started() {
-    let g = shared(Some(grant()));
-    let job = storage_job(g.clone());
+fn deny_a_grant_that_expired_or_was_revoked_after_the_job_started() {
+    fn before() -> u64 {
+        NOW_MS - 1
+    }
+    let mut expiring = active_grant();
+    expiring.expires_at_ms = NOW_MS;
     let row = job_row(JobState::Running, FENCE);
-    let next = job.admit(Some(&row), generation(0x44)).unwrap();
-    assert_eq!(next.output_generation, vec![0x44; 16]);
-    assert_eq!(job.seen(), None);
-    *g.write().unwrap() = None;
-    let e = job.admit(Some(&row), generation(0x45)).unwrap_err();
-    assert_eq!(e.code(), ext::EXT_CAPABILITY_DENIED);
-    assert_eq!(job.seen(), Some(JobSeen::Denied));
+    assert!(
+        storage_job_at(before)
+            .admit(Some(&row), Some(&expiring), generation(0x44))
+            .is_ok()
+    );
+    let job = storage_job_at(now);
+    assert!(
+        job.admit(Some(&row), Some(&expiring), generation(0x44))
+            .is_err()
+    );
     assert_eq!(
-        failure_of(&e, job.seen()),
-        Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED))
+        job.seen(),
+        Some(JobSeen::Denied(GrantRefusal::Denied(GrantDenied::Expired)))
+    );
+    let job = storage_job();
+    assert!(
+        job.admit(Some(&row), Some(&active_grant()), generation(0x44))
+            .is_ok()
+    );
+    let mut revoked = active_grant();
+    revoked.state = u32::from(GrantState::Revoked.code());
+    revoked.revoked_ms = 2_000;
+    revoked.generation = 2;
+    let e = job
+        .admit(Some(&row), Some(&revoked), generation(0x45))
+        .unwrap_err();
+    assert_eq!(e.code(), ext::EXT_CAPABILITY_DENIED);
+    assert_eq!(
+        job.seen(),
+        Some(JobSeen::Denied(GrantRefusal::Denied(GrantDenied::Revoked)))
     );
 }
 
@@ -219,28 +297,37 @@ fn deny_a_grant_removed_after_the_job_started() {
 /// recorded generation is answered and nothing is published again (two deliveries, one version).
 #[test]
 fn the_job_check_fences_a_lost_lease_and_replays_a_recorded_output() {
-    let job = storage_job(shared(Some(grant())));
+    let g = active_grant();
+    let job = storage_job();
     for row in [
         None,
         Some(job_row(JobState::Running, FENCE + 1)),
         Some(job_row(JobState::Succeeded, FENCE)),
         Some(job_row(JobState::DeadLetter, FENCE)),
     ] {
-        let job = storage_job(shared(Some(grant())));
-        let e = job.admit(row.as_ref(), generation(0x44)).unwrap_err();
+        let job = storage_job();
+        let e = job
+            .admit(row.as_ref(), Some(&g), generation(0x44))
+            .unwrap_err();
         assert_eq!(job.seen(), Some(JobSeen::Fenced), "{row:?}");
         assert_eq!(failure_of(&e, job.seen()), Err(PublishFailure::Fenced));
     }
     let mut done = job_row(JobState::Running, FENCE);
     done.output_generation = vec![0x43; 16];
-    let e = job.admit(Some(&done), generation(0x44)).unwrap_err();
+    let e = job
+        .admit(Some(&done), Some(&g), generation(0x44))
+        .unwrap_err();
     assert_eq!(job.seen(), Some(JobSeen::Published([0x43; 16])));
     assert_eq!(failure_of(&e, job.seen()), Ok(Some([0x43; 16])));
     // a leased (not yet running) job may publish
-    let leased = storage_job(shared(Some(grant())));
+    let leased = storage_job();
     assert!(
         leased
-            .admit(Some(&job_row(JobState::Leased, FENCE)), generation(0x44))
+            .admit(
+                Some(&job_row(JobState::Leased, FENCE)),
+                Some(&g),
+                generation(0x44)
+            )
             .is_ok()
     );
 }
@@ -324,29 +411,24 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
 /// and (slice 1) a body above the engine's inline bound are refused before any read.
 #[test]
 fn deny_an_output_outside_its_bounds() {
-    let g = shared(Some(grant()));
+    let g = Some(grant_id());
     let unavailable = Err(PublishFailure::Refused(ext::EXT_PROVIDER_UNAVAILABLE));
     assert_eq!(
-        precheck(
-            &g,
-            &limits(),
-            &scope(),
-            &proposal(bucket(), b"photos/b.txt", 4)
-        ),
+        precheck(g, &limits(), &proposal(bucket(), b"photos/b.txt", 4)),
         unavailable
     );
     let mut same = proposal(bucket(), OUT_KEY, 4);
     same.source_key = OUT_KEY.to_vec();
-    assert_eq!(precheck(&g, &limits(), &scope(), &same), unavailable);
+    assert_eq!(precheck(g, &limits(), &same), unavailable);
     let over = usize::try_from(limits().inline_max).unwrap() + 1;
     assert_eq!(
-        precheck(&g, &limits(), &scope(), &proposal(bucket(), OUT_KEY, over)),
+        precheck(g, &limits(), &proposal(bucket(), OUT_KEY, over)),
         Err(PublishFailure::Refused(err::ERR_UNSUPPORTED))
     );
     let at = usize::try_from(limits().inline_max).unwrap();
     assert_eq!(
-        precheck(&g, &limits(), &scope(), &proposal(bucket(), OUT_KEY, at)),
-        Ok(())
+        precheck(g, &limits(), &proposal(bucket(), OUT_KEY, at)),
+        Ok(grant_id())
     );
 }
 

@@ -1056,42 +1056,38 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
     assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
 }
 
-/// WP-D2-05 slice 1, `[dev_gate.outputs]`. ALLOW: three 32-hex IDs make the grant, byte for byte. DENY: absent grants
-/// nothing (no default), and an ID that is short, upper-case or all zero refuses the whole config (exit 78), never a
-/// partial grant.
+/// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
+/// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
+/// whole config (exit 78).
 #[cfg(feature = "dev-gate")]
 #[test]
-fn dev_gate_outputs_is_three_opaque_ids_or_nothing() {
-    let gate = |outputs: Option<(&str, &str, &str)>| DevGateValues {
+fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
+    let gate = |grant: Option<&str>| DevGateValues {
         socket: "/run/x.sock".into(),
         release_digest: "ab".repeat(32),
         provider_uid: 1000,
-        outputs: outputs.map(|(t, n, b)| OutputsValues {
-            tenant: t.into(),
-            namespace: n.into(),
-            bucket: b.into(),
-        }),
+        output_grant: grant.map(str::to_owned),
     };
-    let t = "000000000000000000000000000000a1";
-    let n = "000000000000000000000000000000a2";
-    let b = "000000000000000000000000000000b3";
-    let g = super::outputs(Some(&gate(Some((t, n, b)))))
+    let id = "000000000000000000000000000000d8";
+    let g = super::output_grant(Some(&gate(Some(id))))
         .expect("valid")
-        .expect("granted");
+        .expect("named");
     let mut want = [0u8; 16];
-    want[15] = 0xb3;
-    assert_eq!(g.bucket, want);
-    want[15] = 0xa1;
-    assert_eq!(g.tenant, want);
-    assert!(super::outputs(Some(&gate(None))).expect("valid").is_none());
-    assert!(super::outputs(None).expect("valid").is_none());
+    want[15] = 0xd8;
+    assert_eq!(*g.as_bytes(), want);
+    assert!(
+        super::output_grant(Some(&gate(None)))
+            .expect("valid")
+            .is_none()
+    );
+    assert!(super::output_grant(None).expect("valid").is_none());
     for bad in [
-        &t[1..],
-        "000000000000000000000000000000A1",
+        &id[1..],
+        "000000000000000000000000000000D8",
         "00000000000000000000000000000000",
     ] {
         assert!(
-            super::outputs(Some(&gate(Some((bad, n, b))))).is_err(),
+            super::output_grant(Some(&gate(Some(bad)))).is_err(),
             "{bad}"
         );
     }
