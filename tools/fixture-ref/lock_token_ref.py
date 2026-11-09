@@ -14,7 +14,7 @@ Written from the seam texts, never from the Rust code:
 - lock_token_fp_sha256 = SHA-256 over the 210 raw sealed token bytes (the full digest nv-stx-lb and nv-stx-storage
   compute); lock_token_fp = its first 8 bytes, hex (SEAM-06 §3.8, the log form).
 
-Output: `schemas/formats/lk/lock-token.v1/vectors.txt`. The negative cases each break exactly one rule and name the
+Output: `schemas/formats/fixtures/lock-token.v1/vectors.txt` (layout: `schemas/formats/lk/lock-token.v1.md`). The negative cases each break exactly one rule and name the
 verification stage that must refuse them: `plaintext` (SEAM-06 §3.8 steps 2-3, no key) or `open` (step 5, with the
 ring key). Every negative is sealed with the same ring key and nonce so only the named rule differs.
 
@@ -30,7 +30,7 @@ import sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = os.path.join(ROOT, "schemas/formats/lk/lock-token.v1/vectors.txt")
+OUT = os.path.join(ROOT, "schemas/formats/fixtures/lock-token.v1/vectors.txt")
 
 HEADER_LEN, PAYLOAD_LEN, NONCE_LEN, TAG_LEN = 93, 89, 12, 16
 TOKEN_LEN = HEADER_LEN + PAYLOAD_LEN + NONCE_LEN + TAG_LEN

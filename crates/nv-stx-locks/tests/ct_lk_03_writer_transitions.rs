@@ -1,4 +1,4 @@
-// SEAM-06 CT-LK-03 (writer-lock transition table, §3.7, unit; the acquire/heartbeat/release rows of this slice) and
+// CT-LK-03 of SEAM-06 (writer-lock transition table, §3.7, unit; the acquire/heartbeat/release rows of this slice) and
 // the unit part of CT-LK-08 (an orphaned lock is never reactivated by a heartbeat; INV-LK-06, INV-LK-07). Each
 // refusal is compared with its registered LK_* code (SEAM-06 §6.2).
 #![allow(

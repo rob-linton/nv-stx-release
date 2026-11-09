@@ -1,4 +1,4 @@
-//! The writer-lock token `x-nv-stx-lock-token` (SEAM-06 §3.8, layout `schemas/formats/lk/lock-token.v1`).
+//! The writer-lock token `x-nv-stx-lock-token` (SEAM-06 §3.8, layout `schemas/formats/lk/lock-token.v1.md`).
 //!
 //! A lock token is a SEAM-02 §3.14 scoped-token envelope ([`nv_stx_types::token`]) with `token_kind` 3, the has-bucket
 //! flag, `authority_scope` 2 (cluster) and an 89-byte AES-256-GCM payload: 93 + 89 + 12 + 16 = 210 bytes, written as
@@ -359,7 +359,7 @@ pub fn check_bytes(
 }
 
 fn parse_header(bytes: &[u8; TOKEN_LEN]) -> Result<LockTokenHeader, LockTokenInvalid> {
-    // SEAM-02 structure rules first (version, kind registered, flag bits, authority code, zero IDs, expires ≠ 0, exact
+    // The SEAM-02 structure rules first (version, kind registered, flag bits, authority code, zero IDs, expires ≠ 0, exact
     // length for payload_len); a 210-byte token that splits has payload_len 89
     let split = envelope::split(bytes).map_err(|_| LockTokenInvalid)?;
     if split.ciphertext.len() != PAYLOAD_LEN {

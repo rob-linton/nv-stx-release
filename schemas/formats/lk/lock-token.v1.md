@@ -1,3 +1,7 @@
+<!--
+x-nv-stx-seam: SEAM-06
+x-nv-stx-seam-version: 1.0
+-->
 # lock-token.v1: the writer-lock token (`x-nv-stx-lock-token`)
 
 Contract: SEAM-06 §3.8 (payload, field values, verification order) on the SEAM-02 §3.14 scoped-token envelope.
@@ -42,7 +46,7 @@ The rules marked "non-zero" for `scope_generation`, `sealing_key_id` and the pay
 (a missing or zero epoch, generation or ID rejects) and SEAM-02 §3.2 (all-zero IDs are invalid); §3.8 itself names only
 `expires_at_ms ≠ 0`.
 
-## Vectors (`vectors.txt`)
+## Vectors (`schemas/formats/fixtures/lock-token.v1/vectors.txt`)
 
 Laid by `tools/fixture-ref/lock_token_ref.py`, an independent reference written from the SEAM-06 §3.5/§3.8 tables with
 Python's `hashlib` and the `cryptography` package's AES-GCM, never from the Rust code. Regenerate with

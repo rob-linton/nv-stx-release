@@ -743,7 +743,7 @@ pub fn writer_lock_args(req: &ParsedRequest<'_>) -> Result<Option<String>, S3Err
         .map(|&(_, v)| v);
     let first = tokens.next();
     let second = tokens.next();
-    // SEAM-06 §3.8: every token failure is the one LK_TOKEN_INVALID, whatever the cause
+    // SEAM-06 INV-LK-17: every token failure is the one LK_TOKEN_INVALID (§3.8), whatever the cause
     let bad = || fail(lk::LK_TOKEN_INVALID);
     match (req.op(), first, second) {
         (S3OperationId::WriterLockAcquire, None, None) => Ok(None),
@@ -1835,7 +1835,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             SuccessOutcome::WriterLock { result } => {
                 // SEAM-06 INV-LK-40: the token appears only in acquire's 2xx body, never in a header, error or log
                 headers.push(("Cache-Control", "no-store".to_owned()));
-                // SEAM-06 §3.8: the text form is exactly 280 base64url characters; anything else is a 500 with no
+                // The SEAM-06 §3.8 text form is exactly 280 base64url characters; anything else is a 500 with no
                 // body, never a partial document
                 let token_ok = result.token().is_none_or(|t| {
                     t.len() == 280

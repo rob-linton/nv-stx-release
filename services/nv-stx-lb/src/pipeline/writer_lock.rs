@@ -81,7 +81,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Some(Zeroizing::new(checked.token().as_bytes().to_vec()))
             }
         };
-        // SEAM-14 owner's condition (a): the one fingerprint function, over the bytes the lb forwards
+        // The SEAM-14 owner's condition (a): the one fingerprint function, over the bytes the lb forwards
         let token_fp = token.as_deref().map(|t| lock_token_fp(t));
         let peer = exec.peer();
         let eh = MetaHeader {

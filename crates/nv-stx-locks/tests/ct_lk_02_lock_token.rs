@@ -1,4 +1,4 @@
-// SEAM-06 CT-LK-02 (lock-token envelope vectors) and CT-LK-01 (identity digest, unit half). The vectors come from
+// CT-LK-02 of SEAM-06 (lock-token envelope vectors) and CT-LK-01 (identity digest, unit half). The vectors come from
 // the independent reference tools/fixture-ref/lock_token_ref.py (written from the §3.5/§3.8 tables, not from this
 // code): every byte the Rust side produces is compared with them, and every negative case is refused with the one
 // LK_TOKEN_INVALID value. CT-LK-31 (unit part): a foreign-namespace token is indistinguishable from a malformed one.
@@ -27,7 +27,7 @@ use nv_stx_types::id::{
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
 
-const VECTORS: &str = include_str!("../../../schemas/formats/lk/lock-token.v1/vectors.txt");
+const VECTORS: &str = include_str!("../../../schemas/formats/fixtures/lock-token.v1/vectors.txt");
 
 struct Vectors {
     fields: BTreeMap<String, String>,
