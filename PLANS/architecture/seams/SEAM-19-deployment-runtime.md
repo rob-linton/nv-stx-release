@@ -285,6 +285,39 @@ Permission rules [PROPOSED] unless tagged:
     listener. A refused peer is logged and dropped, and does not use up the slot. So a local process that can
     traverse `/run/nv-stx/workers/` can neither take over a slot nor keep its listener busy.
 
+**Tier-P window evidence for OD-DEP-06** (card evidence of 9 November 2026, attached to the [PROPOSED] rows above).
+These are observations only; the contract above is unchanged. They come from nv-stx6's kit `wp-m0-15-tierp2` (branch `PR/tierp2-worker-kit`, closure note
+`CLOSURE.md` at 749152b60; not on main), windows r2 and r3 on the development card (systemd 255). Raw output:
+`/var/tmp/nvstx-nv-stx2/tierp2/out-r2/tierp2-window-r2/workload.stdout` and `…/out-r3/tierp2-window-r3/workload.stdout`.
+The windows ran the template with stand-ins: a temporary `nvstx-storage` account, a stand-in launcher,
+`BindReadOnlyPaths`, inlined preset values without `CPUWeight`, and the kit's polkit rule at `49-` in `/etc`. They are
+evidence for the open decision, not a pass of CT-DEP-65..68. nv-stx4 confirmed on 10 November 2026 that the product
+parts (the `nvstx-worker@` template, the polkit rule, any `/run/userdb` writer) are not on main.
+
+- **A numeric `User=` with no NSS entry does not start (r2).** For each slot tried (1000000, 1000042, 1000044, 1065535),
+  systemd 255 logged "Failed to determine user credentials: No such process", and the unit exited `217/USER`. The "no
+  passwd entries" premise of the Worker UIDs row and of CT-DEP-68's PRESERVE half fails on this systemd. CT-DEP-68
+  already names a fallback (a document change), and the choice stays open under OD-DEP-06.
+- **userdb drop-in records resolve without systemd-userdbd (r3, arm 1).** Each of the four slots had a record pair in
+  `/run/userdb`: `nvstx-w-<uid>.user` and `.group`, with `<uid>.user` and `<uid>.group` symlinks (uid = gid, home
+  `/`, shell nologin). systemd-userdbd's socket and service were both inactive. `getent` resolved every slot through
+  nss-systemd, and every worker ran with uid = gid = its slot (peer check `uid=1000042 gid=1000042`, and likewise for
+  1000000, 1000044 and 1065535). The card's `/etc/nsswitch.conf` has `files systemd` on its passwd and group lines.
+  The matching SEAM-26 platform-baseline row is held with the contract wording.
+- **Cost at the §3.4 range (computed, not measured at this scale).** At four entries per slot (r3), 65 536 slots
+  need 262 144 entries. That is about 13.5 MB of record content, taking nv-stx4's figures of about 206 B per slot
+  (a 160 B user record and a 46 B group record). tmpfs, however, allocates at least one 4 KiB page per regular file. A
+  later window with 1 024 slots (od06-r1, nv-stx6, 9 November 2026, run with #1755's generator, which is not on main)
+  measured 4 096 entries in 8 192 KiB of `/run`, or 8 KiB per slot. That scales to about 512 MiB of `/run` for
+  65 536 slots. Whether the range shrinks is open with OD-DEP-06.
+- **polkit refused `StartTransientUnit` with `User=root` (r2, r3).** As `nvstx-storage`, a transient unit with an
+  in-range `nvstx-worker@<uid>` name and `User=root` was refused (`REFUSED_POLKIT`), both with the template loaded and
+  with it not loaded. The root-written marker was absent, and a positive root control succeeded. The kit's polkit
+  rule made the refusal, so systemd's fragment refusal (§3.5 table) was not exercised and remains unqualified.
+- **Open, LOW (r2, r3).** `/sys/fs/cgroup` was reachable from inside the worker (`host.reach./sys/fs/cgroup=ok`; the
+  template has `Delegate=yes` and no `ProtectControlGroups=`). Whether workers need cgroup delegation (D-9) decides
+  between `ProtectControlGroups=yes` and dropping `Delegate=`.
+
 ### 3.5 systemd units, slices and supervision
 
 Production supervision is systemd [ARCH] (MVP §3 L175). Unit text ships inside the release that owns the
@@ -944,6 +977,10 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
   tikv/  pd/                                   nvstx-tikv 0700 (production: on a DPU-accessible NVMe metadata device; a development card keeps
                                                no TiKV/PD state on its boot SSD: fsp01 puts it on the 1 TB NVMe beside the pool root, D24, §3.26)
   kms/                                         nvstx-kms 0700 (kms-card: independent filesystem; never beside the unseal secret)
+    state/                                     0700 (#1479; the same tree under `dev/kms/` in development): `kms-state.redb`, the SEAM-22
+                                               §3.12 state store, created only by a genesis (`Store::genesis`; today `kms-feasibility genesis`),
+                                               never by `nv-stx-kms serve`, which refuses an absent or empty store (`KMS_STATE_CORRUPT`, exit 78)
+    unseal/                                    0700: `manifest.v1`, the SEAM-22 §3.14 unseal manifest (non-secret; never holds a share)
   keys/                                        root:root 0755: role key stores (SEAM-13 §3.12 "role key store under the role's uid, mode 0600")
     lb/                                        nvstx-lb 0700, files 0600: lb service keys and namespace endpoint keys
     storage/                                   nvstx-storage 0700, files 0600: storage service keys incl. the CP-019 `meta` key
@@ -3658,7 +3695,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-03 | New core never reaches readiness before commit | (a) updater automatically reinstalls the previous verified core (generation never committed); (b) report explicit failure/recovery status and leave recovery to an explicit operator action (bootstrap/provisioning path, SSH/OS supervision on a development card), which may reinstall the previous verified core | **Closed (1 November 2026, WP-M0-08 Gate A): (b), as recommended**: no automatic revert. The recorded default: (b): option (a) is an automatic rollback, which DIST §5 L140 ("failure after an authorized activation follows explicit failure/recovery status, not an invented rollback promise") and CPD §6 L255 ("deployment failure does not trigger automatic rollback") exclude; the explicit reinstall is refused below the current anti-rollback floor | M0 |
 | OD-DEP-04 | Agent privilege model | (a) unprivileged agent + path-activated typed root helper/updater; (b) agent as root with reduced capabilities; (c) polkit-mediated D-Bus | **Closed (1 November 2026, WP-M0-08 Gate A): (a), as recommended**: an unprivileged agent and a path-activated typed root helper/updater. The recorded default: (a) | M0 |
 | OD-DEP-05 | Role unit lifecycle | (a) agent-started, units not enabled, agent adopts running units; (b) units enabled at boot with persistent drop-ins | **Closed (1 November 2026, WP-M0-08 Gate A): (a), as recommended**: agent-started role units, never enabled at boot, adopted when running. The recorded default: (a) (single lifecycle owner, MVP §3 L170) | M0 |
-| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a) storage `Delegate=` subtree + spawner with `CAP_SETUID/SETGID` over a reserved UID range; (b) transient systemd units per worker; (c) unprivileged user namespaces + Landlock + seccomp; (d) a pre-installed, root-owned template `nvstx-worker@<uid>.service` that systemd starts as the slot uid, with nv-stx-storage holding no capability and a polkit rule allowing it only start/stop/kill of in-range instances (§3.4 slot map, §3.5) | Interim (M0 freeze, 6 November 2026): (d), drafted in 0.6 (D-9). (a) failed on the card: W.3 found that a parent holding only CAP_SETUID/SETGID writes the maps but its child gets EPERM on setresuid; the AppArmor userns restriction is the hypothesis, to be proven from the kernel log. Rejected for D-9 by nv-stx (SEAM-01): a helper verb (`nv-stx-helper` is core-only), CAP_SYS_ADMIN on the spawner, and an AppArmor profile granting storage `userns` (it would give a long-running process that talks to tenant workers the unprivileged-userns attack surface; this holds even if AppArmor proves to be the cause). **Stays open** until the next card window's CT-DEP-68 kernel-log evidence and CT-DEP-65..68; decide with SEAM-16 OD-EXT-05 (§12.2 there) | M0 (SEAM-16), after that window |
+| OD-DEP-06 | Plugin/preview worker spawning and UID allocation | (a) storage `Delegate=` subtree + spawner with `CAP_SETUID/SETGID` over a reserved UID range; (b) transient systemd units per worker; (c) unprivileged user namespaces + Landlock + seccomp; (d) a pre-installed, root-owned template `nvstx-worker@<uid>.service` that systemd starts as the slot uid, with nv-stx-storage holding no capability and a polkit rule allowing it only start/stop/kill of in-range instances (§3.4 slot map, §3.5) | Interim (M0 freeze, 6 November 2026): (d), drafted in 0.6 (D-9). (a) failed on the card: W.3 found that a parent holding only CAP_SETUID/SETGID writes the maps but its child gets EPERM on setresuid; the AppArmor userns restriction is the hypothesis, to be proven from the kernel log. Rejected for D-9 by nv-stx (SEAM-01): a helper verb (`nv-stx-helper` is core-only), CAP_SYS_ADMIN on the spawner, and an AppArmor profile granting storage `userns` (it would give a long-running process that talks to tenant workers the unprivileged-userns attack surface; this holds even if AppArmor proves to be the cause). **Stays open** until the next card window's CT-DEP-68 kernel-log evidence and CT-DEP-65..68; decide with SEAM-16 OD-EXT-05 (§12.2 there). Evidence of 9 November 2026 (tier-P windows r2 and r3, §3.4 "Tier-P window evidence"): a numeric `User=` with no NSS entry exits `217/USER`; `/run/userdb` records resolve through nss-systemd with systemd-userdbd inactive; polkit refused `StartTransientUnit` with `User=root`; `/sys/fs/cgroup` is reachable from a worker (open, LOW) | M0 (SEAM-16), after that window |
 | OD-DEP-07 | Artifact container | (a) `.nvx` tar with OCI projection; (b) OCI image layout directory as the native form | **Closed (8 November 2026, WP-M0-07 task 8 Gate A confirmation, lane nv-stx as SEAM-19 owner, which was the review the draft awaited): (a)**, settled by the frozen 1.0 text, §3.14 "Artifact container and manifest", as built on main (`crates/nv-stx-package`, fixtures `schemas/formats/fixtures/artifact/`, test `ct_dep_11_nvx_golden`); closed in draft at 0.4 (WP-M0-08 task 2 draft by nv-stx4): (a), byte rules in `schemas/formats/artifact-container.v1.md` with golden fixtures | M0 freeze |
 | OD-DEP-08 | Signature envelope and algorithms | (a) DSSE, ECDSA P-256 and Ed25519, optional ML-DSA-65 co-signature; (b) Cosign bundle only | **Closed (8 November 2026, WP-M0-07 task 8 Gate A confirmation, lane nv-stx as SEAM-19 owner): (a)**, settled by the frozen 1.0 text, §3.15 "Signatures, trust policy and verification", as built on main (`crates/nv-stx-package/src/dsse.rs`, `schemas/formats/dsse-artifact-statement.v1.schema.json`); closed in draft at 0.4 (WP-M0-08 task 2 draft): (a) DSSE v1 PAE; Ed25519 raw and Cosign-compatible ECDSA P-256 DER; ML-DSA-65 reserved; provenance only as an in-toto envelope; `fixture-` key prefix reserved (§3.15) | M0 freeze |
 | OD-DEP-09 | Full `artifact_kind` enumeration (only `core` is named) | §3.14 list vs fewer kinds with class flags | **Closed (8 November 2026, WP-M0-07 task 8 Gate A confirmation, lane nv-stx as SEAM-19 owner)**, settled by the frozen 1.0 text, §3.14 (the `artifact_kind` row), as built on main (`schemas/formats/artifact-manifest.v1.schema.json` `$defs.artifact_kind`, ten values); closed in draft at 0.4 (WP-M0-08 task 2 draft): the §3.14 list of ten kinds, fixed in `schemas/formats/artifact-manifest.v1.schema.json` (SEAM-16/17/23 consume it unchanged) | M0 (with SEAM-16/17/23) |
