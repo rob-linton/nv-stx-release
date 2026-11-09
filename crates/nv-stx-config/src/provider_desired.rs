@@ -165,7 +165,7 @@ pub fn is_release_dir(d: &str) -> bool {
 /// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside 1..5; otherwise
 /// [`RecordError::Rule`] for the first rule broken (a missing key, a wrong type or a bad value).
 pub fn decode(bytes: &[u8], payload_version: u16) -> Result<ProviderDesiredState, RecordError> {
-    // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed
+    // An unknown payload_version is a typed refusal, before any byte is parsed.
     if payload_version != PAYLOAD_VERSION {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
     }
@@ -173,7 +173,7 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<ProviderDesiredState
     let DValue::Map(entries) = value else {
         return Err(RecordError::Rule("the payload is not a map"));
     };
-    // SEAM-19 INV-DEP-62: a key outside the v1 table is refused, never skipped
+    // A key outside the v1 table is refused, never skipped.
     if entries
         .iter()
         .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=K_LAST).contains(n)))
@@ -223,7 +223,7 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<ProviderDesiredState
 /// # Errors
 /// [`RecordError::Rule`] when the record breaks a field rule, so the codec never writes a payload [`decode`] refuses.
 pub fn encode(record: &ProviderDesiredState) -> Result<Vec<u8>, RecordError> {
-    // SEAM-19 INV-DEP-62: encode refuses every record decode would refuse
+    // Encode refuses every record decode would refuse.
     record.validate()?;
     let map = vec![
         (

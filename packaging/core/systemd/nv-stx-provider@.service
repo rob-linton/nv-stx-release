@@ -1,13 +1,17 @@
 # nv-stx core-only package: /usr/lib/systemd/system/nv-stx-provider@.service (SEAM-19 §3.2, §3.5; S1.18 slice 2b).
 # The template of every socket-activated nvpv/1 provider process nv-stx-provider@<instance>. It has no [Install]:
 # the agent starts it only through nv-stx-provider@<instance>.socket, and it is never enabled.
-# It carries no ExecStart=, User= or Group=: those come from the helper's compiled per-instance drop-in, which never
-# sets a Capability*, AmbientCapabilities, RestrictNamespaces or NoNewPrivileges key, so it cannot widen the lines
-# below. SCM_CREDENTIALS proves the uid only without CAP_SETUID and the pid only without CAP_SYS_ADMIN in the pid
-# namespace's owning user namespace (SEAM-16 1.0-08), hence the empty capability sets and no new namespaces.
-# No PrivatePIDs= (S1.18 2b ruling).
+# It carries no User= or Group=: those come from the helper's compiled per-instance drop-in
+# /usr/local/lib/systemd/system/nv-stx-provider@<instance>.service.d/50-nv-stx.conf, which sets only User=, Group= and
+# Environment= (#1383) and never a Capability*, AmbientCapabilities, RestrictNamespaces or NoNewPrivileges key, so it
+# cannot widen the lines below. It carries no ExecStart= either, and neither does that drop-in: the entrypoint is owed
+# by the first slice that starts the service (interim OD from #1383). SCM_CREDENTIALS proves the uid only without
+# CAP_SETUID and the pid only without CAP_SYS_ADMIN in the pid namespace's owning user namespace (SEAM-16 1.0-08),
+# hence the empty capability sets and no new namespaces. No PrivatePIDs= (S1.18 2b ruling).
 [Unit]
 Description=nv-stx provider process %i (nvpv/1, socket-activated by the agent)
+# Without the drop-in there is no User=, and the instance would run as root: a start without it fails instead.
+AssertPathExists=/usr/local/lib/systemd/system/nv-stx-provider@%i.service.d/50-nv-stx.conf
 
 [Service]
 Slice=nvstx-prov.slice

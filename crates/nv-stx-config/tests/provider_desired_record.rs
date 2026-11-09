@@ -1,5 +1,5 @@
 //! The `0x8082 ProviderDesiredState` payload codec and fold (S1.18 slice 2b; the SEAM-19 owner's ruling "2b ruling:
-//! 0x8082" of 8 November 2026). No CT ID is registered for it.
+//! 0x8082" of 8 November 2026). CT ID CT-DEP-89, allocated by the SEAM-19 co-owner (the seam-document row follows).
 //!
 //! - Oracle: two golden vectors assembled BY HAND below as literal `nvstx-dcbor-v1` bytes, never produced by the
 //!   codec. Decode gives the expected record, and encode gives the same bytes.
@@ -136,14 +136,14 @@ fn class(bytes: &[u8]) -> &'static str {
 }
 
 #[test]
-fn the_record_type_and_version() {
+fn ct_dep_89_the_record_type_and_version() {
     assert_eq!(RECORD_TYPE, 0x8082);
     assert_ne!(RECORD_TYPE & 0x8000, 0, "a critical record (bit 15)");
     assert_eq!(PAYLOAD_VERSION, 1);
 }
 
 #[test]
-fn the_hand_built_goldens_decode_and_re_encode_byte_for_byte() {
+fn ct_dep_89_the_hand_built_goldens_decode_and_re_encode_byte_for_byte() {
     for (bytes, want) in [(GOLDEN_A, golden_a()), (GOLDEN_B, golden_b())] {
         assert_eq!(decode(bytes, PAYLOAD_VERSION).unwrap(), want);
         assert_eq!(encode(&want).unwrap(), bytes);
@@ -153,7 +153,7 @@ fn the_hand_built_goldens_decode_and_re_encode_byte_for_byte() {
 }
 
 #[test]
-fn preserve_edges_round_trip() {
+fn ct_dep_89_preserve_edges_round_trip() {
     let mut r = golden_a();
     r.instance = format!("a{}", "-".repeat(31)); // 32 bytes, the longest
     r.generation = NonZeroU64::new(u64::MAX).unwrap();
@@ -170,7 +170,7 @@ fn preserve_edges_round_trip() {
 }
 
 #[test]
-fn an_unknown_payload_version_is_refused() {
+fn ct_dep_89_an_unknown_payload_version_is_refused() {
     for v in [0, 2] {
         assert_eq!(
             decode(GOLDEN_A, v).unwrap_err(),
@@ -180,7 +180,7 @@ fn an_unknown_payload_version_is_refused() {
 }
 
 #[test]
-fn an_unknown_key_is_refused() {
+fn ct_dep_89_an_unknown_key_is_refused() {
     assert_eq!(class(&with(6, DValue::Uint(0))), "UnknownKey");
     assert_eq!(class(&with(0, DValue::Uint(0))), "UnknownKey");
     // the key list itself is accepted: re-encoding golden A's fields gives golden A
@@ -191,14 +191,14 @@ fn an_unknown_key_is_refused() {
 }
 
 #[test]
-fn a_missing_key_is_refused() {
+fn ct_dep_89_a_missing_key_is_refused() {
     for key in 1..=5 {
         assert_eq!(class(&without(key)), "Rule", "key {key}");
     }
 }
 
 #[test]
-fn a_wrong_type_is_refused() {
+fn ct_dep_89_a_wrong_type_is_refused() {
     let cases = [
         (1, DValue::Uint(1)),
         (2, DValue::Text("running".into())),
@@ -220,7 +220,7 @@ fn a_wrong_type_is_refused() {
 }
 
 #[test]
-fn bad_values_are_refused() {
+fn ct_dep_89_bad_values_are_refused() {
     let bad = [
         (2, DValue::Uint(0)),
         (2, DValue::Uint(3)),
@@ -250,7 +250,7 @@ fn bad_values_are_refused() {
 }
 
 #[test]
-fn malformed_bytes_are_refused() {
+fn ct_dep_89_malformed_bytes_are_refused() {
     let mut trailing = GOLDEN_A.to_vec();
     trailing.push(0x00);
     assert_eq!(class(&trailing), "Malformed");
@@ -262,7 +262,7 @@ fn malformed_bytes_are_refused() {
 }
 
 #[test]
-fn encode_refuses_what_decode_refuses() {
+fn ct_dep_89_encode_refuses_what_decode_refuses() {
     for instance in ["", "-a", "A", "a_b", &"a".repeat(33)] {
         let mut r = golden_a();
         r.instance = instance.to_owned();
@@ -279,7 +279,7 @@ fn encode_refuses_what_decode_refuses() {
 }
 
 #[test]
-fn the_validators() {
+fn ct_dep_89_the_validators() {
     assert!(is_instance_name("cp-023") && is_instance_name("0") && is_instance_name("nvi-01-dms"));
     assert!(!is_instance_name("") && !is_instance_name("-") && !is_instance_name("a b"));
     assert!(is_release_dir(D_A) && !is_release_dir(&"0".repeat(64)));
@@ -305,7 +305,7 @@ fn frame(payload: &[u8]) -> Frame<'_> {
 }
 
 #[test]
-fn the_fold_takes_the_last_record_per_instance() {
+fn ct_dep_89_the_fold_takes_the_last_record_per_instance() {
     assert!(fold(Vec::<Frame<'_>>::new()).unwrap().is_empty());
     let a1 = rec("cp-023", 1, Desired::Running, 1);
     let b1 = rec("cp-005", 4, Desired::Running, 2);
@@ -331,7 +331,7 @@ fn the_fold_takes_the_last_record_per_instance() {
 }
 
 #[test]
-fn a_generation_going_backwards_is_corrupt() {
+fn ct_dep_89_a_generation_going_backwards_is_corrupt() {
     let a5 = rec("cp-023", 5, Desired::Running, 1);
     let a4 = rec("cp-023", 4, Desired::Stopped, 2);
     let b1 = rec("cp-005", 1, Desired::Running, 3);
@@ -348,7 +348,7 @@ fn a_generation_going_backwards_is_corrupt() {
 }
 
 #[test]
-fn a_generation_reused_with_another_record_is_corrupt() {
+fn ct_dep_89_a_generation_reused_with_another_record_is_corrupt() {
     let a = rec("cp-023", 3, Desired::Running, 1);
     let a_other = rec("cp-023", 3, Desired::Stopped, 2);
     assert_eq!(
@@ -361,7 +361,7 @@ fn a_generation_reused_with_another_record_is_corrupt() {
 }
 
 #[test]
-fn an_undecodable_0x8082_frame_is_corrupt_never_skipped() {
+fn ct_dep_89_an_undecodable_0x8082_frame_is_corrupt_never_skipped() {
     let a1 = rec("cp-023", 1, Desired::Running, 1);
     let a2 = rec("cp-023", 2, Desired::Running, 2);
     let zero_gen = with(4, DValue::Uint(0));

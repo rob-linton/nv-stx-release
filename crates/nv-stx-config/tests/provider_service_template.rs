@@ -5,9 +5,26 @@
 //!
 //! - PRESERVE: each required line is present exactly once, in `[Service]`, with the exact value.
 //! - DENY: no `ExecStart`, `User`, `Group` or `PrivatePIDs` key in any section, and no `[Install]` section.
+//! - FAIL CLOSED (review MED-2): the template has no `User=`, so an instance started without the helper's per-instance
+//!   drop-in would run as root. `[Unit]` carries exactly one `AssertPathExists=` naming that drop-in, so such a start
+//!   fails instead.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::path::Path;
+
+/// The helper's drop-in layout (`services/nv-stx-agent/src/bin/nv-stx-helper/unit_control.rs`: `UNIT_DIR_REL`,
+/// `DROPIN`, `CP023_SERVICE`, and `write_dropin`, which writes `<UNIT_DIR_REL>/<unit>.d/<DROPIN>`). Those constants
+/// are `pub(crate)` in the `nv-stx-helper` binary of nv-stx-agent, which this L1 crate cannot depend on (SEAM-01
+/// layering), so they are restated here as literals; a change to either side must change both.
+const HELPER_UNIT_DIR_REL: &str = "usr/local/lib/systemd/system";
+const HELPER_DROPIN: &str = "50-nv-stx.conf";
+const HELPER_CP023_SERVICE: &str = "nv-stx-provider@cp-023.service";
+
+/// The required `[Unit]` line, `(key, exact value)`, written out as the oracle (never derived from the file).
+const REQUIRED_UNIT: (&str, &str) = (
+    "AssertPathExists",
+    "/usr/local/lib/systemd/system/nv-stx-provider@%i.service.d/50-nv-stx.conf",
+);
 
 /// The ruling's required `[Service]` lines, `(key, exact value)`.
 const REQUIRED: [(&str, &str); 6] = [
@@ -85,6 +102,16 @@ fn violations(text: &str) -> Vec<String> {
             _ => v.push(format!("{key} is set {} times", hits.len())),
         }
     }
+    let (key, value) = REQUIRED_UNIT;
+    let hits: Vec<_> = assignments.iter().filter(|(_, k, _)| k == key).collect();
+    match hits.as_slice() {
+        [(s, _, got)] if s == "Unit" && got == value => {}
+        [] => v.push(format!("{key}={value} is missing")),
+        [(s, _, got)] => v.push(format!(
+            "{key}={got} in [{s}], want {key}={value} in [Unit]"
+        )),
+        _ => v.push(format!("{key} is set {} times", hits.len())),
+    }
     for (s, k, _) in &assignments {
         if FORBIDDEN.contains(&k.as_str()) {
             v.push(format!("{k} in [{s}] is forbidden"));
@@ -106,12 +133,56 @@ fn the_template_has_no_install_section() {
     assert_eq!(sections, ["Unit", "Service"]);
 }
 
+/// The asserted path is the one the helper writes: its unit directory, `<unit>.d/`, its drop-in name, with the
+/// template's instance specifier; and for the one instance the helper serves today (cp-023) it expands to the exact
+/// path `write_dropin` produces for `CP023_SERVICE`.
+#[test]
+fn the_unit_asserts_the_helpers_dropin_path() {
+    let (sections, assignments) = parse(&template());
+    assert_eq!(sections, ["Unit", "Service"]);
+    let (key, value) = REQUIRED_UNIT;
+    let got: Vec<_> = assignments
+        .iter()
+        .filter(|(s, k, _)| s == "Unit" && k == key)
+        .map(|(_, _, v)| v.as_str())
+        .collect();
+    assert_eq!(got, [value], "exactly one {key}= in [Unit]");
+    assert_eq!(
+        value,
+        format!("/{HELPER_UNIT_DIR_REL}/nv-stx-provider@%i.service.d/{HELPER_DROPIN}")
+    );
+    assert_eq!(
+        value.replace("%i", "cp-023"),
+        format!("/{HELPER_UNIT_DIR_REL}/{HELPER_CP023_SERVICE}.d/{HELPER_DROPIN}")
+    );
+}
+
 /// Falsification: each mutation of the shipped text turns the check red, so the passing tests are not vacuous.
 #[test]
 fn every_mutation_of_the_template_is_caught() {
     let good = template();
     assert!(violations(&good).is_empty());
+    let assert_line = format!("{}={}\n", REQUIRED_UNIT.0, REQUIRED_UNIT.1);
+    assert!(good.contains(&assert_line));
     let mutants: Vec<(&str, String)> = vec![
+        ("no drop-in assertion", good.replace(&assert_line, "")),
+        (
+            "the drop-in assertion in [Service]",
+            good.replace(&assert_line, "")
+                .replace("[Service]\n", &format!("[Service]\n{assert_line}")),
+        ),
+        (
+            "a soft condition instead of an assertion",
+            good.replace(&assert_line, &assert_line.replace("Assert", "Condition")),
+        ),
+        (
+            "another drop-in name",
+            good.replace(&assert_line, &assert_line.replace("50-nv-stx", "60-nv-stx")),
+        ),
+        (
+            "a negated assertion",
+            good.replace(&assert_line, &assert_line.replace("=/", "=!/")),
+        ),
         (
             "an [Install] section",
             format!("{good}\n[Install]\nWantedBy=multi-user.target\n"),
