@@ -1791,6 +1791,101 @@ fn a_receive_spins_only_while_a_dispatch_waits_and_loses_nothing() {
 }
 
 #[test]
+fn a_body_phase_tail_polls_within_its_window_under_the_waiting_bound_and_lets_the_woken_request_run()
+ {
+    // ab31 (XO, 9 November 2026): after a packet that leaves a stream open, the receive polls for storage's next one
+    // for the tail window, counted with the Dispatch waiters and stopped above POLL_MAX_WAITING. ALLOW: packets arrive
+    // in order, each closes the tail and leaves the count; while the tail polls, another task on this (single-thread)
+    // runtime runs, so the request a packet woke is never held behind the poll. DENY: a tail switched off (window 0)
+    // arms nothing; a tail never replaces an open Dispatch window; with nothing it polls about one window and then
+    // parks, leaving the count; over the bound it never polls
+    let (lb, st) = pair("polltail");
+    let st = Arc::new(st);
+    rt().block_on(async move {
+        let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("sock");
+        let waiting = Arc::new(AtomicUsize::new(0));
+        sock.waiting = Arc::clone(&waiting);
+        sock.poll_window = TEST_WINDOW;
+        // DENY: switched off, a body packet arms nothing
+        sock.tail_window = Duration::ZERO;
+        sock.arm_tail();
+        assert!(!sock.polling(), "the tail is off");
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        sock.tail_window = TEST_WINDOW;
+        // DENY: an open Dispatch window stays a Dispatch window (its spin, not the tail's poll)
+        sock.arm_poll();
+        sock.arm_tail();
+        assert!(sock.polling() && !sock.tail.load(Ordering::Relaxed));
+        assert_eq!(waiting.load(Ordering::Relaxed), 1);
+        st.send(b"answer").expect("storage answers");
+        assert_eq!(packet(sock.recv().await), b"answer");
+        // ALLOW: body packets in order; each closes the tail and leaves the count
+        for i in 0..100u32 {
+            sock.arm_tail();
+            assert!(sock.polling() && sock.tail.load(Ordering::Relaxed));
+            assert_eq!(
+                waiting.load(Ordering::Relaxed),
+                1,
+                "a tailing session waits"
+            );
+            st.send(&i.to_be_bytes()).expect("storage sends");
+            assert_eq!(packet(sock.recv().await), i.to_be_bytes());
+            assert!(!sock.polling(), "the packet closed the tail");
+            assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        }
+        // ALLOW: the tail yields. The packet comes from a task of this same thread, which runs only if the polling
+        // receive yields; without the yield it would wait for the window to pass
+        sock.arm_tail();
+        let peer = Arc::clone(&st);
+        let woken = tokio::spawn(async move {
+            peer.send(b"from the woken task").expect("the task sends");
+        });
+        let t = Instant::now();
+        assert_eq!(packet(sock.recv().await), b"from the woken task");
+        assert!(
+            t.elapsed() < TEST_WINDOW / 2,
+            "the task ran while the tail polled: {:?}",
+            t.elapsed()
+        );
+        woken.await.expect("harness: the task");
+        // DENY: nothing comes; the tail polls about one window, then parks and leaves the count
+        sock.arm_tail();
+        let spent = idle_receive(&mut sock).await;
+        assert!(!sock.polling(), "the tail passed");
+        assert_eq!(
+            waiting.load(Ordering::Relaxed),
+            0,
+            "a passed tail leaves the count"
+        );
+        assert!(
+            spent >= TEST_WINDOW / 4 && spent < TEST_WINDOW * 2,
+            "a poll of about one window, then a park: {spent:?} on CPU in four windows"
+        );
+        // DENY: more sessions waiting than POLL_MAX_WAITING: an armed tail does not poll
+        waiting.store(POLL_MAX_WAITING, Ordering::Relaxed);
+        sock.arm_tail();
+        let spent = idle_receive(&mut sock).await;
+        assert!(
+            spent < TEST_WINDOW / 4,
+            "over the bound a receive parks without polling: {spent:?}"
+        );
+        st.send(b"over").expect("storage sends");
+        assert_eq!(packet(sock.recv().await), b"over");
+        assert_eq!(waiting.load(Ordering::Relaxed), POLL_MAX_WAITING);
+    });
+}
+
+#[test]
+fn the_tail_switch_reads_0_and_1_and_keeps_the_default_otherwise() {
+    use std::ffi::OsStr;
+    let default = cfg!(target_arch = "x86_64");
+    assert_eq!(tail_wanted(None), default);
+    assert!(!tail_wanted(Some(OsStr::new("0"))));
+    assert!(tail_wanted(Some(OsStr::new("1"))));
+    assert_eq!(tail_wanted(Some(OsStr::new("yes"))), default);
+}
+
+#[test]
 fn the_drain_after_the_session_drops_is_bounded_and_ends() {
     // Conn::drop shuts the lb's write side (storage reads EOF), and a short drain thread keeps the socket open while it
     // discards what storage still sends, so storage reads the lb's last frame rather than a reset. The oracle is
