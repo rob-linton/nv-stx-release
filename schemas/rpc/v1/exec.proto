@@ -117,8 +117,21 @@ message TargetIdentity {
     BucketTarget bucket = 9;                  // bucket ops: CreateBucket (PR2b) / DeleteBucket (PR2c), unary
     PrincipalTarget principal = 10;           // S1.14 task 3 (pilot): CreateTenantPrincipal, unary
     MetadataTarget metadata = 7;              // S4.6 tagging slice 2: Put/DeleteObjectTagging, unary (§3.10 Metadata)
+    WriterLockTarget writer_lock = 11;        // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release, unary
   }
   reserved 6;                                 // copy (§3.10, §3.15)
+}
+
+// S4.6 writer locks (pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One SEAM-06 §3.13 lock operation
+// on one exact key, carrying a SEAM-14 kind 15 WriterLock token with exactly LOCK. The Dispatch's op is the 2-byte
+// big-endian S3OperationId of its operation (58, 59, 60). Unary; answered WriterLockDone. No feature bit: a storage
+// release without this member refuses the unknown target (INV-RPC-05), so every version mix fails closed.
+message WriterLockTarget {
+  uint32 op = 1;                              // WriterLockOp: 1 ACQUIRE, 2 HEARTBEAT, 3 RELEASE; 0 and others refused
+  bytes bucket = 2;                           // 16-byte BucketId
+  bytes key = 3;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
+  bytes lock_token = 4;                       // HEARTBEAT, RELEASE: the SEAM-06 §3.8 token, exactly 210 bytes (secret
+                                              // class: Debug shows the length); ACQUIRE: empty
 }
 
 // S4.6 tagging slice 2 (the SEAM-08 §3.10 row is owed in the docs PR). A write of one resolved version's metadata,
@@ -146,11 +159,15 @@ message PrincipalTarget {
 // same target; storage mints the BucketId of a created bucket (SEAM-02 §3.2 BucketKind is storage-issued).
 message BucketTarget {
   uint32 op = 1;                              // BucketOp: 1 CREATE, 2 DELETE, 3 PUT_POLICY, 4 DELETE_POLICY,
-                                              // 5 PUT_VERSIONING; others refused
+                                              // 5 PUT_VERSIONING, 6 CREATE_GRANT, 7 REVOKE_GRANT; others refused
   bytes name = 2;                             // CREATE: the bucket name, 3..=63 bytes exactly as signed; empty otherwise
   bytes bucket = 3;                           // every op but CREATE: 16-byte BucketId; empty for CREATE
   bytes document = 4;                         // PUT_POLICY: the SEAM-14 §3.13 document, 1..=20,480 bytes;
                                               // PUT_VERSIONING: 1 byte, 2 Enabled or 3 Suspended; empty otherwise
+  // WP-D2-05 task 2 PR-2 (pilot; the SEAM-08 §3.10 rows are owed in lane nv-stx's docs PR): the destination-grant
+  // writes of SEAM-14 §3.16. The Dispatch's op is S3OperationId 56 (CREATE_GRANT) or 57 (REVOKE_GRANT).
+  bytes release_digest = 5;                   // CREATE_GRANT: the extension release's 32-byte digest; empty otherwise
+  bytes grant_id = 6;                         // REVOKE_GRANT: the 16-byte DestinationGrantId; empty otherwise
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot
@@ -345,7 +362,19 @@ message Outcome {
     MetaDone meta = 4;                        // pilot multipart: a Create or Abort that committed (§3.9)
     BucketDone bucket = 5;                    // bucket ops: a CreateBucket or DeleteBucket that committed
     PrincipalDone principal = 6;              // S1.14 task 3 (pilot): a CreateTenantPrincipal that committed
+    WriterLockDone writer_lock = 7;           // S4.6 writer locks (pilot): a lock operation that committed
   }
+}
+
+// S4.6 writer locks (pilot): the lock record a committed WriterLockTarget left. The new token is a bearer secret,
+// carried once from storage to the lb: never logged (Debug shows its length), wiped on drop.
+message WriterLockDone {
+  uint32 state = 1;                           // SEAM-06 §3.6 LockState: 1 ACTIVE (acquire, heartbeat), 4 RELEASED
+  uint64 fencing_counter = 2;                 // >= 1
+  uint64 namespace_epoch = 3;                 // >= 1
+  uint64 heartbeat_seq = 4;                   // the record's heartbeat_seq after the operation
+  bytes lock_token = 5;                       // ACQUIRE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty
+  bytes commit_id = 6;                        // 16-byte CommitId, storage-minted for this transaction
 }
 
 // The one message that carries a new S3 secret (SEAM-07 INV-S3-39 pilot exception, XO ruling (a), 7 November 2026):
@@ -360,6 +389,8 @@ message PrincipalDone {
 message BucketDone {
   bytes bucket = 1;                           // 16-byte BucketId: the one storage minted (CREATE) or the target's (DELETE)
   bytes commit_id = 2;                        // 16-byte CommitId, storage-minted for this transaction
+  bytes grant_id = 3;                         // WP-D2-05 task 2 PR-2: CREATE_GRANT's storage-minted 16-byte
+                                              // DestinationGrantId; empty for every other op
 }
 
 message PartStaged {

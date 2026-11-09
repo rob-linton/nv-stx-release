@@ -1,0 +1,30 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body for SEAM-14 §3.16 `destination-grant.v1` (WP-D2-05 task 2): DestinationGrant `0x44`
+// (`schema_id` 0x0321, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by `grant_id:id128`. The
+// namespace owner grants an extension release the right to write derived output into one bucket of the same
+// namespace (MKT §4 L151; cross-namespace grants are refused at creation, SEAM-14 §3.16). Decode rules R1, R2 and R4
+// (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership (tenant, namespace) is in the §3.5 value header, never in
+// the body (INV-MD-05), so another tenant's grant is never read under this scope. A revoke rewrites the row with
+// `state` 2 and `generation` + 1; the row is never deleted while a job may name it. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0321, family 0x44.
+message DestinationGrant {
+  bytes grant_id = 1;             // DestinationGrantId (SEAM-02 0x00D8 `gt`), 16 B, never all-zero; equal to the key's
+  bytes bucket = 2;               // the destination BucketId, 16 B, never all-zero; a bucket of this namespace
+  bytes release_digest = 3;       // the extension release the grant names, 32 B, never all-zero (until PluginBinding)
+  bytes binding_id = 4;           // BindingId (SEAM-02 0x0043), 16 B, or empty until PluginBinding lands
+  uint64 binding_generation = 5;  // 0 exactly when binding_id is empty
+  repeated string actions = 6;    // 1..=8 SEAM-14 ActionIds, no duplicates; must include `nvstx:derived.create`
+  reserved 7;                     // folder_prefix (SEAM-14 §3.16), a later slice
+  bytes granted_by = 8;           // the granting PrincipalId (SEAM-02), 16 B, never all-zero
+  uint64 created_ms = 9;          // Unix ms on trusted time, >= 1
+  uint64 expires_at_ms = 10;      // Unix ms on trusted time; 0 = no expiry; otherwise > created_ms
+  uint64 generation = 11;         // >= 1; + 1 on every rewrite (a revoke)
+  uint32 state = 12;              // 1 active, 2 revoked; nothing else
+  uint64 revoked_ms = 13;         // Unix ms of the revoke; 0 exactly when state is active
+}
