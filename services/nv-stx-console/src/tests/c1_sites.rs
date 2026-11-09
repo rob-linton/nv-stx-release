@@ -11,6 +11,18 @@
 //! - Site 1 (INV-CON-35): a create the pre-authentication budget refuses writes no C1 record and nothing at all.
 //! - No secret bytes: the records of a whole ceremony hold no user code, no `device_code` (text or raw), no access token
 //!   and no password, and the route records of the table hold no token or password.
+//!
+//! The enrollment refusals that write state (nv-stx3's rulings, 9 November 2026) are three more rows of the table:
+//! approve's counted fingerprint mismatch (`con.enrollment.mismatch`), an expiry observed by approve
+//! (`con.enrollment.expired`) and a redeem's re-delivery (`con.enrollment.redeemed`, `delivery` 2). Beside them:
+//! - the transition to Expired writes one record for each observer (approve, deny, redeem), and a second look at the
+//!   Expired authorization writes nothing at all (DENY: the expiry's failed batch is a row of the DENY test);
+//! - a mismatch's record holds both fingerprints and no key bytes, and the third mismatch also records the expiry;
+//! - pending and slow_down polls write no C1 record (their poll metric is owed: the console has no metrics path), and
+//!   the third slow_down records the expiry;
+//! - the first redeem records `delivery` 1 and its re-delivery 2; approve counts the delegated names that are not
+//!   §3.5.3 groups (`unrecognized_count`); and none of these records holds a user code, a `device_code`, a token, a
+//!   password or the card's key bytes.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -32,7 +44,8 @@ use crate::api::Console;
 use crate::api::enroll::unb64;
 use crate::store::tests::{BOOT_A, BOOT_B, C1View, c1_view, scratch};
 use crate::store::{
-    AuthState, ConsoleStore, Enrollment, JOURNAL_FILE, Rec, TxnError, set_boot_id_for_test,
+    AuthState, ConsoleStore, DeviceAuthorization, Enrollment, JOURNAL_FILE, Rec, TxnError,
+    set_boot_id_for_test,
 };
 use crate::{TLS_CERT_FILE, init, prepare};
 
@@ -62,9 +75,15 @@ enum Site {
     Artifact,
     Bundle,
     CoreBootstrap,
+    /// Approve's counted fingerprint mismatch (the first).
+    Mismatch,
+    /// Approve observing an authorization past its TTL.
+    Expiry,
+    /// A repeat redeem re-delivering the stored credential.
+    Redeliver,
 }
 
-const SITES: [Site; 14] = [
+const SITES: [Site; 17] = [
     Site::Create,
     Site::Approve,
     Site::Deny,
@@ -79,6 +98,9 @@ const SITES: [Site; 14] = [
     Site::Artifact,
     Site::Bundle,
     Site::CoreBootstrap,
+    Site::Mismatch,
+    Site::Expiry,
+    Site::Redeliver,
 ];
 
 /// A served console, signed in as the first administrator.
@@ -179,7 +201,13 @@ fn of_request(e: &Enrollment, rq: &str) -> Vec<C1View> {
 /// What a site's route needs written before it: the card node's registration with the groups it must delegate.
 fn seed(d: &Path, site: Site, node: &str) {
     let groups: &[&str] = match site {
-        Site::Create | Site::Approve | Site::Deny | Site::Redeem => return,
+        Site::Create
+        | Site::Approve
+        | Site::Deny
+        | Site::Redeem
+        | Site::Mismatch
+        | Site::Expiry
+        | Site::Redeliver => return,
         Site::Patch => &["observe"],
         Site::Job => &["packages"],
         _ => &["dev"],
@@ -216,6 +244,42 @@ fn approval(card: &Card) -> serde_json::Value {
     serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["observe", "dev"], "reason": "lab"})
 }
 
+/// `card`'s approval with `expected` in place of its fingerprint.
+fn mismatched(card: &Card, expected: &str) -> serde_json::Value {
+    let mut v = approval(card);
+    v["expected_fingerprint"] = serde_json::json!(expected);
+    v
+}
+
+/// A well-formed v1 fingerprint that is not `card`'s: its key under another node.
+fn other_fingerprint(card: &Card) -> NodeFingerprint {
+    NodeFingerprint::compute(&[0x5e; 16], card.spki()).unwrap()
+}
+
+/// `card`'s fingerprint bytes.
+fn fingerprint_bytes(card: &Card) -> Vec<u8> {
+    NodeFingerprint::parse_display(&card.fingerprint())
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+}
+
+/// Harness: moves authorization `dz` past its TTL (its stored state unchanged), so the next route to look at it observes
+/// the expiry.
+fn age_out(b: &Bed, dz: &str) {
+    let aged: Result<(), TxnError<()>> = b.held.store().transact(|e| {
+        let a = e.authorization(dz).unwrap().clone();
+        Ok((
+            vec![Rec::Authorization(DeviceAuthorization {
+                expires_unix_ms: 1,
+                ..a
+            })],
+            (),
+        ))
+    });
+    assert!(aged.is_ok());
+}
+
 /// A dev session pinning `node`, answered 201: its ID.
 async fn session(b: &Bed, node: &str) -> String {
     let (st, body) = b
@@ -246,8 +310,14 @@ async fn prelude(site: Site, b: &Bed, card: &Card, node: &str) -> Ctx {
     let mut ctx = Ctx::default();
     match site {
         Site::Create | Site::Job | Site::DevCreate => {}
-        Site::Approve | Site::Deny => (ctx.dz, ctx.device_code) = create(b, card).await,
-        Site::Redeem => {
+        Site::Approve | Site::Deny | Site::Mismatch => {
+            (ctx.dz, ctx.device_code) = create(b, card).await;
+        }
+        Site::Expiry => {
+            (ctx.dz, ctx.device_code) = create(b, card).await;
+            age_out(b, &ctx.dz);
+        }
+        Site::Redeem | Site::Redeliver => {
             (ctx.dz, ctx.device_code) = create(b, card).await;
             let (st, body) = b
                 .ask(post(
@@ -257,6 +327,16 @@ async fn prelude(site: Site, b: &Bed, card: &Card, node: &str) -> Ctx {
                 ))
                 .await;
             assert_eq!(st, 200, "{body}");
+            if site == Site::Redeliver {
+                let (st, body) = b
+                    .ask(post(
+                        &format!("{AUTHS}/{}/redeem", ctx.dz),
+                        None,
+                        &card.redeem(&ctx.dz, &ctx.device_code, 1),
+                    ))
+                    .await;
+                assert_eq!(st, 200, "{body}");
+            }
         }
         Site::Patch => {
             let (st, body) = b
@@ -298,7 +378,19 @@ fn request(site: Site, b: &Bed, card: &Card, node: &str, ctx: &Ctx) -> String {
     };
     match site {
         Site::Create => post(AUTHS, None, &card.create_at(IDENTITY, None, 0)),
-        Site::Approve => post(&format!("{AUTHS}/{}/approve", ctx.dz), t, &approval(card)),
+        Site::Approve | Site::Expiry => {
+            post(&format!("{AUTHS}/{}/approve", ctx.dz), t, &approval(card))
+        }
+        Site::Mismatch => post(
+            &format!("{AUTHS}/{}/approve", ctx.dz),
+            t,
+            &mismatched(card, &other_fingerprint(card).display()),
+        ),
+        Site::Redeliver => post(
+            &format!("{AUTHS}/{}/redeem", ctx.dz),
+            None,
+            &card.redeem(&ctx.dz, &ctx.device_code, 2),
+        ),
         Site::Deny => post(
             &format!("{AUTHS}/{}/deny", ctx.dz),
             t,
@@ -412,6 +504,7 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
                 node_id: card_b,
                 // observe 1, dev 7: the codes, ascending
                 action_groups: vec![1, 7],
+                unrecognized_count: 0,
             }),
         ),
         Site::Deny => w(
@@ -431,6 +524,45 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
                 authorization_id: dz(&ctx.dz),
                 node_id: card_b,
                 binding_id: Vec::new(),
+                delivery: 1,
+            }),
+        ),
+        Site::Mismatch => Want {
+            denied: Some("CON_FINGERPRINT_MISMATCH"),
+            ..w(
+                "con.enrollment.mismatch",
+                41,
+                true,
+                Details::ConEnrollmentMismatch(p::ConEnrollmentMismatch {
+                    authorization_id: dz(&ctx.dz),
+                    node_id: card_b,
+                    expected_fingerprint: other_fingerprint(card).as_bytes().to_vec(),
+                    presented_fingerprint: fingerprint_bytes(card),
+                }),
+            )
+        },
+        Site::Expiry => Want {
+            denied: Some("CON_AUTHORIZATION_EXPIRED"),
+            ..w(
+                "con.enrollment.expired",
+                41,
+                true,
+                Details::ConEnrollmentExpired(p::ConEnrollmentExpired {
+                    authorization_id: dz(&ctx.dz),
+                    node_id: card_b,
+                    observed_by: 1,
+                }),
+            )
+        },
+        Site::Redeliver => w(
+            "con.enrollment.redeemed",
+            43,
+            false,
+            Details::ConEnrollmentRedeemed(p::ConEnrollmentRedeemed {
+                authorization_id: dz(&ctx.dz),
+                node_id: card_b,
+                binding_id: Vec::new(),
+                delivery: 2,
             }),
         ),
         Site::Patch => w(
@@ -594,6 +726,15 @@ fn state_present(site: Site, ctx: &Ctx, e: &Enrollment) -> bool {
         Site::Artifact => e.artifacts.iter().any(|a| a.session == ctx.ds),
         Site::Bundle => e.bundles.iter().any(|x| x.session == ctx.ds),
         Site::CoreBootstrap => e.core_bootstraps.iter().any(|x| x.session == ctx.ds),
+        Site::Mismatch => e
+            .authorization(&ctx.dz)
+            .is_some_and(|a| a.failed_approvals == 1),
+        Site::Expiry => e
+            .authorization(&ctx.dz)
+            .is_some_and(|a| a.state == AuthState::Expired),
+        Site::Redeliver => e
+            .authorization(&ctx.dz)
+            .is_some_and(|a| a.last_poll_seq == 2),
     }
 }
 
@@ -633,6 +774,10 @@ fn every_site_writes_its_c1_record_in_its_batch_and_an_unknown_outcome_reconcile
             want.admin.then_some(principal.as_str()),
             "{site:?}: the actor"
         );
+        // the job's actor carries the administrator's console session, as approve's and deny's do
+        if matches!(site, Site::Job | Site::Approve | Site::Deny) {
+            assert!(hit.session.is_some(), "{site:?}: the actor's session");
+        }
         assert_eq!(
             hit.event.details.as_ref().and_then(|x| x.details.as_ref()),
             Some(&want.details),
@@ -665,7 +810,8 @@ fn last_frame(bytes: &[u8], from: usize) -> (usize, usize) {
 #[test]
 fn a_failed_batch_leaves_neither_the_state_nor_its_record() {
     let node = NodeId::from_bytes([0x54; 16]).unwrap().to_text();
-    for site in [Site::Approve, Site::Job, Site::Build] {
+    // ... and the expiry's write (nv-stx3's rulings, 9 November 2026): neither the Expired state nor its record
+    for site in [Site::Approve, Site::Job, Site::Build, Site::Expiry] {
         let card = Card::with_node(0x55);
         let (d, _, _, ctx, rq) = faulted(site, &card, &node, "c1-deny");
         let bytes = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
@@ -873,4 +1019,408 @@ fn the_ceremony_records_hold_no_user_code_device_code_token_or_password() {
         b.server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- the enrollment refusals that write state (nv-stx3's rulings, 9 November 2026) ----
+
+/// A fresh console signed in as its first administrator, on its own runtime: `f` runs against it and its journal file.
+fn on_bed<F: std::future::Future<Output = ()>>(
+    tag: &str,
+    f: impl FnOnce(Bed, std::path::PathBuf) -> F,
+) {
+    let d = scratch(tag);
+    set_boot_id_for_test(&d, BOOT_A);
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async { f(Bed::up(&d).await, d.join(JOURNAL_FILE)).await });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The C1 records of kind `kind` in `b`'s store.
+fn records_of(b: &Bed, kind: &str) -> Vec<C1View> {
+    b.held
+        .store()
+        .read(|e| c1_view(e).into_iter().filter(|v| v.kind == kind).collect())
+        .unwrap()
+}
+
+/// The whole C1 chain's event bytes, and its length.
+fn chain(b: &Bed) -> (Vec<u8>, usize) {
+    b.held
+        .store()
+        .read(|e| {
+            (
+                e.c1.iter().flat_map(|r| r.event.clone()).collect(),
+                e.c1.len(),
+            )
+        })
+        .unwrap()
+}
+
+/// The details of `v`.
+fn details(v: &C1View) -> Option<&Details> {
+    v.event.details.as_ref().and_then(|x| x.details.as_ref())
+}
+
+/// The route that observes an expiry.
+#[derive(Clone, Copy, Debug)]
+enum Observer {
+    Approve,
+    Deny,
+    Redeem,
+}
+
+/// The transition to Expired writes exactly one `con.enrollment.expired` record, by whichever route observes it
+/// (table-driven: approve 1 / audit code 41 / the administrator, deny 2 / 42 / the administrator, redeem 3 / 43 /
+/// anonymous), with the Expired state in its batch. DENY: a second look at the authorization, already Expired, answers
+/// the same 410 and writes nothing at all: no state, no record, not one journal byte.
+#[test]
+fn the_transition_to_expired_writes_one_record_per_observer_and_a_second_look_writes_nothing() {
+    on_bed("c1-expiry", |b, journal_file| async move {
+        for (i, (observer, observed_by, action, admin)) in [
+            (Observer::Approve, 1, 41, true),
+            (Observer::Deny, 2, 42, true),
+            (Observer::Redeem, 3, 43, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let card = Card::with_node(0x70 + u8::try_from(i).unwrap());
+            let (dz, device_code) = create(&b, &card).await;
+            age_out(&b, &dz);
+            let look = |seq: u64| match observer {
+                Observer::Approve => post(
+                    &format!("{AUTHS}/{dz}/approve"),
+                    Some(&b.token),
+                    &approval(&card),
+                ),
+                Observer::Deny => post(
+                    &format!("{AUTHS}/{dz}/deny"),
+                    Some(&b.token),
+                    &serde_json::json!({"reason": "late"}),
+                ),
+                Observer::Redeem => post(
+                    &format!("{AUTHS}/{dz}/redeem"),
+                    None,
+                    &card.redeem(&dz, &device_code, seq),
+                ),
+            };
+            let before = records_of(&b, "con.enrollment.expired").len();
+            let (st, body) = b.ask(look(1)).await;
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (410, "CON_AUTHORIZATION_EXPIRED"),
+                "{observer:?}: {body}"
+            );
+            let all = records_of(&b, "con.enrollment.expired");
+            assert_eq!(all.len(), before + 1, "{observer:?}: one record");
+            let r = all.last().unwrap();
+            assert_eq!(
+                (r.action, r.denied.as_deref()),
+                (action, Some("CON_AUTHORIZATION_EXPIRED")),
+                "{observer:?}"
+            );
+            assert_eq!(
+                r.principal.as_deref(),
+                admin.then_some(b.principal.as_str()),
+                "{observer:?}: the actor"
+            );
+            assert_eq!(
+                details(r),
+                Some(&Details::ConEnrollmentExpired(p::ConEnrollmentExpired {
+                    authorization_id: DeviceAuthorizationId::parse_text(&dz)
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec(),
+                    node_id: card.node.as_bytes().to_vec(),
+                    observed_by,
+                })),
+                "{observer:?}"
+            );
+            assert_eq!(
+                b.held
+                    .store()
+                    .read(|e| e.authorization(&dz).map(|a| a.state))
+                    .unwrap(),
+                Some(AuthState::Expired),
+                "{observer:?}: the state beside its record"
+            );
+            // DENY: the second look writes nothing
+            let journal = std::fs::read(&journal_file).unwrap();
+            let (_, len) = chain(&b);
+            let (st, body) = b.ask(look(2)).await;
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (410, "CON_AUTHORIZATION_EXPIRED"),
+                "{observer:?}: {body}"
+            );
+            assert_eq!(chain(&b).1, len, "{observer:?}: no second record");
+            assert_eq!(
+                std::fs::read(&journal_file).unwrap(),
+                journal,
+                "{observer:?}: a second look writes nothing"
+            );
+        }
+        b.server.abort();
+    });
+}
+
+/// Approve's counted mismatch writes `con.enrollment.mismatch`: denied `CON_FINGERPRINT_MISMATCH` by the administrator,
+/// holding the administrator's expected fingerprint (empty when the text is not one) and the card's presented one, and
+/// never the card's key bytes. The third mismatch expires the authorization and also writes its expiry record
+/// (observed by approve); a fourth look writes nothing.
+#[test]
+fn a_fingerprint_mismatch_records_both_fingerprints_and_the_third_also_records_the_expiry() {
+    on_bed("c1-mismatch", |b, _| async move {
+        let card = Card::with_node(0x74);
+        let (dz, _) = create(&b, &card).await;
+        let approve = format!("{AUTHS}/{dz}/approve");
+        let other = other_fingerprint(&card);
+        let ids = (
+            DeviceAuthorizationId::parse_text(&dz)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            card.node.as_bytes().to_vec(),
+        );
+        let want = |expected: Vec<u8>| {
+            Details::ConEnrollmentMismatch(p::ConEnrollmentMismatch {
+                authorization_id: ids.0.clone(),
+                node_id: ids.1.clone(),
+                expected_fingerprint: expected,
+                presented_fingerprint: fingerprint_bytes(&card),
+            })
+        };
+        for (n, expected) in [(1, other.display()), (2, "nvfp1:not-this-card".to_owned())] {
+            let (_, body) = b
+                .ask(post(
+                    &approve,
+                    Some(&b.token),
+                    &mismatched(&card, &expected),
+                ))
+                .await;
+            assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
+            let all = records_of(&b, "con.enrollment.mismatch");
+            assert_eq!(all.len(), n);
+            let r = all.last().unwrap();
+            assert_eq!(
+                (r.action, r.denied.as_deref(), r.principal.as_deref()),
+                (
+                    41,
+                    Some("CON_FINGERPRINT_MISMATCH"),
+                    Some(b.principal.as_str())
+                )
+            );
+            let bytes = if n == 1 {
+                other.as_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(details(r), Some(&want(bytes)));
+        }
+        assert!(records_of(&b, "con.enrollment.expired").is_empty());
+        // the third mismatch: its record and the expiry's, with the Expired state
+        let (_, body) = b
+            .ask(post(
+                &approve,
+                Some(&b.token),
+                &mismatched(&card, &other.display()),
+            ))
+            .await;
+        assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
+        assert_eq!(records_of(&b, "con.enrollment.mismatch").len(), 3);
+        let expired = records_of(&b, "con.enrollment.expired");
+        let [x] = expired.as_slice() else {
+            panic!("one expiry record: {expired:?}")
+        };
+        assert_eq!(
+            details(x),
+            Some(&Details::ConEnrollmentExpired(p::ConEnrollmentExpired {
+                authorization_id: ids.0.clone(),
+                node_id: ids.1.clone(),
+                observed_by: 1,
+            }))
+        );
+        assert_eq!(
+            b.held
+                .store()
+                .read(|e| e.authorization(&dz).map(|a| a.state))
+                .unwrap(),
+            Some(AuthState::Expired)
+        );
+        // a fourth look: expired, nothing written
+        let (_, len) = chain(&b);
+        let (st, body) = b
+            .ask(post(&approve, Some(&b.token), &approval(&card)))
+            .await;
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (410, "CON_AUTHORIZATION_EXPIRED"),
+            "{body}"
+        );
+        assert_eq!(chain(&b).1, len);
+        // NO KEY BYTES: neither the card's SubjectPublicKeyInfo nor its EC point is in the chain
+        let (events, _) = chain(&b);
+        let spki = card.spki();
+        assert!(!contains(&events, spki));
+        assert!(!contains(&events, &spki[spki.len() - 65..]));
+        b.server.abort();
+    });
+}
+
+/// Pending and slow_down polls are poll bookkeeping: no C1 record (nv-stx3's ruling, 9 November 2026; their poll
+/// metric `nvstx_console_enrollment_polls_total{outcome}` is owed, the console has no metrics path). The third
+/// slow_down is the transition to Expired and writes its one record, observed by redeem, anonymous.
+#[test]
+fn pending_and_slow_down_polls_write_no_c1_record_and_the_third_slow_down_records_the_expiry() {
+    on_bed("c1-polls", |b, _| async move {
+        let card = Card::with_node(0x75);
+        let (dz, device_code) = create(&b, &card).await;
+        let redeem = format!("{AUTHS}/{dz}/redeem");
+        let (_, len) = chain(&b);
+        for (seq, want) in [
+            (1, (400, "CON_AUTHORIZATION_PENDING")),
+            (2, (400, "CON_AUTHORIZATION_SLOW_DOWN")),
+            (3, (400, "CON_AUTHORIZATION_SLOW_DOWN")),
+        ] {
+            let (st, body) = b
+                .ask(post(&redeem, None, &card.redeem(&dz, &device_code, seq)))
+                .await;
+            assert_eq!((st, code(&body).as_str()), want, "poll {seq}: {body}");
+            assert_eq!(chain(&b).1, len, "poll {seq}: no C1 record");
+        }
+        // the poll bookkeeping was written (the slow_downs count, the poll_seq)
+        assert_eq!(
+            b.held
+                .store()
+                .read(|e| e
+                    .authorization(&dz)
+                    .map(|a| (a.slow_downs, a.last_poll_seq)))
+                .unwrap(),
+            Some((2, 3))
+        );
+        let (st, body) = b
+            .ask(post(&redeem, None, &card.redeem(&dz, &device_code, 4)))
+            .await;
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (410, "CON_AUTHORIZATION_EXPIRED"),
+            "{body}"
+        );
+        assert_eq!(chain(&b).1, len + 1);
+        let expired = records_of(&b, "con.enrollment.expired");
+        let [x] = expired.as_slice() else {
+            panic!("one expiry record: {expired:?}")
+        };
+        assert_eq!((x.action, x.principal.as_deref()), (43, None));
+        assert!(matches!(
+            details(x),
+            Some(Details::ConEnrollmentExpired(e)) if e.observed_by == 3
+        ));
+        b.server.abort();
+    });
+}
+
+/// The first redeem records `delivery` 1 and its re-delivery (byte-identical body) `delivery` 2; approve counts the
+/// delegated names that are not §3.5.3 groups (`unrecognized_count`; nv-stx3's ruling, case (a): such a name grants
+/// nothing) beside the groups' codes. NO SECRETS: with a mismatch and an expiry as well, the chain holds no user code
+/// (shown or undashed), no `device_code` (text or raw), no access token, no password and no card key bytes.
+#[test]
+fn redeem_records_its_delivery_unrecognized_names_are_counted_and_no_record_holds_a_secret() {
+    on_bed("c1-delivery", |b, _| async move {
+        let card = Card::with_node(0x76);
+        let mut create_body = card.create_at(IDENTITY, None, 0);
+        create_body["requested_actions"] = serde_json::json!(["dev", "observe", "frobnicate"]);
+        let (st, body) = b.ask(post(AUTHS, None, &create_body)).await;
+        assert_eq!(st, 201, "{body}");
+        let v = val(&body);
+        let dz = v["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code = v["device_code"].as_str().unwrap().to_owned();
+        let user_code = v["user_code"].as_str().unwrap().to_owned();
+        let approve = format!("{AUTHS}/{dz}/approve");
+        // a counted mismatch first
+        let (_, body) = b
+            .ask(post(
+                &approve,
+                Some(&b.token),
+                &mismatched(&card, &other_fingerprint(&card).display()),
+            ))
+            .await;
+        assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
+        // approve with a name that is not a group: recorded as observe's code, and counted
+        let mut with_unknown = approval(&card);
+        with_unknown["delegated_actions"] =
+            serde_json::json!(["observe", "frobnicate", "frobnicate"]);
+        let (st, body) = b.ask(post(&approve, Some(&b.token), &with_unknown)).await;
+        assert_eq!(st, 200, "{body}");
+        let approved = records_of(&b, "con.enrollment.approved");
+        let [a] = approved.as_slice() else {
+            panic!("one approved record: {approved:?}")
+        };
+        assert!(matches!(
+            details(a),
+            Some(Details::ConEnrollmentApproved(x))
+                if x.action_groups == [1] && x.unrecognized_count == 1
+        ));
+        // the first redeem, then its re-delivery
+        let redeem = format!("{AUTHS}/{dz}/redeem");
+        let (st, first) = b
+            .ask(post(&redeem, None, &card.redeem(&dz, &device_code, 1)))
+            .await;
+        assert_eq!(st, 200, "{first}");
+        let (st, again) = b
+            .ask(post(&redeem, None, &card.redeem(&dz, &device_code, 2)))
+            .await;
+        assert_eq!((st, again.as_str()), (200, first.as_str()));
+        let deliveries: Vec<u32> = records_of(&b, "con.enrollment.redeemed")
+            .iter()
+            .map(|r| match details(r) {
+                Some(Details::ConEnrollmentRedeemed(x)) => x.delivery,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(deliveries, [1, 2]);
+        // an expiry too (another card, observed by redeem)
+        let late = Card::with_node(0x77);
+        let (dz2, code2) = create(&b, &late).await;
+        age_out(&b, &dz2);
+        let (st, body) = b
+            .ask(post(
+                &format!("{AUTHS}/{dz2}/redeem"),
+                None,
+                &late.redeem(&dz2, &code2, 1),
+            ))
+            .await;
+        assert_eq!(st, 410, "{body}");
+        for kind in ["con.enrollment.mismatch", "con.enrollment.expired"] {
+            assert_eq!(records_of(&b, kind).len(), 1, "{kind}");
+        }
+        let (events, _) = chain(&b);
+        let raw_code = unb64(&device_code, true).unwrap();
+        let raw_code2 = unb64(&code2, true).unwrap();
+        let undashed: String = user_code.chars().filter(|c| *c != '-').collect();
+        for (spki, what) in [(card.spki(), "card"), (late.spki(), "late")] {
+            assert!(!contains(&events, spki), "{what}: SPKI");
+            assert!(
+                !contains(&events, &spki[spki.len() - 65..]),
+                "{what}: point"
+            );
+        }
+        for secret in [
+            user_code.as_bytes(),
+            undashed.as_bytes(),
+            device_code.as_bytes(),
+            raw_code.as_slice(),
+            code2.as_bytes(),
+            raw_code2.as_slice(),
+            b.token.as_bytes(),
+            PASSWORD.as_bytes(),
+        ] {
+            assert!(!contains(&events, secret), "a secret in the C1 chain");
+        }
+        b.server.abort();
+    });
 }

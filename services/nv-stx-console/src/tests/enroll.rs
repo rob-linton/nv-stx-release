@@ -73,6 +73,11 @@ impl Card {
         b64(&der, false)
     }
 
+    /// The card's `MK` public key (SubjectPublicKeyInfo DER): the key bytes no record may hold.
+    pub(super) fn spki(&self) -> &[u8] {
+        &self.spki
+    }
+
     pub(super) fn fingerprint(&self) -> String {
         NodeFingerprint::compute(self.node.as_bytes(), &self.spki)
             .unwrap()

@@ -283,21 +283,29 @@ fn answer_job(status: u16, c: &Console, dj: &str) -> Answer {
         .unwrap_or(Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None))
 }
 
-/// `POST S/deployment-jobs` (module doc) by `principal` under `key`.
+/// `POST S/deployment-jobs` (module doc) by `principal` in its console session `session` under `key`.
 pub(super) async fn create(
     c: &Arc<Console>,
     principal: String,
+    session: Option<[u8; 16]>,
     key: String,
     body: Vec<u8>,
 ) -> Answer {
     let c = Arc::clone(c);
-    super::audit::blocking(move || create_blocking(&c, &principal, &key, &body))
+    super::audit::blocking(move || create_blocking(&c, &principal, session, &key, &body))
         .await
         .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
 
+/// The create's body; `session` is the administrator's console session, the `con.job.created` actor's `session_id`.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u8]) -> Answer {
+pub(crate) fn create_blocking(
+    c: &Console,
+    principal: &str,
+    session: Option<[u8; 16]>,
+    key: &str,
+    body: &[u8],
+) -> Answer {
     let Some(req) = parse::<CreateBody>(body) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
@@ -440,7 +448,7 @@ pub(crate) fn create_blocking(c: &Console, principal: &str, key: &str, body: &[u
                 action: audit::ACTION_DEPLOYMENT_JOBS_CREATE,
                 who: audit::Who::Admin {
                     principal: *actor.as_bytes(),
-                    session: None,
+                    session,
                 },
                 what: audit::What::Console,
                 refused: verdict.as_ref().err().copied(),

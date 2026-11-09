@@ -33,8 +33,13 @@
 //! C1 audit (nv-stx3's rulings, 9 November 2026): a create the pre-auth budget admitted, an approve, a deny, a first
 //! redeem and a registered-device PATCH each write their `con.enrollment.requested` / `_approved` / `_denied` /
 //! `_redeemed` or `con.device.updated` record (SEAM-17 audit codes 40-44) in the same batch as the state they record,
-//! so an unknown outcome reconciles by request ID. Their refusals that still write state (a counted fingerprint
-//! mismatch, an expiry, a poll) carry no record yet.
+//! so an unknown outcome reconciles by request ID. The refusals that write state (nv-stx3's rulings, 9 November 2026):
+//! approve's counted fingerprint mismatch writes `con.enrollment.mismatch` (0x000B0020); the transition to Expired
+//! writes `con.enrollment.expired` (0x000B0021) by whichever route observes it (approve, deny, redeem), and a later
+//! look at an authorization already Expired writes no state and no record; a redeem's re-delivery writes
+//! `con.enrollment.redeemed` with `delivery` 2 (the first redeem 1). A pending or slow_down poll and a denied poll
+//! write their poll bookkeeping only, with no C1 record (the poll metric the ruling asks for is owed: the console has no
+//! metrics path).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -54,12 +59,13 @@ use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_telemetry::audit::kinds::{
     CON_BINDING_ADMIN_REMOVED, CON_BINDING_REVOKED, CON_DEVICE_UPDATED, CON_ENROLLMENT_APPROVED,
-    CON_ENROLLMENT_DENIED, CON_ENROLLMENT_REDEEMED, CON_ENROLLMENT_REQUESTED,
+    CON_ENROLLMENT_DENIED, CON_ENROLLMENT_EXPIRED, CON_ENROLLMENT_MISMATCH,
+    CON_ENROLLMENT_REDEEMED, CON_ENROLLMENT_REQUESTED,
 };
 use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_telemetry::audit::proto::{
-    ConDeviceUpdated, ConEnrollmentApproved, ConEnrollmentDenied, ConEnrollmentRedeemed,
-    ConEnrollmentRequested,
+    ConDeviceUpdated, ConEnrollmentApproved, ConEnrollmentDenied, ConEnrollmentExpired,
+    ConEnrollmentMismatch, ConEnrollmentRedeemed, ConEnrollmentRequested,
 };
 use nv_stx_types::id::{ConsoleBindingId, DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
@@ -558,6 +564,114 @@ fn group_codes(names: &[String]) -> Vec<u8> {
     codes
 }
 
+/// How many distinct names in `names` are not SEAM-23 §3.5.3 group names: the `unrecognized_count` of
+/// `con.enrollment.approved` (nv-stx3's ruling, 9 November 2026, case (a)). Such a name grants nothing: the card refuses
+/// a redeem body that carries one (`nv-stx-agent` `console_contact.rs`, `ActionGroup::from_name` or
+/// `CON_ACTION_NOT_DELEGATED`), and every console check asks [`RegisteredDevice::delegates`] for a group's own name.
+fn unrecognized_count(names: &[String]) -> u32 {
+    let mut unknown: Vec<&str> = names
+        .iter()
+        .filter(|n| ActionGroup::from_name(n).is_none())
+        .map(String::as_str)
+        .collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    u32::try_from(unknown.len()).unwrap_or(u32::MAX)
+}
+
+/// `con.enrollment.redeemed`'s `delivery` (nv-stx3's ruling, 9 November 2026): the first redeem (the consumption) ...
+const DELIVERY_FIRST: u32 = 1;
+/// ... and a repeat redeem with a valid proof that re-delivers the stored credential (INV-CON-06).
+const DELIVERY_REDELIVERY: u32 = 2;
+
+/// The `con.enrollment.redeemed` draft (audit code 43) of `a`'s redeem registering `d`, `delivery` 1 or 2: actor
+/// anonymous, as at create; the binding ID is the one `d` holds, unknown until the card's HELLO names it.
+fn redeemed_draft(
+    a: &DeviceAuthorization,
+    d: &RegisteredDevice,
+    delivery: u32,
+) -> Result<super::audit::Draft, ErrorCode> {
+    let binding = d
+        .binding_id
+        .as_deref()
+        .map(ConsoleBindingId::parse_text)
+        .transpose()
+        .map_err(|_| err::ERR_INTERNAL)?
+        .map(|b| *b.as_bytes());
+    let (dz_b, node_b) = ids_of(a)?;
+    Ok(device_draft(
+        CON_ENROLLMENT_REDEEMED,
+        super::audit::ACTION_DEVICE_AUTHORIZATIONS_REDEEM,
+        super::audit::Who::Anonymous,
+        node_b,
+        binding,
+        Details::ConEnrollmentRedeemed(ConEnrollmentRedeemed {
+            authorization_id: dz_b.to_vec(),
+            node_id: node_b.to_vec(),
+            binding_id: binding.map(|b| b.to_vec()).unwrap_or_default(),
+            delivery,
+        }),
+    ))
+}
+
+/// `con.enrollment.expired`'s `observed_by`: the route that saw the transition (nv-stx3's ruling, 9 November 2026).
+const OBSERVED_BY_APPROVE: u32 = 1;
+const OBSERVED_BY_DENY: u32 = 2;
+const OBSERVED_BY_REDEEM: u32 = 3;
+
+/// The `con.enrollment.expired` draft of `a`'s transition to Expired, as observed by route `observed_by` (its audit
+/// code: 41 approve, 42 deny, 43 redeem) for `who`; outcome denied `CON_AUTHORIZATION_EXPIRED`. Only the caller that
+/// writes the transition (a stored state other than Expired becoming Expired) builds it.
+fn expired_draft(
+    a: &DeviceAuthorization,
+    observed_by: u32,
+    who: super::audit::Who,
+) -> Result<super::audit::Draft, ErrorCode> {
+    let action = match observed_by {
+        OBSERVED_BY_APPROVE => super::audit::ACTION_DEVICE_AUTHORIZATIONS_APPROVE,
+        OBSERVED_BY_DENY => super::audit::ACTION_DEVICE_AUTHORIZATIONS_DENY,
+        _ => super::audit::ACTION_DEVICE_AUTHORIZATIONS_REDEEM,
+    };
+    let (dz_b, node_b) = ids_of(a)?;
+    Ok(super::audit::Draft {
+        refused: Some(con::CON_AUTHORIZATION_EXPIRED),
+        ..device_draft(
+            CON_ENROLLMENT_EXPIRED,
+            action,
+            who,
+            node_b,
+            None,
+            Details::ConEnrollmentExpired(ConEnrollmentExpired {
+                authorization_id: dz_b.to_vec(),
+                node_id: node_b.to_vec(),
+                observed_by,
+            }),
+        )
+    })
+}
+
+/// The records of `a` turning Expired as route `observed_by` saw it: the Expired authorization and its
+/// `con.enrollment.expired` record, in the caller's batch. `None` when `a` is already stored Expired: a later look
+/// writes no state and no record (nv-stx3's ruling, 9 November 2026).
+fn expire(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now: u64,
+    a: &DeviceAuthorization,
+    observed_by: u32,
+    who: super::audit::Who,
+) -> Result<Option<Vec<Rec>>, ErrorCode> {
+    if a.state == AuthState::Expired {
+        return Ok(None);
+    }
+    let record = super::audit::record(e, console_id, now, &expired_draft(a, observed_by, who)?)?;
+    let expired = DeviceAuthorization {
+        state: AuthState::Expired,
+        ..a.clone()
+    };
+    Ok(Some(vec![Rec::Authorization(expired), record]))
+}
+
 /// A pending or approved authorization past its TTL reads as expired.
 fn live_state(a: &DeviceAuthorization, now: u64) -> AuthState {
     match a.state {
@@ -945,15 +1059,20 @@ pub(crate) async fn approve(
             };
             match live_state(a, now) {
                 AuthState::Pending => {}
+                // the transition writes the Expired state with its con.enrollment.expired record; one already stored
+                // Expired writes nothing
                 AuthState::Expired => {
-                    let expired = DeviceAuthorization {
-                        state: AuthState::Expired,
-                        ..a.clone()
+                    return match expire(
+                        e,
+                        c.store.console_id_bytes(),
+                        now,
+                        a,
+                        OBSERVED_BY_APPROVE,
+                        who,
+                    )? {
+                        Some(recs) => Ok((recs, Err(con::CON_AUTHORIZATION_EXPIRED))),
+                        None => Err(con::CON_AUTHORIZATION_EXPIRED),
                     };
-                    return Ok((
-                        vec![Rec::Authorization(expired)],
-                        Err(con::CON_AUTHORIZATION_EXPIRED),
-                    ));
                 }
                 AuthState::Denied => return Err(con::CON_AUTHORIZATION_DENIED),
                 AuthState::Redeemed => return Err(con::CON_AUTHORIZATION_CONSUMED),
@@ -965,7 +1084,9 @@ pub(crate) async fn approve(
                 return Err(con::CON_OWNER_CONFLICT);
             }
             if req.expected_fingerprint != a.fingerprint {
-                // §3.4.6: the third mismatch expires it; each mismatch is counted durably
+                // §3.4.6: the third mismatch expires it; each mismatch is counted durably, with its
+                // con.enrollment.mismatch record (fingerprints only: the administrator's, empty when the text is not
+                // one, and the card's), and the third also with the expiry's record
                 let failed = a.failed_approvals.saturating_add(1);
                 let next = DeviceAuthorization {
                     failed_approvals: failed,
@@ -976,10 +1097,39 @@ pub(crate) async fn approve(
                     },
                     ..a.clone()
                 };
-                return Ok((
-                    vec![Rec::Authorization(next)],
-                    Err(con::CON_FINGERPRINT_MISMATCH),
-                ));
+                let (dz_b, node_b) = ids_of(a)?;
+                let presented = NodeFingerprint::parse_display(&a.fingerprint)
+                    .map_err(|_| err::ERR_INTERNAL)?;
+                let expected = NodeFingerprint::parse_display(&req.expected_fingerprint)
+                    .map(|f| f.as_bytes().to_vec())
+                    .unwrap_or_default();
+                let mut drafts = vec![super::audit::Draft {
+                    refused: Some(con::CON_FINGERPRINT_MISMATCH),
+                    ..device_draft(
+                        CON_ENROLLMENT_MISMATCH,
+                        super::audit::ACTION_DEVICE_AUTHORIZATIONS_APPROVE,
+                        who,
+                        node_b,
+                        None,
+                        Details::ConEnrollmentMismatch(ConEnrollmentMismatch {
+                            authorization_id: dz_b.to_vec(),
+                            node_id: node_b.to_vec(),
+                            expected_fingerprint: expected,
+                            presented_fingerprint: presented.as_bytes().to_vec(),
+                        }),
+                    )
+                }];
+                if next.state == AuthState::Expired {
+                    drafts.push(expired_draft(a, OBSERVED_BY_APPROVE, who)?);
+                }
+                let mut recs = vec![Rec::Authorization(next)];
+                recs.extend(super::audit::records(
+                    e,
+                    c.store.console_id_bytes(),
+                    now,
+                    &drafts,
+                )?);
+                return Ok((recs, Err(con::CON_FINGERPRINT_MISMATCH)));
             }
             if !within_requested(&req.delegated_actions, &a.requested_actions)
                 || !role_delegates(c.store.identity().role, &req.delegated_actions)
@@ -1008,6 +1158,7 @@ pub(crate) async fn approve(
                         authorization_id: dz_b.to_vec(),
                         node_id: node_b.to_vec(),
                         action_groups: group_codes(&approved.delegated_actions),
+                        unrecognized_count: unrecognized_count(&approved.delegated_actions),
                     }),
                 ),
             )?;
@@ -1055,15 +1206,19 @@ pub(crate) async fn deny(
             // §3.4.7: only Pending -> Denied
             match live_state(a, now) {
                 AuthState::Pending => {}
+                // as at approve: the transition with its record, an authorization already Expired nothing
                 AuthState::Expired => {
-                    let expired = DeviceAuthorization {
-                        state: AuthState::Expired,
-                        ..a.clone()
+                    return match expire(
+                        e,
+                        c.store.console_id_bytes(),
+                        now,
+                        a,
+                        OBSERVED_BY_DENY,
+                        who,
+                    )? {
+                        Some(recs) => Ok((recs, Err(con::CON_AUTHORIZATION_EXPIRED))),
+                        None => Err(con::CON_AUTHORIZATION_EXPIRED),
                     };
-                    return Ok((
-                        vec![Rec::Authorization(expired)],
-                        Err(con::CON_AUTHORIZATION_EXPIRED),
-                    ));
                 }
                 AuthState::Denied => return Err(con::CON_AUTHORIZATION_DENIED),
                 AuthState::Redeemed => return Err(con::CON_AUTHORIZATION_CONSUMED),
@@ -1164,38 +1319,61 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                 // §3.4.6: a pending poll inside the interval (5 s, plus 5 s per slow_down so far) is slow_down, and the
                 // third expires the authorization. Counted only after the device_code and the MK proof, so nobody but
                 // the card can spend its slow_downs
+                //
+                // A pending or slow_down poll is poll bookkeeping: no C1 record (nv-stx3's ruling, 9 November 2026);
+                // the third slow_down is the transition to Expired and writes its con.enrollment.expired record
                 AuthState::Pending if too_soon(a, now) => {
                     let slow_downs = a.slow_downs.saturating_add(1);
-                    let (state, answer) = if slow_downs >= MAX_SLOW_DOWNS {
-                        (AuthState::Expired, con::CON_AUTHORIZATION_EXPIRED)
-                    } else {
-                        (AuthState::Pending, con::CON_AUTHORIZATION_SLOW_DOWN)
-                    };
+                    if slow_downs >= MAX_SLOW_DOWNS {
+                        let record = super::audit::record(
+                            e,
+                            c.store.console_id_bytes(),
+                            now,
+                            &expired_draft(a, OBSERVED_BY_REDEEM, super::audit::Who::Anonymous)?,
+                        )?;
+                        return Ok((
+                            vec![
+                                Rec::Authorization(DeviceAuthorization {
+                                    state: AuthState::Expired,
+                                    slow_downs,
+                                    ..polled
+                                }),
+                                record,
+                            ],
+                            Err(con::CON_AUTHORIZATION_EXPIRED),
+                        ));
+                    }
                     Ok((
                         vec![Rec::Authorization(DeviceAuthorization {
-                            state,
                             slow_downs,
                             ..polled
                         })],
-                        Err(answer),
+                        Err(con::CON_AUTHORIZATION_SLOW_DOWN),
                     ))
                 }
                 AuthState::Pending => Ok((
                     vec![Rec::Authorization(polled)],
                     Err(con::CON_AUTHORIZATION_PENDING),
                 )),
-                // the poll_seq is kept, as for every other state, so a replayed denied poll is CON_REPLAY_REJECTED
+                // the poll_seq is kept, as for every other state, so a replayed denied poll is CON_REPLAY_REJECTED; no
+                // record (the deny is already con.enrollment.denied)
                 AuthState::Denied => Ok((
                     vec![Rec::Authorization(polled)],
                     Err(con::CON_AUTHORIZATION_DENIED),
                 )),
-                AuthState::Expired | AuthState::Cancelled => Ok((
-                    vec![Rec::Authorization(DeviceAuthorization {
-                        state: AuthState::Expired,
-                        ..polled
-                    })],
-                    Err(con::CON_AUTHORIZATION_EXPIRED),
-                )),
+                // the transition (past its TTL, or superseded) with its record; an authorization already Expired
+                // writes nothing, not even the poll_seq (its every later poll is expired anyway)
+                AuthState::Expired | AuthState::Cancelled => match expire(
+                    e,
+                    c.store.console_id_bytes(),
+                    now,
+                    &polled,
+                    OBSERVED_BY_REDEEM,
+                    super::audit::Who::Anonymous,
+                )? {
+                    Some(recs) => Ok((recs, Err(con::CON_AUTHORIZATION_EXPIRED))),
+                    None => Err(con::CON_AUTHORIZATION_EXPIRED),
+                },
                 AuthState::Approved => {
                     if registered_under_another_mk(e, a)
                         || e.device(&a.node_id)
@@ -1267,32 +1445,11 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         redeemed_unix_ms: Some(now),
                         ..polled
                     };
-                    // con.enrollment.redeemed (audit code 43): actor anonymous, as at create; the binding ID is unknown
-                    // until the card's HELLO names it
-                    let binding = device
-                        .binding_id
-                        .as_deref()
-                        .map(ConsoleBindingId::parse_text)
-                        .transpose()
-                        .map_err(|_| err::ERR_INTERNAL)?
-                        .map(|b| *b.as_bytes());
-                    let (dz_b, node_b) = ids_of(a)?;
                     let record = super::audit::record(
                         e,
                         c.store.console_id_bytes(),
                         now,
-                        &device_draft(
-                            CON_ENROLLMENT_REDEEMED,
-                            super::audit::ACTION_DEVICE_AUTHORIZATIONS_REDEEM,
-                            super::audit::Who::Anonymous,
-                            node_b,
-                            binding,
-                            Details::ConEnrollmentRedeemed(ConEnrollmentRedeemed {
-                                authorization_id: dz_b.to_vec(),
-                                node_id: node_b.to_vec(),
-                                binding_id: binding.map(|b| b.to_vec()).unwrap_or_default(),
-                            }),
-                        ),
+                        &redeemed_draft(a, &device, DELIVERY_FIRST)?,
                     )?;
                     // one durable batch: the consumption, the registration and its credential (§3.4.4, single use), and
                     // its C1 record
@@ -1310,13 +1467,20 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         .redeemed_unix_ms
                         .is_some_and(|t| now.saturating_sub(t) <= REDELIVER_MS);
                     match e.device(&a.node_id) {
-                        // INV-CON-06: the stored credential, never a new one
+                        // INV-CON-06: the stored credential, never a new one; the poll's write carries its
+                        // con.enrollment.redeemed record with delivery 2 (nv-stx3's ruling, 9 November 2026)
                         Some(d)
                             if within
                                 && d.device_authorization_id == a.id
                                 && !d.credential_chain_der_hex.is_empty() =>
                         {
-                            Ok((vec![Rec::Authorization(polled)], Ok(d.clone())))
+                            let record = super::audit::record(
+                                e,
+                                c.store.console_id_bytes(),
+                                now,
+                                &redeemed_draft(a, d, DELIVERY_REDELIVERY)?,
+                            )?;
+                            Ok((vec![Rec::Authorization(polled), record], Ok(d.clone())))
                         }
                         _ => Err(con::CON_AUTHORIZATION_CONSUMED),
                     }

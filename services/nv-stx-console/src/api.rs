@@ -789,7 +789,16 @@ async fn route<S: AsyncRead + Unpin>(
     if let Some(p) = jobs::path(&head.target) {
         return match (head.method.as_str(), p) {
             ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
-                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Ok(key) => {
+                    jobs::create(
+                        console,
+                        session.principal_id.to_text(),
+                        Some(*session.session_id.as_bytes()),
+                        key,
+                        body,
+                    )
+                    .await
+                }
                 Err(code) => Answer::Problem(code, None),
             },
             ("GET", jobs::JobPath::Collection) => jobs::list(console),
