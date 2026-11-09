@@ -406,7 +406,36 @@ struct Sock {
     send_idle: Duration,
     /// The received frames' buffers, reused ([`RecvPool`]).
     pool: Arc<RecvPool>,
+    /// The clock [`poll_until`](Self::poll_until) counts from.
+    epoch: Instant,
+    /// Until when (ns after [`epoch`](Self::epoch)) a receive may spin instead of parking: [`poll_window`] after a
+    /// Dispatch's REQUEST, until storage's first packet back closes it (0: closed).
+    ///
+    /// [`poll_window`]: Self::poll_window
+    poll_until: AtomicU64,
+    /// How long the window stays open with no answer ([`POLL_WINDOW`]; a test sets its own).
+    poll_window: Duration,
+    /// Whether this session counts in [`waiting`](Self::waiting): a Dispatch sent, no packet received since.
+    awaiting: AtomicBool,
+    /// The sessions of this process waiting on storage's answer ([`WAITING`]; a test gives its own).
+    waiting: Arc<AtomicUsize>,
 }
+
+/// How long after a Dispatch's REQUEST a receive may spin on the socket instead of parking its worker (x86 64 KiB GET
+/// c1 attribution, XO 8 November 2026): storage's first answer to a `Dispatch` comes about 300 µs after it (p50), and
+/// a worker parked that long sleeps its core into C6, whose wake-up cost about 88 µs of every GET. Bounded: storage's
+/// first packet back closes the window (the session task then yields to the request it woke), and with no answer
+/// the receive parks as before once the window has passed.
+const POLL_WINDOW: Duration = Duration::from_micros(500);
+
+/// A receive spins only while at most this many sessions of the process wait on storage. Spinning pays only when the
+/// lb is mostly idle (its cores would sleep into C6); under concurrency the cores stay awake anyway, and a spinning
+/// worker would take CPU from the other requests (option (b)'s A/B: 64 KiB c32 lost 11 % to a poll at any load).
+const POLL_MAX_WAITING: usize = 2;
+
+/// The process's sessions waiting on storage's answer ([`Sock::waiting`]).
+static WAITING: std::sync::LazyLock<Arc<AtomicUsize>> =
+    std::sync::LazyLock::new(|| Arc::new(AtomicUsize::new(0)));
 
 /// One non-blocking receive attempt.
 enum Take {
@@ -553,6 +582,11 @@ impl Sock {
             progress: AtomicU64::new(0),
             send_idle: SEND_IDLE,
             pool: Arc::new(RecvPool::new()),
+            epoch: Instant::now(),
+            poll_until: AtomicU64::new(0),
+            poll_window: POLL_WINDOW,
+            awaiting: AtomicBool::new(false),
+            waiting: Arc::clone(&WAITING),
         })
     }
 
@@ -568,8 +602,11 @@ impl Sock {
     }
 
     /// The next event: what a waiting send held first, then the socket; after `Closed` or `Failed`, `Failed`.
-    /// Cancel-safe: the only await is the readiness wait, and a packet received is returned with no await after it,
-    /// so a dropped `recv` has consumed nothing.
+    /// While the poll window of a Dispatch is open (until storage's first packet back, at most
+    /// [`poll_window`](Self::poll_window)) and at most [`POLL_MAX_WAITING`] sessions of the process wait on storage, it
+    /// first spins on the socket ([`spin`](Self::spin)) instead of parking its worker; else, and once the window has
+    /// passed with nothing, it waits for readiness. Cancel-safe: the only await is the readiness wait, and a packet
+    /// received is returned with no await after it, so a dropped `recv` has consumed nothing.
     async fn recv(&mut self) -> Rx {
         if let Some(ev) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
             return ev;
@@ -577,6 +614,13 @@ impl Sock {
         loop {
             if self.done.load(Ordering::Relaxed) {
                 return Rx::Failed;
+            }
+            if self.may_spin() {
+                if let Some(ev) = self.spin() {
+                    return ev;
+                }
+                // the window passed with nothing, or more sessions now wait: wait for readiness, as before
+                continue;
             }
             let Ok(mut ready) = self.fd.readable().await else {
                 self.done.store(true, Ordering::Relaxed);
@@ -619,7 +663,38 @@ impl Sock {
         if matches!(ev, Rx::Closed | Rx::Failed) {
             self.done.store(true, Ordering::Relaxed);
         }
+        // storage answered (or the session ended): this session no longer waits
+        self.settle();
         Take::Got(ev)
+    }
+
+    /// Spins on the socket (`try_take`, then `spin_loop`) while [`may_spin`](Self::may_spin) holds, until a packet
+    /// comes; `None` when it stops holding with nothing (the window passed, or more sessions now wait). It never
+    /// yields, so no other worker is woken: the worker's core only stays out of C6.
+    fn spin(&self) -> Option<Rx> {
+        loop {
+            match self.try_take() {
+                Take::Got(ev) => return Some(ev),
+                Take::Retry => {}
+                Take::Empty if self.may_spin() => std::hint::spin_loop(),
+                Take::Empty => return None,
+            }
+        }
+    }
+
+    /// Whether a receive may spin now: the poll window is open and at most [`POLL_MAX_WAITING`] sessions of the
+    /// process wait on storage (checked on every try, so a spin stops as soon as the lb gets busy).
+    fn may_spin(&self) -> bool {
+        self.polling() && self.waiting.load(Ordering::Relaxed) <= POLL_MAX_WAITING
+    }
+
+    /// Storage's packet came (or the session ends): the poll window closes, so the session task goes back to the
+    /// runtime and the request it woke runs, and the session leaves [`waiting`](Self::waiting).
+    fn settle(&self) {
+        self.poll_until.store(0, Ordering::Relaxed);
+        if self.awaiting.swap(false, Ordering::Relaxed) {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// While a send waits on a full socket: receives what storage has sent into [`held`](Self::held), up to
@@ -639,6 +714,26 @@ impl Sock {
                 Take::Retry => {}
             }
         }
+    }
+
+    /// Whether the poll window is open: storage has sent nothing since a Dispatch at most
+    /// [`poll_window`](Self::poll_window) ago.
+    fn polling(&self) -> bool {
+        self.since_epoch() < self.poll_until.load(Ordering::Relaxed)
+    }
+
+    /// After a Dispatch's REQUEST: opens the poll window, and the session waits on storage's answer until a packet
+    /// comes.
+    fn arm_poll(&self) {
+        let until = self.since_epoch().saturating_add(nanos(self.poll_window));
+        self.poll_until.store(until, Ordering::Relaxed);
+        if !self.awaiting.swap(true, Ordering::Relaxed) {
+            self.waiting.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn since_epoch(&self) -> u64 {
+        nanos(self.epoch.elapsed())
     }
 
     /// Whether a waiting send may receive another packet for the session.
@@ -712,12 +807,19 @@ impl Sock {
     }
 }
 
+/// `d` in nanoseconds, saturating.
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 impl Drop for Sock {
     /// A frame of storage's still queued here when the lb closes would make the kernel report `ECONNRESET` to storage
     /// before the lb's last frame (a SESSION_ERROR or GOAWAY; `Conn::drop` has shut the write side). So one short
     /// thread, holding its own clone of the socket, discards what storage still sends (bounded, [`drain`]) until
     /// storage closes or goes quiet, then drops the socket. The reactor registration ends with this `Sock`.
     fn drop(&mut self) {
+        // a session that ends while it waits on storage leaves the process-wide count
+        self.settle();
         let sock = Arc::clone(&self.sock);
         // a thread that cannot start leaves the socket to close now (the reset storage may then see is only a cause)
         let _ = std::thread::Builder::new()
