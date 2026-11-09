@@ -558,3 +558,44 @@ fn bundle_refuses_a_bad_header_or_x5chain() {
 
     assert!(verify_trust_bundle(&raw(&w, &h, &p, None), &pin).is_ok());
 }
+
+/// S1.23 P6, the metadata catalog under the root. ALLOW: a catalog the root signed verifies under its pin and gives back
+/// the document byte for byte. DENY, each one input away: another root's pin, one flipped byte anywhere in the signed
+/// form, a trust bundle presented as a catalog and a catalog presented as a bundle (the content types separate them),
+/// and a catalog whose payload is not one byte string.
+#[test]
+fn catalog_verifies_only_under_the_pinned_root_with_its_own_type() {
+    use nv_stx_identity::trust::{CATALOG_CONTENT_TYPE, verify_catalog};
+    let w = World::new("catalog", "prod");
+    let pin = w.root.pin().unwrap();
+    let doc = br#"{"schema":"nv-stx.bed-metadata-source.v1"}"#;
+    let signed = w.root.sign_catalog(doc).unwrap();
+    assert_eq!(verify_catalog(&signed, &pin).unwrap(), doc.to_vec());
+
+    let other = pki::new_root(NOW_S - 3600, NOW_S + 3600).unwrap();
+    assert_eq!(
+        verify_catalog(&signed, &other.pin().unwrap()).unwrap_err(),
+        TrustBundleError::NotPinned
+    );
+    for i in 0..signed.len() {
+        let mut t = signed.clone();
+        t[i] ^= 0x01;
+        assert!(verify_catalog(&t, &pin).is_err(), "byte {i} flipped");
+    }
+    let bundle = w.root.sign_bundle(&w.content()).unwrap();
+    assert_eq!(
+        verify_catalog(&bundle, &pin).unwrap_err(),
+        TrustBundleError::WrongHeader
+    );
+    assert_eq!(
+        verify_trust_bundle(&signed, &pin).unwrap_err(),
+        TrustBundleError::WrongHeader
+    );
+    let (mut h, _) = parts(&w);
+    h.content_type = Some(CATALOG_CONTENT_TYPE.to_owned());
+    let not_bytes = raw(&w, &h, &nv_stx_dcbor::DValue::Uint(1), None);
+    assert!(matches!(
+        verify_catalog(&not_bytes, &pin).unwrap_err(),
+        TrustBundleError::Malformed(_)
+    ));
+}

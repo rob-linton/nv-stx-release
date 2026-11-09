@@ -328,10 +328,91 @@ pub fn verify_trust_bundle(
     bytes: &[u8],
     root_spki_sha256: &[u8; 32],
 ) -> Result<VerifiedTrustBundle, TrustBundleError> {
+    let payload = verify_root_signed(bytes, root_spki_sha256, CONTENT_TYPE)?;
+    let content = decode_payload(&payload)?;
+    let mut member_spki = Vec::with_capacity(content.members.len());
+    let mut member_points = Vec::with_capacity(content.members.len());
+    for m in &content.members {
+        let spki = crate::peer_binding::leaf_spki(&m.cert).ok_or(TrustBundleError::Malformed(
+            "member certificate does not parse",
+        ))?;
+        let point = spki
+            .strip_prefix(crate::cert::P256_SPKI_PREFIX.as_slice())
+            .filter(|p| p.len() == 65)
+            .ok_or(TrustBundleError::Malformed("member key is not ECDSA P-256"))?;
+        member_points.push(point.to_vec());
+        member_spki.push(spki_sha256(&spki));
+    }
+    for (i, d) in member_spki.iter().enumerate() {
+        if member_spki.get(..i).unwrap_or_default().contains(d) {
+            return Err(TrustBundleError::Malformed("two members share a key"));
+        }
+    }
+    Ok(VerifiedTrustBundle {
+        content,
+        member_spki,
+        member_points,
+    })
+}
+
+/// The COSE `content type` of a v1 metadata catalog (S1.23 P6): the root-signed static catalog CP-019 serves its
+/// OD-MD-29 stand-ins from. Its own type, so a bundle is never read as a catalog nor a catalog as a bundle.
+pub const CATALOG_CONTENT_TYPE: &str = "application/nvstx-metadata-catalog+cbor;v=1";
+
+/// Signs `document` (the catalog's bytes, opaque here) as a v1 metadata catalog under the cluster identity root, as
+/// [`sign_trust_bundle`] does for a bundle, and verifies the output under the root's own pin before returning it.
+///
+/// # Errors
+/// [`TrustBundleError`]: the signer fails, or the self-check refuses.
+pub fn sign_catalog(
+    document: &[u8],
+    root_cert_der: &[u8],
+    sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, TrustBundleError> {
+    let header = Sign1Header {
+        alg: CoseAlg::Es384,
+        content_type: Some(CATALOG_CONTENT_TYPE.to_owned()),
+        x5chain: vec![root_cert_der.to_vec()],
+    };
+    let out =
+        sign1(&header, &bytes(document), EXTERNAL_AAD, sign).map_err(TrustBundleError::Cose)?;
+    let pin = cert_spki_sha256(root_cert_der).ok_or(TrustBundleError::NotPinned)?;
+    verify_catalog(&out, &pin)?;
+    Ok(out)
+}
+
+/// Verifies `signed` as a v1 metadata catalog signed by the root whose SPKI digest is `root_spki_sha256` (the same pin
+/// the node's trust bundle verifies under) and returns the signed document's bytes. Only the signature and the root
+/// are checked here; the document's own rules, and that its trust domain and cluster are the bundle's, are the
+/// reader's (CP-019's `catalog`).
+///
+/// # Errors
+/// [`TrustBundleError`], in order: COSE shape and size, header (ES384 and [`CATALOG_CONTENT_TYPE`]), pin, signature,
+/// and a payload that is not one byte string.
+pub fn verify_catalog(
+    signed: &[u8],
+    root_spki_sha256: &[u8; 32],
+) -> Result<Vec<u8>, TrustBundleError> {
+    match verify_root_signed(signed, root_spki_sha256, CATALOG_CONTENT_TYPE)? {
+        DValue::Bytes(b) => Ok(b),
+        _ => Err(TrustBundleError::Malformed(
+            "catalog payload is not a byte string",
+        )),
+    }
+}
+
+/// The one root-signature check of a bundle and a catalog: an untagged COSE_Sign1 within [`TRUST_BUNDLE_CAP`], ES384
+/// with exactly `content_type`, `x5chain` exactly one certificate whose SPKI digest is the pin, and the signature
+/// verifying under that P-384 key. Returns the payload.
+fn verify_root_signed(
+    bytes: &[u8],
+    root_spki_sha256: &[u8; 32],
+    content_type: &str,
+) -> Result<DValue, TrustBundleError> {
     let mut header_ok = false;
     let mut pinned = false;
     let verified = verify1(bytes, TRUST_BUNDLE_CAP, EXTERNAL_AAD, |h, tbs, sig| {
-        header_ok = h.alg == CoseAlg::Es384 && h.content_type.as_deref() == Some(CONTENT_TYPE);
+        header_ok = h.alg == CoseAlg::Es384 && h.content_type.as_deref() == Some(content_type);
         // SEAM-13 INV-ID-57: the root key is the pinned one, never one the bundle introduces
         let [root] = h.x5chain.as_slice() else {
             return false;
@@ -356,30 +437,7 @@ pub fn verify_trust_bundle(
         Err(Sign1Error::BadSignature) if !pinned => return Err(TrustBundleError::NotPinned),
         Err(e) => return Err(TrustBundleError::Cose(e)),
     };
-    let content = decode_payload(&v.payload)?;
-    let mut member_spki = Vec::with_capacity(content.members.len());
-    let mut member_points = Vec::with_capacity(content.members.len());
-    for m in &content.members {
-        let spki = crate::peer_binding::leaf_spki(&m.cert).ok_or(TrustBundleError::Malformed(
-            "member certificate does not parse",
-        ))?;
-        let point = spki
-            .strip_prefix(crate::cert::P256_SPKI_PREFIX.as_slice())
-            .filter(|p| p.len() == 65)
-            .ok_or(TrustBundleError::Malformed("member key is not ECDSA P-256"))?;
-        member_points.push(point.to_vec());
-        member_spki.push(spki_sha256(&spki));
-    }
-    for (i, d) in member_spki.iter().enumerate() {
-        if member_spki.get(..i).unwrap_or_default().contains(d) {
-            return Err(TrustBundleError::Malformed("two members share a key"));
-        }
-    }
-    Ok(VerifiedTrustBundle {
-        content,
-        member_spki,
-        member_points,
-    })
+    Ok(v.payload)
 }
 
 fn want_uint(v: &DValue, what: &'static str) -> Result<u64, TrustBundleError> {

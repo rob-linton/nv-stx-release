@@ -11,6 +11,8 @@
 //! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
 //!   [--key-name service] [--ttl-s 86400]
+//! cargo run -p nv-stx-identity --features bed-files --example provision-identity -- sign-catalog \
+//!   --pki <dir> --catalog <catalog.json> --out <new file>
 //! ```
 //!
 //! - `init` writes `root.p8`, `root.der`, `svc-ca.p8`, `svc-ca.der`, `member.p8` and `member.der`. It also writes
@@ -21,6 +23,8 @@
 //!   URI and signs the service decision with the member key. It writes `chain.pem`, `admission.cbor` and a copy of
 //!   `trust-bundle.cbor` into `--out`. Before it returns, it loads the result with `service_identity::load`, so it
 //!   never leaves an identity the service would refuse.
+//! - `sign-catalog` (S1.23 P6) signs a metadata catalog file (`nv-stx.bed-metadata-source.v1` JSON) with the root as a
+//!   v1 metadata catalog (`trust::sign_catalog`), for CP-019's product catalog source.
 //! - Times are arguments; the tool reads no clock. Files are created 0600 and never overwrite an existing path. Exit 0 on
 //!   success, 2 on a usage error, 1 on any other failure (the message names the file, never key bytes).
 //! - Built with `bed-files` only for the raw decision signer (`decision::sign_decision`, INV-ID-02). The decisions it
@@ -63,7 +67,8 @@ fn usage(msg: &str) -> ExitCode {
     eprintln!(
         "usage: provision-identity init --pki <dir> --trust-domain <td> --cluster-id <32 hex> --now-ms <ms>\n       \
          provision-identity issue --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <dir> \
-         --now-ms <ms> [--key-name <name>] [--ttl-s <n>]"
+         --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
+         provision-identity sign-catalog --pki <dir> --catalog <json file> --out <new file>"
     );
     ExitCode::from(2)
 }
@@ -332,6 +337,22 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// (S1.23 P6) Signs the catalog file `--catalog` with the root in `--pki` as a v1 metadata catalog
+/// (`trust::sign_catalog`) and writes it to the new file `--out`. The bytes are signed as they are; CP-019 checks the
+/// document, and that its trust domain and cluster are the bundle's, when it loads it.
+fn sign_catalog(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let doc = read(Path::new(get(f, "--catalog")?))?;
+    let out = PathBuf::from(get(f, "--out")?);
+    let root = pki::load_root(&read(&pki.join("root.p8"))?, &read(&pki.join("root.der"))?)?;
+    let signed = root
+        .sign_catalog(&doc)
+        .map_err(|e| format!("catalog: {e}"))?;
+    write_new(&out, &signed)?;
+    println!("catalog signed under root pin {}", hex(&root.pin()?));
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -344,6 +365,7 @@ fn main() -> ExitCode {
     let r = match cmd.as_str() {
         "init" => init(&f),
         "issue" => issue(&f),
+        "sign-catalog" => sign_catalog(&f),
         c => return usage(&format!("unknown command {c}")),
     };
     match r {
@@ -419,6 +441,26 @@ mod tests {
         };
         load(&src, ServiceRole::Storage, 1_800_000_000_000).unwrap();
         assert!(load(&src, ServiceRole::Lb, 1_800_000_000_000).is_err());
+        // (S1.23 P6) sign-catalog: the output verifies under the root pin and holds the file byte for byte; a second
+        // run into the same output refuses
+        let doc = dir.join("catalog.json");
+        fs::write(&doc, b"{}").unwrap();
+        let out = dir.join("catalog.cbor");
+        let args = s(&[
+            "--pki",
+            pki.to_str().unwrap(),
+            "--catalog",
+            doc.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        sign_catalog(&args).unwrap();
+        assert!(sign_catalog(&args).is_err(), "never overwrites");
+        let signed = fs::read(&out).unwrap();
+        assert_eq!(
+            nv_stx_identity::trust::verify_catalog(&signed, &pin).unwrap(),
+            b"{}".to_vec()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
