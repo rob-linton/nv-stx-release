@@ -987,6 +987,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         committed_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
+        // a client PUT, never a derived output (WP-D2-05)
+        job: None,
     }
 }
 

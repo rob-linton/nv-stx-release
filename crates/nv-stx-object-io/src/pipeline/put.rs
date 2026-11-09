@@ -942,6 +942,8 @@ impl PutReady {
                 permit_id: [0; 16],
                 actual_len: logical_length,
                 digest: sha256,
+                // a recovered client PUT, never a derived publication (WP-D2-05)
+                kernel: false,
             },
         ))
     }
