@@ -29,10 +29,17 @@ use nv_stx_config::bootstrap::{
     InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap, interim_provider_service_account,
     interim_provider_unit,
 };
+use nv_stx_config::core_layout::AGENT_HOME;
+use nv_stx_config::devmode::NEVER_ENTERED;
+use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{HelperAction, HelperRequest, HelperResult, Outcome, UnitOp};
+use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, JOURNAL_HEADER};
+use nv_stx_journal::header::header_payload;
+use nv_stx_journal::recover::{self, ReadOnly, State};
+use nv_stx_journal::tombstone::RECORD_TYPE as TOMBSTONE;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{Dir, Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::accounts::{self, AgentIds};
@@ -102,17 +109,233 @@ impl Systemctl for SystemSystemctl {
     }
 }
 
-/// The production epoch source. The persisted epoch lives in the host journal's `0x8050` records, and the helper has
-/// no read-only host-journal reader yet (the agent's reader is its journal module, which the helper does not link):
-/// until one exists it fails closed, so no `UnitControl` passes the epoch check on a card.
-pub(crate) struct JournalEpoch;
+/// The production epoch source: the host journal beneath the host's root, read by [`read_journal_epoch`]. Each
+/// refusal is logged here, with the path and what failed, before `drain_queue` reports it.
+pub(crate) struct JournalEpoch<'a>(pub(crate) &'a Host);
 
-impl EpochSource for JournalEpoch {
+impl EpochSource for JournalEpoch<'_> {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
-        Err(Refusal::refused(
-            "the persisted development epoch cannot be read by the helper yet (host-journal reader owed)",
-        ))
+        read_journal_epoch(self.0).inspect_err(|r| {
+            tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.transient = r.transient,
+                f.detail = %r.detail, "drain-queue: the persisted development epoch cannot be read");
+        })
     }
+}
+
+/// The agent's host-journal directory below its state root: `Store::open_agent`'s `<state_root>/journal`, where the
+/// agent's state root is [`AGENT_HOME`] (its `mgmt::identity::PRODUCTION_STATE_ROOT`).
+const JOURNAL_SUBDIR: &str = "journal";
+
+/// The most bytes read from the `log-` segments together: the 16 MiB host state budget (SEAM-19 §3.20; the agent's
+/// journal, audit and reserve shares total 11 MiB).
+pub(crate) const MAX_JOURNAL_BYTES: u64 = 16 << 20;
+
+/// The most entries read from the journal directory.
+const MAX_JOURNAL_ENTRIES: usize = 4096;
+
+/// The `JournalHeader` payload version, and the only header format, this reader knows (the agent writes 1).
+const HEADER_PAYLOAD_VERSION: u16 = 1;
+
+/// The seq of `log-<16 lowercase hex>.nvj` (the agent's `journal::layout::seq_of` naming).
+fn log_seq(name: &[u8]) -> Option<u64> {
+    let hex = name.strip_prefix(b"log-")?.strip_suffix(b".nvj")?;
+    if hex.len() != 16
+        || !hex
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+}
+
+/// The persisted development epoch, read from the agent's host journal, read-only.
+///
+/// The journal is `<root>/var/lib/nv-stx/agent/journal/log-*.nvj`. It is opened beneath the root descriptor with no
+/// symlink, never written, created, truncated or repaired, and no lock is taken: the agent's `journal.lock` is its
+/// writer's exclusive `flock`, which a reader holding it would block, and the agent reads the segments before it opens
+/// the journal without the lock (`journal::recorded_node`). The frames come from `nv-stx-journal`'s recovery scan, the
+/// one NVJ1 codec, and the `0x8050` payloads from `nv_stx_config::devmode_record`. The floor reading is
+/// `nv_stx_config::devmode` (`crates/nv-stx-config/src/devmode.rs`): no `0x8050` frame is [`NEVER_ENTERED`], epoch
+/// `DevelopmentEpoch::FIRST`; otherwise the epoch of the last `0x8050` frame.
+///
+/// Fail closed, never `Production` or epoch 1 on doubt:
+/// - a missing journal directory, or one with no `log-` segment, is refused: the epoch is unknown;
+/// - a frame that does not decode whole or fails its CRC (a torn tail, an unfinished batch, damage) is transient, so
+///   a later request can read it after the writer finishes; an earlier frame is never used instead;
+/// - an unknown critical record type, a `JournalHeader` that is not format 1, or a `0x8050` frame of an unknown
+///   `payload_version` or one its codec refuses is refused (newer than this reader supports, or damage);
+/// - a compacted journal (a `snapshot-` file, a `0x8002` marker, or a chain not starting at seq 1; SEAM-19 0.44) is
+///   refused: this reader handles only the uncompacted layout (the agent's open rule 0), the only one a card has until
+///   compaction has a product caller;
+/// - more than [`MAX_JOURNAL_BYTES`] of segments or [`MAX_JOURNAL_ENTRIES`] directory entries is refused.
+pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> {
+    let rel = format!("{}/{JOURNAL_SUBDIR}", AGENT_HOME.trim_start_matches('/'));
+    let dir_shown = h.root_path.join(&rel).display().to_string();
+    let shown = |name: &str| format!("{dir_shown}/{name}");
+    let dir = match fsview::open_dir(&h.root, &rel) {
+        Ok(d) => d,
+        Err(Errno::NOENT) => {
+            return Err(Refusal::refused(format!(
+                "{dir_shown}: the host journal is missing, so the persisted development epoch is unknown"
+            )));
+        }
+        Err(e) => return Err(errno(&dir_shown, e)),
+    };
+    let mut seqs = Vec::new();
+    let mut entries = 0usize;
+    for entry in Dir::read_from(&dir).map_err(|e| errno(&dir_shown, e))? {
+        let entry = entry.map_err(|e| errno(&dir_shown, e))?;
+        entries = entries.saturating_add(1);
+        if entries > MAX_JOURNAL_ENTRIES {
+            return Err(Refusal::refused(format!(
+                "{dir_shown}: more than {MAX_JOURNAL_ENTRIES} directory entries"
+            )));
+        }
+        let n = entry.file_name().to_bytes();
+        // the writer's temporary files (a segment roll, a compaction marker) are not part of the journal yet
+        if n.ends_with(b".nvj.tmp") || n.starts_with(b".tmp-marker-") {
+            continue;
+        }
+        if n.starts_with(b"snapshot-") {
+            return Err(Refusal::refused(format!(
+                "{dir_shown}: a snapshot exists; the helper reads only an uncompacted host journal"
+            )));
+        }
+        if n.starts_with(b"log-") {
+            let Some(s) = log_seq(n) else {
+                return Err(Refusal::refused(format!(
+                    "{dir_shown}: {} is not a log-<16 lowercase hex>.nvj name",
+                    String::from_utf8_lossy(n)
+                )));
+            };
+            seqs.push(s);
+        }
+    }
+    if seqs.is_empty() {
+        return Err(Refusal::refused(format!(
+            "{dir_shown}: the host journal holds no log- segment, so the persisted development epoch is unknown"
+        )));
+    }
+    seqs.sort_unstable();
+    let mut segments: Vec<(String, Vec<u8>)> = Vec::with_capacity(seqs.len());
+    let mut budget = MAX_JOURNAL_BYTES;
+    let too_big = || {
+        Refusal::refused(format!(
+            "{dir_shown}: the log- segments exceed {MAX_JOURNAL_BYTES} bytes"
+        ))
+    };
+    for s in seqs {
+        let name = format!("log-{s:016x}.nvj");
+        let fd = fsview::open_file(&dir, &name).map_err(|e| errno(&shown(&name), e))?;
+        let m = fsview::meta(&fd).map_err(|e| errno(&shown(&name), e))?;
+        if m.kind != Kind::Regular {
+            return Err(Refusal::refused(format!(
+                "{}: not a regular file",
+                shown(&name)
+            )));
+        }
+        if m.size > budget {
+            return Err(too_big());
+        }
+        let b = fsview::read_bounded(fd, budget).map_err(|e| errno(&shown(&name), e))?;
+        let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
+        if len > budget {
+            return Err(too_big());
+        }
+        budget = budget.saturating_sub(len);
+        segments.push((name, b));
+    }
+    let refs: Vec<&[u8]> = segments.iter().map(|(_, b)| b.as_slice()).collect();
+    let rec = recover::scan(&refs);
+    let seg = |i: usize| shown(segments.get(i).map_or("?", |(n, _)| n.as_str()));
+    match &rec.state {
+        State::Writable => {}
+        State::ReadOnly(ReadOnly::UnknownCritical { record_type }) => {
+            return Err(Refusal::refused(format!(
+                "{dir_shown}: critical record type {record_type:#06x} is newer than this reader supports"
+            )));
+        }
+        State::ReadOnly(ReadOnly::Corruption { segment, offset }) => {
+            return Err(Refusal::transient(format!(
+                "{}: the frame at offset {offset} does not decode whole or fails its CRC; no earlier frame is used",
+                seg(*segment)
+            )));
+        }
+        State::ReadOnly(other) => {
+            return Err(Refusal::refused(format!(
+                "{dir_shown}: the host journal is damaged ({other:?})"
+            )));
+        }
+    }
+    if let Some((i, at)) = rec.truncate {
+        return Err(Refusal::transient(format!(
+            "{}: torn tail at offset {at} (a frame or batch the writer has not finished); no earlier frame is used",
+            seg(i)
+        )));
+    }
+    // every segment's JournalHeader re-encodes byte for byte through the one header codec, for one node
+    let mut node: Option<[u8; 16]> = None;
+    for f in rec
+        .frames
+        .iter()
+        .filter(|f| f.record_type == JOURNAL_HEADER)
+    {
+        // map(3) {1: format, 2: bytes(16) node, 3: seq}: the node starts after `a3 01 <fmt> 02 50`
+        let n = f
+            .payload
+            .get(5..21)
+            .and_then(|b| <[u8; 16]>::try_from(b).ok());
+        let known = f.payload_version == HEADER_PAYLOAD_VERSION
+            && n.is_some_and(|n| {
+                header_payload(&n, f.seq) == f.payload && node.is_none_or(|p| p == n)
+            });
+        if !known {
+            return Err(Refusal::refused(format!(
+                "{dir_shown}: the JournalHeader at seq {} is not format {HEADER_PAYLOAD_VERSION} of this node (a newer journal format than this reader supports, or damage)",
+                f.seq
+            )));
+        }
+        node = n;
+    }
+    // a journal the agent wrote always opens with its JournalHeader (written through tmp, sync and rename): no frame,
+    // or another first frame, is damage, never the floor reading (the agent's own reader refuses it the same way)
+    if rec
+        .frames
+        .first()
+        .is_none_or(|f| f.record_type != JOURNAL_HEADER)
+    {
+        return Err(Refusal::refused(format!(
+            "{dir_shown}: the host journal holds no JournalHeader first frame (empty or damaged)"
+        )));
+    }
+    if rec.frames.first().is_some_and(|f| f.seq != 1)
+        || rec
+            .frames
+            .iter()
+            .any(|f| f.record_type == TOMBSTONE || f.flags & (FLAG_SNAPSHOT | FLAG_TOMBSTONE) != 0)
+    {
+        return Err(Refusal::refused(format!(
+            "{dir_shown}: the host journal is compacted; the helper reads only an uncompacted host journal"
+        )));
+    }
+    // per SEAM-19 §3.21, the floor reading of 0x8050: no record is NEVER_ENTERED, else the last one; an unreadable
+    // record is never read as Production or epoch 1
+    let mut epoch = NEVER_ENTERED.1;
+    for f in rec
+        .frames
+        .iter()
+        .filter(|f| f.record_type == devmode_record::RECORD_TYPE)
+    {
+        let r = devmode_record::decode(&f.payload, f.payload_version).map_err(|e| {
+            Refusal::refused(format!(
+                "{dir_shown}: the 0x8050 record at seq {}: {e} (newer than this reader supports, or damage)",
+                f.seq
+            ))
+        })?;
+        epoch = r.development_epoch;
+    }
+    Ok(epoch)
 }
 
 /// The filesystem beneath `root` (`/` in production) and its owners.
@@ -472,7 +695,7 @@ pub(crate) fn drain_queue(
 /// The production run: report and map to the exit status.
 pub(crate) fn run_system() -> u8 {
     let result =
-        Host::system().and_then(|h| drain_queue(&h, &mut SystemSystemctl, &mut JournalEpoch));
+        Host::system().and_then(|h| drain_queue(&h, &mut SystemSystemctl, &mut JournalEpoch(&h)));
     match result {
         Ok(d) => {
             tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.done = ?d,
