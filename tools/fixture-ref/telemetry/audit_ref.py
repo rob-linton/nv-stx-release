@@ -1419,14 +1419,16 @@ MAX_REF = 128  # §3.5 (0.15): an AuditRef is at most 128 bytes, the bound of SE
 LARGEST_REF = 99  # §3.5 (0.15): the largest real form, a namespace S1 stream (no partition) and a spool position with
 # boot u32::MAX and seq u64::MAX; `largest_forms()` recomputes it over every stream kind
 T1, T2, S1, J1, K1, V1, C1 = 1, 2, 3, 4, 5, 6, 7
-# §3.5 (0.15): the position member and, for external, the store each stream kind fixes
-KIND_POSITION = {T1: ("outbox", None), T2: ("head", None), S1: ("spool", None), J1: ("journal", None),
-                 K1: ("external", 1), V1: ("external", 2), C1: ("external", 3)}
+# §3.5 (0.15): the position members and, for external, the store each stream kind fixes. T1 has two (S6.20 E3b-1):
+# outbox, and carried (the carrier commit's id, before an outbox commit order is assigned)
+KIND_POSITION = {T1: (("outbox", None), ("carried", None)), T2: (("head", None),), S1: (("spool", None),),
+                 J1: (("journal", None),), K1: (("external", 1),), V1: (("external", 2),), C1: (("external", 3),)}
+POSITIONS = ("outbox", "head", "spool", "journal", "external", "carried")
 
 
 def validate_ref(r):
     """The §3.5 `AuditRef` rules in field order: the stream (scope, kind, the kind's partition), event_id, the one
-    position's member rules, the kind's position, and a T1 partition equal to the outbox partition."""
+    position's member rules, the kind's position, and a T1 outbox partition equal to the stream partition."""
     st = r.get("stream")
     if st is None:
         raise Reject("Missing(stream)")
@@ -1437,9 +1439,9 @@ def validate_ref(r):
     need(len(part) == (2 if sk in (T1, T2) else 0), "stream.partition")
     need(id16(r.get("event_id", b"")), "event_id")
     ref_position_ok(r)
-    member, store = KIND_POSITION[sk]
-    need(member in r and (store is None or r[member].get("store", 0) == store), "position")
-    if sk == T1:
+    need(any(member in r and (store is None or r[member].get("store", 0) == store)
+             for member, store in KIND_POSITION[sk]), "position")
+    if "outbox" in r:
         need(part == r["outbox"].get("partition", 0).to_bytes(2, "big"), "stream.partition")
 
 
@@ -1458,6 +1460,9 @@ def ref_position_ok(r):
     elif "external" in r:
         store = r["external"].get("store", 0)
         need(store != 0 and store in ENUMS["ExternalStore"].values(), "position.store")
+    elif "carried" in r:
+        # a SEAM-02 CommitId: 16 bytes, never all zero
+        need(id16(r["carried"].get("commit_id", b"")), "position.carried")
     else:
         raise Reject("Missing(position)")
 
@@ -1498,22 +1503,27 @@ def ref_goldens():
                                   "external": {"store": 2, "index": 3}},
         "ref-external-console": {"stream": ref_stream(scope={"kind": 1}, kind=C1), "event_id": eid(8),
                                  "external": {"store": 3, "index": 4}},
+        # S6.20 E3b-1: a T1 event carried by its commit's carrier record (partition_of(bucket, key), no commit order)
+        "ref-carried": {"stream": ref_stream(kind=T1, partition=b"\x01\x2c"), "event_id": eid(9),
+                        "carried": {"commit_id": COMMIT}},
     }
 
 
 def largest_forms():
-    """{stream kind: (encoded AuditRef length, encoded AuditStreamRef body length)} of each kind's largest form: a
-    namespace scope, the kind's partition and position, every integer at its maximum."""
+    """{(stream kind, position member): (encoded AuditRef length, encoded AuditStreamRef body length)} of each kind's
+    largest form per position it admits: a namespace scope, the kind's partition and position, every integer at its
+    maximum (a carried commit_id is always 16 bytes)."""
     big = {"outbox": {"partition": 0xFFFF, "commit_order": (1 << 64) - 1}, "head": {"seq": (1 << 64) - 1},
            "spool": {"node_id": NODE, "boot": 0xFFFFFFFF, "seq": (1 << 64) - 1},
-           "journal": {"node_id": NODE, "seq": (1 << 64) - 1}}
+           "journal": {"node_id": NODE, "seq": (1 << 64) - 1}, "carried": {"commit_id": b"\xff" * 16}}
     out = {}
-    for sk, (member, store) in KIND_POSITION.items():
-        st = ref_stream(kind=sk, partition=b"\xff\xff" if sk in (T1, T2) else b"")
-        pos = big.get(member) or {"store": store, "index": (1 << 64) - 1}
-        r = {"stream": st, "event_id": eid(1), member: pos}
-        validate_ref(r)
-        out[sk] = (len(encode("AuditRef", r)), len(encode("AuditStreamRef", st)))
+    for sk, members in KIND_POSITION.items():
+        for member, store in members:
+            st = ref_stream(kind=sk, partition=b"\xff\xff" if sk in (T1, T2) else b"")
+            pos = big.get(member) or {"store": store, "index": (1 << 64) - 1}
+            r = {"stream": st, "event_id": eid(1), member: pos}
+            validate_ref(r)
+            out[(sk, member)] = (len(encode("AuditRef", r)), len(encode("AuditStreamRef", st)))
     return out
 
 
@@ -1537,7 +1547,9 @@ def ref_refusals(g):
     small, largest = "ref-spool-small", "ref-spool-largest"
     out.append(("refuse-ref-129-bytes", largest, "RefTooLarge", ref_padded(MAX_REF + 1)))
     # Q3: canonical bytes only. 128 bytes padded with an unknown field (was the golden `ref-at-bound`), a small unknown
-    # field, a default written out, fields out of number order
+    # field (field 8 as a varint; kept byte for byte since E3b-1 made 8 `carried`, still Malformed as a second, wrongly
+    # typed position; `refuse-ref-unknown-field-9` is the true unknown field), a default written out, fields out of
+    # number order
     out.append(("refuse-ref-at-bound-unknown-field", largest, "Malformed", ref_padded(MAX_REF)))
     bad("refuse-ref-unknown-field", small, "Malformed", lambda v: v.update(__raw__=bytes([0x40, 0x01])))
     bad("refuse-ref-explicit-default", "ref-external", "Malformed",
@@ -1580,7 +1592,7 @@ def ref_refusals(g):
     # MED-2: each stream kind fixes its position (and, for external, the store)
     def swap(member, value):
         def f(v):
-            for m in ("outbox", "head", "spool", "journal", "external"):
+            for m in POSITIONS:
                 v.pop(m, None)
             v[member] = value
         return f
@@ -1602,6 +1614,40 @@ def ref_refusals(g):
     bad("refuse-ref-t2-external-position", "ref-head", "Invalid(position)", swap("external", {"store": 1}))
     bad("refuse-ref-s1-external-position", small, "Invalid(position)", swap("external", {"store": 1}))
     bad("refuse-ref-j1-external-position", "ref-journal", "Invalid(position)", swap("external", {"store": 1}))
+    # S6.20 E3b-1: a carried position is T1 only, names a 16-byte non-zero CommitId, is the one position, and keeps
+    # T1's 2-byte partition; each refusal paired with `ref-carried`
+    carried = "ref-carried"
+    bad("refuse-ref-carried-commit-id-zero", carried, "Invalid(position.carried)",
+        lambda v: v["carried"].update(commit_id=bytes(16)))
+    bad("refuse-ref-carried-commit-id-15", carried, "Invalid(position.carried)",
+        lambda v: v["carried"].update(commit_id=COMMIT[:15]))
+
+    def kind(sk, partition, scope=None):
+        def f(v):
+            v["stream"].update(stream_kind=sk, partition=partition)
+            if scope is not None:
+                v["stream"]["scope"] = scope
+        return f
+    bad("refuse-ref-t2-carried-position", carried, "Invalid(position)", kind(T2, b"\x01\x2c", NODE_SCOPE))
+    bad("refuse-ref-s1-carried-position", carried, "Invalid(position)", kind(S1, b""))
+    bad("refuse-ref-j1-carried-position", carried, "Invalid(position)", kind(J1, b"", NODE_SCOPE))
+    bad("refuse-ref-k1-carried-position", carried, "Invalid(position)", kind(K1, b"", {"kind": 1}))
+    bad("refuse-ref-carried-and-outbox", carried, "Malformed",
+        lambda v: v.update(outbox={"partition": 0x012C, "commit_order": 1}))
+    bad("refuse-ref-t1-carried-partition-empty", carried, "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b""))
+    bad("refuse-ref-t1-carried-partition-3-bytes", carried, "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\x01\x2c"))
+    # a true unknown field: since E3b-1 field 8 is `carried`, so `refuse-ref-unknown-field` (0x40 0x01, field 8 as a
+    # varint) is a second, wrongly typed position; field 9 is undefined (Q3: an unknown field is not canonical)
+    bad("refuse-ref-unknown-field-9", carried, "Malformed", lambda v: v.update(__raw__=bytes([0x48, 0x01])))
+    # Q3 for the carried member (SEAM-08 co-owner): only its canonical bytes decode. commit_id written twice inside
+    # CarriedPosition, and the carried member (its 20 bytes, last) moved before event_id
+    bad("refuse-ref-carried-repeated-commit-id", carried, "Malformed",
+        lambda v: v["carried"].update(__raw__=bytes([0x0A, 0x10]) + COMMIT))
+    cb = encode("AuditRef", g[carried])
+    cst = 2 + cb[1]
+    out.append(("refuse-ref-carried-out-of-order", carried, "Malformed", cb[:cst] + cb[-20:] + cb[cst:-20]))
     bad("refuse-ref-event-id-zero", small, "Invalid(event_id)", lambda v: v.update(event_id=bytes(16)))
     bad("refuse-ref-event-id-absent", small, "Invalid(event_id)", lambda v: v.pop("event_id"))
     bad("refuse-ref-event-id-15", small, "Invalid(event_id)", lambda v: v.update(event_id=eid(2)[:15]))
@@ -1671,7 +1717,7 @@ def check_ref(text):
         errs.append(f"no {MAX_REF}-byte unknown-field Malformed refusal")
     if not any(len(b) == MAX_REF + 1 and exp[0] == "reject=RefTooLarge" for b, exp in cases.values()):
         errs.append(f"no {MAX_REF + 1}-byte RefTooLarge refusal")
-    for member in ("outbox", "head", "spool", "journal", "external"):
+    for member in POSITIONS:
         if not any(f"{member}={{}}" in exp for _b, exp in goldens.values()):
             errs.append(f"no AuditRef golden with a {member} position")
     kinds = {int(l.split("=", 1)[1]) for _b, exp in goldens.values() for l in exp if l.startswith("stream.stream_kind=")}
