@@ -1198,7 +1198,7 @@ pub(crate) fn admit(
                 .map_err(|_| capability_invalid(AdmitCheck::IoFields))?,
         ),
     };
-    // SEAM-06 INV-LK-17 (fingerprint first, the SEAM-14 owner's condition (c)): a PUT's presented token is compared in
+    // SEAM-06 INV-LK-17: fingerprint first (the SEAM-14 owner's condition (c)); a PUT's presented token is compared in
     // constant time with the io fingerprint before anything opens it; any other target presents none
     let presented_token: &[u8] = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
         Some(px::target_identity::Kind::Put(t)) => &t.lock_token,

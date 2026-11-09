@@ -71,7 +71,7 @@ impl Cbe for IoCapabilityFields {
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
-        // SEAM-05 §3.15: an unknown code or version is refused, never read as version 1 (fail closed)
+        // SEAM-05 INV-IO-30: the §3.15 io fields; an unknown code or version is refused, never read as version 1
         if r.struct_header(FIELDS_CODE)? != IO_CAPABILITY_FIELDS_VERSION {
             return Err(DomainError::UnsupportedSchema);
         }

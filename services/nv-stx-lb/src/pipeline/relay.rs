@@ -1062,7 +1062,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // S4.6 slice 3: the holder's own PutObject under its lock. A signed x-nv-stx-lock-token (CP-021 admits it on a
         // whole PutObject only) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
         // one LK_TOKEN_INVALID (INV-LK-17); the lb holds no ring (INV-LK-15), so it never opens it. The capability's
-        // SEAM-05 io slot then names its lock_token_fp, the one fingerprint function over the bytes forwarded in
+        // io slot (SEAM-05) then names its lock_token_fp, the one fingerprint function over the bytes forwarded in
         // PutTarget.lock_token. A PUT with no token keeps io None
         let presented = match normalized.op {
             S3OperationId::PutObject => nv_stx_cp_021_s3::adapter::put_lock_token(r.p)?,

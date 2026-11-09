@@ -1029,7 +1029,8 @@ fn the_writer_lock_guard_answers_by_the_records_state() {
 
 /// S4.6 slice 3: `Guard::WriterLockHeld`'s answer for the record `apply` read (nv-stx5's ruling). ALLOW: the active
 /// lock's own holder. DENY: absent `LK_FENCED`; the same holder after a break (released, counter + 1) `LK_FENCED`;
-/// another owner `LK_LOCK_HELD`; an orphaned lock `LK_LOCK_ORPHANED`.
+/// another counter or session `LK_FENCED`; another owner or epoch `LK_LOCK_HELD`; orphaned and recovery-blocked their
+/// own codes.
 #[test]
 fn the_held_writer_lock_guard_admits_only_the_current_holder() {
     use nv_stx_metadata::records::writer_lock::{LockHolder, WriterLock};
@@ -1072,6 +1073,58 @@ fn the_held_writer_lock_guard_admits_only_the_current_holder() {
         code(Some(&orphaned), &holder),
         nv_stx_errors::lk::LK_LOCK_ORPHANED
     );
+    // DENY, every other field of the holder against the same Active record: another counter or session is LK_FENCED
+    // (row 7), another acquired epoch LK_LOCK_HELD (row 6, nv-stx5's mapping); a released record at the same counter
+    // (the token outlived its lock, row 4) LK_FENCED; a recovery-blocked record its own code
+    for (what, record, h, want) in [
+        (
+            "other counter",
+            active.clone(),
+            LockHolder {
+                fencing_counter: 2,
+                ..holder
+            },
+            nv_stx_errors::lk::LK_FENCED,
+        ),
+        (
+            "other session",
+            active.clone(),
+            LockHolder {
+                session: [7; 16],
+                ..holder
+            },
+            nv_stx_errors::lk::LK_FENCED,
+        ),
+        (
+            "other epoch",
+            active.clone(),
+            LockHolder {
+                namespace_epoch: 2,
+                ..holder
+            },
+            nv_stx_errors::lk::LK_LOCK_HELD,
+        ),
+        (
+            "released",
+            WriterLock {
+                state: 4,
+                ..active.clone()
+            },
+            holder,
+            nv_stx_errors::lk::LK_FENCED,
+        ),
+        (
+            "recovery-blocked",
+            WriterLock {
+                state: 3,
+                ..active.clone()
+            },
+            holder,
+            nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED,
+        ),
+    ] {
+        assert_eq!(code(Some(&record), &h), want, "{what}");
+    }
 }
 
 /// D37: a batch read's pairs come back in any order and only for present keys; `get_many` answers one value per key,
