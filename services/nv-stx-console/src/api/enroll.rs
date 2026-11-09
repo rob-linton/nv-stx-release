@@ -855,6 +855,13 @@ pub(crate) async fn approve(
     if req.reason.len() > 256 || !req.delegated_actions.iter().all(|a| valid_action(a)) {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
+    // D329a-R4: a production console's ceiling excludes dev; refused before anything is read or written
+    if let Err(code) = super::role::refuse_dev_on_production(
+        console,
+        req.delegated_actions.iter().map(String::as_str),
+    ) {
+        return Answer::Problem(code, None);
+    }
     let (c, dz, by, now) = (
         Arc::clone(console),
         dz.to_owned(),
@@ -1145,6 +1152,9 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         // ... and its desired state at its revision (§3.15.2; #1287 review M1): a revision that
                         // restarted at 0 would let an If-Match taken before the re-registration match again
                         desired: previous.and_then(|p| p.desired.clone()),
+                        // a new binding has accepted no receipt: the revision's receipt is due again (§3.15.3)
+                        desired_receipt: None,
+                        desired_state_revision_seen: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1329,6 +1339,13 @@ pub(crate) async fn patch_device(
             None => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
         },
     };
+    // D329a-R4: a production console's ceiling excludes dev; nothing is written
+    if let Err(code) = super::role::refuse_dev_on_production(
+        console,
+        delegated.iter().flatten().map(String::as_str),
+    ) {
+        return Answer::Problem(code, None);
+    }
     if req.labels.as_ref().is_some_and(|l| {
         l.len() > MAX_SELECTORS || !l.iter().all(|(k, v)| label_key_ok(k) && label_value_ok(v))
     }) {

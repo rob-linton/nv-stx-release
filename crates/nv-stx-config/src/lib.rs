@@ -20,6 +20,7 @@ pub mod core_update;
 pub mod devmode;
 pub mod devmode_record;
 pub mod effective;
+pub mod helper;
 pub mod ip_accounting;
 pub mod layering;
 pub mod preset;

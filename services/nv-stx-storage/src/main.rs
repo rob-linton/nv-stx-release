@@ -339,6 +339,30 @@ mod bed_config_source_feature_is_bed_only {
         );
         assert!(closure(&f, "generic").contains("provider-cp-019"));
     }
+
+    /// S6.20 E3 (SEAM-05 owner condition (a)): the `io.w7.after_ack` failpoint's feature never reaches a release set.
+    /// DENY: neither `default` nor `generic` reaches `dev-failpoints`, and no other entry names it. PRESERVE pair: the
+    /// feature is declared (so the closure check can see it) and names nothing, so it pulls in no other code either.
+    #[test]
+    fn dev_failpoints_is_never_in_a_release_set() {
+        const FP: &str = "dev-failpoints";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == FP)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert!(members(&own.1).is_empty(), "{}", own.1);
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(FP), "{set} reaches {FP}: {c:?}");
+        }
+        for (k, v) in &f {
+            if k != FP {
+                assert!(!members(v).iter().any(|m| m == FP), "{k} = {v}");
+            }
+        }
+        assert!(closure(&f, "default").contains("provider-cp-019"));
+    }
 }
 
 #[cfg(all(test, feature = "provider-cp-019"))]

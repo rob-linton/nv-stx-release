@@ -114,6 +114,12 @@ pub trait ServiceAssignments: Send + Sync {
 
 /// One read-only snapshot of the metadata store: every read sees one timestamp (SEAM-03 §3.16 skeleton item (d)).
 pub trait PolicySnapshot: Send {
+    /// S6.22 slice A: the fresh TSO this snapshot reads at, when it took one of its own (a write's order stamp is taken
+    /// from it); `None` for a pinned, leased or in-memory snapshot, which never orders a write.
+    fn read_ts(&self) -> Option<u64> {
+        None
+    }
+
     /// The stored value of `key`, or `None` when it has no record.
     ///
     /// # Errors
@@ -179,6 +185,10 @@ pub trait PolicySnapshot: Send {
 
 /// A borrowed snapshot reads as the snapshot itself (so a [`Prefetch`] can wrap either `&mut P` or an owned one).
 impl<P: PolicySnapshot> PolicySnapshot for &mut P {
+    fn read_ts(&self) -> Option<u64> {
+        (**self).read_ts()
+    }
+
     fn get(
         &mut self,
         key: Vec<u8>,
@@ -1561,6 +1571,10 @@ impl<S: PolicySnapshot> Prefetch<S> {
 }
 
 impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
+    fn read_ts(&self) -> Option<u64> {
+        self.snap.read_ts()
+    }
+
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         if let Some(v) = self.cache.get(&key) {
             let v = v.clone();
