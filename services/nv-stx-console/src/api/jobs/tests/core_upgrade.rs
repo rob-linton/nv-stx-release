@@ -28,10 +28,9 @@
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::hello::{ModeCode, ProcessInstance};
 use nv_stx_errors::mgt;
-use nv_stx_mgmt_api::config::CONFIG_PATH;
+use nv_stx_mgmt_api::config::{CONFIG_PATH, DesiredGeneration};
 use nv_stx_mgmt_api::upgrade::{CoreUpgradeState, UpgradePlanRequest};
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::generation::ConfigGeneration;
 use nv_stx_types::id::OperationId;
 
 use super::super::super::rollout::upgrade::{RECONNECT_TIMEOUT_DEFAULT_S, UPGRADES_PATH};
@@ -54,6 +53,13 @@ pub(super) enum Restart {
     /// A record that says `completed` while the reconnected session runs the old core (a card that breaks the
     /// contract: the console must not believe it).
     ClaimsCompleted,
+    /// A record that says `completed` with another `loaded_digest_after_restart` while the reconnected session runs
+    /// the target (a card that contradicts itself: the console must not believe it).
+    CompletedOtherDigest,
+    /// The new core runs the target and dials back in while the record is still `committing`; with `pending` the
+    /// session-open HELLO lists the operation in `pending_operations`. [`Card::commit`] later moves the record to
+    /// `completed` without another reconnect.
+    Committing { pending: bool },
 }
 
 /// One `CoreUpgrade` record on the card.
@@ -163,28 +169,17 @@ fn problem(code: &str, kind: &str, status: u16, effect: &str) -> serde_json::Val
     })
 }
 
-/// The double's reading of a `POST S/upgrades` body under the XO's SEAM-17 ruling (9 November 2026): the strict
-/// request, and the config generation it expects (`None` for the explicit `"0"`, "no config applied yet").
-/// Presence is checked first: a body without `expected_config_generation` (or with a non-string one) is
-/// `MGT_FIELD_INVALID`, as is anything the strict `UpgradePlanRequest` or its `validate()` refuses. An explicit `"0"`
-/// stands in as generation 1 only so the strict type can check the other fields; the caller compares the `None`.
-fn read_plan(body: &[u8]) -> Result<(UpgradePlanRequest, Option<ConfigGeneration>), ErrorCode> {
-    let mut raw: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| mgt::MGT_FIELD_INVALID)?;
-    let zero = match raw.get("expected_config_generation") {
-        Some(serde_json::Value::String(g)) => g == "0",
-        _ => return Err(mgt::MGT_FIELD_INVALID),
-    };
-    if zero {
-        raw["expected_config_generation"] = serde_json::json!(ConfigGeneration::FIRST.to_string());
-    }
+/// The double's reading of a `POST S/upgrades` body under the XO's SEAM-17 ruling (9 November 2026), with the real
+/// `UpgradePlanRequest`: `expected_config_generation` is a required [`DesiredGeneration`], where the explicit `"0"`
+/// is "no config applied yet". A body without it, a non-canonical one (`"03"`), anything else the strict type refuses
+/// or its `validate()` refuses is `MGT_FIELD_INVALID`.
+fn read_plan(body: &[u8]) -> Result<UpgradePlanRequest, ErrorCode> {
     let req: UpgradePlanRequest =
-        serde_json::from_value(raw).map_err(|_| mgt::MGT_FIELD_INVALID)?;
+        serde_json::from_slice(body).map_err(|_| mgt::MGT_FIELD_INVALID)?;
     if req.validate().is_err() {
         return Err(mgt::MGT_FIELD_INVALID);
     }
-    let config = (!zero).then_some(req.expected_config_generation);
-    Ok((req, config))
+    Ok(req)
 }
 
 impl Card {
@@ -290,7 +285,7 @@ impl Card {
         key: String,
         body_sha: String,
     ) -> ChannelResponse {
-        let (req, expected_config) = match read_plan(body) {
+        let req = match read_plan(body) {
             Ok(r) => r,
             Err(code) => return refusal(code),
         };
@@ -310,7 +305,7 @@ impl Card {
             .unwrap_or_else(|| core.config_generation.clone());
         if req.expected_core_generation != core.core_generation
             || req.expected_development_epoch.get() != core.epoch
-            || expected_config.map_or(0, ConfigGeneration::get).to_string() != config_now
+            || req.expected_config_generation.get().to_string() != config_now
         {
             return refusal(err::ERR_REVISION_CONFLICT);
         }
@@ -378,10 +373,39 @@ impl Card {
                 core.upgrades[i].state = "completed";
                 core.upgrades[i].loaded = Some(to.to_string());
             }
+            Restart::CompletedOtherDigest => {
+                core.loaded = to;
+                core.core_generation += 1;
+                core.upgrades[i].state = "completed";
+                core.upgrades[i].loaded = Some(ArtifactDigest(OTHER_CORE).to_string());
+            }
+            Restart::Committing { pending } => {
+                core.loaded = to;
+                core.core_generation += 1;
+                core.upgrades[i].state = "committing";
+                if pending {
+                    core.pending.push(id);
+                }
+            }
         }
         core.upgrades[i].revision += 1;
         core.start_counter += 1;
         self.script.lock().unwrap().offline = false;
+    }
+
+    /// The card's committing finishes on the same session (no restart, no reconnect, the session-open HELLO kept): the
+    /// record moves from `committing` to `completed` with the loaded digest, the core it runs.
+    fn commit(&self) {
+        let mut core = self.core.lock().unwrap();
+        let loaded = core.loaded.to_string();
+        let u = core
+            .upgrades
+            .iter_mut()
+            .find(|u| u.state == "committing")
+            .expect("a committing upgrade");
+        u.state = "completed";
+        u.loaded = Some(loaded);
+        u.revision += 1;
     }
 
     /// The card's channel comes back without a restart (a network blip).
@@ -686,10 +710,17 @@ fn the_double_refuses_a_plan_without_expected_config_generation() {
         serde_json::to_vec(&v).unwrap()
     };
     assert_eq!(read_plan(&body(None)).unwrap_err(), mgt::MGT_FIELD_INVALID);
-    assert_eq!(read_plan(&body(Some("0"))).unwrap().1, None);
     assert_eq!(
-        read_plan(&body(Some("3"))).unwrap().1,
-        ConfigGeneration::new(3)
+        read_plan(&body(Some("0")))
+            .unwrap()
+            .expected_config_generation,
+        DesiredGeneration::new(0)
+    );
+    assert_eq!(
+        read_plan(&body(Some("3")))
+            .unwrap()
+            .expected_config_generation,
+        DesiredGeneration::new(3)
     );
     assert_eq!(
         read_plan(&body(Some("03"))).unwrap_err(),
@@ -704,8 +735,9 @@ fn the_double_refuses_a_plan_without_expected_config_generation() {
 }
 
 /// DENY, a reconnect that does not run the target: the card's `failed_after_boundary` (another core loaded) is
-/// `failed` with the card's `DEP_LOADED_DIGEST_MISMATCH` and the digest it loaded; `activation_uncertain` and a
-/// `completed` record that the new HELLO contradicts are `waiting` with `ERR_OUTCOME_UNKNOWN`. None is ever `active`;
+/// `failed` with the card's `DEP_LOADED_DIGEST_MISMATCH` and the digest it loaded; `activation_uncertain`, a
+/// `completed` record that the new HELLO contradicts and a `completed` record whose own loaded digest is another core
+/// (the HELLO running the target) are `waiting` with `ERR_OUTCOME_UNKNOWN`. None is ever `active`;
 /// an uncertain card is not read again before the recheck interval.
 #[test]
 fn ct_con_31_a_reconnect_with_another_loaded_digest_is_never_active() {
@@ -726,6 +758,15 @@ fn ct_con_31_a_reconnect_with_another_loaded_digest_is_never_active() {
         ),
         (
             Restart::ClaimsCompleted,
+            st(
+                "waiting",
+                Some("channel_unavailable"),
+                Some("ERR_OUTCOME_UNKNOWN"),
+            ),
+            None,
+        ),
+        (
+            Restart::CompletedOtherDigest,
             st(
                 "waiting",
                 Some("channel_unavailable"),
@@ -761,6 +802,86 @@ fn ct_con_31_a_reconnect_with_another_loaded_digest_is_never_active() {
         pass(&c, &card);
         assert_eq!(where_is(&c, &dj), want, "{restart:?}");
         assert_eq!(card.calls().len(), n, "{restart:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// XO ruling M1 (9 November 2026), the dial-back while committing: the new core runs the target and reconnects while
+/// the card's record is still `committing`, its session-open HELLO listing the operation in `pending_operations` or
+/// not. DENY: the card is the card's work in progress (`installing`), never `active`, also on a later pass while the
+/// record stays `committing`. ALLOW: the record then moves to `completed` with the target digest on the same session
+/// (no further reconnect, the session-open HELLO unchanged, so a listed operation stays listed), and the next poll
+/// makes the card `active`.
+#[test]
+fn ct_con_31_a_dial_back_while_committing_is_active_only_once_the_view_is_completed() {
+    for pending in [true, false] {
+        let (d, c, admin) = served(&format!("core-committing-{pending}"));
+        let nd = core_device(&c, 0xCB);
+        let e = core_cache(&c, 21);
+        let card = Card::default();
+        card.core.lock().unwrap().restart = Restart::Committing { pending };
+        let dj = core_job(&c, &admin, &e.artifact, &nd, "ik_core_committing_00001");
+        pass(&c, &card);
+        pass(&c, &card);
+        assert_eq!(
+            where_is(&c, &dj),
+            st("waiting", Some("channel_unavailable"), None),
+            "{pending}"
+        );
+        let id = rollout(&c, &dj).upgrade_id.expect("the card's upgrade_id");
+
+        // the new core dials back in while the record is still committing
+        card.reboot();
+        assert_eq!(
+            card.core.lock().unwrap().hello().pending_operations.len(),
+            usize::from(pending),
+            "{pending}"
+        );
+        for _ in 0..2 {
+            pass(&c, &card);
+            let r = rollout(&c, &dj);
+            assert_ne!(r.state, "active", "{pending}: committing is never active");
+            assert_eq!(
+                (
+                    r.state.as_str(),
+                    r.error_code.as_deref(),
+                    r.loaded_digest.as_deref()
+                ),
+                ("installing", None, None),
+                "{pending}: {r:?}"
+            );
+            assert_eq!(job_state(&c, &dj), "running", "{pending}");
+        }
+
+        // committing finishes on the same session: no reconnect, the session-open HELLO kept
+        let counter = card.core.lock().unwrap().start_counter;
+        card.commit();
+        pass(&c, &card);
+        let r = rollout(&c, &dj);
+        assert_eq!(
+            (
+                r.state.as_str(),
+                r.error_code.as_deref(),
+                r.loaded_digest.as_deref()
+            ),
+            ("active", None, Some(e.artifact.as_str())),
+            "{pending}: {r:?}"
+        );
+        assert_eq!(job_state(&c, &dj), "completed", "{pending}");
+        let core = card.core.lock().unwrap();
+        assert_eq!(
+            core.start_counter, counter,
+            "{pending}: no further reconnect"
+        );
+        assert_eq!(
+            core.hello()
+                .pending_operations
+                .iter()
+                .any(|p| p.to_text() == id),
+            pending,
+            "{pending}: the session-open HELLO is unchanged"
+        );
+        drop(core);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

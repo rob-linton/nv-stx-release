@@ -2382,6 +2382,7 @@
         "x-nv-stx-feature": "API-B28",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     },
@@ -2411,6 +2412,7 @@
         "x-nv-stx-feature": "API-B28",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -2467,6 +2469,7 @@
         "x-nv-stx-feature": "API-B28",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
     }

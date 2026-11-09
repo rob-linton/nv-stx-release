@@ -19,8 +19,11 @@
 //! 4. **Expected disconnect**: the core restarts, the session goes away and the card's rollout is
 //!    `waiting`/`channel_unavailable` with the time it went (`disconnected_unix_ms`).
 //! 5. **Reconnect**: once the card has a live session again, `GET S/upgrades/{id}`:
-//!    - `completed` whose `loaded_digest_after_restart` is the target, with the new HELLO's `loaded_core` the target
-//!      and the operation absent from its `pending_operations` → `active` (the one way to `active`);
+//!    - `completed` whose `loaded_digest_after_restart` is the target, with the current session's HELLO `loaded_core`
+//!      the target → `active` (the one way to `active`). The session-open HELLO's `pending_operations` is not read
+//!      (XO ruling M1, 9 November 2026): the card sends it empty, and the view's `completed` is the card's own
+//!      statement that committing has cleared. A view still `committing` keeps the card `installing` on any HELLO;
+//!      the next poll that reads `completed` makes it `active`, with no further reconnect needed;
 //!    - `failed_before_boundary`, `failed_after_boundary` or `reverted_uncommitted` → `failed` with the card's
 //!      `detail_code` (a registered name, else `ERR_UNKNOWN_CODE`); `cancelled` → `failed` `ERR_CANCELLED`;
 //!    - `activation_uncertain`, a `completed` that the HELLO contradicts, a view that breaks SEAM-17's rules, or a
@@ -43,9 +46,9 @@ use std::sync::atomic::Ordering;
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::envelope::HttpMethod;
 use nv_stx_errors::{ErrorCode, err};
-use nv_stx_mgmt_api::config::CONFIG_PATH;
+use nv_stx_mgmt_api::config::{CONFIG_PATH, DesiredGeneration};
 use nv_stx_mgmt_api::upgrade::{CoreUpgradeState, DrainPolicy, UpgradePlanRequest, UpgradeView};
-use nv_stx_types::generation::{ConfigGeneration, DevelopmentEpoch};
+use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 
 use super::super::Console;
@@ -362,13 +365,11 @@ fn target(s: &Snapshot) -> Option<ArtifactDigest> {
     s.job.artifact.parse().ok()
 }
 
-/// The node's `ConfigGeneration` from `GET S/config`'s `generation` (SEAM-17 §3.22, `NodeConfigView` v1), or how the
-/// read ended. `Ok(None)`: the node reports no applied config (exactly `"0"`). Any other generation that is not
-/// canonical is the untrusted card's malformed answer: `Refused(ERR_MALFORMED_MESSAGE)`, never read as `"0"`.
-async fn config_generation(
-    link: &dyn CardLink,
-    node: &str,
-) -> Result<Option<ConfigGeneration>, Call> {
+/// The node's [`DesiredGeneration`] from `GET S/config`'s `generation` (SEAM-17 §3.22, `NodeConfigView` v1), or how
+/// the read ended: the explicit `0` when the node reports no applied config (exactly `"0"`), else N. A generation that
+/// is not a canonical decimal string (`"03"`, `"-1"`, a number, absent) is the untrusted card's malformed answer:
+/// `Refused(ERR_MALFORMED_MESSAGE)`, never read as `"0"`.
+async fn config_generation(link: &dyn CardLink, node: &str) -> Result<DesiredGeneration, Call> {
     match call(
         link,
         node,
@@ -382,29 +383,12 @@ async fn config_generation(
     .await
     {
         Call::Ok(r) => match view(&r)["generation"].as_str() {
-            Some("0") => Ok(None),
-            Some(g) => g
-                .parse::<ConfigGeneration>()
-                .map(Some)
+            Some(g) => DesiredGeneration::try_from(g.to_owned())
                 .map_err(|_| Call::Refused(err::ERR_MALFORMED_MESSAGE)),
             None => Err(Call::Refused(err::ERR_MALFORMED_MESSAGE)),
         },
         other => Err(other),
     }
-}
-
-/// The `POST S/upgrades` body: `request` as SEAM-17's [`UpgradePlanRequest`] serializes it, except that a node with no
-/// applied config (`config` `None`) gets `expected_config_generation` as the explicit `"0"`, in the same canonical
-/// decimal-string encoding as the other generations (XO ruling on SEAM-17, 9 November 2026: the field is always
-/// present, and 0 means "no config applied yet"). `ConfigGeneration` cannot hold 0 and the mgmt-api type is the card
-/// half's (T6a), so for that case the console writes this one field itself over the request's stand-in value.
-fn plan_body(request: &UpgradePlanRequest, config: Option<ConfigGeneration>) -> Option<Vec<u8>> {
-    if config.is_some() {
-        return serde_json::to_vec(request).ok();
-    }
-    let mut v = serde_json::to_value(request).ok()?;
-    *v.get_mut("expected_config_generation")? = serde_json::Value::String("0".to_owned());
-    serde_json::to_vec(&v).ok()
 }
 
 /// The card's answer as a core-upgrade view of operation `id` (or any operation when `None`) for `target`: the
@@ -418,16 +402,7 @@ fn upgrade_view(
         nv_stx_console_proto::envelope::BodyDescriptor::Inline(b) => b,
         nv_stx_console_proto::envelope::BodyDescriptor::Empty => return None,
     };
-    let mut raw: serde_json::Value = serde_json::from_slice(body).ok()?;
-    // the view echoes the plan in `request`, so a plan made with the explicit "0" (plan_body) comes back with it;
-    // `ConfigGeneration` cannot hold 0, so the strict view is read with the same stand-in there (the console reads only
-    // the request's staged digest)
-    if let Some(g) = raw.pointer_mut("/request/expected_config_generation")
-        && g.as_str() == Some("0")
-    {
-        *g = serde_json::Value::String(ConfigGeneration::FIRST.to_string());
-    }
-    let v: UpgradeView = serde_json::from_value(raw).ok()?;
+    let v: UpgradeView = serde_json::from_slice(body).ok()?;
     (v.check().is_ok()
         && id.is_none_or(|id| v.upgrade_id.to_text() == id)
         && v.to_digest == target
@@ -465,8 +440,8 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
         artifact_kind: ArtifactKind::Core,
         staged_artifact_digest: target,
         expected_core_generation: o.core_generation,
-        // a stand-in for "0", which plan_body replaces before anything is sent
-        expected_config_generation: config.unwrap_or(ConfigGeneration::FIRST),
+        // always present: the explicit "0" for a node with no applied config (XO ruling on SEAM-17, 9 November 2026)
+        expected_config_generation: config,
         expected_development_epoch: epoch,
         drain: if job.drain.unwrap_or(true) {
             DrainPolicy::Required {
@@ -476,7 +451,7 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
             DrainPolicy::NotRequired {}
         },
     };
-    let body = plan_body(&request, config)?;
+    let body = serde_json::to_vec(&request).ok()?;
     let create = HttpOp {
         body,
         ..op(
@@ -505,7 +480,7 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
         f.upgrade_id = %id,
         f.state = v.state.as_str(),
         f.expected_core_generation = o.core_generation,
-        f.expected_config_generation = config.map_or(0, ConfigGeneration::get),
+        f.expected_config_generation = config.get(),
         "console: the card planned the core upgrade"
     );
     transition(
@@ -621,16 +596,12 @@ async fn reconcile(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, i
             to_installing(c, s, node);
         }
         U::Completed => {
-            let o = link.observed(node);
-            let hello_loaded = o.as_ref().map(|o| o.loaded_core);
-            let pending = o
-                .as_ref()
-                .is_some_and(|o| o.pending_operations.iter().any(|p| p.to_text() == id));
-            // SEAM-23 INV-CON-31: active only from the reconnected card's loaded digest, the record's and the HELLO's
-            if v.loaded_digest_after_restart == Some(target)
-                && hello_loaded == Some(target)
-                && !pending
-            {
+            let hello_loaded = link.observed(node).map(|o| o.loaded_core);
+            // SEAM-23 INV-CON-31: active only from the view's `completed`, the record's loaded digest and the current
+            // session's HELLO `loaded_core`, all the target. The session-open HELLO's `pending_operations` is not read
+            // (XO ruling M1, 9 November 2026): the card sends it empty, and `completed` is the card's own statement
+            // that committing has cleared.
+            if v.loaded_digest_after_restart == Some(target) && hello_loaded == Some(target) {
                 tracing::info!(
                     f.deployment_job_id = %job.id,
                     f.node_id = %node,
@@ -658,9 +629,8 @@ async fn reconcile(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, i
                     f.upgrade_id = %id,
                     f.view_loaded = loaded.as_deref().unwrap_or(""),
                     f.hello_loaded = %hello_loaded.map(|d| d.to_string()).unwrap_or_default(),
-                    f.pending = pending,
-                    "console: the card reports the core upgrade completed but its session does not run the target \
-                     core; the outcome is unknown"
+                    "console: the card reports the core upgrade completed but its record or session does not run \
+                     the target core; the outcome is unknown"
                 );
                 uncertain(c, s, node, "completed, contradicted by the card's HELLO");
             }
