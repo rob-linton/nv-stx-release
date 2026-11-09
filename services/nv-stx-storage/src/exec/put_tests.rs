@@ -2311,6 +2311,8 @@ mod bed_rerun {
                 /// E3: each publication's T1 `io.object.published` inputs, `(event_id, request_id)` (the event's
                 /// `trace_id` is its request ID, `published_audit::event`).
                 events: Mutex<Vec<(AuditEventId, RequestId)>>,
+                /// S6.21: whether each background publication carried its body inline (B4).
+                inlined: Mutex<Vec<bool>>,
             }
 
             impl Held {
@@ -2341,6 +2343,7 @@ mod bed_rerun {
                                 .iter()
                                 .all(|r| l.live().is_live(r.staging_lease_id))
                     });
+                    self.inlined.lock().unwrap().push(req.inline.is_some());
                     self.seen.lock().unwrap().push((
                         req.commit_id,
                         req.put.generation,
@@ -4604,12 +4607,13 @@ mod bed_rerun {
                 assert_eq!(ack.counts(), (0, 0));
             }
 
-            /// S6.21 (q79, objects of 16 KiB and under): with one-sync on, a small PUT under the server's default limits
-            /// (B4 inline on) is written as one record carrying its OBJECT_META and answered before its publication,
-            /// never inline (an inline body is durable only with the publication's commit).
+            /// S6.21 (q79, objects of 16 KiB and under, inline carried in the same sync): with one-sync on, a small PUT
+            /// under the server's default limits (B4 inline on) writes its bytes as one record carrying its OBJECT_META,
+            /// is answered after that record's one fdatasync, before its publication, and is then published inline, so
+            /// GET reads it from its version as on the two-sync path (the record is only the mark and the replay's copy).
             #[cfg(feature = "bed-config-source")]
             #[test]
-            fn one_sync_a_small_put_is_its_own_record_and_answered_before_its_publication() {
+            fn one_sync_a_small_put_is_answered_after_one_sync_and_published_inline() {
                 use nv_stx_format::object_meta::ObjectMetaV1;
                 let rt = runtime();
                 let held = Arc::new(Held::default());
@@ -4642,6 +4646,11 @@ mod bed_rerun {
                 held.release();
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
                 assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(
+                    *held.inlined.lock().unwrap(),
+                    vec![true],
+                    "published inline, never as its record"
+                );
             }
 
             /// S6.21, PRESERVE: a small PUT of a bucket (versioned) or a process (multi-node) that fell back to

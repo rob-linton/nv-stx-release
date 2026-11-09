@@ -349,17 +349,6 @@ impl BenchAck {
         self.object_meta.load(Ordering::Relaxed) == 2
     }
 
-    /// S6.21 (q79, objects of 16 KiB and under): whether a PUT of `bucket` can take one-sync for good: the 1-sync form
-    /// is on and neither the process (multi-node, S6.19) nor the bucket (versioned) has fallen back to two-sync. A
-    /// transient refusal of [`Self::admit`] (the pending bound, a DeleteBucket in flight) is not asked here: such a PUT
-    /// takes the synchronous publication with its record, never a lost answer.
-    #[cfg(feature = "bed-config-source")]
-    pub(crate) fn takes_early(&self, bucket: BucketId) -> bool {
-        self.one_sync()
-            && !self.process_two_sync.load(Ordering::Acquire)
-            && !self.lock().two_sync_buckets.contains(&bucket)
-    }
-
     /// Blocks until `ready` holds over the state, at most `bound`; whether it held.
     fn wait_until(&self, bound: Duration, ready: impl Fn(&State) -> bool) -> bool {
         let deadline = Instant::now().checked_add(bound);
@@ -974,8 +963,9 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
-        // eligible PUTs are never inline and never chunked (`PutExec::early_eligible`)
-        inline: None,
+        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
+        // never chunked (`PutExec::early_eligible`)
+        inline: job.ready.inline(),
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
         placement_generation: job.placement_generation,
