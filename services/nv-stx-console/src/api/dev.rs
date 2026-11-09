@@ -68,7 +68,10 @@
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
 //! 404. Interim (PR body): no `stop`/`reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
-//! only `start` and the fence write `con.*` audit; expiry reads the system clock.
+//! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
+//! (`con.dev_session.created`, audit code 46), `start` and the fence, and stop, OS actions, builds, build cancels,
+//! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 47-53; nv-stx3's ruling,
+//! 9 November 2026).
 
 use std::sync::Arc;
 
@@ -83,9 +86,11 @@ use nv_stx_console_proto::envelope::{
     DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
 };
 use nv_stx_console_proto::hello::ModeCode;
-use nv_stx_telemetry::audit::kinds::{CON_DEV_SESSION_INVALIDATED, CON_DEV_SESSION_STARTED};
-use nv_stx_telemetry::audit::proto::ConDevSessionInvalidated;
+use nv_stx_telemetry::audit::kinds::{
+    CON_DEV_SESSION_CREATED, CON_DEV_SESSION_INVALIDATED, CON_DEV_SESSION_STARTED,
+};
 use nv_stx_telemetry::audit::proto::audit_details::Details;
+use nv_stx_telemetry::audit::proto::{ConDevSessionCreated, ConDevSessionInvalidated};
 
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, audit, entropy};
@@ -213,6 +218,44 @@ fn permits(x: &DevSession, op: &str) -> bool {
     x.permitted_operations.iter().any(|o| o == op)
 }
 
+/// The C1 `con.dev_session.operation` record (nv-stx3's ruling, 9 November 2026: one kind, one SEAM-17 audit code per
+/// route) of a write `op` (`(audit code, operation code)`) in session `ds` by `who`, next in `e`'s chain: the record's
+/// `seq` when it has one and the artifact digest (canonical text) it names, if any. A stored ID or digest that no longer
+/// parses is an internal fault, and the caller writes nothing.
+#[allow(clippy::too_many_arguments)]
+fn op_record(
+    e: &Enrollment,
+    console: &Console,
+    now: u64,
+    who: audit::Who,
+    ds: &str,
+    op: (u32, u32),
+    seq: Option<u32>,
+    digest: Option<&str>,
+) -> Result<Rec, ErrorCode> {
+    let id = DevSessionId::parse_text(ds).map_err(|_| err::ERR_INTERNAL)?;
+    let digest = digest
+        .map(|d| d.parse::<ArtifactDigest>().map(|a| *a.as_bytes()))
+        .transpose()
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let (action, code) = op;
+    audit::record(
+        e,
+        console.store.console_id_bytes(),
+        now,
+        &audit::dev_operation(who, *id.as_bytes(), action, code, seq, digest),
+    )
+}
+
+/// The `con.dev_session.operation` routes: (SEAM-17 audit code, operation code).
+const OP_STOP: (u32, u32) = (audit::ACTION_DEV_SESSIONS_STOP, 1);
+const OP_OS_ACTION: (u32, u32) = (audit::ACTION_DEV_OS_ACTIONS_CREATE, 2);
+const OP_BUILD: (u32, u32) = (audit::ACTION_DEV_BUILDS_CREATE, 3);
+const OP_BUILD_CANCEL: (u32, u32) = (audit::ACTION_DEV_BUILDS_CANCEL, 4);
+const OP_ARTIFACT: (u32, u32) = (audit::ACTION_DEV_ARTIFACTS_CREATE, 5);
+const OP_BUNDLE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CREATE, 6);
+const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE, 7);
+
 /// `/dev/v1` exists only on a `pdk` console.
 fn pdk(console: &Console) -> bool {
     console.store.identity().role == ROLE_PDK
@@ -277,6 +320,7 @@ pub(crate) async fn create(
         created_unix_ms: now,
         expires_unix_ms: expires,
     };
+    let who = audit::admin(session);
     let c = Arc::clone(console);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
@@ -295,7 +339,29 @@ pub(crate) async fn create(
                 return Err(err::ERR_LIMIT_EXCEEDED);
             }
             let answer = view(&rec);
-            Ok((vec![Rec::Session(rec)], answer))
+            // con.dev_session.created (audit code 46): the session and its pinned cards, in the session's order
+            let mut node_ids = Vec::with_capacity(rec.cards.len() * 16);
+            for n in &rec.cards {
+                let n = NodeId::parse_text(n).map_err(|_| err::ERR_INTERNAL)?;
+                node_ids.extend_from_slice(n.as_bytes());
+            }
+            let record = audit::record(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &audit::Draft {
+                    kind: CON_DEV_SESSION_CREATED,
+                    action: audit::ACTION_DEV_SESSIONS_CREATE,
+                    who,
+                    what: audit::What::DevSession(*ds.as_bytes()),
+                    refused: None,
+                    details: Some(Details::ConDevSessionCreated(ConDevSessionCreated {
+                        session_id: ds.as_bytes().to_vec(),
+                        node_ids,
+                    })),
+                },
+            )?;
+            Ok((vec![Rec::Session(rec), record], answer))
         })
     })
     .await;
@@ -382,6 +448,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
     let caller = session.principal_id.to_text();
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| x.created_by == caller) else {
@@ -431,6 +498,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                     let cancelled_runs = recs.len() - cancelled;
                     let answer = (view(&stopped), cancelled, cancelled_runs);
                     recs.insert(0, Rec::Session(stopped));
+                    recs.push(op_record(e, &c, now, who, &ds, OP_STOP, None, None)?);
                     Ok((recs, answer))
                 }
             }
@@ -518,6 +586,7 @@ pub(crate) async fn report_os_action(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -542,7 +611,8 @@ pub(crate) async fn report_os_action(
                 reconciled: false,
             };
             let answer = os_action_view(&rec);
-            Ok((vec![Rec::OsAction(rec)], answer))
+            let record = op_record(e, &c, now, who, &ds, OP_OS_ACTION, Some(rec.seq), None)?;
+            Ok((vec![Rec::OsAction(rec), record], answer))
         })
     })
     .await;
@@ -1031,6 +1101,7 @@ pub(crate) async fn create_build(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -1055,7 +1126,8 @@ pub(crate) async fn create_build(
                 finished_unix_ms: None,
             };
             let answer = build_view(&rec);
-            Ok((vec![Rec::Build(rec)], answer))
+            let record = op_record(e, &c, now, who, &ds, OP_BUILD, Some(rec.seq), None)?;
+            Ok((vec![Rec::Build(rec), record], answer))
         })
     })
     .await;
@@ -1122,6 +1194,7 @@ pub(crate) async fn cancel_build(
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.session(&ds).filter(|x| live(x, now)).is_none() {
@@ -1142,7 +1215,17 @@ pub(crate) async fn cancel_build(
                         ..b.clone()
                     };
                     let answer = build_view(&rec);
-                    Ok((vec![Rec::Build(rec)], answer))
+                    let record = op_record(
+                        e,
+                        &c,
+                        now,
+                        who,
+                        &ds,
+                        OP_BUILD_CANCEL,
+                        Some(rec.seq),
+                        rec.artifact_digest.as_deref(),
+                    )?;
+                    Ok((vec![Rec::Build(rec), record], answer))
                 }
             }
         })
@@ -1598,6 +1681,7 @@ pub(crate) async fn create_artifact(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -1644,7 +1728,18 @@ pub(crate) async fn create_artifact(
                 created_unix_ms: now,
             };
             let answer = artifact_view(&rec);
+            let record = op_record(
+                e,
+                &c,
+                now,
+                who,
+                &ds,
+                OP_ARTIFACT,
+                None,
+                Some(&rec.artifact_digest),
+            )?;
             recs.push(Rec::Artifact(rec));
+            recs.push(record);
             Ok((recs, (201, answer)))
         })
     })
@@ -1806,6 +1901,7 @@ pub(crate) async fn create_bundle(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -1842,7 +1938,8 @@ pub(crate) async fn create_bundle(
                 created_unix_ms: now,
             };
             let answer = bundle_view(&rec);
-            Ok((vec![Rec::Bundle(rec)], answer))
+            let record = op_record(e, &c, now, who, &ds, OP_BUNDLE, Some(rec.seq), None)?;
+            Ok((vec![Rec::Bundle(rec), record], answer))
         })
     })
     .await;
@@ -2006,6 +2103,7 @@ pub(crate) async fn create_core_bootstrap(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -2038,8 +2136,19 @@ pub(crate) async fn create_core_bootstrap(
                 installed_unix_ms: now,
             };
             let answer = core_bootstrap_view(&rec);
-            // the batch holds this record only: no binding, registered device or authorization is written
-            Ok((vec![Rec::CoreBootstrap(rec)], answer))
+            let record = op_record(
+                e,
+                &c,
+                now,
+                who,
+                &ds,
+                OP_CORE_BOOTSTRAP,
+                Some(rec.seq),
+                Some(&rec.artifact_digest),
+            )?;
+            // the batch holds this record and its C1 record only: no binding, registered device or authorization is
+            // written
+            Ok((vec![Rec::CoreBootstrap(rec), record], answer))
         })
     })
     .await;

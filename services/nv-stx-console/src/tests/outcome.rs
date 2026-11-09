@@ -153,12 +153,12 @@ fn role_changes(s: &ConsoleStore) -> Vec<String> {
         .collect()
 }
 
-/// The last C1 record of `s` is a `con.admin.role_changed` record chained onto the one before it: its index is the
-/// previous index + 1 and its `prev` the SHA-256 of the previous record's payload (computed here, not taken from the
-/// store's own link). Returns it.
-fn chained_role_change(s: &ConsoleStore) -> C1Record {
+/// The last C1 record of `s` (before `after` more records) is a `con.admin.role_changed` record chained onto the one
+/// before it: its index is the previous index + 1 and its `prev` the SHA-256 of the previous record's payload
+/// (computed here, not taken from the store's own link). Returns it.
+fn chained_role_change(s: &ConsoleStore, after: usize) -> C1Record {
     let (chain, view) = s.read(|e| (e.c1.clone(), c1_view(e))).unwrap();
-    let n = chain.len();
+    let n = chain.len() - after;
     assert!(n >= 2, "a role change follows an earlier C1 record");
     assert_eq!(view[n - 1].kind, "con.admin.role_changed");
     let (prev, last) = (&chain[n - 2], &chain[n - 1]);
@@ -255,7 +255,7 @@ fn an_unknown_role_change_outcome_reconciles_by_the_recorded_request_id() {
         assert!(RequestId::parse_text(&allowed[1]).is_ok());
         assert_ne!(allowed[1], allowed[0], "one request ID per request");
         // CHAIN: the change's record is the next C1 record, linked to the one before it
-        let first = chained_role_change(held.store());
+        let first = chained_role_change(held.store(), 0);
 
         // the change whose fdatasync fails: a problem document, never a dropped connection
         held.store().fail_syncs();
@@ -281,10 +281,22 @@ fn an_unknown_role_change_outcome_reconciles_by_the_recorded_request_id() {
     );
     // CHAIN after the reopen: the faulted change's record follows the allowed one's, linked to it, and the reopened
     // chain still holds the allowed one unchanged
-    let last = chained_role_change(&s);
-    assert_eq!(last.index, first.index + 1);
+    let changed = chained_role_change(&s, 1);
+    assert_eq!(changed.index, first.index + 1);
     assert!(s.read(|e| e.c1.contains(&first)).unwrap());
-    // ... and the next C1 record (a sign-in's) chains onto it
+    // ... the reboot's recovery (the poison marker of the faulted batch) is the next C1 record, chained onto it
+    let (last, kind) = s
+        .read(|e| {
+            (
+                e.c1.last().cloned().unwrap(),
+                c1_view(e).pop().unwrap().kind,
+            )
+        })
+        .unwrap();
+    assert_eq!(kind, "con.store.recovered");
+    assert_eq!(last.index, changed.index + 1);
+    assert_eq!(last.prev, changed.digest());
+    // ... and the next C1 record (a sign-in's) chains onto that
     let draft = audit::session_created(
         *PrincipalId::from_bytes([3; 16]).unwrap().as_bytes(),
         [4; 16],
