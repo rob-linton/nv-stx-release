@@ -682,6 +682,45 @@ fn a_named_delete_needs_the_provider_on_a_versioned_bucket() {
     assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
 }
 
+/// ALLOW (#1665's rule on DELETE ?versionId, recut review R-M1): a named DELETE removes the version's ObjectTags `0x15`
+/// row with it, in an unversioned bucket (`versionId=null`, no provider) and in an Enabled one (`Id`), so no tag row
+/// outlives its version. PRESERVE: the other version's tag row of the same key stays.
+#[test]
+fn a_named_delete_removes_the_versions_tags_row() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_tags(&md, &ctx, GEN_A);
+    seed_tags(&md, &ctx, GEN_B);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, None).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_A)).is_none(),
+        "A's tag row is gone"
+    );
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_B)).is_some(),
+        "B's tag row stays"
+    );
+
+    let p = Aws { attachment: false };
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    seed_tags(&md, &ctx, GEN_A);
+    seed_tags(&md, &ctx, GEN_B);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_B)).is_none(),
+        "B's tag row is gone"
+    );
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_A)).is_some(),
+        "A's tag row stays"
+    );
+}
+
 /// DENY: the version must be one the client can see, as the request named it. A token naming the null version's
 /// generation (`Id`, but the version is `null`), `null` bound to a generation that is not the head's null version, and
 /// an absent version are each `IO_NOT_FOUND`, removing nothing.

@@ -374,9 +374,15 @@ async fn delete_named<T: GuardedTxn + Send>(
         key: req.key.clone(),
         generation: req.generation,
     })?;
-    // as a key DELETE: the removed version's handoff (a marker has no manifest, so none), and with a built-in index its
-    // object.version-deleted event (an object version only; a marker has no entries)
-    let mut events = Vec::with_capacity(2);
+    // as a key DELETE (#1665): the removed version's ObjectTags 0x15 row goes with it, never left behind (reclaim stops
+    // once the version row is gone, so nothing would remove it later)
+    txn.delete::<ObjectTags>(&ObjectTagsKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    })?;
+    // as a key DELETE: the removed version's handoff (a marker has no manifest, so none)
+    let mut events = Vec::with_capacity(1);
     if let Some(root) = &version.record.manifest_root {
         let h = Handoff::Deleted {
             bucket: req.bucket,
