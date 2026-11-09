@@ -490,6 +490,11 @@ async fn route<S: AsyncRead + Unpin>(
     if head.method == "PUT" && head.target == nv_stx_mgmt_api::trust::TRUST_PATH {
         return package::trust_update_route(s, head, &session, host, request).await;
     }
+    // WP-D1-03 T6a: the core-upgrade plan, start and view read their Idempotency-Key from the head (the list stays the
+    // registry's Reserved row, below)
+    if super::upgrades::is_route(&head.method, &head.target) {
+        return super::upgrades::route(s, head, &session, host, request).await;
+    }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -512,8 +517,13 @@ async fn route<S: AsyncRead + Unpin>(
     let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
-    // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404
+    // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404.
+    // WP-M0-07 task 7: it has no handler to gate it, so the registry's roles column does, before the planned answer:
+    // a caller without the row's role learns nothing about the family.
     if matches!(row.class, RouteClass::Reserved { .. }) {
+        if let Err(r) = require_roles(row, &session, host) {
+            return Answer::Refused(r);
+        }
         return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
     }
     match row.operation.0 {
@@ -582,6 +592,23 @@ async fn refuse_development(host: &Arc<ClaimHost>, session: &VerifiedSession, ac
         *session.session_id.as_bytes(),
     );
     let _ = tokio::task::spawn_blocking(move || dev.refuse_session(principal, sid, action)).await;
+}
+
+/// The roles a registry row declares (`RouteSpec::roles`, WP-M0-07 task 7), checked for `session`: none passes, exactly
+/// `node.admin` is [`ClaimHost::require_node_admin`], and anything else is a role this host has no gate for, refused
+/// (fail closed; the generator admits no other role today).
+fn require_roles(
+    row: &route::RouteSpec,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+) -> Result<(), Refusal> {
+    match row.roles {
+        [] => Ok(()),
+        [r] if *r == nv_stx_auth::node::journal::NODE_ADMIN_ROLE => {
+            host.require_node_admin(session)
+        }
+        _ => Err(Refusal::problem(auz::AUZ_DENIED)),
+    }
 }
 
 /// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every
@@ -1076,7 +1103,12 @@ fn system_health(host: &ClaimHost) -> Answer {
 /// The read-only development-mode projection (§3.18.3): the state machine's mode and epoch, `production`/`1`
 /// without one.
 fn development_summary(host: &ClaimHost) -> discovery::DevelopmentSummary {
-    host.devmode.as_ref().map_or_else(
+    development_of(host.devmode.as_deref())
+}
+
+/// [`development_summary`] of a development-mode state machine.
+fn development_of(devmode: Option<&crate::devmode::DevMode>) -> discovery::DevelopmentSummary {
+    devmode.map_or_else(
         || discovery::DevelopmentSummary {
             mode: "production".to_owned(),
             development_epoch: "1".to_owned(),
@@ -1294,17 +1326,41 @@ async fn footprint_body(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
 /// `NO_DESIRED_GENERATION` and `desired` is `null`; development is readiness's projection, the verification policy
 /// the package verifier's own admission mode, and the footprint the footprint route's body.
 async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    use nv_stx_mgmt_api::config::{
-        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
-    };
-    use nv_stx_package::verify::AdmissionMode;
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
     }
-    let body = match footprint_body(host).await {
+    config_view(
+        host.node,
+        host.footprint.as_ref(),
+        host.devmode.as_deref(),
+        host.packages.as_deref(),
+    )
+    .await
+}
+
+/// The body of `GET /v1/system/config`: the one builder of the `agent.mgmt` route and of the console channel's
+/// (WP-D1-03 T6a, group `observe`), so the two never disagree.
+pub(crate) async fn config_view(
+    node: nv_stx_types::id::NodeId,
+    footprint: Option<&Arc<crate::footprint::FootprintHost>>,
+    devmode: Option<&crate::devmode::DevMode>,
+    packages: Option<&package::PackageHost>,
+) -> Answer {
+    use nv_stx_mgmt_api::config::{
+        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
+    };
+    use nv_stx_package::verify::AdmissionMode;
+    // SEAM-17 INV-MGT-34: no footprint host, or a report that cannot be built, is never an empty report (INV-MGT-44)
+    let Some(f) = footprint else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let body = match f.report_json().await {
         Ok(b) => b,
-        Err(r) => return Answer::Refused(r),
+        Err(e) => {
+            tracing::warn!(error = %e, "footprint report not served");
+            return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
     };
     let Ok(footprint) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
     else {
@@ -1312,10 +1368,7 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     };
     // the decision staging verifies under (PackageHost::admission_mode); without a package store, the same function
     // over the agent's development-mode state machine
-    let mode = host.packages.as_ref().map_or_else(
-        || package::admission_mode(host.devmode.as_deref()),
-        |p| p.admission_mode(),
-    );
+    let mode = packages.map_or_else(|| package::admission_mode(devmode), |p| p.admission_mode());
     let verification_policy = match mode {
         AdmissionMode::Production => VerificationPolicyView::ProductionSigned {},
         AdmissionMode::Development { epoch } => {
@@ -1325,12 +1378,12 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         }
     };
     json_200(&NodeConfigView {
-        node_id: host.node.to_text(),
+        node_id: node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
         // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
         generation: NO_DESIRED_GENERATION,
         desired: NoDesiredDocument::NONE,
-        development: development_summary(host),
+        development: development_of(devmode),
         verification_policy,
         footprint,
     })
