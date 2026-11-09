@@ -2,7 +2,13 @@
 //! verification-manifest rule (CT-WS-16) and the nested `plugins/` and `fuzz/` workspaces (build only).
 //!
 //! Since SEAM-01 0.54 (CT-WS-67) a run may select steps: `--only <step>` (repeatable) or `--preflight` (the static
-//! pre-flight set, no compile step). `--all` runs every step of [`STEPS`] in order.
+//! pre-flight set, whose one compile step is `test (xtask)`, the xtask unit tests). `--skip <step>` (repeatable) drops
+//! named steps from any selection; the build train's per-member pre-flight skips `test (xtask)` there. `--all` runs
+//! every step of [`STEPS`] in order.
+//!
+//! Static first (XO GO, 10 November 2026: batches 32 and 33 each went red about 38 minutes into the union on a
+//! seconds-fast check-seams and xtask unit-test failure): [`STEPS`] runs fmt, then every static check that compiles
+//! nothing, then `test (xtask)`, then the builds and tests, so a static failure shows in the first minutes.
 //!
 //! PROCESS: pilot (operator decision, 6 November 2026; plan-10x-pilot-speed A1): with no flag, `ci` runs
 //! [`PILOT_STEPS`] only: the builds, the tests, check-secrets, and the dependency guards that enforce the standing
@@ -235,16 +241,16 @@ pub(crate) fn scoped_test_args(scope: &Option<std::collections::BTreeSet<String>
     }
 }
 
-/// CT-WS-67: every step of `ci`, by its `== ci:` name, in run order. A step `run` uses must be listed here.
+/// The xtask unit tests alone: `cargo test -p xtask`, with the flags every test step carries (`--locked`,
+/// `--no-fail-fast`). The full `test` step runs them again whenever xtask is in its scope (owed: one run).
+pub(crate) const XTASK_TEST_ARGS: &[&str] = &["test", "--locked", "--no-fail-fast", "-p", "xtask"];
+
+/// CT-WS-67: every step of `ci`, by its `== ci:` name, in run order. A step `run` uses must be listed here. Static
+/// first (XO GO, 10 November 2026): fmt; the checks that compile nothing, in their earlier relative order (the
+/// advisory-database fetch still just before check-deps, which reads it, SEAM-01 §3.14, and before the cargo deny
+/// steps); the xtask unit tests; then the builds and tests, in their earlier relative order.
 pub const STEPS: &[&str] = &[
     "fmt",
-    "clippy",
-    "clippy (feature packages, all features)",
-    "test",
-    "test (feature packages, all features)",
-    "test (agent card bed, bed-probe-root)",
-    "test (cp-019 tikv-pd-fit example, three feature sets)",
-    "zero-provider build",
     "check-layers",
     "check-seams",
     "check-unsafe",
@@ -262,18 +268,7 @@ pub const STEPS: &[&str] = &[
     "cargo deny (advisory canary)",
     "cargo deny (plugins)",
     "cargo deny (fuzz)",
-    "plugins (build)",
-    "fuzz (build)",
-];
-
-/// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
-/// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
-/// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
-/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026), and the
-/// fast static checks check-layers, check-unsafe, check-schemas and `codegen --check` (XO GO, 10 November 2026). In
-/// [`STEPS`] order.
-pub const PILOT_STEPS: &[&str] = &[
-    "fmt",
+    "test (xtask)",
     "clippy",
     "clippy (feature packages, all features)",
     "test",
@@ -281,6 +276,18 @@ pub const PILOT_STEPS: &[&str] = &[
     "test (agent card bed, bed-probe-root)",
     "test (cp-019 tikv-pd-fit example, three feature sets)",
     "zero-provider build",
+    "plugins (build)",
+    "fuzz (build)",
+];
+
+/// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
+/// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
+/// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
+/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026), the
+/// fast static checks check-layers, check-unsafe, check-schemas and `codegen --check` (XO GO, 10 November 2026), and
+/// the xtask unit tests (XO GO, 10 November 2026). In [`STEPS`] order, so static first.
+pub const PILOT_STEPS: &[&str] = &[
+    "fmt",
     "check-layers",
     "check-seams",
     "check-unsafe",
@@ -295,13 +302,23 @@ pub const PILOT_STEPS: &[&str] = &[
     "cargo deny (advisory canary)",
     "cargo deny (plugins)",
     "cargo deny (fuzz)",
+    "test (xtask)",
+    "clippy",
+    "clippy (feature packages, all features)",
+    "test",
+    "test (feature packages, all features)",
+    "test (agent card bed, bed-probe-root)",
+    "test (cp-019 tikv-pd-fit example, three feature sets)",
+    "zero-provider build",
     "plugins (build)",
     "fuzz (build)",
 ];
 
-/// CT-WS-67: the static pre-flight set (`ci --preflight`; XO order, 4 November 2026): the cheap steps that compile
-/// nothing beyond xtask itself. The build train runs it per member before the union. Under PROCESS: pilot it holds
-/// only the static steps of [`PILOT_STEPS`].
+/// CT-WS-67: the static pre-flight set (`ci --preflight`; XO order, 4 November 2026): the cheap steps a lane runs on
+/// its own head before registering. Every step but one compiles nothing beyond xtask itself; the one compile step is
+/// `test (xtask)`, the xtask unit tests (XO GO, 10 November 2026: batch 33 went red on one). The build
+/// train's per-member pre-flight passes `--skip "test (xtask)"` unless the member touches what those tests read, since
+/// the union's static phase runs them once. Under PROCESS: pilot it holds only steps of [`PILOT_STEPS`].
 pub const PREFLIGHT_STEPS: &[&str] = &[
     "fmt",
     "check-seams",
@@ -311,6 +328,7 @@ pub const PREFLIGHT_STEPS: &[&str] = &[
     "cargo deny",
     "cargo deny (plugins)",
     "cargo deny (fuzz)",
+    "test (xtask)",
 ];
 
 /// The steps one `ci` invocation runs: `--all` is every step (`None`); `--only`/`--preflight` as [`selection`] reads
@@ -369,17 +387,53 @@ pub fn selection(only: &[String], preflight: bool) -> Result<Option<Vec<&'static
 /// The values of every `--only <step>` in `args` (one exact step name per flag: a name may hold a comma). A trailing
 /// `--only` with no value is an error.
 pub fn only_args(args: &[String]) -> Result<Vec<String>> {
+    repeated(args, "--only")
+}
+
+/// The values of every `--skip <step>` in `args`, as [`only_args`] reads `--only`.
+pub fn skip_args(args: &[String]) -> Result<Vec<String>> {
+    repeated(args, "--skip")
+}
+
+fn repeated(args: &[String], flag: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--only" {
+        if a == flag {
             match it.next() {
                 Some(v) => out.push(v.clone()),
-                None => bail!("ci: --only needs a step name; the steps are {STEPS:?}"),
+                None => bail!("ci: {flag} needs a step name; the steps are {STEPS:?}"),
             }
         }
     }
     Ok(out)
+}
+
+/// `--skip <step>...`: the selection [`resolve`] made without the named steps (`None`, every step, becomes [`STEPS`]
+/// without them). An unknown name is refused with the valid names, as `--only`'s are. The build train's per-member
+/// pre-flight is `--preflight --skip "test (xtask)"`: the union's static phase runs the xtask tests once.
+pub fn without(
+    select: Option<Vec<&'static str>>,
+    skip: &[String],
+) -> Result<Option<Vec<&'static str>>> {
+    if skip.is_empty() {
+        return Ok(select);
+    }
+    let unknown: Vec<&str> = skip
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !STEPS.contains(n))
+        .collect();
+    if !unknown.is_empty() {
+        bail!("ci: unknown step(s) {unknown:?} to skip; the steps are {STEPS:?}");
+    }
+    Ok(Some(
+        select
+            .unwrap_or_else(|| STEPS.to_vec())
+            .into_iter()
+            .filter(|s| !skip.iter().any(|k| k == s))
+            .collect(),
+    ))
 }
 
 /// The steps one `ci` run executes and their results.
@@ -571,6 +625,141 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("fmt", || {
         run_status(&mut cargo(root, &["fmt", "--all", "--", "--check"], j))
     })?;
+    // static first (XO GO, 10 November 2026): every check that compiles nothing runs before the builds and tests
+    r.step("check-layers", || crate::layers::run(root))?;
+    r.step("check-seams", || crate::seams::run(root, false))?;
+    r.step("check-unsafe", || crate::unsafe_check::run(root))?;
+    // SEAM-14 INV-AUZ-48: no evaluator but the core's and CP-018's, no allow-all name, no escape-hatch feature
+    r.step("check-allow-all", || crate::allow_all::run(root))?;
+    // SEAM-01 INV-WS-28: the one locked fetch of the advisory database, before check-deps reads it (§3.14): on a fresh
+    // builder check-deps otherwise finds no database, and on a warm one a stale one. A failed fetch fails the run.
+    // On the network-off aarch64 leg the runner has fetched it already (offcard_build.py), so the step proves that copy
+    // opens without a fetch instead.
+    let offline = deny_offline();
+    r.step("cargo deny fetch (advisory database)", || {
+        let mut c = Command::new("cargo");
+        c.current_dir(root);
+        if offline {
+            println!("  offline (CARGO_NET_OFFLINE=true): using the advisory database the runner fetched before ci");
+            c.args(deny_offline_db_args());
+        } else {
+            c.args(deny_fetch_args());
+        }
+        run_status(&mut c)
+    })?;
+    r.step("check-deps", || {
+        crate::deps::run(
+            root,
+            &crate::deps::Opts {
+                base: Some(base.clone()),
+            },
+        )
+    })?;
+    r.step("check-schemas", || crate::schemas::run(root, false))?;
+    r.step("codegen --check", || crate::codegen::run(root, true))?;
+    r.step("coverage-check", || crate::coverage::run(root))?;
+    r.step("evidence validate", || {
+        crate::evidence::run(root, "evidence")
+    })?;
+    r.step("evidence validate (benchmarks)", || {
+        crate::benchmark::run(root, "tests/benchmarks")
+    })?;
+    // evidence/ in full, plus every path the change touches against `base` (A1 review MED-1)
+    r.step("check-secrets", || crate::secrets::run_gate(root, &base))?;
+    r.step("verification manifest", || {
+        let changed = changed_files(root, &base);
+        // CT-WS-16 since SEAM-01 0.57 (plan-check A4): a pure seam-stamp change, every changed line inside a seam-derived.toml region
+        // against the merge base, needs no manifest; decided from content, not from paths
+        let mb = run_capture(
+            Command::new("git")
+                .current_dir(root)
+                .args(["merge-base", &base, "HEAD"]),
+        )
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| base.clone());
+        let pure = crate::seam_stamp::pure_stamp_change(root, &mb, &changed);
+        if pure {
+            println!(
+                "  note: CT-WS-16: a pure seam-stamp change ({} file(s)); no verification manifest needed",
+                changed.len()
+            );
+        }
+        let need = crate::evidence::manifest_required_given(&changed, pure);
+        let counted = manifests_counted(root, &changed);
+        // printed on every run, so a log shows that the check ran and what it counted
+        println!(
+            "  CT-WS-16: {} changed file(s); manifest(s) counted: {}",
+            changed.len(),
+            if counted.is_empty() {
+                "none".to_owned()
+            } else {
+                counted.join(", ")
+            }
+        );
+        let manifest_ok = !need || !counted.is_empty();
+        if !manifest_ok {
+            println!(
+                "  error: CT-WS-16: this change touches Rust, schemas, native code or seam documents but adds no verification manifest (a changed .json under evidence/verification/ counts only if it exists, is no symlink and carries the schema {})",
+                crate::evidence::VERIFICATION_MANIFEST
+            );
+        }
+        Ok(manifest_ok)
+    })?;
+    r.step("cargo deny", || {
+        run_status(
+            Command::new("cargo")
+                .current_dir(root)
+                .args(deny_root_args(offline)),
+        )
+    })?;
+    // CT-WS-05: the root policy still fails a RUSTSEC-flagged release (since the 0.4 removal of the publication-age
+    // rule nothing else backs it up); the patched version must pass, or the run is a harness failure
+    r.step("cargo deny (advisory canary)", || {
+        crate::deps::run_canary(root, offline)
+    })?;
+    // the nested workspaces have their own lockfiles. plugins/ is checked against the root policy; the dev-only fuzz/
+    // graph against fuzz/deny.toml, which check-deps holds equal to the root policy plus the single libfuzzer-sys
+    // licence exception (SEAM-01 §3.14; CT ID assigned by SEAM-01 0.4)
+    let deny_nested = |manifest: &str, config: &str| -> Result<bool> {
+        run_status(
+            Command::new("cargo")
+                .current_dir(root)
+                .args(deny_nested_args(offline, manifest, config)),
+        )
+    };
+    if root.join("plugins/Cargo.toml").exists() {
+        r.step("cargo deny (plugins)", || {
+            deny_nested("plugins/Cargo.toml", "deny.toml")
+        })?;
+    }
+    let fuzz_targets = walk(&root.join("fuzz/fuzz_targets")).len();
+    if fuzz_targets > 0 {
+        r.step("cargo deny (fuzz)", || {
+            deny_nested("fuzz/Cargo.toml", FUZZ_DENY)
+        })?;
+    } else if r.selected("cargo deny (fuzz)") {
+        println!("== ci: cargo deny (fuzz): no fuzz targets yet, so no fuzz dependency graph");
+    }
+    // the xtask unit tests alone, after the static checks and before every other build (XO GO, 10 November 2026:
+    // batch 33 went red 38 minutes into its union on one). Under `--nextest`, as every test step: nextest, then the
+    // doctests (xtask has a library)
+    let threads = std::env::var("RUST_TEST_THREADS").ok();
+    r.step("test (xtask)", || {
+        let base: Vec<String> = XTASK_TEST_ARGS.iter().map(|s| (*s).to_owned()).collect();
+        let cmds = if o.nextest {
+            let mut v = vec![nextest_args(&base, threads.as_deref())];
+            v.extend(doctest_args(&base, &|_| true));
+            v
+        } else {
+            vec![base]
+        };
+        let mut ok = true;
+        for args in cmds {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            ok &= run_status(&mut cargo(root, &args, j))?;
+        }
+        Ok(ok)
+    })?;
     r.step("clippy", || {
         run_status(
             cargo(
@@ -625,7 +814,6 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         .collect();
     // §7d item 1: under `--nextest` each test step runs `cargo nextest run` and then its doctests; a package the
     // metadata does not know counts as having a library, so cargo, not this filter, decides
-    let threads = std::env::var("RUST_TEST_THREADS").ok();
     let has_lib = |p: &str| {
         ws.as_ref().and_then(|w| w.pkgs.get(p)).is_none_or(|k| {
             k.targets.iter().any(|t| {
@@ -768,120 +956,6 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(zero)
     })?;
-    r.step("check-layers", || crate::layers::run(root))?;
-    r.step("check-seams", || crate::seams::run(root, false))?;
-    r.step("check-unsafe", || crate::unsafe_check::run(root))?;
-    // SEAM-14 INV-AUZ-48: no evaluator but the core's and CP-018's, no allow-all name, no escape-hatch feature
-    r.step("check-allow-all", || crate::allow_all::run(root))?;
-    // SEAM-01 INV-WS-28: the one locked fetch of the advisory database, before check-deps reads it (§3.14): on a fresh
-    // builder check-deps otherwise finds no database, and on a warm one a stale one. A failed fetch fails the run.
-    // On the network-off aarch64 leg the runner has fetched it already (offcard_build.py), so the step proves that copy
-    // opens without a fetch instead.
-    let offline = deny_offline();
-    r.step("cargo deny fetch (advisory database)", || {
-        let mut c = Command::new("cargo");
-        c.current_dir(root);
-        if offline {
-            println!("  offline (CARGO_NET_OFFLINE=true): using the advisory database the runner fetched before ci");
-            c.args(deny_offline_db_args());
-        } else {
-            c.args(deny_fetch_args());
-        }
-        run_status(&mut c)
-    })?;
-    r.step("check-deps", || {
-        crate::deps::run(
-            root,
-            &crate::deps::Opts {
-                base: Some(base.clone()),
-            },
-        )
-    })?;
-    r.step("check-schemas", || crate::schemas::run(root, false))?;
-    r.step("codegen --check", || crate::codegen::run(root, true))?;
-    r.step("coverage-check", || crate::coverage::run(root))?;
-    r.step("evidence validate", || {
-        crate::evidence::run(root, "evidence")
-    })?;
-    r.step("evidence validate (benchmarks)", || {
-        crate::benchmark::run(root, "tests/benchmarks")
-    })?;
-    // evidence/ in full, plus every path the change touches against `base` (A1 review MED-1)
-    r.step("check-secrets", || crate::secrets::run_gate(root, &base))?;
-    r.step("verification manifest", || {
-        let changed = changed_files(root, &base);
-        // CT-WS-16 since SEAM-01 0.57 (plan-check A4): a pure seam-stamp change, every changed line inside a seam-derived.toml region
-        // against the merge base, needs no manifest; decided from content, not from paths
-        let mb = run_capture(
-            Command::new("git")
-                .current_dir(root)
-                .args(["merge-base", &base, "HEAD"]),
-        )
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| base.clone());
-        let pure = crate::seam_stamp::pure_stamp_change(root, &mb, &changed);
-        if pure {
-            println!(
-                "  note: CT-WS-16: a pure seam-stamp change ({} file(s)); no verification manifest needed",
-                changed.len()
-            );
-        }
-        let need = crate::evidence::manifest_required_given(&changed, pure);
-        let counted = manifests_counted(root, &changed);
-        // printed on every run, so a log shows that the check ran and what it counted
-        println!(
-            "  CT-WS-16: {} changed file(s); manifest(s) counted: {}",
-            changed.len(),
-            if counted.is_empty() {
-                "none".to_owned()
-            } else {
-                counted.join(", ")
-            }
-        );
-        let manifest_ok = !need || !counted.is_empty();
-        if !manifest_ok {
-            println!(
-                "  error: CT-WS-16: this change touches Rust, schemas, native code or seam documents but adds no verification manifest (a changed .json under evidence/verification/ counts only if it exists, is no symlink and carries the schema {})",
-                crate::evidence::VERIFICATION_MANIFEST
-            );
-        }
-        Ok(manifest_ok)
-    })?;
-    r.step("cargo deny", || {
-        run_status(
-            Command::new("cargo")
-                .current_dir(root)
-                .args(deny_root_args(offline)),
-        )
-    })?;
-    // CT-WS-05: the root policy still fails a RUSTSEC-flagged release (since the 0.4 removal of the publication-age
-    // rule nothing else backs it up); the patched version must pass, or the run is a harness failure
-    r.step("cargo deny (advisory canary)", || {
-        crate::deps::run_canary(root, offline)
-    })?;
-    // the nested workspaces have their own lockfiles. plugins/ is checked against the root policy; the dev-only fuzz/
-    // graph against fuzz/deny.toml, which check-deps holds equal to the root policy plus the single libfuzzer-sys
-    // licence exception (SEAM-01 §3.14; CT ID assigned by SEAM-01 0.4)
-    let deny_nested = |manifest: &str, config: &str| -> Result<bool> {
-        run_status(
-            Command::new("cargo")
-                .current_dir(root)
-                .args(deny_nested_args(offline, manifest, config)),
-        )
-    };
-    if root.join("plugins/Cargo.toml").exists() {
-        r.step("cargo deny (plugins)", || {
-            deny_nested("plugins/Cargo.toml", "deny.toml")
-        })?;
-    }
-    let fuzz_targets = walk(&root.join("fuzz/fuzz_targets")).len();
-    if fuzz_targets > 0 {
-        r.step("cargo deny (fuzz)", || {
-            deny_nested("fuzz/Cargo.toml", FUZZ_DENY)
-        })?;
-    } else if r.selected("cargo deny (fuzz)") {
-        println!("== ci: cargo deny (fuzz): no fuzz targets yet, so no fuzz dependency graph");
-    }
     if root.join("plugins/Cargo.toml").exists() {
         r.step("plugins (build)", || {
             run_status(&mut cargo(
@@ -1084,8 +1158,10 @@ mod tests {
             .collect()
     }
 
-    /// The compile steps, named here independently of `PREFLIGHT_STEPS`: none may join the static pre-flight.
+    /// The compile steps, named here independently of `PREFLIGHT_STEPS` and `STEPS`: none may join the static
+    /// pre-flight but [`PREFLIGHT_COMPILE_EXCEPTION`].
     const COMPILE_STEPS: &[&str] = &[
+        "test (xtask)",
         "clippy",
         "clippy (feature packages, all features)",
         "test",
@@ -1095,6 +1171,20 @@ mod tests {
         "zero-provider build",
         "plugins (build)",
         "fuzz (build)",
+    ];
+
+    /// The pre-flight's one compile step (XO GO, 10 November 2026: batch 33 went red 38 minutes into its union on an
+    /// xtask unit test the pre-flight did not run). Named here, never read from the code under test.
+    const PREFLIGHT_COMPILE_EXCEPTION: &str = "test (xtask)";
+
+    /// The static steps a fast failure must surface on before any build or test (XO GO, 10 November 2026).
+    const STATIC_FIRST: &[&str] = &[
+        "fmt",
+        "check-seams",
+        "check-schemas",
+        "check-layers",
+        "check-deps",
+        "test (xtask)",
     ];
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -1335,6 +1425,8 @@ mod tests {
     /// the agent card bed tests, just after the feature-package tests, CP-019's tikv-pd-fit example tests just after
     /// those, and
     /// `check-allow-all` (WP-D0-17 task 5), just after `check-unsafe`. The fixture is a recorded run and stays as recorded.
+    /// Since the XO's static-first GO (10 November 2026) the run order is that list split in two, each half keeping its
+    /// recorded order: the steps outside `COMPILE_STEPS` first, then `test (xtask)`, then the compile steps.
     #[test]
     fn ct_ws_67_no_selection_runs_every_step_in_order() {
         assert_eq!(selection(&[], false).expect("no selection"), None);
@@ -1361,8 +1453,13 @@ mod tests {
             .position(|n| *n == "check-unsafe")
             .expect("check-unsafe in the recorded run");
         want.insert(at + 1, "check-allow-all");
+        // static first: a stable split by the independent compile list, the xtask unit tests between the halves
+        let (compile, mut want): (Vec<&str>, Vec<&str>) =
+            want.into_iter().partition(|n| COMPILE_STEPS.contains(n));
+        want.push("test (xtask)");
+        want.extend(compile);
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 27);
+        assert_eq!(STEPS.len(), 28);
         let r = Runner {
             select: &None,
             results: Vec::new(),
@@ -1370,8 +1467,9 @@ mod tests {
         assert!(STEPS.iter().all(|n| r.selected(n)));
     }
 
-    /// CT-WS-67 DENY: `--preflight` selects exactly the static pre-flight set and no compile step; an unknown name and
-    /// the two flags together are refused.
+    /// CT-WS-67 DENY: `--preflight` selects exactly the static pre-flight set, whose only compile step is the named
+    /// exception `test (xtask)` (XO GO, 10 November 2026); every other compile step is refused there. An unknown name
+    /// and the two flags together are refused.
     #[test]
     fn ct_ws_67_preflight_is_exactly_the_static_set_and_bad_selections_are_refused() {
         let pf = selection(&[], true)
@@ -1382,12 +1480,26 @@ mod tests {
         let mut got = pf.clone();
         got.sort_unstable();
         assert_eq!(got, want);
-        assert_eq!(pf.len(), 8, "the pilot's eight static steps");
+        assert_eq!(
+            pf.len(),
+            9,
+            "the pilot's eight static steps and the xtask unit tests"
+        );
         assert!(pf.iter().all(|n| PILOT_STEPS.contains(n)), "{pf:?}");
         for c in COMPILE_STEPS {
-            assert!(!pf.contains(c), "{c} compiles and is not a static step");
             assert!(STEPS.contains(c), "{c} is a ci step");
+            if *c == PREFLIGHT_COMPILE_EXCEPTION {
+                assert!(pf.contains(c), "{c} is the pre-flight's one compile step");
+            } else {
+                assert!(!pf.contains(c), "{c} compiles and is not a static step");
+            }
         }
+        let compiling: Vec<&&str> = pf.iter().filter(|n| COMPILE_STEPS.contains(n)).collect();
+        assert_eq!(
+            compiling,
+            [&PREFLIGHT_COMPILE_EXCEPTION],
+            "one compile step"
+        );
         // in run order, a subsequence of STEPS
         let order: Vec<usize> = pf
             .iter()
@@ -1633,7 +1745,8 @@ mod tests {
     }
 
     /// XO GO, 10 November 2026: #1655's INV-WS-40 layering break merged green because the train's default `xtask ci`
-    /// ran no check-layers. The default selection now gates the four fast static checks, 24 of the 27 steps.
+    /// ran no check-layers. The default selection now gates the four fast static checks and (XO GO, 10 November 2026)
+    /// the xtask unit tests, 25 of the 28 steps.
     #[test]
     fn pilot_selection_gates_the_fast_static_checks() {
         let got = resolve(&[], false, false)
@@ -1644,12 +1757,126 @@ mod tests {
             "check-unsafe",
             "check-schemas",
             "codegen --check",
+            "test (xtask)",
         ] {
             assert!(STEPS.contains(&gate), "{gate} is a ci step");
             assert!(got.contains(&gate), "{gate} is a pilot merge gate");
         }
-        assert_eq!(got.len(), 24, "{got:?}");
-        assert_eq!(STEPS.len(), 27);
+        assert_eq!(got.len(), 25, "{got:?}");
+        assert_eq!(STEPS.len(), 28);
+    }
+
+    /// XO GO, 10 November 2026 (batches 32 and 33 went red about 38 minutes into the union on check-seams and an xtask
+    /// unit test): in `STEPS` and in `PILOT_STEPS` every static step comes before `clippy` and `test`, and so before
+    /// every compile step but the xtask unit tests themselves.
+    #[test]
+    fn static_steps_run_before_clippy_and_test() {
+        for (list, name) in [(STEPS, "STEPS"), (PILOT_STEPS, "PILOT_STEPS")] {
+            let at = |n: &str| {
+                list.iter()
+                    .position(|s| *s == n)
+                    .unwrap_or_else(|| panic!("{n} is in {name}"))
+            };
+            for st in STATIC_FIRST {
+                for late in ["clippy", "test"] {
+                    assert!(at(st) < at(late), "{name}: {st} must run before {late}");
+                }
+                for c in COMPILE_STEPS.iter().filter(|c| !STATIC_FIRST.contains(c)) {
+                    assert!(at(st) < at(c), "{name}: {st} must run before {c}");
+                }
+            }
+            // the advisory database is fetched just before check-deps reads it, and before the cargo deny steps
+            assert_eq!(
+                at("cargo deny fetch (advisory database)") + 1,
+                at("check-deps"),
+                "{name}"
+            );
+            assert!(at("cargo deny fetch (advisory database)") < at("cargo deny"));
+            // the xtask unit tests come after every step that compiles nothing
+            for n in list.iter().filter(|n| !COMPILE_STEPS.contains(n)) {
+                assert!(at(n) < at("test (xtask)"), "{name}: {n} is static");
+            }
+        }
+        // and run() calls them in that order: its source's first `r.step` calls
+        let src = include_str!("ci.rs");
+        let body = src
+            .split("pub fn run(")
+            .nth(1)
+            .and_then(|b| b.split("#[cfg(test)]").next())
+            .expect("run's body");
+        let used: Vec<&str> = body
+            .split("r.step(\"")
+            .skip(1)
+            .filter_map(|t| t.split('"').next())
+            .collect();
+        assert_eq!(used, STEPS, "run() calls the steps in STEPS order");
+    }
+
+    /// The exact static pre-flight set (XO GO, 10 November 2026: the pilot's eight static steps and the xtask unit
+    /// tests), in run order.
+    #[test]
+    fn preflight_steps_are_exactly_the_static_set_and_the_xtask_tests() {
+        assert_eq!(
+            PREFLIGHT_STEPS,
+            [
+                "fmt",
+                "check-seams",
+                "check-allow-all",
+                "evidence validate",
+                "check-secrets",
+                "cargo deny",
+                "cargo deny (plugins)",
+                "cargo deny (fuzz)",
+                "test (xtask)",
+            ]
+        );
+        assert_eq!(
+            selection(&[], true).expect("preflight"),
+            Some(PREFLIGHT_STEPS.to_vec())
+        );
+        assert_eq!(
+            XTASK_TEST_ARGS,
+            ["test", "--locked", "--no-fail-fast", "-p", "xtask"]
+        );
+    }
+
+    /// `--skip`: the build train's per-member pre-flight drops `test (xtask)` (the union's static phase runs it once);
+    /// DENY: an unknown name is refused, and a skip never adds a step. PRESERVE: no skip is the selection unchanged.
+    #[test]
+    fn skip_drops_named_steps_and_refuses_unknown_names() {
+        let pf = selection(&[], true).expect("preflight");
+        assert_eq!(without(pf.clone(), &[]).expect("no skip"), pf);
+        let train = without(pf, &s(&["test (xtask)"]))
+            .expect("skip")
+            .expect("a selection");
+        assert_eq!(
+            train,
+            PREFLIGHT_STEPS
+                .iter()
+                .copied()
+                .filter(|n| *n != "test (xtask)")
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            train.iter().all(|n| !COMPILE_STEPS.contains(n)),
+            "{train:?}"
+        );
+        // a skip of an unselected step changes nothing; --all is every step but the skipped
+        let only = selection(&s(&["fmt"]), false).expect("only");
+        assert_eq!(
+            without(only, &s(&["clippy"])).expect("skip"),
+            Some(vec!["fmt"])
+        );
+        let all = without(None, &s(&["fuzz (build)"]))
+            .expect("skip")
+            .expect("a selection");
+        assert_eq!(all.len(), STEPS.len() - 1);
+        assert!(!all.contains(&"fuzz (build)"));
+        let e = without(None, &s(&["tset (xtask)"])).expect_err("unknown");
+        assert!(e.to_string().contains("unknown step"), "{e}");
+        let args = s(&["ci", "--preflight", "--skip", "test (xtask)"]);
+        assert_eq!(skip_args(&args).expect("parse"), s(&["test (xtask)"]));
+        assert!(skip_args(&s(&["ci", "--skip"])).is_err());
     }
 
     /// CT-WS-67: `--only` is repeatable, one exact name per flag (a name may hold a comma), and runs in `STEPS` order.
@@ -1658,20 +1885,21 @@ mod tests {
         let args = s(&[
             "ci",
             "--only",
-            "check-secrets",
-            "--only",
             "clippy (feature packages, all features)",
+            "--only",
+            "check-secrets",
             "--base",
             "x",
         ]);
         let only = only_args(&args).expect("parse");
         assert_eq!(
             only,
-            s(&["check-secrets", "clippy (feature packages, all features)"])
+            s(&["clippy (feature packages, all features)", "check-secrets"])
         );
+        // static first: check-secrets runs before the feature-package lint, whatever the flag order
         assert_eq!(
             selection(&only, false).expect("known").expect("selected"),
-            vec!["clippy (feature packages, all features)", "check-secrets"]
+            vec!["check-secrets", "clippy (feature packages, all features)"]
         );
         assert!(only_args(&s(&["ci", "--only"])).is_err());
         assert!(only_args(&s(&["ci", "-j", "4"])).expect("none").is_empty());
