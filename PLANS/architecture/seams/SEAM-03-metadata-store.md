@@ -1442,7 +1442,7 @@ pub trait MetadataAuthority: Send + Sync + 'static {
 pub struct ReadTs { /* private: version NonZeroU64, hold_until Deadline */ }   // no public constructor,
                                                        // no From<u64>, no Default, no serde
 pub const MAX_SNAPSHOT_HOLD: Duration = 300 s;         // below min_mvcc_history (10 min, §3.23); OD-MD-35
-pub trait SnapshotRecord: Record + sealed::Sealed {}   // ObjectHead, ObjectVersion, VersionReleaseRow,
+pub trait SnapshotRecord: Record + Clone + 'static + sealed::Sealed {}   // (#1490) ObjectHead, ObjectVersion, VersionReleaseRow,
                                                        // ManifestPageBody, RecordDirectoryEntry
 pub trait ReadSnapshot: Send {
     fn scope(&self) -> &MetadataScope;                 // snapshot_scope's result: deadline = the hold bound
@@ -1539,6 +1539,16 @@ The rules:
   - The GET engine reads it through object-io's `GetEngine::get_held` (object-io's `HeldRead` seam), so a GET's view
     and resolve share one timestamp (INV-MD-62).
   - `ReadTs` is still minted only by `ReadSnapshot::read_ts`, and `SnapshotSource`/`open` stay crate-private.
+- **Read-lease entry content** (S6 B1, CP-019 `read_lease`; R2b, #1490) [PROPOSED]. A read-lease entry holds exactly
+  the keys and values its GET read at one timestamp (policy stripes and guard records, head, version, release row,
+  pages, RecordDirectory entries), plus a memo of `decode_record::<R>(key, bytes)` per (key, record type)
+  (`LeasedValues::decoded`). The memo is a pure function of the entry's own bytes, keeps successful decodes only (a
+  refused decode runs again on every GET), and lives and is revoked with the entry, under the lease over every key that
+  GET read, so a decode is never served past the entry's lease. No guard answer is cached: the guard comparison, R9
+  and the capability checks re-run on every GET; the §3.5 checks ran on the first decode of those exact bytes.
+  Revocation: every writer of a leased key revokes the entry's lease row in its own commit (`0x1A`, INV-MD-62); a GET
+  that read any non-leased key is never cached. The memo is why `SnapshotRecord` is `Record + Clone + 'static +
+  sealed::Sealed` (#1490): its members were already `Clone`, and no consumer changed.
 
 ### 3.8 Transactions and guards
 
