@@ -75,7 +75,8 @@ use nv_stx_metadata::authority::{
     ScopePurpose, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::multipart::{
-    MultipartPart, MultipartUpload, UploadState, is_part_number,
+    MAX_UPLOAD_COMPLETIONS, MultipartPart, MultipartUpload, UploadCompletion, UploadHold,
+    UploadState, is_part_number,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -421,6 +422,11 @@ pub async fn abort_upload<Md: MetadataAuthority>(
     };
     run(md, req.ctx, &marker, req.commit_id, site, async |txn| {
         let upload = initiated_upload(txn, &upload_key, req.key, UploadRead::ForUpdate).await?;
+        // q87 MP2 (design v2, H3): an acked Complete of this upload was given up and is held: S3 keeps an acked
+        // object's upload completed, so the Abort answers NoSuchUpload and aborts nothing
+        if !upload.record.holds.is_empty() {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
         let mut aborted = upload.record.clone();
         aborted.state = UploadState::Aborted as i32;
         // SEAM-05 INV-IO-23: only the upload's state changes; its parts become unreferenced staging, reclaimed by
@@ -1039,6 +1045,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             root_digest: sha256(&page_bytes),
             page_format_version: PAGE_FORMAT_VERSION,
         };
+        let root_sha256 = root.root_digest.clone();
         let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
         // C7: the head, then the version key, read for update, as a PUT publication locks them
         let current = txn.get_for_update::<ObjectHead>(&head_key).await?;
@@ -1066,6 +1073,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             // S4.6 slice 2: Complete still serves only an unversioned bucket (refused above), so the null row
             version: super::versioning::PublicVersion::Null,
             prior_null: Vec::new(),
+            // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
+            upload: Some(req.upload_id),
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
@@ -1104,6 +1113,14 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         // C8: the upload is Completed with the publication, in the same transaction
         let mut completed = upload.record.clone();
         completed.state = UploadState::Completed as i32;
+        // q87 MP2 (design v2, H2): the completion is recorded, so the upload-level reclaim gate knows every Complete
+        completed.completions.push(completion_of(
+            req.commit_id,
+            req.generation,
+            req.committed_at_ns,
+            req.manifest_id,
+            root_sha256,
+        ));
         txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
         // WP-D0-13 task 6: a Complete that replaces an existing object hands the version it supersedes to CP-017, as
         // a PUT publication does (the bucket is unversioned, checked above), in the same commit, its partition head
@@ -1163,6 +1180,441 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         logical_length,
         etag,
     })
+}
+
+/// q87 MP2: an upload's completion record.
+fn completion_of(
+    commit_id: CommitId,
+    generation: InternalGenerationId,
+    order_ns: i64,
+    manifest_id: ManifestId,
+    root_sha256: Vec<u8>,
+) -> UploadCompletion {
+    UploadCompletion {
+        commit_id: commit_id.as_bytes().to_vec(),
+        generation: generation.as_bytes().to_vec(),
+        order_ts: u64::try_from(order_ns).unwrap_or(0),
+        manifest_id: manifest_id.as_bytes().to_vec(),
+        root_sha256,
+    }
+}
+
+/// q87 MP2: what a one-sync Complete's read-only assembly found, before its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletePlan {
+    /// The upload is `Initiated` and the list assembles into one ASSEMBLY root page (at most 509 parts): the page to pin,
+    /// the assembled length and the multipart ETag.
+    Assembled {
+        root_page: Vec<u8>,
+        logical_length: u64,
+        etag: Vec<u8>,
+    },
+    /// The upload is `Completed` by a Complete of this very list (the same root): S3's repeated Complete, answered 200
+    /// with this ETag and never published again.
+    Repeated { etag: Vec<u8> },
+    /// More than 509 parts: the Complete takes the two-sync path (`complete_upload`), counted.
+    TooManyParts,
+}
+
+/// q87 MP2: C1-C6 of [`complete_upload`] read-only, in a transaction rolled back, so a one-sync Complete pins its
+/// ASSEMBLY root before its answer (design v2 §3.3 steps 2-4). The caller orders it: every part answered before the
+/// Complete began is published first (on one node, the key's read barrier).
+///
+/// # Errors
+/// As [`complete_upload`] before C7: a closed upload (`Aborted`, `Reclaimed`, or `Completed` by another list) is the
+/// concealed `ERR_CONCEALED_NOT_FOUND` (NoSuchUpload); `S3_PART_INVALID` for a missing or other-ETag part.
+pub async fn plan_complete<Md: MetadataAuthority>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+) -> Result<CompletePlan, NvStxError> {
+    complete_precheck(req)?;
+    let ctx = req.ctx;
+    let bucket = ctx
+        .bucket()
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let planned = async {
+        let b = txn
+            .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+            .await?
+            .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+        if b.record.state != BucketState::Active as i32 {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        if b.record.versioning != Versioning::Unversioned as i32 {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        let upload_key = MultipartUploadKey {
+            bucket: req.bucket,
+            upload: req.upload_id,
+        };
+        let Some(upload) = txn.get::<MultipartUpload>(&upload_key).await? else {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        };
+        if upload.record.key.as_slice() != req.key.as_bytes() {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        let state = upload.record.upload_state()?;
+        if !matches!(state, UploadState::Initiated | UploadState::Completed) {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        if upload.record.encryption_profile.as_slice() != bucket.encryption.id.as_bytes() {
+            return Err(integrity(ctx, "upload pins another encryption profile"));
+        }
+        if upload.record.pipeline_generation != bucket.pipeline_generation.get() {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        let a = assemble(&mut txn, req).await?;
+        let (page_bytes, children, _) = assembly_pages(req, a.total, a.entries)?;
+        if state == UploadState::Completed {
+            // S3's repeated Complete: the same list pins the same root (its parts' manifests and digests); another
+            // list is NoSuchUpload, never a second completion
+            let digest = sha256(&page_bytes);
+            return if upload
+                .record
+                .completions
+                .iter()
+                .any(|c| c.root_sha256 == digest)
+            {
+                Ok(CompletePlan::Repeated { etag: a.etag })
+            } else {
+                Err(refuse(err::ERR_CONCEALED_NOT_FOUND))
+            };
+        }
+        if !children.is_empty() {
+            return Ok(CompletePlan::TooManyParts);
+        }
+        Ok(CompletePlan::Assembled {
+            root_page: page_bytes,
+            logical_length: a.total,
+            etag: a.etag,
+        })
+    }
+    .await;
+    let _ = txn.rollback().await;
+    planned
+}
+
+/// q87 MP2: a one-sync Complete's background publication, over the ASSEMBLY root page it pinned before its answer.
+#[derive(Clone, Copy, Debug)]
+pub struct OrderedComplete<'a> {
+    /// The Complete's own context and identities, as [`CompleteRequest`]'s.
+    pub ctx: &'a RequestContext,
+    pub bucket: BucketId,
+    pub key: &'a ObjectKey,
+    pub upload_id: UploadId,
+    pub generation: InternalGenerationId,
+    pub commit_id: CommitId,
+    pub manifest_id: ManifestId,
+    /// The order stamp `T_c` (its view's raw TSO, `committed_at_ns`).
+    pub order_ns: i64,
+    pub placement_generation: u64,
+    /// The pinned ASSEMBLY root page ([`CompletePlan::Assembled`]).
+    pub root_page: &'a [u8],
+    pub logical_length: u64,
+    pub etag: &'a [u8],
+    pub handoff_event_id: OutboxEventId,
+    pub committed_event_id: Option<OutboxEventId>,
+}
+
+/// q87 MP2: what an ordered Complete's publication did (each commits its marker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompleteFate {
+    /// Published: the version is the key's head, and the upload records the completion.
+    Published,
+    /// A newer write of the key is current (its order is later): no version; the upload still completes.
+    Superseded,
+    /// The upload is already `Completed` by this list (the same root): marker only (design v2, H1).
+    Repeated,
+}
+
+/// q87 MP2 (design v2 §3.3 step 7): publishes an acked one-sync Complete by order. The head is replaced only by a later
+/// order stamp (`tso_ordered`); the upload moves to `Completed` from `Initiated`, or from `Aborted` (the override: the
+/// Abort answered within this Complete's lag; [`ORDERED_COMPLETE_OVERRIDES`] counts it); a `Completed` upload of the
+/// same root commits the marker only, of another root publishes and adds its completion. A version superseding a
+/// completion of the same upload hands nothing to CP-017: their shared parts are the upload gate's (design v2, H1).
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for an upload that is absent, another key's, `Reclaimed`, or at its completion bound (the
+/// one acked-and-lost case, logged); otherwise as [`complete_upload`]'s C7.
+pub async fn complete_upload_ordered<Md: MetadataAuthority>(
+    md: &Md,
+    req: &OrderedComplete<'_>,
+) -> Result<(CompleteFate, bool), NvStxError> {
+    same_bucket(req.ctx, req.bucket)?;
+    let ctx = req.ctx;
+    let bucket = ctx
+        .bucket()
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+    if req.order_ns <= 0 || req.placement_generation == 0 {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let upload_key = MultipartUploadKey {
+        bucket: req.bucket,
+        upload: req.upload_id,
+    };
+    let head_key = ObjectHeadKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+    };
+    let version_key = ObjectVersionKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    };
+    let root_sha256 = sha256(req.root_page);
+    let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
+    let site = Site {
+        op: "complete_ordered",
+        upload: req.upload_id,
+        part: 0,
+    };
+    let mut out = (CompleteFate::Published, false);
+    run(md, ctx, &marker, req.commit_id, site, async |txn| {
+        out = (CompleteFate::Published, false);
+        let b = super::publication::fenced_bucket(
+            txn,
+            ctx.fencing().namespace_epoch,
+            req.bucket,
+            req.key,
+        )
+        .await?
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+        if b.record.state != BucketState::Active as i32 {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        let Some(upload) = txn.get_for_update::<MultipartUpload>(&upload_key).await? else {
+            return Err(integrity(ctx, "an acked Complete's upload is absent"));
+        };
+        if upload.record.key.as_slice() != req.key.as_bytes() {
+            return Err(integrity(ctx, "an acked Complete's upload names another key"));
+        }
+        let overrode = match upload.record.upload_state()? {
+            UploadState::Initiated => false,
+            // the override (design v2 §3.4 step 2): the Abort answered within this acked Complete's lag; every acked
+            // Complete reads its upload Initiated at its T_c, so it is earlier than the Abort's commit
+            UploadState::Aborted => true,
+            UploadState::Completed => {
+                if upload
+                    .record
+                    .completions
+                    .iter()
+                    .any(|c| c.root_sha256 == root_sha256)
+                {
+                    out = (CompleteFate::Repeated, false);
+                    return Ok(());
+                }
+                false
+            }
+            _ => {
+                tracing::error!(
+                    request_id = %ctx.request_id(),
+                    origin = ORIGIN,
+                    f.upload_id = %req.upload_id.to_text(),
+                    "io.multipart: an acked Complete met its upload reclaimed; it can never be published (a named loss)"
+                );
+                return Err(refuse(io::IO_INTEGRITY_FAILURE));
+            }
+        };
+        let current = txn.get_for_update::<ObjectHead>(&head_key).await?;
+        let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
+        version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // last writer wins by order (S6.23 A2): a head of unknown or later age is never replaced
+        let newer = current.as_ref().is_some_and(|h| {
+            !h.record.current.is_empty()
+                && h.record
+                    .summary
+                    .as_ref()
+                    .is_none_or(|s| s.last_modified_ns >= req.order_ns)
+        });
+        let mut completed = upload.record.clone();
+        completed.state = UploadState::Completed as i32;
+        completed.abort_ts = 0;
+        if newer {
+            out = (CompleteFate::Superseded, overrode);
+            txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
+            return Ok(());
+        }
+        if completed.completions.len() >= MAX_UPLOAD_COMPLETIONS {
+            return Err(integrity(ctx, "an upload is at its completion bound"));
+        }
+        let root = ManifestRootRef {
+            manifest_id: req.manifest_id.as_bytes().to_vec(),
+            page_count: 1,
+            root_digest: root_sha256.clone(),
+            page_format_version: PAGE_FORMAT_VERSION,
+        };
+        let page =
+            ManifestPageBody::new(req.root_page.to_vec()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let no_metadata = PutMetadata::default();
+        let facts = VersionFacts {
+            ctx,
+            bucket,
+            key: req.key,
+            generation: req.generation,
+            commit_id: req.commit_id,
+            manifest_id: req.manifest_id,
+            len: req.logical_length,
+            etag: req.etag,
+            committed_at_ns: req.order_ns,
+            // S6.23 A2: the stamp is the Complete's view TSO
+            tso_ordered: true,
+            placement_generation: req.placement_generation,
+            payload_sha256: Vec::new(),
+            metadata: &no_metadata,
+            // q87 MP2 (H1): the parts belong to the upload (its completion set and holds), never to this version
+            upload: Some(req.upload_id),
+            // S4.6 slice 2: as `complete_upload`, a Complete serves only an unversioned bucket (its ack checked it), so
+            // the null row
+            version: super::versioning::PublicVersion::Null,
+            prior_null: Vec::new(),
+        };
+        let set = version_rows(
+            &facts,
+            VersionBody::Staged(StagedManifest {
+                root,
+                page,
+                directory: Vec::new(),
+                owners: Vec::new(),
+            }),
+            head_sequence(current.as_ref())?,
+        )?;
+        txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
+        txn.put_if_revision(&set.version_key, &set.version, None)?;
+        txn.put_if_revision(&set.order_key, &set.order, None)?;
+        txn.put_if_revision(&set.release_key, &set.release, None)?;
+        if let Some((k, v)) = &set.tags {
+            txn.put_if_revision(k, v, None)?;
+        }
+        let page = set.page.as_ref().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        txn.put_if_revision(&set.page_key, page, None)?;
+        completed.completions.push(completion_of(
+            req.commit_id,
+            req.generation,
+            req.order_ns,
+            req.manifest_id,
+            root_sha256.clone(),
+        ));
+        // design v2 H1: the version taken out of the head is handed off as any overwrite's; when it is a Complete's
+        // (linked, field 23) retire walks none of its parts, which only the upload-level gate reclaims
+        let superseded = current
+            .as_ref()
+            .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
+            .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+            .filter(|g| *g != req.generation);
+        txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
+        let mut events = Vec::new();
+        if let Some(generation) = superseded {
+            let h = Handoff::Superseded {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation,
+            };
+            events.push(
+                gc_handoff::draft(ctx, req.handoff_event_id, req.commit_id, req.order_ns, &h)
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            );
+        }
+        if let Some(event_id) = req.committed_event_id {
+            let c = super::committed_event::Committed {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                commit_id: req.commit_id,
+                version_seq: set.version.version_seq,
+                length: req.logical_length,
+            };
+            events.push(
+                super::committed_event::draft(ctx, event_id, req.order_ns, &c)
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            );
+        }
+        if !events.is_empty() {
+            txn.emit_all(events).await?;
+        }
+        out = (CompleteFate::Published, overrode);
+        Ok(())
+    })
+    .await?;
+    if out.1 {
+        let n = ORDERED_COMPLETE_OVERRIDES
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::warn!(
+            request_id = %ctx.request_id(),
+            origin = ORIGIN,
+            f.upload_id = %req.upload_id.to_text(),
+            f.overrides = n,
+            "io.multipart: an acked Complete overrode an Abort answered within its lag (the upload is Completed)"
+        );
+    }
+    Ok(out)
+}
+
+/// q87 MP2: acked Completes that overrode an Abort answered within their lag (`nvstx_multipart_abort_overridden_total`
+/// when SEAM-18 registers it). Process-wide.
+pub static ORDERED_COMPLETE_OVERRIDES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// q87 MP2 (design v2, H3): holds `upload` for an acked Complete `commit_id` (stamp `order_ns`) the crash replay gave up,
+/// so an Abort answers NoSuchUpload and CP-017 reclaims none of its parts. Idempotent (a held commit is not added
+/// twice); commits under `marker_commit`, a fresh `CommitId` of the caller.
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` for an absent or other key's upload; `IO_INTEGRITY_FAILURE` at the hold bound; store errors.
+#[allow(clippy::too_many_arguments, reason = "the hold's inputs, one each")]
+pub async fn hold_upload<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    key: &ObjectKey,
+    upload_id: UploadId,
+    held: CommitId,
+    order_ns: i64,
+    marker_commit: (CommitId, InternalGenerationId),
+) -> Result<(), NvStxError> {
+    same_bucket(ctx, bucket)?;
+    let upload_key = MultipartUploadKey {
+        bucket,
+        upload: upload_id,
+    };
+    let order_ts = u64::try_from(order_ns)
+        .ok()
+        .filter(|t| *t > 0)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let marker = marker(bucket, key, marker_commit.1, marker_commit.0);
+    let site = Site {
+        op: "hold",
+        upload: upload_id,
+        part: 0,
+    };
+    run(md, ctx, &marker, marker_commit.0, site, async |txn| {
+        let Some(upload) = txn.get_for_update::<MultipartUpload>(&upload_key).await? else {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        };
+        if upload.record.key.as_slice() != key.as_bytes() {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        let commit = held.as_bytes().to_vec();
+        if upload.record.holds.iter().any(|h| h.commit_id == commit) {
+            return Ok(());
+        }
+        if upload.record.holds.len() >= MAX_UPLOAD_COMPLETIONS {
+            return Err(integrity(ctx, "an upload is at its hold bound"));
+        }
+        let mut held_up = upload.record.clone();
+        held_up.holds.push(UploadHold {
+            commit_id: commit,
+            order_ts,
+        });
+        txn.put_if_revision(&upload_key, &held_up, Some(upload.revision))?;
+        Ok(())
+    })
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]

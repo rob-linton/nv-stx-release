@@ -429,6 +429,9 @@ async fn unreachable_root<T: GuardedTxn>(
         // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, R5 condition 3, INV-MD-44/45) a version whose row still carries
         // lock state (field 64) is never retired here: still reachable, nothing retired (the gates' backstop)
         (_, Some(v)) if !v.record.provider_attachment.is_empty() => None,
+        // design v2 H1: a Complete's version (linked to its upload, field 23) owns no record: its parts belong to the
+        // upload, which a later acked Complete of it may still publish over them; only the upload-level gate reclaims
+        (None, Some(v)) if v.record.upload_link().is_some() => None,
         // an overwrite: the version row stays, not current, and names its root
         (None, Some(v)) => v.record.manifest_root,
         // a DELETE: the version row is gone, and the root came from the DELETE's own read
@@ -1311,6 +1314,9 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                     .await
                     .map(Some)
             }
+            // q87 MP2 (design v2 H1): the removed version owned no record; its parts are its upload's, and only the
+            // upload-level gate (MP2c) reclaims them
+            Handoff::CompletionRemoved { .. } => Ok(Some(0)),
             Handoff::StagedChunks {
                 bucket,
                 key,
