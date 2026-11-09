@@ -585,7 +585,7 @@ impl ExecHost {
     /// Answers the namespaces of the pool (the lock sweep's scopes).
     ///
     /// # Errors
-    /// A scan, read or replay failure (the data path is then never served).
+    /// A scan, read or replay failure (the caller retries it; the data path is not served until one attempt succeeds).
     #[cfg(feature = "bed-config-source")]
     fn bench_replay(
         &self,
@@ -688,8 +688,18 @@ impl ExecHost {
                 &mut wait,
             )?;
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
-            // skips them
-            settle_floor(store, &read, &scanned, "start");
+            // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
+            if super::bench_replay::floor_may_advance(&n) {
+                settle_floor(store, &read, &scanned, "start");
+            } else {
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    refused = n.refused,
+                    segments = scanned.len(),
+                    "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, or a bucket not \
+                     Active); their segments stay off the replay floor and every start replays them again"
+                );
+            }
             tracing::warn!(
                 namespace = %scope.namespace,
                 found,
@@ -791,14 +801,17 @@ impl DataSink for ExecHost {
             _ => (None, Vec::new()),
         };
         // option (A): the crash replay of answered PUTs whose publication never committed, before the data path serves
-        // anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed). It runs at EVERY
+        // anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing and is retried until it succeeds. It runs at EVERY
         // start, whatever `object_meta_one_sync` says now (XO, review M1 raised to HIGH): a crash with the switch on
         // followed by a start with it off still publishes every answered PUT; the switch only chooses how new PUTs
         // are written
         {
-            // both run on their own thread: this one is inside the runtime, where `block_on` panics
-            let replayed = std::thread::scope(|s| {
-                s.spawn(|| {
+            // both run on their own thread: this one is inside the runtime, where `block_on` panics. A failed attempt is
+            // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
+            let (scopes, upto) = super::bench_ack::replay_until_done(
+                || {
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
                     // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
                     // see locks of transactions begun before this start (a crashed process's); the replay settles
                     // them first (#94 lockwait run), the sweep thread below reports what is left
@@ -829,17 +842,10 @@ impl DataSink for ExecHost {
                 })
                 .join()
                 .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
-            });
-            let (scopes, upto) = match replayed {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(
-                        code = %e.code(),
-                        "BENCH REPLAY: the crash replay failed; no Dispatch or META read is served (fail closed)"
-                    );
-                    return;
-                }
-            };
+                    })
+                },
+                super::bench_ack::start_replay_pause,
+            );
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
                 b.mark_replayed();

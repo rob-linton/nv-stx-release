@@ -213,6 +213,8 @@ struct Md {
     events: RefCell<Vec<&'static str>>,
     /// The lock settle fails.
     settle_fails: Cell<bool>,
+    /// Per-object head reads still to fail (a TiKV or PD blip at start).
+    head_fails: Cell<u32>,
 }
 
 impl ReplayPort for Md {
@@ -263,6 +265,10 @@ impl ReplayPort for Md {
     ) -> Result<Option<Head>, NvStxError> {
         self.head_reads.set(self.head_reads.get() + 1);
         self.events.borrow_mut().push("head");
+        if self.head_fails.get() > 0 {
+            self.head_fails.set(self.head_fails.get() - 1);
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         Ok(self
             .heads
             .borrow()
@@ -1247,4 +1253,80 @@ fn a_a_backward_step_across_a_restart_never_loses_to_an_older_normal_path_head()
         md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
         gen_id(1)
     );
+}
+
+/// Promotion review M2 (raised to HIGH by the XO): an answered PUT the start refused (the namespace's stand-in missing
+/// for that one start) keeps its segment off the replay floor. DENY: start 1 refuses it, and the floor stays empty.
+/// ALLOW: start 2, with the stand-in back, reads the segment again and publishes the PUT (its head is the answered
+/// generation), and only then does the segment join the floor.
+#[test]
+fn a_meta_refused_at_one_start_stays_off_the_floor_and_the_next_start_publishes_it() {
+    use super::bench_replay::floor_may_advance;
+    const SEGMENT: u8 = 7;
+    let pool = [(SEGMENT, meta(BUCKET, b"k", 1, 100))];
+    let md = Md::default();
+    // the floor holds the segments a start skips; a start replays every other segment's metas
+    let mut floor: BTreeSet<u8> = BTreeSet::new();
+    let start = |live: &RecoveryLive, floor: &mut BTreeSet<u8>| -> Replayed {
+        let metas = pool
+            .iter()
+            .filter(|(s, _)| !floor.contains(s))
+            .map(|(_, m)| m.clone())
+            .collect();
+        let n = run_in(&md, live, metas).unwrap();
+        if floor_may_advance(&n) {
+            floor.extend(pool.iter().map(|(s, _)| *s));
+        }
+        n
+    };
+    let mut no_stand_in = live();
+    no_stand_in.namespace = None;
+    let n1 = start(&no_stand_in, &mut floor);
+    assert_eq!((n1.refused, n1.published), (1, 0));
+    assert!(
+        floor.is_empty(),
+        "a refused answered PUT never joins the floor"
+    );
+    let n2 = start(&live(), &mut floor);
+    assert_eq!((n2.refused, n2.published), (0, 1));
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(1)
+    );
+    assert!(floor.contains(&SEGMENT), "settled once published");
+}
+
+/// Promotion review M3 (raised to HIGH by the XO): a start replay that fails (a metadata blip on its first head read)
+/// is retried, never given up, and the second attempt publishes every answered PUT. Writes stay refused with the
+/// retryable `MD_AUTHORITY_UNAVAILABLE` while any attempt is outstanding, and pass only once it succeeded (the gate's
+/// flag is the one `hosted` sets after `replay_until_done` answers).
+#[test]
+fn a_failed_start_replay_is_retried_and_writes_open_only_after_it_publishes_everything() {
+    use super::bench_ack::{replay_until_done, replay_write_gate, start_replay_pause};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    md.head_fails.set(1);
+    let mut attempts = 0u32;
+    let n = replay_until_done(
+        || {
+            attempts += 1;
+            let e = replay_write_gate(Some(&put), false).expect_err("no write while replaying");
+            assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+            run(
+                &md,
+                vec![meta(BUCKET, b"a", 1, 100), meta(BUCKET, b"b", 2, 101)],
+            )
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(attempts, 2, "the failed attempt was retried once");
+    assert_eq!(n.published, 2);
+    assert_eq!(md.published.borrow().len(), 2);
+    assert!(replay_write_gate(Some(&put), true).is_ok());
+    // the start's backoff: 1 s doubling, capped at 30 s
+    assert_eq!(start_replay_pause(1), Duration::from_secs(1));
+    assert_eq!(start_replay_pause(3), Duration::from_secs(4));
+    assert_eq!(start_replay_pause(40), Duration::from_secs(30));
 }

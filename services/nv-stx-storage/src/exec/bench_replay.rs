@@ -202,6 +202,16 @@ pub(crate) struct Replayed {
     pub(crate) withdrawn: u64,
 }
 
+/// S6.20 E5 (XO, review M2 raised to HIGH): whether the segments a start's replay read may join the replay floor.
+///
+/// A refused meta is an answered PUT the replay did not publish: no live namespace view or stand-in for this start,
+/// a bucket that is not Active, or another namespace's bucket. Its segments stay off the floor, so every later start
+/// reads them again and publishes it once its stand-in or bucket is live: it is never settled behind the client's
+/// back. A meta refused for good (another namespace's bucket) only costs that namespace's scan at each start.
+pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
+    n.refused == 0
+}
+
 /// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
 pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 

@@ -746,6 +746,57 @@ pub(crate) fn settle_pause(attempt: u32) -> Duration {
     )
 }
 
+/// Option (A): the pause before the start replay's `attempt`-th retry (from 1): 1 s doubling to 30 s.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
+    Duration::from_secs(
+        1u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))
+            .min(30),
+    )
+}
+
+/// Option (A), S6.22 (XO, review M3 raised to HIGH): runs the start's crash replay until one attempt succeeds and
+/// answers its value; never gives up. Each failure logs one ERROR with its code and attempt, then waits
+/// `pause(attempt)`.
+///
+/// Until it returns, the data path is not served: every write is refused with the retryable
+/// `MD_AUTHORITY_UNAVAILABLE` (`replay_write_gate`, a 503 as during a quorum loss), and META reads refuse too. A storage
+/// that reported READY therefore never sits with a replay given up: a TiKV or PD blip at start only delays the data
+/// path. A failure retrying cannot fix (a record the replay cannot accept) logs its ERROR at every attempt, never
+/// silently.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn replay_until_done<T>(
+    mut attempt: impl FnMut() -> Result<T, NvStxError>,
+    pause: impl Fn(u32) -> Duration,
+) -> T {
+    let mut n = 0u32;
+    loop {
+        match attempt() {
+            Ok(v) => {
+                if n > 0 {
+                    tracing::info!(
+                        failed_attempts = n,
+                        "BENCH REPLAY: the crash replay finished after a retry; the data path is served now"
+                    );
+                }
+                return v;
+            }
+            Err(e) => {
+                n = n.saturating_add(1);
+                let wait = pause(n);
+                tracing::error!(
+                    code = %e.code(),
+                    attempt = n,
+                    retry_in_ms = wait.as_millis(),
+                    "BENCH REPLAY: the crash replay failed; no write or META read is served until it succeeds \
+                     (writes answer a retryable 503); retrying"
+                );
+                std::thread::sleep(wait);
+            }
+        }
+    }
+}
+
 /// Whether `e` is a failure retrying can fix (a lost quorum, an unavailable authority, an ambiguous commit): it is
 /// retried without end by [`publish_settled`].
 ///
