@@ -11,6 +11,11 @@
     clippy::indexing_slicing
 )]
 
+// the acceptor's product tests load the same SEAM-13 test PKI file; each test module keeps its own copy
+#[allow(
+    clippy::duplicate_mod,
+    reason = "test support shared with acceptor::product_tests"
+)]
 #[path = "../../../../crates/nv-stx-identity/tests/support/cluster_pki.rs"]
 mod pki;
 
