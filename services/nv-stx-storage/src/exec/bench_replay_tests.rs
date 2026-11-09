@@ -922,3 +922,78 @@ fn an_answered_puts_publication_outlasts_a_short_metadata_outage() {
     assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
     assert_eq!(md.commits.lock().unwrap().len(), 1);
 }
+
+/// [`run`] under the live view `live` (a bucket a DeleteBucket removed is absent from it).
+fn run_in(
+    md: &Md,
+    live: &RecoveryLive,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+) -> Result<Replayed, NvStxError> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    replay_namespace(md, live, metas, &dl, &mut ids, &mut |_| false)
+}
+
+/// E1 (XO HIGH, promotion): a PUT answered, then an immediate DeleteBucket of its bucket. DENY: while the answered
+/// PUT's publication is pending the DeleteBucket is refused `MD_BUCKET_NOT_EMPTY` before CP-019 is asked (whose
+/// emptiness probe reads only published heads and would call the bucket empty), so the bucket stays `Active` and a
+/// crash before the publication still leaves the replay a live bucket: the answered PUT is published, never refused.
+/// PRESERVE: once the publication finished, the DeleteBucket goes on to CP-019 (whose probe then sees the object);
+/// with no background publication at all (switch off) only the replay gate applies; before the start's replay
+/// finished every DeleteBucket is refused as unavailable (retryable).
+#[test]
+fn e1_a_delete_bucket_right_after_an_answered_put_never_loses_it() {
+    use super::bench_ack::{BenchAck, delete_bucket_gate};
+    let bucket: BucketId = tid(BUCKET);
+    let ack = std::sync::Arc::new(BenchAck::default());
+    // the PUT is answered: its place is taken before the answer, its publication still pending
+    let ticket = ack.admit(bucket, b"k").expect("an early place");
+    let mut live = live();
+    // the DeleteBucket right after the answer: a pass hands it to CP-019, whose probe sees no head and commits
+    let gate = delete_bucket_gate(Some(&ack), true, bucket);
+    let refused = match gate {
+        Ok(fence) => {
+            live.buckets.remove(&bucket);
+            drop(fence);
+            None
+        }
+        Err(e) => Some(e.code()),
+    };
+    // a crash before the publication: the next start's replay
+    let md = Md::default();
+    let n = run_in(&md, &live, vec![meta(BUCKET, b"k", 1, 100)]).unwrap();
+    assert_eq!(
+        (n.published, n.refused),
+        (1, 0),
+        "the answered PUT must be published by the replay, never dropped with its deleted bucket"
+    );
+    assert_eq!(
+        md.heads.borrow()[&(bucket, b"k".to_vec())].generation,
+        gen_id(1)
+    );
+    assert_eq!(refused, Some(md::MD_BUCKET_NOT_EMPTY));
+    // PRESERVE: the publication finished (committed live): the DeleteBucket goes on to CP-019
+    ack.finish(&ticket);
+    assert!(
+        delete_bucket_gate(Some(&ack), true, bucket)
+            .unwrap()
+            .is_some()
+    );
+    assert!(delete_bucket_gate(None, true, bucket).unwrap().is_none());
+    // the start's replay has not finished: refused as unavailable, with or without the switch
+    for a in [Some(&ack), None] {
+        assert_eq!(
+            delete_bucket_gate(a, false, bucket).unwrap_err().code(),
+            md::MD_AUTHORITY_UNAVAILABLE
+        );
+    }
+}
+

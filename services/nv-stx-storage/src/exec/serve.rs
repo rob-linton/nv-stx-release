@@ -1931,7 +1931,26 @@ impl SessionExec {
     /// `Active` to `Deleting` and frees its name, under a fresh storage-minted `CommitId`. Refusals: objects or uploads
     /// in it `MD_BUCKET_NOT_EMPTY` (409 BucketNotEmpty); no `Active` bucket of this ID in the namespace
     /// `ERR_CONCEALED_NOT_FOUND` (404).
+    ///
+    /// E1 (option (A) promotion, XO HIGH): first [`super::bench_ack::delete_bucket_gate`], which refuses it before the
+    /// start's crash replay finished (`MD_AUTHORITY_UNAVAILABLE`) and while an answered PUT of the bucket is still being
+    /// published in the background (`MD_BUCKET_NOT_EMPTY`), and otherwise holds the bucket's early places closed until
+    /// CP-019's transaction has ended, so no answered PUT is ever left in a deleted bucket.
     fn delete_bucket(&self, md_scope: &MetadataScope, bucket: BucketId) -> proto::ResponseEnvelope {
+        let _fence = match super::bench_ack::delete_bucket_gate(
+            self.host.bench.as_ref(),
+            self.host
+                .replayed
+                .load(std::sync::atomic::Ordering::Acquire),
+            bucket,
+        ) {
+            Ok(fence) => fence,
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: DeleteBucket refused before CP-019 (answered PUTs pending, or the start's replay not finished)");
+                return failure(status, &e);
+            }
+        };
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };

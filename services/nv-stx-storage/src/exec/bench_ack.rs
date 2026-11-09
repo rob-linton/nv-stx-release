@@ -94,6 +94,8 @@ struct State {
     buckets: HashMap<BucketId, usize>,
     /// The tickets of each key's unfinished publications, in answer order.
     keys: HashMap<KeyRef, VecDeque<u64>>,
+    /// E1: the DeleteBuckets in flight, per bucket ([`DeleteFence`]); a PUT of such a bucket takes no early place.
+    deleting: HashMap<BucketId, usize>,
     total: usize,
     next: u64,
 }
@@ -207,10 +209,10 @@ impl BenchAck {
     }
 
     /// Takes the next place in `(bucket, key)`'s order and counts it against the bucket's barrier; `None` at
-    /// [`MAX_PENDING`].
+    /// [`MAX_PENDING`], and while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
         let mut s = self.lock();
-        if s.total >= MAX_PENDING {
+        if s.total >= MAX_PENDING || s.deleting.contains_key(&bucket) {
             return None;
         }
         let seq = s.next;
@@ -389,6 +391,72 @@ impl BenchAck {
             None => true,
         }
     }
+}
+
+/// E1 (promotion, XO HIGH): a DeleteBucket's hold on its bucket, from its gate ([`delete_bucket_gate`]) until CP-019's
+/// DeleteBucket transaction has ended. While it lives no PUT of the bucket takes an early place ([`BenchAck::admit`]
+/// answers `None`, so the PUT takes the normal path and is answered only after its own publication): no PUT can be
+/// answered in the window between the gate's pending check and the DeleteBucket's commit.
+#[derive(Debug)]
+pub(crate) struct DeleteFence {
+    ack: Arc<BenchAck>,
+    bucket: BucketId,
+}
+
+impl Drop for DeleteFence {
+    fn drop(&mut self) {
+        let mut s = self.ack.lock();
+        let gone = s.deleting.get_mut(&self.bucket).is_some_and(|n| {
+            *n = n.saturating_sub(1);
+            *n == 0
+        });
+        if gone {
+            s.deleting.remove(&self.bucket);
+        }
+    }
+}
+
+/// E1 (promotion, XO HIGH): the exec server's gate in front of a DeleteBucket. CP-019's emptiness probe reads published
+/// heads only, so a bucket whose objects are all answered but not yet published would look empty and become `Deleting`;
+/// their publications would then be refused (the bucket no longer `Active`), the process would stop, and the next
+/// start's replay could mint no context for them (a non-`Active` bucket has none): the answered PUTs lost. So:
+/// - before the start's crash replay finished (`replayed` false), every DeleteBucket is refused as unavailable
+///   (retryable `MD_AUTHORITY_UNAVAILABLE`), as META reads are: the replay may still have answered PUTs of the bucket to
+///   publish, which CP-019 cannot see yet. This holds whatever `object_meta_one_sync` says now (the replay runs at every
+///   start);
+/// - while any background publication of the bucket is pending in this process, it is refused `MD_BUCKET_NOT_EMPTY`
+///   (409 BucketNotEmpty): an answered PUT is pending, so the bucket holds an object (an unversioned bucket's pending
+///   PUT is current or superseded by a later write of its key, and a DELETE waits on the read barrier), which is the
+///   answer CP-019 gives once it is published;
+/// - otherwise it passes with a [`DeleteFence`] held until the DeleteBucket ends (`None` with no background
+///   publications at all).
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` before the replay finished; `MD_BUCKET_NOT_EMPTY` while a publication of the bucket is
+/// pending.
+pub(crate) fn delete_bucket_gate(
+    ack: Option<&Arc<BenchAck>>,
+    replayed: bool,
+    bucket: BucketId,
+) -> Result<Option<DeleteFence>, NvStxError> {
+    use nv_stx_errors::md;
+    if !replayed {
+        return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+    }
+    let Some(ack) = ack else {
+        return Ok(None);
+    };
+    let mut s = ack.lock();
+    if s.buckets.get(&bucket).is_some_and(|n| *n > 0) {
+        return Err(NvStxError::builder(md::MD_BUCKET_NOT_EMPTY).build());
+    }
+    let n = s.deleting.entry(bucket).or_insert(0);
+    *n = n.saturating_add(1);
+    drop(s);
+    Ok(Some(DeleteFence {
+        ack: Arc::clone(ack),
+        bucket,
+    }))
 }
 
 /// The bucket a C2 META call reads objects of: `ResolveRead`, `ListObjects`, `ListUploads` and `ListParts`.

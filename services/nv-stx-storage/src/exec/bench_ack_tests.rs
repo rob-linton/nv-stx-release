@@ -278,3 +278,39 @@ fn option_a_refuses_a_versioned_bucket_and_starts_on_unversioned_ones() {
     );
     assert!(versioning_gate(true, &[]).is_ok());
 }
+
+/// E1 (promotion, XO HIGH): while a DeleteBucket of a bucket is in flight (its fence held), DENY: no PUT of that bucket
+/// takes an early place (it takes the normal path, answered only after its own publication), so nothing can be answered
+/// between the gate's pending check and CP-019's commit. PRESERVE: another bucket's PUTs still do, and the bucket's own
+/// do again once every fence of it has ended (two DeleteBuckets of one bucket each hold one).
+#[test]
+fn a_delete_bucket_in_flight_closes_its_buckets_early_places_only() {
+    use super::bench_ack::delete_bucket_gate;
+    let ack = Arc::new(BenchAck::default());
+    let first = delete_bucket_gate(Some(&ack), true, bucket(1))
+        .unwrap()
+        .expect("a fence");
+    let second = delete_bucket_gate(Some(&ack), true, bucket(1))
+        .unwrap()
+        .expect("a fence");
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    let other = ack.admit(bucket(2), b"k").expect("another bucket's place");
+    drop(first);
+    assert!(
+        ack.admit(bucket(1), b"k").is_none(),
+        "the second DeleteBucket still holds it"
+    );
+    drop(second);
+    let own = ack.admit(bucket(1), b"k").expect("open again");
+    // and a pending publication of the bucket refuses the next DeleteBucket (bucket 2's does not touch bucket 3)
+    assert_eq!(
+        delete_bucket_gate(Some(&ack), true, bucket(1))
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::md::MD_BUCKET_NOT_EMPTY
+    );
+    assert!(delete_bucket_gate(Some(&ack), true, bucket(3)).is_ok());
+    ack.finish(&own);
+    ack.finish(&other);
+    assert_eq!(ack.pending(bucket(1)), 0);
+}
