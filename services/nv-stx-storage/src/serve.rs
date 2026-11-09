@@ -448,14 +448,15 @@ async fn start_and_serve(
             .as_deref(),
     )
     .map_err(StartError::Config)?;
-    // BENCH ARM (A) ONLY: the OBJECT_META record before the early answer; the key without an active ceiling refuses
-    #[cfg(feature = "bench-object-meta")]
-    let bench = crate::exec::bench_ack::object_meta_gate(
-        bench,
-        cfg.bench_object_meta,
-        cfg.bench_object_meta_one_sync,
-    )
-    .map_err(StartError::Config)?;
+    #[cfg(all(
+        feature = "bed-config-source",
+        not(feature = "bench-ack-before-publish")
+    ))]
+    let bench: Option<Arc<crate::exec::bench_ack::BenchAck>> = None;
+    // option (A) 1-sync (data path): the OBJECT_META in the data record before the early answer; its single-node rule
+    // is checked where the bed source is loaded (`meta_host::build`)
+    #[cfg(feature = "bed-config-source")]
+    let bench = crate::exec::bench_ack::object_meta_gate(bench, cfg.object_meta_one_sync);
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;
@@ -500,9 +501,11 @@ async fn start_and_serve(
             }
         })?;
     // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
-    #[cfg(feature = "bench-ack-before-publish")]
+    #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
         b.host.set_bench(Arc::clone(ack));
+        // S6.19: where one-sync cannot serve safely yet its PUTs take two-sync (automatic, never a refused start)
+        b.one_sync_fallback.apply(ack);
     }
     #[cfg(feature = "bed-config-source")]
     let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = bed
@@ -554,16 +557,22 @@ async fn start_and_serve(
                 b.meta.clone(),
                 b.source.clone(),
                 service,
+                // SEAM-13 INV-ID-09: the crash replay mints only while storage's own decision verifies now
+                Arc::new(ident.own_admission()),
                 digest,
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
+            .with_cluster(ident.cluster())
+            .with_writer_lock_acquire(cfg.writer_lock_acquire)
             .with_content_type_index(cfg.content_type_index);
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
-            #[cfg(feature = "bench-ack-before-publish")]
+            #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());
+            // option (A): the META host's object reads wait for this host's start-time crash replay (every start)
+            b.host.set_replay_gate(host.replay_gate());
             // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`, and (task 5
             // slice 2) object.committed from the outbox, at least once. Two DevGates, so two sessions, each served on
             // its own worker: a slow or wedged observer never holds the gate's session (the XO's condition)
@@ -573,6 +582,7 @@ async fn start_and_serve(
                     let host = host.with_gate(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
+                        cfg.dev_gate_buckets.clone(),
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),

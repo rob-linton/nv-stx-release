@@ -31,10 +31,11 @@ crc-fast      = { workspace = true }
 # takes the hash as a caller-supplied function and has no crypto dependency; aws-lc-rs is the workspace crypto
 # provider (SEAM-01 INV-WS-10; never ring in first-party code).
 [features]
-# BENCH ARM ONLY (small-put-parity.md option (A), XO 8 November 2026): the OBJECT_META TLV codec and its acceptance by
-# the record reader. In no default set; `xtask dist` refuses it by name in every artifact graph
-# (`nv_stx_build::graph::forbidden_feature`). Without it the TLV is an unknown critical TLV (PF_FORMAT_UNSUPPORTED).
-bench-object-meta = []
+# Option (A) (small-put-parity.md; XO 8 and 9 November 2026): the OBJECT_META TLV codec and its acceptance by the
+# record reader. In no default set of this crate; enabled by nv-stx-storage's `data-path` feature (in its `default`,
+# `generic` and `bed-config-source` sets; P1 of the product data path). Without it the TLV is
+# an unknown critical TLV (PF_FORMAT_UNSUPPORTED).
+object-meta = []
 
 [dev-dependencies]
 aws-lc-rs = { workspace = true }

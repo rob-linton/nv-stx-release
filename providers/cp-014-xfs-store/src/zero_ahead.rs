@@ -16,10 +16,11 @@
 //!   while under concurrent load (1 MiB PUT c32, device-bandwidth-bound: evidence d37-k2-page-directory-ab-x86, 2,164
 //!   KiB written per PUT against MinIO's 1,098) zeros would halve the record rate.
 //! - **How far.** One step ahead of the reserved end: 4 MiB ([`FIRST_STEP`]), capped at the segment's
-//!   `target_size_bytes`, so less than two steps of zeros sit ahead of a lane's records. The step doubles (to
-//!   [`MAX_STEP`]) only when a writer had to wait for a zero step (the zeroer ran too close to a fast lane), never by
-//!   itself: before, every step doubled the next and one small record drove 124 MiB of zeros per lane (4 lanes, 496
-//!   MiB, in a 15 s run of 81 MiB of records). Nothing is written before the lane's first triggering write (lazy: a
+//!   `target_size_bytes`, so less than two steps of zeros sit ahead of a lane's records. The step may double only
+//!   when a writer had to wait for a zero step, and only to [`MAX_STEP`], which now equals [`FIRST_STEP`]: a grown
+//!   step stalled concurrent small PUTs behind its write and sync. Earlier still, every step doubled the next by
+//!   itself, and one small record drove 124 MiB of zeros per lane (4 lanes, 496 MiB, in a 15 s run of 81 MiB of
+//!   records). Nothing is written before the lane's first triggering write (lazy: a
 //!   dormant namespace holds no zeros).
 //! - **How.** A thread per lane, started on the first trigger, writes one step of zeros through its own `O_DIRECT`
 //!   descriptor (no dirty page that a record's `fdatasync` would have to carry; buffered when the filesystem refuses
@@ -52,8 +53,14 @@ pub const SMALL_BATCH_BYTES: u64 = 256 << 10;
 pub const SINGLE_FLIGHT_STREAK: u32 = 8;
 /// The zero-ahead step: less than two of them sit ahead of a lane's records.
 pub const FIRST_STEP: u64 = 4 << 20;
-/// The largest zero-ahead step: the step doubles toward it only when a writer waited for a zero step.
-pub const MAX_STEP: u64 = 64 << 20;
+/// The largest zero-ahead step: the step doubles toward it only when a writer waited for a zero step. It equals
+/// [`FIRST_STEP`] (D36, XO GO of 9 November 2026), so the step never grows: each step is one extending `O_DIRECT`
+/// write plus its `fdatasync`. On the bed's ext4, 64 KiB PUT c32 with grown steps stalled periodically (about 33 ms
+/// every 30 MiB written, p99 35 ms against MinIO's 25-26; a D-state sampler saw session threads in
+/// `ext4_buffered_write_iter` and `jbd2_log_wait_commit` and the zeroer in `blk_io_schedule` during the stalls). With
+/// the cap, stalls over 30 ms fell from about 170 to about 13 per 30 s and p99 to 25 ms; about 20 ms stalls remain.
+/// That record writes wait behind a step's write and sync is the working hypothesis, not yet split.
+pub const MAX_STEP: u64 = FIRST_STEP;
 
 /// Whether a batch wakes the zeroer: its largest span `max_span`, its total span bytes `batch_bytes`, and whether the
 /// store's writes run one at a time. Zeros cost one device byte per record byte and save one journal commit per sync,
@@ -215,7 +222,7 @@ impl ZeroAhead {
     }
 
     /// Called by the lane's writer, before any record I/O, for the spans `[start, end)` it is about to write: waits
-    /// while the zeroer's claim reaches into them (and then doubles the step: the zeroer ran too close), reserves them,
+    /// while the zeroer's claim reaches into them (and then grows the step, at most to [`MAX_STEP`]), reserves them,
     /// and wakes the zeroer when `trigger` ([`wants_zeros`]) and less than one step of zeros lies ahead of `end`.
     ///
     /// # Errors
@@ -489,7 +496,7 @@ mod tests {
     }
 
     /// The distance: the zeroer stops once one step lies past the reserved end, so less than two steps ever sit ahead;
-    /// the step grows only by `grown` (a writer that waited), doubling to `MAX_STEP` and no further.
+    /// the step grows only by `grown` (a writer that waited), to `MAX_STEP` (= `FIRST_STEP`) and no further.
     #[test]
     fn zeros_stay_within_two_steps_and_the_step_grows_only_when_asked() {
         let limit = 1u64 << 30;
@@ -514,8 +521,11 @@ mod tests {
             zeroed = zeroed.max(reserved) + step;
         }
         assert!(zeroed - reserved < 2 * step, "{zeroed}");
-        assert_eq!(grown(FIRST_STEP), 2 * FIRST_STEP);
-        assert_eq!(grown(MAX_STEP / 2), MAX_STEP);
+        // the step is capped at the first step: a writer that waited never grows it (a grown step stalled 64 KiB PUT
+        // c32 behind its write and sync on the bed)
+        assert_eq!(MAX_STEP, FIRST_STEP);
+        assert_eq!(grown(FIRST_STEP), FIRST_STEP);
+        assert_eq!(grown(FIRST_STEP / 2), FIRST_STEP);
         assert_eq!(grown(MAX_STEP), MAX_STEP);
     }
 }

@@ -34,8 +34,10 @@
 //!
 //!   A node route that passes is dispatched by [`super::dispatch`] (step 10) as the binding's console delegate.
 //!
-//!   `con.desired_state.put` and `con.transfer.offer` pass the checks and are answered `ERR_UNSUPPORTED`: their
-//!   handlers are later work. The `dev.*` ops are [`super::dev::DEV_OPS`].
+//!   `con.desired_state.put` (WP-D1-01 T5) also needs `channel.desired-state-receipt` negotiated on this session
+//!   (check 6, `CON_ACTION_NOT_DELEGATED` otherwise) and is served by [`super::desired::accept_receipt`];
+//!   `con.transfer.offer` passes the checks and is answered `ERR_UNSUPPORTED`: its handler is later work. The `dev.*`
+//!   ops are [`super::dev::DEV_OPS`].
 //! - **`con.delegation.update`** ([`update_delegation`], under the journal lock, the binding re-read): `proposed` =
 //!   current + 1 journals the `0x8021` update (key 11 = approval ∩ the key-12 ceiling, key 13 = proposed, every other
 //!   key kept) and the `con.delegation.updated` audit record in ONE batch (R-C3-8; no audit record, nothing journalled);
@@ -55,10 +57,11 @@ use nv_stx_console_proto::binding::{
 };
 use nv_stx_console_proto::envelope::{
     AllowedHeader, BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse,
-    DELEGATION_UPDATE_OP, DEV_OP_PREFIX, DelegationAnswer, DelegationUpdate, HttpMethod,
-    console_op_group,
+    DELEGATION_UPDATE_OP, DESIRED_STATE_PUT_OP, DEV_OP_PREFIX, DelegationAnswer, DelegationUpdate,
+    HttpMethod, console_op_group,
 };
 use nv_stx_console_proto::hello::ModeCode;
+use nv_stx_console_proto::receipt::DesiredStatePut;
 use nv_stx_errors::map::problem::http_status_for;
 use nv_stx_errors::map::rpc::ErrorStatus;
 use nv_stx_errors::{ErrorCode, con, err, registry};
@@ -82,6 +85,8 @@ pub(crate) const SEEN_REQUEST_IDS: usize = 4096;
 pub(crate) enum ConsoleOp {
     /// `con.delegation.update` with its decoded body.
     DelegationUpdate(DelegationUpdate),
+    /// `con.desired_state.put` with its decoded body (the receipt is verified by its handler, WP-D1-01 T5).
+    DesiredStatePut(DesiredStatePut),
     /// A listed `dev.*` operation (WP-D1-01 T6c).
     Dev(&'static DevOp),
     /// A §3.13 operation this card has no handler for yet (`ERR_UNSUPPORTED`).
@@ -158,6 +163,8 @@ pub(crate) struct SessionAuth {
     pub(crate) effective: Vec<ActionGroup>,
     /// `channel.dev` negotiated on this session and the binding's own role `pdk` (check 6, T6c).
     dev: bool,
+    /// `channel.desired-state-receipt` negotiated on this session (check 6, WP-D1-01 T5).
+    receipts: bool,
     /// HELLO key 13, the development epoch this session was opened at. A dev-group node route carries no key 14,
     /// so this stands in for the binding's epoch at check 8.
     session_epoch: u64,
@@ -172,6 +179,7 @@ impl SessionAuth {
     pub(crate) fn new(t: &ChannelTarget, dev_enabled: bool) -> Self {
         Self {
             dev: dev_enabled && t.console_role == binding::ConsoleRole::Pdk,
+            receipts: false,
             session_epoch: t.development_epoch.get(),
             node: t.node_id,
             binding_generation: t.g.get(),
@@ -184,6 +192,12 @@ impl SessionAuth {
             seen: VecDeque::new(),
             seen_set: HashSet::new(),
         }
+    }
+
+    /// The view with `channel.desired-state-receipt` negotiated (`true`) or not on this session (WP-D1-01 T5).
+    pub(crate) fn with_receipts(mut self, negotiated: bool) -> Self {
+        self.receipts = negotiated;
+        self
     }
 
     /// A console `REQUEST` on `stream_id` (odd, the reader checked): strictly increasing per session.
@@ -317,6 +331,10 @@ impl SessionAuth {
         if dev_op && !self.dev {
             return Err(con::CON_ACTION_NOT_DELEGATED);
         }
+        // T5: a receipt only on a session that negotiated channel.desired-state-receipt
+        if name == DESIRED_STATE_PUT_OP && !self.receipts {
+            return Err(con::CON_ACTION_NOT_DELEGATED);
+        }
         // 7. the effective set; R-C3-1: only con.delegation.update is exempt
         if name != DELEGATION_UPDATE_OP && !self.effective.contains(&req.action_group) {
             return Err(con::CON_ACTION_NOT_DELEGATED);
@@ -346,6 +364,14 @@ impl SessionAuth {
         }
         if let Some(op) = served {
             return Ok(ConsoleOp::Dev(op));
+        }
+        if name == DESIRED_STATE_PUT_OP {
+            let BodyDescriptor::Inline(body) = &req.body else {
+                return Err(err::ERR_MALFORMED_MESSAGE);
+            };
+            return DesiredStatePut::decode(body)
+                .map(ConsoleOp::DesiredStatePut)
+                .map_err(|_| err::ERR_MALFORMED_MESSAGE);
         }
         if name != DELEGATION_UPDATE_OP {
             return Ok(ConsoleOp::Unimplemented);
@@ -401,6 +427,20 @@ pub(crate) fn answered(request_id: RequestId, a: &DelegationAnswer) -> Option<Ch
         body: BodyDescriptor::Inline(a.encode().ok()?),
         critical_keys: Vec::new(),
     })
+}
+
+/// The 200 RESPONSE of `request_id` with no body: a `con.desired_state.put` the card accepted (§3.15.3, "an ordinary
+/// `RESPONSE`").
+pub(crate) fn receipt_accepted(request_id: RequestId) -> ChannelResponse {
+    ChannelResponse {
+        request_id,
+        http_status: 200,
+        error: None,
+        headers: Vec::new(),
+        operation_id: None,
+        body: BodyDescriptor::Empty,
+        critical_keys: Vec::new(),
+    }
 }
 
 fn codes(g: &[ActionGroup]) -> Vec<u8> {

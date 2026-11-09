@@ -707,6 +707,33 @@ impl GuardedTxn for MemTxn<'_> {
         let r = self.read(k);
         async move { r }
     }
+    fn scan<R: Record>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let got = (|| {
+            check_scan_limit(limit)?;
+            let b = r.bounds(&self.scope)?;
+            let rows = self.mem.rows.lock().unwrap();
+            rows.range(b.start..b.end)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(k, (revision, body))| {
+                    Ok((
+                        R::Key::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<_>, MdError>>()
+        })();
+        async move { got }
+    }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         let mut body = Vec::new();
         v.encode_body(&mut body)?;
@@ -824,6 +851,7 @@ fn version(gen_: &InternalGenerationId, seq: u64) -> ObjectVersion {
         owner_principal: vec![6; 16],
         payload_sha256: vec![], // R19 (0.24): absent, no whole-object digest recorded
         inline_payload: vec![], // B4: absent, the bytes are in records
+        upload_id: vec![],      // q87 MP2: absent, not a Complete's version
         provider_attachment: vec![], // R5 (0.20): absent, no versioning/lock provider bound
     }
 }
@@ -901,6 +929,7 @@ fn publish_with(
                     etag: vec![],
                     last_modified_ns: 1,
                     storage_class: 0,
+                    tso_ordered: false,
                 }),
                 head_revision: head.map_or(1, |h| h.revision + 1),
                 last_commit_id: vec![commit; 16],
@@ -980,6 +1009,7 @@ fn t4_publication_sequence_and_conflict_through_the_traits() {
                 etag: vec![],
                 last_modified_ns: 2,
                 storage_class: 0,
+                tso_ordered: false,
             }),
             head_revision: 2,
             last_commit_id: vec![0x52; 16],
@@ -1367,6 +1397,7 @@ fn publish_other_key(mem: &Mem, s: &MetadataScope) {
                     etag: vec![],
                     last_modified_ns: 1,
                     storage_class: 0,
+                    tso_ordered: false,
                 }),
                 head_revision: 1,
                 last_commit_id: vec![0x59; 16],
@@ -1986,6 +2017,143 @@ fn t9_consumer_and_audit_batch_bodies() {
     );
 }
 
+/// §3.7 `scan` (TEST-ONLY double; the real-TiKV half is `tikv-pd-fit` S31): a `ScopedRange` answers only the
+/// transaction's own namespace (ALLOW: A's rows; DENY: B's rows under the same bucket never appear), stays inside its
+/// lead, pages with `after`, and refuses a resume key outside its range or a limit outside 1..=256 before any read.
+#[test]
+fn t11_scan_answers_only_the_scope_and_the_lead() {
+    let mem = Mem::default();
+    let (a, b) = (
+        scope(0x2A, ScopePurpose::ObjectIo).unwrap(),
+        scope(0x2B, ScopePurpose::ObjectIo).unwrap(),
+    );
+    let head = || ObjectHead {
+        current: vec![0x61; 16],
+        current_kind: 2,
+        last_version_seq: 1,
+        null_version: vec![],
+        manifest_root: None,
+        summary: Some(bodies::HeadSummary {
+            logical_length: 0,
+            etag: vec![],
+            last_modified_ns: 1,
+            storage_class: 0,
+            tso_ordered: false,
+        }),
+        head_revision: 1,
+        last_commit_id: vec![0x62; 16],
+        payload_inline: false,
+    };
+    let hk = |bucket: u8, k: &[u8]| ObjectHeadKey {
+        bucket: id(bucket),
+        key: okey(k),
+    };
+    let write = |s: &MetadataScope, rows: &[(u8, &[u8])]| {
+        let mut t = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+        for (bucket, k) in rows {
+            t.put(&hk(*bucket, k), &head()).unwrap();
+        }
+        block_on(t.commit(None)).unwrap();
+    };
+    write(
+        &a,
+        &[(0x30, b"a"), (0x30, b"b"), (0x30, b"c"), (0x31, b"x")],
+    );
+    write(&b, &[(0x30, b"z")]);
+    let scan = |s: &MetadataScope, r: ScopedRange<ObjectHead>, limit: u32| {
+        let mut t = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+        let got = block_on(t.scan(&r, limit));
+        block_on(t.rollback()).unwrap();
+        got.map(|rows| {
+            rows.into_iter()
+                .map(|(k, v)| {
+                    assert_eq!(v.record.head_revision, 1);
+                    (k.bucket.as_bytes()[0], k.key.as_bytes().to_vec())
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let bucket30: BucketId = id(0x30);
+    // ALLOW: A's three rows under bucket 0x30, in key order; the whole family adds bucket 0x31's
+    assert_eq!(
+        scan(&a, ScopedRange::lead(&bucket30), MAX_SCAN_READ).unwrap(),
+        vec![
+            (0x30, b"a".to_vec()),
+            (0x30, b"b".to_vec()),
+            (0x30, b"c".to_vec())
+        ]
+    );
+    assert_eq!(scan(&a, ScopedRange::family(), 10).unwrap().len(), 4);
+    // DENY (tenancy): B sees only its own row under the same bucket, never A's
+    assert_eq!(
+        scan(&b, ScopedRange::lead(&bucket30), MAX_SCAN_READ).unwrap(),
+        vec![(0x30, b"z".to_vec())]
+    );
+    // paging: one row after `a`
+    assert_eq!(
+        scan(&a, ScopedRange::lead(&bucket30).after(hk(0x30, b"a")), 1).unwrap(),
+        vec![(0x30, b"b".to_vec())]
+    );
+    // DENY: a resume key under another bucket, and limits outside 1..=256, are refused
+    for (r, limit) in [
+        (ScopedRange::lead(&bucket30).after(hk(0x31, b"x")), 5),
+        (ScopedRange::lead(&bucket30), 0),
+        (ScopedRange::lead(&bucket30), MAX_SCAN_READ + 1),
+    ] {
+        assert_eq!(code(&scan(&a, r, limit).unwrap_err()), md::MD_KEY_MALFORMED);
+    }
+    // the bounds themselves: inside A's 0x10 header and the lead, ending at strinc of that prefix
+    let r = ScopedRange::<ObjectHead>::lead(&bucket30)
+        .bounds(&a)
+        .unwrap();
+    let mut prefix = a.key(FAMILY_OBJECT_HEAD).unwrap();
+    prefix.id(&[0x30; 16]).unwrap();
+    assert_eq!(r.start, prefix.as_bytes());
+    assert_eq!(r.end, crate::key::strinc(prefix.as_bytes()).unwrap());
+}
+
+/// The class filter keeps only its registered class (an unregistered or differently versioned type never matches)
+/// and reports how far the read went, `after` for an empty read, and whether it read its full limit.
+#[test]
+fn outbox_class_page_keeps_one_class_and_reports_how_far_it_read() {
+    let ev = |order: u64, ty: &str| {
+        let id = OutboxEventId::from_bytes([u8::try_from(order).unwrap(); 16]).unwrap();
+        (
+            OutboxEventKey {
+                partition: 3,
+                commit_order: order,
+                event: id,
+            },
+            outbox::OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: ty.to_string(),
+                time_ns: 1,
+                partition: 3,
+                commit_order: order,
+                commit_id: Vec::new(),
+                policy_generation: 1,
+                trace_id: Vec::new(),
+                data: Vec::new(),
+            },
+        )
+    };
+    let handoff = outbox::event_type(EventClass::GcHandoff);
+    let run = vec![
+        ev(5, &handoff),
+        ev(6, &outbox::event_type(EventClass::AuditRequired)),
+        ev(7, "nvstx.gc.handoff.v2"),
+        ev(8, "gc.handoff"),
+        ev(9, &handoff),
+    ];
+    let p = outbox_class_page(run.clone(), 4, 5, EventClass::GcHandoff);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, p.through, p.more), (vec![5, 9], 9, true));
+    let p = outbox_class_page(run, 4, 6, EventClass::ObjectCommitted);
+    assert_eq!((p.events.len(), p.through, p.more), (0, 9, false));
+    let p = outbox_class_page(Vec::new(), 4, 6, EventClass::GcHandoff);
+    assert_eq!((p.events.len(), p.through, p.more), (0, 4, false));
+}
+
 /// Slice 2c: a `GuardedTxn` without a range read (this test double) refuses both reads with `ERR_FEATURE_DISABLED`,
 /// never an empty answer (INV-MD-19).
 #[test]
@@ -1999,6 +2167,15 @@ fn t10_range_reads_default_to_feature_disabled() {
             .unwrap();
         assert_eq!(
             code(&t.outbox_after(0, 0, 1).await.unwrap_err()),
+            nv_stx_errors::err::ERR_FEATURE_DISABLED
+        );
+        // the class-filtered read is the same read: refused the same way, never an empty page
+        assert_eq!(
+            code(
+                &t.outbox_class_after(0, 0, 1, EventClass::GcHandoff)
+                    .await
+                    .unwrap_err()
+            ),
             nv_stx_errors::err::ERR_FEATURE_DISABLED
         );
         assert_eq!(
@@ -2065,4 +2242,33 @@ fn k2_page_and_directory_keys_sit_in_the_object_group_and_the_owner_key_is_plain
     plain.extend_from_slice(&[0x5D; 16]);
     assert_eq!(owner, plain);
     assert_eq!(validate_key(&owner).unwrap().1.name, "RecordOwner");
+}
+
+/// WP-D2-04 slice 5 review H1: every job family key validates against the generated registry (the one CP-019's
+/// commit checks every put against), so a job record family missing from `key-layout.v1.toml` fails here, not on the
+/// bed.
+#[test]
+fn job_family_keys_validate_against_the_registry() {
+    let a = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let job = nv_stx_types::id::JobId::from_bytes([0x45; 16]).unwrap();
+    let keys = [
+        (JobKey { job }.encode(&a).unwrap(), "Job"),
+        (
+            JobQueueIndexKey {
+                state: 8,
+                due_ns: 7,
+                job,
+            }
+            .encode(&a)
+            .unwrap(),
+            "JobQueueIndex",
+        ),
+        (
+            JobIdempotencyKey { key: [0xD1; 32] }.encode(&a).unwrap(),
+            "JobIdempotencyIndex",
+        ),
+    ];
+    for (k, name) in keys {
+        assert_eq!(validate_key(&k).unwrap().1.name, name);
+    }
 }
