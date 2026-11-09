@@ -1502,3 +1502,55 @@ fn a_node_fault_on_a_record_never_quarantines_it_and_writes_wait_for_it() {
     assert_eq!((n.quarantined, n.published), (0, 2));
     assert!(replay_write_gate(Some(&put), true).is_ok());
 }
+
+/// XO check on #1651 (014f65d3e): the ordinary crash after a publication and before the floor advanced. The restart's
+/// replay finds the record's own commit already landed and takes it as done: its head is its own generation
+/// (`current`), or, once a DELETE removed that head, its PublicationMarker under its commit ID is `Committed`
+/// (`settled`); both are read before any publication, so `IO_GENERATION_EXISTS` is never reached for its own commit.
+/// No strike, nothing quarantined, and the floor advances.
+#[test]
+fn published_then_crash_before_the_floor_advance_restarts_with_no_quarantine_and_the_floor_advances()
+ {
+    use super::bench_ack::replay_until_done;
+    use super::bench_replay::floor_may_advance;
+    let md = Md::default();
+    let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
+    let start = |md: &Md| {
+        let mut attempts = 0u32;
+        let n = replay_until_done(
+            |q| {
+                attempts += 1;
+                assert!(q.is_empty(), "never a strike");
+                run_quarantining(md, metas.clone(), q)
+            },
+            |_| Duration::from_micros(50),
+        );
+        (n, attempts)
+    };
+    // the crashed process's first start publishes both; the crash comes before its floor advance
+    let (first, _) = start(&md);
+    assert_eq!(first.published, 2);
+    // restart: both commits landed, the heads are their own generations
+    let (again, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (again.published, again.current, again.quarantined),
+        (0, 2, 0)
+    );
+    assert!(floor_may_advance(&again));
+    // k2 deleted since: its marker says its own commit landed
+    md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
+    let (third, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (
+            third.published,
+            third.current,
+            third.settled,
+            third.quarantined
+        ),
+        (0, 1, 1, 0)
+    );
+    assert!(floor_may_advance(&third));
+    assert_eq!(md.published.borrow().len(), 2, "never published twice");
+}
