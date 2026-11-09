@@ -68,6 +68,10 @@ pub mod op {
     pub const HEAD_OBJECT: OperationCode = OperationCode(22);
     /// SEAM-07 §3.9 `DeleteObject`.
     pub const DELETE_OBJECT: OperationCode = OperationCode(23);
+    /// SEAM-07 §3.9 `PutObjectTagging` (S4.6 tagging slice 2: a kind 14 `ObjectMetadata` token).
+    pub const PUT_OBJECT_TAGGING: OperationCode = OperationCode(27);
+    /// SEAM-07 §3.9 `DeleteObjectTagging` (S4.6 tagging slice 2).
+    pub const DELETE_OBJECT_TAGGING: OperationCode = OperationCode(28);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.

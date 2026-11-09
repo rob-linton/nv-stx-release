@@ -56,8 +56,8 @@ const MAC_DOMAIN: &[u8] = b"NXCAP1";
 const DEVICE_LABEL: &[u8] = b"nvstx-cap-device-v1";
 const TAG_LEN: usize = 32;
 
-/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-5; the others are value forms or arrive
-/// with their ops mapping, and are refused as tokens.
+/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-5, 13 and 14; the others are value forms
+/// or arrive with their ops mapping, and are refused as tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CapKind {
@@ -75,6 +75,10 @@ pub enum CapKind {
     /// [`BucketAdminBinding`] (struct `0x1403`) instead of the SEAM-02 `CapabilityBinding`, because a bucket has no
     /// key or generation; only [`verify_bucket_admin`] accepts it, and [`verify`] refuses it.
     BucketAdmin = 13,
+    /// 14 (S4.6 tagging slice 2; SEAM-14 owner's OK of 8 November 2026, row owed in the docs PR), lb kernel → storage
+    /// worker: replace or remove the tag set of one resolved object version (PutObjectTagging / DeleteObjectTagging).
+    /// Its ops are exactly `TAG`; it binds the SEAM-02 `CapabilityBinding` of that version, as `ObjectDelete` does.
+    ObjectMetadata = 14,
 }
 
 impl CapKind {
@@ -86,6 +90,7 @@ impl CapKind {
             4 => Self::MetadataRead,
             5 => Self::ObjectDelete,
             13 => Self::BucketAdmin,
+            14 => Self::ObjectMetadata,
             _ => return None,
         })
     }
@@ -99,6 +104,7 @@ impl CapKind {
             Self::MetadataRead => CapOps::HEAD.0 | CapOps::LIST.0,
             Self::ObjectDelete => CapOps::DELETE.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
+            Self::ObjectMetadata => CapOps::TAG.0,
         })
     }
 }
@@ -126,7 +132,9 @@ impl CapOps {
     pub const HEAD: Self = Self(1 << 7);
     /// Bit 8: create or delete a bucket (kind 13 only; the token's operation says which).
     pub const BUCKET_ADMIN: Self = Self(1 << 8);
-    const KNOWN: u32 = 0x1FF;
+    /// Bit 9: replace or remove one version's tag set (kind 14 only; the token's operation says which).
+    pub const TAG: Self = Self(1 << 9);
+    const KNOWN: u32 = 0x3FF;
 
     /// The union of two sets.
     pub const fn with(self, other: Self) -> Self {
@@ -1792,5 +1800,42 @@ mod seen_table {
             .filter(|n| old.first_seen(&id(*n), n * step, 30_000).is_err())
             .count();
         assert!(refused > 0, "the old ceiling is real");
+    }
+}
+
+/// S4.6 tagging slice 2 (the SEAM-14 owner's condition 1): an `ObjectMetadata` (14) token carries exactly `TAG`, and
+/// `TAG` rides on no other kind.
+#[cfg(test)]
+mod object_metadata_kind {
+    use super::*;
+
+    #[test]
+    fn kind_14_carries_exactly_tag_and_tag_no_other_kind() {
+        // ALLOW: the kind decodes from its code and carries TAG
+        assert_eq!(CapKind::from_code(14), Some(CapKind::ObjectMetadata));
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps::TAG).is_ok());
+        // DENY: any other op on kind 14, alone or with TAG; no ops at all
+        for ops in [
+            CapOps::READ,
+            CapOps::DELETE,
+            CapOps::TAG.with(CapOps::READ),
+            CapOps::TAG.with(CapOps::PUBLISH),
+            CapOps(0),
+        ] {
+            assert!(check_ops(CapKind::ObjectMetadata, ops).is_err(), "{ops:?}");
+        }
+        // DENY: TAG on every other token kind
+        for kind in [
+            CapKind::ObjectRead,
+            CapKind::ObjectStage,
+            CapKind::ObjectPublish,
+            CapKind::MetadataRead,
+            CapKind::ObjectDelete,
+            CapKind::BucketAdmin,
+        ] {
+            assert!(check_ops(kind, CapOps::TAG).is_err(), "{kind:?}");
+        }
+        // DENY: the bit above TAG is still unknown
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 10)).is_err());
     }
 }

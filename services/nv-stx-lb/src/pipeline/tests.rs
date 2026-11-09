@@ -43,6 +43,10 @@ use crate::serve::tests::{NAME, acceptor, connector, name};
 use crate::session::tests::acceptor::{Script, StorageId};
 use crate::session::tests::{case, with_streams};
 
+// S4.6 tagging slice 2: its own file, a child of this module so it reuses these helpers
+#[path = "tag_write_tests.rs"]
+mod tag_write_tests;
+
 const T: [u8; 16] = [0x11; 16];
 /// The namespace the endpoint binds.
 const A: [u8; 16] = [0x22; 16];
@@ -719,12 +723,16 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 
 #[test]
 fn ct_s3_50_an_unserved_operation_is_501_before_any_lookup() {
-    // PutObjectTagging (a PUT with `tagging`) is not PutObject and is not served, nor is a GetObjectTagging of a
-    // version (with CopyObject served, every operation CP-021 classifies is in SERVED, so an unserved one is refused at
-    // parse, still before any lookup)
+    // a version's PutObjectTagging (S4.6 slice 2 serves the current version's only) is not served, nor is a
+    // GetObjectTagging of a version (with CopyObject served, every operation CP-021 classifies is in SERVED, so an
+    // unserved one is refused at parse, still before any lookup)
     let cl: &[(&str, &str)] = &[("content-length", "0")];
     for (method, query, what) in [
-        ("PUT", "tagging", "PutObjectTagging"),
+        (
+            "PUT",
+            "tagging&versionId=1abc",
+            "a version's PutObjectTagging",
+        ),
         (
             "GET",
             "tagging&versionId=1abc",
@@ -5652,13 +5660,14 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     type Case = (O, &'static str, &'static str, &'static str, Headers);
     type Headers = &'static [(&'static str, &'static str)];
     const CL: Headers = &[("content-length", "0")];
+    const TAG_DOC: Headers = &[("content-length", "64")];
     const COPY: Headers = &[("content-length", "0"), ("x-amz-copy-source", "/own/src")];
     const DEL: Headers = &[
         ("content-length", "64"),
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 28] = [
+    let cases: [Case; 30] = [
         (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
         (O::PutBucketVersioning, "PUT", "/own", "versioning", POLICY),
         (O::ListObjects, "GET", "/own", "marker=a&max-keys=5", &[]),
@@ -5692,6 +5701,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         (O::GetObject, "GET", "/own/k", "", &[]),
         (O::HeadObject, "HEAD", "/own/k", "", &[]),
         (O::GetObjectTagging, "GET", "/own/k", "tagging", &[]),
+        // a tag document is required (an empty body is 400 MissingRequestBody)
+        (O::PutObjectTagging, "PUT", "/own/k", "tagging", TAG_DOC),
+        (O::DeleteObjectTagging, "DELETE", "/own/k", "tagging", &[]),
         (O::DeleteObject, "DELETE", "/own/k", "", &[]),
         (O::CreateMultipartUpload, "POST", "/own/k", "uploads", &[]),
         (
@@ -5776,6 +5788,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::GetObjectTagging {
                 // S4.6: answered from the resolved version, never normalized: CP-021's GetObjectTagging checks
                 nv_stx_cp_021_s3::adapter::get_object_tagging_args(p)
+            } else if p.op() == O::PutObjectTagging {
+                // S4.6 slice 2: a Metadata target, never normalized: CP-021's PutObjectTagging checks
+                nv_stx_cp_021_s3::adapter::put_object_tagging_args(p).map(|_| ())
+            } else if p.op() == O::DeleteObjectTagging {
+                nv_stx_cp_021_s3::adapter::delete_object_tagging_args(p)
             } else if p.op() == O::UploadPartCopy {
                 // S4.6: relayed as a ranged GET of the source and an UploadPart, never normalized: CP-021's checks
                 nv_stx_cp_021_s3::adapter::upload_part_copy_args(p).map(|_| ())
@@ -6158,6 +6175,7 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
     assert_eq!(
         with_body,
         vec![
+            S3OperationId::PutObjectTagging,
             S3OperationId::PutObject,
             S3OperationId::PutBucketVersioning,
             S3OperationId::UploadPart,

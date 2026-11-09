@@ -54,8 +54,8 @@ def ident(n):
 ROLE_STORAGE = 3                      # SEAM-02 §3.7 ServiceRole::Storage
 KEY_ID = 77
 KEY = bytes([0x5A]) * 32              # published test vector only
-OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2, "DELETE": 1 << 5}
-KIND = {"ObjectRead": 1, "ObjectStage": 2, "ObjectPublish": 3, "ObjectDelete": 5}
+OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2, "DELETE": 1 << 5, "TAG": 1 << 9}
+KIND = {"ObjectRead": 1, "ObjectStage": 2, "ObjectPublish": 3, "ObjectDelete": 5, "ObjectMetadata": 14}
 
 TENANT, NS_A, NS_B, BUCKET = ident(0x01), ident(0x02), ident(0x03), ident(0x14)
 OBJECT_KEY = b"k"
@@ -63,6 +63,8 @@ GEN, GEN2 = ident(0x30), ident(0x31)
 OP_GET, OP_OTHER, OP_PUT, OP_DELETE = 21, 22, 20, 23
 # SEAM-07 §3.9 CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload (pilot multipart)
 OP_CREATE_MPU, OP_UPLOAD_PART, OP_COMPLETE_MPU, OP_ABORT_MPU = 30, 31, 33, 34
+# SEAM-07 §3.9 PutObjectTagging, DeleteObjectTagging (S4.6 tagging slice 2)
+OP_PUT_TAGGING, OP_DELETE_TAGGING = 27, 28
 WORKER_NODE, WORKER_OTHER_NODE = ident(0x05), ident(0x06)
 POLICY, POLICY_OTHER = 4, 5
 CAP_ID, CAP_ID2 = ident(0x63), ident(0x64)
@@ -217,6 +219,10 @@ def render():
         "token-get-a-unresolved=" + token(generation=bytes(16), rng=(0, 2**64 - 1)).hex(),
         "token-delete-a-unresolved=" + token(kind="ObjectDelete", ops=OPS["DELETE"], op=OP_DELETE,
                                              generation=bytes(16)).hex(),
+        # S4.6 tagging slice 2: A's (and B's) ObjectMetadata tokens, ops exactly TAG, for GEN, one per operation
+        "token-tag-put-a=" + token(kind="ObjectMetadata", ops=OPS["TAG"], op=OP_PUT_TAGGING).hex(),
+        "token-tag-put-b=" + token(kind="ObjectMetadata", ops=OPS["TAG"], op=OP_PUT_TAGGING, ns=NS_B).hex(),
+        "token-tag-delete-a=" + token(kind="ObjectMetadata", ops=OPS["TAG"], op=OP_DELETE_TAGGING).hex(),
     ]
     return "\n".join(lines) + "\n"
 
