@@ -890,6 +890,8 @@ fn tikv_authority_on_pinned_tikv_pd() {
     c.tls = Some(files.clone());
     c.cert_allowed_cn = pki::meta_cns(&tag);
     c.tikv_status = false;
+    // S24's CT-MD-66 probe needs the history below the GC safe point actually gone: the eager GC worker
+    c.gc_compaction_filter = false;
     let (pd_cfg, tikv_cfg) = (cfg.join("pd.toml"), cfg.join("tikv.toml"));
     let (pd_text, tikv_text) = (c.render_pd(), c.render_tikv());
     // the evidence names the binds the rendered configuration actually holds, and every one is loopback

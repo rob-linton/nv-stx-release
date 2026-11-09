@@ -20,6 +20,9 @@ pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
 pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
 /// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
 pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// SEAM-12 §3.3 listener 0x0026 `storage.broker.local` (SEAM-19 §3.9: in `mdbroker/`, never under `storage/`),
+/// relative to the runtime directory.
+pub(crate) const STORAGE_BROKER_SOCKET: &str = "mdbroker/broker.sock";
 /// The socket type of each local listener (SEAM-12 §3.3 transport column).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalKind {
@@ -573,7 +576,11 @@ fn parse_inner(
         "runtime_dir",
     )?;
     // a socket path `bind` cannot take is a configuration error now, never a confusing start failure later
-    for rel in [STORAGE_RPC_SOCKET, STORAGE_PAYLOAD_SOCKET] {
+    for rel in [
+        STORAGE_RPC_SOCKET,
+        STORAGE_PAYLOAD_SOCKET,
+        STORAGE_BROKER_SOCKET,
+    ] {
         if runtime_dir.join(rel).as_os_str().len() > MAX_SOCKET_PATH {
             return Err(field(
                 "runtime_dir",

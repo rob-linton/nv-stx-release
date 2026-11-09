@@ -123,10 +123,16 @@ pub(crate) struct ClaimHost {
     /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-19 §3.10); `None` until attached, and the route answers
     /// 503, never invented values.
     pub(crate) resource_policy: Option<nv_stx_config::bootstrap::Resources>,
+    /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
+    /// a supervisor is attached.
+    pub(crate) provider: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
     pub(crate) console: Option<Arc<super::console::ConsoleHost>>,
+    /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
+    /// attached, and the route answers 503.
+    pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -238,8 +244,10 @@ impl ClaimHost {
                 ownership: None,
                 topology: None,
                 resource_policy: None,
+                provider: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
+                broker: None,
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
@@ -320,6 +328,12 @@ impl ClaimHost {
         self
     }
 
+    /// The host reporting the CP-023 supervisor's state (S1.18 slice 1).
+    pub(crate) fn with_provider(mut self, provider: super::providers::ProviderStatus) -> Self {
+        self.provider = provider;
+        self
+    }
+
     /// The node-administration rule of the upload and footprint routes: the claim's restricted host-maintenance
     /// session is refused, and only an active account holding `node.admin` passes (SEAM-14 INV-AUZ-13).
     ///
@@ -334,6 +348,15 @@ impl ClaimHost {
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The host with its CP-019 broker client (S4.2 c, `POST /v1/search`).
+    pub(crate) fn with_broker(
+        mut self,
+        broker: Option<Arc<dyn super::search::BrokerClient>>,
+    ) -> Self {
+        self.broker = broker;
+        self
     }
 
     /// The host with its development-mode state machine (S1.8 task 2).

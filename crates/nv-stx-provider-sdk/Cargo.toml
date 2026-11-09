@@ -15,6 +15,8 @@ workspace = true
 nv-stx-extension-api = { workspace = true }
 prost = { workspace = true }
 rustix = { workspace = true, features = ["net"] }
+# SEAM-16 OD-EXT-36 (a): `activation::listener` adopts the socket unit's listener without first-party `unsafe`
+listenfd = { workspace = true }
 
 [dev-dependencies]
 # the CT-EXT-87 peer-account cases compare with the test's own uid

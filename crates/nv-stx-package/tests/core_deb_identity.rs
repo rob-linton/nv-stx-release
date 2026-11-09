@@ -5,8 +5,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_build::deb::{self, Control, DebSpec, EXEC_MODE, Entry, FILE_MODE};
-use nv_stx_package::core_deb::{CORE_BIN_DIR, check_core_deb};
+use nv_stx_package::core_deb::{CORE_BIN_DIR, check_core_deb, check_core_deb_pinned};
 use nv_stx_package::digest::hex;
+use nv_stx_package::json::jcs;
 use nv_stx_package::{
     AdmissionMode, ArtifactManifest, DepCode, ProvenanceStatus, SignatureStatus, Verified,
     artifact_digest, sha256,
@@ -68,8 +69,8 @@ fn good_deb() -> Vec<u8> {
     core_deb(&bins, vec![])
 }
 
-/// A verified core artifact whose entrypoints are `BINS` and whose payload is `payload`.
-fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
+/// The manifest of a core artifact whose entrypoints are `BINS` and whose payload is `payload`.
+fn manifest_json(payload: &[u8], kind: &str) -> serde_json::Value {
     let mut files: Vec<_> = BINS
         .iter()
         .map(|n| {
@@ -81,7 +82,10 @@ fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
         json!({"path": format!("payload/{DEB_NAME}"), "size": payload.len(),
                       "sha256": hex(&sha256(payload)), "mode": "0444", "encoding": "none"}),
     );
-    let manifest: ArtifactManifest = serde_json::from_value(json!({
+    for p in ["share/config.json", "share/sbom.json"] {
+        files.push(json!({"path": p, "size": 2, "sha256": hex(&sha256(b"{}")), "mode": "0444", "encoding": "none"}));
+    }
+    json!({
         "schema": "nv-stx.artifact.v1", "artifact_kind": kind, "name": "nv-stx-core", "version": "0.1.0",
         "release_id": "nv-stx-core-0.1.0", "publisher": {"id": "nv-stx", "display": "nv-stx"},
         "execution_class": "core",
@@ -99,8 +103,17 @@ fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
         "sbom": {"path": "share/sbom.json", "format": "cyclonedx-json"},
         "license": {"spdx": "LicenseRef-test", "redistribution": false},
         "development_only": false, "security_version": 1, "total_size_bytes": 0
-    }))
-    .unwrap();
+    })
+}
+
+/// The manifest's exact bytes, as the container carries them (JCS-canonical).
+fn manifest_bytes(payload: &[u8]) -> Vec<u8> {
+    jcs(&manifest_json(payload, "core")).unwrap()
+}
+
+/// A verified core artifact whose entrypoints are `BINS` and whose payload is `payload`.
+fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
+    let manifest: ArtifactManifest = serde_json::from_value(manifest_json(payload, kind)).unwrap();
     Verified {
         artifact_digest: artifact_digest(&serde_json::to_vec(&manifest).unwrap()),
         manifest,
@@ -246,6 +259,214 @@ fn deny_a_duplicate_path_a_hardlink_and_a_non_core_artifact() {
     assert!(r.detail.contains("not a core artifact"), "{}", r.detail);
 }
 
+fn code_and_detail(deb: Vec<u8>) -> (DepCode, String) {
+    let r = rejection(deb);
+    (r.code, r.detail)
+}
+
+#[test]
+fn deny_a_non_root_owner_a_setuid_entrypoint_and_loose_modes() {
+    let good = good_deb();
+    let agent = format!(".{CORE_BIN_DIR}/nv-stx-agent");
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "setuid entrypoint",
+            retag(&good, 2, &agent, |h| {
+                h[100..107].copy_from_slice(b"0004555")
+            }),
+            "not 0555",
+        ),
+        (
+            "group-writable entrypoint",
+            retag(&good, 2, &agent, |h| {
+                h[100..107].copy_from_slice(b"0000575")
+            }),
+            "not 0555",
+        ),
+        (
+            "uid 1000",
+            retag(&good, 2, &agent, |h| {
+                h[108..115].copy_from_slice(b"0001750")
+            }),
+            "not owned by root",
+        ),
+        (
+            "uname ubuntu",
+            retag(&good, 2, &agent, |h| {
+                h[265..297].fill(0);
+                h[265..271].copy_from_slice(b"ubuntu");
+            }),
+            "not owned by root",
+        ),
+        (
+            "0777 bin directory",
+            retag(&good, 2, &format!(".{CORE_BIN_DIR}/"), |h| {
+                h[100..107].copy_from_slice(b"0000777")
+            }),
+            "directory",
+        ),
+        (
+            "0755 ./control",
+            retag(&good, 1, "./control", |h| {
+                h[100..107].copy_from_slice(b"0000755")
+            }),
+            "wrong type or mode",
+        ),
+    ];
+    for (what, deb, rule) in cases {
+        let (code, detail) = code_and_detail(deb);
+        assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{what}: {detail}");
+        assert!(detail.contains(rule), "{what}: {detail}");
+    }
+}
+
+#[test]
+fn deny_code_that_is_not_an_entrypoint_and_paths_outside_the_core() {
+    let base: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
+    let file = |path: &str, bytes: &[u8]| Entry::File {
+        path: path.into(),
+        mode: FILE_MODE,
+        bytes: bytes.to_vec(),
+    };
+    // a 0444 ELF image or script is still code: refused by content, not mode
+    for (path, bytes) in [
+        (
+            "/usr/lib/nv-stx/core/share/libx.so",
+            &b"\x7fELF\x02\x01\x01"[..],
+        ),
+        ("/usr/lib/nv-stx/core/share/run.sh", &b"#!/bin/sh\nid\n"[..]),
+    ] {
+        let (code, detail) = code_and_detail(core_deb(&base, vec![file(path, bytes)]));
+        assert_eq!(code, DepCode::SourceArtifactRejected, "{path}: {detail}");
+    }
+    // a path outside the core's install paths, and a second symlink
+    let preload = core_deb(&base, vec![file("/etc/ld.so.preload", b"/x.so\n")]);
+    let (code, detail) = code_and_detail(preload);
+    assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{detail}");
+    let link = Entry::Symlink {
+        path: "/usr/lib/nv-stx/core/share/shadow".into(),
+        target: "/etc/shadow".into(),
+    };
+    let (code, detail) = code_and_detail(core_deb(&base, vec![link]));
+    assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{detail}");
+    assert!(detail.contains("the one symlink"), "{detail}");
+    // PRESERVE: a unit file and the preset, the core's legitimate files outside its tree, pass
+    let ok = core_deb(
+        &base,
+        vec![
+            file("/usr/lib/systemd/system/nv-stx-agent.service", b"[Unit]\n"),
+            file(
+                "/usr/lib/systemd/system-preset/90-nv-stx.preset",
+                b"disable nv-stx-*\n",
+            ),
+        ],
+    );
+    let v = verified(&ok, "core", AdmissionMode::Production);
+    assert!(check_core_deb(&v, ok).is_ok());
+}
+
+#[test]
+fn deny_control_fields_beyond_the_core_dialect() {
+    let good = good_deb();
+    let base = "Package: nv-stx-core\nVersion: 0.1.0\nArchitecture: arm64\nMaintainer: m\nInstalled-Size: 1\n\
+                Section: admin\nPriority: optional\nDescription: d\n";
+    // PRESERVE: the dialect's control text passes
+    let ok = with_control(&good, base);
+    let v = verified(&ok, "core", AdmissionMode::Production);
+    assert!(check_core_deb(&v, ok).is_ok());
+    let bad = [
+        format!("{base}Replaces: libc6\n"),
+        format!("{base}Depends: libc6\n"),
+        format!("{base}Conflicts: x\n"),
+        base.replace("Package: nv-stx-core", "Package: libc6"),
+        base.replace("Version: 0.1.0", "Version: 0.2.0"),
+        base.replace("Architecture: arm64", "Architecture: amd64"),
+        base.replace("Description: d", "Description: d\n more"),
+        base.replace("Section: admin\n", ""),
+    ];
+    for text in bad {
+        let (code, detail) = code_and_detail(with_control(&good, &text));
+        assert_eq!(code, DepCode::SourceArtifactRejected, "{text:?}: {detail}");
+    }
+}
+
+#[test]
+fn deny_non_canonical_paths() {
+    let good = good_deb();
+    for name in [
+        "./usr/lib/nv-stx/core/share/./x.json",
+        "./usr//lib/nv-stx/core/share/y.json",
+        "./usr/lib/nv-stx/core/share/z.json/",
+    ] {
+        let (code, detail) = code_and_detail(append_data_entry(&good, name, b'0', 0o444, b"{}"));
+        assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{name}");
+        assert!(detail.contains("not canonical"), "{name}: {detail}");
+    }
+}
+
+/// The root updater's form: ALLOW the manifest the agent verified with the payload it names; DENY a manifest that is
+/// not the pinned one, a swapped payload under the pinned manifest, and a non-canonical copy of the pinned manifest.
+#[test]
+fn pinned_manifest_checks_like_the_verified_one() {
+    let good = good_deb();
+    let mb = manifest_bytes(&good);
+    let pin = artifact_digest(&mb);
+    let c = check_core_deb_pinned(&mb, &pin, good.clone()).unwrap();
+    assert_eq!(c.bytes(), good.as_slice());
+    assert_eq!(c.artifact_digest(), pin.to_string());
+    // a manifest that is not the one the agent verified (here: one naming another payload)
+    let bins: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
+    let other = core_deb(
+        &bins,
+        vec![Entry::File {
+            path: "/usr/lib/nv-stx/core/share/x.json".into(),
+            mode: FILE_MODE,
+            bytes: b"{}".to_vec(),
+        }],
+    );
+    let r = check_core_deb_pinned(&manifest_bytes(&other), &pin, other.clone()).unwrap_err();
+    assert_eq!(r.code, DepCode::ArtifactDigestMismatch, "{}", r.detail);
+    // the staged payload swapped after verification: refused under the pinned manifest
+    let r = check_core_deb_pinned(&mb, &pin, other).unwrap_err();
+    assert_eq!(r.code, DepCode::ArtifactDigestMismatch, "{}", r.detail);
+    // the same manifest re-serialised (pretty): another digest, so refused before it is parsed
+    let pretty = serde_json::to_vec_pretty(&manifest_json(&good, "core")).unwrap();
+    let r = check_core_deb_pinned(&pretty, &pin, good).unwrap_err();
+    assert_eq!(r.code, DepCode::ArtifactDigestMismatch, "{}", r.detail);
+}
+
+/// SEAM-19 §3.16 and INV-DEP-49 (XO ruling on #1318 M1): in /usr/lib/systemd/system/ only the producer's unit types.
+#[test]
+fn only_service_path_and_slice_units_are_installed() {
+    let base: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
+    let unit = |name: &str| Entry::File {
+        path: format!("/usr/lib/systemd/system/{name}"),
+        mode: FILE_MODE,
+        bytes: b"[Unit]\n".to_vec(),
+    };
+    for name in [
+        "nv-stx-agent.service",
+        "nv-stx-helper.path",
+        "nvstx-core.slice",
+        "nv-stx-provider@.service",
+    ] {
+        let ok = core_deb(&base, vec![unit(name)]);
+        let v = verified(&ok, "core", AdmissionMode::Production);
+        assert!(check_core_deb(&v, ok).is_ok(), "{name}");
+    }
+    for name in [
+        "nv-stx-x.timer",
+        "nv-stx-x.socket",
+        "nv-stx-x.mount",
+        "x.service.d",
+        ".service",
+        "nv-stx-x",
+    ] {
+        let (code, detail) = code_and_detail(core_deb(&base, vec![unit(name)]));
+        assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{name}: {detail}");
+    }
+}
+
 // ------------------------------------------------------------------------------------- hand edits of a built .deb
 
 fn ar_split(deb: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -296,9 +517,53 @@ fn tar_header(name: &str, kind: u8, mode: u32, size: usize) -> [u8; 512] {
     h[156] = kind;
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
+    h[265..269].copy_from_slice(b"root");
+    h[297..301].copy_from_slice(b"root");
+    reseal(&mut h);
+    h
+}
+
+/// Recomputes a ustar header's checksum after an edit.
+fn reseal(h: &mut [u8]) {
+    h[148..156].copy_from_slice(b"        ");
     let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
     h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
+}
+
+/// `deb` with the header of `name` in ar member `member` (1 control.tar, 2 data.tar) edited by `f` and resealed.
+fn retag(deb: &[u8], member: usize, name: &str, f: impl Fn(&mut [u8])) -> Vec<u8> {
+    let mut m = ar_split(deb);
+    let t = &mut m[member].1;
+    let mut at = 0;
+    loop {
+        let h = &mut t[at..at + 512];
+        assert!(h.iter().any(|b| *b != 0), "{name} not found");
+        let n = String::from_utf8_lossy(&h[..100])
+            .trim_end_matches('\0')
+            .to_owned();
+        let size = usize::from_str_radix(
+            String::from_utf8_lossy(&h[124..135]).trim_end_matches('\0'),
+            8,
+        )
+        .unwrap();
+        if n == name {
+            f(h);
+            reseal(h);
+            return ar_join(&m);
+        }
+        at += 512 + size.div_ceil(512) * 512;
+    }
+}
+
+/// `deb` with `./control` replaced by `text`.
+fn with_control(deb: &[u8], text: &str) -> Vec<u8> {
+    let mut m = ar_split(deb);
+    let mut t = tar_header("./", b'5', 0o755, 0).to_vec();
+    t.extend_from_slice(&tar_header("./control", b'0', 0o644, text.len()));
+    t.extend_from_slice(text.as_bytes());
+    t.resize(t.len().div_ceil(512) * 512 + 1024, 0);
+    m[1].1 = t;
+    ar_join(&m)
 }
 
 /// `tar` with one entry appended before its two-block end marker.

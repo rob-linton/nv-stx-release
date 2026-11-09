@@ -4,7 +4,8 @@
 //! `raw_results` blob in the run directory against its recorded SHA-256 and size. It parses the run's
 //! `workload.stdout` (the `xfs-durability-probe` JSON) and prints a markdown report (or JSON with `--json`). It applies
 //! the rules of `tests/benchmarks/m0/xfs-METHOD.md` §2.3-§2.7:
-//! - only `statistics_eligible` records enter a statistic (a valid `Pass` that is not `throttled`; M0 F90);
+//! - only `statistics_eligible` records enter a statistic (a valid CT-purpose `Pass` that is not `throttled`; M0 F90);
+//!   an excluded record is listed with its real reason (invalid, outcome, throttled, or a non-CT purpose);
 //! - a harness that was not healthy is NO DATA;
 //! - a durable latency needs a named barrier set;
 //! - `nosync-reference` is never durable;
@@ -16,7 +17,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
-use nv_stx_testkit::evidence::{Outcome, RunRecord, statistics_eligible, validate};
+use nv_stx_testkit::evidence::{Outcome, Purpose, RunRecord, statistics_eligible, validate};
 use nv_stx_testkit::runner::sha256_hex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -123,8 +124,16 @@ fn load(dir: &Path) -> Run {
             "record does not validate (SEAM-01 §3.20)".to_owned()
         } else if rec.outcome != Outcome::Pass {
             format!("outcome {:?}", rec.outcome)
-        } else {
+        } else if rec.labels.iter().any(|l| l == "throttled") {
             "throttled (M0 F90: never a statistic)".to_owned()
+        } else if rec.purpose != Purpose::Ct {
+            // a qualification run (gen.py's stage B-D plans) is not a CT run: name that, never "throttled"
+            format!(
+                "purpose {:?} is not Ct (only a CT run is a statistic)",
+                rec.purpose
+            )
+        } else {
+            "not statistics-eligible (testkit statistics_eligible)".to_owned()
         };
         return excluded(&id, why);
     }
@@ -702,6 +711,39 @@ mod tests {
         assert!(!bad);
         assert!(r["durable"].as_array().unwrap().is_empty());
         assert_eq!(r["not_counted"].as_array().unwrap().len(), 4);
+    }
+
+    /// A qualification-purpose Pass with no labels (gen.py's stage B-D plans) is excluded as a non-CT purpose, never as
+    /// "throttled"; a throttled CT Pass still says throttled.
+    #[test]
+    fn a_qualification_pass_is_excluded_for_its_purpose_not_as_throttled() {
+        let fx = Fx::new("purpose");
+        let d = fx.run(
+            "qual",
+            |r| {
+                r["purpose"] = json!("qualification");
+                r["qualifies"] = json!(["WP-M0-12"]);
+                r["ct_ids"] = json!([]);
+                r["labels"] = json!([]);
+            },
+            &probe("buf-pool", 4, None),
+        );
+        match load(&d).status {
+            Status::Excluded(w) => {
+                assert!(w.contains("purpose Qualification is not Ct"), "{w}");
+                assert!(!w.contains("throttled"), "{w}");
+            }
+            s => panic!("{s:?}"),
+        }
+        let t = fx.run(
+            "thr",
+            |r| r["labels"] = json!(["throttled"]),
+            &probe("buf-pool", 4, None),
+        );
+        match load(&t).status {
+            Status::Excluded(w) => assert!(w.contains("throttled"), "{w}"),
+            s => panic!("{s:?}"),
+        }
     }
 
     /// CT-PF-11 both ways beyond PASS: a fault run that poisoned nothing is a FAIL; without its control it is NO DATA.

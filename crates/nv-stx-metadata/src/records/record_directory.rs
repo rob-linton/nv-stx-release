@@ -10,6 +10,7 @@
 
 use super::publication::{Body, at_most, bad, id, in_range, required_enum};
 use crate::error::MdCodecError;
+use nv_stx_types::name::ObjectKey;
 
 /// `schema_id` of RecordDirectoryEntry v1.
 pub const RECORD_DIRECTORY_SCHEMA_ID: u16 = 0x0307;
@@ -243,6 +244,49 @@ impl Body for RecordDirectoryEntry {
             return Err(bad("stripe is not part of v1 (EC is M2)"));
         }
         Ok(())
+    }
+}
+
+/// `schema_id` of RecordOwner v1 (D37 K2; 0x0318/0x0319 are PluginBinding's, 0x031A DeploymentDescriptor's).
+pub const RECORD_OWNER_SCHEMA_ID: u16 = 0x031B;
+/// `schema_version` of RecordOwner.
+pub const RECORD_OWNER_SCHEMA_VERSION: u16 = 1;
+
+/// RecordOwner `0x2B` v1 (D37 key layout K-2): the intent row `0x2B ‖ record_id → {bucket, key, generation,
+/// staging_lease}`, written in its own transaction before the record's grouped RecordDirectory `0x22` entry, so a
+/// reader holding only the record ID (the segment sweep) finds the object group the entry lives in. It outlives every
+/// directory entry of its record: retire and flip never delete it.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RecordOwner {
+    /// RecordId; equals the key's record_id (R9).
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    /// BucketId of the object whose group holds the directory entry.
+    #[prost(bytes = "vec", tag = "2")]
+    pub bucket_id: Vec<u8>,
+    /// The object key, as SEAM-02 `ObjectKey` bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key: Vec<u8>,
+    /// InternalGenerationId of the attempt that wrote the record.
+    #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
+    /// StagingLeaseId of that attempt.
+    #[prost(bytes = "vec", tag = "5")]
+    pub staging_lease: Vec<u8>,
+}
+
+impl Body for RecordOwner {
+    const SCHEMA_ID: u16 = RECORD_OWNER_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(&self.record_id, "record_id is not a 16-byte non-zero id")?;
+        id(&self.bucket_id, "bucket_id is not a 16-byte non-zero id")?;
+        // SEAM-03 INV-MD-09: the key is the exact SEAM-02 ObjectKey bytes, never normalized or truncated
+        ObjectKey::from_wire_bytes(&self.key).map_err(|_| bad("key is not a SEAM-02 ObjectKey"))?;
+        id(&self.generation, "generation is not a 16-byte non-zero id")?;
+        id(
+            &self.staging_lease,
+            "staging_lease is not a 16-byte non-zero id",
+        )
     }
 }
 

@@ -125,6 +125,15 @@ def netdev_add(rx=0, tx=0):
         f.write("\n".join(out) + "\n")
 
 
+def rdma_add(rx=0, tx=0):
+    """The card SF's vport_rdma (rx, tx) byte counters `ethtool -S` prints: the stub fio adds the NVMe-oF bytes."""
+    p = os.path.join(shared(), "rdma.txt")
+    r, t = (int(x) for x in open(p).read().split()) if os.path.exists(p) else (1000, 2000)
+    with open(p, "w") as f:
+        f.write(f"{r + int(rx)} {t + int(tx)}\n")
+    return r + int(rx), t + int(tx)
+
+
 def disk_add(read_b=0, write_b=0):
     """The card data device's sysfs `stat` head (fields 3 and 7, sectors): the stub clients add what the disk moved."""
     p = os.path.join(shared(), "..", "card", "root", "sys", "block", "nvme1n1", "stat")
@@ -171,7 +180,7 @@ def build(d, opts):
     if o.get("snapshot_dirty_end"):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
-                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip"]),
+                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip", "ethtool", "dd"]),
                         ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo", "getent"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
@@ -491,6 +500,10 @@ def tool(host, name, argv):
         print(json.dumps({"critical_warning": int(m.get("critical_warning", 0))}))
     elif name == "rdma":
         print("0: mlx5_0: pd 4 cq 8 qp 2 cm_id 0 mr 0 ctx 0 srq 2")
+    elif name == "ethtool":
+        r, t = rdma_add()
+        print(f"NIC statistics:\n     rx_vport_rdma_unicast_packets: 7\n     rx_vport_rdma_unicast_bytes: {r}\n"
+              f"     tx_vport_rdma_unicast_packets: 9\n     tx_vport_rdma_unicast_bytes: {t}")
     elif name == "ovs-vsctl":
         print("Bridge ovsbr1\n    Port p0")
     elif name == "journalctl":
@@ -515,6 +528,8 @@ def tool(host, name, argv):
         return warp_help(argv)
     elif name == "fio":
         return fio(argv, m)
+    elif name == "dd":
+        return dd(argv, m)
     return 0
 
 
@@ -600,6 +615,34 @@ def fio(argv, m):
         out["disk_util"] = [{"name": m.get("fio_disk", "nvme1n1"), **ios, "util": 99.1}]
     print(json.dumps(out, indent=1))
     return 1 if failed else 0
+
+
+def dd(argv, m):
+    """The NVMe-oF control session's dd on the card (the XO's ruling (b), 8 Nov 2026). `of=<file>` with oflag=direct
+    lays the file down (a few bytes, never 8 GiB); `if=<file>` with iflag=direct needs it. Each pass adds count x bs
+    to the data device and to the SF's vport_rdma counter at k (read 1.04, write 1.05) in its direction, plus a little
+    the other way (commands, completions), then prints dd's summary line on stderr. Modes: `rdma_flat` (the counters
+    do not move), `dd_short` (it copies one block less)."""
+    opt = dict(a.split("=", 1) for a in argv if "=" in a)
+    n = int(opt.get("count", "0")) - (1 if m.get("dd_short") else 0)
+    moved = n * (1 << 20) if opt.get("bs") == "1M" else 0
+    if opt.get("oflag") == "direct" and opt.get("if") == "/dev/zero":
+        write(opt["of"], "nvmeof-control\n")
+        disk_add(write_b=moved)
+        if not m.get("rdma_flat"):
+            rdma_add(tx=moved * 1.05, rx=4096)
+    elif opt.get("iflag") == "direct" and opt.get("of") == "/dev/null":
+        if not os.path.isfile(opt.get("if", "")):
+            print(f"dd: failed to open '{opt.get('if')}': No such file or directory", file=sys.stderr)
+            return 1
+        disk_add(read_b=moved)
+        if not m.get("rdma_flat"):
+            rdma_add(rx=moved * 1.04, tx=4096)
+    else:
+        return 1
+    print(f"{n}+0 records in\n{n}+0 records out\n{moved} bytes (8.6 GB, 8.0 GiB) copied, 4.0 s, 2.1 GB/s",
+          file=sys.stderr)
+    return 0
 
 
 def ip(host, argv, m):

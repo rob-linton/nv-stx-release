@@ -4,7 +4,9 @@
 //! - The file is `$XDG_CONFIG_HOME/nv-stxctl/config.toml`, else `$HOME/.config/nv-stxctl/config.toml`: `version = 1`,
 //!   an optional `default_profile = "<name>"` and `[profiles.<name>]` tables, `<name>` matching
 //!   `[a-z0-9][a-z0-9_-]{0,31}`. Members: `authority` (`node`, `console` or `cluster`, required), `endpoint` (an https
-//!   URL, required), `ca_file` (required for `node`) and `output` (`table` or `json`, optional).
+//!   URL, required), `ca_file` (required for `node`, refused for `console`), `pin` (`sha256:<64 lowercase hex>`, the
+//!   console's TLS anchor hash: required for `console`, refused otherwise; S7-R9) and `output` (`table` or `json`,
+//!   optional).
 //! - Parsing is strict (S7-R1): an unknown key, member or version, a bad name or a non-https endpoint is a usage error
 //!   naming the key, never its value. The file never holds a token: a key named like a token or a secret is refused.
 //!   A missing file is no error until a profile is asked for.
@@ -15,7 +17,8 @@
 //!   writes a token.
 //! - Authority (S7-R4): `--authority node|console|cluster` defaults to the profile's, else `node`. The endpoint fixes
 //!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
-//!   authority only: `console` and `cluster` are refused before any connection.
+//!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
+//!   connection; `cluster` is refused before any connection.
 //! - Local verbs ignore profiles; `--profile` on one is a usage error (S7-R5).
 //! - `profile list` and `profile show [<name>]` (S7-R6) print the profiles, the token path and whether it exists,
 //!   never a token; `--output json` applies.
@@ -28,6 +31,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use crate::console::{self, ConsoleFallback, ConsoleRemote};
 use crate::remote::{self, Fallback, Output, OwnerCheck};
 
 /// An environment lookup (`std::env::var_os` in `main`), injected so tests never touch the process environment.
@@ -70,6 +74,8 @@ pub(crate) struct Profile {
     pub(crate) authority: Authority,
     pub(crate) endpoint: String,
     pub(crate) ca_file: Option<PathBuf>,
+    /// The console's TLS anchor hash (`pin`), console profiles only.
+    pub(crate) pin: Option<[u8; 32]>,
     pub(crate) output: Option<Output>,
 }
 
@@ -85,6 +91,8 @@ pub(crate) struct Config {
 pub(crate) enum Invocation {
     /// A remote command, at node authority.
     Remote(remote::Remote),
+    /// A command at console authority (WP-D1-14).
+    Console(ConsoleRemote),
     /// `profile list`.
     List { config: Config, output: Output },
     /// `profile show [<name>]`.
@@ -133,6 +141,7 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
         .as_table()
         .ok_or_else(|| format!("profiles.{name} must be a table"))?;
     let (mut authority, mut endpoint, mut ca_file, mut output) = (None, None, None, None);
+    let mut pin = None;
     for (m, val) in t {
         if secret_like(m) {
             return Err(secret_refused(&at(m)));
@@ -164,6 +173,12 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
                 }
                 ca_file = Some(PathBuf::from(p));
             }
+            "pin" => {
+                // S7-R9: the key is named, never the value
+                pin = Some(console::parse_pin(text()?).ok_or_else(|| {
+                    format!("{} must be sha256:<64 lowercase hex digits>", at(m))
+                })?);
+            }
             "output" => {
                 output = Some(match text()? {
                     "table" => Output::Table,
@@ -184,10 +199,29 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
     if authority == Authority::Node && ca_file.is_none() {
         return Err(format!("{} is required for authority node", at("ca_file")));
     }
+    // S7-R9: a console is pinned by its anchor hash, a node by its MK file; neither takes the other's
+    if authority == Authority::Console {
+        if ca_file.is_some() {
+            return Err(format!(
+                "{} is refused for authority console",
+                at("ca_file")
+            ));
+        }
+        if pin.is_none() {
+            return Err(format!("{} is required for authority console", at("pin")));
+        }
+    } else if pin.is_some() {
+        return Err(format!(
+            "{} is refused for authority {}",
+            at("pin"),
+            authority.as_str()
+        ));
+    }
     Ok(Profile {
         authority,
         endpoint,
         ca_file,
+        pin,
         output,
     })
 }
@@ -445,7 +479,10 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, Some((_, p))) => p.authority,
         (None, None) => Authority::Node,
     };
-    // S7-R4: this build serves node authority only; refused here, before any connection
+    // S7-R4, S7-R8: this build serves node and console authority; cluster is refused here, before any connection
+    if authority == Authority::Console {
+        return console_invocation(&rest, &opts, profile, env);
+    }
     if authority != Authority::Node {
         return Err(format!(
             "authority {} is not supported by this nv-stxctl build",
@@ -478,6 +515,39 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         }
     };
     remote::parse_argv_with(&rest, &fallback).map(Invocation::Remote)
+}
+
+/// A console-authority command with its profile applied (S7-R8): the profile's token goes only to the profile's own
+/// endpoint under its own pin, so an explicit `--endpoint` or `--pin` sends none unless `--token-file` names one.
+fn console_invocation(
+    rest: &[&str],
+    opts: &[(&str, Option<&str>)],
+    profile: Option<(&str, &Profile)>,
+    env: Env<'_>,
+) -> Result<Invocation, String> {
+    let fallback = match profile {
+        None => ConsoleFallback::default(),
+        Some((n, p)) => {
+            let explicit_token = opts.iter().any(|(o, _)| *o == "--token-file");
+            let retargeted = opts
+                .iter()
+                .any(|(o, _)| *o == "--endpoint" || *o == "--pin");
+            let token_file = if explicit_token || retargeted {
+                None
+            } else {
+                Some(token_path(env, n).ok_or(
+                    "no token file for the profile: set XDG_STATE_HOME or HOME, or give --token-file",
+                )?)
+            };
+            ConsoleFallback {
+                endpoint: Some(p.endpoint.clone()),
+                pin: p.pin,
+                token_file,
+                output: p.output,
+            }
+        }
+    };
+    console::parse_argv_with(rest, &fallback).map(Invocation::Console)
 }
 
 /// Rows as aligned columns, two spaces apart, trailing blanks trimmed.
@@ -567,6 +637,7 @@ pub(crate) fn show(
         authority: Authority,
         endpoint: &'a str,
         ca_file: Option<String>,
+        pin: Option<String>,
         output: Option<&'static str>,
         default: bool,
         token_file: Option<String>,
@@ -578,6 +649,7 @@ pub(crate) fn show(
         authority: p.authority,
         endpoint: &p.endpoint,
         ca_file: p.ca_file.as_ref().map(|c| c.display().to_string()),
+        pin: p.pin.as_ref().map(console::pin_text),
         output: p.output.map(output_text),
         default,
         token_file: token_file.map(|t| t.display().to_string()),
@@ -594,6 +666,7 @@ pub(crate) fn show(
             ["AUTHORITY", v.authority.as_str()],
             ["ENDPOINT", v.endpoint],
             ["CA-FILE", v.ca_file.as_deref().unwrap_or("-")],
+            ["PIN", v.pin.as_deref().unwrap_or("-")],
             ["OUTPUT", v.output.unwrap_or("-")],
             ["DEFAULT", if v.default { "yes" } else { "no" }],
             ["TOKEN-FILE", v.token_file.as_deref().unwrap_or("-")],
@@ -611,6 +684,7 @@ pub(crate) fn run(
 ) -> u8 {
     let text = match inv {
         Invocation::Remote(r) => return remote::run_with(r, owned, out, err),
+        Invocation::Console(c) => return console::run(c, owned, out, err),
         Invocation::List { config, output } => list(config, *output),
         Invocation::Show {
             name,

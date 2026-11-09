@@ -1441,6 +1441,40 @@ details.con_delegation_updated.to_revision=2
 details.con_delegation_updated.approval_groups=0107
 details.con_delegation_updated.effective_groups=01
 
+== kind-kms-downgrade-rejected
+hex: 08011210a02f000000000000000000000000002f1881801022060a020801100528c49a89cd818081f118320208013a250a230a106e6400000000000000000000
+hex: 00000001120f6b6d732d666561736962696c697479421322110a0f6b6d732d666561736962696c6974794a040a02080150015a1812160a1449445f50524f4649
+hex: 4c455f444f574e4752414445980103aa01020a00
+kind=kms.downgrade.rejected
+reencode=identical
+schema_version=1
+event_id=a02f000000000000000000000000002f
+kind_code=262145
+stream={}
+stream.scope={}
+stream.scope.kind=1
+stream.stream_kind=5
+occurred_unix_ns=1793000000123456836
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=kms-feasibility
+actor={}
+actor.system={}
+actor.system.service=kms-feasibility
+target={}
+target.scope={}
+target.scope.kind=1
+action=1
+outcome={}
+outcome.denied={}
+outcome.denied.reason=ID_PROFILE_DOWNGRADE
+claim_class=3
+mode={}
+mode.production={}
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

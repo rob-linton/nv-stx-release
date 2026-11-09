@@ -515,8 +515,15 @@ fn bootstrap_registry(values: &BTreeMap<KeyPath, ConfigValue>) -> Registry {
                     format!("{t}.{key}")
                 };
                 if path == "schema"
-                    || ["topology", "management", "resources", "development", "time"]
-                        .contains(&path.as_str())
+                    || [
+                        "topology",
+                        "management",
+                        "resources",
+                        "development",
+                        "time",
+                        "providers",
+                    ]
+                    .contains(&path.as_str())
                 {
                     return None; // the format tag and table names are not keys
                 }

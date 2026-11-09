@@ -22,7 +22,9 @@
 //!
 //! Audit (WP-D0-11): a login and a logout write J1 `mgt.session.created`/`revoked` before the answer
 //! ([`super::session_audit`]); a refused login (`AUZ_LOGIN_FAILED`, the throttle's `AUZ_RATE_LIMITED`) is folded per
-//! source and written after the answer ([`ClaimHost::login_refused`]).
+//! source and written after the answer ([`ClaimHost::login_refused`]). A verified session asking for the development
+//! enable or disable (routes of `agent.admin.local` only) gets the concealed 404 after its `dev.mode.refused` record,
+//! actor the principal (WP-D1-04 task 6); an unauthenticated one gets the 401 and no record.
 //!
 //! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; the
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
@@ -474,6 +476,12 @@ async fn route<S: AsyncRead + Unpin>(
         .target
         .split_once('?')
         .map_or(rq.target.as_str(), |(p, _)| p);
+    // WP-D1-04 task 6: the development enable and disable are agent.admin.local's only; asked for here by a verified
+    // session they get the same concealed not_found, after their dev.mode.refused record (actor the principal)
+    if let Some(action) = development_action(&rq.method, path) {
+        refuse_development(host, &session, action).await;
+        return concealed();
+    }
     let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
@@ -491,6 +499,8 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.openapi.get" => openapi(),
         // EX-D0-11: node inventory, for node.admin only
         "system.footprint.get" => footprint(&session, host).await,
+        // S5c: the node's configuration state (SEAM-17 §3.22), for node.admin only
+        "system.config.get" => system_config(&session, host).await,
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -511,6 +521,8 @@ async fn route<S: AsyncRead + Unpin>(
         }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
+        // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
+        "search.query" => super::search::search(&rq.body, &session, host).await,
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),
@@ -523,11 +535,55 @@ async fn route<S: AsyncRead + Unpin>(
     }
 }
 
+/// The SEAM-17 audit_code of `method path` when it is a development route of `agent.admin.local` (5 enable, 6 disable).
+fn development_action(method: &str, path: &str) -> Option<u32> {
+    use super::admin::{DISABLE_PATH, ENABLE_PATH};
+    use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE};
+    match (method, path) {
+        ("POST", ENABLE_PATH) => Some(ACTION_ENABLE),
+        ("POST", DISABLE_PATH) => Some(ACTION_DISABLE),
+        _ => None,
+    }
+}
+
+/// Writes the `dev.mode.refused` record of `session` asking for development route `action` on this listener, before
+/// the answer. A host without the state machine has no mode to stamp and writes nothing (logged); a record that is
+/// not written is logged by [`crate::devmode::DevMode::refuse_session`]. Neither changes the answer.
+async fn refuse_development(host: &Arc<ClaimHost>, session: &VerifiedSession, action: u32) {
+    let Some(dev) = host.devmode.clone() else {
+        tracing::warn!(
+            f.action = action,
+            "agent.mgmt: a development route was refused without a development state machine; no record"
+        );
+        return;
+    };
+    let (principal, sid) = (
+        *session.principal_id.as_bytes(),
+        *session.session_id.as_bytes(),
+    );
+    let _ = tokio::task::spawn_blocking(move || dev.refuse_session(principal, sid, action)).await;
+}
+
 /// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every
 /// role-owned feature is `feature_not_installed`; without a packages store the routes that need it
-/// (`discovery::row_dependency`) make their features `dependency_unavailable`.
+/// (`discovery::row_dependency`) make their features `dependency_unavailable`. A hosted CP-023 installs
+/// `product_admin`, and while the supervisor has no session up the role is also unavailable, so its features are
+/// `provider_unavailable` rather than not installed (SEAM-17 §3.8; the state the services list reports).
 pub(crate) fn host_facts(host: &ClaimHost) -> discovery::HostFacts {
+    use super::providers::ProviderState;
     let mut facts = discovery::HostFacts::default();
+    let role = discovery::ProviderRole::ProductAdmin;
+    match host.provider.get() {
+        ProviderState::NotInstalled => {}
+        ProviderState::Running => {
+            facts.installed_roles.insert(role);
+        }
+        // SEAM-17 INV-MGT-06: a hosted provider that is down is reported unavailable, never as absent or served
+        ProviderState::Unavailable => {
+            facts.installed_roles.insert(role);
+            facts.unavailable_roles.insert(role);
+        }
+    }
     if host.packages.is_none() {
         facts
             .unavailable_dependencies
@@ -640,12 +696,30 @@ fn node_roles(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) ->
     }
 }
 
-/// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed.
+/// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed, and
+/// the CP-023 provider process in the state its supervisor reports (S1.18 slice 1).
 fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
     match own_node_admin(params, v, host) {
-        Ok(own) => json_200(&node::NodeServices::empty_host(own)),
+        Ok(own) => json_200(&node::NodeServices {
+            node_id: own,
+            services: host_services(host),
+        }),
         Err(a) => a,
     }
+}
+
+/// The one services list `/services` and the health components derive from: the empty host's, with the CP-023
+/// entry's state taken from the supervisor (`not_installed` when node.toml hosts nothing).
+fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
+    let mut services = node::empty_host_services();
+    let state = host.provider.get().as_str();
+    for s in services
+        .iter_mut()
+        .filter(|s| s.service == node::CP023_PROVIDER_SERVICE)
+    {
+        state.clone_into(&mut s.state);
+    }
+    services
 }
 
 /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`, view v1): the preset
@@ -932,9 +1006,11 @@ fn system_health(host: &ClaimHost) -> Answer {
     let Ok(as_of) = host.wall(host.now_ms()) else {
         return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
     };
-    json_200(&discovery::SystemHealth::empty_host(
+    json_200(&discovery::SystemHealth::of(
         host.node.to_text(),
         as_of,
+        &host_services(host),
+        &node::empty_host_roles(),
     ))
 }
 
@@ -1135,16 +1211,70 @@ async fn footprint(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
     }
-    let Some(f) = host.footprint.as_ref() else {
-        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
-    };
-    match f.report_json().await {
+    match footprint_body(host).await {
         Ok(body) => Answer::Json(200, body),
-        Err(e) => {
-            tracing::warn!(error = %e, "footprint report not served");
-            Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
-        }
+        Err(r) => Answer::Refused(r),
     }
+}
+
+/// The footprint report body: the one builder of `GET /v1/system/footprint` and of `footprint` in
+/// `GET /v1/system/config`, so the two never disagree. No footprint host, or a report that cannot be built, is
+/// dependency_unavailable, never an empty report (SEAM-17 INV-MGT-34, INV-MGT-44).
+async fn footprint_body(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
+    let Some(f) = host.footprint.as_ref() else {
+        return Err(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    f.report_json().await.map_err(|e| {
+        tracing::warn!(error = %e, "footprint report not served");
+        Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)
+    })
+}
+
+/// `GET /v1/system/config` (S5c, view v1; SEAM-17 §3.22): the node's configuration state for an unrestricted
+/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
+/// `NO_DESIRED_GENERATION` and `desired` is `null`; development is readiness's projection, the verification policy
+/// the package verifier's own admission mode, and the footprint the footprint route's body.
+async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    use nv_stx_mgmt_api::config::{
+        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
+    };
+    use nv_stx_package::verify::AdmissionMode;
+    // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let body = match footprint_body(host).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    let Ok(footprint) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+    else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
+    // the decision staging verifies under (PackageHost::admission_mode); without a package store, the same function
+    // over the agent's development-mode state machine
+    let mode = host.packages.as_ref().map_or_else(
+        || package::admission_mode(host.devmode.as_deref()),
+        |p| p.admission_mode(),
+    );
+    let verification_policy = match mode {
+        AdmissionMode::Production => VerificationPolicyView::ProductionSigned {},
+        AdmissionMode::Development { epoch } => {
+            VerificationPolicyView::DevelopmentUnsignedAllowed {
+                development_epoch: EpochText::new(epoch),
+            }
+        }
+    };
+    json_200(&NodeConfigView {
+        node_id: host.node.to_text(),
+        authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
+        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
+        generation: NO_DESIRED_GENERATION,
+        desired: NoDesiredDocument::NONE,
+        development: development_summary(host),
+        verification_policy,
+        footprint,
+    })
 }
 
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session.

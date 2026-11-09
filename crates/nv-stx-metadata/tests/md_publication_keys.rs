@@ -24,8 +24,8 @@ use nv_stx_metadata::authority::{
     FAMILY_PROCESSING_STATE, PublicationKeys, PublicationTarget, STRIPE_SCOPE_BUCKET,
     STRIPE_SCOPE_NAMESPACE, STRIPES, publication_keys, stripe_from_digest, stripe_hash_input,
 };
-use nv_stx_metadata::families::validate_key;
-use nv_stx_metadata::key::{DomainClass, read_header};
+use nv_stx_metadata::families::{Domain, lookup, validate_key};
+use nv_stx_metadata::key::{DomainClass, FAMILY_OBJECT_GROUP, read_header};
 use std::path::PathBuf;
 
 fn sha256(b: &[u8]) -> [u8; 32] {
@@ -165,8 +165,21 @@ fn publication_keys_validate_and_decode() {
         assert_eq!(h.domain, DomainClass::Namespace, "{name}");
         assert_eq!(h.tenant, Some(TENANT), "{name}");
         assert_eq!(h.namespace, Some(NS_A), "{name}");
-        assert_eq!(h.family, fam, "{name}");
-        assert_eq!(f.name, registry_name, "{name}");
+        // D37 K1: the version, order and release row are in the object's group 0xE7, under their logical family
+        let grouped = matches!(name, "version" | "order" | "release_row");
+        let stored = if grouped { FAMILY_OBJECT_GROUP } else { fam };
+        assert_eq!((h.family, h.record_family), (stored, fam), "{name}");
+        let logical = lookup(Domain::Namespace, h.record_family).unwrap();
+        assert_eq!(logical.name, registry_name, "{name}");
+        assert_eq!(
+            f.name,
+            if grouped {
+                "ObjectGroup"
+            } else {
+                registry_name
+            },
+            "{name}"
+        );
     }
 
     let (_, mut r) = read_header(&k.policy_stripe_ns).unwrap();
@@ -186,24 +199,28 @@ fn publication_keys_validate_and_decode() {
     assert_eq!(r.esc().unwrap(), KEY);
     r.finish().unwrap();
 
+    // D37 K1: G = header ‖ 0xE7 ‖ bucket_id ‖ esc(key) ‖ logical family, then the family's own tail
     let (_, mut r) = read_header(&k.version).unwrap();
     assert_eq!(r.id().unwrap(), BUCKET);
     assert_eq!(r.esc().unwrap(), KEY);
+    assert_eq!(r.byte().unwrap(), FAMILY_OBJECT_VERSION);
     assert_eq!(r.id().unwrap(), GENERATION);
     r.finish().unwrap();
 
     let (_, mut r) = read_header(&k.order).unwrap();
     assert_eq!(r.id().unwrap(), BUCKET);
     assert_eq!(r.esc().unwrap(), KEY);
+    assert_eq!(r.byte().unwrap(), FAMILY_OBJECT_VERSION_ORDER);
     assert_eq!(r.inv_u64().unwrap(), 7);
     r.finish().unwrap();
 
-    // The version release row: all-zero binding and binding_gen 0 (§3.4.4 `0x81`).
+    // The version release row: all-zero binding and binding_gen 0 (§3.4.4 `0x81`), then the generation.
     let (_, mut r) = read_header(&k.release_row).unwrap();
-    assert_eq!(r.id_or_zero().unwrap(), None);
-    assert_eq!(r.u64().unwrap(), 0);
     assert_eq!(r.id().unwrap(), BUCKET);
     assert_eq!(r.esc().unwrap(), KEY);
+    assert_eq!(r.byte().unwrap(), FAMILY_PROCESSING_STATE);
+    assert_eq!(r.id_or_zero().unwrap(), None);
+    assert_eq!(r.u64().unwrap(), 0);
     assert_eq!(r.id().unwrap(), GENERATION);
     r.finish().unwrap();
 }

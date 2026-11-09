@@ -303,6 +303,13 @@ pub(crate) enum StagedRefusal {
 /// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
 /// ceilings, the capability registry and SEAM-16 §3.30's sandbox maxima, standing in for SEAM-21's resource ceilings.
 /// Built once; a registry that cannot load is logged once and gives `None`, which step 8 refuses (fail closed).
+/// The package verifier's admission mode for a development-mode state machine (SEAM-19 INV-DEP-14): the persisted
+/// node mode decides, never a request; `Development { epoch }` only in `Development`, and without a state machine
+/// `Production`. [`PackageHost::admission_mode`] and `GET /v1/system/config` both read it from here.
+pub(crate) fn admission_mode(devmode: Option<&crate::devmode::DevMode>) -> AdmissionMode {
+    devmode.map_or(AdmissionMode::Production, |d| d.state().admission())
+}
+
 fn interim_node_ceilings() -> Option<&'static Ceilings> {
     static CEILINGS: OnceLock<Option<Ceilings>> = OnceLock::new();
     CEILINGS
@@ -837,6 +844,12 @@ impl PackageHost {
     pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
         self.devmode = devmode;
         self
+    }
+
+    /// The admission mode this store verifies uploads under: the one source of staging's `VerificationPolicy.mode`
+    /// and of `verification_policy` in `GET /v1/system/config` (S5c-R3), so the two cannot disagree.
+    pub(crate) fn admission_mode(&self) -> AdmissionMode {
+        admission_mode(self.devmode.as_deref())
     }
 
     /// The installed core's built-in trust anchors (WP-D0-02 task 4; SEAM-19 §3.15), used only while no operator
@@ -1664,6 +1677,31 @@ impl PackageHost {
         }
     }
 
+    /// Forgets the settled sessions a restart would not restore: failed, aborted and expired ones, and verified ones
+    /// past their expiry. Their idempotency keys and upload directories go with them, as `DELETE` does; a staged tree
+    /// stays, and nothing is journalled, because the start-up fold drops them already. Open, completing and live
+    /// verified sessions are never touched.
+    fn forget_settled(&self, inner: &mut Inner) {
+        let now = self.now_ms();
+        let gone: Vec<String> = inner
+            .sessions
+            .iter()
+            .filter(|(_, u)| match u.state {
+                UploadState::Failed | UploadState::Aborted | UploadState::Expired => true,
+                UploadState::Verified => now >= u.expires_ms,
+                UploadState::Open | UploadState::Completing => false,
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            if let Some(u) = inner.sessions.remove(&id) {
+                inner.keys.remove(&u.key);
+            }
+            let _ = fs::remove_dir_all(self.dir_of(&id));
+            tracing::info!(f.upload_id = %id, "settled package upload forgotten at the session bound");
+        }
+    }
+
     fn view(&self, id: &str, u: &Upload) -> Option<UploadSession> {
         // ruling R2: a verified session of a development-verified artifact outside its epoch is shown failed with
         // DEP_DEV_ONLY_ARTIFACT (derived at every read, never journalled)
@@ -1777,16 +1815,25 @@ impl PackageHost {
                 None => refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REUSED)),
             };
         }
+        // at the session bound, first forget what a restart would forget, so settled sessions give their slots back
+        if inner.sessions.len() >= MAX_SESSIONS {
+            self.forget_settled(&mut inner);
+        }
         let reserved: u64 = inner
             .sessions
             .values()
             .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
             .map(|u| u.reservation.total_size)
             .sum();
+        // `after_change`, not `no`: the refusal clears after a change. The byte sum frees when an open session
+        // completes, aborts or expires. The session count frees when a session settles and is forgotten (above), and a
+        // live verified one frees at its expiry or DELETE. So the answer is ERR_RESERVE_EXHAUSTED. A reservation
+        // larger than the whole budget (above) can never fit and stays ERR_LIMIT_EXCEEDED (SEAM-17 owner ruling,
+        // nv-stx3, 8 Nov 2026)
         if inner.sessions.len() >= MAX_SESSIONS
             || reserved.saturating_add(r.total_size) > self.staging_budget.get()
         {
-            return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
+            return refuse(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
         }
         // a new session needs JOURNAL_FLOOR left in the journal's state share, so uploads never crowd out the node's
         // other writes; a journal that cannot report its share refuses too
@@ -2277,10 +2324,7 @@ impl PackageHost {
         let mut sink = DirSink::new(tmp.clone(), self.staging_budget.get(), STAGING_FREE_FLOOR);
         // SEAM-19 INV-DEP-14: the mode comes only from the persisted node mode (Development { epoch } only in
         // Development), never from the request; journal_verified re-checks the epoch before the outcome is durable
-        let mode = self
-            .devmode
-            .as_ref()
-            .map_or(AdmissionMode::Production, |d| d.state().admission());
+        let mode = self.admission_mode();
         let policy = VerificationPolicy {
             mode,
             trust: trust.as_ref(),

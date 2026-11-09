@@ -2132,11 +2132,11 @@ fn an_upload_over_a_lowered_staging_budget_is_refused() {
     let (s, b) = reserve(&h, &admin, "ik_at_0123456789abcd", &at);
     assert_eq!(s, 201, "{b}");
     assert_eq!(upload_dirs(&d.0).len(), 1);
-    // DENY: the open sessions' reserved bytes together stay within the same budget
+    // DENY: the open sessions' reserved bytes together stay within the same budget (transient: the room is held now)
     let frames = frame_count(&h);
     let more = reservation("core", "0.3.1", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_more_0123456789ab", &more);
-    assert_eq!(detail(&b), "ERR_LIMIT_EXCEEDED", "{s} {b}");
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
     assert_eq!(frame_count(&h), frames);
     assert_eq!(upload_dirs(&d.0).len(), 1);
 
@@ -2178,8 +2178,8 @@ fn a_signed_artifact_stages_under_a_lowered_staging_budget() {
 
 /// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
 /// bring the reserved bytes EXACTLY to the budget and both are created (201). DENY: a third create of one byte would
-/// take the sum past the budget and is refused `ERR_LIMIT_EXCEEDED` (400, the aggregate bound's status), journalling
-/// and creating nothing.
+/// take the sum past the budget and is refused with the transient `ERR_RESERVE_EXHAUSTED`, journalling and creating
+/// nothing.
 #[test]
 fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let d = tmp("budget-sum");
@@ -2194,16 +2194,98 @@ fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let (s, b) = reserve(&h, &admin, "ik_sum_b_0123456789a", &second);
     assert_eq!(s, 201, "the sum may reach the budget exactly: {b}");
     assert_eq!(upload_dirs(&d.0).len(), 2);
-    // DENY: one byte more over the full sum. The aggregate bound answers the registry status of ERR_LIMIT_EXCEEDED
-    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets. SEAM-17 owner ruling (nv-stx3,
-    // 8 Nov 2026): the sum refusal renders ERR_LIMIT_EXCEEDED at its registry status, 400; the single-reservation
-    // refusal stays 413
+    // DENY: one byte more over the full sum. The open sessions hold the room now, so the aggregate bound is the
+    // transient (`after_change`) ERR_RESERVE_EXHAUSTED at its registry status, never the permanent ERR_LIMIT_EXCEEDED
+    // a single over-budget reservation gets (413). SEAM-17 owner ruling (nv-stx3, 8 Nov 2026, revising the same day's
+    // 400 ERR_LIMIT_EXCEEDED): the E2 executor waits and retries on it instead of failing the device
     let frames = frame_count(&h);
     let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
-    assert_eq!((s, detail(&b)), (400, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert!(!(200..300).contains(&s) && s != 413, "{s} {b}");
     assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
     assert_eq!(upload_dirs(&d.0).len(), 2);
+}
+
+/// #1405 review MED-1 (XO): settled sessions give their `MAX_SESSIONS` slots back. ALLOW: with the bound filled by
+/// settled (failed) sessions and open ones, a new create succeeds, and only the settled sessions are forgotten. DENY:
+/// with the bound filled by open sessions only, a create is the transient ERR_RESERVE_EXHAUSTED and every open
+/// session stays.
+#[test]
+fn settled_sessions_give_their_slots_back_at_the_session_bound() {
+    let d = tmp("settled-slots");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    // two settled sessions: a verification that fails (no release envelope, step 10)
+    let unsigned = fixture("unsigned-production.nvx");
+    let mut failed = Vec::new();
+    for i in 0..2 {
+        let v = upload(
+            &h,
+            &admin,
+            &format!("ik_fail_{i:02}_0123456789"),
+            &reservation("core", &format!("0.4.{i}"), SIGNED_DIGEST, unsigned.len()),
+            &unsigned,
+        );
+        assert_eq!(v["state"], "failed", "{v}");
+        failed.push(v["upload_id"].as_str().unwrap().to_owned());
+    }
+    // fill the rest of the bound with open sessions
+    let mut open = Vec::new();
+    for i in 0..(super::MAX_SESSIONS - 2) {
+        let (s, b) = reserve(
+            &h,
+            &admin,
+            &format!("ik_open_{i:02}_0123456789"),
+            &reservation("core", &format!("0.5.{i}"), SIGNED_DIGEST, 16),
+        );
+        assert_eq!(s, 201, "{b}");
+        open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    }
+    // ALLOW: the bound is full, but two of its sessions are settled: the create succeeds
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_after_settled_0123",
+        &reservation("core", "0.6.0", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "a settled session's slot comes back: {b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    for id in &failed {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            404,
+            "the settled session {id} is forgotten"
+        );
+    }
+    for id in &open {
+        assert_eq!(get(&h, &admin, id).0, 200, "the open session {id} stays");
+    }
+    // DENY: now 31 open sessions and one free slot; fill it, then the bound holds only open sessions
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_last_slot_01234567",
+        &reservation("core", "0.6.1", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "{b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    let frames = frame_count(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_over_open_01234567",
+        &reservation("core", "0.6.2", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    for id in &open {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            200,
+            "an open session is never forgotten: {id}"
+        );
+    }
 }
 
 /// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value

@@ -22,6 +22,14 @@ nv-stx-billing = { workspace = true }
 num-bigint = { workspace = true }
 # SEAM-02 IDs of the billing model (BillingAccountId, RatePlanVersionId, ...); parsed, never minted (no mint feature)
 nv-stx-types = { workspace = true }
+# S1.18 slice 1: the accept loop logs refused and ended nvpv/1 sessions (SEAM-18 owns the fields; CLAUDE.md: log with
+# tracing::). Already in this crate's graph through nv-stx-runtime; no crate or feature enters the lock file
+tracing = { workspace = true }
+
+[dev-dependencies]
+# tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An
+# L2 crate already in this crate's normal graph through nv-stx-provider-sdk; no crate enters the lock file
+nv-stx-extension-api = { workspace = true }
 
 [lints]
 workspace = true

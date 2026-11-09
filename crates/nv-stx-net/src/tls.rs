@@ -119,6 +119,13 @@ pub static CONSOLE_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
 /// offering neither gets no certificate. A server that speaks only one of them may narrow `alpn_protocols`.
 pub const CONSOLE_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
+/// The `tls.service` key-exchange groups (§3.6 row): `X25519MLKEM768` then `X25519`, nothing else (both ends are
+/// nv-stx builds with the M0-pinned provider).
+pub static SERVICE_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+];
+
 /// Sessions the `tls.console` server keeps for resumption: an in-memory cache of this configuration only, so a ticket
 /// never outlives the process or resumes under another configuration (§3.6 row: resumption allowed).
 pub const CONSOLE_SESSION_CACHE: usize = 256;
@@ -323,6 +330,55 @@ pub fn console_server_config(
         )));
     }
     console_config(source, Some(clients))
+}
+
+/// The `tls.service` configuration of a node-identity service listener (SEAM-12 §3.6 `tls.service` row, SEAM-13
+/// `svc-mtls-v1`; first used by `verifier.api` 0x0040): mutual TLS under `clients`, the caller's SEAM-13 verifier,
+/// which must make a client certificate mandatory.
+/// * TLS 1.3 only; groups [`SERVICE_KX_GROUPS`]; ALPN `alpn` (the listener's one protocol, for example `nvid/1`),
+///   required: a ClientHello offering none of it gets no certificate;
+/// * no early data (INV-NET-06);
+/// * no resumption: no tickets and no session cache (the row allows resumption for the same peer identity; this
+///   builder does not offer it yet, which is stricter, never weaker);
+/// * no key log.
+///
+/// [`server_config`] still answers [`TlsConfigError::PolicyNotImplemented`] for `tls.service`, because it has no
+/// client verifier to take.
+///
+/// # Errors
+/// [`TlsConfigError::IdentityMismatch`] for [`ServerIdentity::Endpoints`]; [`TlsConfigError::Tls`] for a verifier that
+/// does not require a client certificate, an empty `alpn` or a configuration rustls refuses.
+pub fn service_server_config(
+    identity: ServerIdentity,
+    clients: Arc<dyn ClientCertVerifier>,
+    alpn: &'static [&'static [u8]],
+) -> Result<ServerConfig, TlsConfigError> {
+    let ServerIdentity::Node(source) = identity else {
+        return Err(TlsConfigError::IdentityMismatch(TlsPolicyId::Service));
+    };
+    // tls.service is mutual TLS (SEAM-12 §3.6): a verifier that lets a peer in without a certificate is refused.
+    if !clients.client_auth_mandatory() {
+        return Err(TlsConfigError::Tls(rustls::Error::General(
+            "tls.service requires a client certificate".into(),
+        )));
+    }
+    if alpn.is_empty() {
+        return Err(TlsConfigError::Tls(rustls::Error::General(
+            "tls.service needs the listener's ALPN".into(),
+        )));
+    }
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider(SERVICE_KX_GROUPS)))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsConfigError::Tls)?
+        .with_client_cert_verifier(clients)
+        .with_cert_resolver(Arc::new(NodeIdentity { source, alpn }));
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    // SEAM-12 INV-NET-06: 0-RTT is refused on every listener.
+    cfg.max_early_data_size = 0;
+    cfg.send_tls13_tickets = 0;
+    cfg.session_storage = Arc::new(NoServerSessionStorage {});
+    cfg.key_log = Arc::new(NoKeyLog);
+    Ok(cfg)
 }
 
 fn console_config(
@@ -660,5 +716,86 @@ mod tests {
         assert!(node_cert(&[b"h2"], &MGMT_ALPN, &One(None)).is_none());
         assert_eq!(TlsPolicyId::Mgmt.to_string(), "tls.mgmt");
         assert_eq!(TlsPolicyId::S3.to_string(), "tls.s3");
+    }
+
+    /// A client verifier stub: refuses every certificate; `mandatory` is its `client_auth_mandatory`.
+    #[derive(Debug)]
+    struct StubClients {
+        mandatory: bool,
+    }
+    impl ClientCertVerifier for StubClients {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+        fn client_auth_mandatory(&self) -> bool {
+            self.mandatory
+        }
+        fn verify_client_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            Err(rustls::Error::General("stub".into()))
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("stub".into()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("stub".into()))
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        }
+    }
+
+    static NVID: [&[u8]; 1] = [b"nvid/1"];
+
+    /// The tls.service builder (SEAM-12 §3.6 row, first listener `verifier.api`): ALLOW a node identity with a
+    /// mandatory client verifier; DENY the endpoint shape, an optional client certificate and an empty ALPN.
+    #[test]
+    fn tls_service_config_matches_the_row_and_requires_a_client_certificate() {
+        let node = || ServerIdentity::Node(Arc::new(One(Some(ck()))));
+        let cfg = service_server_config(node(), Arc::new(StubClients { mandatory: true }), &NVID)
+            .unwrap();
+        assert_eq!(cfg.max_early_data_size, 0, "INV-NET-06");
+        assert_eq!(cfg.send_tls13_tickets, 0);
+        assert_eq!(cfg.alpn_protocols, [b"nvid/1".to_vec()]);
+        assert_eq!(
+            groups(&cfg),
+            [
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519
+            ]
+        );
+        assert!(matches!(
+            service_server_config(
+                ServerIdentity::Endpoints(Arc::new(Any)),
+                Arc::new(StubClients { mandatory: true }),
+                &NVID
+            ),
+            Err(TlsConfigError::IdentityMismatch(TlsPolicyId::Service))
+        ));
+        assert!(matches!(
+            service_server_config(node(), Arc::new(StubClients { mandatory: false }), &NVID),
+            Err(TlsConfigError::Tls(_))
+        ));
+        assert!(matches!(
+            service_server_config(node(), Arc::new(StubClients { mandatory: true }), &[]),
+            Err(TlsConfigError::Tls(_))
+        ));
+        // ALPN is required: no certificate for a ClientHello without nvid/1.
+        assert!(node_cert(&[b"h2"], &NVID, &One(Some(ck()))).is_none());
+        assert!(node_cert(&[b"nvid/1"], &NVID, &One(Some(ck()))).is_some());
     }
 }

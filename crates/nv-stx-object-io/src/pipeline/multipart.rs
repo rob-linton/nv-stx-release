@@ -70,9 +70,9 @@ use nv_stx_format::manifest::{
     decode_manifest_page, encode_manifest_page,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
-    MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey, ScopePurpose,
-    TxnOptions, Versioned,
+    BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MarkerPut, MetadataAuthority,
+    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
+    ScopePurpose, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::multipart::{
     MultipartPart, MultipartUpload, UploadState, is_part_number,
@@ -166,15 +166,21 @@ pub(crate) fn marker(
     key: &ObjectKey,
     generation: InternalGenerationId,
     commit_id: CommitId,
-) -> PublicationMarker {
-    PublicationMarker {
-        commit_id: commit_id.as_bytes().to_vec(),
-        outcome: MarkerOutcome::Committed as i32,
-        bucket_id: bucket.as_bytes().to_vec(),
-        key: key.as_bytes().to_vec(),
-        generation: generation.as_bytes().to_vec(),
-        expires_after_ns: 0,
-    }
+) -> MarkerPut {
+    // D37 K1: an object publication's marker is grouped under its object
+    MarkerPut::object_of(
+        bucket,
+        key.clone(),
+        commit_id,
+        PublicationMarker {
+            commit_id: Vec::new(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: Vec::new(),
+            key: Vec::new(),
+            generation: generation.as_bytes().to_vec(),
+            expires_after_ns: 0,
+        },
+    )
 }
 
 /// The request's bucket is the context's (concealed otherwise).
@@ -232,7 +238,7 @@ struct Site {
 async fn run<'m, Md, A>(
     md: &'m Md,
     ctx: &RequestContext,
-    marker: &PublicationMarker,
+    marker: &MarkerPut,
     commit_id: CommitId,
     site: Site,
     mut attempt: A,
@@ -472,6 +478,7 @@ pub async fn commit_part<Md: MetadataAuthority>(
         root: _,
         page,
         directory,
+        owners,
     } = staged_manifest(staged)?;
     let upload_key = MultipartUploadKey {
         bucket,
@@ -482,7 +489,10 @@ pub async fn commit_part<Md: MetadataAuthority>(
         upload: req.upload_id,
         part: req.part_number,
     };
+    // D37 K2: a part's pages and directory entries sit in the upload's object group, where Complete publishes it
     let page_key = ManifestPageKey {
+        bucket,
+        key: staged.put.key.clone(),
         manifest: staged.manifest_id,
         page: 0,
     };
@@ -564,6 +574,10 @@ pub async fn commit_part<Md: MetadataAuthority>(
         // the staged manifest: fresh IDs, so every row is expected absent
         txn.put_if_revision(&page_key, &page, None)?;
         for (k, v) in &directory {
+            txn.put_if_revision(k, v, None)?;
+        }
+        // D37 K2: each entry's RecordOwner intent commits with it, expected absent
+        for (k, v) in &owners {
             txn.put_if_revision(k, v, None)?;
         }
         part_generation = generation;
@@ -879,7 +893,12 @@ async fn assemble<T: GuardedTxn>(
         let manifest =
             ManifestId::from_bytes(id).map_err(|_| integrity(ctx, "staged_manifest_id"))?;
         ids.push(id);
-        page_keys.push(ManifestPageKey { manifest, page: 0 });
+        page_keys.push(ManifestPageKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            manifest,
+            page: 0,
+        });
     }
     // one batched read of every part's page 0, not one round trip per part
     let pages = txn.get_many::<ManifestPageBody>(&page_keys, false).await?;
@@ -1050,6 +1069,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 root,
                 page,
                 directory: Vec::new(),
+                owners: Vec::new(),
             }),
             head_sequence(current.as_ref())?,
         )?;
@@ -1069,6 +1089,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         for (number, bytes) in children {
             let body = ManifestPageBody::new(bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
             let key = ManifestPageKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
                 manifest: req.manifest_id,
                 page: number,
             };

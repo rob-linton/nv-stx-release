@@ -357,6 +357,9 @@ struct MemStore {
     recs: Mutex<HashMap<[u8; 16], StoredRec>>,
     /// Every record ID `read_record` was asked for, in order.
     reads: Mutex<Vec<[u8; 16]>>,
+    /// The thread each read ran on, in the order of `reads` (a read that panicked first is not counted): a one-window
+    /// GET's read runs on the GET's own thread, any other on a read-path worker.
+    read_threads: Mutex<Vec<std::thread::ThreadId>>,
     /// Every payload byte copied out of the store, over all reads.
     copied: AtomicU64,
     /// A broken store: a range read's window moves by this many whole blocks, with that window's own correct table
@@ -386,6 +389,9 @@ fn owner_mismatch() -> PfError {
 impl MemStore {
     fn reads(&self) -> Vec<[u8; 16]> {
         self.reads.lock().unwrap().clone()
+    }
+    fn read_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.read_threads.lock().unwrap().clone()
     }
     fn flip(&self, record: &[u8; 16], at: usize) {
         self.recs.lock().unwrap().get_mut(record).unwrap().payload[at] ^= 0x01;
@@ -424,6 +430,10 @@ impl MemStore {
         }
         scope.ops.check(StoreOps::READ)?;
         self.reads.lock().unwrap().push(*req.record_id.as_bytes());
+        self.read_threads
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
         let recs = self.recs.lock().unwrap();
         let rec = recs
             .get(req.record_id.as_bytes())
@@ -656,6 +666,37 @@ struct Written {
     bucket: u8,
 }
 
+/// D37 K2: page `page` of `manifest` in the group of object `(bucket, key)`, where the GET reads a version's pages
+/// (and, for an assembly, its parts' pages: a part sits in its upload's object, the one Complete published).
+fn page_key(bucket: u8, key: &[u8], manifest: [u8; 16], page: u32) -> ManifestPageKey {
+    ManifestPageKey {
+        bucket: bucket_id(bucket),
+        key: ObjectKey::from_wire_bytes(key).unwrap(),
+        manifest: ManifestId::from_bytes(manifest).unwrap(),
+        page,
+    }
+}
+
+/// D37 K2: `record`'s directory entry in the group of object `(bucket, key)`, where the GET reads it.
+fn dir_key(bucket: u8, key: &[u8], record: [u8; 16]) -> RecordDirectoryKey {
+    RecordDirectoryKey {
+        bucket: bucket_id(bucket),
+        key: ObjectKey::from_wire_bytes(key).unwrap(),
+        record: RecordId::from_bytes(record).unwrap(),
+    }
+}
+
+impl Written {
+    /// [`dir_key`] of this version's object.
+    fn dir(&self, record: [u8; 16]) -> RecordDirectoryKey {
+        dir_key(self.bucket, &self.key, record)
+    }
+    /// [`page_key`] of this version's object.
+    fn page(&self, manifest: [u8; 16], page: u32) -> ManifestPageKey {
+        page_key(self.bucket, &self.key, manifest, page)
+    }
+}
+
 fn directory_entry(
     record: [u8; 16],
     bytes: &[u8],
@@ -814,7 +855,7 @@ fn release(w: &World, wr: &Written, code: ReleaseStateCode) {
 
 /// Publishes `bytes` at `(bucket, key)` under `ctx`'s namespace in records of `RECORD` bytes, as the current version.
 fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o: &Opts) -> Written {
-    let (manifest, page, records) = leaf_manifest(w, ctx, bytes, o);
+    let (manifest, page, records) = leaf_manifest(w, ctx, (bucket, key), bytes, o);
     let digest = o.digest.unwrap_or(Some(sha(bytes)));
     publish_root(
         w,
@@ -828,10 +869,12 @@ fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o:
 }
 
 /// Writes `bytes` as records of `o.record` bytes, their directory entries and one root leaf page of a fresh manifest
-/// (as a PUT's or one part's manifest is written); returns the manifest, its page bytes and its records.
+/// (as a PUT's or one part's manifest is written) in the group of object `obj` (D37 K2: a part's in its upload's
+/// object); returns the manifest, its page bytes and its records.
 fn leaf_manifest(
     w: &World,
     ctx: &RequestContext,
+    (bucket, key): (u8, &[u8]),
     bytes: &[u8],
     o: &Opts,
 ) -> ([u8; 16], Vec<u8>, Vec<[u8; 16]>) {
@@ -857,9 +900,7 @@ fn leaf_manifest(
         );
         w.meta.put(
             &scope,
-            &RecordDirectoryKey {
-                record: RecordId::from_bytes(record).unwrap(),
-            },
+            &dir_key(bucket, key, record),
             &directory_entry(record, chunk, n, o.compression),
         );
         leaves.push(LeafEntry {
@@ -893,10 +934,7 @@ fn leaf_manifest(
     .unwrap();
     w.meta.put(
         &scope,
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 0,
-        },
+        &page_key(bucket, key, manifest, 0),
         &ManifestPageBody::new(page.clone()).unwrap(),
     );
     (manifest, page, records)
@@ -975,7 +1013,7 @@ fn put_assembly(
     let mut manifests = Vec::new();
     let mut at = 0u64;
     for p in parts {
-        let (m, page, recs) = leaf_manifest(w, ctx, p, &o);
+        let (m, page, recs) = leaf_manifest(w, ctx, (BUCKET, key), p, &o);
         records.extend(recs);
         manifests.push(m);
         let end = at + p.len() as u64;
@@ -1008,10 +1046,7 @@ fn put_assembly(
     .unwrap();
     w.meta.put(
         &md_scope(ctx),
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 0,
-        },
+        &page_key(BUCKET, key, manifest, 0),
         &ManifestPageBody::new(page.clone()).unwrap(),
     );
     let wr = publish_root(
@@ -1044,7 +1079,7 @@ fn put_paged_assembly(
     let mut records = Vec::new();
     let mut at = 0u64;
     for p in parts {
-        let (m, page, recs) = leaf_manifest(w, ctx, p, &o);
+        let (m, page, recs) = leaf_manifest(w, ctx, (BUCKET, key), p, &o);
         records.extend(recs);
         let end = at + p.len() as u64;
         part_entries.push(PartEntry {
@@ -1066,10 +1101,7 @@ fn put_paged_assembly(
     for (number, bytes) in &built.pages {
         w.meta.put(
             &md_scope(ctx),
-            &ManifestPageKey {
-                manifest: ManifestId::from_bytes(manifest).unwrap(),
-                page: *number,
-            },
+            &page_key(BUCKET, key, manifest, *number),
             &ManifestPageBody::new(bytes.clone()).unwrap(),
         );
     }
@@ -1195,6 +1227,311 @@ async fn preserve_a_whole_object_reads_back_in_order_from_one_snapshot() {
         w.pool.stats().in_use,
         0,
         "every slot released after the consumer dropped it"
+    );
+}
+
+/// R-E read-into-slot (K2; SEAM-09 INV-TR-05, the :345 ownership handoff, XO ruling 8 Nov). PRESERVE: a whole-object
+/// GET bound to a slot pool submits a window only with a slot the lb granted, reads each record into exactly that slot,
+/// in window order, and each verified slot is handed off; with nothing granted it is starved, and the read path's own
+/// pool lends nothing. DENY: a GET that already submitted a window, or whose record does not fit one slot, is not bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_bound_get_reads_each_window_into_its_granted_slot() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 1);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let pool = |slot_bytes| {
+        HostPool::with_reuse(
+            PoolConfig {
+                slots: 2,
+                slot_bytes,
+                align: 64,
+            },
+            Reuse::SameNamespace,
+        )
+        .unwrap()
+    };
+    let slots = pool(SLOT);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(s.bind_slots(slots.clone()));
+    assert!(s.starved(), "nothing granted: nothing can be read");
+    s.grant_slot(1);
+    s.grant_slot(0);
+    assert!(!s.starved());
+    let (mut got, mut order) = (Vec::new(), Vec::new());
+    while let Some(item) = s.next().await {
+        let v = item.unwrap();
+        assert_eq!(v.buf().offset(), 0, "a whole-object window starts its slot");
+        got.extend_from_slice(v.view());
+        let i = v.hand_off();
+        order.push(i);
+        // the lb's regrant of the slot it has written to its client
+        s.grant_slot(i);
+    }
+    assert_eq!(got, bytes);
+    assert_eq!(
+        order,
+        vec![1, 0, 1],
+        "each window in the slot granted for it, in order"
+    );
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    assert_eq!(
+        w.pool.stats().in_use,
+        0,
+        "the read path's own pool lent nothing"
+    );
+    // DENY: bound only before the first window is submitted
+    let mut late = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(late.next().await.is_some());
+    assert!(!late.bind_slots(slots.clone()));
+    // DENY: a record larger than one slot keeps the read path's own leases
+    let mut big = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(!big.bind_slots(pool(4096)));
+    assert!(!big.starved());
+}
+
+// ---- a one-window GET reads in place (x86 64 KiB GET c1 attribution, 8 November 2026)
+
+/// An object with no recorded digest, so its whole GET takes the plain path (no digest thread).
+fn no_digest() -> Opts {
+    Opts {
+        digest: Some(None),
+        ..Opts::default()
+    }
+}
+
+/// PRESERVE: a one-window whole GET reads its record on the GET's own thread, not on a read-path worker, and
+/// returns the object with every slot released. DENY: a GET of three windows, and a one-window GET bound to the lb's
+/// slots (R-E slot mode, whose windows wait for the lb's grants), still read on the read path's workers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_one_window_get_reads_in_place_and_deny_the_others_leave_the_read_path() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let small = data(6_000, 7);
+    let long = data(25_000, 8);
+    put(&w, &ctx, BUCKET, b"small", &small, &no_digest());
+    put(&w, &ctx, BUCKET, b"long", &long, &no_digest());
+    let me = std::thread::current().id();
+    let mut s = open(&w, &ctx, &whole(b"small")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, small);
+    assert_eq!(d.chunks, 1);
+    assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+    assert_eq!(
+        w.store.read_threads(),
+        vec![me],
+        "the one record was read on the GET's own thread"
+    );
+    drop(s);
+    assert_eq!(w.pool.stats().in_use, 0, "the in-place lease was released");
+    // DENY: three windows stay on the read path
+    let mut s = open(&w, &ctx, &whole(b"long")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, long);
+    assert_eq!(d.chunks, 3);
+    let threads = w.store.read_threads();
+    assert_eq!(threads.len(), 4);
+    assert!(
+        threads[1..].iter().all(|t| *t != me),
+        "a GET of more than one window reads on the read path's workers: {threads:?}"
+    );
+    // DENY: slot mode keeps its one window on the read path, in the slot the lb granted
+    let slots = HostPool::with_reuse(
+        PoolConfig {
+            slots: 2,
+            slot_bytes: SLOT,
+            align: 64,
+        },
+        Reuse::SameNamespace,
+    )
+    .unwrap();
+    let mut s = open(&w, &ctx, &whole(b"small")).await.unwrap();
+    assert!(s.bind_slots(slots.clone()));
+    s.grant_slot(1);
+    let v = s.next().await.unwrap().unwrap();
+    assert_eq!(v.view(), &small[..]);
+    assert_eq!(v.hand_off(), 1, "read into the slot the lb granted");
+    assert!(s.next().await.is_none());
+    let threads = w.store.read_threads();
+    assert_eq!(threads.len(), 5);
+    assert_ne!(threads[4], me, "slot mode is never read in place");
+}
+
+/// PRESERVE (SEAM-18 §3.12.1; SEAM-18 owner's ruling, 8 November 2026): a one-window-only GET workload, read in
+/// place, is counted in the read path's own stage meters: read, verify, decode and emit each count one op per GET and
+/// the bytes served. Each stage's declared concurrency is its workers plus `max_streams`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_in_place_reads_are_counted_in_the_read_stage_meters() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let objects = [data(6_000, 13), data(9_000, 14), data(1_000, 15)];
+    for (i, o) in objects.iter().enumerate() {
+        put(
+            &w,
+            &ctx,
+            BUCKET,
+            format!("o{i}").as_bytes(),
+            o,
+            &no_digest(),
+        );
+    }
+    let m = w.engine.meters();
+    let before = [&m.read, &m.verify, &m.decode, &m.emit].map(|s| s.snapshot());
+    for (i, o) in objects.iter().enumerate() {
+        let mut s = open(&w, &ctx, &whole(format!("o{i}").as_bytes()))
+            .await
+            .unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        assert_eq!(&d.bytes, o);
+    }
+    let me = std::thread::current().id();
+    assert_eq!(
+        w.store.read_threads(),
+        vec![me; 3],
+        "all three read in place"
+    );
+    let served: u64 = objects.iter().map(|o| o.len() as u64).sum();
+    let after = [&m.read, &m.verify, &m.decode, &m.emit].map(|s| s.snapshot());
+    for (stage, (a, b)) in ["read", "verify", "decode", "emit"]
+        .iter()
+        .zip(after.iter().zip(before.iter()))
+    {
+        assert_eq!(a.ops - b.ops, 3, "{stage}: one op per GET");
+        assert_eq!(a.bytes - b.bytes, served, "{stage}: the bytes served");
+    }
+    assert!(
+        after[0].busy_ns > before[0].busy_ns,
+        "the read's busy time is counted"
+    );
+    // the world's read path: 2 read, 2 verify and 1 decode worker, one emitter, 4 streams
+    let cfg = ReadConfig {
+        read_workers: 2,
+        verify_workers: 2,
+        decode_workers: 1,
+        depth: 4,
+        max_streams: 4,
+        readahead: 2,
+        respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+    };
+    let declared: Vec<u32> = m
+        .sources(&cfg)
+        .iter()
+        .map(|s| s.concurrency.get())
+        .collect();
+    assert_eq!(declared, vec![2 + 4, 2 + 4, 1 + 4, 1 + 4]);
+}
+
+/// DENY (SEAM-05 INV-IO-28): a one-window GET read in place keeps its read stream, which pins the resolved generation,
+/// for as long as the session lives, also after its one record was handed out: with one stream on the read path, a
+/// second GET is refused `Backpressure` until then. PRESERVE: once the first session is dropped the next GET reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_get_read_in_place_holds_its_stream_until_the_session_ends() {
+    let w = world_with(8, 1);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(6_000, 9);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let mut a = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let first = a.next().await.unwrap().unwrap();
+    assert_eq!(first.view(), &bytes[..]);
+    assert!(a.next().await.is_none(), "one window, then the end");
+    assert_eq!(
+        w.store.read_threads(),
+        vec![std::thread::current().id()],
+        "read in place"
+    );
+    drop(first);
+    assert!(
+        matches!(
+            open(&w, &ctx, &whole(b"obj")).await,
+            Err(GetError::Backpressure)
+        ),
+        "the read stream is still held"
+    );
+    drop(a);
+    let mut b = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut b).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY (SEAM-05 INV-IO-12): a flipped byte in a one-window object read in place is refused with the record's
+/// integrity error, and no byte is released. PRESERVE: with the byte restored the same in-place read returns the
+/// object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_flipped_byte_read_in_place_releases_nothing() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(6_000, 10);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let me = std::thread::current().id();
+    w.store.flip(&wr.records[0], 100);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(integrity(&d.failure), Some(Integrity::Record(_))),
+        "{:?}",
+        d.failure
+    );
+    assert!(
+        d.bytes.is_empty(),
+        "no byte of a record that failed its check"
+    );
+    assert_eq!(w.store.read_threads(), vec![me], "read in place");
+    drop(s);
+    assert_eq!(w.pool.stats().in_use, 0, "the refused lease was released");
+    w.store.flip(&wr.records[0], 100);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(w.store.read_threads(), vec![me, me]);
+}
+
+/// DENY (SEAM-01 §3.12 `Policy::Service`): a one-window GET whose in-place store read panics ends with
+/// `ERR_PANIC_CONTAINED` and no byte; the GET's own thread does not unwind. PRESERVE: the next GET on that thread reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_an_in_place_read_that_panics_ends_only_its_get() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let hit = data(6_000, 11);
+    let other = data(5_000, 12);
+    let wr = put(&w, &ctx, BUCKET, b"hit", &hit, &no_digest());
+    put(&w, &ctx, BUCKET, b"other", &other, &no_digest());
+    w.store.panic_on(&wr.records[0]);
+    let mut s = open(&w, &ctx, &whole(b"hit")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure.as_ref().map(GetError::cause),
+            Some(GetError::PanicContained)
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert!(d.bytes.is_empty());
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        err::ERR_PANIC_CONTAINED
+    );
+    drop(s);
+    assert_eq!(
+        w.pool.stats().in_use,
+        0,
+        "the unwound read's lease was released"
+    );
+    let mut s = open(&w, &ctx, &whole(b"other")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, other);
+    assert_eq!(
+        w.store.read_threads(),
+        vec![std::thread::current().id()],
+        "the second GET read in place on the same thread"
     );
 }
 
@@ -1830,9 +2167,7 @@ async fn deny_a_directory_crc_changed_under_the_get() {
     let ctx = context(NS_A, BUCKET);
     let bytes = data(25_000, 10);
     let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
-    let key = RecordDirectoryKey {
-        record: RecordId::from_bytes(wr.records[0]).unwrap(),
-    };
+    let key = wr.dir(wr.records[0]);
     let mut entry = directory_entry(wr.records[0], &bytes[..RECORD], NS_A, COMPRESSION_NONE);
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
@@ -1897,9 +2232,7 @@ async fn the_sealed_whole_read_is_one_pass_and_refuses_flips_and_a_swapped_crc()
         assert_eq!(s.emitted(), 0);
         w.store.flip(&wr.records[0], at);
     }
-    let key = RecordDirectoryKey {
-        record: RecordId::from_bytes(wr.records[0]).unwrap(),
-    };
+    let key = wr.dir(wr.records[0]);
     let mut entry = directory_entry(wr.records[0], &bytes[..RECORD], NS_A, COMPRESSION_NONE);
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
@@ -1999,12 +2332,8 @@ async fn deny_a_manifest_or_directory_the_version_does_not_name() {
             None,
         ),
     );
-    w.meta.remove::<RecordDirectoryEntry>(
-        &wr.scope,
-        &RecordDirectoryKey {
-            record: RecordId::from_bytes(wr.records[2]).unwrap(),
-        },
-    );
+    w.meta
+        .remove::<RecordDirectoryEntry>(&wr.scope, &wr.dir(wr.records[2]));
     let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
     assert!(
         matches!(e, GetError::Integrity(Integrity::DirectoryMissing)),
@@ -2012,11 +2341,7 @@ async fn deny_a_manifest_or_directory_the_version_does_not_name() {
     );
     w.meta.remove::<ManifestPageBody>(
         &wr.scope,
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(wr.root.manifest_id.clone().try_into().unwrap())
-                .unwrap(),
-            page: 0,
-        },
+        &wr.page(wr.root.manifest_id.clone().try_into().unwrap(), 0),
     );
     let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
     assert!(
@@ -2160,13 +2485,7 @@ async fn deny_a_record_longer_than_the_slot() {
     let mut entry = directory_entry(wr.records[0], &small, NS_A, COMPRESSION_NONE);
     entry.stored_length = 1_001;
     entry.logical_length = 1_001;
-    w.meta.put(
-        &wr.scope,
-        &RecordDirectoryKey {
-            record: RecordId::from_bytes(wr.records[0]).unwrap(),
-        },
-        &entry,
-    );
+    w.meta.put(&wr.scope, &wr.dir(wr.records[0]), &entry);
     let e = open(&w, &ctx, &whole(b"lies")).await.unwrap_err();
     assert!(
         matches!(e, GetError::Integrity(Integrity::DirectoryMismatch)),
@@ -2250,9 +2569,7 @@ async fn whole_records_longer_than_the_read_window_read_in_verified_pieces() {
         assert_eq!(d.bytes, bytes[..d.bytes.len()]);
         w.store.flip(&wr.records[0], at);
     }
-    let key = RecordDirectoryKey {
-        record: RecordId::from_bytes(wr.records[0]).unwrap(),
-    };
+    let key = wr.dir(wr.records[0]);
     let mut entry = directory_entry(wr.records[0], &bytes, NS_A, COMPRESSION_NONE);
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
@@ -3006,12 +3323,10 @@ async fn namespace_isolation_on_a_shared_read_path_and_pool() {
         root_digest: sha(&page).to_vec(),
         page_format_version: 1,
     };
+    // D37 K2: in the planted object's own group, where B's GET of it reads the page
     w.meta.put(
         &scope_b,
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 0,
-        },
+        &page_key(BUCKET, b"planted", manifest, 0),
         &ManifestPageBody::new(page).unwrap(),
     );
     let generation = InternalGenerationId::from_bytes(fresh()).unwrap();
@@ -3593,10 +3908,7 @@ async fn deny_a_part_manifest_page_the_assembly_does_not_name() {
     .unwrap();
     w.meta.put(
         &md_scope(&ctx),
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifests[1]).unwrap(),
-            page: 0,
-        },
+        &page_key(BUCKET, b"mpu", manifests[1], 0),
         &ManifestPageBody::new(forged).unwrap(),
     );
     for r in [None, range(12_000, 12_001)] {
@@ -3679,10 +3991,7 @@ async fn deny_a_child_page_its_parent_does_not_name() {
     let (_, manifest, pages) = put_paged_assembly(&w, &ctx, b"mpu600", &parts, 509);
     w.meta.put(
         &md_scope(&ctx),
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 2,
-        },
+        &page_key(BUCKET, b"mpu600", manifest, 2),
         &ManifestPageBody::new(pages[0].clone()).unwrap(),
     );
     for r in [None, range(55_000, 55_001), range(50_899, 50_901)] {

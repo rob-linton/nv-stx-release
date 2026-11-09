@@ -154,6 +154,31 @@ where
     }
 }
 
+impl<E, S, P, G, O, K, R, H> crate::broker::BrokerServe for MetaHost<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory + Send + Sync + 'static,
+    S: ServiceAssignments + Send + Sync + 'static,
+    P: PolicyStateStore + Send + Sync + 'static,
+    G: GuardStandIns + Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    K: Clock + Send + Sync + 'static,
+    R: TokenRootRing + Send + Sync + 'static,
+    H: HolderDirectory + Send + Sync + 'static,
+{
+    /// S4.2 c: one broker call on the process runtime from the connection's own thread (never a runtime worker),
+    /// bounded by [`crate::broker::CALL_BOUND`].
+    fn serve_broker(&self, role: nv_stx_types::topology::ServiceRole, body: &[u8]) -> Vec<u8> {
+        let bound = crate::broker::CALL_BOUND;
+        let served = self.rt.block_on(async {
+            tokio::time::timeout(bound, self.adapter.serve_broker(role, body)).await
+        });
+        served.unwrap_or_else(|_| {
+            tracing::warn!(bound_ms = ?bound.as_millis(), "broker call ran out of its bound");
+            crate::broker::deadline_refusal()
+        })
+    }
+}
+
 /// One META call's outcome as the session reports it: a bound that ran out is `ERR_DEADLINE_EXCEEDED`.
 fn served_outcome(
     served: Result<Result<Zeroizing<Vec<u8>>, ServeMetaError>, tokio::time::error::Elapsed>,
@@ -365,6 +390,22 @@ pub(crate) async fn build(
             )));
         }
     };
+    // D37 key layout K-1: never serve a store of another metadata layout (no converter, no legacy reader); an empty
+    // store records the served layout here (3 since D37 K2; a K1 store's 2 is refused)
+    match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.check_metadata_layout()).await {
+        Ok(Ok(g)) => tracing::info!(
+            ?g,
+            "storage: metadata layout {}",
+            nv_stx_metadata::records::deployment_gc::METADATA_LAYOUT_GROUPED
+        ),
+        Ok(Err(r)) => return Err(HostRefused::Internal(r.to_string())),
+        Err(_) => {
+            return Err(HostRefused::Internal(format!(
+                "metadata layout: no answer within {} s",
+                PD_CONNECT_TIMEOUT.as_secs()
+            )));
+        }
+    }
     // SEAM-03 INV-MD-21: this broker instance's MVCC lease (§3.14, WP-D3-02 task 3), registered before any transaction; every
     // transaction and snapshot of the authority runs inside it, and `exec::serve` renews it and runs the coordinator
     let gc_lease = BrokerLease::new(GcConfig::default())

@@ -32,20 +32,23 @@
 //! provider, not the wall extent), so a 138-window GET writes one `cp014.read` line, never 138. At most
 //! [`CHILD_OPS`] classes per Dispatch. The collector is per thread and open only while one Dispatch is served, on the
 //! thread serving it; outside a Dispatch a timer records nothing. No child carries a field the Dispatch line lacks
-//! beyond the class, the counts and the timing.
+//! beyond the class, the counts and the timing, except one: `ext.hook` (WP-D1-07 task 6, SEAM-18 §3.14), the PUT's
+//! `put.admit` answered by a provider, adds an `ext` object of [`HookSpan`]'s catalogue names, the package's release
+//! digest and the outcome's code name, never a value taken from the request. The zero-plugin host runs no hook and
+//! writes no `ext.hook` line.
 
 use std::cell::RefCell;
-use std::io::Write;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
-use nv_stx_telemetry::trace::TraceContext;
+use nv_stx_telemetry::sampling::Sampler;
+use nv_stx_telemetry::trace::{TraceContext, TraceFlags};
 use nv_stx_types::id::RequestId;
 
-use crate::pools::spool::{SpoolFile, spool_dir};
+use crate::pools::spool::{LineWriter, Lines, QUEUE_LINES, SpoolFile, spool_dir};
 
 /// The span file in the storage spool directory.
 pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
@@ -68,6 +71,25 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Principal(_)) => "principal",
         None => "unknown",
     }
+}
+
+/// Storage's sampler: it honours the root's decision in the envelope's trace flags and keeps its own failed Dispatches
+/// up to the per-second cap (SEAM-18 §3.14).
+static SAMPLER: Sampler = Sampler::new();
+
+/// Whole seconds since the first span decision (the caps' clock).
+fn now_s() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Whether the Dispatch on `env`, answered with `answer`, is recorded: the root sampled it or development forces it,
+/// or it failed and the second's error cap has room. A malformed trace counts as unsampled.
+pub(crate) fn keep(env: &proto::Envelope, answer: &proto::ResponseEnvelope) -> bool {
+    let flags =
+        TraceContext::decode(&env.trace).map_or_else(|_| TraceFlags::default(), |t| t.flags);
+    let failed = RpcStatus::from_wire(answer.status) != Some(RpcStatus::Ok);
+    SAMPLER.keep(flags, failed, now_s())
 }
 
 /// One span line (no newline) for the Dispatch on `env`, answered with `answer` after `duration_ns`.
@@ -127,7 +149,24 @@ pub(crate) struct Child {
     pub(crate) duration_ns: u64,
     pub(crate) calls: u32,
     pub(crate) failed: u32,
+    /// The `ext.hook` attributes (SEAM-18 §3.14), only on that class's line.
+    pub(crate) ext: Option<HookSpan>,
 }
+
+/// What an `ext.hook` line names besides its timing (WP-D1-07 task 6; SEAM-18 §3.14): the hook, the release digest of
+/// the package that answered it, the mode and the outcome (`continue`, or the registered code it refused with). Never
+/// the request's metadata, key or bucket (INV-TEL-09, INV-TEL-10). `binding_generation` is written `null`: the
+/// development gate is not a binding, and no binding can exist yet (INV-EXT-79).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HookSpan {
+    pub(crate) hook: &'static str,
+    pub(crate) package: [u8; 32],
+    pub(crate) mode: &'static str,
+    pub(crate) outcome: &'static str,
+}
+
+/// The class of a hook call's line.
+pub(crate) const EXT_HOOK: &str = "ext.hook";
 
 thread_local! {
     /// The open Dispatch's provider calls on this thread; `None` outside a Dispatch.
@@ -177,6 +216,15 @@ impl Timer {
         c.add(self, ok);
         merge(c);
     }
+
+    /// Records one hook call as the Dispatch's `ext.hook` line; a refusal counts as `failed` (the gate did not let the
+    /// request through), with the cause in the outcome.
+    pub(crate) fn end_hook(self, hook: HookSpan) {
+        let mut c = Child::new(EXT_HOOK);
+        c.add(self, hook.outcome == "continue");
+        c.ext = Some(hook);
+        merge(c);
+    }
 }
 
 impl Child {
@@ -189,6 +237,7 @@ impl Child {
             duration_ns: 0,
             calls: 0,
             failed: 0,
+            ext: None,
         }
     }
 
@@ -234,10 +283,21 @@ pub(crate) fn span_id() -> Option<[u8; 8]> {
 /// One child line (no newline): the provider class `c` of the Dispatch on `env` whose span is `parent`.
 pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> String {
     let (request, trace, _) = ids(env);
+    // every ext value is a catalogue name, a registered code name or hex, so none needs JSON escaping
+    let ext = c.ext.map_or(String::new(), |h| {
+        format!(
+            ",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\"binding_generation\":null,\"mode\":\"{}\",\
+             \"outcome\":\"{}\"}}",
+            h.hook,
+            hex(&h.package),
+            h.mode,
+            h.outcome
+        )
+    });
     format!(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"request_id\":\"{request}\",\"trace_id\":\"{trace}\",\
          \"parent_span_id\":\"{}\",\"op\":\"{}\",\"start_unix_ns\":{},\"duration_ns\":{},\"calls\":{},\
-         \"failed\":{},\"status\":\"{}\"}}",
+         \"failed\":{},\"status\":\"{}\"{ext}}}",
         hex(&parent),
         c.op,
         c.start_unix_ns,
@@ -245,6 +305,34 @@ pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> S
         c.calls,
         c.failed,
         if c.failed == 0 { "OK" } else { "FAILED" }
+    )
+}
+
+/// One `ext.hook` root line (no newline) for a hook call made off any Dispatch (WP-D1-07 task 6, slice 2; SEAM-18
+/// §3.14): an `object.committed` delivery runs on the feed's own thread after its PUT was answered, so there is no
+/// request, trace or parent span to name. It carries its own random `span_id` and the dispatch's `correlation`, the
+/// publication's `CommitId` in hex (SEAM-20 `ReconcileRef::Operation`), never a key, bucket or metadata value.
+pub(crate) fn hook_line(
+    span_id: [u8; 8],
+    correlation: u128,
+    start_unix_ns: u64,
+    duration_ns: u64,
+    ok: bool,
+    h: &HookSpan,
+) -> String {
+    // every value is a catalogue name, a registered code name, a number or hex, so none needs JSON escaping
+    format!(
+        "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_HOOK}\",\
+         \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\",\
+         \"correlation\":\"{correlation:032x}\",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\
+         \"binding_generation\":null,\"mode\":\"{}\",\"outcome\":\"{}\"}}}}",
+        hex(&span_id),
+        u8::from(!ok),
+        if ok { "OK" } else { "FAILED" },
+        h.hook,
+        hex(&h.package),
+        h.mode,
+        h.outcome
     )
 }
 
@@ -280,18 +368,21 @@ fn hex(b: &[u8]) -> String {
         })
 }
 
-/// The span sink: unattached until the pool is hosted, then a bounded spool file.
+/// The span sink: unattached until the pool is hosted, then a bounded spool file behind its writer thread (D36: the
+/// serving thread only queues the line; a full queue drops it and counts it, SEAM-18 INV-TEL-36).
 #[derive(Debug, Default)]
 pub(crate) struct ExecSpans {
-    file: OnceLock<Mutex<Option<SpoolFile>>>,
+    writer: OnceLock<LineWriter>,
 }
 
 impl ExecSpans {
     /// Opens the span file in the spool of the pool at `mount`. A failure is logged and spans stay off.
     pub(crate) fn attach(&self, mount: &Path) {
-        match SpoolFile::open(&spool_dir(mount), SPAN_FILE, SPAN_FILE_CAP) {
-            Ok(f) => {
-                if self.file.set(Mutex::new(Some(f))).is_ok() {
+        let started = SpoolFile::open(&spool_dir(mount), SPAN_FILE, SPAN_FILE_CAP)
+            .and_then(|f| LineWriter::start("nvstx-spool-span", f, QUEUE_LINES, Lines::Spans));
+        match started {
+            Ok(w) => {
+                if self.writer.set(w).is_ok() {
                     tracing::info!(file = ?spool_dir(mount).join(SPAN_FILE), "storage: exec spans to the spool");
                 }
             }
@@ -301,15 +392,25 @@ impl ExecSpans {
         }
     }
 
-    /// Writes one line; a write error turns spans off for the rest of the process.
+    /// Whether spans are recorded at all (before attach, or never on a production build, nothing is formatted).
+    pub(crate) fn attached(&self) -> bool {
+        self.writer.get().is_some()
+    }
+
+    /// Queues one line without waiting; a full queue drops it (counted), and after a write error spans are off.
     pub(crate) fn record(&self, line: &str) {
-        let Some(m) = self.file.get() else { return };
-        let Ok(mut g) = m.lock() else { return };
-        if let Some(f) = g.as_mut()
-            && let Err(e) = f.write_all(format!("{line}\n").as_bytes())
-        {
-            tracing::warn!(error = %e, "storage: a span write failed; spans are off");
-            *g = None;
+        let Some(w) = self.writer.get() else { return };
+        let mut l = Vec::with_capacity(line.len() + 1);
+        l.extend_from_slice(line.as_bytes());
+        l.push(b'\n');
+        let _ = w.send(l);
+    }
+
+    /// Waits until the queued lines are written (tests only).
+    #[cfg(test)]
+    pub(crate) fn sync(&self) {
+        if let Some(w) = self.writer.get() {
+            w.sync();
         }
     }
 }
@@ -342,6 +443,37 @@ mod tests {
 
     fn rid() -> RequestId {
         RequestId::from_bytes([7; 16]).unwrap()
+    }
+
+    /// WP-D1-07 task 6 (SEAM-18 §3.14): the `ext.hook` line is valid JSON naming the hook, the package's release digest,
+    /// a null binding generation, the mode and the outcome, under the Dispatch's span; every other class's line has no
+    /// `ext` object.
+    #[test]
+    fn an_ext_hook_line_names_hook_package_mode_and_outcome_and_other_lines_do_not() {
+        let env = envelope(*rid().as_bytes());
+        let mut c = Child::new(EXT_HOOK);
+        c.add(Timer::start(), false);
+        c.ext = Some(HookSpan {
+            hook: "put.admit",
+            package: [0xc3; 32],
+            mode: "sync",
+            outcome: "EXT_HOOK_DENIED",
+        });
+        let l = child_line(&env, [0x34; 8], &c);
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+        assert_eq!(v["op"], "ext.hook");
+        assert_eq!(v["status"], "FAILED");
+        assert_eq!(v["parent_span_id"], "34".repeat(8));
+        assert_eq!(v["ext"]["hook"], "put.admit");
+        assert_eq!(v["ext"]["package_digest"], "c3".repeat(32));
+        assert!(v["ext"]["binding_generation"].is_null(), "{l}");
+        assert_eq!(v["ext"]["mode"], "sync");
+        assert_eq!(v["ext"]["outcome"], "EXT_HOOK_DENIED");
+        let mut plain = Child::new("cp019.view");
+        plain.add(Timer::start(), true);
+        let l = child_line(&env, [0x34; 8], &plain);
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+        assert!(v.get("ext").is_none(), "{l}");
     }
 
     /// A Dispatch's span names its request by the canonical `rq_` text the client's `x-amz-request-id` shows, with the
@@ -380,6 +512,7 @@ mod tests {
         spans.record(&l); // not attached yet: dropped, never an error
         spans.attach(&mount);
         spans.record(&l);
+        spans.sync();
         let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
         assert_eq!(text, format!("{l}\n"));
         let _ = std::fs::remove_dir_all(&mount);
@@ -435,6 +568,7 @@ mod tests {
         let spans = ExecSpans::default();
         spans.attach(&mount);
         spans.record(&all);
+        spans.sync();
         let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
         assert_eq!(text, per_line.map(|l| format!("{l}\n")).concat());
         let _ = std::fs::remove_dir_all(&mount);

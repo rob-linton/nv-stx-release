@@ -536,7 +536,10 @@ async fn start_and_serve(
             #[cfg(feature = "dev-gate")]
             let host = match &cfg.dev_gate {
                 Some(g) => {
-                    let host = host.with_gate(Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())));
+                    let host = host.with_gate(
+                        Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                        g.release_digest,
+                    );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,
@@ -591,6 +594,24 @@ async fn start_and_serve(
             payload.file.unlink();
             return Err(e);
         }
+    };
+    // S4.2 c (bed-config-source): storage.broker.local (SEAM-12 0x0026) beside the META host, bound before READY; a
+    // refusal stops the start like the other listeners'
+    #[cfg(feature = "bed-config-source")]
+    let broker = match &bed {
+        Some(b) => match crate::broker::BrokerListener::start(
+            &cfg.runtime_dir,
+            Arc::clone(&b.host) as Arc<dyn crate::broker::BrokerServe>,
+        ) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                drop(acceptors);
+                rpc.unlink();
+                payload.file.unlink();
+                return Err(StartError::Internal(format!("broker socket: {e}")));
+            }
+        },
+        None => None,
     };
     // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
     let heartbeat = Arc::new(AtomicU64::new(0));
@@ -669,6 +690,10 @@ async fn start_and_serve(
     // step 8), then remove only our own socket files
     let _ = notifier.stopping();
     drop(acceptors);
+    #[cfg(feature = "bed-config-source")]
+    if let Some(b) = broker {
+        b.stop();
+    }
     rpc.unlink();
     payload.file.unlink();
     Ok(())

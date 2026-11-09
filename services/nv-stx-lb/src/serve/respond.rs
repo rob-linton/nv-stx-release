@@ -38,7 +38,27 @@ pub(crate) const HEAD_MAX: usize = REQUEST_LINE_MAX + HEADER_BLOCK_MAX + END_OF_
 /// The end of an HTTP/1.1 head.
 const END_OF_HEAD: &[u8; 4] = b"\r\n\r\n";
 /// rustls's send buffer per connection (§6 M10): the response is under 1 KiB.
-const SEND_BUFFER_LIMIT: usize = 16 * 1024;
+pub(crate) const SEND_BUFFER_LIMIT: usize = 16 * 1024;
+/// rustls's send buffer while a GET's response streams (R-E, XO ruling (a), 8 November 2026): one relay window, so a
+/// 1 MiB window goes to the socket in one write instead of 64 (one per 16 KiB record). It is raised only for the GET's
+/// answer and set back to [`SEND_BUFFER_LIMIT`] when the answer returns, whatever its outcome; bytes reach it only from
+/// a streaming GET body, and each streaming body holds one exec session, so the lb holds at most
+/// `exec_sessions` (≤ `MAX_EXEC_SESSIONS`, 32) × 1 MiB in these buffers, whatever the connection count.
+pub(crate) const GET_BODY_SEND_LIMIT: usize = 1024 * 1024;
+
+/// A connection whose TLS send buffer limit can be set (the GET-body raise and its restore).
+pub(crate) trait SendBuffer {
+    /// rustls's send buffer limit becomes `bytes`.
+    fn set_send_buffer(&mut self, bytes: usize);
+}
+
+impl<S> SendBuffer for TlsSide<tokio_rustls::server::TlsStream<Replay<S>>> {
+    fn set_send_buffer(&mut self, bytes: usize) {
+        if let Some(s) = self.get_mut() {
+            s.get_mut().1.set_buffer_limit(Some(bytes));
+        }
+    }
+}
 /// The drain's read buffer.
 const DRAIN_BUFFER: usize = 16 * 1024;
 

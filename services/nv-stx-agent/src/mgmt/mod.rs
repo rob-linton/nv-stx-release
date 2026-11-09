@@ -20,6 +20,9 @@ pub(crate) mod local;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
+// S1.18 slice 1: the CP-023 provider supervisor behind the services list
+pub(crate) mod providers;
+pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
 pub(crate) mod trust_record;

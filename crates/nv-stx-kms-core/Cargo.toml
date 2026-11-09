@@ -23,6 +23,13 @@ tokio     = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "
 # locked, non-dumpable secret arena (module secret_memory; SEAM-22 INV-KMS-31): mmap/mlock/madvise, page size, rlimit
 rustix    = { workspace = true, features = ["mm", "param", "process"] }
 
+[dev-dependencies]
+# examples/kms-feasibility.rs `lease` only (WP-M0-16 task 3 (a)): the colocated `kms.local` socket through SEAM-12's unix
+# Binder and SEAM-13's one owner rule (`proc_ids`), an L4 -> L2 test-only edge; rustls for the two ends of the
+# `kms-mtls-v1` session whose configs nv-stx-identity builds. No normal dependency of this crate changes.
+nv-stx-net = { workspace = true }
+rustls     = { workspace = true }
+
 # WP-M0-16 test tooling (D17; SEAM-01 INV-WS-50: built off card with `xtask dist --example`, never packaged).
 # `test = true` so `cargo test -p nv-stx-kms-core` and `cargo test --workspace` (xtask ci, the build train) run it.
 [[example]]

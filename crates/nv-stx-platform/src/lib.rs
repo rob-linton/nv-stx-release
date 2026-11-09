@@ -5,6 +5,7 @@
 //! `OwnershipGuard` of the generic core (WP-D0-04 task 8).
 #![forbid(unsafe_code)]
 
+pub mod matrix;
 pub mod ownership;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-26-nvidia-platform.md`).

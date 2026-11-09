@@ -202,6 +202,30 @@
       }
     },
     {
+      "operation": "system.config.get",
+      "method": "GET",
+      "path_template": "/v1/system/config",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeConfigView",
+      "openapi": {
+        "summary": "This node's configuration state (SEAM-17 §3.22; S5c view v1): generation \"0\" and desired null while no desired document has been applied, the development-mode projection /v1/readiness carries, the verification policy the package verifier runs under and the footprint report GET /v1/system/footprint answers; sections[] and provider_view[] are not sent in v1. Needs an unrestricted node.admin session; a footprint that cannot be built is 503, never a fabricated 0",
+        "success": { "status": 200, "description": "NodeConfigView v1" },
+        "problems": [401, 403, 503]
+      }
+    },
+    {
       "operation": "system.nodes.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}",
@@ -733,6 +757,31 @@
         "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
         "success": { "status": 200, "description": "The operation" },
         "problems": [401, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "search.query",
+      "method": "POST",
+      "path_template": "/v1/search",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:search.query" },
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B09",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "SearchRequest",
+      "response_schema": "SearchPage",
+      "openapi": {
+        "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
+        "success": { "status": 200, "description": "One page of hits and the next cursor" },
+        "problems": [400, 401, 403, 404, 500, 503]
       }
     }
   ]

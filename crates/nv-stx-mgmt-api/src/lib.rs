@@ -13,6 +13,8 @@
 /// The node's audit events (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10): `GET /v1/system/audit`.
 pub mod audit;
 pub mod auth;
+/// The node's configuration state (SEAM-17 §3.22): `GET /v1/system/config`.
+pub mod config;
 pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
@@ -37,6 +39,8 @@ pub mod pcfg;
 pub mod resource_policy;
 /// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
 pub mod route;
+/// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
+pub mod search;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.
 pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.

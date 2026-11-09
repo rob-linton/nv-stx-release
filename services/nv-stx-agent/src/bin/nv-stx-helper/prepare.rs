@@ -491,6 +491,15 @@ fn drain(mut pipe: impl Read) -> Vec<u8> {
 /// Runs `argv` (program first) with `env_clear()`, stdin `/dev/null`, stdout and stderr captured to
 /// [`CAPTURE_BYTES`] each, and kills it if it is still running after `timeout`.
 pub(crate) fn run_bounded(argv: &[&str], timeout: Duration) -> Result<ChildOutput, ChildError> {
+    run_bounded_env(argv, &[], timeout)
+}
+
+/// [`run_bounded`] with a fixed environment of `env` only (the core updater's `dpkg` needs a `PATH`).
+pub(crate) fn run_bounded_env(
+    argv: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<ChildOutput, ChildError> {
     let Some((program, args)) = argv.split_first() else {
         return Err(ChildError::Spawn(None));
     };
@@ -498,6 +507,7 @@ pub(crate) fn run_bounded(argv: &[&str], timeout: Duration) -> Result<ChildOutpu
     let mut child = Command::new(program)
         .args(args)
         .env_clear()
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

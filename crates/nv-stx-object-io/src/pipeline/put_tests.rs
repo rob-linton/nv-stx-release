@@ -457,6 +457,23 @@ fn preserve_records_are_written_in_batches_with_the_last_inside_the_final_write(
     );
 }
 
+/// S6.18: `batch` reports the records per `write_records` call, the number storage sizes its window queue by:
+/// `BATCH_RECORDS` with a gather hold, 1 without one.
+#[test]
+fn the_session_reports_its_batch() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let ctx = context();
+    let st = MemStore::default();
+    let b = body(9 * 4096 + 7);
+    let req = put_req(b.len() as u64);
+    let held =
+        PutSession::begin_with(&ctx, &st, scope(2), &req, &LIMITS, lease(), &BUDGET).unwrap();
+    assert_eq!(held.batch(), BATCH_RECORDS);
+    let none = PutSession::begin_with(&ctx, &st, scope(2), &req, &LIMITS, lease(), &EMPTY).unwrap();
+    assert_eq!(none.batch(), 1);
+}
+
 /// PRESERVE: with the gather budget used up, a PUT still completes, writing record by record as before.
 #[test]
 fn preserve_a_put_without_gather_budget_writes_record_by_record() {
@@ -1023,6 +1040,8 @@ async fn preserve_inline_put_then_get_round_trip() {
         &md,
         &ctx,
         &ManifestPageKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
             manifest: ManifestId::from_bytes([0x71; 16]).unwrap(),
             page: 0,
         },
@@ -1472,6 +1491,8 @@ async fn preserve_chunked_put_round_trip_one_gib() {
         &md,
         &ctx,
         &ManifestPageKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
             manifest: manifest_id,
             page: 0,
         },
@@ -1616,11 +1637,14 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         committed_event_id: None,
         gate: None,
     };
+    // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
         read::<ManifestPageBody>(
             md,
             &ctx,
             &ManifestPageKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 manifest: c.manifest_id,
                 page: 0,
             },
@@ -1632,6 +1656,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             md,
             &ctx,
             &RecordDirectoryKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 record: ready.receipts()[i].record_id,
             },
         )
@@ -2072,11 +2098,14 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         committed_event_id: None,
         gate: None,
     };
+    // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {
         read::<RecordDirectoryEntry>(
             md,
             &ctx,
             &RecordDirectoryKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 record: ready.receipts()[i].record_id,
             },
         )

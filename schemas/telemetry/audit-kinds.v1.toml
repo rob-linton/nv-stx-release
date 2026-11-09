@@ -416,3 +416,19 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDelegationUpdated"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.5.3, §3.13 (con.delegation.update journals keys 11 and 13)"
+
+# WP-M0-10 / CT-KMS-15 / EX-M0-11 (XO ruling; code 0x00040001 confirmed by nv-stx3, SEAM-18 owner, 8 November 2026):
+# the first kms row. The KMS server refused a handshake whose negotiated version, suite or group is not the admitted
+# profile's (or which offered none of them), closing it without application data (SEAM-22 §3.16 post-handshake
+# check). Stream K1, an `AuditOnly` entry; system scope (no namespace is known before HELLO); actor the system KMS
+# service; `action` 1 = the transport handshake (no nvkms/1 frame was read; SEAM-22 has no action-code table yet, so
+# 1 is provisional); outcome denied with ID_PROFILE_DOWNGRADE. Details owed by SEAM-22. The first emitter is
+# feasibility-level only (crypto-probe's KMS server mode, a JSONL file); the product emitter is services/nv-stx-kms.
+[[kind]]
+code           = 0x00040001
+name           = "kms.downgrade.rejected"
+stream         = "kms"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#KmsDowngradeRejected (owed)"
+owner_seam     = "SEAM-22"
+arch_source    = "MVP §10 L714 (an admitted negotiated group and cipher before application data); SEAM-22 §3.16 L1168 (post-handshake check: close without application data, AuditOnly(kms.downgrade.rejected)), §3.23 L1501 (kms.* kinds); SEAM-15 §3.12.2 L756-L761 (the server-side kind)"

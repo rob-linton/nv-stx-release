@@ -1,7 +1,10 @@
 //! `nv-stx-verifier`: nv-stx-verifier service binary (skeleton); first-party edges per SEAM-01 §3.6.
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
-//! Bodies arrive with the work packages that own this crate.
+//!
+//! Subcommands (S4.17, WP-D3-17 slice 1): `serve` (`verifier.api` for a development trust domain, [`serve`]) and
+//! `worker` (the keyless verification child the server starts, [`worker`]; never started by a caller). With no
+//! subcommand it links the providers and exits, as before.
 //!
 //! **Attestation providers (SEAM-13 0.25; SEAM-16 §3.19.6).** At start the verifier links the attestation providers
 //! its features select and registers each against SEAM-13's static format table. A refused registration stops it
@@ -10,6 +13,10 @@
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
+
+mod serve;
+mod types;
+mod worker;
 
 use nv_stx_identity::attest::LinkedProviders;
 use nv_stx_identity::evidence::RegistrationError;
@@ -29,10 +36,48 @@ fn link_providers() -> Result<LinkedProviders<'static>, RegistrationError> {
 }
 
 fn main() -> ExitCode {
-    match link_providers() {
-        Ok(_linked) => ExitCode::SUCCESS,
-        // SEAM-16 INV-EXT-83: a provider whose registration disagrees with the table stops the verifier before it serves
-        Err(_) => ExitCode::FAILURE,
+    use nv_stx_runtime::exit;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The worker links nothing and reads only its stdin (SEAM-13 §3.17 task 1).
+    if args.first().map(String::as_str) == Some("worker") {
+        return match worker::run_worker() {
+            Ok(()) => ExitCode::from(exit::OK),
+            Err(_) => ExitCode::from(exit::INTERNAL),
+        };
+    }
+    // SEAM-16 INV-EXT-83: a provider whose registration disagrees with the table stops the verifier before it serves
+    if link_providers().is_err() {
+        return ExitCode::FAILURE;
+    }
+    match args.first().map(String::as_str) {
+        None => ExitCode::SUCCESS,
+        Some("serve") => serve_main(args.get(1..).unwrap_or_default()),
+        Some(_) => ExitCode::from(exit::USAGE),
+    }
+}
+
+fn serve_main(args: &[String]) -> ExitCode {
+    use nv_stx_runtime::exit;
+    let args = match serve::parse_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(reason = %e, "nv-stx-verifier serve: usage");
+            return ExitCode::from(exit::USAGE);
+        }
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::from(exit::INTERNAL);
+    };
+    let spec = nv_stx_runtime::service::RuntimeSpec::new("nv-stx-verifier");
+    let Ok(rt) = nv_stx_runtime::service::build_runtime(&spec) else {
+        return ExitCode::from(exit::INTERNAL);
+    };
+    match rt.block_on(serve::run(args, exe)) {
+        Ok(()) => ExitCode::from(exit::OK),
+        Err(e) => {
+            tracing::error!(reason = %e, "nv-stx-verifier serve stopped");
+            ExitCode::from(exit::CONFIG)
+        }
     }
 }
 

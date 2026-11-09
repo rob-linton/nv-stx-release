@@ -64,6 +64,7 @@ const DEVICES_READ: &str = "console:devices.read";
 const DEVICES_APPROVE: &str = "console:devices.approve";
 const DEVICES_ADMIN: &str = "console:devices.admin";
 const DEV_SESSION: &str = "dev.session";
+const ADMINISTRATORS_ADMIN: &str = "console:administrators.admin";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -124,6 +125,24 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         "POST",
         "/v1/system/registered-devices/*/credentials/revoke",
         DEVICES_ADMIN,
+        false,
+    ),
+    // WP-D3-29 task 5: the device groups; list and get are reads, the GET rows before the `*` rows
+    row("GET", "/v1/system/device-groups", DEVICES_READ, true),
+    row("GET", "/v1/system/device-groups/*", DEVICES_READ, true),
+    row("*", "/v1/system/device-groups", DEVICES_ADMIN, false),
+    row("*", "/v1/system/device-groups/*", DEVICES_ADMIN, false),
+    // WP-D1-01 T3: the console's own administrators (console.admin only)
+    row(
+        "POST",
+        "/v1/system/console-administrators",
+        ADMINISTRATORS_ADMIN,
+        false,
+    ),
+    row(
+        "PATCH",
+        "/v1/system/console-administrators/*",
+        ADMINISTRATORS_ADMIN,
         false,
     ),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
@@ -296,6 +315,33 @@ mod tests {
             "POST",
             "/v1/system/registered-devices/nd_x/credentials/revoke",
             DEVICES_ADMIN,
+            false,
+        ),
+        ("GET", "/v1/system/device-groups", DEVICES_READ, true),
+        ("GET", "/v1/system/device-groups/gp_x", DEVICES_READ, true),
+        ("POST", "/v1/system/device-groups", DEVICES_ADMIN, false),
+        (
+            "PATCH",
+            "/v1/system/device-groups/gp_x",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/system/device-groups/gp_x",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/console-administrators",
+            ADMINISTRATORS_ADMIN,
+            false,
+        ),
+        (
+            "PATCH",
+            "/v1/system/console-administrators/pr_x",
+            ADMINISTRATORS_ADMIN,
             false,
         ),
         ("GET", "/dev/v1/sessions", DEV_SESSION, true),

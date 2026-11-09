@@ -42,6 +42,8 @@ zeroize = { workspace = true }
 # cert: the SEAM-13 0.21 `mgmt` profile (MK certificate and MTK leaf), signed through a SigningKey adapter over
 # ServiceKeyStore::sign; aws_lc_rs only (SEAM-01 0.29 `[library]`, confined normal = ["nv-stx-identity"])
 rcgen = { workspace = true }
+# verifier_rpc: the nvid/1 bodies (SEAM-13 §3.17, schemas/rpc/id/v1/verifier.proto), derive only, as nv-stx-rpc
+prost = { workspace = true }
 
 [dev-dependencies]
 # This crate's own tests sign fixture decisions with the raw `decision::sign_decision`, which exists only under
@@ -58,6 +60,12 @@ argon2 = { workspace = true }
 md-5 = { workspace = true }
 crc32c = { workspace = true }
 crc-fast = { workspace = true }
+# examples/crypto-probe.rs only (WP-M0-10 / CT-KMS-15 / EX-M0-11): the feasibility-level `kms.downgrade.rejected`
+# emitter of its KMS server mode builds one `nvstx.audit.v1` envelope per refused handshake with
+# nv_stx_telemetry::audit::encode, and its tests decode it; a test-only L2 -> L1 edge (the library links no telemetry)
+nv-stx-telemetry = { workspace = true }
+# examples/crypto-probe.rs tests only: an independent parser of the emitter's JSON lines
+serde_json = { workspace = true }
 
 # crypto-probe carries the WP-M0-10 task 3 loopback TLS tests; examples are `test = false` by default, so this makes
 # `cargo test --workspace` (xtask ci, the build train) run them.

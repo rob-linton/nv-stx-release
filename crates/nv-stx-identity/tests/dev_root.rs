@@ -445,7 +445,8 @@ fn pop_denials_each_with_its_preserve() {
     ));
     issue(&point, &pop, ServiceRole::Lb, &n).unwrap();
 
-    // roles: only the four
+    // roles: only DEV_ROOT_ROLES (lb, storage, TiKV, PD, the development verifier's listener leaf, the agent and the
+    // development KMS)
     for role in ServiceRole::ALL {
         let n = root.nonce().unwrap();
         let pop = who.pop(&root, &node(), role, &n);

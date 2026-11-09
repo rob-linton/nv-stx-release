@@ -1,0 +1,89 @@
+// x-nv-stx-seam: SEAM-13
+// x-nv-stx-seam-version: 1.0
+//
+// nvid/1 verifier RPC bodies (SEAM-13 §3.17 "Verifier RPC", ALPN `nvid/1`, listener SEAM-12 `verifier.api` 0x0040).
+// WP-D3-17 slice 1 (S4.17): only the two methods an MK-authenticated caller may use before admission (INV-ID-44),
+// `OpenChallenge` and `SubmitEvidence`, plus the refusal every method can answer. Slice 2 adds `RequestServiceAdmission`
+// (frames 0x05/0x06), which only a card's `agent` leaf may call. The other methods of the §3.17 table are added later
+// with new frame types; field numbers are append-only and never reused.
+//
+// Framing (not protobuf): every message is one frame with a 24-byte big-endian header, `magic` "NVID",
+// `frame_version` 1, `frame_type` u8, `flags` u16 = 0, `request_id` u64, `body_len` u32, `reserved` u32 = 0, then
+// `body_len` bytes of one message below. Frame types: 0x01 OpenChallengeRequest, 0x02 OpenChallengeResponse,
+// 0x03 SubmitEvidenceRequest, 0x04 SubmitEvidenceResponse, 0x05 ServiceAdmissionRequest, 0x06 ServiceAdmissionResponse,
+// 0x7F Refusal. A response repeats its request's
+// `request_id`. The body limit is 512 KiB, checked from the header before the body is read. Bodies are canonical:
+// a body that does not re-encode to the same bytes (an unknown field, a repeated scalar, fields out of order) is
+// refused. `nv-stx-identity::verifier_rpc` mirrors this file by hand until an `xtask codegen` generator exists; its
+// golden tests hold the two together.
+
+syntax = "proto3";
+
+package nvstx.id.v1;
+
+// Frame type 0x01. Opens a challenge for the caller's own node (INV-ID-44; rate-limited per node).
+message OpenChallengeRequest {
+  // 16-byte SEAM-02 NodeId; must be the node the caller's MK certificate is associated with.
+  bytes node_id = 1;
+  // SEAM-13 §3.8 ChallengePurpose wire code (challenge.v2.cddl key 4).
+  uint64 purpose = 2;
+  // SEAM-13 §3.8 EvidenceFormat wire codes the caller can produce, 1 to 8 entries, packed.
+  repeated uint64 formats_supported = 3;
+}
+
+// Frame type 0x02.
+message OpenChallengeResponse {
+  // The challenge in its wire form v2 (schemas/records/id/challenge.v2.cddl), at most 512 bytes.
+  bytes challenge = 1;
+}
+
+// Frame type 0x03. The four parts of the evidence bundle wire form (evidence-bundle.v1.cddl, SEAM-13 §3.8).
+message SubmitEvidenceRequest {
+  // The nvstx-dcbor-v1 manifest, at most 8 KiB.
+  bytes manifest = 1;
+  // MK's ES256 signature (fixed r || s, 64 bytes) over the forwarder message of the manifest digest.
+  bytes forwarder_sig = 2;
+  // The opaque vendor evidence (empty for DevelopmentNone), at most 256 KiB.
+  bytes vendor_evidence = 3;
+  // The DER device chain, leaf first, at most 8 certificates of at most 8 KiB each.
+  repeated bytes vendor_cert_chain = 4;
+}
+
+// Frame type 0x04.
+message SubmitEvidenceResponse {
+  // The signed device admission decision (admission-decision.v1.cddl COSE_Sign1), at most 4096 bytes.
+  bytes decision = 1;
+}
+
+// Frame type 0x05 (`RequestServiceAdmission`, SEAM-13 §3.12; development trust domain). Sent by the card's agent
+// over a session authenticated by its `agent` leaf; an MK session may not (INV-ID-44). No CSR is parsed: the proof of
+// possession is a signature over a fixed message (nv-stx-identity `cert::dev_root::svc_pop_message`).
+message ServiceAdmissionRequest {
+  // The service's public key, an uncompressed P-256 point (65 bytes, 0x04 prefix).
+  bytes service_key = 1;
+  // ECDSA P-256 SHA-256, ASN.1 DER (at most 72 bytes), by service_key over svc_pop_message(trust domain, node, role,
+  // device AdmissionId, config_generation).
+  bytes pop = 2;
+  // SEAM-02 ServiceRole code (1 to 65535).
+  uint64 role = 3;
+  // The service qualifier (q/<qualifier>), at most 128 bytes; empty for none.
+  string qualifier = 4;
+  // The node's current device decision (COSE_Sign1, at most 4096 bytes) from SubmitEvidence; empty when none.
+  bytes device_decision = 5;
+  // The service's configuration generation (decision key 37), not 0.
+  uint64 config_generation = 6;
+}
+
+// Frame type 0x06.
+message ServiceAdmissionResponse {
+  // The signed service admission decision (admission-decision.v1.cddl COSE_Sign1, kind 2), at most 4096 bytes.
+  bytes decision = 1;
+  // The issued certificate chain, leaf first, 1 to 4 certificates of at most 8 KiB each.
+  repeated bytes chain = 2;
+}
+
+// Frame type 0x7F, the answer to any request that is refused.
+message Refusal {
+  // A registered SEAM-20 code name (for example `ID_SELF_APPROVAL_FORBIDDEN`), 1 to 64 bytes of [A-Z0-9_].
+  string code = 1;
+}

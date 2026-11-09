@@ -25,3 +25,6 @@ pub mod principal_mirror;
 // The MVCC GC coordination records: SafePoint 0x02, RegistrationEpoch 0x03, GcCoordinatorLease 0x04 and
 // ProtectedTimestampLease 0x05 of the Deployment domain (SEAM-03 §3.6.9, §3.14; WP-D3-02 task 3).
 pub mod deployment_gc;
+// The infrastructure family 0x10 bodies: PlatformResourceOwnership 0x1A01 and OwnerCatalogEntry 0x1A02 (SEAM-26 §3.6;
+// WP-M0-04 task 7, CT-NVP-01).
+pub mod platform;

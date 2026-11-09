@@ -1,0 +1,164 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// The value bodies v1 of infrastructure family `0x10` (SEAM-03 §3.4.5; SEAM-26 §3.6): the field-for-field protobuf
+// mirror of SEAM-26 §3.5 `ResourceOwnershipRecord` (message PlatformResourceOwnership, `schema_id` 0x1A01) and §3.4
+// `OwnerRecord` (message OwnerCatalogEntry, kind 0xFF01, `schema_id` 0x1A02), both `schema_version` 1. NVP owns the
+// meaning and assigns the `schema_id` (high byte 0x1A = seam 26, SEAM-03 §3.5); MD owns the bytes. Never CBOR here.
+//
+// Field numbers equal the §3.5 CBOR keys; key 0 (`schema`) is the §3.5 value header's `schema_version`, not a body
+// field. Enum codes are SEAM-26's (OwnershipState starts at Unassigned = 0, as §3.5 assigns). Every refusal is
+// MD_VALUE_MALFORMED; the rules are in crates/nv-stx-metadata/src/records/platform.rs. Field numbers are never reused.
+// Golden fixtures: schemas/records/nvp/fixtures/platform-ownership-bodies/v1/ (CT-NVP-01).
+syntax = "proto3";
+
+package nvstx.md.nvp.v1;
+
+// SEAM-26 §3.5 `OwnershipState`.
+enum OwnershipState {
+  OWNERSHIP_STATE_UNASSIGNED = 0;
+  OWNERSHIP_STATE_ASSIGNED = 1;
+  OWNERSHIP_STATE_DISPUTED = 2;
+  OWNERSHIP_STATE_OWNER_UNAVAILABLE = 3;
+  OWNERSHIP_STATE_RELEASING = 4;
+  OWNERSHIP_STATE_RETIRED = 5;
+}
+
+// SEAM-26 §3.5 `DelegationState`. 0 is refused.
+enum DelegationState {
+  DELEGATION_STATE_UNSPECIFIED = 0;
+  DELEGATION_STATE_ACTIVE = 1;
+  DELEGATION_STATE_REVOKING = 2;
+  DELEGATION_STATE_REVOKED = 3;
+}
+
+// SEAM-26 §3.4 `OwnerKind`. 0 is refused.
+enum OwnerKind {
+  OWNER_KIND_UNSPECIFIED = 0;
+  OWNER_KIND_NV_STX = 1;
+  OWNER_KIND_OPERATOR_MANUAL = 2;
+  OWNER_KIND_PLATFORM_OS = 3;
+  OWNER_KIND_EXTERNAL_CONTROLLER = 4;
+}
+
+// SEAM-26 §3.4 / §3.25 `TrustBoundaryDecl`. 0 is refused.
+enum TrustBoundary {
+  TRUST_BOUNDARY_UNSPECIFIED = 0;
+  TRUST_BOUNDARY_BASELINE = 1;
+  TRUST_BOUNDARY_INSIDE_KMS_BOUNDARY = 2;
+}
+
+message Empty {}
+
+// §3.5 `OwnerBasis`: exactly one arm.
+message OwnerBasis {
+  oneof basis {
+    AdministratorAssigned administrator_assigned = 1;
+    DesiredState desired_state = 2;
+  }
+}
+
+message AdministratorAssigned {
+  bytes approval = 1;  // SEAM-18 AuditRef bytes, 1-128
+}
+
+message DesiredState {
+  uint64 config_generation = 1;  // >= 1
+  bytes signed_digest = 2;       // 32 bytes
+}
+
+// §3.5 `ServiceRoleRef` (owner decision for this mirror): the SEAM-02 `ServiceRole` code and a qualifier such as
+// "cp-014", "cp-015" or "evidence" ([a-z0-9-], 1-32 bytes).
+message ServiceRoleRef {
+  uint32 role = 1;       // SEAM-02 ServiceRole code, 1-0xFFFF
+  string qualifier = 2;
+}
+
+// §3.5 `DelegatedRights`: exactly one arm.
+message DelegatedRights {
+  oneof rights {
+    Empty observe = 1;
+    Empty use = 2;
+    Allocate allocate = 3;
+    Operate operate = 4;
+    Empty own = 5;
+  }
+}
+
+message Allocate {
+  uint32 quota = 1;  // >= 1
+}
+
+message Operate {
+  repeated string ops = 1;  // §3.16 LifecycleOpId catalogue entries, 1-16, unique, ascending
+}
+
+// §3.5 `Delegation`.
+message Delegation {
+  uint32 id = 1;                       // DelegationId
+  uint32 version = 2;                  // >= 1
+  uint32 delegate = 3;                 // OwnerId
+  ServiceRoleRef delegate_role = 4;    // optional
+  DelegatedRights rights = 5;          // required
+  string sub_selector = 6;             // optional, 1-128 selector bytes
+  optional uint64 not_after_ms = 7;
+  DelegationState state = 8;
+  uint32 granted_by = 9;               // == the record's owner
+  bytes approval = 10;                 // SEAM-18 AuditRef bytes, 1-128
+}
+
+// §3.5 `ControllerObservation`. `observer` is an opaque ObserverRef (1-64 bytes) until §3.12 fixes its shape.
+message ControllerObservation {
+  bytes observer = 1;
+  uint64 observed_boottime_ns = 2;
+  string controller_hint = 3;     // 0-128 bytes
+  bool consistent_with_owner = 4;
+}
+
+// §3.5 `Dispute`. `evidence` holds opaque ObservationRefs (1-64 bytes each, 1-16 of them).
+message Dispute {
+  uint64 since_boottime_ns = 1;
+  repeated bytes evidence = 2;
+  string competing_hint = 3;  // 1-128 bytes
+}
+
+// §3.5 `RecordScope`: exactly one arm.
+message RecordScope {
+  oneof scope {
+    Empty node_local = 1;
+    ClusterDesired cluster_desired = 2;
+  }
+}
+
+message ClusterDesired {
+  uint64 config_generation = 1;  // >= 1
+}
+
+// `schema_id` 0x1A01: SEAM-26 §3.5 ResourceOwnershipRecord.
+message PlatformResourceOwnership {
+  uint32 kind = 1;                       // PlatformResourceKind code (SEAM-26 §3.2)
+  bytes resource = 2;                    // node_id[16] || canonical selector, 17-216 bytes; names the key's resource
+  uint64 generation = 3;                 // >= 1
+  OwnershipState state = 4;
+  uint32 owner = 5;                      // OwnerId; 0 exactly when Unassigned
+  OwnerBasis basis = 6;                  // required
+  repeated Delegation delegations = 7;   // <= 16, unique ids, granted_by == owner
+  ControllerObservation observation = 8; // optional
+  Dispute dispute = 9;                   // present exactly when Disputed
+  RecordScope scope = 10;                // required
+  bool qualification_eligible = 11;
+  bytes updated_by = 12;                 // SEAM-18 AuditRef bytes, 1-128
+}
+
+// `schema_id` 0x1A02: SEAM-26 §3.4 OwnerRecord. `adapter` is an opaque InstallationRef (0-64 bytes) until SEAM-16
+// fixes its shape.
+message OwnerCatalogEntry {
+  uint32 id = 1;              // OwnerId: 1-0xFFFE
+  OwnerKind kind = 2;
+  string product = 3;         // optional IntegrationId, [a-z0-9-] 1-48
+  string instance = 4;        // 1-128 bytes; never a credential
+  bytes adapter = 5;
+  TrustBoundary trust_boundary = 6;
+  string runbook_ref = 7;     // optional, 1-256 bytes
+  uint64 revision = 8;        // >= 1
+}

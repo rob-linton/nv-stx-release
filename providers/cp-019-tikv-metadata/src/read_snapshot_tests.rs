@@ -311,6 +311,8 @@ fn directory_entry(record: u8) -> RecordDirectoryEntry {
 
 fn page_key() -> ManifestPageKey {
     ManifestPageKey {
+        bucket: bucket(),
+        key: okey(),
         manifest: ManifestId::from_bytes([MANIFEST; 16]).unwrap(),
         page: 0,
     }
@@ -318,6 +320,8 @@ fn page_key() -> ManifestPageKey {
 
 fn dir_key(record: u8) -> RecordDirectoryKey {
     RecordDirectoryKey {
+        bucket: bucket(),
+        key: okey(),
         record: RecordId::from_bytes([record; 16]).unwrap(),
     }
 }

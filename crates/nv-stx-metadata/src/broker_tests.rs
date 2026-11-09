@@ -1,0 +1,126 @@
+//! The broker codec's own checks; the byte form is held by the golden fixtures in `tests/ct_md_broker_wire.rs`.
+#![allow(clippy::indexing_slicing)]
+
+use super::*;
+use nv_stx_errors::err;
+
+fn principal() -> PrincipalId {
+    PrincipalId::from_bytes([0x41; 16]).unwrap()
+}
+
+fn scope() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    }
+}
+
+fn search(prefix: &[u8], page: u16, cursor: Option<Vec<u8>>) -> BrokerRequest {
+    BrokerRequest {
+        principal: principal(),
+        scope: scope(),
+        trace: None,
+        op: BrokerOp::Search(SearchKeyPrefix {
+            bucket: BucketName::new("photos").unwrap(),
+            key_prefix: prefix.to_vec(),
+            page_size: NonZeroU16::new(page).unwrap(),
+            cursor,
+        }),
+    }
+}
+
+#[test]
+fn a_request_round_trips_and_its_bounds_hold() {
+    let r = search(b"a/", 1000, Some(vec![7; 40]));
+    assert_eq!(decode_request(&encode_request(&r).unwrap()).unwrap(), r);
+    let mut t = r.clone();
+    t.trace = Some([9; 32]);
+    assert_eq!(decode_request(&encode_request(&t).unwrap()).unwrap(), t);
+    // the empty prefix is every key
+    let all = search(b"", 1, None);
+    assert_eq!(decode_request(&encode_request(&all).unwrap()).unwrap(), all);
+    // refused on encode as on decode: 1,001 hits, a 1,025-byte prefix
+    assert!(encode_request(&search(b"", 1001, None)).is_err());
+    assert!(encode_request(&search(&[b'k'; 1025], 1, None)).is_err());
+}
+
+#[test]
+fn a_malformed_request_is_refused_before_any_read() {
+    let good =
+        pb::BrokerRequest::decode(encode_request(&search(b"a", 5, None)).unwrap().as_slice())
+            .unwrap();
+    let bad = |f: &dyn Fn(&mut pb::BrokerRequest)| {
+        let mut w = good.clone();
+        f(&mut w);
+        decode_request(&w.encode_to_vec()).unwrap_err()
+    };
+    bad(&|w| w.principal = vec![0; 16]);
+    bad(&|w| w.principal = vec![1; 15]);
+    bad(&|w| w.tenant = vec![]);
+    bad(&|w| w.namespace = vec![0; 16]);
+    bad(&|w| w.trace = vec![1; 31]);
+    bad(&|w| w.search = None);
+    bad(&|w| w.search.as_mut().unwrap().page_size = 0);
+    bad(&|w| w.search.as_mut().unwrap().page_size = 65_537);
+    bad(&|w| w.search.as_mut().unwrap().bucket_name = b"Not_A_Bucket".to_vec());
+    bad(&|w| w.search.as_mut().unwrap().bucket_name = vec![0xFF, 0xFE, 0x61]);
+    bad(&|w| w.search.as_mut().unwrap().cursor = vec![0; CURSOR_MAX + 1]);
+    assert!(decode_request(&[0xFF; 8]).is_err());
+    assert!(decode_request(&vec![0u8; REQUEST_MAX as usize + 1]).is_err());
+}
+
+#[test]
+fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
+    let page = BrokerAnswer::Page(SearchPage {
+        hits: vec![SearchHit {
+            key: b"a/1".to_vec(),
+            logical_length: 7,
+            etag: b"\"abc\"".to_vec(),
+            last_modified_ms: 1_700_000_000_000,
+        }],
+        next: Some(vec![3; 20]),
+    });
+    assert_eq!(decode_answer(&encode_answer(&page).unwrap()).unwrap(), page);
+    let empty = BrokerAnswer::Page(SearchPage::default());
+    assert_eq!(
+        decode_answer(&encode_answer(&empty).unwrap()).unwrap(),
+        empty
+    );
+    let refused = BrokerAnswer::Refused(err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(
+        decode_answer(&encode_answer(&refused).unwrap()).unwrap(),
+        refused
+    );
+    // neither, both, an unregistrable code
+    assert!(decode_answer(&pb::BrokerAnswer::default().encode_to_vec()).is_err());
+    let both = pb::BrokerAnswer {
+        page: Some(pb::SearchPage::default()),
+        refused: err::ERR_INTERNAL.get(),
+    };
+    assert!(decode_answer(&both.encode_to_vec()).is_err());
+    let odd = pb::BrokerAnswer {
+        page: None,
+        refused: 0x8000_0001,
+    };
+    assert!(decode_answer(&odd.encode_to_vec()).is_err());
+    // a hit with an empty key or an over-long ETag
+    let mut w = pb::BrokerAnswer::decode(encode_answer(&page).unwrap().as_slice()).unwrap();
+    w.page.as_mut().unwrap().hits[0].etag = vec![b'e'; ETAG_MAX + 1];
+    assert!(decode_answer(&w.encode_to_vec()).is_err());
+    w.page.as_mut().unwrap().hits[0] = pb::SearchHit::default();
+    assert!(decode_answer(&w.encode_to_vec()).is_err());
+}
+
+#[test]
+fn the_frame_header_is_bounded_before_the_body() {
+    let h = frame_header(10, REQUEST_MAX).unwrap();
+    assert_eq!(&h[..4], b"NVMB");
+    assert_eq!(read_frame_header(&h, REQUEST_MAX).unwrap(), 10);
+    // DENY: a length over the direction's bound, another magic
+    let big = frame_header(ANSWER_MAX as usize, ANSWER_MAX).unwrap();
+    assert!(read_frame_header(&big, REQUEST_MAX).is_err());
+    assert!(frame_header(REQUEST_MAX as usize + 1, REQUEST_MAX).is_err());
+    let mut other = h;
+    other[0] = b'X';
+    assert!(read_frame_header(&other, REQUEST_MAX).is_err());
+}

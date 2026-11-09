@@ -24,7 +24,34 @@ use super::warn_gate::WarnGate;
 use super::{ConnFacts, Pipeline, Streamed, render};
 use crate::serve::LB_S3_NAME;
 use crate::serve::gate::{ConnPermit, Gate, Limits};
-use crate::serve::respond::{self, HEAD_MAX, Head, Outcome, Tls, drain, head_outcome, read_head};
+use crate::serve::respond::{
+    self, GET_BODY_SEND_LIMIT, HEAD_MAX, Head, Outcome, SEND_BUFFER_LIMIT, SendBuffer, Tls, drain,
+    head_outcome, read_head,
+};
+
+/// Whether a request head is a GET, the one answer that streams an object body (its send buffer is raised).
+fn is_get(head: &[u8]) -> bool {
+    head.starts_with(b"GET ")
+}
+
+/// R-E (XO ruling (a), 8 November 2026): runs one request's answer with rustls's send buffer at
+/// [`GET_BODY_SEND_LIMIT`] when it is a GET, and sets it back to [`SEND_BUFFER_LIMIT`] when the answer returns, after
+/// a body written whole, a GET that failed, or a client gone mid-body alike (each is a return of `answer`); any other
+/// request runs at [`SEND_BUFFER_LIMIT`] untouched.
+async fn with_get_send_buffer<S: SendBuffer, T>(
+    conn: &mut S,
+    get: bool,
+    answer: impl AsyncFnOnce(&mut S) -> T,
+) -> T {
+    if get {
+        conn.set_send_buffer(GET_BODY_SEND_LIMIT);
+    }
+    let out = answer(conn).await;
+    if get {
+        conn.set_send_buffer(SEND_BUFFER_LIMIT);
+    }
+    out
+}
 
 /// How a front-end connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,14 +315,19 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         let last = answered.saturating_add(1) >= limits.requests_per_connection;
         // boxed: one request's future is large, and the connection future must not carry it inline. D37 item C: its
         // steps are timed into a per-request collector while spans are attached (bed_spans, child spans)
-        let (answer, children) = crate::bed_spans::collect(Box::pin(pipeline.answer(
-            &facts,
-            buf.get(..len).unwrap_or_default(),
-            request_id,
-            deadline,
-            last,
-            &mut tls,
-        )))
+        // SEAM-18 INV-TEL-45: the root's trace ID is its RequestId; the root also decides the trace's sampling once
+        // (§3.14), and storage honours that from the envelopes
+        let root = super::Root {
+            id: request_id,
+            flags: crate::bed_spans::SPANS.root(&request_id),
+        };
+        let head = buf.get(..len).unwrap_or_default();
+        let (answer, children) = with_get_send_buffer(&mut tls, is_get(head), async |tls| {
+            crate::bed_spans::collect(Box::pin(
+                pipeline.answer(&facts, head, root, deadline, last, tls),
+            ))
+            .await
+        })
         .await;
         // the head may carry an Authorization value (secret-class, SEAM-08 INV-RPC-19): wiped after its last use. The
         // slice, never the Vec: `Vec::zeroize` also clears it to length 0, and the next head would read into nothing
@@ -313,7 +345,7 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         );
         // WP-D0-11 PR-4b: the request's span (bed spool only; nothing when no spool is attached)
         crate::bed_spans::SPANS.record_answer(
-            &request_id,
+            &root,
             answer.op,
             started.elapsed(),
             answer.response.status,
@@ -416,5 +448,111 @@ fn refused_head(
     ConnOutcome::Closed {
         requests: answered,
         why: "transport",
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test harness")]
+mod tests {
+    use super::*;
+
+    /// A connection that records every send buffer limit it is given, and whose writes fail once the client is gone.
+    #[derive(Default)]
+    struct Recorder {
+        limits: Vec<usize>,
+        client_gone: bool,
+    }
+
+    impl SendBuffer for Recorder {
+        fn set_send_buffer(&mut self, bytes: usize) {
+            self.limits.push(bytes);
+        }
+    }
+
+    impl Recorder {
+        /// One body write: refused once the client is gone, as a reset connection's write is.
+        fn write(&mut self) -> std::io::Result<()> {
+            if self.client_gone {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+            Ok(())
+        }
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    /// R-E (XO ruling (a)): a GET's answer runs at the 1 MiB limit and the connection is back at 16 KiB when it returns:
+    /// after a body written whole, after a GET that failed, and after a client gone mid-body. A GET's answer sees the
+    /// raised limit while it runs.
+    #[test]
+    fn a_gets_send_buffer_is_restored_after_the_body_an_error_or_a_client_gone() {
+        let rt = rt();
+        // the body written whole
+        let mut c = Recorder::default();
+        let r = rt.block_on(with_get_send_buffer(
+            &mut c,
+            true,
+            async |c: &mut Recorder| {
+                assert_eq!(
+                    c.limits.last(),
+                    Some(&GET_BODY_SEND_LIMIT),
+                    "raised while the body streams"
+                );
+                c.write()
+            },
+        ));
+        assert!(r.is_ok());
+        assert_eq!(c.limits, vec![GET_BODY_SEND_LIMIT, SEND_BUFFER_LIMIT]);
+        // a GET that fails (a late read error): the answer returns its failure, the limit is restored
+        let mut c = Recorder::default();
+        let r: Result<(), &str> = rt.block_on(with_get_send_buffer(
+            &mut c,
+            true,
+            async |_: &mut Recorder| Err("late read error"),
+        ));
+        assert!(r.is_err());
+        assert_eq!(c.limits, vec![GET_BODY_SEND_LIMIT, SEND_BUFFER_LIMIT]);
+        // a client gone mid-body: the write fails, the answer returns, the limit is restored
+        let mut c = Recorder::default();
+        let r = rt.block_on(with_get_send_buffer(
+            &mut c,
+            true,
+            async |c: &mut Recorder| {
+                c.write()?;
+                c.client_gone = true;
+                c.write()
+            },
+        ));
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(c.limits, vec![GET_BODY_SEND_LIMIT, SEND_BUFFER_LIMIT]);
+        assert_eq!(c.limits.last(), Some(&SEND_BUFFER_LIMIT));
+    }
+
+    /// Any other request leaves the connection's 16 KiB limit untouched (no raise, no set).
+    #[test]
+    fn only_a_get_raises_the_send_buffer() {
+        let rt = rt();
+        for head in [
+            &b"PUT /b/k HTTP/1.1\r\n"[..],
+            b"HEAD /b/k HTTP/1.1\r\n",
+            b"DELETE /b/k HTTP/1.1\r\n",
+            b"GETX / HTTP/1.1\r\n",
+        ] {
+            assert!(!is_get(head), "{}", String::from_utf8_lossy(head));
+            let mut c = Recorder::default();
+            rt.block_on(with_get_send_buffer(
+                &mut c,
+                is_get(head),
+                async |_: &mut Recorder| (),
+            ));
+            assert!(c.limits.is_empty());
+        }
+        assert!(is_get(b"GET /b/k HTTP/1.1\r\n"));
+        assert_eq!(GET_BODY_SEND_LIMIT, 1024 * 1024);
+        assert_eq!(SEND_BUFFER_LIMIT, 16 * 1024);
     }
 }

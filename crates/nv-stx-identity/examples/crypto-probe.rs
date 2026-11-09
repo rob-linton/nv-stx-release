@@ -357,9 +357,13 @@ fn main() -> ExitCode {
 /// WP-M0-10 task 3: `kms-mtls-v1` between an aarch64 card build and an x86_64 workstation build (CT-KEY-05,
 /// CT-KEY-06, CT-KEY-35 wire capture, CT-ID-27, CT-ID-28).
 ///
-/// - `tls-server --port P [--accept N] [--classical-server | --ticket-server]`: listens on **127.0.0.1:P only** (port
-///   1-65535; no wildcard or other address), serves N connections with `kms_server_config` (or one of the two test
-///   servers, never a product configuration: X25519 only, or a ticket-issuing non-KMS server), one JSON line each.
+/// - `tls-server --port P [--accept N] [--classical-server | --ticket-server] [--audit-out FILE]`: listens on
+///   **127.0.0.1:P only** (port 1-65535; no wildcard or other address), serves N connections with `kms_server_config`
+///   (or one of the two test servers, never a product configuration: X25519 only, or a ticket-issuing non-KMS server),
+///   one JSON line each. `--audit-out FILE` appends one `kms.downgrade.rejected` line per refused handshake
+///   ([`super::kms_audit`]). That is **feasibility-level evidence only** (WP-M0-10 / CT-KMS-15 / EX-M0-11): a JSONL file,
+///   not an A1 audit record committed with a K1 quorum entry (SEAM-22 §3.16, §3.23); the product emitter stays owed with
+///   `services/nv-stx-kms` (DEV-3).
 /// - `tls-client --port P [--classical | --aes128 | --tls12 | --early-data | --expect-refused |
 ///   --early-data-foreign --ticket-port Q | --resumption --ticket-port Q]`: connects to 127.0.0.1:P (the SSH forward's
 ///   local end). Default: hybrid client, must pass. `--classical` (T3.2) and `--aes128` (T3.3): test clients, must be
@@ -400,6 +404,8 @@ mod task3 {
     use rustls::{
         ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     };
+
+    use super::kms_audit;
 
     pub(crate) const PKI_LABEL: &[u8] = b"nv-stx/wp-m0-10/task3/test-pki/v1";
     const SERVER_NAME: &str = "kms.test";
@@ -618,7 +624,19 @@ mod task3 {
     }
 
     /// Serves one connection: handshake, profile check, HELLO echo. `Ok(line)` for a pass or a refusal.
+    #[cfg(test)]
     pub(crate) fn serve_one(listener: &TcpListener, cfg: &Arc<ServerConfig>) -> R<String> {
+        serve_one_audited(listener, cfg, None)
+    }
+
+    /// `serve_one`, appending one `kms.downgrade.rejected` line to `audit` for a refused handshake (a rustls
+    /// `PeerIncompatible` of [`kms_audit::handshake_cause`], or `ID_PROFILE_DOWNGRADE` from the post-handshake check).
+    /// Any other failure writes nothing. A line that cannot be written is an error, never a silent pass.
+    pub(crate) fn serve_one_audited(
+        listener: &TcpListener,
+        cfg: &Arc<ServerConfig>,
+        audit: Option<&kms_audit::AuditOut>,
+    ) -> R<String> {
         let (tcp, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
         tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
         tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
@@ -626,13 +644,21 @@ mod task3 {
         let mut s = StreamOwned::new(conn, tcp);
         while s.conn.is_handshaking() {
             if let Err(e) = s.conn.complete_io(&mut s.sock) {
+                if let (Some(out), Some(cause)) = (audit, kms_audit::handshake_cause(&e)) {
+                    out.refused(cause)?;
+                }
                 return Ok(json_refused("server", &e.to_string()));
             }
         }
         // SEAM-13 INV-ID-30: the server checks the negotiated profile before any application data.
         let n = match verify_negotiated(&s.conn, TlsProfile::KmsMtlsV1) {
             Ok(n) => n,
-            Err(e) => return Ok(json_refused("server", &e.to_string())),
+            Err(e) => {
+                if let (Some(out), Some(cause)) = (audit, kms_audit::profile_cause(&e)) {
+                    out.refused(cause)?;
+                }
+                return Ok(json_refused("server", &e.to_string()));
+            }
         };
         let mut buf = [0u8; 13];
         s.read_exact(&mut buf)
@@ -800,14 +826,21 @@ mod task3 {
             } else {
                 ServerKind::Kms
             };
+            let audit = match args.iter().position(|a| a == "--audit-out") {
+                Some(i) => Some(kms_audit::AuditOut::open(std::path::Path::new(
+                    args.get(i + 1).ok_or("--audit-out FILE")?,
+                ))?),
+                None => None,
+            };
             let cfg = Arc::new(server_config_for(&test_pki(PKI_LABEL)?, kind)?);
             let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
                 .map_err(|e| format!("NO DATA: bind 127.0.0.1:{port}: {e}"))?;
             println!(
-                "{{\"role\":\"server\",\"kind\":\"{kind:?}\",\"listening\":\"127.0.0.1:{port}\",\"accept\":{accept}}}"
+                "{{\"role\":\"server\",\"kind\":\"{kind:?}\",\"listening\":\"127.0.0.1:{port}\",\"accept\":{accept},\"audit_out\":{}}}",
+                audit.is_some()
             );
             for _ in 0..accept {
-                println!("{}", serve_one(&listener, &cfg)?);
+                println!("{}", serve_one_audited(&listener, &cfg, audit.as_ref())?);
             }
             Ok(true)
         };
@@ -838,12 +871,17 @@ mod task3 {
 
     /// T3.5: a test client with early data and resumption on gets a ticket from the non-KMS ticket server, then
     /// reaches the KMS server under the same name, offering 0-RTT with that ticket. The KMS server must accept no
-    /// early data and must not resume; the full handshake still passes.
+    /// early data and must not resume; the full handshake still passes. A run that never offered 0-RTT proves nothing
+    /// about refusing it, so it fails (XO, 8 Nov 2026: #994's early-data half was missed that way).
     pub(crate) fn early_data_foreign(port: u16, ticket: u16) -> R<(Vec<String>, bool)> {
         let cfg = Arc::new(client_config(&test_pki(PKI_LABEL)?, Mode::EarlyData)?);
         let (a, _) = connect_once(ticket, &cfg, false)?;
         let (b, early) = connect_once(port, &cfg, true)?;
-        let ok = pass(&a) && pass(&b) && !early && b.contains("\"resumed\":false");
+        let ok = pass(&a)
+            && pass(&b)
+            && b.contains("\"early_data_offered\":true")
+            && !early
+            && b.contains("\"resumed\":false");
         Ok((vec![a, b], ok))
     }
 
@@ -940,6 +978,211 @@ mod task3 {
                 eprintln!("crypto-probe tls-client: {e}");
                 ExitCode::FAILURE
             }
+        }
+    }
+}
+
+/// The `--audit-out` emitter of `tls-server` (WP-M0-10 / CT-KMS-15 / EX-M0-11; XO ruling of 8 November 2026): one
+/// SEAM-18 `kms.downgrade.rejected` event per handshake the KMS server refused, as SEAM-22 §3.16's post-handshake check
+/// row and SEAM-15 §3.12.2 require of the server side.
+///
+/// **Feasibility-level evidence only.** Each event is one JSON line in an append-only file, not an A1 audit record
+/// committed in the same K1 quorum entry (`AuditOnly`) that SEAM-22 §3.16 and §3.23 require, and nothing here is a
+/// kernel `AuditAdmission`, a sealed `AuditBatch` or an `AuditRef`. The product emitter stays owed with
+/// `services/nv-stx-kms` (DEV-3, WP-D3-14).
+///
+/// - Refused handshake: a rustls `Error::PeerIncompatible` of `NoKxGroupsInCommon`, `NoCipherSuitesInCommon`,
+///   `SupportedVersionsExtensionRequired` or `Tls12NotOfferedOrEnabled` from the handshake, or
+///   `TlsProfileError::Downgrade` (`ID_PROFILE_DOWNGRADE`) from `verify_negotiated`. Any other failure (a bad
+///   certificate, a reset, a timeout) writes no line.
+/// - Line: `{"kind":"kms.downgrade.rejected","kind_code":262145,"cause":"<cause>","envelope_b64":"<base64>"}`, the
+///   envelope one `nvstx.audit.v1` event built with `nv_stx_telemetry::audit::encode`. The kind's code and name come
+///   only from the registry (`schemas/telemetry/audit-kinds.v1.toml` through the generated
+///   `nv_stx_telemetry::audit::kinds::KMS_DOWNGRADE_REJECTED`), never a literal here.
+/// - Envelope (the golden `kind-kms-downgrade-rejected` of `tools/fixture-ref/telemetry/audit_ref.py` has the same
+///   shape): stream K1 at system scope (no namespace is known before HELLO); source live, service `SERVICE`
+///   (`kms-feasibility`), on a **public placeholder** `NodeId` derived from a fixed label (this probe has no admitted
+///   node identity); actor System `SERVICE`; target system scope; action `ACTION_HANDSHAKE` (1); outcome denied
+///   `ID_PROFILE_DOWNGRADE`; clock unqualified;
+///   RuntimeObserved; production; no request ID (no frame was read) and no `details` member (SEAM-22's
+///   `KmsDowngradeRejected` is owed). The event ID is 16 random bytes from the OS CSPRNG (an example holds no
+///   `AuditEventId` mint grant).
+/// - File: opened append-only (`O_APPEND`), created mode 0600; each line is written whole, then `fsync`ed before
+///   the server goes on.
+pub(crate) mod kms_audit {
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use aws_lc_rs::digest;
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    use nv_stx_identity::tls::TlsProfileError;
+    use nv_stx_telemetry::audit::kinds::{KMS_DOWNGRADE_REJECTED, KindName};
+    use nv_stx_telemetry::audit::proto::{
+        self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_outcome::Outcome,
+        audit_source::Source, mode_stamp::Mode,
+    };
+    use nv_stx_telemetry::audit::{SCHEMA_VERSION, encode};
+    use rustls::PeerIncompatible;
+
+    /// The kind, from the registry (SEAM-18 §3.6).
+    pub(crate) const KIND: u32 = KMS_DOWNGRADE_REJECTED;
+    /// The denial reason: SEAM-13's profile-check code (`TlsProfileError::code`), for both classes of refusal.
+    pub(crate) const REASON: &str = "ID_PROFILE_DOWNGRADE";
+    /// `action`: the transport handshake. Provisional: SEAM-22 has no KMS action-code table yet, and no nvkms/1 frame
+    /// was read, so there is no operation to name. Never 0 (SEAM-18 §3.5).
+    pub(crate) const ACTION_HANDSHAKE: u32 = 1;
+    /// The source's and the System actor's `service`.
+    pub(crate) const SERVICE: &str = "kms-feasibility";
+    /// The label of the public placeholder `NodeId` (the first 16 bytes of its SHA-256); it names no admitted node.
+    const NODE_LABEL: &[u8] = b"nv-stx/wp-m0-10/kms-feasibility/node/v1";
+
+    /// The audited cause of a handshake error, or `None` for every other failure.
+    pub(crate) fn handshake_cause(e: &io::Error) -> Option<&'static str> {
+        match e.get_ref()?.downcast_ref::<rustls::Error>()? {
+            rustls::Error::PeerIncompatible(p) => match p {
+                PeerIncompatible::NoKxGroupsInCommon => Some("NoKxGroupsInCommon"),
+                PeerIncompatible::NoCipherSuitesInCommon => Some("NoCipherSuitesInCommon"),
+                PeerIncompatible::SupportedVersionsExtensionRequired => {
+                    Some("SupportedVersionsExtensionRequired")
+                }
+                PeerIncompatible::Tls12NotOfferedOrEnabled => Some("Tls12NotOfferedOrEnabled"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The audited cause of a post-handshake profile failure: `ID_PROFILE_DOWNGRADE`.
+    pub(crate) fn profile_cause(e: &TlsProfileError) -> Option<&'static str> {
+        matches!(e, TlsProfileError::Downgrade(_)).then_some(e.code())
+    }
+
+    /// RFC 4648 §4 base64 with padding.
+    pub(crate) fn b64(bytes: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for c in bytes.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(c.get(1).copied().unwrap_or(0)) << 8)
+                | u32::from(c.get(2).copied().unwrap_or(0));
+            for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+                if i <= c.len() {
+                    out.push(char::from(A[((n >> shift) & 0x3f) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// The `kms.downgrade.rejected` event, unencoded.
+    pub(crate) fn event(event_id: [u8; 16], node: [u8; 16], occurred_unix_ns: i64) -> AuditEvent {
+        let system = TelemetryScope {
+            kind: proto::ScopeKind::System as i32,
+            ..Default::default()
+        };
+        AuditEvent {
+            schema_version: SCHEMA_VERSION,
+            event_id: event_id.to_vec(),
+            kind_code: KIND,
+            stream: Some(proto::AuditStreamRef {
+                scope: Some(system.clone()),
+                stream_kind: proto::StreamKind::K1 as i32,
+                partition: vec![],
+            }),
+            occurred_unix_ns,
+            clock: Some(proto::ClockQualityStamp {
+                state: proto::ClockState::Unqualified as i32,
+                uncertainty_ns: None,
+                policy_generation: 0,
+            }),
+            source: Some(proto::AuditSource {
+                source: Some(Source::Live(proto::LiveSource {
+                    node_id: node.to_vec(),
+                    service: SERVICE.into(),
+                    boot_epoch: 0,
+                })),
+            }),
+            actor: Some(proto::Actor {
+                actor: Some(ActorForm::System(proto::SystemActor {
+                    service: SERVICE.into(),
+                })),
+            }),
+            target: Some(proto::AuditTarget {
+                scope: Some(system),
+                ..Default::default()
+            }),
+            action: ACTION_HANDSHAKE,
+            outcome: Some(proto::AuditOutcome {
+                outcome: Some(Outcome::Denied(proto::Denied {
+                    reason: REASON.into(),
+                })),
+            }),
+            claim_class: proto::ClaimClass::RuntimeObserved as i32,
+            mode: Some(proto::ModeStamp {
+                mode: Some(Mode::Production(proto::Production {})),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The append-only JSONL audit file of one `tls-server` run.
+    pub(crate) struct AuditOut {
+        file: File,
+        node: [u8; 16],
+        rng: SystemRandom,
+    }
+
+    impl AuditOut {
+        /// Opens `path` append-only, creating it with mode 0600.
+        pub(crate) fn open(path: &Path) -> Result<Self, String> {
+            let file = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("--audit-out {}: {e}", path.display()))?;
+            let mut node = [0u8; 16];
+            node.copy_from_slice(&digest::digest(&digest::SHA256, NODE_LABEL).as_ref()[..16]);
+            Ok(Self {
+                file,
+                node,
+                rng: SystemRandom::new(),
+            })
+        }
+
+        /// Appends one line for a refused handshake of `cause` and `fsync`s it.
+        pub(crate) fn refused(&self, cause: &'static str) -> Result<(), String> {
+            let mut id = [0u8; 16];
+            self.rng
+                .fill(&mut id)
+                .map_err(|_| "audit: the CSPRNG gave no event ID".to_string())?;
+            if id.iter().all(|b| *b == 0) {
+                return Err("audit: the CSPRNG gave an all-zero event ID".into());
+            }
+            // The probe has no SEAM-06 trusted time source, so `occurred_unix_ns` is the host wall clock and the
+            // event's clock is stamped Unqualified; SEAM-18 orders events by stream sequence, never by this value,
+            // and nothing decides on it (the nv-stx-testkit SystemClock precedent).
+            #[allow(clippy::disallowed_methods)]
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| format!("audit: clock before the epoch: {e}"))?;
+            let ns = i64::try_from(now.as_nanos()).map_err(|_| "audit: clock out of range")?;
+            let bytes = encode(&event(id, self.node, ns))
+                .map_err(|e| format!("audit: envelope refused: {}", e.reason()))?;
+            let line = format!(
+                "{{\"kind\":\"{}\",\"kind_code\":{KIND},\"cause\":\"{cause}\",\"envelope_b64\":\"{}\"}}\n",
+                KindName(KIND),
+                b64(&bytes)
+            );
+            let mut f = &self.file;
+            f.write_all(line.as_bytes())
+                .map_err(|e| format!("audit: write: {e}"))?;
+            f.sync_all().map_err(|e| format!("audit: fsync: {e}"))
         }
     }
 }
@@ -1291,6 +1534,29 @@ mod task3_tests {
         );
     }
 
+    /// T3.5's verdict fails when 0-RTT was never offered: with the KMS server in the ticket server's place the client
+    /// holds no ticket, offers nothing, and every handshake passes, yet the expectation is not met.
+    #[test]
+    fn task3_early_data_never_offered_is_not_a_pass() {
+        let (tp, th) = server(1);
+        let (port, h) = server(1);
+        let (lines, ok) = early_data_foreign(port, tp).expect("run");
+        th.join().expect("join");
+        h.join().expect("join");
+        assert!(
+            lines.iter().all(|l| l.contains("\"outcome\":\"pass\"")),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("\"early_data_offered\":false"),
+            "{lines:?}"
+        );
+        assert!(
+            !ok,
+            "a run that never offered 0-RTT must not pass: {lines:?}"
+        );
+    }
+
     /// T3.7 (CT-KEY-06; INV-KEY-16): holding the ticket server's tickets, the product client config never resumes or
     /// offers early data, from the same instance (scope A) or a fresh one (scope B). Wire DENY: its next ClientHello
     /// carries no pre_shared_key (41) or early_data (42) extension. Control: a test config with resumption on carries
@@ -1335,5 +1601,279 @@ mod task3_tests {
         assert!(parse_port(&s(&["--port", "0"])).is_err());
         assert!(parse_port(&s(&["--port", "7499", "--bind", "0.0.0.0"])).is_err());
         assert!(parse_port(&s(&[])).is_err());
+    }
+
+    // ---- `--audit-out`: feasibility-level `kms.downgrade.rejected` (WP-M0-10 / CT-KMS-15 / EX-M0-11) ----
+
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use nv_stx_identity::tls::{DowngradeDetail, TlsProfileError};
+    use nv_stx_telemetry::audit::kinds::KMS_DOWNGRADE_REJECTED;
+    use nv_stx_telemetry::audit::proto::{StreamKind, audit_outcome::Outcome};
+    use nv_stx_telemetry::audit::{DecodedAuditEvent, decode};
+
+    use super::kms_audit::{self, AuditOut};
+
+    /// The kind code nv-stx3 confirmed for the row (8 November 2026), written here as a literal so a registry edit
+    /// that renumbers the kind turns these tests red.
+    const CONFIRMED_CODE: u32 = 0x0004_0001;
+
+    /// A fresh audit-file path for one test (the test removes it); a leftover from an earlier run is removed first,
+    /// so a line counted is always this run's.
+    fn audit_path(test: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "crypto-probe-kms-audit-{test}-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// A KMS server (the product `kms_server_config`) serving `accept` connections with `--audit-out path`.
+    fn audited_server(accept: usize, path: &Path) -> (u16, thread::JoinHandle<Vec<String>>) {
+        let out = AuditOut::open(path).expect("audit-out");
+        let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let cfg = Arc::new(server_config(&test_pki(PKI_LABEL).expect("pki")).expect("cfg"));
+        let h = thread::spawn(move || {
+            (0..accept)
+                .map(|_| serve_one_audited(&l, &cfg, Some(&out)).expect("serve"))
+                .collect()
+        });
+        (port, h)
+    }
+
+    /// RFC 4648 §4 base64 decoding, written apart from the emitter's encoder.
+    fn unb64(s: &str) -> Vec<u8> {
+        let val = |c: u8| -> u32 {
+            match c {
+                b'A'..=b'Z' => u32::from(c - b'A'),
+                b'a'..=b'z' => u32::from(c - b'a') + 26,
+                b'0'..=b'9' => u32::from(c - b'0') + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => panic!("not base64: {c:#x}"),
+            }
+        };
+        assert_eq!(s.len() % 4, 0, "padded base64: {s}");
+        let mut out = Vec::new();
+        for q in s.as_bytes().chunks(4) {
+            let pad = q.iter().filter(|c| **c == b'=').count();
+            let n = q.iter().take(4 - pad).fold(0u32, |n, c| (n << 6) | val(*c)) << (6 * pad);
+            out.extend(&n.to_be_bytes()[1..4 - pad]);
+        }
+        out
+    }
+
+    /// The audit file's lines: each one JSON object (serde_json) with exactly the four fields, whose envelope the
+    /// SEAM-18 codec accepts.
+    fn audit_lines(path: &Path) -> Vec<(serde_json::Value, DecodedAuditEvent)> {
+        let text = std::fs::read_to_string(path).expect("read audit file");
+        assert!(text.is_empty() || text.ends_with('\n'), "{text}");
+        text.lines()
+            .map(|l| {
+                let v: serde_json::Value =
+                    serde_json::from_str(l).expect("one JSON object per line");
+                let o = v.as_object().expect("object");
+                let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(keys, ["cause", "envelope_b64", "kind", "kind_code"], "{l}");
+                let bytes = unb64(v["envelope_b64"].as_str().expect("envelope_b64"));
+                let d =
+                    decode(&bytes).unwrap_or_else(|e| panic!("envelope refused: {}", e.reason()));
+                assert_eq!(d.bytes(), bytes.as_slice());
+                (v, d)
+            })
+            .collect()
+    }
+
+    /// One audit line of `cause`: the registry kind (its confirmed code), the K1 stream, action 1, denied
+    /// `ID_PROFILE_DOWNGRADE`, and no details member (owed).
+    fn assert_line(v: &serde_json::Value, d: &DecodedAuditEvent, cause: &str) {
+        assert_eq!(v["kind"], "kms.downgrade.rejected", "{v}");
+        assert_eq!(v["kind_code"], u64::from(CONFIRMED_CODE), "{v}");
+        assert_eq!(v["cause"], cause, "{v}");
+        let ev = d.event();
+        assert_eq!(ev.kind_code, KMS_DOWNGRADE_REJECTED);
+        assert_eq!(ev.kind_code, CONFIRMED_CODE);
+        assert_eq!(d.kind().to_string(), "kms.downgrade.rejected");
+        assert_eq!(
+            ev.stream.as_ref().map(|s| s.stream_kind),
+            Some(StreamKind::K1 as i32)
+        );
+        assert_eq!(ev.action, kms_audit::ACTION_HANDSHAKE);
+        assert_ne!(ev.action, 0);
+        match ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+            Some(Outcome::Denied(x)) => assert_eq!(x.reason, "ID_PROFILE_DOWNGRADE"),
+            other => panic!("not denied: {other:?}"),
+        }
+        assert!(ev.details.is_none(), "details are owed");
+    }
+
+    /// The base64 encoder against the RFC 4648 §10 test vectors, and the test decoder against the encoder.
+    #[test]
+    fn kms_audit_base64_rfc4648_vectors() {
+        for (raw, enc) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(kms_audit::b64(raw.as_bytes()), enc);
+            assert_eq!(unb64(enc), raw.as_bytes());
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(unb64(&kms_audit::b64(&all)), all);
+    }
+
+    /// The audited causes: the four rustls `PeerIncompatible` refusals and `ID_PROFILE_DOWNGRADE` (the
+    /// post-handshake check, which the product server config cannot reach on loopback, so it is shown here); any
+    /// other rustls error, and an I/O error with no rustls error inside, is not audited.
+    #[test]
+    fn kms_audit_causes_are_the_refusals_only() {
+        use rustls::{CertificateError, PeerIncompatible as P};
+        let io = |e: rustls::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        for (p, want) in [
+            (P::NoKxGroupsInCommon, "NoKxGroupsInCommon"),
+            (P::NoCipherSuitesInCommon, "NoCipherSuitesInCommon"),
+            (
+                P::SupportedVersionsExtensionRequired,
+                "SupportedVersionsExtensionRequired",
+            ),
+            (P::Tls12NotOfferedOrEnabled, "Tls12NotOfferedOrEnabled"),
+        ] {
+            assert_eq!(
+                kms_audit::handshake_cause(&io(rustls::Error::PeerIncompatible(p))),
+                Some(want)
+            );
+        }
+        assert_eq!(
+            kms_audit::handshake_cause(&io(rustls::Error::PeerIncompatible(
+                P::NullCompressionRequired
+            ))),
+            None
+        );
+        assert_eq!(
+            kms_audit::handshake_cause(&io(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))),
+            None
+        );
+        assert_eq!(
+            kms_audit::handshake_cause(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            None
+        );
+        let downgrade = TlsProfileError::Downgrade(DowngradeDetail::Incomplete);
+        assert_eq!(kms_audit::REASON, downgrade.code());
+        assert_eq!(
+            kms_audit::profile_cause(&downgrade),
+            Some("ID_PROFILE_DOWNGRADE")
+        );
+    }
+
+    /// CT-KMS-15 DENY bracketed by PRESERVE: on one audited KMS server, a hybrid client passes, an X25519-only client
+    /// is refused, and a hybrid client passes again. Exactly one line is written, for the refusal
+    /// (`NoKxGroupsInCommon`), and its envelope decodes to the new kind.
+    #[test]
+    fn kms_audit_classical_client_refused_writes_one_line() {
+        let path = audit_path("classical");
+        let (port, h) = audited_server(3, &path);
+        let (before, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let (bad, _) = connect_once(port, &client(Mode::Classical), false).expect("classical");
+        let (after, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let s = h.join().expect("join");
+        let lines = audit_lines(&path);
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        std::fs::remove_file(&path).expect("remove");
+        assert!(before.contains("\"outcome\":\"pass\"") && s[0].contains("\"outcome\":\"pass\""));
+        assert!(
+            bad.contains("\"outcome\":\"refused\"") && s[1].contains("\"outcome\":\"refused\"")
+        );
+        assert!(after.contains("\"outcome\":\"pass\"") && s[2].contains("\"outcome\":\"pass\""));
+        assert_eq!(mode, 0o600);
+        assert_eq!(lines.len(), 1, "exactly one line: {lines:?}");
+        assert_line(&lines[0].0, &lines[0].1, "NoKxGroupsInCommon");
+    }
+
+    /// CT-KMS-15 DENY bracketed by PRESERVE: a raw TLS 1.2 ClientHello (no `supported_versions`) is refused with a
+    /// `protocol_version` alert between two passing hybrid handshakes, and writes exactly one line
+    /// (`SupportedVersionsExtensionRequired`).
+    #[test]
+    fn kms_audit_tls12_client_hello_refused_writes_one_line() {
+        let path = audit_path("tls12");
+        let (port, h) = audited_server(3, &path);
+        let (before, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let (line, alert) = tls12_probe(port).expect("tls12");
+        let (after, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let s = h.join().expect("join");
+        let lines = audit_lines(&path);
+        std::fs::remove_file(&path).expect("remove");
+        assert!(before.contains("\"outcome\":\"pass\"") && s[0].contains("\"outcome\":\"pass\""));
+        assert_eq!(alert, Some(70), "{line}");
+        assert!(s[1].contains("\"outcome\":\"refused\""), "{s:?}");
+        assert!(after.contains("\"outcome\":\"pass\"") && s[2].contains("\"outcome\":\"pass\""));
+        assert_eq!(lines.len(), 1, "exactly one line: {lines:?}");
+        assert_line(
+            &lines[0].0,
+            &lines[0].1,
+            "SupportedVersionsExtensionRequired",
+        );
+    }
+
+    /// ALLOW: hybrid `kms_client_config` clients pass on the audited server and write no line; the file exists,
+    /// empty, with mode 0600.
+    #[test]
+    fn kms_audit_hybrid_client_passes_and_writes_nothing() {
+        let path = audit_path("hybrid");
+        let (port, h) = audited_server(2, &path);
+        let (a, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let (b, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let s = h.join().expect("join");
+        let lines = audit_lines(&path);
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        std::fs::remove_file(&path).expect("remove");
+        assert!(
+            a.contains("\"outcome\":\"pass\"") && a.contains("\"hello\":true"),
+            "{a}"
+        );
+        assert!(b.contains("\"outcome\":\"pass\""), "{b}");
+        assert!(
+            s.iter().all(|l| l.contains("\"outcome\":\"pass\"")),
+            "{s:?}"
+        );
+        assert_eq!(mode, 0o600);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// Failures that are not a downgrade write no line: a client that does not trust the server's certificate (a
+    /// foreign test PKI) and a connection closed before its ClientHello, each between passing hybrid handshakes.
+    #[test]
+    fn kms_audit_other_failures_write_nothing() {
+        let path = audit_path("other");
+        let (port, h) = audited_server(4, &path);
+        let (before, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let foreign = Arc::new(
+            client_config(&test_pki(b"another label").expect("pki"), Mode::Hybrid).expect("cfg"),
+        );
+        let (bad_cert, _) = connect_once(port, &foreign, false).expect("foreign");
+        drop(
+            std::net::TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                .expect("connect"),
+        );
+        let (after, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let s = h.join().expect("join");
+        let lines = audit_lines(&path);
+        std::fs::remove_file(&path).expect("remove");
+        assert!(before.contains("\"outcome\":\"pass\"") && s[0].contains("\"outcome\":\"pass\""));
+        assert!(bad_cert.contains("\"outcome\":\"refused\""), "{bad_cert}");
+        assert!(
+            s[1].contains("\"outcome\":\"refused\"") && s[2].contains("\"outcome\":\"refused\"")
+        );
+        assert!(after.contains("\"outcome\":\"pass\"") && s[3].contains("\"outcome\":\"pass\""));
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }

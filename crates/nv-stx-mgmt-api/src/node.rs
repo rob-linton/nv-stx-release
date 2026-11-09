@@ -31,13 +31,21 @@ pub fn services_path(node_id: &str) -> String {
 pub const ROLES: [&str; 3] = ["lb", "storage", "kms"];
 
 /// The zero-plugin host's services (S6-R11): `(service, unit, state)`. The agent answers, so it is `running`; the
-/// role services are not installed.
-const EMPTY_HOST_SERVICES: [(&str, &str, &str); 4] = [
+/// role services are not installed, and so is the CP-023 provider process until node.toml's interim `[providers]`
+/// hosts it (S1.18 slice 1; the agent then reports its session state in the same entry).
+const EMPTY_HOST_SERVICES: [(&str, &str, &str); 5] = [
     ("nv-stx-agent", "nv-stx-agent.service", "running"),
     ("nv-stx-lb", "nv-stx-lb.service", "not_installed"),
     ("nv-stx-storage", "nv-stx-storage.service", "not_installed"),
     ("nv-stx-kms", "nv-stx-kms.service", "not_installed"),
+    (CP023_PROVIDER_SERVICE, CP023_PROVIDER_UNIT, "not_installed"),
 ];
+
+/// The CP-023 provider process's service name in the services list (SEAM-19 §3.2 `nv-stx-provider@<instance>`).
+pub const CP023_PROVIDER_SERVICE: &str = "nv-stx-provider@cp-023";
+
+/// Its systemd unit.
+pub const CP023_PROVIDER_UNIT: &str = "nv-stx-provider@cp-023.service";
 
 /// The zero-plugin host's roles: each of [`ROLES`] unassigned and not ready. The one source the readiness, node view,
 /// node roles and system health role lists derive from (S6-R11), so they cannot disagree.
@@ -75,7 +83,8 @@ pub struct NodeService {
     pub service: String,
     /// Its systemd unit, e.g. `nv-stx-agent.service`.
     pub unit: String,
-    /// `running` or `not_installed`.
+    /// `running`, `not_installed`, or `unavailable`: a hosted provider process (S1.18 slice 1) the agent holds no
+    /// `nvpv/1` session with, including before its first connect.
     pub state: String,
 }
 
@@ -106,7 +115,7 @@ impl NodeRoles {
 pub struct NodeServices {
     /// This node's ID text.
     pub node_id: String,
-    /// The agent and the three role services.
+    /// The agent, the three role services and the CP-023 provider process.
     pub services: Vec<NodeService>,
 }
 
@@ -318,7 +327,9 @@ mod tests {
                 {"service": "nv-stx-agent", "unit": "nv-stx-agent.service", "state": "running"},
                 {"service": "nv-stx-lb", "unit": "nv-stx-lb.service", "state": "not_installed"},
                 {"service": "nv-stx-storage", "unit": "nv-stx-storage.service", "state": "not_installed"},
-                {"service": "nv-stx-kms", "unit": "nv-stx-kms.service", "state": "not_installed"}]})
+                {"service": "nv-stx-kms", "unit": "nv-stx-kms.service", "state": "not_installed"},
+                {"service": "nv-stx-provider@cp-023", "unit": "nv-stx-provider@cp-023.service",
+                 "state": "not_installed"}]})
         );
         assert_eq!(
             serde_json::from_value::<NodeRoles>(r).unwrap(),

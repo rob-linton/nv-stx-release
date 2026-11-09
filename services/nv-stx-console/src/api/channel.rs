@@ -1210,8 +1210,14 @@ fn on_response(
         }
         (s, Some(e), _) if s >= 400 => {
             let code = ErrorCode::from_wire(e.code)?;
-            // SEAM-20 INV-ERR-13: an outcome the card could not confirm is not a refusal
-            if code == err::ERR_OUTCOME_UNKNOWN {
+            // SEAM-20 INV-ERR-13: an outcome the card could not confirm is not a refusal. Nor is a stale refusal of a
+            // first send (key 6 the stored revision): the card may hold the change already, applied from an older
+            // session whose answer was lost (#1244 review M2), so the change stays pending, the session closes and
+            // the next HELLO's revision settles it. A stale refusal of the replay (key 6 = proposed) proves the card
+            // holds another set at that revision: refused.
+            let ambiguous =
+                code == con::CON_BINDING_STALE && st.delegation_revision != o.pending.proposed;
+            if code == err::ERR_OUTCOME_UNKNOWN || ambiguous {
                 (Settled::Unknown, None)
             } else {
                 (Settled::Refused(code), None)

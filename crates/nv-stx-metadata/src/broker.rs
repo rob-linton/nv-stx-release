@@ -1,0 +1,469 @@
+//! SEAM-03 OD-MD-09: the broker protocol v1 on `storage.broker.local` (SEAM-12 listener 0x0026), the local channel by
+//! which nv-stx-agent's management host reaches the CP-019 broker in nv-stx-storage (never `nvrpc/1`, SEAM-08
+//! OD-RPC-18 (b)). v1 carries one read-only operation, the §3.11 search with a `KeyPrefix` filter over one bucket
+//! (`POST /v1/search`, S4.2 slice c).
+//!
+//! - **Frame:** an 8-byte header, `b"NVMB"` and the body length as a big-endian `u32`, then the prost body. The header
+//!   is checked against the direction's bound ([`REQUEST_MAX`], [`ANSWER_MAX`]) before any body byte is read or
+//!   allocated. One request is in flight per connection.
+//! - **Request:** the session-verified principal, the namespace the caller selected (a selection, never authority:
+//!   CP-019 admits it only through that principal's `Active` membership, INV-MD-02), an optional 32-byte trace and the
+//!   search. A request never carries a role: the broker takes the peer's role from the socket (`SO_PEERCRED`).
+//! - **Answer:** one page, or one registered refusal code.
+//!
+//! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
+//! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
+//! prost mirrors in [`pb`] are hand-written from `schemas/rpc/md-broker.v1.proto` and held to it by the golden fixtures
+//! in `schemas/rpc/fixtures/md-broker/v1/` (`tools/fixture-ref/md_broker.py`). No I/O here (INV-MD-59).
+
+use core::num::NonZeroU16;
+
+use nv_stx_errors::ErrorCode;
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::name::BucketName;
+use prost::Message;
+
+/// The frame magic.
+pub const FRAME_MAGIC: [u8; 4] = *b"NVMB";
+/// The frame header length: magic and a big-endian `u32` body length.
+pub const FRAME_HEADER_LEN: usize = 8;
+/// The largest request body.
+pub const REQUEST_MAX: u32 = 64 * 1024;
+/// The largest answer body.
+pub const ANSWER_MAX: u32 = 4 * 1024 * 1024;
+/// The largest search page (SEAM-03 §3.11 `page_size` 1..=1000).
+pub const SEARCH_PAGE_MAX: u16 = 1000;
+/// The longest key prefix: an S3 object key's bound (SEAM-02 `ObjectKey`, 1,024 bytes).
+pub const KEY_PREFIX_MAX: usize = 1024;
+/// The longest continuation token a request may carry (SEAM-03 §3.10: a sealed payload of at most 2,048 bytes plus
+/// its envelope).
+pub const CURSOR_MAX: usize = 4096;
+/// The longest stored ETag (§3.6.11 R3).
+pub const ETAG_MAX: usize = 64;
+
+/// A refused broker message: malformed, out of bounds or of an unknown shape. Rendered as `ERR_MALFORMED_MESSAGE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrokerReject {
+    /// The rule broken (static text, never a value).
+    pub why: &'static str,
+}
+
+impl core::fmt::Display for BrokerReject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "broker message refused: {}", self.why)
+    }
+}
+
+impl std::error::Error for BrokerReject {}
+
+fn reject(why: &'static str) -> BrokerReject {
+    BrokerReject { why }
+}
+
+/// The frame header of a body of `len` bytes.
+///
+/// # Errors
+/// A body longer than `max`.
+pub fn frame_header(len: usize, max: u32) -> Result<[u8; FRAME_HEADER_LEN], BrokerReject> {
+    let n = u32::try_from(len).map_err(|_| reject("frame body over its bound"))?;
+    if n > max {
+        return Err(reject("frame body over its bound"));
+    }
+    let mut h = [0u8; FRAME_HEADER_LEN];
+    h[..4].copy_from_slice(&FRAME_MAGIC);
+    h[4..].copy_from_slice(&n.to_be_bytes());
+    Ok(h)
+}
+
+/// The body length a frame header announces, checked against `max` before any body byte is read.
+///
+/// # Errors
+/// Another magic, or a length over `max`.
+pub fn read_frame_header(h: &[u8; FRAME_HEADER_LEN], max: u32) -> Result<usize, BrokerReject> {
+    // SEAM-03 INV-MD-08: bounded before allocation; a peer cannot make the reader allocate past the direction's bound
+    if h[..4] != FRAME_MAGIC {
+        return Err(reject("not a broker frame"));
+    }
+    let n = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+    if n > max {
+        return Err(reject("frame body over its bound"));
+    }
+    usize::try_from(n).map_err(|_| reject("frame body over its bound"))
+}
+
+/// One broker request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrokerRequest {
+    /// The principal of the verified management session (never a body field of the route).
+    pub principal: PrincipalId,
+    /// The namespace the caller selected: a selection, admitted by CP-019 only through the principal's membership.
+    pub scope: NamespaceScope,
+    /// The W3C trace context bytes of the calling span, when there is one (SEAM-18 `TraceContext` v1).
+    pub trace: Option<[u8; 32]>,
+    /// The operation.
+    pub op: BrokerOp,
+}
+
+impl core::fmt::Debug for BrokerRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BrokerRequest")
+            .field("principal", &self.principal)
+            .field("scope", &self.scope)
+            .field("trace", &self.trace.is_some())
+            .field("op", &self.op)
+            .finish()
+    }
+}
+
+/// The broker operations of v1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrokerOp {
+    /// SEAM-03 §3.11 search, `KeyPrefix` over one bucket.
+    Search(SearchKeyPrefix),
+}
+
+/// A §3.11 search with one `KeyPrefix` filter over one named bucket, newest page first in key order.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SearchKeyPrefix {
+    /// The bucket, by name, resolved under the admitted namespace.
+    pub bucket: BucketName,
+    /// The object key prefix (0..=1,024 bytes; empty = every key).
+    pub key_prefix: Vec<u8>,
+    /// 1..=1,000 hits.
+    pub page_size: NonZeroU16,
+    /// The previous page's continuation token (kind 6), opaque.
+    pub cursor: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for SearchKeyPrefix {
+    // SEAM-02 INV-DM-34: an object key (and so a prefix) is never rendered; only its length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SearchKeyPrefix")
+            .field("bucket_len", &self.bucket.as_str().len())
+            .field("key_prefix_len", &self.key_prefix.len())
+            .field("page_size", &self.page_size)
+            .field("cursor", &self.cursor.is_some())
+            .finish()
+    }
+}
+
+/// One search hit: a current, visible object version.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    /// The exact object key.
+    pub key: Vec<u8>,
+    /// The object's logical length.
+    pub logical_length: u64,
+    /// The stored ETag (0..=64 bytes).
+    pub etag: Vec<u8>,
+    /// Milliseconds since the Unix epoch.
+    pub last_modified_ms: u64,
+}
+
+impl core::fmt::Debug for SearchHit {
+    // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SearchHit")
+            .field("key_len", &self.key.len())
+            .field("logical_length", &self.logical_length)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One search page.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SearchPage {
+    /// The hits, in key order.
+    pub hits: Vec<SearchHit>,
+    /// The continuation token of the next page, when there is one (more hits, or the budget ended the page).
+    pub next: Option<Vec<u8>>,
+}
+
+/// One broker answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrokerAnswer {
+    /// The search page.
+    Page(SearchPage),
+    /// A registered refusal (SEAM-20 code).
+    Refused(ErrorCode),
+}
+
+/// The prost mirrors of `md-broker.v1.proto` (package `nvstx.md.broker.v1`).
+pub mod pb {
+    /// `BrokerRequest`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct BrokerRequest {
+        #[prost(bytes = "vec", tag = "1")]
+        pub principal: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub tenant: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub namespace: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub trace: Vec<u8>,
+        #[prost(message, optional, tag = "10")]
+        pub search: Option<SearchKeyPrefix>,
+    }
+
+    /// `SearchKeyPrefix`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SearchKeyPrefix {
+        #[prost(bytes = "vec", tag = "1")]
+        pub bucket_name: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub key_prefix: Vec<u8>,
+        #[prost(uint32, tag = "3")]
+        pub page_size: u32,
+        #[prost(bytes = "vec", tag = "4")]
+        pub cursor: Vec<u8>,
+    }
+
+    /// `BrokerAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct BrokerAnswer {
+        #[prost(message, optional, tag = "1")]
+        pub page: Option<SearchPage>,
+        #[prost(uint32, tag = "2")]
+        pub refused: u32,
+    }
+
+    /// `SearchPage`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SearchPage {
+        #[prost(message, repeated, tag = "1")]
+        pub hits: Vec<SearchHit>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub next: Vec<u8>,
+    }
+
+    /// `SearchHit`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SearchHit {
+        #[prost(bytes = "vec", tag = "1")]
+        pub key: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub logical_length: u64,
+        #[prost(bytes = "vec", tag = "3")]
+        pub etag: Vec<u8>,
+        #[prost(uint64, tag = "4")]
+        pub last_modified_ms: u64,
+    }
+}
+
+// SEAM-03 INV-MD-38: an ID is exactly 16 bytes and never all zero; never read as a default
+fn id<T>(
+    b: &[u8],
+    from: fn([u8; 16]) -> Result<T, nv_stx_types::DomainError>,
+    why: &'static str,
+) -> Result<T, BrokerReject> {
+    let a: [u8; 16] = b.try_into().map_err(|_| reject(why))?;
+    from(a).map_err(|_| reject(why))
+}
+
+fn check_search(s: &SearchKeyPrefix) -> Result<(), BrokerReject> {
+    if s.key_prefix.len() > KEY_PREFIX_MAX {
+        return Err(reject("key_prefix is over 1,024 bytes"));
+    }
+    if s.page_size.get() > SEARCH_PAGE_MAX {
+        return Err(reject("page_size is not 1..=1000"));
+    }
+    if let Some(c) = &s.cursor
+        && (c.is_empty() || c.len() > CURSOR_MAX)
+    {
+        return Err(reject("cursor is empty or over its bound"));
+    }
+    Ok(())
+}
+
+fn check_hit(h: &SearchHit) -> Result<(), BrokerReject> {
+    if h.key.is_empty() || h.key.len() > KEY_PREFIX_MAX {
+        return Err(reject("hit key is not 1..=1,024 bytes"));
+    }
+    if h.etag.len() > ETAG_MAX {
+        return Err(reject("hit etag is over 64 bytes"));
+    }
+    Ok(())
+}
+
+/// Encodes a request after its shape check.
+///
+/// # Errors
+/// A [`BrokerReject`] for a request a reader would refuse.
+pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
+    let BrokerOp::Search(s) = &r.op;
+    check_search(s)?;
+    let w = pb::BrokerRequest {
+        principal: r.principal.as_bytes().to_vec(),
+        tenant: r.scope.tenant.as_bytes().to_vec(),
+        namespace: r.scope.namespace.as_bytes().to_vec(),
+        trace: r.trace.map(|t| t.to_vec()).unwrap_or_default(),
+        search: Some(pb::SearchKeyPrefix {
+            bucket_name: s.bucket.as_str().as_bytes().to_vec(),
+            key_prefix: s.key_prefix.clone(),
+            page_size: u32::from(s.page_size.get()),
+            cursor: s.cursor.clone().unwrap_or_default(),
+        }),
+    };
+    let bytes = w.encode_to_vec();
+    if bytes.len() > REQUEST_MAX as usize {
+        return Err(reject("request over its bound"));
+    }
+    Ok(bytes)
+}
+
+/// Decodes a request: prost, then the strict conversion and the shape check, before any read.
+///
+/// # Errors
+/// A [`BrokerReject`] for anything but one well-formed v1 request.
+pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
+    if bytes.len() > REQUEST_MAX as usize {
+        return Err(reject("request over its bound"));
+    }
+    let w = pb::BrokerRequest::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
+    let principal = id(
+        &w.principal,
+        PrincipalId::from_bytes,
+        "principal is not a 16-byte non-zero id",
+    )?;
+    let scope = NamespaceScope {
+        tenant: id(
+            &w.tenant,
+            TenantId::from_bytes,
+            "tenant is not a 16-byte non-zero id",
+        )?,
+        namespace: id(
+            &w.namespace,
+            NamespaceId::from_bytes,
+            "namespace is not a 16-byte non-zero id",
+        )?,
+    };
+    let trace = match w.trace.len() {
+        0 => None,
+        32 => {
+            let mut t = [0u8; 32];
+            t.copy_from_slice(&w.trace);
+            Some(t)
+        }
+        _ => return Err(reject("trace is not 32 bytes")),
+    };
+    let s = w.search.ok_or_else(|| reject("no operation"))?;
+    let name =
+        core::str::from_utf8(&s.bucket_name).map_err(|_| reject("bucket_name is not UTF-8"))?;
+    let bucket = BucketName::new(name).map_err(|_| reject("bucket_name is not a bucket name"))?;
+    let page_size = u16::try_from(s.page_size)
+        .ok()
+        .and_then(NonZeroU16::new)
+        .ok_or_else(|| reject("page_size is not 1..=1000"))?;
+    let search = SearchKeyPrefix {
+        bucket,
+        key_prefix: s.key_prefix,
+        page_size,
+        cursor: if s.cursor.is_empty() {
+            None
+        } else {
+            Some(s.cursor)
+        },
+    };
+    check_search(&search)?;
+    Ok(BrokerRequest {
+        principal,
+        scope,
+        trace,
+        op: BrokerOp::Search(search),
+    })
+}
+
+/// Encodes an answer after its shape check.
+///
+/// # Errors
+/// A [`BrokerReject`] for an answer a reader would refuse (a hit out of bounds, an over-long answer).
+pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
+    let w = match a {
+        BrokerAnswer::Page(p) => {
+            for h in &p.hits {
+                check_hit(h)?;
+            }
+            if p.hits.len() > usize::from(SEARCH_PAGE_MAX) {
+                return Err(reject("more than 1,000 hits"));
+            }
+            if let Some(n) = &p.next
+                && (n.is_empty() || n.len() > CURSOR_MAX)
+            {
+                return Err(reject("next is empty or over its bound"));
+            }
+            pb::BrokerAnswer {
+                page: Some(pb::SearchPage {
+                    hits: p
+                        .hits
+                        .iter()
+                        .map(|h| pb::SearchHit {
+                            key: h.key.clone(),
+                            logical_length: h.logical_length,
+                            etag: h.etag.clone(),
+                            last_modified_ms: h.last_modified_ms,
+                        })
+                        .collect(),
+                    next: p.next.clone().unwrap_or_default(),
+                }),
+                refused: 0,
+            }
+        }
+        BrokerAnswer::Refused(c) => pb::BrokerAnswer {
+            page: None,
+            refused: c.get(),
+        },
+    };
+    let bytes = w.encode_to_vec();
+    if bytes.len() > ANSWER_MAX as usize {
+        return Err(reject("answer over its bound"));
+    }
+    Ok(bytes)
+}
+
+/// Decodes an answer: exactly one of a page or a registered refusal code.
+///
+/// # Errors
+/// A [`BrokerReject`] for anything else.
+pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
+    if bytes.len() > ANSWER_MAX as usize {
+        return Err(reject("answer over its bound"));
+    }
+    let w = pb::BrokerAnswer::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
+    match (w.page, w.refused) {
+        (Some(p), 0) => {
+            if p.hits.len() > usize::from(SEARCH_PAGE_MAX) {
+                return Err(reject("more than 1,000 hits"));
+            }
+            let hits = p
+                .hits
+                .into_iter()
+                .map(|h| {
+                    let hit = SearchHit {
+                        key: h.key,
+                        logical_length: h.logical_length,
+                        etag: h.etag,
+                        last_modified_ms: h.last_modified_ms,
+                    };
+                    check_hit(&hit).map(|()| hit)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let next = if p.next.is_empty() {
+                None
+            } else if p.next.len() > CURSOR_MAX {
+                return Err(reject("next is over its bound"));
+            } else {
+                Some(p.next)
+            };
+            Ok(BrokerAnswer::Page(SearchPage { hits, next }))
+        }
+        (None, c) if c != 0 => ErrorCode::from_wire(c)
+            .map(BrokerAnswer::Refused)
+            .ok_or_else(|| reject("refused is not a registered code")),
+        _ => Err(reject("not exactly one of page and refused")),
+    }
+}
+
+#[cfg(test)]
+#[path = "broker_tests.rs"]
+mod tests;

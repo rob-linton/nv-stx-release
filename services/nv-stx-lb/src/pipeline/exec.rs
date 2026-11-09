@@ -58,7 +58,6 @@ const PLAN_WINDOW: u32 = 262_144;
 const PLAN_CREDITS: u32 = 4;
 /// (operator q44 R-E) Released relay slots are granted again in batches of this many: half the stream's slots, so
 /// storage always holds grants while the lb writes, at one event credit per batch.
-const REGRANT_BATCH: usize = relay::POOL_SLOTS / 2;
 // a relay plan's window is exactly one slot (SEAM-08 validate_plan): the GET plan's window is the slot size
 const _: () = assert!(PLAN_WINDOW == exec::RELAY_SLOT_SIZE);
 /// SEAM-09 payload class of an object body.
@@ -974,7 +973,11 @@ impl ExecClient {
                 },
                 protection: exec::PROTECTION_LOCAL_PROCESS,
                 suite: 0,
-                window_size: PLAN_WINDOW,
+                // a relay GET's window is one slot of the session's bound pool (the slot-size knob)
+                window_size: match (relay, self.peer.relay.as_ref()) {
+                    (true, Some(r)) => r.slot_size(),
+                    _ => PLAN_WINDOW,
+                },
                 initial_window_credits: PLAN_CREDITS,
                 class: PLAN_CLASS,
                 digest_alg,
@@ -1184,7 +1187,7 @@ impl ExecClient {
             }
             return None;
         };
-        let slots = r.take(relay::POOL_SLOTS, namespace);
+        let slots = r.take(r.slots(), namespace);
         match &slots {
             Some(_) if r.once(2) => {
                 tracing::info!("lb: first relay GET on this session")
@@ -1237,10 +1240,20 @@ impl ExecClient {
         );
         // relay slots whose window went to the client, not yet granted again
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
+        // the bound pool's slot size and its regrant batch: grants go in batches of half the pool, one event credit each
+        let (slot_size, regrant_batch) = self
+            .peer
+            .relay
+            .as_ref()
+            .map_or((exec::RELAY_SLOT_SIZE, 1), |r| {
+                (r.slot_size(), (r.slots() / 2).max(1))
+            });
         // the last relay window posted (its seq ends the lb's half)
         let mut last_seq = 0u32;
         // the regrant queued on the session task, not yet confirmed sent (the GET goes on writing to the client)
         let mut in_flight: Option<(EventSent, Zeroizing<Vec<u8>>)> = None;
+        // a declined GET's end of the lb's half, queued at `Accepted` and settled at the StreamEnd (`half_end`)
+        let mut closing: Option<(EventSent, Zeroizing<Vec<u8>>)> = None;
         // the head phase ends at `Accepted`; from then each frame has BODY_IDLE, with no total limit
         let mut body = false;
         loop {
@@ -1281,7 +1294,7 @@ impl ExecClient {
                         continue;
                     }
                     let e = if relay {
-                        relay_event_of(&b)?
+                        relay_event_of(&b, slot_size)?
                     } else {
                         event_of(&b)?
                     };
@@ -1325,6 +1338,23 @@ impl ExecClient {
                                     until,
                                 )
                                 .await?;
+                            }
+                            // #42 (arm64, 7 November 2026): a declined GET's half carries no grant, so it ends here,
+                            // queued and not awaited, and its close overlaps the windows instead of waiting on the
+                            // GET's tail (4.45 µs a GET at the StreamEnd). Its slots stay the stream's to storage's
+                            // terminal frame: storage never writes them, but only that frame proves it (an abort
+                            // still hands them to the drain, `Owned`'s drop)
+                            if half_end(stream.1.is_some(), relay) == HalfEnd::Accepted {
+                                let end = px::WindowReleased { seq: 0 };
+                                let body = Zeroizing::new(
+                                    event(px::stream_event::Event::WindowReleased(end))
+                                        .encode_to_vec(),
+                                );
+                                let sent = stream
+                                    .queue_event(body.clone(), true)
+                                    .await
+                                    .map_err(event_fail)?;
+                                closing = Some((sent, body));
                             }
                         }
                         px::stream_event::Event::WindowPosted(w) => {
@@ -1374,7 +1404,7 @@ impl ExecClient {
                             if let Some(Window::Slot { slot, .. }) = written {
                                 released.push(slot);
                             }
-                            if released.len() >= REGRANT_BATCH {
+                            if released.len() >= regrant_batch {
                                 if let Some(g) = s.regrant(&released) {
                                     // queued, not awaited (the bench, arm64 7 Nov: awaiting each regrant parked the GET
                                     // between client writes); the previous one is settled first, so grants stay in order
@@ -1396,17 +1426,23 @@ impl ExecClient {
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;
-                            // a relay GET's half stayed open for its grants: storage posts no more, so it closes here
-                            if stream.1.is_some() {
-                                settle(&stream, &mut in_flight).await?;
-                                let end = px::WindowReleased { seq: last_seq };
-                                send(
-                                    &stream,
-                                    event(px::stream_event::Event::WindowReleased(end)),
-                                    true,
-                                    idle(),
-                                )
-                                .await?;
+                            match half_end(stream.1.is_some(), relay) {
+                                // a relay GET's half stayed open for its grants: storage posts no more, so it closes
+                                // here
+                                HalfEnd::StreamEnd => {
+                                    settle(&stream, &mut in_flight).await?;
+                                    let end = px::WindowReleased { seq: last_seq };
+                                    send(
+                                        &stream,
+                                        event(px::stream_event::Event::WindowReleased(end)),
+                                        true,
+                                        idle(),
+                                    )
+                                    .await?;
+                                }
+                                // a declined GET's close went at `Accepted`: only its confirmation is read here
+                                HalfEnd::Accepted => settle_end(&stream, &mut closing).await?,
+                                HalfEnd::Dispatch => {}
                             }
                         }
                         ref other @ (px::stream_event::Event::WindowGrant(_)
@@ -2080,15 +2116,36 @@ fn relay_after_accepted(relay: bool, served_inline: bool) -> Result<bool, ExecFa
     }
 }
 
+/// Where a GET's lb half ends (operator q44 R-E; #42).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HalfEnd {
+    /// An inline plan: the `Dispatch` closed it.
+    Dispatch,
+    /// A relay plan storage declined: no grant will ride it, so it ends at `Accepted`.
+    Accepted,
+    /// A relayed GET: it carries the regrants and ends at storage's StreamEnd.
+    StreamEnd,
+}
+
+/// [`HalfEnd`] from whether the plan took relay slots and whether the GET is still relayed after `Accepted`
+/// ([`relay_after_accepted`]).
+fn half_end(plan_relay: bool, relay: bool) -> HalfEnd {
+    match (plan_relay, relay) {
+        (false, _) => HalfEnd::Dispatch,
+        (true, false) => HalfEnd::Accepted,
+        (true, true) => HalfEnd::StreamEnd,
+    }
+}
+
 /// [`event_of`] on a relay GET (operator q44 R-E): a window names its slot (12 bytes), never carries bytes.
-fn relay_event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
+fn relay_event_of(body: &[u8], slot_size: u32) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "an EVENT that is not a StreamEvent",
         )
     })?;
-    exec::validate_relay_event(&e).map_err(|_| {
+    exec::validate_relay_event(&e, slot_size).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "a relay StreamEvent outside its shape",
@@ -2297,12 +2354,28 @@ async fn settle(
     stream: &Stream,
     in_flight: &mut Option<(EventSent, Zeroizing<Vec<u8>>)>,
 ) -> Result<(), ExecFail> {
-    let Some((sent, body)) = in_flight.take() else {
+    settle_with(stream, in_flight, false).await
+}
+
+/// [`settle`] for a declined GET's end of the lb's half (queued at `Accepted`): sent again, it keeps its END_STREAM.
+async fn settle_end(
+    stream: &Stream,
+    closing: &mut Option<(EventSent, Zeroizing<Vec<u8>>)>,
+) -> Result<(), ExecFail> {
+    settle_with(stream, closing, true).await
+}
+
+async fn settle_with(
+    stream: &Stream,
+    queued: &mut Option<(EventSent, Zeroizing<Vec<u8>>)>,
+    end: bool,
+) -> Result<(), ExecFail> {
+    let Some((sent, body)) = queued.take() else {
         return Ok(());
     };
     match sent.sent().await {
         Ok(()) => Ok(()),
-        Err(EventError::NoCredit) => send_body(stream, body, false, idle()).await,
+        Err(EventError::NoCredit) => send_body(stream, body, end, idle()).await,
         Err(e) => Err(event_fail(e)),
     }
 }
@@ -2608,6 +2681,23 @@ mod get_out_tests {
         assert!(!relay_after_accepted(false, false).expect("inline"));
         let e = relay_after_accepted(false, true).expect_err("no relay to decline");
         assert_eq!(e.code, err::ERR_INTERNAL);
+    }
+
+    /// #42 (XO ruling, 8 November 2026): where a GET's lb half ends. An inline plan closed it with the `Dispatch`; a GET
+    /// storage relays keeps it for its grants to the StreamEnd; a declined GET ends it at `Accepted`, off its tail.
+    /// DENY: a relayed GET never ends its half at `Accepted` (its regrants would have no half to ride), and a declined
+    /// one never waits to the StreamEnd (the cost #42 measured).
+    #[test]
+    fn a_declined_get_ends_its_half_at_accepted_and_a_relayed_one_at_the_stream_end() {
+        assert_eq!(
+            half_end(true, relay_after_accepted(true, true).expect("declined")),
+            HalfEnd::Accepted
+        );
+        assert_eq!(
+            half_end(true, relay_after_accepted(true, false).expect("relayed")),
+            HalfEnd::StreamEnd
+        );
+        assert_eq!(half_end(false, false), HalfEnd::Dispatch);
     }
 
     /// The borrowed decode against the oracle, prost's own: for every body storage's encoder (prost's) writes, the borrowed

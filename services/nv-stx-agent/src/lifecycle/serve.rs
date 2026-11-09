@@ -329,6 +329,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             instance_label,
             topology_tags,
             resources,
+            providers,
         },
         platform,
     ) = match preflight(&a) {
@@ -522,6 +523,25 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
+    // S1.18 slice 1: the CP-023 provider supervisor, on its own thread, only when node.toml's interim [providers]
+    // hosts cp-023; nothing hosted never touches the provider socket path. A bed's provider account is the owner of
+    // its state root (the test-only bed-probe-root build)
+    #[cfg(feature = "bed-probe-root")]
+    let provider_cfg = a.state_root.as_ref().map_or_else(
+        || mgmt::providers::SupervisorConfig::production(&runtime_dir),
+        |s| {
+            let uid =
+                std::fs::metadata(s).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+            mgmt::providers::SupervisorConfig::bed(s, uid)
+        },
+    );
+    #[cfg(not(feature = "bed-probe-root"))]
+    let provider_cfg = mgmt::providers::SupervisorConfig::production(&runtime_dir);
+    let (provider_status, mut provider_supervisor) = mgmt::providers::Supervisor::start(
+        providers.hosts(mgmt::providers::INSTANCE),
+        provider_cfg,
+    );
+    let claim_host = claim_host.with_provider(provider_status);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {
@@ -610,7 +630,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the listener runs until the service returns; the runtime's shutdown drops it and every connection
     // one host for both sockets: the claim's account and sessions are the ones login, me and logout see
-    let claim_host = std::sync::Arc::new(claim_host);
+    // S4.2 c: POST /v1/search reaches the CP-019 broker at <runtime_dir>/mdbroker/broker.sock (SEAM-12 0x0026); a
+    // storage that does not serve it answers 503 per request, never at start
+    let claim_host = std::sync::Arc::new(claim_host.with_broker(Some(std::sync::Arc::new(
+        mgmt::search::UnixBrokerClient::under(&runtime_dir),
+    ))));
     let _server = tokio::spawn(mgmt::listener::serve(
         listeners,
         std::sync::Arc::clone(&tls),
@@ -679,6 +703,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                             "local-only refusals: outstanding counts written at stop"
                         );
                     }
+                }
+                // S1.18 slice 1: the provider supervisor ends off the runtime, sending SHUTDOWN on an open session
+                if let Some(sup) = provider_supervisor.take() {
+                    let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
                 }
                 return stop(event, &notifier, watchdog);
             }
@@ -765,6 +793,7 @@ pub(crate) fn preflight(
             instance_label: loaded.config.instance_id,
             topology_tags: loaded.config.topology,
             resources: loaded.config.resources,
+            providers: loaded.config.providers,
         },
         platform,
     ))
@@ -784,6 +813,8 @@ pub(crate) struct Binds {
     pub(crate) topology_tags: nv_stx_config::bootstrap::Topology,
     /// node.toml's `[resources]`, its absent keys at the parser's L0 defaults (SEAM-19 §3.10).
     pub(crate) resources: nv_stx_config::bootstrap::Resources,
+    /// node.toml's interim `[providers]` (S1.18 slice 1): which provider processes the agent supervises.
+    pub(crate) providers: nv_stx_config::bootstrap::Providers,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

@@ -85,7 +85,7 @@ fn ct_err_02_con_registry_equals_seam23_table() {
     let text = seam23();
     let rows = rows(&text);
     let http = overrides(&text);
-    assert_eq!(rows.len(), 33, "SEAM-23 §6.1 lists ordinals 1-33");
+    assert_eq!(rows.len(), 35, "SEAM-23 §6.1 lists ordinals 1-35");
     assert_eq!(
         http.len(),
         4,

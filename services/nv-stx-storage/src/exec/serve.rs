@@ -118,6 +118,17 @@ fn relay_band(relay: bool, served: u64) -> Egress {
     }
 }
 
+/// R-E read-into-slot: whether a GET the band relays (`relay`) stays relayed on a session with a slot ledger
+/// (`ledger`). With a ledger only slot mode relays (a handed-off slot refuses the copy path's write until the ledger
+/// takes it back); any other GET there is served inline and announced (`(false, true)`). Without a ledger nothing
+/// changes.
+fn ledger_egress(relay: bool, ledger: bool, slot_mode: bool) -> (bool, bool) {
+    match (relay, ledger, slot_mode) {
+        (true, true, false) => (false, true),
+        _ => (relay, false),
+    }
+}
+
 /// (operator q44 R-E) One GET window over the session's relay pool: waits for the lb's grant of window `seq` (its
 /// `WindowGrant` entries arrive in window order, ahead of the windows they open), copies `chunk` into that slot, then
 /// posts `WindowPosted` naming the slot. Storage never writes a slot it was not granted for this window (SEAM-09
@@ -134,9 +145,14 @@ fn relay_window(
     chunk: &[u8],
     crc32c: u32,
 ) -> Result<(), &'static str> {
+    // the slot-size knob: the session's pool bounds every window and post
+    let slot_size = io
+        .relay()
+        .and_then(|p| u32::try_from(p.slot_size()).ok())
+        .ok_or("no relay pool")?;
     while grants.is_empty() {
         let ev = io.recv_event().map_err(|_| "the stream ended")?;
-        nv_stx_rpc::exec::validate_relay_event(&ev)
+        nv_stx_rpc::exec::validate_relay_event(&ev, slot_size)
             .map_err(|_| "a relay event outside its shape")?;
         match ev.event {
             Some(px::stream_event::Event::WindowGrant(g)) => {
@@ -174,6 +190,50 @@ fn relay_window(
     } else {
         Err("the session is gone")
     }
+}
+
+/// (R-E) Whether each read-into-slot GET logs its probe line (read wait, grant wait, peak reads in flight) at INFO:
+/// `NVSTX_GET_PROBE=1`, read once per process. Off, nothing is logged per GET (D36: no per-GET INFO).
+fn get_probe() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("NVSTX_GET_PROBE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// (R-E read-into-slot) Takes one relay event of a slot-mode GET: every entry of a `WindowGrant` names the next window
+/// in order and a slot of the session's pool; its slot goes to the GET, and its reference is kept for that window's
+/// post. Storage writes a slot only through a lease of a slot granted here (SEAM-09 INV-TR-05).
+///
+/// # Errors
+/// The rule broken: the event's shape, another event, a grant out of window order, a malformed reference, a slot the
+/// pool does not have.
+fn take_grants(
+    ev: px::StreamEvent,
+    slot_size: u32,
+    slots: usize,
+    next_grant: &mut u32,
+    refs: &mut std::collections::VecDeque<Vec<u8>>,
+    get: &mut nv_stx_object_io::pipeline::get::GetSession,
+) -> Result<(), &'static str> {
+    nv_stx_rpc::exec::validate_relay_event(&ev, slot_size)
+        .map_err(|_| "a relay event outside its shape")?;
+    let Some(px::stream_event::Event::WindowGrant(g)) = ev.event else {
+        return Err("an event other than a WindowGrant on a LocalRelay GET");
+    };
+    for e in g.grants {
+        if e.window_seq != *next_grant {
+            return Err("a grant out of window order");
+        }
+        let r = nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&e.remote_window)
+            .ok_or("a slot reference")?;
+        if usize::try_from(r.slot).map_or(true, |s| s >= slots) {
+            return Err("a slot outside the pool");
+        }
+        get.grant_slot(r.slot);
+        refs.push_back(e.remote_window);
+        *next_grant = next_grant.wrapping_add(1);
+    }
+    Ok(())
 }
 
 fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
@@ -325,8 +385,9 @@ pub(crate) struct ExecHost {
     failpoints: Failpoints,
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer the PUT arm queues committed partitions on.
     sealer: Arc<AuditSealer>,
-    /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
-    spans: super::spans::ExecSpans,
+    /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
+    /// the `object.committed` feed, whose deliveries are `ext.hook` root lines (WP-D1-07 task 6).
+    spans: Arc<super::spans::ExecSpans>,
     /// PILOT (owner nv-stx's ruling (b); default OFF since B2, the operator's "faster than MinIO" directive): the
     /// namespaces whose whole-object GET also checks the `payload_sha256` (`namespace_profiles.get_whole_digest_on`);
     /// empty skips it in every namespace, and the per-record CRC-32C still verifies every byte.
@@ -339,6 +400,9 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
     /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
     gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+    /// WP-D1-07 task 6: the release digest of the package answering `put.admit` (the one its `HELLO` must pin), for
+    /// the `ext.hook` span. `None` for the zero-plugin host: no hook runs, so no span is written (INV-EXT-38).
+    gate_package: Option<[u8; 32]>,
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
@@ -396,11 +460,12 @@ impl ExecHost {
             reclaim: Arc::new(Reclaimer::from_env()),
             failpoints: Failpoints::from_env(),
             sealer,
-            spans: super::spans::ExecSpans::default(),
+            spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             warm,
             gate: super::put_admit::zero_plugin_gate(),
+            gate_package: None,
             committed: None,
         }
     }
@@ -413,23 +478,26 @@ impl ExecHost {
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
     ) -> Self {
-        let feed = Arc::new(CommittedFeed::new(deliver));
+        let feed = Arc::new(CommittedFeed::new(deliver, self.spans.clone()));
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
     }
 
-    /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host.
+    /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host;
+    /// `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span (task 6).
     #[cfg(feature = "dev-gate")]
     pub(crate) fn with_gate(
         mut self,
         gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
     ) -> Self {
         tracing::warn!(
             "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
              isolation evidence)"
         );
         self.gate = gate;
+        self.gate_package = Some(package);
         self
     }
 
@@ -1104,14 +1172,19 @@ impl SessionExec {
         // operator q44 R-E, the size band (XO ruling (ii), 8 November 2026): a LocalRelay GET is relayed only for a
         // served length in RELAY_BAND, where the relay wins; any other length is served inline, announced in
         // `Accepted.served_inline` before any window (INV-RPC-04)
+        let inline_window = window;
         let (relay, window, served_inline) = match relay_band(relay, meta.range.len()) {
-            Egress::Relay => (true, nv_stx_transport::local_ipc::relay::SLOT_SIZE, false),
+            // one window per slot of the session's bound pool (the slot-size knob)
+            Egress::Relay => match io.relay().map(|p| p.slot_size()) {
+                Some(size) => (true, size, false),
+                None => (false, window, false),
+            },
             Egress::Inline { declined } => (false, window, declined),
         };
         let Some(token) = payload_token() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
-        let accepted = px::Accepted {
+        let mut accepted = px::Accepted {
             exec: Some(self.execution_ref(a)),
             commit_id: Vec::new(),
             windows: Vec::new(),
@@ -1156,6 +1229,16 @@ impl SessionExec {
             }),
             served_inline,
         };
+        // (after the head's last borrow of `get`: binding the slots needs it mutably)
+        // R-E read-into-slot (XO, 8 November 2026; SEAM-09 :345 ownership handoff): a relayed whole-object GET whose every
+        // read fits one slot of the session's ledger is read straight into the slots the lb grants, verified there, and
+        // handed off. A session with a ledger never copies into a slot (a slot it handed off refuses
+        // `RelayPool::write` until the ledger takes it back), so any other relayed GET on it is served inline, announced
+        // in `Accepted.served_inline`; a session without one copies its verified leases into the slots as before
+        let slot_mode = relay && whole && io.relay_slots().is_some_and(|p| get.bind_slots(p));
+        let (relay, declined) = ledger_egress(relay, io.relay_slots().is_some(), slot_mode);
+        accepted.served_inline |= declined;
+        let window = if relay { window } else { inline_window };
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
@@ -1164,39 +1247,165 @@ impl SessionExec {
         let mut sent: u64 = 0;
         // operator q44 R-E: the slots the lb granted this stream and storage has not yet written, in window order
         let mut grants = std::collections::VecDeque::new();
-        loop {
-            let t = super::spans::Timer::start();
-            let next = rt.block_on(get.next());
-            if let Some(r) = &next {
-                t.end("cp014.read", r.is_ok());
-            }
-            let lease = match next {
-                None => break,
-                Some(Ok(l)) => l,
-                Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
-            };
-            for (i, chunk) in lease.view().chunks(window).enumerate() {
-                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
-                // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
-                let crc32c = get
-                    .wire_crc32c(i.saturating_mul(window), chunk.len())
-                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
-                if relay {
-                    // operator q44 R-E: copied once, from the lease into the slot granted for this window
-                    if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
-                        tracing::warn!(rule = r, seq, "exec: a LocalRelay GET window refused");
+        if slot_mode {
+            let probe = get_probe();
+            let started = std::time::Instant::now();
+            let (mut read_wait, mut grant_wait, mut peak) =
+                (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
+            let slot_size = io
+                .relay()
+                .and_then(|p| u32::try_from(p.slot_size()).ok())
+                .unwrap_or(0);
+            let slots = io.relay().map_or(0, |p| p.slots());
+            // the slot references granted, in window order, and the next window a grant must name
+            let mut refs: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+            let mut next_grant: u32 = 0;
+            loop {
+                // every grant that has arrived, without waiting
+                loop {
+                    match io.try_recv_event() {
+                        Ok(Some(ev)) => {
+                            if let Err(r) = take_grants(
+                                ev,
+                                slot_size,
+                                slots,
+                                &mut next_grant,
+                                &mut refs,
+                                &mut get,
+                            ) {
+                                tracing::warn!(
+                                    rule = r,
+                                    seq,
+                                    "exec: a LocalRelay GET grant refused"
+                                );
+                                return code(
+                                    RpcStatus::ProtocolViolation,
+                                    err::ERR_MALFORMED_MESSAGE,
+                                );
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST),
+                    }
+                }
+                // nothing can be read until the lb grants another slot: wait for its grant
+                if get.starved() {
+                    let waited = std::time::Instant::now();
+                    let ev = match io.recv_event() {
+                        Ok(ev) => ev,
+                        Err(_) => return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST),
+                    };
+                    grant_wait += waited.elapsed();
+                    if let Err(r) =
+                        take_grants(ev, slot_size, slots, &mut next_grant, &mut refs, &mut get)
+                    {
+                        tracing::warn!(rule = r, seq, "exec: a LocalRelay GET grant refused");
                         return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
                     }
-                } else if !io.send_window(seq, offset, chunk, crc32c) {
-                    // sent from the lease's bytes, with no copy (StreamIo::send_window)
+                    continue;
+                }
+                peak = peak.max(get.in_flight());
+                let t = super::spans::Timer::start();
+                let reading = std::time::Instant::now();
+                let next = rt.block_on(get.next());
+                read_wait += reading.elapsed();
+                if let Some(r) = &next {
+                    t.end("cp014.read", r.is_ok());
+                }
+                let lease = match next {
+                    None => break,
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                };
+                // a whole-object window is a whole record or a whole-record piece: its bytes start at the slot's start
+                let view_len = lease.view().len();
+                let (Ok(len), Some(slot_ref)) = (u32::try_from(view_len), refs.pop_front()) else {
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                };
+                if lease.buf().offset() != 0 || len == 0 || len > slot_size {
+                    tracing::warn!(
+                        offset = lease.buf().offset(),
+                        len,
+                        "exec: a read-into-slot window does not start its slot"
+                    );
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                }
+                // S6.9 / q44 R-D: the window's CRC-32C from the table CRCs its bytes were just verified against in the slot,
+                // or the hardware CRC of those verified bytes; checked before the post, never by the lb on this hop
+                let crc32c = get
+                    .wire_crc32c(0, view_len)
+                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(lease.view()));
+                // SEAM-09 INV-TR-05: :345 ownership handoff (XO ruling 8 Nov): the verified slot becomes the lb's
+                // before it is posted; storage holds no lease of it and cannot write it until the lb grants it again
+                let index = lease.hand_off();
+                if nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&slot_ref)
+                    .is_none_or(|r| r.slot != index)
+                {
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                }
+                let posted = px::StreamEvent {
+                    event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                        seq,
+                        logical_offset: offset,
+                        len,
+                        window: slot_ref,
+                        crc32c,
+                    })),
+                };
+                if !io.send_event(posted) {
                     return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
                 }
                 seq = seq.wrapping_add(1);
                 offset = offset.saturating_add(u64::from(len));
                 sent = sent.saturating_add(u64::from(len));
             }
-            lease.release();
+            if probe {
+                tracing::info!(
+                    bytes = sent,
+                    windows = seq,
+                    total_us = started.elapsed().as_micros() as u64,
+                    read_wait_us = read_wait.as_micros() as u64,
+                    grant_wait_us = grant_wait.as_micros() as u64,
+                    in_flight_peak = peak,
+                    "exec: read-into-slot GET (probe)"
+                );
+            }
+        }
+        if !slot_mode {
+            loop {
+                let t = super::spans::Timer::start();
+                let next = rt.block_on(get.next());
+                if let Some(r) = &next {
+                    t.end("cp014.read", r.is_ok());
+                }
+                let lease = match next {
+                    None => break,
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                };
+                for (i, chunk) in lease.view().chunks(window).enumerate() {
+                    let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                    // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
+                    // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
+                    let crc32c = get
+                        .wire_crc32c(i.saturating_mul(window), chunk.len())
+                        .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
+                    if relay {
+                        // operator q44 R-E: copied once, from the lease into the slot granted for this window
+                        if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
+                            tracing::warn!(rule = r, seq, "exec: a LocalRelay GET window refused");
+                            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+                        }
+                    } else if !io.send_window(seq, offset, chunk, crc32c) {
+                        // sent from the lease's bytes, with no copy (StreamIo::send_window)
+                        return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+                    }
+                    seq = seq.wrapping_add(1);
+                    offset = offset.saturating_add(u64::from(len));
+                    sent = sent.saturating_add(u64::from(len));
+                }
+                lease.release();
+            }
         }
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
@@ -1207,7 +1416,7 @@ impl SessionExec {
         if matches!(req.version, VersionSelector::Current) {
             served.store(true, std::sync::atomic::Ordering::Release);
         }
-        tracing::info!(bytes = sent, windows = seq, payload_check = ?get.payload_check(), "exec: GET served (pilot)");
+        tracing::debug!(bytes = sent, windows = seq, payload_check = ?get.payload_check(), "exec: GET served (pilot)");
         ok_with(proto::response_envelope::Body::Completed(read_done(
             sent,
             get.payload_check() == PayloadCheck::DigestVerified,
@@ -1960,6 +2169,10 @@ impl ExecConn for SessionExec {
         let answer = self.dispatch_traced(env, d, kind, io);
         let children = super::spans::close();
         let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
+        // D36 / SEAM-18 §3.14: nothing is formatted for a span that is not recorded
+        if !self.host.spans.attached() || !super::spans::keep(env, &answer) {
+            return answer;
+        }
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let span = super::spans::span_id();
         self.host.spans.record(&super::spans::dispatch_lines(
@@ -2133,8 +2346,12 @@ impl SessionExec {
             }
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted
-                if let Err((status, c)) = super::put_admit::run(&*self.host.gate, &admitted.ctx, t)
-                {
+                if let Err((status, c)) = super::put_admit::run(
+                    &*self.host.gate,
+                    self.host.gate_package,
+                    &admitted.ctx,
+                    t,
+                ) {
                     tracing::info!(code = %c, "exec: PUT refused by put.admit");
                     return code(status, c);
                 }
@@ -2572,14 +2789,32 @@ mod tests {
         }
     }
 
+    /// Review H1 (R-E): on a session with a slot ledger, a relayed GET that is not in slot mode (a ranged GET, or one
+    /// whose reads do not fit a slot) is served inline and announced, never copied into a slot a previous GET handed
+    /// off. Slot mode stays relayed, and a session without a ledger keeps the copy path.
+    #[test]
+    fn a_ledger_session_relays_only_slot_mode_gets() {
+        // DENY the copy path on a ledger session: inline, announced
+        assert_eq!(ledger_egress(true, true, false), (false, true));
+        // ALLOW slot mode on it
+        assert_eq!(ledger_egress(true, true, true), (true, false));
+        // no ledger (256 KiB slots): the copy path as before
+        assert_eq!(ledger_egress(true, false, false), (true, false));
+        // an inline GET stays inline, not announced again here
+        assert_eq!(ledger_egress(false, true, false), (false, false));
+        assert_eq!(ledger_egress(false, false, false), (false, false));
+    }
+
     // ALLOW: storage writes each window into the slot granted for it and posts that slot's reference, in order
     #[test]
     fn a_relay_window_goes_into_its_granted_slot_and_posts_the_reference() {
         use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool};
-        let pool = RelayPool::create(4).expect("pool");
+        let pool =
+            RelayPool::create(4, nv_stx_transport::local_ipc::relay::SLOT_SIZE).expect("pool");
         let mine = RelayPool::adopt(
             rustix::io::fcntl_dupfd_cloexec(pool.fd(), 0).expect("dup"),
             4,
+            nv_stx_transport::local_ipc::relay::SLOT_SIZE,
         )
         .expect("adopt");
         let mut io = RelayIo {
@@ -2642,7 +2877,8 @@ mod tests {
     fn a_relay_window_without_its_grant_writes_nothing() {
         use nv_stx_transport::local_ipc::relay::RelayPool;
         let run = |events: Vec<px::StreamEvent>| {
-            let pool = RelayPool::create(2).expect("pool");
+            let pool =
+                RelayPool::create(2, nv_stx_transport::local_ipc::relay::SLOT_SIZE).expect("pool");
             let mut io = RelayIo {
                 pool,
                 events: events.into(),

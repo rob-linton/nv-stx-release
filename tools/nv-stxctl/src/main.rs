@@ -9,9 +9,12 @@
 //! `agent.mgmt.local` (SEAM-17 §3.18.2).
 //! S1.6 task 7 adds profiles, `--authority` and `profile list|show` to the remote grammar (SEAM-17 §3.24.1,
 //! [`profile`]); local verbs ignore profiles.
+//! WP-D1-14 adds the console authority's `console devices list` (SEAM-23 §3.23; [`console`]), through a console
+//! profile or `--authority console --pin`.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
+mod console;
 mod core;
 mod development;
 mod local;

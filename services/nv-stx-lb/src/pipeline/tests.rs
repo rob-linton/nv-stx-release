@@ -314,7 +314,15 @@ fn answers_probed(
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                Box::pin(p.answer(&facts(sni), &head, mint(), deadline, false, &mut conn)).await,
+                Box::pin(p.answer(
+                    &facts(sni),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
             );
         }
         let probed = Probed {
@@ -343,7 +351,15 @@ fn answer_reading<R: tokio::io::AsyncBufRead + Unpin + Send + 'static>(
         let mut conn = tokio::io::join(rd, Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
         let t = Instant::now();
-        let a = Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await;
+        let a = Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await;
         let took = t.elapsed();
         let (rd, _) = conn.into_inner();
         (a, took, rd)
@@ -1671,8 +1687,15 @@ fn answers_logged(
             for head in heads {
                 let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
                 out.push(
-                    Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn))
-                        .await,
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
                 );
             }
             out
@@ -2103,8 +2126,15 @@ fn principal_create(inline: bool) {
                 for (rid, head) in reqs {
                     let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
                     out.push(
-                        Box::pin(p.answer(&facts(NAME), &head, rid, deadline, false, &mut conn))
-                            .await,
+                        Box::pin(p.answer(
+                            &facts(NAME),
+                            &head,
+                            Root::unsampled(rid),
+                            deadline,
+                            false,
+                            &mut conn,
+                        ))
+                        .await,
                     );
                 }
                 // the owner's Dispatch capability, verified as storage's kernel would (SEAM-14 §3.15 steps 1-7)
@@ -3691,6 +3721,25 @@ fn the_authority_and_acceptance_refusals_map_to_their_codes() {
 /// by the lb's encoder; then through `TraceContext::decode`, the decoder storage's span line uses, whose parent must be
 /// the `span_id` of the lb's own span line (bed builds), so storage's span names the lb's span as its parent.
 #[test]
+fn root_trace_carries_the_roots_sampling_flags() {
+    let rid = RequestId::from_bytes([0x42; 16]).unwrap();
+    let sampled = TraceFlags {
+        sampled: true,
+        ..TraceFlags::default()
+    };
+    let forced = TraceFlags {
+        dev_forced: true,
+        ..TraceFlags::default()
+    };
+    assert_eq!(root_trace(&rid, TraceFlags::default())[1], 0);
+    assert_eq!(root_trace(&rid, sampled)[1], 1, "bit 0: sampled");
+    assert_eq!(root_trace(&rid, forced)[1], 2, "bit 1: dev_forced");
+    let decoded = TraceContext::decode(&root_trace(&rid, forced)).unwrap();
+    assert_eq!(decoded.flags, forced);
+    assert_eq!(&decoded.trace_id, rid.as_bytes());
+}
+
+#[test]
 fn root_trace_is_the_request_id_with_namespace_scope_the_lb_span_as_parent_no_flags() {
     let (a, d) = one("p-trace", world(), get_own());
     assert_authorized(&a, "the owner GET");
@@ -3836,7 +3885,7 @@ fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
             let answered = crate::bed_spans::collect_open(Box::pin(p.answer(
                 &facts(NAME),
                 &head,
-                mint(),
+                Root::unsampled(mint()),
                 deadline,
                 false,
                 &mut conn,
@@ -4190,7 +4239,7 @@ fn put_through_storage(
                     Box::pin(ps[lb].answer(
                         &facts(NAME),
                         &head,
-                        mint(),
+                        Root::unsampled(mint()),
                         deadline,
                         false,
                         &mut conn,
@@ -6224,7 +6273,15 @@ fn answers_with_bodies(
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await,
+                Box::pin(p.answer(
+                    &facts(NAME),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
             );
         }
         let accepted = p.probe.accepted.lock().unwrap().clone();
@@ -6495,7 +6552,15 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
             assert!(p.exec.is_some(), "harness: an EXEC pool");
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), DEADLINE);
-            Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+            Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await
         });
     let took = started.elapsed();
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
@@ -7007,7 +7072,15 @@ fn one_direct(tag: &str, w: Arc<DirectRecorder>, head: Vec<u8>) -> Answer {
         p.direct = Some(w);
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
-        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await
     });
     a
 }
@@ -7041,7 +7114,15 @@ fn one_direct_put(tag: &str, rd: Arc<ReadRecorder>, head: Vec<u8>) -> Answer {
         p.direct_read = Some(rd);
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
-        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await
     });
     a
 }
@@ -7243,6 +7324,80 @@ fn a_cuobject_put_body_is_read_in_windows_and_a_hex_payload_hash_must_match() {
             super::relay::Sink::Buf(&mut buf, usize::MAX),
         ));
         assert_eq!(r.err().map(|e| e.code_name()), Some(want_code), "{why}");
+    }
+}
+
+/// RDMA R4 (XO, 8 November 2026): on the vport_rdma rx of about 2.1x the credited bytes in the 64 MiB c8 and 1 GiB
+/// N-RDMA PUT windows, the lb's pull reads each body byte exactly once: a 1 GiB body, and eight 64 MiB bodies pulled
+/// concurrently, each read as contiguous, non-overlapping windows that sum to the body length, every byte landing in
+/// the sink once.
+#[test]
+fn a_cuobject_put_pulls_each_body_byte_once_at_1gib_and_64mib_c8() {
+    // a region of 1 GiB (0x40000000), so the descriptor holds the largest body
+    const TOKEN: &str =
+        "00007f0000001000:40000000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    let region = nv_stx_transport::cuobject::Descriptor::parse(TOKEN.as_bytes()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let check = |rd: &ReadRecorder, buf: &[u8], declared: u64| {
+        let reads = rd.0.lock().unwrap().clone();
+        let mut next = 0u64;
+        for (off, len) in &reads {
+            assert_eq!(*off, next, "contiguous and never re-read");
+            next += u64::from(*len);
+        }
+        assert_eq!(next, declared, "the reads sum to the body length");
+        assert_eq!(buf.len() as u64, declared, "every byte landed once");
+    };
+    async fn pull(
+        rd: &ReadRecorder,
+        region: &nv_stx_transport::cuobject::Descriptor,
+        buf: &mut Vec<u8>,
+        declared: u64,
+    ) -> bool {
+        Pipeline::<super::BoottimeClock>::pull_direct(
+            rd,
+            region,
+            declared,
+            None,
+            None,
+            super::relay::Sink::Buf(buf, usize::MAX),
+        )
+        .await
+        .is_ok()
+    }
+    // 1 GiB, c1
+    let gib = 1u64 << 30;
+    let rd = ReadRecorder(std::sync::Mutex::new(Vec::new()));
+    let mut buf = Vec::new();
+    assert!(rt.block_on(pull(&rd, &region, &mut buf, gib)));
+    check(&rd, &buf, gib);
+    drop(buf);
+    // 64 MiB, c8: eight bodies in flight together
+    let mib64 = 64u64 << 20;
+    let rds: Vec<ReadRecorder> = (0..8)
+        .map(|_| ReadRecorder(std::sync::Mutex::new(Vec::new())))
+        .collect();
+    let mut bufs: Vec<Vec<u8>> = (0..8).map(|_| Vec::new()).collect();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut bufs[..] else {
+        unreachable!()
+    };
+    let got = rt.block_on(async {
+        tokio::join!(
+            pull(&rds[0], &region, b0, mib64),
+            pull(&rds[1], &region, b1, mib64),
+            pull(&rds[2], &region, b2, mib64),
+            pull(&rds[3], &region, b3, mib64),
+            pull(&rds[4], &region, b4, mib64),
+            pull(&rds[5], &region, b5, mib64),
+            pull(&rds[6], &region, b6, mib64),
+            pull(&rds[7], &region, b7, mib64),
+        )
+    });
+    assert_eq!(got, (true, true, true, true, true, true, true, true));
+    for (rd, buf) in rds.iter().zip(&bufs) {
+        check(rd, buf, mib64);
     }
 }
 

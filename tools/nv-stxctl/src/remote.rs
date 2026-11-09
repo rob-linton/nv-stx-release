@@ -12,6 +12,8 @@
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
+//!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
 //!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
 //! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
@@ -59,6 +61,7 @@ use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::audit::{
     AUDIT_PATH, AuditItemView, AuditListView, PARAM_CURSOR, PARAM_PAGE_SIZE,
 };
+use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView, VerificationPolicyView};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{
     CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
@@ -91,6 +94,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
+     config show\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -100,6 +105,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      console bindings show <binding_id>\n          \
+     console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
+     console devices show <node_id>   (--authority console)\n          \
+     console authorizations list [--user-code <code>]   (--authority console)\n          \
+     console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
+     console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
@@ -137,6 +147,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
+    ("config show", "system.config.get"),
+    ("search", "search.query"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -159,7 +171,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
 /// Exit 2: usage or request invalid.
 pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 1: internal or unexpected.
-const EXIT_INTERNAL: u8 = 1;
+pub(crate) const EXIT_INTERNAL: u8 = 1;
 /// Exit 13: transport failure with nothing done.
 const EXIT_TRANSPORT: u8 = 13;
 /// Connect, read and write deadline.
@@ -221,6 +233,13 @@ pub(crate) enum Command {
         /// `cursor`, the opaque `next_cursor` of an earlier page.
         cursor: Option<String>,
     },
+    /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
+    /// DEVELOPMENT and VERIFICATION, then the footprint.
+    ConfigShow,
+    /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]`
+    /// (S4.2 c): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
+    /// goes to stderr.
+    Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
     /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
@@ -495,6 +514,46 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none`: v1 has no applied
+/// document), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
+/// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
+/// not exactly the v1 view, and the raw body is printed instead.
+pub(crate) fn config_table(body: &[u8]) -> Option<String> {
+    let v: NodeConfigView = serde_json::from_slice(body).ok()?;
+    let footprint = serde_json::to_string(&v.footprint).ok()?;
+    let rows = [
+        ("NODE", v.node_id),
+        ("GENERATION", String::from(v.generation)),
+        ("DESIRED", "none".to_owned()),
+        (
+            "DEVELOPMENT",
+            format!(
+                "{} (epoch {})",
+                v.development.mode, v.development.development_epoch
+            ),
+        ),
+        (
+            "VERIFICATION",
+            match v.verification_policy {
+                VerificationPolicyView::ProductionSigned {} => "production_signed",
+                VerificationPolicyView::DevelopmentUnsignedAllowed { .. } => {
+                    "development_unsigned_allowed"
+                }
+            }
+            .to_owned(),
+        ),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    s.push_str(&footprint);
+    s.push('\n');
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -540,6 +599,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             })
         }
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
+        Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::NodeShow(None)
@@ -551,8 +611,37 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
+        | Command::Search(_)
         | Command::TrustUpdate { .. } => None,
     }
+}
+
+/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; `None` when the body is not a
+/// page, and the raw body is printed instead.
+pub(crate) fn search_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::search::SearchPageView = serde_json::from_slice(body).ok()?;
+    let mut rows = vec![[
+        "KEY".to_owned(),
+        "SIZE".to_owned(),
+        "ETAG".to_owned(),
+        "LAST-MODIFIED-MS".to_owned(),
+    ]];
+    for h in v.hits {
+        rows.push([h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]);
+    }
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
 }
 
 /// One remote command.
@@ -658,6 +747,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut node_flag = None;
     // S6m-R8: `system audit list`'s own options
     let (mut page_size, mut cursor) = (None, None);
+    // S4.2 c: `search`'s own options (with --page-size and --cursor)
+    let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -673,6 +764,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--node" => &mut node_flag,
             "--page-size" => &mut page_size,
             "--cursor" => &mut cursor,
+            "--tenant" => &mut tenant,
+            "--namespace" => &mut namespace,
+            "--bucket" => &mut bucket,
+            "--prefix" => &mut prefix,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -754,7 +849,30 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 })
                 .transpose()?,
         },
+        (["search"], None) => {
+            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
+                return Err("search needs --tenant, --namespace and --bucket".to_owned());
+            };
+            // the server owns every range (it refuses, never clamps); here only the page size's characters
+            let page_size = page_size
+                .map(|p| {
+                    p.parse::<u16>()
+                        .ok()
+                        .filter(|_| p.bytes().all(|c| c.is_ascii_digit()))
+                        .ok_or_else(|| format!("--page-size {p} is not a decimal"))
+                })
+                .transpose()?;
+            Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+                tenant_id: t.to_owned(),
+                namespace_id: n.to_owned(),
+                bucket: b.to_owned(),
+                key_prefix: prefix.unwrap_or_default().to_owned(),
+                page_size,
+                cursor: cursor.map(str::to_owned),
+            })
+        }
         (["trust", "show"], None) => Command::TrustShow,
+        (["config", "show"], None) => Command::ConfigShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
         (["plugins", "upload", file], resume) => Command::Upload {
@@ -773,7 +891,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -781,9 +900,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
     };
     if (page_size.is_some() || cursor.is_some())
-        && !matches!(command, Command::SystemAuditList { .. })
+        && !matches!(
+            command,
+            Command::SystemAuditList { .. } | Command::Search(_)
+        )
     {
-        return Err("--page-size and --cursor belong to `system audit list` only".to_owned());
+        return Err(
+            "--page-size and --cursor belong to `system audit list` and `search` only".to_owned(),
+        );
+    }
+    if (tenant.is_some() || namespace.is_some() || bucket.is_some() || prefix.is_some())
+        && !matches!(command, Command::Search(_))
+    {
+        return Err(
+            "--tenant, --namespace, --bucket and --prefix belong to `search` only".to_owned(),
+        );
     }
     if node_flag.is_some()
         && !matches!(
@@ -914,13 +1045,13 @@ fn request_error(e: RequestError, host_header: &str) -> String {
 /// A request that got no answer; `sent` once a request byte may have reached the node (after the verified handshake).
 #[derive(Debug)]
 pub(crate) struct Failure {
-    msg: String,
-    sent: bool,
+    pub(crate) msg: String,
+    pub(crate) sent: bool,
 }
 
 /// The exit of `f`: a mutation that may have reached the node is `outcome_unknown` (12), everything else is
 /// `transport_failure` with nothing done (13).
-fn transport_exit(f: &Failure, mutation: bool) -> u8 {
+pub(crate) fn transport_exit(f: &Failure, mutation: bool) -> u8 {
     // SEAM-20 INV-ERR-14: a missing response to a mutation is never success and never "nothing done"
     if mutation && f.sent {
         exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL)
@@ -952,24 +1083,38 @@ fn print_identity(r: &Remote, pin: MgmtPin, err: &mut impl Write) {
 
 /// Sends the request `parts` (written in order) over a new pinned connection; returns the status and body.
 fn exchange(r: &Remote, pin: MgmtPin, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
-    let unsent = |msg: String| Failure { msg, sent: false };
-    let lost = |msg: String| Failure { msg, sent: true };
-    let mut cfg = mgmt_client_config(pin).map_err(|e| unsent(e.to_string()))?;
+    let mut cfg = mgmt_client_config(pin).map_err(|e| Failure {
+        msg: e.to_string(),
+        sent: false,
+    })?;
     // the agent serves HTTP/1.1 only so far
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let addr = (r.host.as_str(), r.port)
+    exchange_over(&r.host, r.port, cfg, parts)
+}
+
+/// [`exchange`] over any verified client configuration `cfg` (the node's `mgmt-tls-v1` pin, or the console's
+/// `console-tls-v1` anchor pin, [`crate::console`]): one connection to `host:port`, the handshake completed before any
+/// request byte is written.
+pub(crate) fn exchange_over(
+    host: &str,
+    port: u16,
+    cfg: rustls::ClientConfig,
+    parts: &[&[u8]],
+) -> Result<(u16, Vec<u8>), Failure> {
+    let unsent = |msg: String| Failure { msg, sent: false };
+    let lost = |msg: String| Failure { msg, sent: true };
+    let addr = (host, port)
         .to_socket_addrs()
-        .map_err(|e| unsent(format!("{}: {e}", r.host)))?
+        .map_err(|e| unsent(format!("{host}: {e}")))?
         .next()
-        .ok_or_else(|| unsent(format!("{}: no address", r.host)))?;
+        .ok_or_else(|| unsent(format!("{host}: no address")))?;
     let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
         .map_err(|e| unsent(format!("{addr}: {e}")))?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| unsent(e.to_string()))?;
     tcp.set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| unsent(e.to_string()))?;
-    let name =
-        ServerName::try_from(r.host.clone()).map_err(|e| unsent(format!("{}: {e}", r.host)))?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| unsent(format!("{host}: {e}")))?;
     let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| unsent(e.to_string()))?;
     let mut tls = StreamOwned::new(conn, tcp);
     // the handshake first, so a refused pin is told apart from a request that may have reached the node
@@ -1143,6 +1288,14 @@ pub(crate) fn run_with(
                 true,
             )
         }
+        // S4.2 c: the search body is the request's JSON
+        Command::Search(q) => {
+            payload = match serde_json::to_vec(q) {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            (client.search_head(payload.len()), false)
+        }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {
@@ -1173,9 +1326,21 @@ pub(crate) fn run_with(
                     Command::NodeTopology(_) => topology_table(&body),
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     Command::SystemAuditList { .. } => audit_table(&body),
+                    Command::ConfigShow => config_table(&body),
+                    Command::Search(_) => search_table(&body),
                     _ => None,
                 })
                 .flatten();
+            // S4.2 c: as the audit list, the next page's cursor goes to stderr
+            if matches!(command, Command::Search(_))
+                && (200..300).contains(&status)
+                && let Some(c) =
+                    serde_json::from_slice::<nv_stx_mgmt_api::search::SearchPageView>(&body)
+                        .ok()
+                        .and_then(|v| v.next_cursor)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
             // S6m-R8: the next page's cursor goes to stderr, so stdout stays the table or the body
             if matches!(command, Command::SystemAuditList { .. })
                 && (200..300).contains(&status)

@@ -1146,36 +1146,93 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
         &["--version", "x"],
         &["drain-queue"],
         &["core-update", "--queue"],
+        &["core-update", "--queue", "/q"],
+        &["core-update", "--queue", "/run/nv-stx/updater/queue/"],
+        &["core-update", "--queue", "/run/nv-stx/helper/queue"],
+        &[
+            "core-update",
+            "--queue",
+            "/run/nv-stx/updater/queue",
+            "--skip-check",
+        ],
+        &[
+            "core-update",
+            "--skip-check",
+            "--queue",
+            "/run/nv-stx/updater/queue",
+        ],
+        &["core-update", "--no-verify"],
+        &["core-update", "--dev"],
+        &["core-update", "--force"],
+        &["core-update"],
     ] {
         let calls = Cell::new(0);
-        let code = dispatch(&argv(words), || {
-            calls.set(calls.get() + 1);
-            0
-        });
+        let code = dispatch(
+            &argv(words),
+            || {
+                calls.set(calls.get() + 1);
+                0
+            },
+            || {
+                calls.set(calls.get() + 1);
+                0
+            },
+        );
         assert_eq!(code, EX_USAGE, "argv {words:?}");
-        assert_eq!(calls.get(), 0, "argv {words:?} reached prepare");
+        assert_eq!(
+            calls.get(),
+            0,
+            "argv {words:?} reached prepare or core-update"
+        );
         assert_eq!(parse_argv(&argv(words)), Verb::Usage);
     }
     // PRESERVE
     let calls = Cell::new(0);
     assert_eq!(
-        dispatch(&argv(&["prepare"]), || {
-            calls.set(calls.get() + 1);
-            0
-        }),
+        dispatch(
+            &argv(&["prepare"]),
+            || {
+                calls.set(calls.get() + 1);
+                0
+            },
+            || panic!("core-update ran")
+        ),
         0
     );
     assert_eq!(calls.get(), 1);
-    assert_eq!(dispatch(&argv(&["--version"]), || panic!("prepare ran")), 0);
-    for words in [
-        ["drain-queue", "--queue", "/q"],
-        ["core-update", "--queue", "/q"],
-    ] {
-        assert_eq!(
-            dispatch(&argv(&words), || panic!("prepare ran")),
-            EX_UNAVAILABLE
-        );
-    }
+    assert_eq!(
+        dispatch(
+            &argv(&["--version"]),
+            || panic!("prepare ran"),
+            || panic!("core-update ran")
+        ),
+        0
+    );
+    assert_eq!(
+        dispatch(
+            &argv(&["drain-queue", "--queue", "/q"]),
+            || panic!("prepare ran"),
+            || panic!("core-update ran")
+        ),
+        EX_UNAVAILABLE
+    );
+    // the one core-update argv reaches the action, and its status is the action's
+    assert_eq!(
+        dispatch(
+            &argv(&["core-update", "--queue", "/run/nv-stx/updater/queue"]),
+            || panic!("prepare ran"),
+            || 78
+        ),
+        78
+    );
+    assert_eq!(
+        parse_argv(&argv(&[
+            "core-update",
+            "--queue",
+            "/run/nv-stx/updater/queue"
+        ])),
+        Verb::CoreUpdate
+    );
 }
 
 #[test]

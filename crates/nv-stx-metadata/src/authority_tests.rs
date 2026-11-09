@@ -269,7 +269,7 @@ fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
     both(
         &VersionReleaseRowKey {
             bucket,
-            key,
+            key: key.clone(),
             generation,
         },
         &s,
@@ -278,6 +278,8 @@ fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
     );
     both(
         &ManifestPageKey {
+            bucket,
+            key: key.clone(),
             manifest: id(0x5C),
             page: 0,
         },
@@ -285,7 +287,17 @@ fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
         &ns,
         &other,
     );
-    both(&RecordDirectoryKey { record: id(0x5D) }, &s, &ns, &other);
+    both(
+        &RecordDirectoryKey {
+            bucket,
+            key,
+            record: id(0x5D),
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(&RecordOwnerKey { record: id(0x5D) }, &s, &ns, &other);
     // the same refusals on both paths
     let bad = PolicyStripeKey {
         scope: StripeScope::Namespace,
@@ -368,10 +380,23 @@ fn t2_typed_keys_equal_the_s1a_codec() {
         assert_eq!(g, w);
         validate_key(g).unwrap();
     }
-    let m = PublicationMarkerKey { commit: id(0x33) }
+    // D37 K1: a standalone marker keeps `0x16 commit_id`; an object marker is in the object's group
+    let m = PublicationMarkerKey::Standalone { commit: id(0x33) }
         .encode(&s)
         .unwrap();
     assert_eq!(validate_key(&m).unwrap().1.name, "PublicationMarker");
+    let m = PublicationMarkerKey::Object {
+        bucket: id(0x30),
+        key: okey(b"k"),
+        commit: id(0x33),
+    }
+    .encode(&s)
+    .unwrap();
+    let (kh, f) = validate_key(&m).unwrap();
+    assert_eq!(
+        (f.name, kh.record_family),
+        ("ObjectGroup", FAMILY_PUBLICATION_MARKER)
+    );
     // a stripe outside 0..S is refused
     assert!(
         PolicyStripeKey {
@@ -727,7 +752,7 @@ impl GuardedTxn for MemTxn<'_> {
     }
     fn commit(
         self,
-        marker: Option<PublicationMarker>,
+        marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
         let r = (|| {
             let mut rows = self.mem.rows.lock().unwrap();
@@ -741,15 +766,9 @@ impl GuardedTxn for MemTxn<'_> {
             *ts += 1;
             let mut writes = self.writes;
             if let Some(m) = marker {
-                let commit =
-                    CommitId::from_bytes(<[u8; 16]>::try_from(m.commit_id.as_slice()).unwrap())
-                        .unwrap();
                 let mut body = Vec::new();
-                m.encode_body(&mut body)?;
-                writes.push((
-                    PublicationMarkerKey { commit }.encode(&self.scope)?,
-                    Some(body),
-                ));
+                m.body().encode_body(&mut body)?;
+                writes.push((m.key().encode(&self.scope)?, Some(body)));
             }
             for (k, v) in writes {
                 match v {
@@ -888,14 +907,17 @@ fn publish_with(
                 payload_inline: false,
             },
         )?;
-        t.commit(Some(PublicationMarker {
-            commit_id: vec![commit; 16],
-            outcome: 1,
-            bucket_id: bucket.as_bytes().to_vec(),
-            key: b"k".to_vec(),
-            generation: gen_.as_bytes().to_vec(),
-            expires_after_ns: 1,
-        }))
+        t.commit(Some(
+            MarkerPut::object(PublicationMarker {
+                commit_id: vec![commit; 16],
+                outcome: 1,
+                bucket_id: bucket.as_bytes().to_vec(),
+                key: b"k".to_vec(),
+                generation: gen_.as_bytes().to_vec(),
+                expires_after_ns: 1,
+            })
+            .unwrap(),
+        ))
         .await
     })
 }
@@ -1042,6 +1064,8 @@ fn directory_entry(record: u8) -> RecordDirectoryEntry {
 
 fn page_key(page: u32) -> ManifestPageKey {
     ManifestPageKey {
+        bucket: BucketId::from_bytes([0x4B; 16]).unwrap(),
+        key: okey(b"layout/object"),
         manifest: ManifestId::from_bytes([MANIFEST; 16]).unwrap(),
         page,
     }
@@ -1049,6 +1073,8 @@ fn page_key(page: u32) -> ManifestPageKey {
 
 fn dir_key(record: u8) -> RecordDirectoryKey {
     RecordDirectoryKey {
+        bucket: BucketId::from_bytes([0x4B; 16]).unwrap(),
+        key: okey(b"layout/object"),
         record: RecordId::from_bytes([record; 16]).unwrap(),
     }
 }
@@ -1980,4 +2006,62 @@ fn t10_range_reads_default_to_feature_disabled() {
         );
         t.rollback().await.unwrap();
     });
+}
+
+#[test]
+fn k2_page_and_directory_keys_sit_in_the_object_group_and_the_owner_key_is_plain() {
+    // D37 K2: ManifestPage 0x20 and RecordDirectory 0x22 move into their object's ObjectGroup 0xE7 prefix; the
+    // RecordOwner 0x2B intent stays a plain namespace key. Bytes written out by hand, then parsed by the
+    // registry-driven key validator (an independent reader of the same layout)
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let mut group = vec![0x01, 0x30];
+    group.extend_from_slice(&[1; 16]);
+    group.extend_from_slice(&[0x2A; 16]);
+    let mut plain = group.clone();
+    group.push(0xE7);
+    group.extend_from_slice(&[0x30; 16]);
+    group.extend_from_slice(b"k\x00\x01");
+    let (bucket, key) = (id::<BucketId>(0x30), okey(b"k"));
+    let page = ManifestPageKey {
+        bucket,
+        key: key.clone(),
+        manifest: id(0x5C),
+        page: 7,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want = group.clone();
+    want.push(0x20);
+    want.extend_from_slice(&[0x5C; 16]);
+    want.extend_from_slice(&7u32.to_be_bytes());
+    assert_eq!(page, want);
+    assert_eq!(validate_key(&page).unwrap().1.name, "ObjectGroup");
+    assert_eq!(validate_key(&page).unwrap().0.record_family, 0x20);
+    let dir = RecordDirectoryKey {
+        bucket,
+        key: key.clone(),
+        record: id(0x5D),
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want = group.clone();
+    want.push(0x22);
+    want.extend_from_slice(&[0x5D; 16]);
+    assert_eq!(dir, want);
+    assert_eq!(validate_key(&dir).unwrap().0.record_family, 0x22);
+    // the version's release row (grouped by K1) shares the prefix, so a publication's page, directory and version rows
+    // are adjacent
+    let release = VersionReleaseRowKey {
+        bucket,
+        key,
+        generation: id(0x31),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(release.starts_with(&group));
+    let owner = RecordOwnerKey { record: id(0x5D) }.encode(&s).unwrap();
+    plain.push(0x2B);
+    plain.extend_from_slice(&[0x5D; 16]);
+    assert_eq!(owner, plain);
+    assert_eq!(validate_key(&owner).unwrap().1.name, "RecordOwner");
 }

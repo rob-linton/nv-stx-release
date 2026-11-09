@@ -166,3 +166,71 @@ fn ct_id_06_41_signer_refuses_self_approval_and_signs_for_others() {
     let again = signer.sign_device(&allowed, &agent, &worker).unwrap();
     assert_eq!(verify_decision(&again, &ctx).unwrap().decision, allowed);
 }
+
+/// The reference service decision for `node`, naming this member.
+fn service(node: [u8; 16]) -> AdmissionDecision {
+    let mut d = reference("v-service-generic-tpm");
+    d.common.node_id = node;
+    d.common.verifier.0 = MEMBER;
+    d
+}
+
+/// CT-ID-06 and CT-ID-41 on the service path (WP-D3-17 slice 2's `RequestServiceAdmission`; review M2 on #1385). The
+/// development verifier can hold no device decision for its own node (the device path above refuses it), so the
+/// service path's own-node refusal is the signer's guard, tested here. ALLOW: another node's service decision, requested
+/// by that node's agent, verdict from this member's worker, verifies as a service decision bound to its key. DENY: the
+/// member's own node; requested by the signer itself; a verdict from elsewhere; a device decision on the service door.
+#[test]
+fn ct_id_06_41_signer_refuses_a_service_decision_for_its_own_node() {
+    let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let public = key.public_key().as_ref().to_vec();
+    let own: Req = (HOST, "signer");
+    let worker: Req = (HOST, "worker");
+    let signer = AdmissionSigner::<Ty>::new(SelfApprovalGuard::new(HOST, own, worker), MEMBER, key);
+    let agent: Req = (OTHER, "agent");
+    let members = [MemberKey {
+        member_id: MEMBER,
+        public_key: &public,
+    }];
+
+    // ALLOW
+    let allowed = service(OTHER);
+    let spki = allowed.service.as_ref().unwrap().service_key_spki_sha256;
+    let ctx = VerifyContext {
+        trust_domain: &allowed.common.trust_domain,
+        cluster_id: allowed.common.cluster_id,
+        audience: &allowed.common.audience[0],
+        expected_kind: DecisionKind::Service,
+        now_ms: allowed.common.issued_at_ms + 1,
+        member_keys: &members,
+        require_production: false,
+        is_revoked: &never_revoked,
+        presented_spki_sha256: Some(spki),
+    };
+    let bytes = signer.sign_service(&allowed, &agent, &worker).unwrap();
+    assert_eq!(verify_decision(&bytes, &ctx).unwrap().decision, allowed);
+
+    // DENY: a service decision for the member's own node, even requested by that node's agent
+    let e = signer
+        .sign_service(&service(HOST), &(HOST, "agent"), &worker)
+        .unwrap_err();
+    assert_eq!(e, SignRefusal::SelfApproval);
+    assert_eq!(e.code(), IdCode::SelfApprovalForbidden);
+    // DENY: requested by the signer itself
+    assert_eq!(
+        signer.sign_service(&allowed, &own, &worker),
+        Err(SignRefusal::SelfApproval)
+    );
+    // DENY: a verdict that did not come from this member's worker
+    assert_eq!(
+        signer.sign_service(&allowed, &agent, &(THIRD, "worker")),
+        Err(SignRefusal::SelfApproval)
+    );
+    // DENY: a device decision through the service door
+    assert_eq!(
+        signer.sign_service(&device(OTHER), &agent, &worker),
+        Err(SignRefusal::NotService)
+    );
+    // PRESERVE after the refusals
+    assert!(signer.sign_service(&allowed, &agent, &worker).is_ok());
+}

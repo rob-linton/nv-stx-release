@@ -21,9 +21,43 @@ use std::sync::{Arc, Mutex};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool, SlotRead};
 
-/// The slots of an lb pool: 16 × 256 KiB = 4 MiB per exec session (storage serves one exec request per session at a
-/// time, so one stream holds them all, 16 windows in flight as the inline path's event credits allowed).
-pub(crate) const POOL_SLOTS: usize = 16;
+/// The bytes of an lb pool: 4 MiB per exec session (storage serves one exec request per session at a time, so one
+/// stream holds them all, as many bytes in flight as the inline path's event credits allowed), whatever the slot size.
+pub(crate) const POOL_BYTES: usize = 4 * 1024 * 1024;
+/// The slots of a pool of the default slot size: 16 × 256 KiB.
+pub(crate) const POOL_SLOTS: usize = POOL_BYTES / nv_stx_transport::local_ipc::relay::SLOT_SIZE;
+
+/// (operator q44 R-E, the slot-size knob; XO, 8 November 2026) The slot size this lb binds its pools with:
+/// `NVSTX_RELAY_SLOT_KIB` = 1024 (the default) or 256. Any other value is the default, logged once. Read once per
+/// process. 1 MiB is the read window, so storage reads a whole-object GET straight into the slots; it won the R-E ABAB
+/// (#1393: 64 MiB and 1 MiB GET c32, x86 and arm64, MinIO beside) over both 256 KiB and main.
+pub(crate) fn slot_size() -> usize {
+    use nv_stx_transport::local_ipc::relay::SLOT_SIZES;
+    const DEFAULT: usize = 1024 * 1024;
+    static SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let Some(v) = std::env::var_os("NVSTX_RELAY_SLOT_KIB") else {
+            return DEFAULT;
+        };
+        match v
+            .to_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|k| k.checked_mul(1024))
+            .filter(|b| SLOT_SIZES.contains(b))
+        {
+            Some(b) => b,
+            None => {
+                tracing::warn!(value = ?v, "lb: NVSTX_RELAY_SLOT_KIB is not 1024 or 256; relay slots stay 1 MiB");
+                DEFAULT
+            }
+        }
+    });
+    *SIZE
+}
+
+/// The slots of a pool of `slot_size`-byte slots: [`POOL_BYTES`] of them, so the credit stays equal across sizes.
+pub(crate) fn pool_slots(slot_size: usize) -> usize {
+    (POOL_BYTES / slot_size.max(1)).max(1)
+}
 
 /// Whether this lb offers SEAM-08 bit 19 `transport.local-relay`: on unless `NVSTX_IPC_RELAY=0`.
 pub(crate) fn offered() -> bool {
@@ -62,6 +96,16 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
+    /// The bound pool's slot count.
+    pub(crate) fn slots(&self) -> usize {
+        self.pool.slots()
+    }
+
+    /// The bound pool's slot size, as the wire carries it.
+    pub(crate) fn slot_size(&self) -> u32 {
+        u32::try_from(self.pool.slot_size()).unwrap_or(u32::MAX)
+    }
+
     /// The ledger over a bound `pool`, every slot free.
     pub(crate) fn new(pool: RelayPool) -> Relay {
         let n = pool.slots();
@@ -313,10 +357,12 @@ mod tests {
     const B: [u8; 16] = [0xB; 16];
 
     fn relay(slots: usize) -> (Arc<Relay>, RelayPool) {
-        let pool = RelayPool::create(slots).expect("pool");
+        let size = nv_stx_transport::local_ipc::relay::SLOT_SIZE;
+        let pool = RelayPool::create(slots, size).expect("pool");
         let storage = RelayPool::adopt(
             rustix::io::fcntl_dupfd_cloexec(pool.fd(), 0).expect("dup"),
             slots,
+            size,
         )
         .expect("adopt");
         (Arc::new(Relay::new(pool)), storage)

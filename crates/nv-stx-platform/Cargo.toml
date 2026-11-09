@@ -18,3 +18,12 @@ unsafe-policy  = "forbid"
 unsafe-modules = []
 targets        = ["portable"]
 owner          = "framework"
+
+[dependencies]
+# SEAM-26 §3.13 `matrix`: the row's `dimensions` are nvstx-dcbor-v1 (SEAM-02 §3.16b; L2 -> L1, a downward edge as
+# nv-stx-auth's) and `row_id` is their SHA-256 through aws-lc-rs, the one crypto API (SEAM-01 INV-WS-10, §3.14)
+nv-stx-dcbor = { workspace = true }
+aws-lc-rs    = { workspace = true }
+# the row's JSON instance form (WP-M0-05 task 6 rows as instances)
+serde        = { workspace = true }
+serde_json   = { workspace = true }

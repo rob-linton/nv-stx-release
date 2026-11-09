@@ -23,6 +23,7 @@
 //!   bytes themselves are never stored, JSON.
 //! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
 //!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
+//! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -49,6 +50,7 @@ use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
 mod enrollment;
+pub(crate) mod groups;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
     CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
@@ -83,6 +85,8 @@ pub(crate) const REC_CORE_BOOTSTRAP: u16 = 0xC00A;
 pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 /// An interim `con.*` audit record (JSON payload, WP-D1-01 task 4; SEAM-18 path C1 is owed).
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
+/// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
+pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -463,7 +467,8 @@ impl ConsoleStore {
                             | REC_DEV_BUNDLE
                             | REC_CORE_BOOTSTRAP
                             | REC_ENROLLMENT_GRANT
-                            | REC_AUDIT,
+                            | REC_AUDIT
+                            | REC_DEVICE_GROUP,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)
@@ -582,6 +587,67 @@ impl ConsoleStore {
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
             .map(|a| (a.login.clone(), a.generation)))
+    }
+
+    /// One administrator change under the store lock (WP-D1-01 T3): `f` reads every administrator and returns the
+    /// record to write with its audit record, or `None` for no change. Both are one durable batch (`fdatasync` before
+    /// return), so a failed audit fails the change, and `f`'s checks (the last `console.admin`, a taken login) see the
+    /// same state the write applies to: two concurrent changes can never both pass a check the second would fail.
+    ///
+    /// # Errors
+    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write or may or may not be durable.
+    pub(crate) fn change_admin<E>(
+        &self,
+        f: impl FnOnce(&[Admin]) -> Result<Option<(Admin, AuditRecord)>, E>,
+    ) -> Result<Option<Admin>, TxnError<E>> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let Some((admin, audit)) = f(&s.admins).map_err(TxnError::Refused)? else {
+            return Ok(None);
+        };
+        if s.broken {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        let audit = Rec::Audit(audit);
+        let (audit_type, audit_payload) = audit
+            .encode()
+            .ok_or(TxnError::Store(StoreError::Unavailable))?;
+        let admin_payload =
+            encode_admin(&admin).map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut bytes = Vec::new();
+        for (i, (flags, record_type, payload)) in [
+            (FLAG_BATCH_START, REC_ADMIN, admin_payload),
+            (FLAG_BATCH_END, audit_type, audit_payload),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = Frame {
+                flags,
+                seq: s.next_seq.saturating_add(i as u64),
+                record_type,
+                payload_version: PAYLOAD_V1,
+                payload,
+            }
+            .encode()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+            bytes.extend_from_slice(&frame);
+        }
+        // a failed write may or may not be durable: the next open's replay decides, and nothing more is appended
+        if s.file
+            .write_all(&bytes)
+            .and_then(|()| s.file.sync_data())
+            .is_err()
+        {
+            s.broken = true;
+            return Err(TxnError::Store(StoreError::OutcomeUnknown));
+        }
+        s.next_seq = s.next_seq.saturating_add(2);
+        apply_admin(&mut s.admins, admin.clone());
+        s.enrollment.apply(audit);
+        Ok(Some(admin))
     }
 
     /// The active administrator `principal`'s current role (`None`: no such administrator), read at every request so a

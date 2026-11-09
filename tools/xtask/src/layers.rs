@@ -5684,6 +5684,7 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
         &["nv-stx-kms-core", "nv-stx-kms-proto"],
     ),
     ("provider-attest-tpm", &["nv-stx-verifier"]),
+    ("bmc-redfish", &["nv-stx-types"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
@@ -11344,6 +11345,15 @@ mod tests {
             )],
         );
         format.features.insert("pcre-regex".into(), vec![]);
+        // the SEAM-26 §3.6 recovery-path selector name, in its one listed package
+        let types = src_pkg(
+            "nv-stx-types",
+            "p-types",
+            &[(
+                "src/platform.rs",
+                "pub fn rec(r: &str) -> bool { matches!(r, \"rshim\" | \"bmc-redfish\") }\n",
+            )],
+        );
         let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
         let outside = [
             src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
@@ -11364,7 +11374,7 @@ mod tests {
             ),
         ];
         let mut pkgs = vec![
-            member, identity, kms_core, kms_proto, verifier, topology, format,
+            member, identity, kms_core, kms_proto, verifier, topology, format, types,
         ];
         pkgs.extend(outside);
         let scan = scan62(pkgs);
@@ -11522,7 +11532,7 @@ mod tests {
         // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
         assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
         assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
-        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 4);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 5);
         assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
     }
 
@@ -11555,6 +11565,16 @@ mod tests {
         };
         let verifier =
             |src: &str| src_pkg("nv-stx-verifier", "s-verifier", &[("src/main.rs", src)]);
+        let types = || {
+            src_pkg(
+                "nv-stx-types",
+                "s-types",
+                &[(
+                    "src/platform.rs",
+                    "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
+                )],
+            )
+        };
         let run = |pkgs: Vec<Pkg>| {
             let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
             let f = check_attestation_boundary(&ws(pkgs), &l);
@@ -11567,6 +11587,7 @@ mod tests {
         let f = run(vec![
             identity("s-identity", "nv-stx-identity"),
             kms(),
+            types(),
             verifier(product),
         ]);
         assert!(f.ok(), "{f:?}");
@@ -11574,6 +11595,7 @@ mod tests {
         let f = run(vec![
             identity("s-identity2", "nv-stx-identity"),
             kms(),
+            types(),
             verifier(in_test),
         ]);
         assert!(
@@ -11584,6 +11606,7 @@ mod tests {
         let f = run(vec![
             identity("s-agent", "nv-stx-agent"),
             kms(),
+            types(),
             verifier(product),
         ]);
         for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
@@ -11593,6 +11616,26 @@ mod tests {
             );
             assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
         }
+        // DENY: the SEAM-26 selector name is allowed in nv-stx-types only; in another core package it is refused, and
+        // the entry, with no site left in its own package, is stale
+        let f = run(vec![
+            identity("s-identity3", "nv-stx-identity"),
+            kms(),
+            src_pkg(
+                "nv-stx-net",
+                "s-net",
+                &[(
+                    "src/lib.rs",
+                    "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
+                )],
+            ),
+            verifier(product),
+        ]);
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"bmc-redfish\" matches no product site of [\"nv-stx-types\"]"),
+            "{f:?}"
+        );
+        assert!(f.has("INV-WS-62: (d) nv-stx-net: src/lib.rs"), "{f:?}");
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
@@ -11940,7 +11983,7 @@ mod tests {
             .iter()
             .map(|a| a.literal.clone())
             .collect();
-        assert_eq!(listed.len(), 4, "the committed allowlist");
+        assert_eq!(listed.len(), 5, "the committed allowlist");
         assert_eq!(scan.literals_matched, listed);
         for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
             assert!(
