@@ -350,7 +350,18 @@ impl UpgradeSources for CardSources {
 
     fn updater_active(&self, id: OperationId) -> Option<bool> {
         let unit = active_state(&*self.systemd, UPDATER_UNIT).map(|s| running(&s));
-        updater_active_of(self.progress(id).as_ref(), unit)
+        // owner condition 1 (nv-stx, WP-D1-03 task 1): an ABSENT journal is not a settled one either. Only a journal
+        // that reads may say "settled"; a missing one is unknown, counted active (reconcile defers), never false.
+        // `read_progress` reads a missing directory or file as the default progress, so absence is checked here
+        // (`symlink_metadata`: a link is not followed; the reader itself refuses one as untrusted)
+        let file =
+            std::path::Path::new(&self.updater_dir).join(nv_stx_journal::updater::JOURNAL_FILE);
+        if std::fs::symlink_metadata(&file).is_err() {
+            // a running updater unit is known active; otherwise unknown, never "not active"
+            return if unit == Some(true) { Some(true) } else { None };
+        }
+        let read = nv_stx_journal::updater::read_progress(&self.updater_dir, id);
+        updater_active_of(journal_progress(id, read).as_ref(), unit)
     }
 
     fn progress(&self, id: OperationId) -> Option<UpdaterProgress> {
@@ -649,8 +660,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `updater_active`. ALLOW: no updater journal (the updater never wrote a step) and the unit inactive reads false;
-    /// a settled upgrade (`restart_requested`, `failed`) with the unit inactive too. DENY: a journal that cannot be
+    /// `updater_active`. ALLOW (the fold, the real reader needs a root-owned journal): a settled upgrade (`restart_requested`, `failed`) with the unit inactive too. DENY: a journal that cannot be
     /// trusted or decoded is unknown (counted active), an unsettled upgrade is active whatever the unit says, and a
     /// settled one whose unit still runs or cannot be read is active or unknown.
     #[test]
@@ -658,11 +668,8 @@ pub(crate) mod tests {
         let d = tmp("src-updater");
         let id: OperationId = "op_01h00000000000000000000002".parse().unwrap();
         let s = |sd| card_sources(card_facts(), d.0.join("staged"), d.0.clone(), sd);
-        // ALLOW: the real reader over an absent journal directory
-        assert_eq!(
-            s(Systemd::State("inactive")).updater_active(id),
-            Some(false)
-        );
+        // DENY (owner condition 1): an absent journal is unknown, counted active, even with the unit inactive
+        assert_eq!(s(Systemd::State("inactive")).updater_active(id), None);
         // DENY: a running unit, an unreadable unit
         assert_eq!(
             s(Systemd::State("activating")).updater_active(id),
