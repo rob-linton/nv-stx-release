@@ -16,6 +16,16 @@ path = "src/main.rs"
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-provider-sdk = { workspace = true }
+# WP-D3-07 4a: the `nv-stx.authn.v1` bodies and the `ref-keypair` crypto (SEAM-14 §3.6); L5 -> L2, as CP-018
+nv-stx-auth = { workspace = true }
+prost = { workspace = true }
+# the accept loop's events (SEAM-18 owns the fields), as CP-023
+tracing = { workspace = true }
+
+[dev-dependencies]
+# tests: the host end (`HostSession`) of real `nvpv/1` sessions, and the test subjects' Ed25519 keys
+nv-stx-extension-api = { workspace = true }
+aws-lc-rs = { workspace = true }
 
 [lints]
 workspace = true
