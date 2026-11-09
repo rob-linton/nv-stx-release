@@ -210,6 +210,8 @@ fn pdk(console: &Console) -> bool {
 
 /// The SEAM-17 §3.18.5 `D/…` rows this console lists but does not serve yet, as (method, path); `*` is one non-empty
 /// segment. None of them is a served route. Trace, log and event queries have no route shape yet, so none is listed.
+/// A debug session has no `attach`: q78 removed the live debugger (nv-stx3's ruling 5), so `…/attach` is an unknown
+/// path, the concealed 404, never a planned row.
 const PLANNED: &[(&str, &str)] = &[
     ("POST", "/dev/v1/sessions/*/reset"),
     ("POST", "/dev/v1/sessions/*/reseed"),
@@ -225,7 +227,6 @@ const PLANNED: &[(&str, &str)] = &[
     ("POST", "/dev/v1/sessions/*/debug-sessions"),
     ("GET", "/dev/v1/sessions/*/debug-sessions"),
     ("GET", "/dev/v1/sessions/*/debug-sessions/*"),
-    ("POST", "/dev/v1/sessions/*/debug-sessions/*/attach"),
     ("POST", "/dev/v1/sessions/*/debug-sessions/*/stop"),
     ("POST", "/dev/v1/sessions/*/faults"),
     ("GET", "/dev/v1/sessions/*/faults"),

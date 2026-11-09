@@ -1192,7 +1192,6 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
                 ("GET", format!("{base}/jobs/dj_x/explanation")),
                 ("POST", format!("{base}/debug-sessions")),
                 ("GET", format!("{base}/debug-sessions/1")),
-                ("POST", format!("{base}/debug-sessions/1/attach")),
                 ("POST", format!("{base}/debug-sessions/1/stop")),
                 ("POST", format!("{base}/faults")),
                 ("DELETE", format!("{base}/faults/1")),
@@ -1224,8 +1223,10 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
             );
         }
 
-        // DENY: an unknown path, and a planned path under a method it does not list, stay the concealed 404
+        // DENY: an unknown path, and a planned path under a method it does not list, stay the concealed 404; a debug
+        // session's `attach` is retired (q78, nv-stx3's ruling 5), so it is unknown, never planned
         for (method, path) in [
+            ("POST", format!("{base}/debug-sessions/1/attach")),
             ("GET", format!("{base}/no-such-family")),
             ("POST", format!("{base}/runs/1/no-such-action")),
             ("PUT", format!("{base}/runs")),
