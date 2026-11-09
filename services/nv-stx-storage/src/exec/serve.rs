@@ -635,6 +635,15 @@ impl ExecHost {
             let damaged = scan.damaged.len();
             let quarantined = scan.quarantined.len();
             let tail_unverified = scan.tail_unverified.len();
+            // the bytes of every answered PUT this replay does not publish are kept: the reclaimer never unlinks a
+            // segment holding a damaged, quarantined or unverified region (review H2 on 78bda90b7)
+            self.reclaim.hold(
+                scan.damaged
+                    .iter()
+                    .chain(&scan.quarantined)
+                    .map(|r| r.segment_id)
+                    .chain(scan.tail_unverified.iter().map(|t| t.segment_id)),
+            );
             if metas.is_empty() {
                 settle_floor(store, &read, &scanned, "start");
                 if damaged > 0 || quarantined > 0 || tail_unverified > 0 {
@@ -674,6 +683,8 @@ impl ExecHost {
                 upto,
             };
             let found = metas.len();
+            let meta_segments: std::collections::HashSet<[u8; 16]> =
+                metas.iter().map(|(_, r)| r.locator.segment_id).collect();
             let replay_started = std::time::Instant::now();
             let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
             let n = replay_namespace_quarantining(
@@ -696,6 +707,8 @@ impl ExecHost {
             if super::bench_replay::floor_may_advance(&n) {
                 settle_floor(store, &read, &scanned, "start");
             } else {
+                // their records have no metadata row, so the sweep would take them as orphans: kept
+                self.reclaim.hold(meta_segments);
                 tracing::warn!(
                     namespace = %scope.namespace,
                     refused = n.refused,

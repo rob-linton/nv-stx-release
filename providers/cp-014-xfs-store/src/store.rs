@@ -1070,9 +1070,12 @@ impl XfsStore {
     /// [`Self::scan_object_meta_bounded`], except that a stop the caller names in `quarantine` (a
     /// [`ReplayScanError::stop`]'s `(segment_id, offset)` its replay refused on consecutive attempts) does not stop the
     /// scan: it is reported in [`ObjectMetaScan::quarantined`] and the scan goes on.
-    /// - A record of the trusted chain this reader cannot accept (or a segment header, at offset 0): it and everything
-    ///   after it in its segment are quarantined, since its span is not trusted (as after a resync); the carriers
-    ///   before it are listed. The region's `len` is 0: from `offset` to the segment's end.
+    /// - A record of the trusted chain this reader cannot accept, its span known from its CRC-verified prefix: only
+    ///   that span is quarantined and the chain goes on, so every acknowledged carrier after it is still listed (XO
+    ///   HIGH on 78bda90b7). Its span unknown (a length out of bounds): the scan resyncs past it and quarantines what
+    ///   resync finds, as for a prefix that does not verify ([`crate::lane::scan_segment_for_replay_quarantining`]).
+    /// - A segment header this reader cannot accept (offset 0): the whole segment is quarantined (`len` 0: to its end;
+    ///   no record of it is trusted).
     /// - A carrier whose OBJECT_META or IDs do not decode: only its span is quarantined, and the scan goes on in its
     ///   segment.
     ///
@@ -1097,7 +1100,7 @@ impl XfsStore {
         use_floor: bool,
         quarantine: &std::collections::BTreeSet<([u8; 16], u64)>,
     ) -> Result<ObjectMetaScan, ReplayScanError> {
-        use crate::lane::{ReplayEnd, scan_segment_for_replay};
+        use crate::lane::{ReplayEnd, scan_segment_for_replay_quarantining};
         use crate::replay_floor::{FloorState, read_floor};
         use nv_stx_format::object_meta::ObjectMetaV1;
         use nv_stx_types::id::SecurityDomainId;
@@ -1127,8 +1130,19 @@ impl XfsStore {
                 out.skipped = out.skipped.saturating_add(1);
                 continue;
             }
-            let scan = scan_segment_for_replay(self.root.as_fd(), &alloc, &id, self.reg.as_ref())
-                .map_err(plain)?;
+            let here: Vec<u64> = quarantine
+                .iter()
+                .filter(|(s, _)| *s == id)
+                .map(|(_, o)| *o)
+                .collect();
+            let scan = scan_segment_for_replay_quarantining(
+                self.root.as_fd(),
+                &alloc,
+                &id,
+                self.reg.as_ref(),
+                &here,
+            )
+            .map_err(plain)?;
             // a stop the caller quarantined: reported, never settled, never cut (SEAM-04 §3.19 step 3)
             let mut held = false;
             match scan.end {

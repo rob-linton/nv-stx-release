@@ -762,10 +762,11 @@ fn break_reserved(pool: &Pool, r: &DurabilityReceipt, reseal: bool) {
     f.write_all(&p).unwrap();
 }
 
-/// XO follow-up to the promotion's review M3: a stop the caller quarantined (refused on consecutive start attempts)
-/// no longer stops the scan. ALLOW: the carriers before it are listed and it is reported in `quarantined` (len 0: to
-/// the segment's end, whose records are not trusted past it); the segment stays off the floor and nothing is cut.
-/// DENY: a quarantine entry naming another offset changes nothing, and the stop still stops the scan.
+/// XO follow-up to the promotion's review M3, and its HIGH on 78bda90b7: a stop the caller quarantined (refused on
+/// consecutive start attempts) no longer stops the scan. ALLOW (good, poison, good): the poison record's span, known
+/// from its CRC-verified prefix, is the only thing quarantined, and both good carriers around it are listed; the
+/// segment stays off the floor and nothing is cut. DENY: a quarantine entry naming another offset changes nothing, and
+/// the stop still stops the scan.
 #[test]
 fn a_quarantined_stop_is_reported_and_the_scan_goes_on() {
     let pool = pool();
@@ -804,18 +805,80 @@ fn a_quarantined_stop_is_reported_and_the_scan_goes_on() {
             .iter()
             .map(|(m, _)| m.clone())
             .collect::<Vec<_>>(),
-        vec![w[0].1.clone()],
-        "only the carriers before the quarantined record"
+        vec![w[0].1.clone(), w[2].1.clone()],
+        "both good carriers, before and after the poison"
     );
     assert_eq!(
         scan.quarantined
             .iter()
             .map(|q| (q.segment_id, q.offset, q.len, q.record_id))
             .collect::<Vec<_>>(),
-        vec![(seg, w[1].0.locator.offset, 0, None)]
+        vec![(
+            seg,
+            w[1].0.locator.offset,
+            u64::from(w[1].0.locator.span_len),
+            None
+        )],
+        "the poison's own span only"
     );
+    assert!(scan.damaged.is_empty());
     assert!(!scan.scanned.contains(&seg), "never settled");
     assert_eq!(std::fs::read(&path).unwrap(), broken, "nothing cut");
+}
+
+/// The other half of the XO HIGH on 78bda90b7: a record whose prefix CRC does not verify (its length untrusted) in
+/// the middle keeps E5's resync behaviour, whether or not the caller names it: the gap is damage, the record resync
+/// finds after it is quarantined (never listed), and only the carrier before it is listed.
+#[test]
+fn a_crc_broken_middle_record_keeps_the_resync_rule_under_quarantine() {
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let w: Vec<(DurabilityReceipt, ObjectMetaV1)> = {
+        let st = store(&pool, 0x94, TARGET);
+        let v = (0..3)
+            .map(|n| {
+                let (r, m) = put(&st, n, 6000, true);
+                (r, m.unwrap())
+            })
+            .collect();
+        st.quiesce_zero_ahead();
+        v
+    };
+    let seg = w[1].0.locator.segment_id;
+    break_reserved(&pool, &w[1].0, false);
+    for (tag, q) in [
+        (0x95u8, std::collections::BTreeSet::new()),
+        (
+            0x96u8,
+            std::collections::BTreeSet::from([(seg, w[1].0.locator.offset)]),
+        ),
+    ] {
+        let scan = store(&pool, tag, TARGET)
+            .scan_object_meta_bounded_quarantining(&sc, &q)
+            .unwrap();
+        assert_eq!(
+            scan.metas
+                .iter()
+                .map(|(m, _)| m.clone())
+                .collect::<Vec<_>>(),
+            vec![w[0].1.clone()]
+        );
+        assert_eq!(
+            scan.damaged
+                .iter()
+                .map(|d| (d.offset, d.record_id))
+                .collect::<Vec<_>>(),
+            vec![(w[1].0.locator.offset, None)]
+        );
+        assert_eq!(
+            scan.quarantined
+                .iter()
+                .map(|q| (q.offset, q.record_id))
+                .collect::<Vec<_>>(),
+            vec![(w[2].0.locator.offset, Some(*w[2].0.record_id.as_bytes()))]
+        );
+        assert!(!scan.scanned.contains(&seg));
+    }
 }
 
 #[test]

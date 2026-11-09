@@ -1436,3 +1436,16 @@ fn a_transient_fault_on_a_record_never_quarantines_it() {
     assert_eq!(seen, vec![0; 6], "retried five times, nothing quarantined");
     assert_eq!((n.quarantined, n.published), (0, 1));
 }
+
+/// Review H2 on 78bda90b7: a segment the start's replay holds (a quarantined, refused or damaged answered PUT, whose
+/// records have no metadata row) is kept by the reclaimer, which would otherwise take its row-less records as orphans
+/// and unlink it once every other record retired. DENY: a held segment is kept. ALLOW: any other segment is not held.
+#[test]
+fn a_segment_the_replay_holds_is_never_reclaimed() {
+    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1));
+    let (_, poison) = meta(BUCKET, b"b", 2, 101);
+    let held = poison.locator.segment_id;
+    reclaim.hold([held]);
+    assert!(reclaim.is_held(&held));
+    assert!(!reclaim.is_held(&[0x34; 16]));
+}

@@ -1135,6 +1135,19 @@ fn cut_by_eof(tail: &[u8]) -> bool {
     }
 }
 
+/// The end of the record at `off` whose prefix (at the start of `bytes`) verified its CRC though the codec refused it
+/// ([`prefix_crc_verifies`]): its span from the CRC-covered length evidence ([`prefix_span`], `stored_length` at 136),
+/// when that span lies inside the file of `len` bytes; `None` otherwise. Used only to skip a quarantined record.
+#[cfg(feature = "object-meta")]
+fn raw_span_end(bytes: &[u8], off: u64, len: u64, align: u32) -> Option<u64> {
+    let PrefixSpan::End(prefix) = prefix_span(bytes) else {
+        return None;
+    };
+    let stored = u64::from_le_bytes(bytes.get(136..144)?.try_into().ok()?);
+    let span = span_len(u64::try_from(prefix).ok()?, stored, align).ok()?;
+    off.checked_add(span).filter(|e| *e <= len)
+}
+
 /// Option (A) (S6.20 E5): whether the record prefix at the start of `bytes` verifies its prefix CRC (u32 at 184, over
 /// the prefix with that field taken as zero) over the span its length evidence locates ([`prefix_span`]). The scan-local
 /// pre-check that tells a CRC-valid record breaking a field rule (unsupported: stop with a report) from garbage that
@@ -1211,6 +1224,28 @@ pub fn scan_segment_for_replay(
     allocation: &[u8; 16],
     segment_id: &[u8; 16],
     reg: &dyn ReprRegistry,
+) -> Result<ReplaySegmentScan, NvStxError> {
+    scan_segment_for_replay_quarantining(pool_root, allocation, segment_id, reg, &[])
+}
+
+/// [`scan_segment_for_replay`], except at the record offsets in `quarantined_here` (stops the caller's replay refused on
+/// consecutive start attempts; XO follow-up to the promotion's review M3, and its HIGH on 78bda90b7). There an
+/// **Unsupported** chain record does not stop the scan:
+/// - its span known (its prefix CRC verifies and the span its length evidence locates lies inside the file): exactly
+///   that span is [`ReplaySegmentScan::quarantined`] and the trusted chain goes on at the next record, so every
+///   acknowledged carrier after it is still listed (no payload byte is parsed as a record);
+/// - its span unknown (a length out of bounds): the scan resyncs past it as for a prefix that does not verify, and
+///   what resync finds is quarantined, as before.
+///
+/// # Errors
+/// As [`scan_segment_for_replay`].
+#[cfg(feature = "object-meta")]
+pub fn scan_segment_for_replay_quarantining(
+    pool_root: BorrowedFd<'_>,
+    allocation: &[u8; 16],
+    segment_id: &[u8; 16],
+    reg: &dyn ReprRegistry,
+    quarantined_here: &[u64],
 ) -> Result<ReplaySegmentScan, NvStxError> {
     let seg = openat2(
         pool_root,
@@ -1301,7 +1336,24 @@ pub fn scan_segment_for_replay(
                 }
                 off = rec_end;
             }
-            Examined::Unsupported { code } if !quarantine => {
+            // the caller quarantined this chain record (refused on consecutive start attempts), its span known from
+            // a CRC-verified prefix: exactly that span is quarantined and the trusted chain goes on (XO HIGH on
+            // 78bda90b7: one bad record never withholds the acknowledged records after it)
+            Examined::Unsupported {
+                end: Some(rec_end),
+                record_id,
+                ..
+            } if !quarantine && quarantined_here.contains(&off) => {
+                quarantined.push(ReplayRegion {
+                    offset: off,
+                    len: rec_end.saturating_sub(off),
+                    record_id,
+                });
+                off = rec_end;
+            }
+            Examined::Unsupported { code, .. }
+                if !quarantine && !quarantined_here.contains(&off) =>
+            {
                 // SEAM-04 INV-PF-13: a CRC-valid record of the trusted chain this reader cannot accept stops the scan
                 // with a report (§3.19 step 3)
                 end = ReplayEnd::Unsupported { offset: off, code };
@@ -1328,8 +1380,9 @@ pub fn scan_segment_for_replay(
                 end = ReplayEnd::Torn { offset: off, code };
                 break;
             }
-            // a prefix that does not verify (or, past a resync, one this reader cannot accept): its span is unknown
-            Examined::PrefixTorn { code } | Examined::Unsupported { code } => {
+            // a prefix that does not verify (or, past a resync, one this reader cannot accept; or a quarantined chain
+            // record whose span is unknown): its span is unknown
+            Examined::PrefixTorn { code } | Examined::Unsupported { code, .. } => {
                 let from = off.checked_add(align).ok_or_else(overflow)?;
                 match p.resync(from)? {
                     Some(next) => {
@@ -1381,7 +1434,13 @@ enum Examined {
     /// A prefix that does not verify (`code`: torn or checksum), over bytes that are not all zero.
     PrefixTorn { code: nv_stx_errors::ErrorCode },
     /// A CRC-valid record this reader cannot accept (`code`): another owner, an unsupported field, an unlocatable span.
-    Unsupported { code: nv_stx_errors::ErrorCode },
+    /// `end` is its span's end when the CRC-verified length evidence locates it inside the file (`None`: unknown);
+    /// `record_id` is its ID when the codec decoded the prefix.
+    Unsupported {
+        code: nv_stx_errors::ErrorCode,
+        end: Option<u64>,
+        record_id: Option<[u8; 16]>,
+    },
 }
 
 /// Option (A) (S6.20 E5): one segment's reader for [`scan_segment_for_replay`], with reused buffers.
@@ -1431,12 +1490,22 @@ impl Prober<'_> {
                 } else if is_torn(code) {
                     Examined::PrefixTorn { code }
                 } else {
-                    Examined::Unsupported { code }
+                    // the CRC verified over the span the length evidence locates: that span is trusted
+                    Examined::Unsupported {
+                        code,
+                        end: raw_span_end(&self.buf, off, self.len, self.header.record_alignment),
+                        record_id: None,
+                    }
                 });
             }
         };
         let h = &d.header;
         let header = self.header;
+        let span = u64::try_from(d.prefix_len)
+            .map_err(|_| overflow())
+            .and_then(|p| {
+                span_len(p, h.stored_length, header.record_alignment).map_err(Into::into)
+            });
         // SEAM-04 INV-PF-09: a CRC-valid record of another owner or generation is never read for data
         if h.tenant != header.tenant_id
             || h.namespace != header.namespace_id
@@ -1446,16 +1515,19 @@ impl Prober<'_> {
         {
             return Ok(Examined::Unsupported {
                 code: pf::PF_OWNERSHIP_MISMATCH,
+                end: span
+                    .as_ref()
+                    .ok()
+                    .and_then(|s| off.checked_add(*s))
+                    .filter(|e| *e <= self.len),
+                record_id: Some(h.record_id),
             });
         }
-        let Ok(span) = u64::try_from(d.prefix_len)
-            .map_err(|_| overflow())
-            .and_then(|p| {
-                span_len(p, h.stored_length, header.record_alignment).map_err(Into::into)
-            })
-        else {
+        let Ok(span) = span else {
             return Ok(Examined::Unsupported {
                 code: pf::PF_LENGTH_OVERFLOW,
+                end: None,
+                record_id: Some(h.record_id),
             });
         };
         // SEAM-04 INV-PF-13: a span the file's end cuts is length evidence of an incomplete write
@@ -1467,6 +1539,8 @@ impl Prober<'_> {
         let Ok(span_u32) = u32::try_from(span) else {
             return Ok(Examined::Unsupported {
                 code: pf::PF_LENGTH_OVERFLOW,
+                end: Some(rec_end),
+                record_id: Some(h.record_id),
             });
         };
         let known = |e: FormatError| {
@@ -1477,7 +1551,11 @@ impl Prober<'_> {
                     record_id: h.record_id,
                 }
             } else {
-                Examined::Unsupported { code }
+                Examined::Unsupported {
+                    code,
+                    end: Some(rec_end),
+                    record_id: Some(h.record_id),
+                }
             }
         };
         let mut tr = [0u8; TRAILER_LEN];
