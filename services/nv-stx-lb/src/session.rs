@@ -445,8 +445,10 @@ const POLL_MAX_WAITING: usize = 2;
 /// 10.5 %; so it counts in [`WAITING`] and stops above [`POLL_MAX_WAITING`] like the Dispatch window).
 const POLL_TAIL: Duration = Duration::from_millis(1);
 
-/// The tail's switch: `NVSTX_POLL_TAIL` = `0` off, `1` on; unset, on for x86_64 (whose idle cores sleep into C6) and
-/// off elsewhere. Any other value keeps the default, logged once. Read once per process.
+/// The tail's switch: `NVSTX_POLL_TAIL` = `0` off, `1` on; unset, on for x86_64 and off elsewhere, from the A/Bs
+/// (9 November 2026, MinIO beside, C6 on): x86 ab33 512 KiB GET c1 +19 % (0.81x -> 0.97x MinIO) with every c32 cell
+/// flat; arm64 ab34 c1 +1-3 % for about 45 % more lb CPU, already 1.2-1.5x MinIO, c32 flat. Any other value keeps the
+/// default, logged once. Read once per process.
 const POLL_TAIL_ENV: &str = "NVSTX_POLL_TAIL";
 
 /// The tail window this process uses: [`POLL_TAIL`], or 0 (no tail) when [`POLL_TAIL_ENV`] switches it off.
