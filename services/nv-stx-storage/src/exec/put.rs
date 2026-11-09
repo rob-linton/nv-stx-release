@@ -109,7 +109,25 @@ pub(crate) trait Publish {
         let _ = (ctx, put, commit_id);
         Err(code(err::ERR_UNSUPPORTED))
     }
+
+    /// WP-D2-03 task 4 (Q3 (b)): one snapshot read of `bucket`'s BucketRecord and the namespace's policy stripe 0 under
+    /// `ctx` (`nv_stx_object_io::pipeline::publication::gate_facts`), for a chunked PUT's pre-publish recheck. A port
+    /// without it refuses, so a chunked pre-published PUT on it publishes nothing (fail closed).
+    async fn gate_facts(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<GateRead, NvStxError> {
+        let _ = (ctx, bucket);
+        Err(code(err::ERR_UNSUPPORTED))
+    }
 }
+
+/// What [`Publish::gate_facts`] read: the bucket's record and the namespace's policy stripe 0, each `None` when absent.
+pub(crate) type GateRead = (
+    Option<nv_stx_metadata::records::policy_state::BucketRecord>,
+    Option<nv_stx_metadata::records::publication::PolicyStripe>,
+);
 
 /// What a marker reconcile read (§7.2 step 5a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1223,6 +1241,33 @@ pub(crate) struct Fold<'a> {
     pub(crate) authority: &'a dyn AttemptAuthority,
 }
 
+/// WP-D2-03 task 4 (Q3 (b)): a chunked pre-published PUT's recheck, just before it publishes. The answer's `pipeline`
+/// and `policy` generations go through the same [`super::pre_publish::ProposalGate`] as a one-page PUT's, on one fresh
+/// read of the bucket record and policy stripe 0; a moved generation, a missing record or a failed read refuses.
+#[cfg(feature = "bed-config-source")]
+async fn recheck_chunked(
+    publisher: &impl Publish,
+    ctx: &RequestContext,
+    pipeline: u64,
+    policy: u64,
+) -> Result<(), PutRefused> {
+    let refused = |e: NvStxError| refusal(PutCheck::PrePublish, engine_status(&e), e, false);
+    let Some(b) = ctx.bucket() else {
+        return Err(refused(code(err::ERR_INTERNAL)));
+    };
+    let (bucket, stripe0) = publisher.gate_facts(ctx, b.bucket).await.map_err(refused)?;
+    super::pre_publish::ProposalGate {
+        pipeline,
+        policy,
+        inner: None,
+    }
+    .admit(&GateFacts {
+        bucket: bucket.as_ref(),
+        policy_stripe0: stripe0.as_ref(),
+    })
+    .map_err(refused)
+}
+
 /// The SEAM-14 `PUBLISH` re-run as the publication's [`PublishGate`] (the D36 permit-view fold; SEAM-05 owner ruling
 /// (b), SEAM-14 owner ruling (i)): it runs inside every publication attempt, on that attempt's own reads at its start
 /// timestamp, before its first write, with the head's pass borrowed (a conflict never consumes it). Its refusal is kept
@@ -1446,6 +1491,33 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 }
             }
         };
+        // WP-D2-03 task 4 (SEAM-16 INV-EXT-26, SEAM-05 INV-IO-05): a pre-published PUT's metadata came from a gate answer
+        // given under the admission's pipeline and policy generations; it publishes only while both still hold, and an
+        // admission that names no bucket generation to recheck is refused (fail closed)
+        #[cfg(feature = "bed-config-source")]
+        let answered = match self
+            .pre_publish
+            .as_ref()
+            .map(|_| super::pre_publish::proposal_gate(&self.ctx, None))
+        {
+            None => None,
+            Some(Ok(p)) => Some((p.pipeline, p.policy)),
+            Some(Err(e)) => {
+                let r = refusal(PutCheck::PrePublish, RpcStatus::Internal, e, false);
+                return PutAnswer::Refused(self.abandon(r));
+            }
+        };
+        // Q3 (b): a chunked PUT stages its chunks in transactions of their own before the version transaction, so
+        // object-io takes no gate with chunks (a refusal would come after writes). It rechecks both generations on a
+        // fresh read just before publishing instead; a change, a missing record or a failed read refuses with nothing
+        // published. This narrows the window to that read and the commit and never closes it: the same class as the G2
+        // snapshot reads (SEAM-05 OD-IO-05), whose ruling the in-transaction recheck with chunks waits for
+        #[cfg(feature = "bed-config-source")]
+        if let (Some((pipeline, policy)), false) = (answered, chunks.is_empty())
+            && let Err(r) = recheck_chunked(publisher, &self.ctx, pipeline, policy).await
+        {
+            return PutAnswer::Refused(self.abandon(r));
+        }
         // the D36 permit-view fold: step 3 runs inside every publication attempt, with the head's pass borrowed
         let gate = match fold {
             None => None,
@@ -1466,6 +1538,25 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 })
             }
         };
+        // task 4: a PUT of one page rechecks the answer's generations in every publication attempt, on that attempt's
+        // own reads, inside the transaction and before any write; a change refuses with nothing published (a chunked
+        // PUT rechecked them above, task 4 review H1)
+        #[cfg(feature = "bed-config-source")]
+        let proposal = match (answered, chunks.is_empty()) {
+            (Some((pipeline, policy)), true) => Some(super::pre_publish::ProposalGate {
+                pipeline,
+                policy,
+                inner: gate.as_ref().map(|g| g as &dyn PublishGate),
+            }),
+            _ => None,
+        };
+        #[cfg(feature = "bed-config-source")]
+        let publish_gate: Option<&dyn PublishGate> = match &proposal {
+            Some(p) => Some(p),
+            None => gate.as_ref().map(|g| g as &dyn PublishGate),
+        };
+        #[cfg(not(feature = "bed-config-source"))]
+        let publish_gate: Option<&dyn PublishGate> = gate.as_ref().map(|g| g as &dyn PublishGate);
         let req = PublishRequest {
             ctx: &self.ctx,
             put: &self.req,
@@ -1484,7 +1575,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             staged_event_id,
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
-            gate: gate.as_ref().map(|g| g as &dyn PublishGate),
+            gate: publish_gate,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;

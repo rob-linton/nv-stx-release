@@ -72,7 +72,7 @@ use nv_stx_format::manifest::{
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MarkerPut, MetadataAuthority,
     MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    ScopePurpose, TxnOptions, Versioned,
+    PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::multipart::{
     MultipartPart, MultipartUpload, UploadState, is_part_number,
@@ -80,7 +80,7 @@ use nv_stx_metadata::records::multipart::{
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
     Checksum, ChecksumScope, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
-    PublicationMarker,
+    PolicyStripe, PublicationMarker,
 };
 use nv_stx_metadata::records::record_directory::ManifestPageBody;
 use nv_stx_types::context::RequestContext;
@@ -92,9 +92,10 @@ use nv_stx_types::name::ObjectKey;
 use super::engine::PutMetadata;
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
-    PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishRequest, StagedManifest,
-    TokioPacer, VersionBody, VersionFacts, backoff, commit_ambiguous, deadline_exceeded,
-    head_sequence, precheck, sha256, staged_manifest, version_absent, version_rows,
+    GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
+    PublishRequest, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
+    commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, precheck, sha256,
+    staged_manifest, version_absent, version_rows,
 };
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.multipart";
@@ -643,6 +644,10 @@ pub struct CompleteRequest<'a> {
     /// (WP-D2-02) The candidate a pre-publish gate allowed ([`complete_candidate`]): the commit publishes only that
     /// candidate, and refuses with `IO_PUBLISH_CONFLICT` if its assembly differs (SEAM-05 INV-IO-26). `None`: no gate.
     pub gated: Option<&'a CompleteCandidate>,
+    /// (WP-D2-03 task 4) A [`PublishGate`] run inside every attempt of the Complete's transaction, on that attempt's
+    /// BucketRecord and NsPolicy stripe 0 (read only when a gate is set), before any write: the recheck of a
+    /// pre-publish answer's generations. A refusal ends the Complete with nothing written and is never retried.
+    pub gate: Option<&'a dyn PublishGate>,
 }
 
 /// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
@@ -1122,6 +1127,21 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         }
         if b.record.versioning != Versioning::Unversioned as i32 {
             return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        // WP-D2-03 task 4 (SEAM-05 INV-IO-05): the caller's gate runs on this attempt's own reads, before any write; it
+        // reads nothing itself, and a refusal is never retried
+        if let Some(gate) = req.gate {
+            let stripe0 = txn
+                .get::<PolicyStripe>(&PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                })
+                .await?;
+            gate.admit(&GateFacts {
+                bucket: Some(&b.record),
+                policy_stripe0: stripe0.as_ref().map(|s| &s.record),
+            })
+            .map_err(gate_refused)?;
         }
         // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort or Complete conflicts (a part
         // commit reads it without a lock; C3's locks on the listed parts are what conflict a re-upload of one)

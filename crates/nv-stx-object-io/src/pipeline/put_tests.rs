@@ -1289,6 +1289,7 @@ async fn preserve_complete_then_get_round_trip() {
             committed_event_id: None,
             metadata: None,
             gated: None,
+            gate: None,
         },
     )
     .await

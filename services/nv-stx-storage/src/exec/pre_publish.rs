@@ -20,11 +20,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nv_stx_errors::{ErrorCode, ext};
+use nv_stx_errors::{ErrorCode, NvStxError, ext};
 use nv_stx_extension_api::dispatch::{CandidateView, HookDispatcher, PrePublishOutcome};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::HookId;
 use nv_stx_object_io::pipeline::engine::{PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::publication::{GateFacts, PublishGate};
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, InternalGenerationId};
@@ -192,6 +193,67 @@ fn answer(
         gate.pre_publish(ctx, hook, view, PRE_PUBLISH_DEADLINE),
         c.metadata,
     )
+}
+
+/// WP-D2-03 task 4 (SEAM-16 INV-EXT-26 kernel recheck, INV-EXT-16; SEAM-05 INV-IO-05, G2/G5 in their bed form): the
+/// recheck of an accepted `object.pre-publish` answer inside the publication. The answer, and the receipt the release
+/// decision released, were given under the admission's bucket `pipeline` generation and namespace `policy`
+/// generation. Each attempt compares them with its own reads at its start timestamp (the BucketRecord and NsPolicy
+/// stripe 0, both read inside the transaction), runs no plugin and does bounded CPU work only. A changed or missing
+/// generation refuses the publication with `IO_PUBLISH_CONFLICT` and nothing written: the candidate must be gated again
+/// under the new generations, and the old answer is never a grant (INV-EXT-16). `inner` is the publication's other
+/// gate (the D36 permit-view fold), run after this one.
+pub(crate) struct ProposalGate<'a> {
+    pub(crate) pipeline: u64,
+    pub(crate) policy: u64,
+    pub(crate) inner: Option<&'a dyn PublishGate>,
+}
+
+impl core::fmt::Debug for ProposalGate<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProposalGate")
+            .field("pipeline", &self.pipeline)
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PublishGate for ProposalGate<'_> {
+    fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError> {
+        let pipeline = facts.bucket.map(|b| b.pipeline_generation);
+        let policy = facts.policy_stripe0.map(|s| s.policy_generation);
+        if pipeline != Some(self.pipeline) || policy != Some(self.policy) {
+            tracing::warn!(
+                answered_pipeline = self.pipeline,
+                answered_policy = self.policy,
+                current_pipeline = pipeline,
+                current_policy = policy,
+                "exec: object.pre-publish answer refused at the commit: its guard generations changed"
+            );
+            return Err(NvStxError::builder(nv_stx_errors::io::IO_PUBLISH_CONFLICT).build());
+        }
+        self.inner.map_or(Ok(()), |g| g.admit(facts))
+    }
+}
+
+/// WP-D2-03 task 4 (Q3): the [`ProposalGate`] for an answer given under `ctx`'s admission, at its bucket's pipeline
+/// generation and its policy generation. An admission that names no bucket has no generation to recheck, so it is
+/// refused rather than published unchecked (fail closed).
+pub(crate) fn proposal_gate<'a>(
+    ctx: &RequestContext,
+    inner: Option<&'a dyn PublishGate>,
+) -> Result<ProposalGate<'a>, NvStxError> {
+    let Some(b) = ctx.bucket() else {
+        tracing::warn!(
+            "exec: object.pre-publish answer names no bucket generation to recheck; refused"
+        );
+        return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+    };
+    Ok(ProposalGate {
+        pipeline: b.pipeline_generation.get(),
+        policy: ctx.policy_generation().get(),
+        inner,
+    })
 }
 
 /// The refusal for a release state other than `Released` (SEAM-16 §3.16.3). A denial or an indeterminate answer keeps

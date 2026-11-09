@@ -197,6 +197,14 @@ pub(crate) struct MdPublisher<'a, Md>(
 );
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn gate_facts(
+        &self,
+        ctx: &RequestContext,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> Result<super::put::GateRead, NvStxError> {
+        publication::gate_facts(self.0, ctx, bucket).await
+    }
+
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         let fp = self.2.and_then(|f| f.at(&req.put.key));
         if let Some(p @ W6::BeforeCommit) = fp {

@@ -608,6 +608,7 @@ fn complete_event(
             committed_event_id,
             metadata: None,
             gated: None,
+            gate: None,
         },
     ))
 }
@@ -1599,6 +1600,75 @@ fn abort_commits_its_gc_handoff_and_a_refused_abort_writes_none() {
     );
 }
 
+/// WP-D2-03 task 4 (SEAM-05 INV-IO-05): a Complete's [`PublishGate`] runs inside the Complete's transaction, once per
+/// attempt, on that attempt's own BucketRecord and NsPolicy stripe 0. DENY: a refusal ends the Complete with its code,
+/// nothing committed and the upload still `Initiated`. ALLOW: an admitting gate lets the Complete publish.
+#[test]
+fn a_complete_s_gate_runs_in_its_transaction_on_its_own_reads() {
+    #[derive(Debug)]
+    struct Seen(bool, std::sync::Mutex<Vec<(bool, Option<u64>)>>);
+    impl PublishGate for Seen {
+        fn admit(&self, f: &GateFacts<'_>) -> Result<(), NvStxError> {
+            self.1.lock().unwrap().push((
+                f.bucket.is_some(),
+                f.policy_stripe0.map(|s| s.policy_generation),
+            ));
+            if self.0 {
+                Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    for refuse in [true, false] {
+        let ctx = context();
+        let md = Mem::default();
+        two_parts(&md, &ctx);
+        let mut body = Vec::new();
+        PolicyStripe {
+            policy_generation: 4,
+        }
+        .encode_body(&mut body)
+        .unwrap();
+        let stripe = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+        .unwrap();
+        md.0.lock().unwrap().rows.insert(stripe, (body, 1));
+        let k = key(KEY);
+        let listed = [
+            ListedPart {
+                part_number: 1,
+                etag: E1,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+            ListedPart {
+                part_number: 2,
+                etag: E2,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+        ];
+        let before = rows(&md);
+        let gate = Seen(refuse, std::sync::Mutex::new(Vec::new()));
+        let mut req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+        req.gate = Some(&gate);
+        let out = block_on(complete_upload(&md, &req));
+        assert_eq!(gate.1.lock().unwrap().as_slice(), [(true, Some(4))]);
+        if refuse {
+            assert_eq!(out.unwrap_err().code(), io::IO_PUBLISH_CONFLICT);
+            assert_eq!(rows(&md), before, "nothing committed");
+            assert_eq!(state(&md, &ctx), UploadState::Initiated);
+        } else {
+            out.unwrap();
+            assert_eq!(state(&md, &ctx), UploadState::Completed);
+        }
+    }
+}
+
 /// A Complete of KEY's two parts naming `metadata` and the gated candidate `gated` (WP-D2-02).
 fn gated_req<'a>(
     ctx: &'a RequestContext,
@@ -1623,6 +1693,7 @@ fn gated_req<'a>(
         committed_event_id: None,
         metadata,
         gated,
+        gate: None,
     }
 }
 

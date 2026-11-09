@@ -3005,6 +3005,7 @@ impl SessionExec {
             committed_event_id,
             metadata: None,
             gated: None,
+            gate: None,
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
@@ -3101,6 +3102,30 @@ fn gated_complete(
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
 ) -> Result<CompleteOutcome, NvStxError> {
+    complete_gated_with(g, req, |req, gate| {
+        host.rt
+            .block_on(complete_upload_gated(host.meta.authority(), req, gate))
+    })
+}
+
+/// The answer gate a Complete's candidate goes to.
+type CompleteGate<'g> = dyn Fn(&CompleteCandidate) -> Result<nv_stx_object_io::pipeline::engine::PutMetadata, NvStxError>
+    + 'g;
+
+/// [`gated_complete`]'s two gates, handed to `complete` (object-io's `complete_upload_gated` in the product): the answer
+/// gate over the candidate, and, in the request, the [`super::pre_publish::ProposalGate`] the commit runs inside its
+/// version transaction on that transaction's own reads of the BucketRecord and policy stripe 0 (WP-D2-03 task 4, Q3
+/// (c); SEAM-16 INV-EXT-26, SEAM-05 INV-IO-05): an answer whose pipeline or policy generation moved publishes nothing.
+pub(super) fn complete_gated_with<R>(
+    g: &super::pre_publish::PrePublishGate,
+    req: &CompleteRequest<'_>,
+    complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
+) -> Result<R, NvStxError> {
+    let proposal = super::pre_publish::proposal_gate(req.ctx, None)?;
+    let req = &CompleteRequest {
+        gate: Some(&proposal),
+        ..*req
+    };
     // the upload keeps no requested headers yet, so the gate's proposal is the version's only metadata
     let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
     let gate = |c: &CompleteCandidate| {
@@ -3119,8 +3144,7 @@ fn gated_complete(
         )
         .map_err(|(_, code)| NvStxError::builder(code).build())
     };
-    host.rt
-        .block_on(complete_upload_gated(host.meta.authority(), req, gate))
+    complete(req, &gate)
 }
 
 /// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an

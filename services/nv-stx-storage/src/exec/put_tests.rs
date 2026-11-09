@@ -248,6 +248,9 @@ struct Pub {
     attempts: RefCell<Vec<Attempt>>,
     /// Gate runs so far.
     gate_runs: core::cell::Cell<usize>,
+    /// (WP-D2-03 task 4, Q3 (b)) `gate_facts` reads so far: each answers with the first attempt's reads, and with no
+    /// attempt the read fails.
+    facts_reads: core::cell::Cell<usize>,
 }
 
 /// One publication attempt's reads, as `GateFacts` borrows them.
@@ -298,6 +301,7 @@ impl Pub {
             live_at_publish: RefCell::new(Vec::new()),
             attempts: RefCell::new(default_attempts()),
             gate_runs: core::cell::Cell::new(0),
+            facts_reads: core::cell::Cell::new(0),
         }
     }
 
@@ -318,6 +322,10 @@ impl Pub {
 
 impl Publish for Pub {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        // object-io's own rule: no gate with chunks (ERR_INTERNAL before any transaction, publication.rs)
+        if req.gate.is_some() && !req.chunks.is_empty() {
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
         // the D36 fold: the gate runs in each attempt before its first write; a refusal publishes nothing
         if let Some(gate) = req.gate {
             let attempts = self.attempts.borrow();
@@ -414,6 +422,19 @@ impl Publish for Pub {
             Mark::Withdrawn => Ok(Reconciled::Withdrawn),
             Mark::ReadFails => Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()),
         }
+    }
+
+    async fn gate_facts(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        _: nv_stx_types::id::BucketId,
+    ) -> Result<super::put::GateRead, NvStxError> {
+        self.facts_reads.set(self.facts_reads.get() + 1);
+        self.attempts
+            .borrow()
+            .first()
+            .cloned()
+            .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
 }
 
@@ -3583,6 +3604,133 @@ mod pre_publish_w5 {
             1,
             "the gate was asked and allowed"
         );
+    }
+
+    /// WP-D2-03 task 4 (XO: a proposal whose guard generation changed must be refused): the gate's answer is rechecked
+    /// inside every publication attempt against the attempt's own BucketRecord and NsPolicy stripe 0. ALLOW: the
+    /// admission's generations still hold, so the recheck runs and the PUT publishes with the proposal. DENY: a bucket
+    /// pipeline generation or a namespace policy generation that moved since the answer, or a missing record, refuses
+    /// with nothing published, after the gate was asked once.
+    #[test]
+    fn a_proposal_whose_guard_generation_changed_is_refused_at_the_commit() {
+        use crate::exec::tests::bed_view;
+        use nv_stx_metadata::records::policy_state::BucketState;
+        let current = || {
+            (
+                Some(bed_view::bucket_record(BucketState::Active)),
+                Some(bed_view::stripe0(4)),
+            )
+        };
+        let mut moved_pipeline = current();
+        if let Some(b) = moved_pipeline.0.as_mut() {
+            b.pipeline_generation += 1;
+        }
+        let cases = [
+            (current(), true),
+            (moved_pipeline, false),
+            ((current().0, Some(bed_view::stripe0(5))), false),
+            ((None, current().1), false),
+            ((current().0, None), false),
+        ];
+        for (attempt, publishes) in cases {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let mut put = open(&mut fx, &store, 3);
+            let gate = Arc::new(Gate(publish(&[("checked", "yes")]), Mutex::new(Vec::new())));
+            put.set_pre_publish(Some(PrePublishGate {
+                gate: gate.clone(),
+                package: [0x5A; 32],
+                optional: false,
+                receipts: None,
+            }));
+            send(&fx, &mut put, b"abc");
+            let publisher = Pub::new(Then::Commit).with_attempts(vec![attempt]);
+            let a = run(&fx, &mut put, &permit_abc(), &publisher);
+            assert_eq!(gate.1.lock().unwrap().len(), 1, "the gate was asked once");
+            assert_eq!(
+                publisher.gate_runs.get(),
+                1,
+                "the recheck ran in the attempt"
+            );
+            if publishes {
+                completed(a);
+                let md = &publisher.seen.borrow()[0].metadata.user_metadata;
+                assert!(md.contains(&(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())));
+            } else {
+                assert!(matches!(a, PutAnswer::Refused(_)), "{a:?}");
+                nothing_published(&put, &publisher);
+            }
+        }
+    }
+
+    /// WP-D2-03 task 4, Q3 (b): a chunked PUT (object-io takes no gate with chunks) rechecks its answer's pipeline and
+    /// policy generations on one fresh read just before it publishes. ALLOW: both still hold, so it publishes the
+    /// proposal, with no gate on the publication. DENY: a bucket pipeline or namespace policy generation that moved
+    /// since the answer, a missing record or a failed read refuses with nothing published, after one read.
+    #[test]
+    fn a_chunked_proposal_whose_guard_generation_changed_is_refused_before_it_publishes() {
+        use crate::exec::tests::bed_view;
+        use nv_stx_metadata::records::policy_state::BucketState;
+        let current = || {
+            (
+                Some(bed_view::bucket_record(BucketState::Active)),
+                Some(bed_view::stripe0(4)),
+            )
+        };
+        let mut moved_pipeline = current();
+        if let Some(b) = moved_pipeline.0.as_mut() {
+            b.pipeline_generation += 1;
+        }
+        let cases = [
+            (Some(current()), true),
+            (Some(moved_pipeline), false),
+            (Some((current().0, Some(bed_view::stripe0(5)))), false),
+            (Some((None, current().1)), false),
+            (Some((current().0, None)), false),
+            // the read itself fails
+            (None, false),
+        ];
+        let body = [0x07u8; 100];
+        let p = permit(
+            100,
+            pv("sha256-chunked100"),
+            pv("md5-chunked100"),
+            pv("permit-chunked100-tag"),
+        );
+        for (attempt, publishes) in cases {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let mut put = open_chunked(&mut fx, &store);
+            let gate = Arc::new(Gate(publish(&[("checked", "yes")]), Mutex::new(Vec::new())));
+            put.set_pre_publish(Some(PrePublishGate {
+                gate: gate.clone(),
+                package: [0x5A; 32],
+                optional: false,
+                receipts: None,
+            }));
+            send(&fx, &mut put, &body);
+            let publisher = Pub::new(Then::Commit).with_attempts(attempt.into_iter().collect());
+            let a = run(&fx, &mut put, &p, &publisher);
+            assert_eq!(gate.1.lock().unwrap().len(), 1, "the gate was asked once");
+            assert_eq!(
+                publisher.facts_reads.get(),
+                1,
+                "one fresh read before publishing"
+            );
+            assert_eq!(
+                publisher.gate_runs.get(),
+                0,
+                "no gate rides a chunked publication"
+            );
+            if publishes {
+                completed(a);
+                let md = &publisher.seen.borrow()[0].metadata.user_metadata;
+                assert!(md.contains(&(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())));
+            } else {
+                assert!(matches!(a, PutAnswer::Refused(_)), "{a:?}");
+                nothing_published(&put, &publisher);
+            }
+        }
     }
 
     /// PRESERVE: an empty proposal publishes the request's metadata unchanged.

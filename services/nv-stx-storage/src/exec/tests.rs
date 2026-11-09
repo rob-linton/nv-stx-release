@@ -3980,6 +3980,113 @@ mod put_admit_gate {
         );
     }
 
+    /// WP-D2-03 task 4, Q3 (c), and the `gated_complete` wiring (task 3 (b) review MED): a Complete bound to a
+    /// pre-publish gate hands object-io the answer gate and, in its request, the proposal gate the commit runs inside
+    /// its version transaction. ALLOW: the admission's pipeline and policy generations still hold, and the answer's
+    /// receipt binds the Complete's generation and ordered-parts digest (it is found for that digest, never another).
+    /// DENY: a moved pipeline or policy generation, or a missing record, refuses (`IO_PUBLISH_CONFLICT`); object-io's
+    /// commit then publishes nothing (`a_complete_s_gate_runs_in_its_transaction_on_its_own_reads`).
+    #[test]
+    fn a_gated_complete_carries_its_proposal_gate_and_binds_its_receipt_to_the_parts() {
+        use crate::exec::receipts::ReceiptBook;
+        use crate::exec::tests::bed_view;
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
+        use nv_stx_metadata::records::publication::PolicyStripe;
+        use nv_stx_object_io::pipeline::multipart::{CompleteCandidate, CompleteRequest};
+        use nv_stx_object_io::pipeline::publication::GateFacts;
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let generation: InternalGenerationId = tid(BUCKET);
+        let req = CompleteRequest {
+            ctx: &ctx,
+            bucket: tid(BUCKET),
+            key: &key,
+            upload_id: tid(0x71),
+            generation,
+            commit_id: tid(0x72),
+            manifest_id: tid(0x73),
+            parts: &[],
+            committed_at_ns: 1,
+            placement_generation: 1,
+            handoff_event_id: tid(0x74),
+            committed_event_id: None,
+            metadata: None,
+            gated: None,
+            gate: None,
+        };
+        let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
+        let book = Arc::new(ReceiptBook::with_clock(node, PKG, 1, Some(60_000), || 1_000).unwrap());
+        let g = crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(Ok(PrePublishOutcome::Publish {
+                metadata: vec![],
+            }))),
+            package: PKG,
+            optional: false,
+            receipts: Some(book.clone()),
+        };
+        let pipeline = ctx.bucket().unwrap().pipeline_generation.get();
+        let policy = ctx.policy_generation().get();
+        let record = |p: u64| {
+            let mut b = bed_view::bucket_record(BucketState::Active);
+            b.pipeline_generation = p;
+            b
+        };
+        let parts_digest = [0x9A; 32];
+        let out = crate::exec::serve::complete_gated_with(&g, &req, |r, gate| {
+            let pg = r
+                .gate
+                .expect("a gated Complete carries its proposal gate into the commit");
+            let admit = |b: Option<BucketRecord>, s: Option<PolicyStripe>| {
+                pg.admit(&GateFacts {
+                    bucket: b.as_ref(),
+                    policy_stripe0: s.as_ref(),
+                })
+                .map_err(|e| e.code())
+            };
+            let conflict = Err(nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+            // ALLOW
+            assert_eq!(
+                admit(Some(record(pipeline)), Some(bed_view::stripe0(policy))),
+                Ok(())
+            );
+            // DENY
+            assert_eq!(
+                admit(Some(record(pipeline + 1)), Some(bed_view::stripe0(policy))),
+                conflict
+            );
+            assert_eq!(
+                admit(Some(record(pipeline)), Some(bed_view::stripe0(policy + 1))),
+                conflict
+            );
+            assert_eq!(admit(None, Some(bed_view::stripe0(policy))), conflict);
+            assert_eq!(admit(Some(record(pipeline)), None), conflict);
+            gate(&CompleteCandidate {
+                len: 6 << 20,
+                etag: vec![],
+                parts_digest,
+            })
+        });
+        let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        assert_eq!(out.map_err(|e| e.code()), Ok(none.clone()));
+        let c = crate::exec::pre_publish::Candidate {
+            bucket: tid(BUCKET),
+            key: &key,
+            len: 6 << 20,
+            metadata: &none,
+        };
+        let hook = nv_stx_extension_api::hooks::HookId::from_name("object.pre-publish").unwrap();
+        assert!(
+            book.reuse(&book.facts(&ctx, &c, generation, parts_digest, hook))
+                .is_some()
+        );
+        assert!(
+            book.reuse(&book.facts(&ctx, &c, generation, [0x9B; 32], hook))
+                .is_none()
+        );
+    }
+
     fn put_ctx() -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),
