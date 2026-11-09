@@ -132,7 +132,7 @@ fn judge(
     latch: &BootstrapLatch,
     commit: &CommitId,
 ) -> Result<LatchOutcome, MdError> {
-    // SEAM-03 INV-MD-12 (nv-stx5, Q2): a different statement is refused with nothing written
+    // SEAM-03 INV-MD-12: a different statement is refused with nothing written (nv-stx5, Q2)
     if held.statement_digest.as_slice() != latch.statement_digest {
         return Err(conflict());
     }
