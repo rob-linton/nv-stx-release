@@ -2621,16 +2621,25 @@ adapter use the same operations (ADMIN §9.5 L338; MVP §20 L1532-L1534; CPD §6
 |---|---|---|
 | Session lifecycle | `POST`/`GET /dev/v1/sessions`, `GET D`, `POST D/start`, `D/stop`, `D/reset`, `D/reseed` | `dev.capabilities.get`, `dev.workspace.*`, readiness |
 | Build/artifacts | `D/builds` create/list/detail/cancel, `D/artifacts` | none (off-card) |
-| Deployment/configuration | `D/deployments` | Ordinary upload, installation, PCFG and `/v1/system/upgrades` operations (§3.14-§3.16) |
+| Deployment/configuration | `D/deployments`: `POST D/deployments` (create), `GET D/deployments` (list), `GET D/deployments/{deployment_id}` (item) (provisional names, SEAM-17 owner ruling, 10 November 2026) | Ordinary upload, installation, PCFG and `/v1/system/upgrades` operations (§3.14-§3.16) |
 | Workloads/tests | `D/runs` submit/list/detail/cancel | Health gates before and after (§3.11), S3 traffic outside this seam |
-| Causal inspection | `D/requests/{request_id}/explanation`, `D/jobs/{job_id}/explanation`, trace/log/event queries | `dev.requests.explain`, `dev.jobs.explain`, `dev.traces.*`, `dev.logs.*` |
-| Debug sessions | `D/debug-sessions` create/list/detail/attach/stop | `dev.grants.*`, `dev.processes.*`, `dev.profiles.*`, `dev.dumps.*` |
+| Causal inspection | `D/requests/{request_id}/explanation`, `D/jobs/{job_id}/explanation`, trace/log/event queries `GET D/traces`, `GET D/logs`, `GET D/events` (provisional names, SEAM-17 owner ruling, 10 November 2026) | `dev.requests.explain`, `dev.jobs.explain`, `dev.traces.*`, `dev.logs.*` |
+| Debug sessions | `D/debug-sessions` create/list/detail/stop; `attach`: Retired (q78; SEAM-17 owner ruling, 10 November 2026), never reused | `dev.grants.*`, `dev.processes.*`, `dev.profiles.*`, `dev.dumps.*` |
+| OS actions [PROPOSED] (served; SEAM-17 owner ruling, 10 November 2026) | `POST D/os-actions`, `GET D/os-actions` | None: PDK console only. The bodies are SEAM-23 §3.20.4 `OsActionRecord`s (`os_action`, console store family 0xC006), each durable before the 201 and numbered 1, 2, … in the session |
 | Failure control | `D/faults` create/list/detail/remove | `dev.faults.*` |
 | Reproduction/export | `D/checkpoints`, `D/bundles` create/list/detail/restore/export | `dev.bundles.capture`, `dev.workspace.*` |
 | Core bootstrap records [PROPOSED] (#1227, lane nv-stx4) | `POST D/core-bootstraps`, `GET D/core-bootstraps`, `GET D/core-bootstraps/{seq}` | None: PDK console only, for a live dev session with its `core_bootstraps` operation (SEAM-23 §3.19 "Bootstrap record", family 0xC00A) |
 
 [PROPOSED] As built (#1303 T6b, #1313 T6c, #1316 T6d, WP-D1-01, lane nv-stx4; on main through combined B 6685fa674;
 `services/nv-stx-console/src/api/dev.rs`). Only a `pdk` console serves these; any other role answers the concealed 404.
+- **Planned rows** (SEAM-17 owner ruling, nv-stx3, 10 November 2026). A planned `/dev/v1` row answers an
+  authenticated PDK administrator `unsupported_feature` (INV-MGT-34). The concealed 404 is only for an unknown path
+  or another principal's (or an unknown) session ID. Not yet as built: main's console routes only the served rows
+  (`api/actions.rs`), so a planned row still gets the unknown path's concealed 404 until the console follow-up lands.
+- **`D/os-actions`** (served, `api/dev.rs` `os_actions`): `POST` records one SSH/OS action the tooling reports in the
+  session, `inspect` or `restart` of a discovered unit on one of the session's pinned cards (another card is
+  `CON_TARGET_MISMATCH`); `GET` lists the session's records. The bodies are SEAM-23 §3.20.4 `OsActionRecord`s
+  (console store family 0xC006). A missing or expired session is the concealed 404.
 - **`POST D/start`** answers 200 with the session view. Its per-card admission, the epoch pins and the
   `con.dev_session.started` record (audit code 23) are SEAM-23 §3.20.1's.
 - **`GET D/cards/{node_id}/capabilities`** and **`GET D/cards/{node_id}/state`** check, in order:
@@ -3943,7 +3952,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-45 | Revoke a role between submission and execution of a queued action: execution denied | real-card |
 | CT-MGT-46 | A management token presented to S3 or used for object reads is rejected | real-card |
 | CT-MGT-47 | `/dev/v1` session pins: wrong card, wrong mode epoch, stale grant, partial upload detected | real-card |
-| CT-MGT-48 | Debug grant required for attach/pause/memory; grant expiry stops access; captures carry classification | real-card |
+| CT-MGT-48 | Retired by operator ruling q78 (9 November 2026); never reused. (Was: debug grant required for attach/pause/memory; grant expiry stops access; captures carry classification) | retired (q78) |
 | CT-MGT-49 | Failpoint arming only in development builds and mode; seeded triggers reproduce; disarm on stop/restart | real-card |
 | CT-MGT-50 | Pause/crash the core: console reports stale, SSH/OS recovery restarts the discovered unit, reconnect reconciles operations and imports external evidence | real-card |
 | CT-MGT-51 | Cluster endpoint served by two agents: failover keeps idempotency and audit; cursors from one agent work on the other | multi-card |
