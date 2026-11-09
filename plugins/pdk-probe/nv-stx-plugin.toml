@@ -1,0 +1,19 @@
+# Author manifest (SEAM-16 §3.4.1), in the shape `nv-stx-plugin new` generates; `nv-stx-plugin pack` derives the full
+# manifest.json from it.
+[package]
+name      = "nv-stx-pdk-probe"  # equals the Cargo package name (SEAM-01 §3.1 naming; pack requires the match)
+version   = "0.1.0"
+publisher = "dev-local"        # an unsigned development package (WP-D1-08: deployed unsigned on fsp01)
+class     = "bucket-plugin"
+sdk-abi   = "1"                # nvwk/1
+entry     = "bin/nv-stx-pdk-probe"
+
+# Every hook src/main.rs implements. The gate is required: a failed or missing worker refuses the PUT, never admits it
+# (SEAM-16 INV-EXT-18/19). The observer runs after the PUT is acknowledged.
+[hooks]
+"put.admit" = { bundle = "core", required = true }
+"object.committed" = { bundle = "observe", required = false }
+
+# The hooks read only the context they are given, so they request no capability.
+[capabilities]
+request = []

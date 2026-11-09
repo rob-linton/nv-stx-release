@@ -147,7 +147,7 @@ providers/ cp-005-backup/  cp-006-telemetry-export/  cp-009-dedup/  cp-010-compr
            cp-018-authz/  cp-019-tikv-metadata/  cp-020-rack-telemetry/  cp-021-s3/  cp-022-kms-adapters/
            cp-023-admin/  authn-reference/                                                               (L5)
 plugins/   Cargo.toml (nested workspace, OD-WS-05)  cp-001-notifications/  cp-002-inventory/  cp-003-bulk-jobs/
-           cp-004-lifecycle/  cp-007-validator/  cp-008-derived-output/                                  (L6)
+           cp-004-lifecycle/  cp-007-validator/  cp-008-derived-output/  pdk-probe/                      (L6)
 native/nvidia-shim/         C/C++ noexcept wrappers + C header (SEAM-10)
 native/include/             header-only shared FFI declarations, *.h only (SEAM-10; INV-WS-02, 0.40)
 packaging/  systemd units, sysusers.d/tmpfiles.d, core-only .deb recipe (SEAM-19) (proposed here)
@@ -261,7 +261,11 @@ these slugs [PROPOSED]: `framework` (framework and developer tooling), `processi
 `identity-metadata` (CP-018, CP-019), `protocol-key` (CP-021, CP-022) and `admin-billing` (CP-023). The 23 CP
 identifiers are required first-party deliverables, one package/provider crate each [ARCH] (CPD L5); CP-005,
 CP-006 and CP-009..CP-023 are privileged product providers under `providers/`, CP-001..CP-004, CP-007 and
-CP-008 are bucket plugins under `plugins/` [ARCH] (CPD §1 L53; MKT §3 L129).
+CP-008 are bucket plugins under `plugins/` [ARCH] (CPD §1 L53; MKT §3 L129). `plugins/pdk-probe/` (package
+`nv-stx-pdk-probe`, layer L6, no `cp` key) is the small first-party plugin that exercises the PDK tools during
+construction [ARCH] (MVP §21 L1561), kept as a permanent PDK conformance consumer and separate from CP-007
+[PROPOSED] (DEV-1 WP-D1-08, OQ-D1-06). Every L6 rule applies to it unchanged: only the SDK crates (INV-WS-17), no
+`unsafe` (INV-WS-03), never linked by another package (INV-WS-60 R3).
 
 ### 3.3 Layering DAG
 
