@@ -400,8 +400,8 @@ pub(crate) async fn create(
             if e.live_package_sources().count() >= MAX_PACKAGE_SOURCES {
                 return Err(err::ERR_LIMIT_EXCEEDED);
             }
-            // SEAM-17 INV-MGT-07, SEAM-18 INV-TEL-02: the source and its C1 audit record are one durable batch before
-            // the answer
+            // SEAM-17 INV-MGT-07: the source and its audit record are one durable batch before the answer
+            // SEAM-18 INV-TEL-02: no 201 before the C1 record is durable, in that same batch
             let a = audit(
                 e,
                 c.store.console_id_bytes(),
