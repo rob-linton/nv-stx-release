@@ -18,6 +18,8 @@ pub const JOB_SCHEMA_VERSION: u16 = 1;
 pub const MAX_JOB_PROGRESS_LEN: usize = 4096;
 /// `job.v1.proto`: a HookDelivery hook name is 1..=64 bytes.
 pub const MAX_JOB_HOOK_LEN: usize = 64;
+/// `job.v1.proto`: an outcome code is at most 64 bytes.
+pub const MAX_JOB_OUTCOME_LEN: usize = 64;
 /// `job.v1.proto` `kind` 1: HookDelivery (SEAM-16 §3.18.1 `JobKind`), the only kind v1 holds.
 pub const JOB_KIND_HOOK_DELIVERY: u32 = 1;
 
@@ -114,6 +116,10 @@ pub struct Job {
     pub input_commit_id: Vec<u8>,
     #[prost(int64, tag = "14")]
     pub updated_ns: i64,
+    /// (Slice 4) The registered code of the last failed attempt, or of the refusal that ended the job; at most
+    /// [`MAX_JOB_OUTCOME_LEN`] bytes of `[A-Z0-9_]`, empty when none.
+    #[prost(string, tag = "15")]
+    pub outcome: String,
 }
 
 impl Job {
@@ -155,6 +161,14 @@ impl Body for Job {
         }
         if self.input_partition > u32::from(u16::MAX) {
             return Err(bad("job input_partition exceeds u16"));
+        }
+        if self.outcome.len() > MAX_JOB_OUTCOME_LEN
+            || !self
+                .outcome
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        {
+            return Err(bad("job outcome is not a registered code name"));
         }
         opt_id(
             &self.input_commit_id,
@@ -199,6 +213,7 @@ mod tests {
             input_order: 3,
             input_commit_id: vec![0x21; 16],
             updated_ns: 1,
+            outcome: "EXT_PROVIDER_UNAVAILABLE".into(),
         }
     }
 
@@ -207,7 +222,9 @@ mod tests {
     fn a_job_body_round_trips_and_each_rule_break_is_refused() {
         let j = leased();
         assert_eq!(decode_body::<Job>(&encode_body(&j).unwrap()).unwrap(), j);
-        let breaks: [fn(&mut Job); 8] = [
+        let breaks: [fn(&mut Job); 10] = [
+            |j| j.outcome = "ext_provider".into(),
+            |j| j.outcome = "A".repeat(MAX_JOB_OUTCOME_LEN + 1),
             |j| j.job_id = vec![0; 16],
             |j| j.kind = 2,
             |j| j.hook = String::new(),

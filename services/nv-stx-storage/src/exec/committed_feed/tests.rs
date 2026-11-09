@@ -1,5 +1,5 @@
 //! The feed's run loop over the audit sealer's in-memory metadata double (test-only, never integration evidence; the
-//! real-TiKV half is the bed). At least once: an event the observer did not take is delivered again on the next pass,
+//! real-TiKV half is the bed). At least once: an event the observer did not take is delivered again on a pass after its `ext.job` backoff,
 //! the cursor advances only past what was delivered, and other classes are consumed without a delivery.
 #![allow(
     clippy::unwrap_used,
@@ -120,6 +120,10 @@ fn keys(s: &Script) -> Vec<Vec<u8>> {
 
 #[test]
 fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_events() {
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(80_000_000);
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
     let (mem, c) = (Mem::default(), ctx());
     // the partition holds an audit event (consumed unseen), then two committed versions
     emitted(&mem, P, 1, EventClass::AuditRequired, vec![1; 8]);
@@ -138,6 +142,7 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
         committed(b"k2", 0x22, 7).encode().unwrap(),
     );
     let (f, s) = feed();
+    let f = f.with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     // the first pass: k1 is taken, k2 is not (no provider, a timeout): the cursor stops after k1
     s.answers.lock().unwrap().extend([TAKEN, RETRY]);
     f.committed(&c, bucket(), P);
@@ -159,7 +164,9 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             user_metadata: Vec::new(),
         }
     );
-    // the next pass (no new PUT): k2 again, now taken; k1 is never delivered twice
+    // the next pass (no new PUT), once k2's `ext.job` backoff (at most 1.2 s) is due: k2 again, now taken; k1 is
+    // never delivered twice
+    NOW.fetch_add(1_200, std::sync::atomic::Ordering::SeqCst);
     let run = block_on(f.run_once(&mem));
     assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
     assert_eq!(
@@ -248,9 +255,16 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     s.answers.lock().unwrap().extend([RETRY, TAKEN]);
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink.clone());
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90_000_000);
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink.clone())
+        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).retried, 1);
+    // the retry, once its `ext.job` backoff (at most 1.2 s) is due
+    NOW.fetch_add(1_200, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
     // the spool is written by its writer thread (#1110): wait for the queued lines before reading the file
     sink.sync();
@@ -486,7 +500,7 @@ mod jobs {
         let j = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), j)).unwrap();
         block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        block_on(jobs.finish(&mem, &sc, bucket(), &l, true)).unwrap();
+        block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Done)).unwrap();
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), j);
         f.committed(&c, bucket(), P);
         let run = block_on(f.run_once(&mem));
@@ -494,5 +508,396 @@ mod jobs {
         assert!(keys(&s).is_empty(), "the observer is not called again");
         assert_eq!(acked(&mem, &c), 1);
         assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
+    }
+
+    /// Slice 2, ALLOW: a process that left a delivery's job `retryable` stops; a new process (another holder, nothing
+    /// in memory) resumes that same job from the queue instead of enqueuing the event again, and finishes it.
+    #[test]
+    fn a_restarted_feed_resumes_the_unfinished_job_instead_of_enqueuing_again() {
+        static NOW: AtomicU64 = AtomicU64::new(50_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        let (a, sa) = feed();
+        let a = a.with_jobs(Jobs::with_holder(A, now));
+        sa.answers.lock().unwrap().push_back(RETRY);
+        a.committed(&c, bucket(), P);
+        assert_eq!(block_on(a.run_once(&mem)).retried, 1);
+        let left = enqueued(&a);
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            job(&mem, &c, left[0]).job_state(),
+            Some(JobState::Retryable)
+        );
+        drop(a);
+        // the restart, once the retry's `ext.job` backoff (at most 1.2 s after attempt 1) is due
+        NOW.fetch_add(1_200, Ordering::SeqCst);
+        let (b, sb) = feed();
+        let b = b.with_jobs(Jobs::with_holder(B, now));
+        b.committed(&c, bucket(), P);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        assert!(enqueued(&b).is_empty(), "no second job for the event");
+        assert_eq!(keys(&sb), vec![b"k1".to_vec()]);
+        let j = job(&mem, &c, left[0]);
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!((j.fence, j.attempts), (2, 2));
+        assert_eq!(j.lease_holder, B.to_vec());
+        assert_eq!(acked(&mem, &c), 1);
+    }
+
+    /// Slice 2, DENY: a process died holding a live lease on a delivery's job. The restarted feed resumes that job but
+    /// may not claim it while the lease runs: nothing is delivered and no second job is enqueued. ALLOW: once the lease
+    /// and the skew allowance passed, it takes the job over (fence 2) and delivers it.
+    #[test]
+    fn a_dead_holder_s_live_lease_blocks_the_resumed_job_until_it_lapses() {
+        static NOW: AtomicU64 = AtomicU64::new(60_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        // the dead process: it enqueued, claimed and started the event's job, then stopped
+        let dead = Jobs::with_holder(A, now);
+        let sc = scope(&c);
+        let input = crate::exec::jobs::JobInput {
+            hook: "object.committed",
+            partition: P,
+            order: 1,
+            commit_id: Some([0x21; 16]),
+        };
+        let jid = block_on(dead.enqueue(&mem, &sc, bucket(), input)).unwrap();
+        let l = block_on(dead.claim(&mem, &sc, bucket(), jid)).unwrap();
+        block_on(dead.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
+        let (b, sb) = feed();
+        let b = b.with_jobs(Jobs::with_holder(B, now));
+        b.committed(&c, bucket(), P);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (0, 1));
+        assert!(
+            keys(&sb).is_empty(),
+            "nothing delivered under another holder's live lease"
+        );
+        assert!(
+            enqueued(&b).is_empty(),
+            "the event's job is resumed, not enqueued again"
+        );
+        assert_eq!(b.pending_job(ns_of(&c), P, 1), Some(jid));
+        assert_eq!(job(&mem, &c, jid).lease_holder, A.to_vec());
+        assert_eq!(acked(&mem, &c), 0);
+        // the lease and its skew allowance pass
+        NOW.fetch_add(LEASE_MS + SKEW_MS, Ordering::SeqCst);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        let j = job(&mem, &c, jid);
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!((j.fence, j.lease_holder.clone()), (2, B.to_vec()));
+        assert_eq!(acked(&mem, &c), 1);
+    }
+
+    /// Slice 3 (SEAM-20 §3.12 `ext.job`): a delivery the observer answers "retry" leaves its job `retryable`, due 1 s
+    /// ±20 % later. DENY: before that, neither the feed's next pass nor another holder claims it, and the observer is
+    /// not called again. ALLOW: once due, the next pass claims the same job (fence 2, attempt 2); a second "retry"
+    /// waits 2 s ±20 %, and the third attempt delivers it and moves the cursor.
+    #[test]
+    fn a_retried_delivery_waits_out_its_ext_job_backoff_before_it_is_claimed_again() {
+        static NOW: AtomicU64 = AtomicU64::new(70_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers.lock().unwrap().extend([RETRY, RETRY]);
+        f.committed(&c, bucket(), P);
+        let t0 = now();
+        assert_eq!(block_on(f.run_once(&mem)).retried, 1);
+        let jid = enqueued(&f)[0];
+        let j = job(&mem, &c, jid);
+        assert_eq!(j.job_state(), Some(JobState::Retryable));
+        assert_eq!((j.fence, j.attempts), (1, 1));
+        let due = j.next_due_ms;
+        assert!(
+            (t0 + 800..=t0 + 1_200).contains(&due),
+            "attempt 1 waits 1 s ±20 %: {}",
+            due - t0
+        );
+        // DENY: not due yet: the feed's next pass and another holder are both refused, and nothing is written
+        NOW.store(due - 1, Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (0, 1));
+        assert_eq!(
+            keys(&s).len(),
+            1,
+            "the observer is not called before the backoff"
+        );
+        let other = Jobs::with_holder(B, now);
+        let r = block_on(other.claim(&mem, &scope(&c), bucket(), jid));
+        assert_eq!(
+            r.map(|_| ()).map_err(|e| e.code()),
+            Err(nv_stx_errors::md::MD_LEASE_FENCED)
+        );
+        assert_eq!(job(&mem, &c, jid), j, "a refused claim writes nothing");
+        assert_eq!(acked(&mem, &c), 0);
+        // ALLOW: due: the same job, attempt 2, answered "retry" again: 2 s ±20 %
+        NOW.store(due, Ordering::SeqCst);
+        let t1 = now();
+        assert_eq!(block_on(f.run_once(&mem)).retried, 1);
+        let j = job(&mem, &c, jid);
+        assert_eq!((j.fence, j.attempts), (2, 2));
+        assert!(
+            (t1 + 1_600..=t1 + 2_400).contains(&j.next_due_ms),
+            "attempt 2 waits 2 s ±20 %: {}",
+            j.next_due_ms - t1
+        );
+        NOW.store(j.next_due_ms, Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        assert_eq!(keys(&s).len(), 3);
+        assert_eq!(enqueued(&f), vec![jid], "no second job for the event");
+        let j = job(&mem, &c, jid);
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!((j.fence, j.attempts), (3, 3));
+        assert_eq!(acked(&mem, &c), 1);
+    }
+    fn two_events(mem: &Mem) {
+        one_event(mem);
+        emitted(
+            mem,
+            P,
+            2,
+            EventClass::ObjectCommitted,
+            committed(b"k2", 0x22, 7).encode().unwrap(),
+        );
+    }
+
+    /// Slice 4, DENY: an event the observer answers "retry" five times is not retried a sixth time: its job ends
+    /// `dead-letter` with the last failure's code as its outcome, nobody may claim it, and later passes never call the
+    /// observer for it again. ALLOW: the dead-letter is a recorded outcome, so the cursor moves past it and the next
+    /// event of the partition is delivered instead of waiting behind it.
+    #[test]
+    fn an_event_whose_attempts_are_spent_is_dead_lettered_and_the_partition_moves_on() {
+        static NOW: AtomicU64 = AtomicU64::new(100_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        s.answers.lock().unwrap().extend([RETRY; 5]);
+        f.committed(&c, bucket(), P);
+        for attempt in 1..=4u32 {
+            let run = block_on(f.run_once(&mem));
+            assert_eq!(
+                (run.delivered, run.retried, run.recorded),
+                (0, 1, 0),
+                "attempt {attempt}"
+            );
+            let j = job(&mem, &c, enqueued(&f)[0]);
+            NOW.store(j.next_due_ms, Ordering::SeqCst);
+        }
+        // attempt 5: dead-letter; the cursor moves past it and k2 is delivered in the same pass
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (1, 0, 1));
+        let jobs = enqueued(&f);
+        assert_eq!(jobs.len(), 2);
+        let j = job(&mem, &c, jobs[0]);
+        assert_eq!(j.job_state(), Some(JobState::DeadLetter));
+        assert_eq!(
+            (j.attempts, j.outcome.as_str()),
+            (5, "EXT_PROVIDER_UNAVAILABLE")
+        );
+        assert_eq!(acked(&mem, &c), 2);
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
+        let other = Jobs::with_holder(B, now);
+        assert_eq!(
+            block_on(other.claim(&mem, &scope(&c), bucket(), jobs[0]))
+                .map(|_| ())
+                .map_err(|e| e.code()),
+            Err(nv_stx_errors::md::MD_LEASE_FENCED)
+        );
+        assert_eq!(
+            keys(&s),
+            [vec![b"k1".to_vec(); 5], vec![b"k2".to_vec()]].concat(),
+            "k1 five times, never a sixth; k2 once"
+        );
+        NOW.fetch_add(LEASE_MS, Ordering::SeqCst);
+        f.committed(&c, bucket(), P);
+        assert_eq!(block_on(f.run_once(&mem)), FeedRun::default());
+        assert_eq!(keys(&s).len(), 6);
+    }
+
+    /// Slice 4, DENY: a job cancelled while its observer runs is fenced: its holder's checkpoint is refused and nothing
+    /// it learnt is written, and the observer is never called for it again. ALLOW: the cancel is a recorded outcome,
+    /// so the next pass moves the cursor past the event and delivers the next one.
+    #[test]
+    fn a_job_cancelled_during_its_delivery_is_fenced_and_recorded_and_the_partition_moves_on() {
+        static NOW: AtomicU64 = AtomicU64::new(110_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = Arc::new(f.with_jobs(Jobs::with_holder(A, now)));
+        {
+            let (mem, c, f) = (mem.clone(), c.clone(), f.clone());
+            *s.during.lock().unwrap() = Some(Box::new(move || {
+                if let Some(j) = f.pending_job(ns_of(&c), P, 1) {
+                    let other = Jobs::with_holder(B, now);
+                    block_on(other.cancel(&*mem, &scope(&c), bucket(), j)).unwrap();
+                }
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (0, 1, 0));
+        let jid = enqueued(&f)[0];
+        let j = job(&mem, &c, jid);
+        assert_eq!(j.job_state(), Some(JobState::Cancelled));
+        assert_eq!(j.fence, 2, "the cancel fenced the running holder");
+        assert!(j.progress.is_empty(), "the fenced checkpoint wrote nothing");
+        assert_eq!(acked(&mem, &c), 0);
+        *s.during.lock().unwrap() = None;
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (1, 0, 1));
+        assert_eq!(
+            keys(&s),
+            vec![b"k1".to_vec(), b"k2".to_vec()],
+            "k1 never again"
+        );
+        assert_eq!(acked(&mem, &c), 2);
+    }
+
+    /// Slice 4 (one-sync, nv-stx5's point): a refusal that comes after the PUT's ack is recorded on the event's job, not
+    /// lost: the job ends `dead-letter` with the refusal's code. DENY: the feed never delivers that event. ALLOW: the
+    /// cursor moves past it as a recorded outcome, and the job stays readable with its outcome.
+    #[test]
+    fn a_refusal_after_the_ack_is_the_job_s_recorded_outcome_and_never_delivered() {
+        static NOW: AtomicU64 = AtomicU64::new(120_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        let jobs = f.jobs.as_ref().unwrap();
+        let sc = scope(&c);
+        let input = crate::exec::jobs::JobInput {
+            hook: "object.committed",
+            partition: P,
+            order: 1,
+            commit_id: Some([0x21; 16]),
+        };
+        let jid = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
+        let l = block_on(jobs.claim(&mem, &sc, bucket(), jid)).unwrap();
+        block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
+        let st = block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
+            .unwrap();
+        assert_eq!(st, JobState::DeadLetter);
+        f.pending.lock().unwrap().insert((ns_of(&c), P, 1), jid);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (0, 0, 1));
+        assert!(keys(&s).is_empty(), "a refused event is never delivered");
+        assert_eq!(acked(&mem, &c), 1);
+        let j = block_on(jobs.read(&mem, &sc, jid)).unwrap().unwrap();
+        assert_eq!(
+            (j.job_state(), j.outcome.as_str()),
+            (Some(JobState::DeadLetter), "EXT_HOOK_DENIED")
+        );
+    }
+    /// The partition's cursor row, written as another writer would (so the feed's advance finds it moved).
+    fn set_cursor(mem: &Mem, c: &RequestContext, acked_order: u64) {
+        let sc = scope(c);
+        let mut t = block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline()))).unwrap();
+        let ck = OutboxConsumerKey {
+            consumer_id: CONSUMER.into(),
+            partition: P,
+        };
+        t.put(
+            &ck,
+            &OutboxConsumer {
+                consumer_id: CONSUMER.into(),
+                mandatory: false,
+                class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
+                max_evidence_version: 0,
+                acked_order,
+                consumer_fence: 1,
+                updated_ns: 1,
+            },
+        )
+        .unwrap();
+        let marker = PublicationMarker {
+            commit_id: mint_bytes::<CommitKind>().unwrap().to_vec(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: bucket().as_bytes().to_vec(),
+            key: MARKER_KEY.to_vec(),
+            generation: mint_bytes::<InternalGenerationKind>().unwrap().to_vec(),
+            expires_after_ns: 0,
+        };
+        block_on(commit_placed(t, MarkerPut::standalone, marker)).unwrap();
+    }
+
+    /// Slice 4 review M4 (fail closed): the cursor commit fails after a pass settled a refused event and delivered the
+    /// next one. DENY: the next pass enqueues no second job for either event and never hands the refused event (or the
+    /// delivered one) to the observer again. ALLOW: both settle from their durable jobs and the cursor moves past them.
+    #[test]
+    fn a_failed_cursor_commit_settles_its_events_again_from_their_jobs_without_a_second_job() {
+        static NOW: AtomicU64 = AtomicU64::new(130_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        two_events(&mem);
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        let jobs = f.jobs.as_ref().unwrap();
+        let sc = scope(&c);
+        let input = crate::exec::jobs::JobInput {
+            hook: "object.committed",
+            partition: P,
+            order: 1,
+            commit_id: Some([0x21; 16]),
+        };
+        let refused = block_on(jobs.enqueue(&*mem, &sc, bucket(), input)).unwrap();
+        let l = block_on(jobs.claim(&*mem, &sc, bucket(), refused)).unwrap();
+        block_on(jobs.heartbeat(&*mem, &sc, bucket(), &l)).unwrap();
+        block_on(jobs.finish(&*mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
+            .unwrap();
+        f.pending.lock().unwrap().insert((ns_of(&c), P, 1), refused);
+        {
+            let (mem, c) = (mem.clone(), c.clone());
+            // while k2 is delivered, another writer moves the cursor: this pass's advance is refused
+            *s.during.lock().unwrap() = Some(Box::new(move || set_cursor(&mem, &c, 7)));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.recorded, run.failed), (1, 1, 1));
+        assert_eq!(acked(&mem, &c), 7, "the advance was refused");
+        assert_eq!(enqueued(&f).len(), 2);
+        assert_eq!(
+            f.pending_job(ns_of(&c), P, 1),
+            Some(refused),
+            "kept until the cursor moves"
+        );
+        *s.during.lock().unwrap() = None;
+        set_cursor(&mem, &c, 0);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.recorded, run.failed), (1, 1, 0));
+        assert_eq!(enqueued(&f).len(), 2, "no second job for either event");
+        assert_eq!(
+            keys(&s),
+            vec![b"k2".to_vec()],
+            "the observer saw k2 once and the refused k1 never"
+        );
+        assert_eq!(acked(&mem, &c), 2);
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
+        assert_eq!(f.pending_job(ns_of(&c), P, 2), None);
     }
 }

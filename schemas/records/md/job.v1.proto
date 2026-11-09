@@ -29,6 +29,8 @@ message Job {
   uint64 input_order = 12;        // and its commit_order, >= 1
   bytes input_commit_id = 13;     // the event's CommitId, 16 B, or empty
   int64 updated_ns = 14;          // advisory wall clock of the last write
+  string outcome = 15;            // (slice 4) the registered error code of the last failed attempt or of the refusal
+                                  // that ended the job (dead-letter), 0..=64 B of [A-Z0-9_]; empty when none
 }
 
 // 0x031F, family 0x83. The entry's key orders due jobs by `(state, due_ns)`; the body repeats the job's fence when

@@ -484,6 +484,29 @@ impl RealConsole {
         ))
     }
 
+    /// `PUT /v1/system/registered-devices/{node}/desired-state` at `If-Match: "r<revision>"` with the JSON `body`
+    /// (WP-D1-01 T5).
+    fn put_desired(&self, token: &str, node: &NodeId, revision: u64, body: &str) -> (u16, String) {
+        self.ask(format!(
+            "PUT /v1/system/registered-devices/{}/desired-state HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\nif-match: \"r{revision}\"\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            node.to_text(),
+            self.port,
+            body.len()
+        ))
+    }
+
+    /// `GET /v1/system/registered-devices/{node}/desired-state` (WP-D1-01 T5).
+    fn get_desired(&self, token: &str, node: &NodeId) -> (u16, String) {
+        self.ask(format!(
+            "GET /v1/system/registered-devices/{}/desired-state HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\n\r\n",
+            node.to_text(),
+            self.port
+        ))
+    }
+
     /// The single pending authorization under `user_code`: its dz text.
     fn dz_of(&self, token: &str, user_code: &str) -> String {
         let view = self.lookup(token, user_code);
@@ -1556,6 +1579,77 @@ fn a_narrowing_changes_the_delegation_revision_on_both_ends_and_the_channel_stay
     assert_eq!(card_view(&card, &binding_id)["channel"], "connected");
 }
 
+/// WP-D1-01 T5 e2e ALLOW (SEAM-23 §3.15.3, INV-CON-51), both ends real: the card is active with `observe` and its
+/// channel is up (both ends negotiated `channel.desired-state-receipt`). The administrator PUTs a desired state at
+/// `"r0"`; the console signs revision 1's receipt with its desired-state key and sends `con.desired_state.put` on the
+/// live session; the card verifies it against the key it pinned at redeem, journals key 19 and answers 200. Then: the
+/// PUT and a GET both show the receipt `delivered`; the card's latest `0x8021` holds revision 1 and the SHA-256 of the
+/// `DeviceDesiredState` CBOR, which this test hand-encodes (never through either codec); and nothing executed (the
+/// delegation is unchanged). After the card's channel reconnects, the console reads HELLO key 24 = 1.
+#[test]
+fn a_desired_state_put_reaches_the_real_card_as_a_signed_receipt_and_reads_back_delivered() {
+    const CORE: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let mut console = RealConsole::start("chan-receipt");
+    let d = tmp("real-chan-receipt");
+    let card = real_card_timed(&d.0, 0x3c, E2E);
+    let binding_id = activate_with(&card, &console, 0x3c, &["observe"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3c)) == "connected"
+    });
+    let before = latest_binding(&card, &binding_id);
+    assert_eq!(before.last_desired_revision, None);
+
+    let (st, body) =
+        console.put_desired(&token, &node(0x3c), 0, &format!(r#"{{"core":"{CORE}"}}"#));
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let v = json(&body);
+    assert_eq!(
+        v["receipt"],
+        serde_json::json!({"revision": 1, "state": "delivered"}),
+        "{body}; console log: {}",
+        console.log()
+    );
+    let (st, body) = console.get_desired(&token, &node(0x3c));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json(&body)["receipt"], v["receipt"], "{body}");
+
+    // the card journalled key 19: revision 1 and the digest of {1: 1, 2: "manual", 3: CORE, 4: [], 5: []}, encoded
+    // by hand (RFC 8949 §4.2.1: map(5), keys 1-5 ascending, a 71-byte text head 0x78 0x47)
+    let mut cbor = vec![0xa5, 0x01, 0x01, 0x02, 0x66];
+    cbor.extend_from_slice(b"manual");
+    cbor.extend_from_slice(&[0x03, 0x78, 0x47]);
+    cbor.extend_from_slice(CORE.as_bytes());
+    cbor.extend_from_slice(&[0x04, 0x80, 0x05, 0x80]);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cbor);
+    let after = latest_binding(&card, &binding_id);
+    let seen = after.last_desired_revision.expect("key 19");
+    assert_eq!(
+        (seen.revision, seen.digest.as_slice()),
+        (1, digest.as_ref())
+    );
+    // nothing executed: every other key is the one before
+    assert_eq!(
+        ConsoleBinding {
+            last_desired_revision: None,
+            ..after
+        },
+        before
+    );
+
+    // the next session's HELLO reports key 24 = 1, which the console stores
+    console.restart();
+    // console sessions do not survive a restart: sign in again
+    let token = console.admin_token();
+    wait_for("the console reads HELLO key 24", &console, || {
+        let (st, body) = console.get_desired(&token, &node(0x3c));
+        st == 200 && json(&body)["desired_state_revision_seen"] == 1
+    });
+}
+
 /// WP-D1-01 T6c e2e ALLOW, against the real console process (role `pdk`) and the real card channel: a card in
 /// `Development` (enabled by node-root, epoch read from its state) registers, the administrator approves `observe` and
 /// `dev`, creates a development session over it and starts it (the epoch pinned from the card's HELLO), then
@@ -1613,8 +1707,9 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
     assert_eq!(st, 200, "{body}; console log: {}", console.log());
     assert_eq!(
         json(&body),
+        // WP-D1-11: dev.faults.arm is listed on every build (without dev-failpoints it answers unsupported_feature)
         serde_json::json!({
-            "ops": ["dev.capabilities.get", "dev.state.snapshot"],
+            "ops": ["dev.capabilities.get", "dev.faults.arm", "dev.state.snapshot"],
             "debug": [],
             "faults": []
         })

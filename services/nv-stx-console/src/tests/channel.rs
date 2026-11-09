@@ -487,11 +487,19 @@ fn channel_dev_is_enabled_only_when_the_card_offers_it_and_only_by_a_pdk_console
         assert_eq!(ack.console_role, ConsoleRole::Pdk);
         assert_eq!(ack.features_enabled, Some(dev));
     });
-    // the production role's offer and answer (role byte 0): channel.core only
-    assert_eq!(supported(crate::store::ROLE_PDK), dev);
-    assert_eq!(supported(0), core);
+    // the production role's offer and answer (role byte 0): channel.core (and, since T5, receipts) without channel.dev
+    let receipts = feature::CHANNEL_DESIRED_STATE_RECEIPT;
+    assert_eq!(supported(crate::store::ROLE_PDK), dev.with(receipts));
+    assert_eq!(supported(0), core.with(receipts));
     assert_eq!(enabled(dev.with(9), 0), core);
     assert!(!dev.unknown_in(supported(0)).is_empty());
+    // WP-D1-01 T5: channel.desired-state-receipt is enabled, in both roles, only when the card offers it
+    assert_eq!(enabled(core.with(receipts), 0), core.with(receipts));
+    assert_eq!(
+        enabled(dev.with(receipts), crate::store::ROLE_PDK),
+        dev.with(receipts)
+    );
+    assert_eq!(enabled(core, crate::store::ROLE_PDK), core);
 }
 
 #[test]
@@ -3182,5 +3190,238 @@ fn dev_state_reaches_the_pinned_card_and_renders_u64s_as_decimal_strings() {
         let (st, body) = read(other.node.to_text()).await.unwrap();
         assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
         s.still_up().await;
+    });
+}
+
+/// WP-D1-01 T5 (console half; SEAM-23 §3.15.3, INV-CON-51): desired-state receipts over the live session, against a
+/// card double that verifies each receipt against the console's desired-state key (read from its key store) and checks
+/// the signed payload against a `DeviceDesiredState` CBOR built here from nv-stx-dcbor values, never the console's
+/// encoder.
+///
+/// - DENY: a session that did not offer `channel.desired-state-receipt` gets no receipt; the PUT answers `pending`.
+/// - ALLOW (on reconnect): a session that offers it gets the pending receipt as its first REQUEST; the card's 200
+///   settles it `delivered`.
+/// - ALLOW (live): a PUT on a live session waits for the card's 200 and answers `delivered`; GET reads it back.
+/// - DENY (refused): the card's refusal is stored and shown with its code.
+/// - ALLOW (lost answer): a receipt pending while the card was offline is settled `delivered`, with no send, by a HELLO
+///   whose key 24 reports the revision; the view shows that revision as `desired_state_revision_seen`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn desired_state_receipts_are_signed_sent_and_settled_over_the_live_session() {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+    use nv_stx_console_proto::envelope::DESIRED_STATE_PUT_OP;
+    use nv_stx_console_proto::receipt::{DesiredStatePut, DesiredStateReceipt};
+    use nv_stx_dcbor::DValue;
+
+    const CORE: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let core = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
+    let offered = core.with(feature::CHANNEL_DESIRED_STATE_RECEIPT);
+    // the digest the receipt must sign: SHA-256 of {1: revision, 2: "manual", ? 3: core, 4: [], 5: []}
+    let expected_digest = |revision: u64, with_core: bool| {
+        let mut m = vec![
+            (DValue::Uint(1), DValue::Uint(revision)),
+            (DValue::Uint(2), DValue::text("manual")),
+        ];
+        if with_core {
+            m.push((DValue::Uint(3), DValue::text(CORE)));
+        }
+        m.push((DValue::Uint(4), DValue::Array(Vec::new())));
+        m.push((DValue::Uint(5), DValue::Array(Vec::new())));
+        let bytes = nv_stx_dcbor::encode(&DValue::Map(m)).unwrap();
+        <[u8; 32]>::try_from(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref())
+            .unwrap()
+    };
+    // the card double's half: the next REQUEST must be a con.desired_state.put whose receipt the desired-state key
+    // signed for this card (`node`, binding generation `g`, console `console_id`)
+    async fn take_receipt(
+        s: &mut Session,
+        spki: &[u8],
+        console_id: ConsoleId,
+        node: NodeId,
+        g: u64,
+    ) -> (u64, ChannelRequest, DesiredStateReceipt) {
+        let (h, body) = tokio::time::timeout(Duration::from_secs(5), s.next_non_ping())
+            .await
+            .expect("a REQUEST in 5 s")
+            .expect("REQUEST");
+        assert_eq!(h.frame_type, FrameType::Request, "{h:?}");
+        assert_eq!(h.stream_id % 2, 1, "console streams are odd");
+        let req = ChannelRequest::decode(&body).unwrap();
+        assert_eq!(req.op, ChannelOp::Named(DESIRED_STATE_PUT_OP.to_owned()));
+        assert_eq!(req.action_group, ActionGroup::Observe);
+        assert_eq!(req.binding_generation.get(), g);
+        let BodyDescriptor::Inline(raw) = &req.body else {
+            panic!("inline body")
+        };
+        let put = DesiredStatePut::decode(raw).unwrap();
+        let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, spki);
+        let r = DesiredStateReceipt::verify(&put.receipt, |tbs, sig| key.verify(tbs, sig).is_ok())
+            .expect("signed by the desired-state key");
+        assert_eq!(
+            (r.console_id, r.node_id, r.binding_generation.get()),
+            (console_id, node, g)
+        );
+        assert_eq!(
+            req.operation_key.as_deref(),
+            Some(format!("con-desired-g{g}-r{}", r.revision).as_str())
+        );
+        (h.stream_id, req, r)
+    }
+    rt().block_on(async {
+        let d = scratch("chan-receipts");
+        let b = bed_at(&d, None).await;
+        let ds_spki = FileKeyStore::open(d.join(crate::KEYS_DIR))
+            .unwrap()
+            .public_key_spki(crate::api::issuer::DESIRED_STATE_KEY)
+            .unwrap();
+        let g = 3;
+        let card = Card::new(&b.console, 0x5e, g);
+        let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        let path = format!(
+            "/v1/system/registered-devices/{}/desired-state",
+            card.node.to_text()
+        );
+        let put = |rev: u64, body: &'static str| {
+            let (http, addr, token, path) = (b.http.clone(), b.addr, b.token.clone(), path.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "PUT {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\nif-match: \"r{rev}\"\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let get = || async {
+            let (st, body) = ask(
+                &b.http,
+                b.addr,
+                format!(
+                    "GET {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {}\r\n\r\n",
+                    b.token
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, 200, "{body}");
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let await_receipt = |want: serde_json::Value| {
+            let get = &get;
+            async move {
+                let until = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let v = get().await;
+                    if v["receipt"] == want {
+                        return v;
+                    }
+                    assert!(Instant::now() < until, "receipt never {want}: {v}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let ok = |s: &mut Session, stream: u64, req: &ChannelRequest| {
+            s.respond(
+                stream,
+                &ChannelResponse {
+                    request_id: req.request_id,
+                    http_status: 200,
+                    error: None,
+                    headers: Vec::new(),
+                    operation_id: None,
+                    body: BodyDescriptor::Empty,
+                    critical_keys: Vec::new(),
+                },
+            );
+        };
+        let goaway = |s: &mut Session| {
+            s.send(
+                FrameType::GoAway,
+                &GoAway {
+                    last_accepted_stream: 0,
+                    reason: 0,
+                    retry_after_ms: 0,
+                }
+                .encode()
+                .unwrap(),
+            );
+        };
+
+        // DENY: a session without channel.desired-state-receipt gets no receipt; the PUT answers pending
+        let (_, s, _) = open(&c, b.addr, &card.node, g).await.unwrap();
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &hello(&card, b.console_id, g, BINDING)).await;
+        assert_eq!(ack.features_enabled, Some(core));
+        let (st, body) = put(0, r#"{"core":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#)
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["receipt"], serde_json::json!({"revision": 1, "state": "pending"}), "{body}");
+        s.still_up().await;
+        goaway(&mut s);
+        await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
+
+        // ALLOW (on reconnect): offered and enabled; the pending receipt of revision 1 is the first REQUEST
+        let (_, s, _) = open(&c, b.addr, &card.node, g).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&card, b.console_id, g, BINDING);
+        h.features_supported = offered;
+        let ack = handshake(&mut s, &h).await;
+        assert_eq!(ack.features_enabled, Some(offered));
+        let (stream, req, r) = take_receipt(&mut s, &ds_spki, b.console_id, card.node, g).await;
+        assert_eq!((r.revision.get(), r.digest), (1, expected_digest(1, true)));
+        ok(&mut s, stream, &req);
+        let v = await_receipt(serde_json::json!({"revision": 1, "state": "delivered"})).await;
+        assert!(v.get("desired_state_revision_seen").is_none(), "{v}");
+
+        // ALLOW (live): the PUT waits for the card's 200 and answers delivered; GET reads it back
+        let pending = put(1, "{}");
+        let (stream, req, r) = take_receipt(&mut s, &ds_spki, b.console_id, card.node, g).await;
+        assert_eq!((r.revision.get(), r.digest), (2, expected_digest(2, false)));
+        ok(&mut s, stream, &req);
+        let (st, body) = pending.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["receipt"], serde_json::json!({"revision": 2, "state": "delivered"}), "{body}");
+        assert_eq!(get().await["receipt"], v["receipt"]);
+
+        // DENY (refused): the card's refusal is stored with its code, and the session stays up
+        let pending = put(2, "{}");
+        let (stream, req, r) = take_receipt(&mut s, &ds_spki, b.console_id, card.node, g).await;
+        assert_eq!(r.revision.get(), 3);
+        s.refuse(stream, &req, 403, con::CON_REPLAY_REJECTED);
+        let (st, body) = pending.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["receipt"],
+            serde_json::json!({"revision": 3, "state": "refused", "code": "CON_REPLAY_REJECTED"}),
+            "{body}"
+        );
+        s.still_up().await;
+        goaway(&mut s);
+        await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
+
+        // ALLOW (lost answer): revision 4 is pending while offline; a HELLO reporting 4 in key 24 settles it delivered
+        // with no send
+        let (st, body) = put(3, "{}").await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["receipt"],
+            serde_json::json!({"revision": 4, "state": "pending"})
+        );
+        let (_, s, _) = open(&c, b.addr, &card.node, g).await.unwrap();
+        let mut s = s.unwrap();
+        h.desired_state_revision_seen = Some(4);
+        handshake(&mut s, &h).await;
+        s.still_up().await;
+        let v = get().await;
+        assert_eq!(v["receipt"], serde_json::json!({"revision": 4, "state": "delivered"}), "{v}");
+        assert_eq!(v["desired_state_revision_seen"], 4, "{v}");
     });
 }

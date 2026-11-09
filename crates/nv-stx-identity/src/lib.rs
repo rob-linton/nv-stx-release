@@ -25,5 +25,6 @@ pub mod policy;
 #[cfg(test)]
 mod registry_check;
 pub mod revocation;
+pub mod service_peer;
 pub mod tls;
 pub mod verifier_rpc;

@@ -287,6 +287,8 @@ fn channel_target(
         delegation_revision: e.delegation_revision,
         delegated_actions: e.delegated_actions.clone(),
         revoked_credential_floor: b.revoked_credential_floor,
+        // HELLO key 24: the last accepted desired-state receipt (key 19)
+        desired_state_revision_seen: b.last_desired_revision.map(|d| d.revision),
         key_epoch: e.key_epoch,
         chain,
         journal_high_seq,
@@ -1522,8 +1524,10 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
 }
 
 pub(crate) mod delegation;
+pub(crate) mod desired;
 pub(crate) mod dev;
 pub(crate) mod dispatch;
+pub(crate) mod faults;
 pub(crate) mod renew;
 
 #[cfg(test)]

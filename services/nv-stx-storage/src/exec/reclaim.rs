@@ -96,6 +96,10 @@ pub(crate) struct Reclaimer {
     delay_ms: u64,
     inner: Mutex<Inner>,
     live: LiveLeases,
+    /// Option (A): segments the start's replay left holding an answered PUT it did not publish (quarantined, refused,
+    /// damaged or unverified): never reclaimed by this process, so their bytes are kept (XO follow-up to the
+    /// promotion's review M3; review H2 on 78bda90b7). Every start finds them again: they stay off the replay floor.
+    held: Mutex<std::collections::HashSet<[u8; 16]>>,
 }
 
 /// The bed's system clock (SEAM-13 §3.15a, `bed_system_clock`): this module is bed-only. It times only the
@@ -119,7 +123,26 @@ impl Reclaimer {
                 namespaces: HashMap::new(),
             }),
             live: LiveLeases::default(),
+            held: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Option (A): `segments` hold answered PUTs the start's replay did not publish; the sweep never unlinks them.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn hold(&self, segments: impl IntoIterator<Item = [u8; 16]>) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.extend(segments);
+    }
+
+    /// Whether the sweep must keep `segment` ([`Self::hold`]).
+    pub(crate) fn is_held(&self, segment: &[u8; 16]) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(segment)
     }
 
     /// (PR-2) The leases of the PUTs and UploadParts in flight: each holds its own from before its first record until
@@ -225,6 +248,13 @@ impl Reclaimer {
                 }
             };
             for d in &plan {
+                // Option (A): a segment holding an answered PUT the replay did not publish keeps its bytes
+                if self.is_held(&d.segment.segment_id) {
+                    tracing::debug!(
+                        "exec: a dead-looking segment the start's replay holds is kept"
+                    );
+                    continue;
+                }
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 match apply_sweep(md, store, &scope, &rc, d, now, self.delay_ms, orphans).await {
                     Ok(true) => run.unlinked_segments += 1,

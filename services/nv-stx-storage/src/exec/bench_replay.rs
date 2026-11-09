@@ -1,8 +1,8 @@
-//! BENCH ARM (A) ONLY (cargo feature `bench-object-meta`; `PLANS/architecture/proposals/small-put-parity-replay.md`):
+//! Option (A) (data path, config key `object_meta_one_sync`; `PLANS/architecture/proposals/small-put-parity-replay.md`):
 //! the crash replay. An answered 1-sync PUT is durable in its data record (its OBJECT_META rides the record's own
 //! `fdatasync`) before its TiKV publication runs in the background (`super::bench_ack`); a crash between the two leaves
 //! an acknowledged object with no metadata rows. At start, before the exec data path serves anything
-//! (`ExecHost::hosted`), every namespace allocation's metas are scanned (CP-014 `scan_object_meta_blocking`) and each
+//! (`ExecHost::hosted`), every namespace allocation's metas are scanned (CP-014 `scan_object_meta_bounded`) and each
 //! one is settled by the §3 rule:
 //! - the current head is the meta's own generation: already published, skipped;
 //! - the current head is at least as new (`committed_at_ns`): a later write won, skipped (never resurrected, R2);
@@ -15,10 +15,13 @@
 //!
 //! A meta of another namespace's bucket is refused (the kernel's concealed `ScopeMismatch`), logged and never
 //! published. Any other failure fails the start of the data path closed (R4): no Dispatch is served. Limits (§6): the
-//! 2-sync form is not replayed (an unpublished one fails closed), the whole pool is rescanned every start, and the
-//! comparison assumes one writer clock (this single node).
+//! removed bench 2-sync form is not replayed (an unpublished one, left by a bench build, fails closed); the scan reads
+//! only the segments the allocation's replay floor does not list as settled (S6.20 E5: a missing or unusable floor
+//! reads every one), and a torn tail is absent, never a failed start; and the comparison assumes one writer clock (this
+//! single node): `super::route_put::COMMIT_CLOCK`, monotonic within a process and seeded at start from the newest
+//! `committed_at_ns` the scan found and the floor's bound for the segments it skipped (E3, E5), never raw wall time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{Deadline, NvStxError, err, io, md};
@@ -197,6 +200,24 @@ pub(crate) struct Replayed {
     pub(crate) refused: u64,
     /// Answered PUTs whose marker was already `Abandoned`: lost, and reported.
     pub(crate) withdrawn: u64,
+    /// Answered PUTs whose record was refused permanently on consecutive start attempts: never published, bytes kept,
+    /// reported (XO follow-up to review M3).
+    pub(crate) quarantined: u64,
+}
+
+/// S6.20 E5 (XO, review M2 raised to HIGH): whether the segments a start's replay read may join the replay floor.
+///
+/// A refused meta is an answered PUT the replay did not publish: no live namespace view or stand-in for this start,
+/// a bucket that is not Active, or another namespace's bucket. Its segments stay off the floor, so every later start
+/// reads them again and publishes it once its stand-in or bucket is live: it is never settled behind the client's
+/// back. A meta refused for good (another namespace's bucket) only costs that namespace's scan at each start.
+pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
+    n.refused == 0 && n.quarantined == 0
+}
+
+/// A 16-byte ID in lower-case hex, for the log.
+fn hex16(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
@@ -237,11 +258,68 @@ fn named(m: &ObjectMetaV1) -> Result<Named, NvStxError> {
 pub(crate) fn replay_namespace(
     port: &dyn ReplayPort,
     live: &RecoveryLive,
-    mut metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
     deadline: &dyn Fn() -> Deadline,
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
     wait: &mut dyn FnMut(u32) -> bool,
 ) -> Result<Replayed, NvStxError> {
+    replay_namespace_quarantining(port, live, metas, deadline, ids, wait, &BTreeSet::new())
+        .map_err(|f| f.error)
+}
+
+/// Whether a scan stop's `code` refuses the record's own bytes (the record-intrinsic allow-list): a field rule the
+/// reader cannot accept, a record or header of another owner, an unlocatable length. A scan failure with any other code
+/// (an I/O error) names no record.
+pub(crate) fn intrinsic_scan_stop(code: nv_stx_errors::ErrorCode) -> bool {
+    use nv_stx_errors::pf;
+    code == pf::PF_FORMAT_UNSUPPORTED
+        || code == pf::PF_OWNERSHIP_MISMATCH
+        || code == pf::PF_LENGTH_OVERFLOW
+}
+
+/// Where a record sits on its pool: its segment and offset (a [`DurabilityReceipt`] locator's, or a scan stop's).
+pub(crate) type RecordAt = ([u8; 16], u64);
+
+/// A failed start replay; `record` names the one record it failed on only when the failure is intrinsic to that record
+/// (an allow-list, XO HIGH on 35393c40c): the scan or the codec refused its own bytes ([`intrinsic_scan_stop`]), its
+/// OBJECT_META does not decode or validate, or its publication found its generation already committed for its key
+/// (`IO_GENERATION_EXISTS`). Every other failure (the metadata store, a guard of the namespace, an ID draw, a deadline)
+/// names no record: it keeps the backoff and never quarantines anything.
+#[derive(Debug)]
+pub(crate) struct ReplayFailure {
+    pub(crate) error: NvStxError,
+    pub(crate) record: Option<RecordAt>,
+}
+
+impl From<NvStxError> for ReplayFailure {
+    fn from(error: NvStxError) -> Self {
+        Self {
+            error,
+            record: None,
+        }
+    }
+}
+
+fn record_at(receipt: &DurabilityReceipt) -> RecordAt {
+    (receipt.locator.segment_id, receipt.locator.offset)
+}
+
+/// [`replay_namespace`], except that a meta whose carrier is in `quarantine` (refused permanently on consecutive start
+/// attempts, [`super::bench_ack::replay_until_done`]) is never replayed: it is counted in [`Replayed::quarantined`]
+/// and logged at ERROR, its bytes stay on the pool, and the replay goes on with the next meta.
+///
+/// # Errors
+/// As [`replay_namespace`]; [`ReplayFailure::record`] names the meta's carrier when the failure is its own and
+/// permanent.
+pub(crate) fn replay_namespace_quarantining(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    mut metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    deadline: &dyn Fn() -> Deadline,
+    ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+    wait: &mut dyn FnMut(u32) -> bool,
+    quarantine: &BTreeSet<RecordAt>,
+) -> Result<Replayed, ReplayFailure> {
     // R2: per key in answer order, so the newest answered write ends current whatever the scan order
     metas.sort_by(|(a, _), (b, _)| {
         (a.bucket, &a.key, a.committed_at_ns).cmp(&(b.bucket, &b.key, b.committed_at_ns))
@@ -277,10 +355,27 @@ pub(crate) fn replay_namespace(
             continue;
         }
         slow = slow.saturating_add(1);
+        let at = record_at(&receipt);
+        if quarantine.contains(&at) {
+            // XO follow-up to review M3: refused permanently on consecutive start attempts; never published, bytes kept
+            tracing::error!(
+                namespace = %live.scope.namespace,
+                segment = %hex16(&at.0),
+                offset = at.1,
+                bucket = %hex16(&m.bucket),
+                generation = %hex16(&m.generation),
+                commit_id = %hex16(&m.commit_id),
+                "BENCH REPLAY: quarantined: an answered PUT's record was refused permanently on consecutive start \
+                 attempts; never published, its bytes kept, the replay goes on (reported at every start)"
+            );
+            out.quarantined = out.quarantined.saturating_add(1);
+            continue;
+        }
         // a conflict (the lock of a publication the crash cut short, #1503 crash test of 8 November 2026) is waited
         // out: the object's whole step is taken again (R3: idempotent), never skipped; every other error fails closed
         let mut attempt = 0u32;
         loop {
+            let intrinsic = std::cell::Cell::new(false);
             match replay_one(
                 port,
                 live,
@@ -289,6 +384,7 @@ pub(crate) fn replay_namespace(
                 deadline,
                 ids,
                 &mut out,
+                &intrinsic,
             ) {
                 Ok(()) => break,
                 Err(e) if is_conflict(&e) && wait(attempt) => {
@@ -300,7 +396,12 @@ pub(crate) fn replay_namespace(
                         "BENCH REPLAY: a conflict (a crashed publication's lock); the object is taken again"
                     );
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(ReplayFailure {
+                        error: e,
+                        record: intrinsic.get().then_some(at),
+                    });
+                }
             }
         }
     }
@@ -369,6 +470,11 @@ fn classify(
 }
 
 /// One meta's replay step: its context, the head, the marker and (when absent) the publication; counted in `out`.
+/// `intrinsic` is set when a failure is the record's own (the quarantine allow-list).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the step's inputs, one each, and the allow-list flag"
+)]
 fn replay_one(
     port: &dyn ReplayPort,
     live: &RecoveryLive,
@@ -377,8 +483,15 @@ fn replay_one(
     deadline: &dyn Fn() -> Deadline,
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
     out: &mut Replayed,
+    intrinsic: &std::cell::Cell<bool>,
 ) -> Result<(), NvStxError> {
-    let n = named(&m)?;
+    // XO HIGH (M1 on 35393c40c): only a refusal of this record's own content, or a generation conflict proven for its
+    // key, marks the failure the record's; every other failure (the store, a guard, an ID draw) is never its own
+    let own = |e: NvStxError| {
+        intrinsic.set(true);
+        e
+    };
+    let n = named(&m).map_err(own)?;
     // SEAM-02 INV-DM-09: the context is the kernel's, from the live view; a bucket the namespace does not own
     // is refused there (concealed) and the meta is never published
     let ctx = match mint_recovery_context(
@@ -416,10 +529,11 @@ fn replay_one(
                     namespace = %live.scope.namespace,
                     "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
                 );
-                return Err(integrity());
+                return Err(own(integrity()));
             }
             let (ready, verdict) =
-                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)?;
+                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)
+                    .map_err(own)?;
             let (audit_event_id, outbox_event_id, handoff_event_id) = ids()?;
             let job = Job {
                 ctx,
@@ -463,7 +577,15 @@ fn replay_one(
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
-                    port.publish(&job).map_err(|e| step_failed("publish", e))?;
+                    port.publish(&job).map_err(|e| {
+                        let e = step_failed("publish", e);
+                        // the generation already names a committed version of this key: proven for this record
+                        if e.code() == io::IO_GENERATION_EXISTS {
+                            own(e)
+                        } else {
+                            e
+                        }
+                    })?;
                     out.published = out.published.saturating_add(1);
                 }
             }
