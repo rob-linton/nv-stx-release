@@ -765,8 +765,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// BENCH ARM (A) 1-sync ONLY: holds the body's record for the caller when the body is exactly one record on the
     /// shared lane (not inline, no stream lane) and nothing is gathered or written yet. Returns whether it holds.
     pub fn defer_single_record(&mut self) -> bool {
-        if self.inline.is_none()
-            && self.stream.is_none()
+        // S6.21 (q79): an inline body (B4) is held too: its bytes are also written as the one record that carries the
+        // OBJECT_META, so it is durable under one fdatasync before the answer, and it is still published inline
+        if self.stream.is_none()
             && self.planned == 1
             && self.receipts.is_empty()
             && self.pending.is_empty()
@@ -795,6 +796,39 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let d = self.sha.finish();
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(d.as_ref());
+        if let Some(bytes) = self.inline.take() {
+            // S6.21 (q79): an inline body is published inline (GET reads it from its version, as B4 does), and its
+            // bytes are also the held record, which carries only the commit mark and the crash replay's copy (it gets
+            // no RecordDirectory row; CP-017's orphan sweep reclaims it once published)
+            if !self.receipts.is_empty()
+                || !self.pending.is_empty()
+                || u64::try_from(bytes.len()).ok() != Some(logical_length)
+            {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+            let lane = CommitLane {
+                store: self.store,
+                scope: self.scope,
+                profile_context: self.profile_context,
+                security_domain: self.security_domain,
+                staging_lease: self.staging_lease,
+            };
+            return Ok((
+                PutReady {
+                    logical_length,
+                    sha256,
+                    receipts: Vec::new(),
+                    inline: Some(InlineBody {
+                        bytes: bytes.clone(),
+                        sha256,
+                    }),
+                },
+                Some(DeferredRecord {
+                    lane,
+                    payload: bytes,
+                }),
+            ));
+        }
         let payload = self.pending.pop();
         // SEAM-05 INV-IO-01: the one record is still in hand, so no receipt may exist yet
         let (Some(payload), true, true) =

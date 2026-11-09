@@ -1056,6 +1056,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             len: a.total,
             etag: &a.etag,
             committed_at_ns: req.committed_at_ns,
+            // S6.23 A2: a Complete's head is pre-TSO (fail-closed): the key's next one-sync PUT takes two-sync once
+            tso_ordered: false,
             placement_generation: req.placement_generation,
             // R19: no whole-object digest of the assembled bytes exists (each record keeps its own CRC)
             payload_sha256: Vec::new(),

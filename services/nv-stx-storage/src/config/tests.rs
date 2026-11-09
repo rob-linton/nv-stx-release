@@ -1066,6 +1066,7 @@ fn dev_gate_outputs_is_three_opaque_ids_or_nothing() {
         socket: "/run/x.sock".into(),
         release_digest: "ab".repeat(32),
         provider_uid: 1000,
+        buckets: None,
         outputs: outputs.map(|(t, n, b)| OutputsValues {
             tenant: t.into(),
             namespace: n.into(),

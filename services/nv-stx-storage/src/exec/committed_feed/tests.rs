@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use nv_stx_metadata::authority::{OutboxEventKey, ambiguous_commit, conflict};
-use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
 use nv_stx_types::id::{CommitId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 
@@ -193,6 +193,87 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
     assert_eq!(keys(&s).len(), 3);
 }
 
+/// The broker-side class filter through the feed: the read answers only `object.committed`, and the cursor still
+/// moves past every other class it skipped, before, between and after the delivered events.
+#[test]
+fn the_filtered_read_answers_only_object_committed_and_the_cursor_passes_what_it_skips() {
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(85_000_000);
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let classes = [
+        EventClass::AuditRequired,
+        EventClass::ObjectCommitted,
+        EventClass::GcHandoff,
+        EventClass::AuditRequired,
+        EventClass::ObjectCommitted,
+        EventClass::ObjectCommitted,
+        EventClass::AuditRequired,
+        EventClass::GcHandoff,
+    ];
+    for (i, class) in classes.into_iter().enumerate() {
+        let order = u64::try_from(i).unwrap() + 1;
+        let data = if class == EventClass::ObjectCommitted {
+            let commit = 0x30 + u8::try_from(order).unwrap();
+            committed(format!("k{order}").as_bytes(), commit, order)
+                .encode()
+                .unwrap()
+        } else {
+            vec![0xAB; 4]
+        };
+        emitted(&mem, P, order, class, data);
+    }
+    let s0 = scope(&c);
+    let read = |after: u64| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s0, TxnOptions::publication(s0.deadline()))
+                .await
+                .unwrap();
+            t.outbox_class_after(P, after, MAX_OUTBOX_READ, EventClass::ObjectCommitted)
+                .await
+                .unwrap()
+        })
+    };
+    // the read itself: only the committed events, and how far it went
+    let page = read(0);
+    let orders: Vec<u64> = page.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, page.through, page.more), (vec![2, 5, 6], 8, false));
+    assert!(
+        page.events
+            .iter()
+            .all(|(_, e)| e.r#type == event_type(EventClass::ObjectCommitted))
+    );
+    // a read of other classes only still reports how far it went (7 and 8 read, none answered)
+    let other = read(6);
+    assert_eq!((other.events.len(), other.through), (0, 8));
+    // the feed: k5 is not taken, so the cursor stops right before it, past the skipped 3 and 4
+    let (f, s) = feed();
+    let f = f.with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    s.answers.lock().unwrap().extend([TAKEN, RETRY]);
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.retried), (1, 1));
+    assert_eq!(keys(&s), vec![b"k2".to_vec(), b"k5".to_vec()]);
+    assert_eq!(acked(&mem, &c), 4);
+    // the next pass, once k5's `ext.job` backoff (at most 1.2 s) is due, takes k5 and k6 and passes the trailing audit
+    // and gc.handoff events
+    NOW.fetch_add(1_200, std::sync::atomic::Ordering::SeqCst);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!(run.delivered, 2);
+    assert_eq!(
+        keys(&s),
+        vec![
+            b"k2".to_vec(),
+            b"k5".to_vec(),
+            b"k5".to_vec(),
+            b"k6".to_vec()
+        ]
+    );
+    assert_eq!(acked(&mem, &c), 8);
+}
+
 #[test]
 fn a_payload_that_does_not_decode_is_consumed_and_the_next_event_still_delivered() {
     let (mem, c) = (Mem::default(), ctx());
@@ -326,6 +407,71 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
 
 fn hex_str(b: &[u8]) -> String {
     String::from_utf8(hex(b)).unwrap()
+}
+
+/// WP-D1-07 task 3, interim (CT-EXT-43 functional half, the delivery side): with a bucket list, an unlisted bucket's
+/// event is consumed with no provider call and no span (the empty plan, INV-EXT-38); a listed bucket's is delivered and
+/// recorded as before.
+#[test]
+fn only_a_listed_bucket_s_events_reach_the_provider() {
+    let mount = std::env::temp_dir().join(format!("nvstx-feed-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount);
+    let file = crate::pools::spool::spool_dir(&mount).join(spans::SPAN_FILE);
+    let (mem, c) = (Mem::default(), ctx());
+    // the double holds no bucket record, so the event names its bucket by the ID in hex (a valid bucket name)
+    let name = hex_str(bucket().as_bytes());
+    for (order, k) in [(1, b"k1"), (2, b"k2")] {
+        emitted(
+            &mem,
+            P,
+            order,
+            EventClass::ObjectCommitted,
+            committed(k, 0x40 + u8::try_from(order).unwrap(), 1)
+                .encode()
+                .unwrap(),
+        );
+    }
+    let sink = Arc::new(ExecSpans::default());
+    sink.attach(&mount);
+    let feed_for = |names: &[&str]| {
+        let port = Arc::new(Script {
+            package: Some([0xd7; 32]),
+            ..Script::default()
+        });
+        let only = GateBuckets::parse(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())
+            .unwrap();
+        let f = CommittedFeed::new(Box::new(Port(port.clone())), sink.clone())
+            .with_buckets(Some(Arc::new(only)));
+        (f, port)
+    };
+    // unlisted: k1 is consumed, the provider is never called, nothing is written
+    let (f, port) = feed_for(&["other-bucket"]);
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 2);
+    assert!(port.seen.lock().unwrap().is_empty());
+    assert_eq!(acked(&mem, &c), 2);
+    sink.sync();
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .is_empty()
+    );
+    // listed: the next event reaches the provider, with its span
+    emitted(
+        &mem,
+        P,
+        3,
+        EventClass::ObjectCommitted,
+        committed(b"k3", 0x43, 1).encode().unwrap(),
+    );
+    let (f, port) = feed_for(&[name.as_str()]);
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
+    assert_eq!(keys(&port), vec![b"k3".to_vec()]);
+    assert_eq!(port.seen.lock().unwrap()[0].bucket, name.as_bytes());
+    sink.sync();
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+    let _ = std::fs::remove_dir_all(&mount);
 }
 
 // =====================================================================================================================

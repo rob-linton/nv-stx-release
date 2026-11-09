@@ -462,6 +462,7 @@ impl DerivedSink {
             inline: Some(inline),
             etag: etag.clone(),
             committed_at_ns,
+            tso_ordered: ordered,
             // the bed's one local placement (serve/placement.rs): an inline output writes no record or directory entry
             placement_generation: nv_stx_types::generation::PlacementGeneration::FIRST.get(),
             chunks: &[],
