@@ -950,11 +950,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             Err(e) => {
                 tracing::error!(rule = "DEP_CONFIG_INVALID", reason = %e, "nv-stx-kms serve: the configuration is refused");
                 // the reason names a key, never a value (crate::config module docs)
-                refusal_line(
-                    WHO,
-                    "config",
-                    &format!("the configuration is refused: {e}"),
-                );
+                refusal_line(WHO, "config", &format!("the configuration is refused: {e}"));
                 return ExitCode::from(exit::CONFIG);
             }
         },

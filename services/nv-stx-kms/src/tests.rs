@@ -63,7 +63,7 @@ use crate::serve::{self, Served, Service, manifest_path, store_dir};
 use crate::session::{Authority, Ended, wall_clock_ms};
 // the scratch directories, the store genesis and PEM writing, shared with tests/client_e2e.rs
 use crate::test_fixtures::{
-    DEV, Fixture, Genesis, Scratch, genesis, pem, random16, test_now, write_file,
+    DEV, Fixture, Genesis, Scratch, base64, genesis, pem, random16, test_now, write_file,
 };
 
 // ---- the run-scoped PKI
