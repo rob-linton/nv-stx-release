@@ -182,11 +182,11 @@ impl ConfiguredRow {
         }
     }
 
-    /// A bed file's pool row (SEAM-03 0.28 §3.16 item (e)).
-    #[cfg(feature = "bed-config-source")]
-    fn from_bed(
+    /// A bed file's or a signed catalog's pool row (SEAM-03 0.28 §3.16 item (e); `BedPoolRow` is `CatalogPoolRow`).
+    #[cfg(any(feature = "bed-config-source", feature = "provider-cp-019"))]
+    fn from_row(
         cluster: [u8; 16],
-        r: &nv_stx_cp_019_tikv_metadata::bed_source::BedPoolRow,
+        r: &nv_stx_cp_019_tikv_metadata::catalog::CatalogPoolRow,
     ) -> Self {
         Self {
             mount: r.mount.clone(),
@@ -321,15 +321,47 @@ impl PoolRowSource for Vec<ConfiguredRow> {
     }
 }
 
-/// P7 STUB until P6 (q88): the product catalog's pool rows. No product catalog source exists yet, so it refuses: no
-/// configured pool opens in a product build, and nothing stands in for the rows.
+/// S1.23 P7b: the pool rows of the signed catalog accepted at start (`product_start`, SEAM-03 OD-MD-36 C1), with its
+/// cluster for discovery. No catalog ([`Self::NONE`]: none configured, one refused, or no product identity) refuses
+/// every configured mount (`no-registration-source`), and nothing stands in for the rows.
 #[cfg(any(test, not(feature = "bed-config-source")))]
-pub(crate) struct CatalogPoolRows;
+pub(crate) struct CatalogPoolRows {
+    cluster: [u8; 16],
+    rows: Option<Vec<ConfiguredRow>>,
+}
+
+#[cfg(any(test, not(feature = "bed-config-source")))]
+impl CatalogPoolRows {
+    /// No catalog: the cluster is unknown (IDs are never zero, so discovery owns no descriptor) and every mount refuses.
+    pub(crate) const NONE: Self = Self {
+        cluster: [0; 16],
+        rows: None,
+    };
+
+    /// The stand-ins' catalog rows under the catalog's cluster; [`Self::NONE`] without a catalog.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) fn of(stand_ins: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns) -> Self {
+        use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+        let ProductStandIns::Catalog(c) = stand_ins else {
+            return Self::NONE;
+        };
+        let cluster = *c.cluster().as_bytes();
+        Self {
+            cluster,
+            rows: Some(
+                c.pools()
+                    .iter()
+                    .map(|r| ConfiguredRow::from_row(cluster, r))
+                    .collect(),
+            ),
+        }
+    }
+}
 
 #[cfg(any(test, not(feature = "bed-config-source")))]
 impl PoolRowSource for CatalogPoolRows {
     fn rows(&self) -> Result<Vec<ConfiguredRow>, &'static str> {
-        Err("DEP_CONFIG_INVALID")
+        self.rows.clone().ok_or("DEP_CONFIG_INVALID")
     }
 }
 
@@ -817,7 +849,7 @@ pub(crate) fn bed_opening(
     let rows: Vec<ConfiguredRow> = src
         .pools()
         .iter()
-        .map(|r| ConfiguredRow::from_bed(cluster, r))
+        .map(|r| ConfiguredRow::from_row(cluster, r))
         .collect();
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
@@ -869,22 +901,25 @@ impl<P: Send + 'static> Host<P> for Unhosted {
     }
 }
 
-/// P7 (product data path, G3): a product build's opening, CP-014's lifecycle and the host's discovery over the P6
-/// catalog's pool rows ([`CatalogPoolRows`], which refuses until P6 is ruled under q88), the open pools [`Unhosted`]
-/// until P5. Called after `READY=1`: the pass is spawned on `rt` here; while the stub stands it refuses every mount
-/// before the host is read, so the start is not refused and the role reads `pools_not_open`.
+/// P7 (product data path, G3): a product build's opening, CP-014's lifecycle and the host's discovery over the signed
+/// catalog's pool rows ([`CatalogPoolRows`], S1.23 P7b), the open pools [`Unhosted`] until P5b. `own_node` is the
+/// product identity's verified node, against which each row's node is checked (`foreign-node`). Called after
+/// `READY=1`: the pass is spawned on `rt` here; without a catalog it refuses every mount before the host is read, so
+/// the start is not refused and the role reads `pools_not_open`.
 #[cfg(not(feature = "bed-config-source"))]
 pub(crate) fn product_opening(
     mounts: &[PathBuf],
     rt: Handle,
+    rows: CatalogPoolRows,
+    own_node: Option<[u8; 16]>,
 ) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, Unhosted> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
     use nv_stx_cp_014_xfs_store::store::BaselineRepr;
-    // no product identity (P2) or catalog (P6) yet: the node and cluster are unknown, and IDs are never zero, so a row
-    // checked against this node is `foreign-node` and discovery owns no descriptor (fail closed if the stub is lifted
-    // without them)
+    // no product identity: the node is unknown, and IDs are never zero, so a row checked against it is `foreign-node`
+    // (no catalog loads without one either, so every mount refuses first)
     const UNKNOWN: [u8; 16] = [0; 16];
+    let cluster = rows.cluster;
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
@@ -896,10 +931,10 @@ pub(crate) fn product_opening(
     Opening {
         opener: Opener::start(
             XfsLifecycle::new(lcc),
-            HostDiscovery { cluster: UNKNOWN },
+            HostDiscovery { cluster },
             mounts.to_vec(),
-            CatalogPoolRows,
-            UNKNOWN,
+            rows,
+            own_node.unwrap_or(UNKNOWN),
             rt,
         ),
         host: Unhosted,

@@ -481,17 +481,21 @@ async fn start_and_serve(
     let _product = match &cfg.identity_store {
         None => None,
         Some(store) => {
-            let p = crate::product_start::check(store, crate::product_start::synced_clock)
-                .map_err(|e| {
-                    // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
-                    tracing::error!(
-                        rule = "DEP_CONFIG_INVALID",
-                        od = "OD-LK-25",
-                        reason = %e,
-                        "identity.store: the product start was refused; storage is not started"
-                    );
-                    StartError::Config(e)
-                })?;
+            let p = crate::product_start::check(
+                store,
+                cfg.catalog.as_ref(),
+                crate::product_start::synced_clock,
+            )
+            .map_err(|e| {
+                // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
+                tracing::error!(
+                    rule = "DEP_CONFIG_INVALID",
+                    od = "OD-LK-25",
+                    reason = %e,
+                    "identity.store: the product start was refused; storage is not started"
+                );
+                StartError::Config(e)
+            })?;
             tracing::info!(
                 rings = p.rings.len(),
                 bootstrap = p.bootstrap.is_some(),
@@ -733,14 +737,25 @@ async fn start_and_serve(
         )),
         _ => None,
     };
-    // P7: a product build opens its configured pools against the P6 catalog's rows (a stub that refuses until q88) on
-    // the main runtime: while it stands, every mount is refused before the host is read
+    // P7/P7b: a product build opens its configured pools on the main runtime against the rows of the catalog the
+    // start accepted, each checked against the product identity's own node; without a catalog every mount is refused
+    // before the host is read
     #[cfg(all(not(feature = "bed-config-source"), feature = "provider-cp-014"))]
     let mut open = {
         drop(read);
+        #[cfg(feature = "provider-cp-019")]
+        let rows = _product
+            .as_ref()
+            .map_or(crate::pools::CatalogPoolRows::NONE, |p| {
+                crate::pools::CatalogPoolRows::of(&p.catalog)
+            });
+        #[cfg(not(feature = "provider-cp-019"))]
+        let rows = crate::pools::CatalogPoolRows::NONE;
         Some(crate::pools::product_opening(
             &cfg.pools,
             tokio::runtime::Handle::current(),
+            rows,
+            _product.as_ref().map(|p| p.identity.node_id()),
         ))
     };
     #[cfg(all(not(feature = "bed-config-source"), not(feature = "provider-cp-014")))]

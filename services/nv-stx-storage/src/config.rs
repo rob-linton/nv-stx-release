@@ -642,14 +642,8 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
-    /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "P5b's product META host reads it at start with the service identity's bundle"
-        )
-    )]
+    /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
+    /// product start loads it (P7b).
     pub(crate) catalog: Option<CatalogConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
