@@ -19,29 +19,45 @@
 //! instance token (SEAM-18 INV-TEL-07).
 //!
 //! **Signer-check inputs** (config `values.admin`, flags `--svc-ca`, `--trust-domain`, `--cluster-id`, `--node-id`,
-//! `--feed-file`, `--verifier-members`): the `svc` issuing CA PEM, the trust domain, this KMS's cluster and node IDs (32
-//! lowercase hex digits each), the revocation feed file and the verifier members' feed-signing keys (a text file, one
-//! `<member id: 32 hex> <SEC 1 P-256 point: 130 hex>` per line). Any of them absent does not stop the start: unseal
-//! still works, one warn line at start names the absent keys, and every `KmsAdmin` is refused
-//! `ID_REVOCATION_FEED_STALE` (fail closed). A present but malformed one refuses the start (exit 78).
+//! `--verifier-members` and one feed source): the `svc` issuing CA PEM, the trust domain, this KMS's cluster and node
+//! IDs (32 lowercase hex digits each), the verifier members' feed-signing keys (a text file, one
+//! `<member id: 32 hex> <SEC 1 P-256 point: 130 hex>` per line) and where the revocation feed comes from. Any of them
+//! absent does not stop the start: unseal still works, one warn line at start names the absent keys, and every
+//! `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE` (fail closed). A present but malformed one refuses the start (exit
+//! 78).
 //!
-//! **The feed file is interim** ([PROPOSED], WP-D3-14 task 6 slice 3b, XO decision of 9 Nov 2026, option (a)): a
-//! signed SEAM-13 §3.16 revocation-feed snapshot, re-read on every `KmsAdmin` and applied with
-//! `RevocationView::apply_at` under the verifier members' keys. A read or verification that fails keeps the last
-//! verified view, which then ages out; a view older than [`FEED_MAX_STALENESS_MS`], or none, refuses
-//! `ID_REVOCATION_FEED_STALE`. Nothing in this binary bypasses the check (no development or test switch). Production
-//! gets the feed through SEAM-13's `FeedClient` over `verifier.api` (SEAM-22) in the slice after this one; until then a
-//! production member, which has no such file, refuses every `KmsAdmin` (fail closed).
+//! **The feed source** is exactly one of (both is a start refusal, exit 78):
+//! - **`verifier.api`** (`--verifier-api ADDR`, `values.admin.verifier_api`; SEAM-13 §3.16/§3.17, SEAM-12 E-19; WP-D3-14
+//!   task 6 slice 3c): SEAM-13's `FeedClient` holds one session to the verifier, a snapshot and then the watch, and
+//!   applies every verified message to the view `KmsAdmin` reads. The client authenticates with this member's own `svc`
+//!   leaf of role `kms` (`--svc-cert-chain`, PEM, leaf first) whose key stays in the role key store
+//!   (`--svc-key-dir`, `keystore::FileKeyStore`, key `kms-service`; every handshake signature is a store `sign`, SEAM-13
+//!   INV-ID-14), and checks the verifier's leaf against the `svc` CAs and the trust domain. Both are required with
+//!   `--verifier-api`; neither is used for anything else (never on `kms.client` or `kms.peer`). The client's clock is
+//!   the same development stand-in as every other time here ([`crate::session::feed_clock_ms`]).
+//! - **The feed file** (`--feed-file`; interim, [PROPOSED], slice 3b, XO decision of 9 Nov 2026, option (a)): a signed
+//!   SEAM-13 §3.16 revocation-feed snapshot, re-read on every `KmsAdmin` and applied with `RevocationView::apply_at`.
+//!   A read or verification that fails keeps the last verified view.
+//!
+//! Either way the view is verified under the verifier members' keys, and a view older than [`FEED_MAX_STALENESS_MS`],
+//! or none, refuses `ID_REVOCATION_FEED_STALE`. Nothing in this binary bypasses the check (no development or test
+//! switch).
 //!
 //! **Guard 2 has no source here** (owed, SEAM-06/SEAM-22): the kernel's `KeyRetentionClearance` reaches no `KmsAdmin`
 //! yet, so the stand-in facts carry none and every destruction request or approval is refused `KMS_RETENTION_BLOCKED`
 //! after verification. No admin destroy over the wire succeeds until that source lands. The other facts the store
 //! cannot supply take their refusing value where one exists (`retention_strict` true); none is an authorization.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nv_stx_identity::cert::{self, CertificateDer};
 use nv_stx_identity::decision::MemberKey;
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::revocation::client::{
+    FeedClient, FeedClientConfig, FeedMember, svc_leaf_client_config,
+};
 use nv_stx_identity::revocation::{FEED_CAP, MAX_MEMBER_KEYS, RevocationView};
 use nv_stx_identity::signing::LeafRevocation;
 use nv_stx_kms_core::admin::{
@@ -52,7 +68,12 @@ use nv_stx_kms_proto::admin::{KmsAdminResult, STATUS_OK, STATUS_REFUSED};
 use nv_stx_types::id::{ClusterId, NodeId};
 
 use crate::serve::{Service, read_input};
-use crate::session::qualified_now;
+use crate::session::{feed_clock_ms, qualified_now};
+
+/// The `svc` key's name in the role key store (`--svc-key-dir`): the file `kms-service.p8`.
+pub(crate) const SVC_KEY_NAME: &str = "kms-service";
+/// Largest `--svc-cert-chain` read.
+const CHAIN_MAX: u64 = 64 * 1024;
 
 /// SEAM-13 §3.16 rule 3: a feed older than this refuses every `KmsAdmin` (`ID_REVOCATION_FEED_STALE`).
 pub(crate) const FEED_MAX_STALENESS_MS: u64 = 120_000;
@@ -75,6 +96,18 @@ pub(crate) struct AdminArgs {
     pub(crate) node_id: Option<String>,
     pub(crate) feed_file: Option<PathBuf>,
     pub(crate) verifier_members: Option<PathBuf>,
+    /// `verifier.api`'s address (`host:port` as a socket address).
+    pub(crate) verifier_api: Option<String>,
+    pub(crate) svc_cert_chain: Option<PathBuf>,
+    pub(crate) svc_key_dir: Option<PathBuf>,
+}
+
+/// Where the revocation feed comes from (module docs).
+enum FeedSource {
+    /// The interim signed snapshot file.
+    File(PathBuf),
+    /// SEAM-13's feed client on `verifier.api`.
+    Verifier(FeedClient),
 }
 
 /// The signer-check inputs, parsed.
@@ -83,7 +116,7 @@ pub(crate) struct SignerInputs {
     trust_domain: String,
     cluster: ClusterId,
     node: NodeId,
-    feed_file: PathBuf,
+    feed: FeedSource,
     /// `(member id, SEC 1 point)` of each verifier member that may sign the feed.
     members: Vec<Member>,
 }
@@ -103,6 +136,13 @@ impl std::fmt::Debug for Signer {
                 .debug_struct("Ready")
                 .field("cas", &i.cas.len())
                 .field("trust_domain", &i.trust_domain)
+                .field(
+                    "feed",
+                    &match i.feed {
+                        FeedSource::File(_) => "file",
+                        FeedSource::Verifier(_) => "verifier.api",
+                    },
+                )
                 .field("members", &i.members.len())
                 .finish_non_exhaustive(),
             Signer::Missing(m) => f.debug_tuple("Missing").field(m).finish(),
@@ -182,33 +222,39 @@ fn parse_members(text: &[u8]) -> Result<Vec<Member>, String> {
 /// Loads the signer-check inputs (module docs). Absent keys give [`Signer::Missing`] and one warn line naming them;
 /// a present but malformed input is `Err` (exit 78).
 pub(crate) fn load_signer(a: &AdminArgs) -> Result<Signer, String> {
+    // one feed source, and the client identity only with the verifier source (module docs)
+    if a.feed_file.is_some() && a.verifier_api.is_some() {
+        return Err("`feed_file` and `verifier_api` are two feed sources: give one".to_owned());
+    }
+    let client_identity = a.svc_cert_chain.is_some() || a.svc_key_dir.is_some();
+    if a.verifier_api.is_some() != client_identity
+        || a.svc_cert_chain.is_some() != a.svc_key_dir.is_some()
+    {
+        return Err(
+            "`verifier_api`, `svc_cert_chain` and `svc_key_dir` are given together or not at all"
+                .to_owned(),
+        );
+    }
+    let feed_absent = a.feed_file.is_none() && a.verifier_api.is_none();
     let missing: Vec<&'static str> = [
         ("svc_ca", a.svc_ca.is_none()),
         ("trust_domain", a.trust_domain.is_none()),
         ("cluster_id", a.cluster_id.is_none()),
         ("node_id", a.node_id.is_none()),
-        ("feed_file", a.feed_file.is_none()),
+        ("verifier_api or feed_file", feed_absent),
         ("verifier_members", a.verifier_members.is_none()),
     ]
     .into_iter()
     .filter_map(|(k, absent)| absent.then_some(k))
     .collect();
-    let (
-        Some(svc_ca),
-        Some(trust_domain),
-        Some(cluster_id),
-        Some(node_id),
-        Some(feed_file),
-        Some(members),
-    ) = (
+    let (Some(svc_ca), Some(trust_domain), Some(cluster_id), Some(node_id), Some(members), false) = (
         &a.svc_ca,
         &a.trust_domain,
         &a.cluster_id,
         &a.node_id,
-        &a.feed_file,
         &a.verifier_members,
-    )
-    else {
+        feed_absent,
+    ) else {
         tracing::warn!(
             code = "ID_REVOCATION_FEED_STALE",
             missing = ?missing,
@@ -216,8 +262,8 @@ pub(crate) fn load_signer(a: &AdminArgs) -> Result<Signer, String> {
         );
         return Ok(Signer::Missing(missing));
     };
-    let cas = cert::pem_certificates(&read_input(svc_ca, INPUT_MAX, false)?)
-        .map_err(|e| format!("`svc_ca`: {}", e.as_str()))?;
+    let ca_pem = read_input(svc_ca, INPUT_MAX, false)?;
+    let cas = cert::pem_certificates(&ca_pem).map_err(|e| format!("`svc_ca`: {}", e.as_str()))?;
     if cas.is_empty() {
         return Err("`svc_ca` holds no certificate".to_owned());
     }
@@ -232,29 +278,109 @@ pub(crate) fn load_signer(a: &AdminArgs) -> Result<Signer, String> {
     let node = NodeId::from_bytes(hex16("node_id", node_id)?)
         .map_err(|_| "`node_id` is not a node ID".to_owned())?;
     let members = parse_members(&read_input(members, INPUT_MAX, false)?)?;
+    let feed = match (
+        &a.feed_file,
+        &a.verifier_api,
+        &a.svc_cert_chain,
+        &a.svc_key_dir,
+    ) {
+        (Some(f), None, None, None) => FeedSource::File(f.clone()),
+        (None, Some(addr), Some(chain), Some(dir)) => {
+            let verifier: SocketAddr = addr
+                .parse()
+                .map_err(|_| "`verifier_api` is not a socket address (host:port)".to_owned())?;
+            FeedSource::Verifier(start_feed_client(
+                verifier,
+                &ca_pem,
+                trust_domain,
+                cluster,
+                &members,
+                chain,
+                dir,
+            )?)
+        }
+        // the checks at the top leave no other combination
+        _ => return Err("the feed source is not configured consistently".to_owned()),
+    };
     Ok(Signer::Ready(SignerInputs {
         cas,
         trust_domain: trust_domain.clone(),
         cluster,
         node,
-        feed_file: feed_file.clone(),
+        feed,
         members,
     }))
+}
+
+/// Starts SEAM-13's feed client on `verifier.api` with this member's own `svc` leaf (module docs).
+fn start_feed_client(
+    verifier: SocketAddr,
+    ca_pem: &[u8],
+    trust_domain: &str,
+    cluster: ClusterId,
+    members: &[Member],
+    chain: &std::path::Path,
+    key_dir: &std::path::Path,
+) -> Result<FeedClient, String> {
+    let anchors =
+        cert::trust_anchors(ca_pem).map_err(|e| format!("`svc_ca` as anchors: {}", e.as_str()))?;
+    let chain: Vec<Vec<u8>> = cert::pem_certificates(&read_input(chain, CHAIN_MAX, false)?)
+        .map_err(|e| format!("`svc_cert_chain`: {}", e.as_str()))?
+        .iter()
+        .map(|c| c.as_ref().to_vec())
+        .collect();
+    if chain.is_empty() {
+        return Err("`svc_cert_chain` holds no certificate".to_owned());
+    }
+    // SEAM-13 INV-ID-14: the svc key stays in the role key store; the client signs each handshake through it
+    let store = FileKeyStore::open(key_dir).map_err(|e| format!("`svc_key_dir`: {e}"))?;
+    let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(store);
+    let tls = svc_leaf_client_config(store, SVC_KEY_NAME, &chain, anchors, trust_domain)
+        .map_err(|e| format!("`svc_key_dir`/`svc_cert_chain`: {e}"))?;
+    let client = FeedClient::spawn(FeedClientConfig {
+        verifier,
+        tls,
+        members: members
+            .iter()
+            .map(|(member_id, public_key)| FeedMember {
+                member_id: *member_id,
+                public_key: public_key.clone(),
+            })
+            .collect(),
+        trust_domain: trust_domain.to_owned(),
+        cluster_id: *cluster.as_bytes(),
+        max_skew_ms: FEED_MAX_SKEW_MS,
+        now_ms: feed_clock_ms,
+    })
+    .map_err(|e| format!("the revocation feed client: {e}"))?;
+    tracing::info!(
+        verifier = %verifier,
+        max_staleness_ms = FEED_MAX_STALENESS_MS,
+        clock = "wall-clock stand-in",
+        "KmsAdmin revocation feed client started"
+    );
+    Ok(client)
 }
 
 /// The admin path's own state, behind one lock (module docs step 2).
 #[derive(Default)]
 pub(crate) struct AdminState {
-    /// The last verified feed view; `None` until a feed file first verifies.
+    /// The feed file's last verified view; `None` until a feed file first verifies (the verifier source keeps its view
+    /// in its client).
     view: Option<RevocationView>,
     /// The replay cache, seeded from the store at the first `KmsAdmin` after unseal.
     replay: Option<ReplayCache>,
 }
 
 /// Re-reads and applies the feed file; on any failure the held view is kept (and ages out).
-fn refresh_feed(view: &mut Option<RevocationView>, inputs: &SignerInputs, now_ms: u64) {
+fn refresh_feed(
+    view: &mut Option<RevocationView>,
+    feed_file: &std::path::Path,
+    inputs: &SignerInputs,
+    now_ms: u64,
+) {
     let cap = u64::try_from(FEED_CAP).unwrap_or(u64::MAX);
-    let Ok(bytes) = read_input(&inputs.feed_file, cap, false) else {
+    let Ok(bytes) = read_input(feed_file, cap, false) else {
         tracing::warn!(
             code = "ID_REVOCATION_FEED_STALE",
             "the revocation feed file is unreadable: the last verified view is kept"
@@ -354,7 +480,9 @@ fn run(svc: &Service, request: &[u8]) -> Result<(DestroyOutcome, u64), &'static 
     let replay = replay.as_mut().ok_or("AUZ_DEPENDENCY_UNAVAILABLE")?;
     let now = qualified_now(inputs.node).map_err(|_| "AUZ_TIME_UNTRUSTED")?;
     let now_ms = u64::try_from(now.upper().as_millis()).map_err(|_| "AUZ_TIME_UNTRUSTED")?;
-    refresh_feed(view, inputs, now_ms);
+    if let FeedSource::File(f) = &inputs.feed {
+        refresh_feed(view, f, inputs, now_ms);
+    }
     // one entry above the last applied, under the sessions' lock (lock order: applied, then the store)
     let mut applied = auth.applied.lock().map_err(|_| "ERR_INTERNAL")?;
     let index = applied.checked_add(1).ok_or("ERR_INTERNAL")?;
@@ -367,19 +495,30 @@ fn run(svc: &Service, request: &[u8]) -> Result<(DestroyOutcome, u64), &'static 
         leader_change_lease_floor: None,
         retention_strict: true,
     };
-    let env = VerifyEnv {
-        authority_id: auth.authority_id(),
-        member: auth.member,
-        trusted_now: Some(now),
-        svc_issuing_cas: &inputs.cas,
-        trust_domain: &inputs.trust_domain,
-        cluster: inputs.cluster,
-        own_node: inputs.node,
-        feed: view.as_ref().map(|v| v as &dyn LeafRevocation),
-        max_feed_staleness_ms: FEED_MAX_STALENESS_MS,
-        facts: &facts,
+    let verify = |feed: Option<&dyn LeafRevocation>, replay: &mut ReplayCache| {
+        let env = VerifyEnv {
+            authority_id: auth.authority_id(),
+            member: auth.member,
+            trusted_now: Some(now),
+            svc_issuing_cas: &inputs.cas,
+            trust_domain: &inputs.trust_domain,
+            cluster: inputs.cluster,
+            own_node: inputs.node,
+            feed,
+            max_feed_staleness_ms: FEED_MAX_STALENESS_MS,
+            facts: &facts,
+        };
+        verify_admin_request(request, &env, replay)
     };
-    let verified = verify_admin_request(request, &env, replay).map_err(|e| refusal_code(&e))?;
+    let verified = match &inputs.feed {
+        FeedSource::File(_) => verify(view.as_ref().map(|v| v as &dyn LeafRevocation), replay),
+        // SEAM-13 INV-ID-10: the client's view holds only verified feed messages; freshness is judged by the verify
+        // step on this request's own trusted time
+        FeedSource::Verifier(client) => {
+            client.with_view(|v| verify(Some(v as &dyn LeafRevocation), replay))
+        }
+    }
+    .map_err(|e| refusal_code(&e))?;
     let mut store = auth.store_mut().map_err(|_| "ERR_INTERNAL")?;
     let out = handle_destroy(&mut store, verified);
     drop(store);
@@ -433,6 +572,55 @@ mod tests {
         match load_signer(&AdminArgs::default()).unwrap() {
             Signer::Missing(m) => assert_eq!(m.len(), 6),
             Signer::Ready(_) => panic!("nothing was configured"),
+        }
+        // slice 3c: one feed source, and the client identity exactly with the verifier source; any other combination
+        // refuses the start (before any file is read)
+        let p = |s: &str| Some(PathBuf::from(s));
+        let full = AdminArgs {
+            verifier_api: Some("127.0.0.1:7443".to_owned()),
+            svc_cert_chain: p("/chain.pem"),
+            svc_key_dir: p("/keys"),
+            ..AdminArgs::default()
+        };
+        for bad in [
+            AdminArgs {
+                feed_file: p("/feed.v1"),
+                ..full.clone()
+            },
+            AdminArgs {
+                svc_cert_chain: None,
+                ..full.clone()
+            },
+            AdminArgs {
+                svc_key_dir: None,
+                ..full.clone()
+            },
+            AdminArgs {
+                verifier_api: None,
+                ..full.clone()
+            },
+            AdminArgs {
+                verifier_api: None,
+                svc_key_dir: None,
+                feed_file: p("/feed.v1"),
+                ..full.clone()
+            },
+        ] {
+            assert!(load_signer(&bad).is_err(), "{bad:?}");
+        }
+        // the verifier source alone is a source: only the other five keys are missing
+        match load_signer(&full).unwrap() {
+            Signer::Missing(m) => assert_eq!(
+                m,
+                vec![
+                    "svc_ca",
+                    "trust_domain",
+                    "cluster_id",
+                    "node_id",
+                    "verifier_members"
+                ]
+            ),
+            Signer::Ready(_) => panic!("the signer inputs are absent"),
         }
     }
 }

@@ -10,7 +10,8 @@
 //!   "tls": { "cert_chain": "/…", "key_file": "/…", "client_ca": "/…" },
 //!   "supervisor": { "agent_uid": u32, "agent_group": "nvstx-agent"?, "socket": "/run/nv-stx/supervisor/kms/supervisor.sock"? },
 //!   "admin": { "svc_ca": "/…"?, "trust_domain": "…"?, "cluster_id": "<32 hex>"?, "node_id": "<32 hex>"?,
-//!              "feed_file": "/…"?, "verifier_members": "/…"? }?
+//!              "feed_file": "/…"?, "verifier_members": "/…"?, "verifier_api": "<ip>:<port>"?,
+//!              "svc_cert_chain": "/…"?, "svc_key_dir": "/…"? }?
 //! }
 //! ```
 //!
@@ -71,6 +72,12 @@ struct AdminValues {
     feed_file: Option<String>,
     #[serde(default)]
     verifier_members: Option<String>,
+    #[serde(default)]
+    verifier_api: Option<String>,
+    #[serde(default)]
+    svc_cert_chain: Option<String>,
+    #[serde(default)]
+    svc_key_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +201,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
         node_id: a.node_id,
         feed_file: path("values.admin.feed_file", a.feed_file)?,
         verifier_members: path("values.admin.verifier_members", a.verifier_members)?,
+        verifier_api: a.verifier_api,
+        svc_cert_chain: path("values.admin.svc_cert_chain", a.svc_cert_chain)?,
+        svc_key_dir: path("values.admin.svc_key_dir", a.svc_key_dir)?,
     };
     let args = ServeArgs {
         state_dir: abs_path("values.state_dir", &v.state_dir)?,

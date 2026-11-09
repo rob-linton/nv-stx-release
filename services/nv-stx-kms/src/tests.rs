@@ -1872,6 +1872,23 @@ fn config_parsing_refuses_unknown_keys_secrets_and_mixed_forms() {
     let e = with(&|v| v["admin"] = serde_json::json!({"bogus": 1})).unwrap_err();
     assert!(e.contains("DEP_CONFIG_UNKNOWN_KEY"), "{e}");
     assert!(with(&|v| v["admin"] = serde_json::json!({"feed_file": "feed.v1"})).is_err());
+    // slice 3c: the verifier.api source and the kms svc leaf's chain and key store
+    let admin = with(&|v| {
+        v["admin"] = serde_json::json!({
+            "verifier_api": "10.0.0.7:7443",
+            "svc_cert_chain": "/var/lib/nv-stx/keys/kms/svc-chain.pem",
+            "svc_key_dir": "/var/lib/nv-stx/keys/kms/svc",
+        });
+    })
+    .unwrap()
+    .admin;
+    assert_eq!(admin.verifier_api.as_deref(), Some("10.0.0.7:7443"));
+    assert_eq!(
+        admin.svc_cert_chain,
+        Some(p("/var/lib/nv-stx/keys/kms/svc-chain.pem"))
+    );
+    assert_eq!(admin.svc_key_dir, Some(p("/var/lib/nv-stx/keys/kms/svc")));
+    assert!(with(&|v| v["admin"] = serde_json::json!({"svc_key_dir": "keys"})).is_err());
     assert!(crate::config::parse(&effective_config_for("lb", base.clone())).is_err());
     assert!(crate::config::secret_looking(
         "0123456789abcdef0123456789abcdef01234567"
@@ -1979,7 +1996,24 @@ fn serve_arguments_sealed_form() {
         Some("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
     );
     assert_eq!(a.admin.svc_ca, None);
+    // slice 3c: the verifier.api source flags
+    let a = serve::parse_args(&args(&[
+        "--agent-uid",
+        "990",
+        "--verifier-api",
+        "10.0.0.7:7443",
+        "--svc-cert-chain",
+        "/k/chain.pem",
+        "--svc-key-dir",
+        "/k/svc",
+    ]))
+    .unwrap();
+    assert_eq!(a.admin.verifier_api.as_deref(), Some("10.0.0.7:7443"));
+    assert_eq!(a.admin.svc_cert_chain, Some(PathBuf::from("/k/chain.pem")));
+    assert_eq!(a.admin.svc_key_dir, Some(PathBuf::from("/k/svc")));
     for bad in [
+        &["--verifier-api", "10.0.0.7:7443", "--share-fd", "3"][..],
+        &["--svc-key-dir", "/k/svc", "--share-fd", "3"][..],
         &["--feed-file", "/run/feed.v1", "--share-fd", "3"][..],
         &["--agent-uid", "990", "--svc-ca", "/a", "--svc-ca", "/b"][..],
         &["--agent-group", "g", "--share-fd", "3"][..],
