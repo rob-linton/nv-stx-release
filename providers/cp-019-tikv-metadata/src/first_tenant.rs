@@ -103,6 +103,117 @@ where
     }
 }
 
+/// (P9 9b-2) The statement a storage start acts for: one inside its validity window, with the IDs drawn for it, or an
+/// expired one whose signature and binding still verified (nv-stx-identity `verify_bootstrap_digest`), by its digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartStatement {
+    /// In its window: claim (or resume) the latch.
+    Current(BootstrapLatch),
+    /// Expired: only a latch this statement already holds lets the start go on.
+    Expired { statement_digest: [u8; 32] },
+}
+
+/// The outcome of [`first_tenant_start`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// [`LatchOutcome::Claimed`] for a current statement.
+    Claimed,
+    /// [`LatchOutcome::Resumed`] for a current statement.
+    Resumed {
+        tenant: TenantId,
+        namespace: NamespaceId,
+    },
+    /// An expired statement whose latch is recorded: a no-op, nothing written, with the latched IDs.
+    AlreadyLatched {
+        tenant: TenantId,
+        namespace: NamespaceId,
+    },
+}
+
+/// (P9 9b-2; XO ruling of 10 November 2026 on #1840's MED) The first-tenant decision at a storage start: a current
+/// statement claims the latch ([`claim_latch`]); an expired statement is a no-op when the latch records its digest,
+/// and is refused (`MD_CONFLICT`, nothing written) when the latch is absent or records another statement.
+///
+/// # Errors
+/// `MD_CONFLICT` as above; [`claim_latch`]'s errors; `MD_SCOPE_VIOLATION` for a scope that is not `ClusterBootstrap`.
+pub async fn first_tenant_start<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    statement: &StartStatement,
+) -> Result<StartOutcome, MdError>
+where
+    A: MetadataAuthority,
+{
+    match statement {
+        StartStatement::Current(latch) => Ok(match claim_latch(authority, scope, latch).await? {
+            LatchOutcome::Claimed => StartOutcome::Claimed,
+            LatchOutcome::Resumed { tenant, namespace } => {
+                StartOutcome::Resumed { tenant, namespace }
+            }
+        }),
+        StartStatement::Expired { statement_digest } => {
+            // SEAM-03 INV-MD-12: an expired statement never writes; only its own recorded latch admits it
+            match read_latch(authority, scope).await? {
+                Some(l) if l.statement_digest == *statement_digest => {
+                    Ok(StartOutcome::AlreadyLatched {
+                        tenant: l.tenant,
+                        namespace: l.namespace,
+                    })
+                }
+                _ => Err(conflict()),
+            }
+        }
+    }
+}
+
+/// (P9 9b-2) Reads the latch under the `ClusterBootstrap` `scope`, a point read of `01 20 00 2B` in a fresh
+/// transaction; `None` when no statement holds it.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for any other scope; `MD_VALUE_MALFORMED` for a latched ID that does not decode; the
+/// authority's own errors.
+pub async fn read_latch<A>(
+    authority: &A,
+    scope: &MetadataScope,
+) -> Result<Option<BootstrapLatch>, MdError>
+where
+    A: MetadataAuthority,
+{
+    // SEAM-03 INV-MD-02: only the system-scope bootstrap scope reads the latch
+    if scope.purpose() != ScopePurpose::ClusterBootstrap {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let held = txn.get::<ClusterBootstrap>(&ClusterBootstrapKey).await;
+    let _ = txn.rollback().await;
+    let Some(held) = held? else {
+        return Ok(None);
+    };
+    let digest = <[u8; 32]>::try_from(held.record.statement_digest.as_slice())
+        .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
+    let (tenant, namespace) = latched_ids(&held.record)?;
+    Ok(Some(BootstrapLatch {
+        statement_digest: digest,
+        tenant,
+        namespace,
+    }))
+}
+
+/// The IDs a latch row records.
+fn latched_ids(held: &ClusterBootstrap) -> Result<(TenantId, NamespaceId), MdError> {
+    let id = |b: &[u8]| <[u8; 16]>::try_from(b).ok();
+    let malformed = || NvStxError::builder(md::MD_VALUE_MALFORMED).build();
+    let tenant = id(&held.tenant_id)
+        .and_then(|b| TenantId::from_bytes(b).ok())
+        .ok_or_else(malformed)?;
+    let namespace = id(&held.namespace_id)
+        .and_then(|b| NamespaceId::from_bytes(b).ok())
+        .ok_or_else(malformed)?;
+    Ok((tenant, namespace))
+}
+
 /// Reads the latch in a fresh transaction (its read resolves an earlier claim's locks) and judges it.
 async fn settle<A>(
     authority: &A,
@@ -139,13 +250,6 @@ fn judge(
     if held.commit_id.as_slice() == commit.as_bytes() {
         return Ok(LatchOutcome::Claimed);
     }
-    let id = |b: &[u8]| <[u8; 16]>::try_from(b).ok();
-    let malformed = || NvStxError::builder(md::MD_VALUE_MALFORMED).build();
-    let tenant = id(&held.tenant_id)
-        .and_then(|b| TenantId::from_bytes(b).ok())
-        .ok_or_else(malformed)?;
-    let namespace = id(&held.namespace_id)
-        .and_then(|b| NamespaceId::from_bytes(b).ok())
-        .ok_or_else(malformed)?;
+    let (tenant, namespace) = latched_ids(held)?;
     Ok(LatchOutcome::Resumed { tenant, namespace })
 }

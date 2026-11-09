@@ -13,7 +13,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use crate::first_tenant::{BootstrapLatch, LatchOutcome, claim_latch};
+use crate::first_tenant::{
+    BootstrapLatch, LatchOutcome, StartOutcome, StartStatement, claim_latch, first_tenant_start,
+    read_latch,
+};
 use nv_stx_metadata::authority::ClusterBootstrapKey;
 use nv_stx_metadata::records::cluster_bootstrap::ClusterBootstrap;
 
@@ -179,5 +182,69 @@ fn deny_the_latch_and_the_namespace_across_scopes() {
     assert_eq!(
         block_on(claim_latch(&mem, &b, &latch(DIGEST, 0x0A, 0x0B))).unwrap(),
         LatchOutcome::Claimed
+    );
+}
+
+/// (P9 9b-2; XO ruling of 10 November 2026) The start decision. ALLOW: a current statement claims; then the same
+/// statement, now expired, is a no-op that answers the latched IDs and writes nothing.
+#[test]
+fn allow_an_expired_statement_whose_latch_is_recorded_is_a_noop() {
+    let mem = Mem::default();
+    assert_eq!(
+        block_on(first_tenant_start(
+            &mem,
+            &boot(1),
+            &StartStatement::Current(latch(DIGEST, 0x0A, 0x0B))
+        ))
+        .unwrap(),
+        StartOutcome::Claimed
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        block_on(first_tenant_start(
+            &mem,
+            &boot(2),
+            &StartStatement::Expired {
+                statement_digest: DIGEST
+            }
+        ))
+        .unwrap(),
+        StartOutcome::AlreadyLatched {
+            tenant: TenantId::from_bytes([0x0A; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([0x0B; 16]).unwrap(),
+        }
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(
+        block_on(read_latch(&mem, &boot(3))).unwrap(),
+        Some(latch(DIGEST, 0x0A, 0x0B))
+    );
+}
+
+/// DENY: an expired statement with no latch, or with another statement's latch, is `MD_CONFLICT` and writes
+/// nothing; a namespace scope cannot read the latch.
+#[test]
+fn deny_an_unlatched_or_mismatched_expired_statement() {
+    let mem = Mem::default();
+    let expired = StartStatement::Expired {
+        statement_digest: DIGEST,
+    };
+    assert_eq!(
+        code(block_on(first_tenant_start(&mem, &boot(1), &expired))),
+        md::MD_CONFLICT
+    );
+    assert!(mem.snapshot().is_empty());
+    let mut other = DIGEST;
+    other[0] ^= 0x01;
+    block_on(claim_latch(&mem, &boot(1), &latch(other, 0x0A, 0x0B))).unwrap();
+    let before = mem.snapshot();
+    assert_eq!(
+        code(block_on(first_tenant_start(&mem, &boot(2), &expired))),
+        md::MD_CONFLICT
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(
+        code(block_on(read_latch(&mem, &ns_scope()))),
+        md::MD_SCOPE_VIOLATION
     );
 }

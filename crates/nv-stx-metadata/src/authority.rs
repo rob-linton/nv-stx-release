@@ -15,7 +15,9 @@
 use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
-use nv_stx_types::context::{OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext};
+use nv_stx_types::context::{
+    ClusterBootstrapGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
@@ -593,6 +595,29 @@ impl MetadataScope {
             deadline,
             operation: None,
             self_marked: Some(commit),
+        }
+    }
+
+    /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
+    /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
+    /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
+    /// the ClusterBootstrap `0x2B` latch only ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_cluster_bootstrap(grant: ClusterBootstrapGrant, deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant: None,
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::ClusterBootstrap,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline: deadline.earliest(grant.deadline()),
+            operation: None,
+            self_marked: Some(grant.commit()),
         }
     }
 

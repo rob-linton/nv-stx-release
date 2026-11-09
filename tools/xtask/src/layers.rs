@@ -281,13 +281,12 @@ const BOOTSTRAP_MINT: &str = "bootstrap-mint";
 const BOOTSTRAP_MINT_GRANTEE: &str = "nv-stx-storage";
 /// The kernel's first-tenant funnel, the one file that draws the pair.
 const BOOTSTRAP_FUNNEL: &str = "src/bootstrap.rs";
-/// The funnel's function.
-const BOOTSTRAP_FUNNEL_FN: &str = "draw_first_tenant_ids";
+/// The funnel's functions: the pair's draw and (9b-2) the system-scope bootstrap grant.
+const BOOTSTRAP_FUNNEL_FNS: [&str; 2] = ["draw_first_tenant_ids", "mint_cluster_bootstrap_grant"];
 /// The kinds only [`BOOTSTRAP_FUNNEL`] draws.
 const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
-/// `(package, file)` of the funnel's product callers: empty until storage's first-tenant driver lands (P9 9b-2b), so
-/// until then no product code calls it.
-const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[];
+/// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.
+const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[("nv-stx-storage", "src/first_tenant.rs")];
 
 /// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
 /// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
@@ -4220,7 +4219,7 @@ pub fn kernel_funnel_violations(
 /// the `ids::mint` sites and the token-pasted paths (MED-1) for every other package, a `BIN_PACKAGES` file read as
 /// its own package.
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
-    let mut v = bootstrap_pair_violations(pkg, rel, text, test);
+    let mut v = bootstrap_pair_violations(pkg, rel, text, test, layers);
     v.extend(match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
         TYPES => Vec::new(),
@@ -4238,8 +4237,17 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
 
 /// P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), condition 2): the first tenant's pair is drawn in one place. Refused
 /// outside the kernel's [`BOOTSTRAP_FUNNEL`]: an `ids::mint` turbofish naming a [`BOOTSTRAP_KINDS`] kind (any target,
-/// tests included); and, in product code, a call of [`BOOTSTRAP_FUNNEL_FN`] from a file not in [`BOOTSTRAP_CALLERS`].
-fn bootstrap_pair_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+/// tests included); and, in product code, a call of a [`BOOTSTRAP_FUNNEL_FNS`] function from a file not in
+/// [`BOOTSTRAP_CALLERS`]. (9b-2, #1769 review M1) In the kernel, where the funnel scan reads no kind row, also any
+/// turbofish naming a [`BOOTSTRAP_KINDS`] kind (any callee), and an `ids::mint` whose kind is not a concrete registry
+/// kind marker (`_`, a type parameter, a macro metavariable), which could infer or carry the pair.
+fn bootstrap_pair_violations(
+    pkg: &str,
+    rel: &str,
+    text: &str,
+    test: bool,
+    layers: &Layers,
+) -> Vec<String> {
     let mut v = Vec::new();
     if pkg == KERNEL && rel == BOOTSTRAP_FUNNEL {
         return v;
@@ -4259,15 +4267,62 @@ fn bootstrap_pair_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Ve
             }
         }
     }
+    if pkg == KERNEL {
+        v.extend(kernel_pair_violations(rel, &code, layers));
+    }
     if test || is_dev_target(rel) || BOOTSTRAP_CALLERS.contains(&(pkg, rel)) {
         return v;
     }
     let spans = cfg_test_spans(&code);
-    if let Ok(re) = Regex::new(&format!(r"\b{BOOTSTRAP_FUNNEL_FN}\b")) {
-        for m in re.find_iter(&code) {
-            if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+    for f in BOOTSTRAP_FUNNEL_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside its listed callers (P9 9b-2)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// (9b-2, #1769 review M1) The kernel half of [`bootstrap_pair_violations`] outside the funnel, over scanned `code`.
+fn kernel_pair_violations(rel: &str, code: &str, layers: &Layers) -> Vec<String> {
+    let mut v = Vec::new();
+    let names_pair = |args: &[String]| {
+        args.iter().any(|a| {
+            Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").is_ok_and(|w| {
+                w.find_iter(a)
+                    .any(|m| BOOTSTRAP_KINDS.contains(&m.as_str()))
+            })
+        })
+    };
+    if let Ok(re) = Regex::new(r"::\s*<") {
+        for m in re.find_iter(code) {
+            if turbofish_at(code, m.start()).is_some_and(|a| names_pair(&a)) {
                 v.push(format!(
-                    "{pkg} {rel} names {BOOTSTRAP_FUNNEL_FN} outside its listed callers (P9 9b-2)"
+                    "{KERNEL} {rel} names a {} turbofish outside {BOOTSTRAP_FUNNEL} (P9 9b-2, #1769 M1)",
+                    BOOTSTRAP_KINDS.join(" or ")
+                ));
+            }
+        }
+    }
+    if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
+        for m in re.find_iter(code) {
+            let concrete = turbofish_at(code, m.end()).is_some_and(|a| match a.as_slice() {
+                [_, k] => {
+                    !k.contains('$')
+                        && last_segment(k)
+                            .is_some_and(|n| n != "_" && layers.kinds.marker(n).is_some())
+                }
+                _ => false,
+            });
+            if !concrete {
+                v.push(format!(
+                    "{KERNEL} {rel} calls ids::mint without a concrete kind marker outside {BOOTSTRAP_FUNNEL} (an \
+                     inferred or generic kind can draw the first tenant's pair; P9 9b-2, #1769 M1)"
                 ));
             }
         }
@@ -7202,7 +7257,7 @@ mod tests {
         // draw sites: only the funnel; any other file, tests included, is refused for either kind
         let draw =
             "fn f(e: &mut E) { let _ = nv_stx_kernel::ids::mint::<Storage, TenantKind>(e); }";
-        assert!(bootstrap_pair_violations(KERNEL, BOOTSTRAP_FUNNEL, draw, false).is_empty());
+        assert!(bootstrap_pair_violations(KERNEL, BOOTSTRAP_FUNNEL, draw, false, &l).is_empty());
         let ns = draw.replace("TenantKind", "nv_stx_types::id::NamespaceKind");
         for (pkg, rel, src, test) in [
             (BOOTSTRAP_MINT_GRANTEE, "src/exec/serve.rs", draw, false),
@@ -7211,37 +7266,71 @@ mod tests {
             (BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", ns.as_str(), false),
         ] {
             assert_eq!(
-                bootstrap_pair_violations(pkg, rel, src, test).len(),
-                1,
+                bootstrap_pair_violations(pkg, rel, src, test, &l).len(),
+                // the kernel also refuses the pair's turbofish itself (#1769 M1)
+                if pkg == KERNEL { 2 } else { 1 },
                 "{pkg} {rel}"
             );
         }
         // PRESERVE: another kind, and the names in a comment or a string
         let commit = draw.replace("TenantKind", "CommitKind");
         assert!(
-            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", &commit, false)
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", &commit, false, &l)
                 .is_empty()
         );
         let quiet = "// ids::mint::<Storage, TenantKind> and draw_first_tenant_ids\nconst S: &str = \"draw_first_tenant_ids\";";
         assert!(
-            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", quiet, false)
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", quiet, false, &l)
                 .is_empty()
         );
         // funnel calls: refused in product code outside BOOTSTRAP_CALLERS; a test target or a cfg(test) item is not
         let call = "fn g() { let _ = nv_stx_kernel::bootstrap::draw_first_tenant_ids(&mut e); }";
         assert_eq!(
-            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/exec/serve.rs", call, false)
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/exec/serve.rs", call, false, &l)
                 .len(),
             1
         );
         assert!(
-            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "tests/t.rs", call, true).is_empty()
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "tests/t.rs", call, true, &l)
+                .is_empty()
         );
         let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
         assert!(
-            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", &in_test, false)
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", &in_test, false, &l)
                 .is_empty()
         );
+        // 9b-2: storage's listed driver calls both funnel functions; any other storage file is refused for each
+        let both = "fn g() { let _ = draw_first_tenant_ids(&mut e); let _ = mint_cluster_bootstrap_grant(a, b, c, d, f); }";
+        assert!(
+            bootstrap_pair_violations(
+                BOOTSTRAP_MINT_GRANTEE,
+                "src/first_tenant.rs",
+                both,
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/serve.rs", both, false, &l)
+                .len(),
+            2
+        );
+        // #1769 M1: in the kernel outside the funnel, an inferred or generic kind, or the pair's turbofish on any
+        // callee, is refused; a concrete other kind is not
+        for src in [
+            "fn f(e: &mut E) { let _ = ids::mint::<Storage, _>(e); }",
+            "fn f<K>(e: &mut E) { let _ = ids::mint::<Storage, K>(e); }",
+            "fn f(b: [u8; 16]) { let _ = TypedId::<nv_stx_types::id::NamespaceKind>::from_bytes(b); }",
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(KERNEL, "src/authority.rs", src, false, &l).len(),
+                1,
+                "{src}"
+            );
+        }
+        let other = "fn f(e: &mut E) { let _ = ids::mint::<Storage, CommitKind>(e); }";
+        assert!(bootstrap_pair_violations(KERNEL, "src/authority.rs", other, false, &l).is_empty());
     }
 
     /// CT-WS-23 (SEAM-01 0.39): the call-site table and `[mint.dev-only]` name the same sealed features, so a new seal
