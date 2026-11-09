@@ -321,7 +321,7 @@ impl OwnAdmission {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bed-config-source"))]
 impl OwnAdmission {
     /// A probe over a unit test's decision and signers, with no feed (the feed's paths are tested on
     /// [`own_admission::admitted_at`] directly).
@@ -956,6 +956,7 @@ fn relay_offered() -> bool {
 /// (D36 (c), feature bit 20) The most windows of one single-shot PutObject this worker holds before `Accepted`: the
 /// HELLO's `max_early_windows`. `NVSTX_STORAGE_EARLY_WINDOWS` (0 to the PUT arm's window credits); 0, unset or
 /// unparsable is off, and bit 20 is then not offered. Off by default until its A/B (nv-stx8 C7).
+#[cfg(feature = "bed-config-source")]
 pub(crate) fn early_windows_cap() -> u32 {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
@@ -967,6 +968,13 @@ pub(crate) fn early_windows_cap() -> u32 {
         tracing::info!(early_windows = cap, "storage: early-window cap");
         cap
     })
+}
+
+/// Without `bed-config-source` there is no PUT arm (`exec::route_put`) to hold an early window: the cap is 0 and bit
+/// 20 is never offered.
+#[cfg(not(feature = "bed-config-source"))]
+pub(crate) fn early_windows_cap() -> u32 {
+    0
 }
 
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
@@ -1268,6 +1276,7 @@ struct Conn {
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
     /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
     /// (operator q44 R-E) Reads take a passed descriptor: set at Ready when bit 19 was negotiated, cleared at the bind.
     take_fd: bool,
