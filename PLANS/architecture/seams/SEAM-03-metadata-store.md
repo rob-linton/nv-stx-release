@@ -940,6 +940,8 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x71` | OutboxPartitionHead (WP-D0-11 (e), §3.6.6; `outbox.v1.proto`) | `0x0310` | 1 | `OutboxPartitionHead` |
 | `0x72` | OutboxConsumer (WP-D0-11 (e) slice 2, §3.6.5; `outbox.v1.proto`) | `0x0311` | 1 | `OutboxConsumer` |
 | `0x05` | PolicyStripe, the principal mirror row only (`scope_kind` `0x03`, OD-MD-24 (a); S1.14 task 3, #993; `principal-mirror.v1.proto` owed, bytes defined by `nv-stx-metadata` `records::principal_mirror`) | `0x0312` | 1 | `PrincipalMirror` |
+| `0x1A` | ReadLease (#1140, R20; CP-019-private; not protobuf: the R20 byte layout, written and read only by `providers/cp-019-tikv-metadata/src/read_lease.rs`, constant `READ_LEASE_SCHEMA_ID`) | `0x0313` | 1 | `ReadLease` |
+| `0x86` | JobIdempotencyIndex entry (WP-D2-04 task 2 slice 5, #1655; `job.v1.proto`; `0x0323` since #1766, off DestinationGrant's `0x0321`) | `0x0323` | 1 | `JobIdempotencyEntry` |
 | `0x90` | AuditBatch (WP-D0-11 (e) slice 2; SEAM-18 §3.8 body, verbatim, `audit-batch.v1.proto`) | `0x1201` | 1 | `AuditBatch` |
 | `0x80` | PluginBinding, one binding generation (WP-D1-07 task 3; R22; `plugin-binding.v1.proto`; semantics SEAM-16 §3.8) | `0x0318` | 1 | `PluginBinding` |
 | `0x80` | PluginBinding, the scope's binding-set head row only (all-zero `binding_id`, `generation = 0`; R23; `plugin-binding.v1.proto`) | `0x0319` | 1 | `BindingSetHead` |
@@ -1113,8 +1115,8 @@ is the §3.5 header's owner stamp, never a body field (INV-MD-05).
     computes or compares the digest.
   - The writer (SEAM-05 publication, X5-b2) sets it once at publication, and it never changes (immutable section).
 - **R20** (#1140; q40 B; lane nv-stx7's text, numbered by the docs owner) ReadLease `0x1A`. The value is the §3.5
-  header with provisional `schema_id` `0x0313` (registered by #1140's follow-up B1b; until then CP-019's
-  `read_lease.rs` holds it, not this section's table), `schema_version` 1, protection none, then body v1:
+  header with `schema_id` `0x0313` (CP-019's `read_lease.rs` `READ_LEASE_SCHEMA_ID`; in this section's table since
+  the 10 November 2026 docs PR), `schema_version` 1, protection none, then body v1:
   `[version: u8 = 1][n: u8][n × (node: 16 B ‖ token: u64 big-endian ‖ revoked: u8)]`. Holders ≤ 16, tokens non-zero,
   the flag ∈ {0, 1}. A wrong family or `schema_id`, a protection other than none, another version, n > 16, a length
   mismatch, a zero token or another flag value is refused; a writer treats a malformed row as a foreign holder (fail

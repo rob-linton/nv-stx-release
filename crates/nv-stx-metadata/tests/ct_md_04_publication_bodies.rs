@@ -686,6 +686,8 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x11, ObjectVersion::SCHEMA_ID, "ObjectVersion"),
         ns(0x16, PublicationMarker::SCHEMA_ID, "PublicationMarker"),
         ns(0x19, ObjectVersionOrder::SCHEMA_ID, "ObjectVersionOrder"),
+        // #1140 R20: the ReadLease body (CP-019's `read_lease::READ_LEASE_SCHEMA_ID`, which this crate cannot link)
+        ns(0x1A, 0x0313, "ReadLease"),
         // 0.13: the inline ManifestPage (SEAM-04's page body, verbatim) and RecordDirectory
         ns(0x20, 0x0401, "SEAM-04 page body"),
         ns(0x22, 0x0307, "RecordDirectoryEntry"),
@@ -706,7 +708,16 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x71, 0x0310, "OutboxPartitionHead"),
         // WP-D0-11 (e) slice 2: the audit-sealer's cursor (outbox.v1.proto) and the R1 batch (SEAM-18's body, verbatim)
         ns(0x72, 0x0311, "OutboxConsumer"),
+        // WP-D1-07 task 3 (R22, R23): the PluginBinding bodies (plugin-binding.v1.proto; no Rust codec yet)
+        ns(0x80, 0x0318, "PluginBinding"),
+        ns(0x80, 0x0319, "BindingSetHead"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
+        // #1655 slice 5, 0x0323 since #1766: the JobIdempotencyIndex entry body (job.v1.proto)
+        ns(
+            0x86,
+            nv_stx_metadata::records::job::JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID,
+            "JobIdempotencyEntry",
+        ),
         ns(0x90, 0x1201, "AuditBatch"),
         // #1284: the deployment-domain GC coordination bodies (deployment-gc.v1.proto)
         dep(0x02, 0x0314, "SafePoint"),
