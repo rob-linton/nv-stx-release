@@ -170,11 +170,16 @@ fn t2b_policy_state_keys_follow_the_registry() {
     assert_eq!(by_id, with(0x45, &[0x43; 16]));
     assert_eq!(validate_key(&by_id).unwrap().1.name, "S3CredentialById");
     // SEAM-21 slice 1: a bucket's limits document, BucketConfigDocument 0x0A, (bucket_id, config_kind 0x0100 big-endian)
-    let limits = crate::authority::BucketLimitsKey { bucket }.encode(&s).unwrap();
+    let limits = crate::authority::BucketLimitsKey { bucket }
+        .encode(&s)
+        .unwrap();
     let mut tail = vec![0x30; 16];
     tail.extend_from_slice(&[0x01, 0x00]);
     assert_eq!(limits, with(0x0A, &tail));
-    assert_eq!(validate_key(&limits).unwrap().1.name, "BucketConfigDocument");
+    assert_eq!(
+        validate_key(&limits).unwrap().1.name,
+        "BucketConfigDocument"
+    );
     // R14's name bound holds for the key: an empty or 64-byte name never forms a key
     for bad in [Vec::new(), vec![b'n'; 64]] {
         assert!(BucketNameKey { name: bad }.encode(&s).is_err());
