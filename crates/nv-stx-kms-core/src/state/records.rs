@@ -5,7 +5,7 @@
 //! names a field whose own type is not specified yet (`AuthorityPolicy`, `KmsBackupPolicy`, `DestroyIntent`,
 //! `ProviderHandleRef`, `RotationSchedule`), this slice's choice is stated at the field and listed for the docs PR.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_kms_proto::keyref::{KEYREF_LEN, KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::AuthorityStamp;
@@ -952,9 +952,10 @@ const STAGE_COOLING: u16 = 2;
 ///
 /// DM-CBE/1, embedded after the `Option` tag `0x01`, in this order: `requester` (16), `reason` (u16, a §3.11
 /// [`RevocationReason`] code; billing and licensing have no code, so they can never be stored), `cooling_days` (u32,
-/// 1-90), `approvers` (a DM-CBE set of `PrincipalId`: u32 count ≤ 255, then 16-byte IDs strictly ascending, never the
-/// requester), `stage` (u16: 1 `AwaitingApprovals`; 2 `Cooling`, then `prior` (u16 `KeyVersionState` code, 3 or 4)
-/// and `requested_at` (i64 `UnixMillis`)). Unknown codes are refused at decode.
+/// 1-90), `approvers` (u32 count ≤ 255, then per approver its `PrincipalId` (16) and `approved_at` (i64
+/// `UnixMillis`), strictly ascending by ID, never the requester), `stage` (u16: 1 `AwaitingApprovals`; 2 `Cooling`,
+/// then `prior` (u16 `KeyVersionState` code, 3 or 4) and `requested_at` (i64 `UnixMillis`)). Unknown codes are refused
+/// at decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DestroyIntent {
     /// The key admin that requested the destruction.
@@ -963,11 +964,16 @@ pub struct DestroyIntent {
     pub reason: RevocationReason,
     /// The cooling period in days (§3.24: 1-90).
     pub cooling_days: u32,
-    /// The distinct key admins, other than the requester, that approved this exact request (guard 5).
-    pub approvers: BTreeSet<PrincipalId>,
+    /// The distinct key admins, other than the requester, that approved this exact request (guard 5), each with the
+    /// trusted-time lower bound of its approving entry. While `AwaitingApprovals` an approval counts only until it
+    /// expires (§3.19); at the commit the approvals that counted are frozen here for the `Cooling` stage.
+    pub approvers: BTreeMap<PrincipalId, UnixMillis>,
     /// Where the destruction stands.
     pub stage: DestroyStage,
 }
+
+/// Bytes of one approver entry: the ID and `approved_at`.
+const APPROVER_ENTRY_LEN: usize = 16 + 8;
 
 impl DestroyIntent {
     fn check(&self) -> Result<(), RecordError> {
@@ -977,7 +983,8 @@ impl DestroyIntent {
             return Err(RecordError::Invalid("destroy.cooling_days"));
         }
         // SEAM-22 INV-KMS-22: the requester is never one of its own approvers.
-        if self.approvers.len() > MAX_DESTROY_APPROVERS || self.approvers.contains(&self.requester)
+        if self.approvers.len() > MAX_DESTROY_APPROVERS
+            || self.approvers.contains_key(&self.requester)
         {
             return Err(RecordError::Invalid("destroy.approvers"));
         }
@@ -994,7 +1001,14 @@ impl DestroyIntent {
         self.requester.encode(w);
         self.reason.write(w);
         w.u32(self.cooling_days);
-        write_set(w, self.approvers.iter(), "destroy.approvers")?;
+        // A BTreeMap iterates in `PrincipalId` order, which is the byte order of the IDs (SEAM-02 §3.2).
+        let count = u32::try_from(self.approvers.len())
+            .map_err(|_| RecordError::Invalid("destroy.approvers"))?;
+        w.u32(count);
+        for (approver, approved_at) in &self.approvers {
+            approver.encode(w);
+            approved_at.encode(w);
+        }
         match self.stage {
             DestroyStage::AwaitingApprovals => w.u16(STAGE_AWAITING_APPROVALS),
             DestroyStage::Cooling {
@@ -1013,9 +1027,21 @@ impl DestroyIntent {
         let requester = value(r, "destroy.requester")?;
         let reason = RevocationReason::read(r)?;
         let cooling_days = prim(r.u32())?;
-        let approvers = read_set::<PrincipalId>(r, MAX_DESTROY_APPROVERS)?
-            .into_iter()
-            .collect();
+        let max = u32::try_from(MAX_DESTROY_APPROVERS).map_err(|_| RecordError::Malformed)?;
+        let entries = read_seq(r, max, APPROVER_ENTRY_LEN, |r| {
+            Ok((
+                value::<PrincipalId>(r, "destroy.approvers")?,
+                value::<UnixMillis>(r, "destroy.approved_at")?,
+            ))
+        })?;
+        // One encoding per value: strictly ascending IDs, so no duplicate and no reordering.
+        if entries.windows(2).any(|p| match p {
+            [a, b] => a.0 >= b.0,
+            _ => false,
+        }) {
+            return Err(RecordError::Malformed);
+        }
+        let approvers: BTreeMap<PrincipalId, UnixMillis> = entries.into_iter().collect();
         let stage = match prim(r.u16())? {
             STAGE_AWAITING_APPROVALS => DestroyStage::AwaitingApprovals,
             STAGE_COOLING => DestroyStage::Cooling {

@@ -27,7 +27,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
@@ -326,6 +326,8 @@ pub struct VersionCreate {
 /// One member's state store.
 pub struct Store {
     db: Database,
+    /// The store file (read raw only by [`Store::compact_and_scan`]).
+    path: PathBuf,
     authority: KeyAuthorityId,
     keys: Arc<dyn SekSource>,
     signer: Arc<dyn AuthoritySigner>,
@@ -557,8 +559,8 @@ impl Store {
         if !path.exists() {
             return Err(StoreError::Uninitialized);
         }
-        let db = Database::open(path).map_err(io)?;
-        let store = Store::with_db(db, opts, pinned, keys, signer);
+        let db = Database::open(&path).map_err(io)?;
+        let store = Store::with_db(db, path, opts, pinned, keys, signer);
         let rtx = store.db.begin_read().map_err(io)?;
         // SEAM-22 INV-KMS-06: an emptied store is refused like a deleted one; it would hold no revocation either.
         if guard_meta(&rtx, opts, &store.pinned_keys())?.is_none() {
@@ -593,7 +595,7 @@ impl Store {
                 _ => io(e),
             })?;
         let db = Database::builder().create_file(file).map_err(io)?;
-        let store = Store::with_db(db, opts, pinned, keys, signer);
+        let store = Store::with_db(db, dir.join(STORE_FILE), opts, pinned, keys, signer);
         store.initialize(opts)?;
         let rtx = store.db.begin_read().map_err(io)?;
         guard_meta(&rtx, opts, &store.pinned_keys())?.ok_or(StoreError::Uninitialized)?;
@@ -603,6 +605,7 @@ impl Store {
 
     fn with_db(
         db: Database,
+        path: PathBuf,
         opts: &OpenOptions,
         pinned: &[PinnedKey<'_>],
         keys: Arc<dyn SekSource>,
@@ -610,6 +613,7 @@ impl Store {
     ) -> Store {
         Store {
             db,
+            path,
             authority: opts.authority_id,
             keys,
             signer,
@@ -928,36 +932,69 @@ impl Store {
     /// the record's state and intent against the step. `decide` runs inside the transaction, so the guards it evaluates
     /// see exactly the state the step writes over. An `Err` from `decide`, or a refused step, writes nothing.
     ///
+    /// For an applied [`DestroyStep::Complete`] it also returns the version's stored (sealed) value as it was before
+    /// the write, so the caller can check that no copy of it is left in the file ([`Store::compact_and_scan`]).
+    ///
     /// # Errors
     /// `decide`'s error; [`StoreError::IllegalTransition`] or `Conflict` when the step does not fit the stored record;
     /// `Unsupported` to complete provider-held material (CP-022 `ProviderOperation::Destroy`, a later slice).
-    pub fn destroy_step<T, E: From<StoreError>>(
+    pub(crate) fn destroy_step<T, E: From<StoreError>>(
         &self,
         e: &EntryContext,
         scope: &NamespaceScope,
         key_id: &KeyId,
         version: KeyVersion,
         decide: impl FnOnce(Option<&DestroyRead>) -> Result<(Option<DestroyStep>, T), E>,
-    ) -> Result<T, E> {
+    ) -> Result<(T, ReplacedValue), E> {
         self.write_or(e, |txn| {
             let vkey = version_key(scope, key_id, version.get());
             let found = {
                 let vt = Self::open_table(txn, Family::Version)?;
-                self.get_in::<KeyVersionRecord>(&vt, &vkey)?
+                match vt.get(vkey.as_slice()).map_err(io)? {
+                    None => None,
+                    Some(v) => {
+                        let sealed = Zeroizing::new(v.value().to_vec());
+                        let rec: KeyVersionRecord = self.open_value(&vkey, &sealed)?;
+                        Some((rec, sealed))
+                    }
+                }
             };
-            let read = match found {
-                Some(rec) => Some(self.destroy_read(txn, rec)?),
-                None => None,
+            let (read, sealed) = match found {
+                Some((rec, sealed)) => (Some(self.destroy_read(txn, rec)?), Some(sealed)),
+                None => (None, None),
             };
             let (step, out) = decide(read.as_ref())?;
             let (Some(step), Some(read)) = (step, read) else {
-                return Ok(out);
+                return Ok((out, None));
             };
+            let completes = step == DestroyStep::Complete;
             let rec = apply_destroy_step(read.record, step, e)?;
             let mut vt = Self::open_table(txn, Family::Version)?;
             self.put_in(&mut vt, &vkey, &rec)?;
-            Ok(out)
+            Ok((out, sealed.filter(|_| completes)))
         })
+    }
+
+    /// Compacts the database file (redb `Database::compact`, which needs no live transaction: `&mut self` proves none
+    /// is open through this store) and then scans the raw file for `sealed`. Returns `Ok(true)` only when the
+    /// compaction ran and the file holds no copy of `sealed`.
+    ///
+    /// Residual: only the last sealed value is searched for. Earlier sealed copies of the same record (each write
+    /// seals afresh) are not known here; compaction removes the free pages that hold them in the cases tested, but
+    /// their absence is not proven by this scan.
+    ///
+    /// # Errors
+    /// `Io` when the compaction or the file read fails (the caller then reports the erasure as not proven).
+    pub(crate) fn compact_and_scan(&mut self, sealed: &[u8]) -> Result<bool, StoreError> {
+        self.db.compact().map_err(io)?;
+        Ok(!file_contains(&self.path, sealed).map_err(io)?)
+    }
+
+    /// The stored (sealed) value bytes at `key` of family `f` (tests: the bytes a raw scan of the file looks for).
+    #[cfg(test)]
+    pub(crate) fn raw_value(&self, f: Family, key: &[u8]) -> Option<Vec<u8>> {
+        let rtx = self.db.begin_read().ok()?;
+        read_raw(&rtx, f, key).ok().flatten()
     }
 
     fn require_domain(
@@ -1641,9 +1678,13 @@ impl Store {
     }
 }
 
+/// The stored (sealed) value a completing [`DestroyStep::Complete`] replaced, zeroized on drop; `None` for every
+/// other step.
+pub(crate) type ReplacedValue = Option<Zeroizing<Vec<u8>>>;
+
 /// What a destruction step reads inside its write transaction (SEAM-22 §3.20).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DestroyRead {
+pub(crate) struct DestroyRead {
     /// The version record.
     pub record: KeyVersionRecord,
     /// The `destroy_approvals` of the version's key policy; `None` when its key domain has no policy.
@@ -1654,18 +1695,27 @@ pub struct DestroyRead {
     pub leases_possibly_live_until: Option<UnixMillis>,
 }
 
-/// One destruction write (SEAM-22 §3.7 transitions, §3.19 approvals, §3.20 completion).
+/// One destruction write (SEAM-22 §3.7 transitions, §3.19 approvals, §3.20 completion). Crate-private: the only
+/// public path is `admin::handle_destroy`, which evaluates the guards before choosing a step; the store re-checks
+/// state and stage only.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DestroyStep {
+pub(crate) enum DestroyStep {
     /// A `Retired`/`Revoked` version with no intent gets an `AwaitingApprovals` intent; its state is unchanged.
     Await(DestroyIntent),
-    /// Adds a key admin's approval to the `AwaitingApprovals` intent; a duplicate changes nothing.
-    Approve(PrincipalId),
+    /// Records a key admin's approval of the `AwaitingApprovals` intent, or refreshes its expired one.
+    Approve {
+        /// The approver.
+        approver: PrincipalId,
+        /// The trusted-time lower bound of the approving entry.
+        approved_at: UnixMillis,
+    },
     /// `RequestKeyDestruction` executes: `Retired`/`Revoked` → `DestroyPending`, the intent `Cooling` from
-    /// `requested_at` with the approvers it holds.
+    /// `requested_at`, keeping only the `counted` approvals (frozen; they no longer expire).
     Commit {
         /// The trusted-time upper bound of the committing entry.
         requested_at: UnixMillis,
+        /// The approvers whose approvals counted at the commit.
+        counted: BTreeSet<PrincipalId>,
     },
     /// `CancelKeyDestruction`: an `AwaitingApprovals` intent is dropped (state unchanged); a `Cooling` one returns the
     /// version to its prior state (`Retired` or `Revoked`).
@@ -1673,6 +1723,34 @@ pub enum DestroyStep {
     /// Completion: `DestroyPending` → `Destroyed`, software material replaced by
     /// [`KeyMaterialRef::Destroyed`] with [`destroy_commitment`], the intent cleared.
     Complete,
+}
+
+/// Read size of [`file_contains`].
+const SCAN_CHUNK: usize = 1 << 20;
+
+/// Whether the file at `path` holds `needle` anywhere: a raw read in [`SCAN_CHUNK`] pieces, each searched together with
+/// the last `needle.len() - 1` bytes of the one before, so no occurrence across a boundary is missed. An empty needle
+/// is "present" (nothing proves its absence).
+fn file_contains(path: &Path, needle: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    let Some(keep) = needle.len().checked_sub(1) else {
+        return Ok(true);
+    };
+    let mut file = std::fs::File::open(path)?;
+    let mut chunk = vec![0u8; SCAN_CHUNK];
+    let mut window: Vec<u8> = Vec::with_capacity(SCAN_CHUNK + keep);
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        window.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+        if window.windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+        let consumed = window.len().saturating_sub(keep);
+        window.drain(..consumed);
+    }
 }
 
 /// Domain label of [`destroy_commitment`].
@@ -1721,24 +1799,36 @@ fn apply_destroy_step(
             }
             rec.destroy = Some(intent);
         }
-        DestroyStep::Approve(approver) => match rec.destroy.as_mut() {
+        DestroyStep::Approve {
+            approver,
+            approved_at,
+        } => match rec.destroy.as_mut() {
             Some(i) if i.stage == DestroyStage::AwaitingApprovals => {
                 // SEAM-22 INV-KMS-22: an approver differs from the requester (the handler answers KMS_APPROVAL_SELF).
                 if approver == i.requester {
                     return Err(StoreError::Invalid("approver"));
                 }
-                if !i.approvers.contains(&approver) && i.approvers.len() >= MAX_DESTROY_APPROVERS {
+                if !i.approvers.contains_key(&approver)
+                    && i.approvers.len() >= MAX_DESTROY_APPROVERS
+                {
                     return Err(StoreError::Invalid("approvers"));
                 }
-                i.approvers.insert(approver);
+                // A new approval, or the refresh of an expired one (never deleted, only renewed).
+                i.approvers.insert(approver, approved_at);
             }
             _ => return Err(StoreError::Conflict("no destroy intent awaiting approvals")),
         },
-        DestroyStep::Commit { requested_at } => match rec.destroy.as_mut() {
+        DestroyStep::Commit {
+            requested_at,
+            counted,
+        } => match rec.destroy.as_mut() {
             Some(i)
                 if i.stage == DestroyStage::AwaitingApprovals
-                    && matches!(from, Retired | Revoked) =>
+                    && matches!(from, Retired | Revoked)
+                    && counted.iter().all(|a| i.approvers.contains_key(a)) =>
             {
+                // SEAM-22 INV-KMS-19: only the approvals that counted at the commit are frozen into the intent.
+                i.approvers.retain(|a, _| counted.contains(a));
                 i.stage = DestroyStage::Cooling {
                     prior: from,
                     requested_at,

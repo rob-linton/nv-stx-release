@@ -4,13 +4,16 @@
 //! 1. `Request` with no intent runs `evaluate(Request)`. When guard 5 is the only failing guard, an
 //!    `AwaitingApprovals` intent is written (the version stays `Retired`/`Revoked`) and the outcome is
 //!    [`DestroyOutcome::ApprovalPending`]; any other refusal writes nothing.
-//! 2. `Approve` by distinct key admins other than the requester, for that exact request.
-//! 3. `Request` again (same requester, reason and cooling) re-runs `evaluate(Request)` with the recorded approvers; on a
-//!    pass the version is `DestroyPending` and the intent `Cooling` from the entry's trusted-time upper bound.
+//! 2. `Approve` by distinct key admins other than the requester, for that exact request. An approval expires after
+//!    24 h ([`approvals`](crate::admin::approvals)); the same admin approving again refreshes it.
+//! 3. `Request` again (same requester, reason and cooling) re-runs `evaluate(Request)` with the approvals that still
+//!    count; on a pass the version is `DestroyPending`, the intent `Cooling` from the entry's trusted-time upper bound,
+//!    and those approvals are frozen into it.
 //! 4. `Complete` runs `evaluate(CoolingEnded)` and then `evaluate(ProviderDestroy)` immediately before the material
-//!    write. `Cancel` drops an intent awaiting approvals or returns a cooling version to its prior state.
+//!    write, then compacts the store and scans its file for the old sealed record ([`ErasureState`]). `Cancel` drops
+//!    an intent awaiting approvals or returns a cooling version to its prior state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_locks::UnixMillis;
@@ -18,7 +21,8 @@ use nv_stx_types::id::{KeyId, KmsBackupId, PrincipalId};
 use nv_stx_types::scope::NamespaceScope;
 
 use crate::admin::approvals::{
-    ApprovalFault, ApproverCheck, check_approver, counted, required_approvals, same_request,
+    ApprovalFault, ApproverCheck, approval_counts, check_approver, counting, required_approvals,
+    same_request,
 };
 use crate::destroy::{
     DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, KeyRetentionClearanceView, evaluate,
@@ -26,7 +30,8 @@ use crate::destroy::{
 };
 use crate::policy::KeyVersionState;
 use crate::state::records::{DestroyIntent, DestroyStage, KeyMaterialRef};
-use crate::state::{DestroyRead, DestroyStep, EntryContext, Store, StoreError, destroy_commitment};
+use crate::state::store::{DestroyRead, DestroyStep};
+use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
 /// The §3.19 op code of `RequestKeyDestruction` / `CancelKeyDestruction`.
 pub const OP_KEY_DESTRUCTION: u16 = 0x0225;
@@ -142,15 +147,44 @@ impl DestroyOp {
 }
 
 /// How honestly erased a destroyed version is (SEAM-22 §3.20 `erasure_state`).
+///
+/// Precedence (never a state that claims more erasure than is true): `PendingCompaction` when the store file is not
+/// proven free of the old sealed record, whatever the backups; else `PendingBackupExpiry` when a KMS backup is known to
+/// hold the version; else `LiveDestroyed`. Every pending state lists the backups known to hold the version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErasureState {
-    /// The live material is destroyed and no KMS backup is known to hold it.
+    /// The live record is destroyed, a raw scan of the compacted store file found no copy of its last sealed value,
+    /// and no KMS backup is known to hold the version.
     LiveDestroyed,
-    /// KMS backups made before destruction still hold the escrowed version until they are deleted.
+    /// The store file is proven free of the old sealed record, but KMS backups made before destruction still hold the
+    /// escrowed version until they are deleted.
     PendingBackupExpiry {
         /// The backups known to hold it (the version's `backup_coverage`).
         kms_backup_ids: Vec<KmsBackupId>,
     },
+    /// `pending_compaction` [PROPOSED] (an addition to the §3.20 `erasure_state` list): the version is `Destroyed`,
+    /// but the store file may still hold the old sealed record (compaction did not run, or a raw scan after it still
+    /// found the bytes), recoverable by whoever holds the SEK.
+    PendingCompaction {
+        /// The backups known to hold it as well (the version's `backup_coverage`).
+        kms_backup_ids: Vec<KmsBackupId>,
+    },
+}
+
+impl ErasureState {
+    /// The state for a destroyed version whose store file is (`file_clean`) or is not proven free of the old sealed
+    /// record, with `backups` known to hold it.
+    pub fn of(file_clean: bool, backups: Vec<KmsBackupId>) -> Self {
+        match (file_clean, backups.is_empty()) {
+            (false, _) => ErasureState::PendingCompaction {
+                kms_backup_ids: backups,
+            },
+            (true, false) => ErasureState::PendingBackupExpiry {
+                kms_backup_ids: backups,
+            },
+            (true, true) => ErasureState::LiveDestroyed,
+        }
+    }
 }
 
 /// What a successful op did.
@@ -163,13 +197,13 @@ pub enum DestroyOutcome {
         /// Approvals required.
         required: u8,
     },
-    /// An approval was recorded (`added`), or was already recorded (`!added`, idempotent).
+    /// An approval was recorded or refreshed (`added`), or still counts already (`!added`, idempotent).
     Approved {
-        /// Distinct approvers counted after this approval.
+        /// Distinct approvers whose approvals count after this approval.
         counted: u32,
         /// Approvals required.
         required: u8,
-        /// Whether this call added the approver.
+        /// Whether this call recorded the approval (new, or the refresh of an expired one).
         added: bool,
     },
     /// The intent committed: the version is `DestroyPending`.
@@ -244,48 +278,84 @@ impl AdminRefusal {
     }
 }
 
-/// Handles one op `0x0225` request in one store transaction (see the module documentation for the flow).
+/// Handles one op `0x0225` request in one store transaction (see the module documentation for the flow). The store is
+/// taken `&mut` because a completion then compacts it, which needs no transaction open.
 ///
 /// # Errors
 /// [`AdminRefusal`]; the store record is unchanged for every refusal.
 pub fn handle_destroy(
-    store: &Store,
+    store: &mut Store,
     ctx: &AdminContext,
     op: &DestroyOp,
 ) -> Result<DestroyOutcome, AdminRefusal> {
     let key = op.key();
-    store.destroy_step(&ctx.entry, &ctx.scope, &key.key_id, key.version, |read| {
-        // SEAM-14 INV-AUZ-15: (§3.20) the key ID resolves only under the caller's authorized namespace, else
-        // AUZ_NOT_FOUND; SEAM-20 §3.9: a foreign-scope identifier renders exactly like an unknown one of the caller's
-        // own scope. The store reads only `ctx.scope`'s keys (SEAM-22 §3.10 row 6 style), so another namespace's or
-        // tenant's version takes this same path; the scope comparison below is a second check of the same rule.
-        let Some(read) = read else {
-            return Err(AdminRefusal::NotFound);
-        };
-        if *read.record.key.domain().scope() != ctx.scope
-            || *read.record.key.authority() != store.authority()
-        {
-            return Err(AdminRefusal::NotFound);
+    let authority = store.authority();
+    let (outcome, replaced) =
+        store.destroy_step(&ctx.entry, &ctx.scope, &key.key_id, key.version, |read| {
+            decide(ctx, op, authority, read)
+        })?;
+    match (outcome, replaced) {
+        (
+            DestroyOutcome::Destroyed {
+                commitment,
+                erasure,
+            },
+            Some(sealed),
+        ) => {
+            // SEAM-22 INV-KMS-19: (§3.20 erasure_state) never report the live copy destroyed while the old sealed
+            // record may still be read from the store file. The destruction has committed; a failed compaction or
+            // scan leaves it reported as PendingCompaction, never as an error or a clean state.
+            let file_clean = store.compact_and_scan(&sealed).unwrap_or(false);
+            drop(sealed);
+            let backups = match erasure {
+                ErasureState::PendingCompaction { kms_backup_ids }
+                | ErasureState::PendingBackupExpiry { kms_backup_ids } => kms_backup_ids,
+                ErasureState::LiveDestroyed => Vec::new(),
+            };
+            Ok(DestroyOutcome::Destroyed {
+                commitment,
+                erasure: ErasureState::of(file_clean, backups),
+            })
         }
-        // SEAM-22 INV-KMS-22: op 0x0225 is `namespace.key-admin` only (§3.19); key administration stays separate.
-        if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
-            return Err(AdminRefusal::Denied);
-        }
-        match *op {
-            DestroyOp::Request {
-                reason,
-                cooling_days,
-                ..
-            } => request(ctx, read, reason, cooling_days),
-            DestroyOp::Approve {
-                reason,
-                cooling_days,
-                ..
-            } => approve(ctx, read, reason, cooling_days),
-            DestroyOp::Cancel { .. } => cancel(ctx, read),
-            DestroyOp::Complete { .. } => complete(ctx, read),
-        }
-    })
+        (outcome, _) => Ok(outcome),
+    }
+}
+
+/// The decision inside the store transaction: resolve, authorise, evaluate, choose the step.
+fn decide(
+    ctx: &AdminContext,
+    op: &DestroyOp,
+    authority: nv_stx_types::id::KeyAuthorityId,
+    read: Option<&DestroyRead>,
+) -> Decision {
+    // SEAM-14 INV-AUZ-15: (§3.20) the key ID resolves only under the caller's authorized namespace, else
+    // AUZ_NOT_FOUND; SEAM-20 §3.9: a foreign-scope identifier renders exactly like an unknown one of the caller's own
+    // scope. The store reads only `ctx.scope`'s keys (SEAM-22 §3.10 row 6 style), so another namespace's or tenant's
+    // version takes this same path; the scope comparison below is a second check of the same rule.
+    let Some(read) = read else {
+        return Err(AdminRefusal::NotFound);
+    };
+    if *read.record.key.domain().scope() != ctx.scope || *read.record.key.authority() != authority {
+        return Err(AdminRefusal::NotFound);
+    }
+    // SEAM-22 INV-KMS-22: op 0x0225 is `namespace.key-admin` only (§3.19); key administration stays separate.
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(AdminRefusal::Denied);
+    }
+    match *op {
+        DestroyOp::Request {
+            reason,
+            cooling_days,
+            ..
+        } => request(ctx, read, reason, cooling_days),
+        DestroyOp::Approve {
+            reason,
+            cooling_days,
+            ..
+        } => approve(ctx, read, reason, cooling_days),
+        DestroyOp::Cancel { .. } => cancel(ctx, read),
+        DestroyOp::Complete { .. } => complete(ctx, read),
+    }
 }
 
 type Decision = Result<(Option<DestroyStep>, DestroyOutcome), AdminRefusal>;
@@ -376,7 +446,7 @@ fn request(
                 requester: ctx.principal,
                 reason: stated,
                 cooling_days,
-                approvers: BTreeSet::new(),
+                approvers: BTreeMap::new(),
                 stage: DestroyStage::AwaitingApprovals,
             };
             Ok((
@@ -390,16 +460,18 @@ fn request(
                     "another destruction request is awaiting approvals",
                 ));
             }
+            // SEAM-22 INV-KMS-22: (§3.19 expires_at) only approvals that have not expired count toward guard 5.
+            let counted = counting(intent, &ctx.entry.now);
             let f = facts(
                 ctx,
                 read,
                 intent.requester,
-                &intent.approvers,
+                &counted,
                 reason,
                 cooling_days,
                 now_upper,
             );
-            // SEAM-22 INV-KMS-19: the request executes only when every guard passes with the recorded approvers.
+            // SEAM-22 INV-KMS-19: the request executes only when every guard passes with the counting approvals.
             match evaluate(DestroyPhase::Request, &f) {
                 Ok(()) => {
                     let cooling_ends = cooling_end(now_upper, cooling_days)
@@ -407,6 +479,7 @@ fn request(
                     Ok((
                         Some(DestroyStep::Commit {
                             requested_at: now_upper,
+                            counted,
                         }),
                         DestroyOutcome::DestroyPending {
                             requested_at: now_upper,
@@ -426,7 +499,7 @@ fn request(
                 ctx,
                 read,
                 intent.requester,
-                &intent.approvers,
+                &intent.approvers.keys().copied().collect::<BTreeSet<_>>(),
                 reason,
                 cooling_days,
                 now_upper,
@@ -456,7 +529,10 @@ fn approve(
             "no destruction request awaiting approvals",
         ));
     };
-    match check_approver(intent, ctx.principal, reason, cooling_days) {
+    let now = &ctx.entry.now;
+    let mut counted = counting(intent, now);
+    let size = |s: &BTreeSet<PrincipalId>| u32::try_from(s.len()).unwrap_or(u32::MAX);
+    match check_approver(intent, ctx.principal, reason, cooling_days, now) {
         Err(ApprovalFault::SelfApproval) => Err(AdminRefusal::ApprovalSelf),
         Err(ApprovalFault::OtherRequest) => Err(AdminRefusal::StateConflict(
             "the approval does not match the request awaiting approvals",
@@ -464,19 +540,29 @@ fn approve(
         Ok(ApproverCheck::Duplicate) => Ok((
             None,
             DestroyOutcome::Approved {
-                counted: counted(intent),
+                counted: size(&counted),
                 required,
                 added: false,
             },
         )),
-        Ok(ApproverCheck::Add) => Ok((
-            Some(DestroyStep::Approve(ctx.principal)),
-            DestroyOutcome::Approved {
-                counted: counted(intent).saturating_add(1),
-                required,
-                added: true,
-            },
-        )),
+        Ok(ApproverCheck::Add | ApproverCheck::Refresh) => {
+            // `approved_at` is the earliest the approval can have been: the entry's trusted-time lower bound.
+            let approved_at = now.lower();
+            if approval_counts(approved_at, now) {
+                counted.insert(ctx.principal);
+            }
+            Ok((
+                Some(DestroyStep::Approve {
+                    approver: ctx.principal,
+                    approved_at,
+                }),
+                DestroyOutcome::Approved {
+                    counted: size(&counted),
+                    required,
+                    added: true,
+                },
+            ))
+        }
     }
 }
 
@@ -522,11 +608,16 @@ fn complete(ctx: &AdminContext, read: &DestroyRead) -> Decision {
         // No destruction in progress (never requested, cancelled or already destroyed): guard 1.
         None => return Err(AdminRefusal::Guard(DestroyRefusal::VersionState(rec.state))),
     };
+    // SEAM-22 INV-KMS-19: (§3.19 expires_at, §3.20 guard 5) the approvals that counted at the commit were frozen into
+    // the Cooling intent and count here without expiry: an approval expires after 24 h while the request awaits
+    // approvals, but the cooling period lasts at least a day, so expiry applied here would make every completion
+    // fail. Guard 5 still re-reads the policy's current `destroy_approvals`.
+    let frozen: BTreeSet<PrincipalId> = intent.approvers.keys().copied().collect();
     let f = facts(
         ctx,
         read,
         intent.requester,
-        &intent.approvers,
+        &frozen,
         DestroyReason::Stated(intent.reason),
         intent.cooling_days,
         requested_at,
@@ -540,11 +631,9 @@ fn complete(ctx: &AdminContext, read: &DestroyRead) -> Decision {
         )));
     };
     evaluate(DestroyPhase::ProviderDestroy, &f).map_err(AdminRefusal::Guard)?;
-    let erasure = match rec.backup_coverage {
-        Some(b) => ErasureState::PendingBackupExpiry {
-            kms_backup_ids: vec![b],
-        },
-        None => ErasureState::LiveDestroyed,
+    // Not proven yet: `handle_destroy` upgrades this only after a compaction and a raw scan of the store file.
+    let erasure = ErasureState::PendingCompaction {
+        kms_backup_ids: rec.backup_coverage.into_iter().collect(),
     };
     Ok((
         Some(DestroyStep::Complete),

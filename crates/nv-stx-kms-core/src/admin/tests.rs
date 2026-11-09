@@ -23,8 +23,8 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{
     AdmissionId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId, KeyId,
-    KeyRequestId, KmsApprovalId, KmsMemberId, LeaseId, NamespaceId, NodeId, PrincipalId,
-    SecurityDomainId, TenantId,
+    KeyRequestId, KmsApprovalId, KmsBackupId, KmsMemberId, LeaseId, NamespaceId, NodeId,
+    PrincipalId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -42,6 +42,7 @@ use crate::policy::{
 use crate::seal::manifest::{PinnedKey, ReleaseFloor};
 use crate::secret_memory::SecretArena;
 use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
+use crate::state::families::{Family, version_key};
 use crate::state::records::{
     AuthorityRecord, DestroyStage, KeyClass, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
     NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate, RevocationClass,
@@ -421,13 +422,26 @@ impl Bed {
         }
     }
 
-    fn run(&self, ctx: &AdminContext, op: DestroyOp) -> Result<DestroyOutcome, AdminRefusal> {
-        handle_destroy(self.store(), ctx, &op)
+    fn run(&mut self, ctx: &AdminContext, op: DestroyOp) -> Result<DestroyOutcome, AdminRefusal> {
+        handle_destroy(self.store.as_mut().unwrap(), ctx, &op)
+    }
+
+    /// The stored (sealed) value of v`n` in namespace A, as the store holds it.
+    fn sealed(&self, n: u64) -> Vec<u8> {
+        self.store()
+            .raw_value(Family::Version, &version_key(&scope_a(), &kid_a(), n))
+            .unwrap()
+    }
+
+    /// The oracle of H3: a raw read of the redb file (not the store API) searched for `needle`.
+    fn file_has(&self, needle: &[u8]) -> bool {
+        let file = std::fs::read(self.dir.path().join(STORE_FILE)).unwrap();
+        file.windows(needle.len()).any(|w| w == needle)
     }
 
     /// Asserts `op` is refused with `code` and changes neither the version record nor any other version.
     #[track_caller]
-    fn denied(&self, ctx: &AdminContext, op: DestroyOp, n: u64, code: &str) -> AdminRefusal {
+    fn denied(&mut self, ctx: &AdminContext, op: DestroyOp, n: u64, code: &str) -> AdminRefusal {
         let before: Vec<_> = (1..=3).map(|k| self.rec(k)).collect();
         let foreign = self.rec_in(scope_b(), kid_b(), 1);
         let err = self.run(ctx, op).unwrap_err();
@@ -446,7 +460,7 @@ impl Bed {
     }
 
     /// Request (pending), approvals by admins 1 and 2, then Request again: v`n` is `DestroyPending` at `T0`.
-    fn commit(&self, n: u64) {
+    fn commit(&mut self, n: u64) {
         let req = request_op(n, COOLING_DAYS_DEFAULT);
         assert!(matches!(
             self.run(&self.ctx(requester(), n, T0), req),
@@ -577,8 +591,16 @@ fn allow_walk_request_approve_commit_complete_and_reopen() {
         }
     );
     assert_eq!(
-        intent.approvers,
-        [admin(1), admin(2)].into_iter().collect::<BTreeSet<_>>()
+        intent.approvers.keys().copied().collect::<Vec<_>>(),
+        vec![admin(1), admin(2)]
+    );
+
+    // Positive control of the H3 oracle: before Complete, the raw file holds the version's sealed value.
+    let sealed = bed.sealed(1);
+    assert!(sealed.len() > BLOB.len());
+    assert!(
+        bed.file_has(&sealed),
+        "the raw scan finds the live sealed record"
     );
 
     // Complete after cooling: Destroyed, the blob replaced by its commitment, the intent cleared.
@@ -586,13 +608,27 @@ fn allow_walk_request_approve_commit_complete_and_reopen() {
         .run(&bed.ctx(requester(), 1, AFTER_COOLING), complete_op(1))
         .unwrap();
     let commitment = destroy_commitment(&kref(scope_a(), kid_a(), 1), &BLOB);
-    assert_eq!(
-        out,
-        DestroyOutcome::Destroyed {
-            commitment,
-            erasure: ErasureState::LiveDestroyed,
+    let DestroyOutcome::Destroyed {
+        commitment: got,
+        erasure,
+    } = out
+    else {
+        panic!("not destroyed: {out:?}");
+    };
+    assert_eq!(got, commitment);
+    // H3: LiveDestroyed only when the raw file holds no copy of the old sealed record; otherwise PendingCompaction and
+    // the raw scan still finds it. Never a clean state over recoverable bytes.
+    let left = bed.file_has(&sealed);
+    match erasure {
+        ErasureState::LiveDestroyed => {
+            assert!(!left, "LiveDestroyed with the old record in the file")
         }
-    );
+        ErasureState::PendingCompaction { kms_backup_ids } => {
+            assert!(left, "PendingCompaction although the file is clean");
+            assert!(kms_backup_ids.is_empty());
+        }
+        other => panic!("unexpected erasure state {other:?}"),
+    }
     assert_ne!(commitment, [0; 32]);
     let destroyed = bed.rec(1);
     assert_eq!(destroyed.state, KeyVersionState::Destroyed);
@@ -621,7 +657,7 @@ fn allow_walk_request_approve_commit_complete_and_reopen() {
 
 #[test]
 fn allow_cancel_returns_to_the_prior_state() {
-    let bed = Bed::new("cancel");
+    let mut bed = Bed::new("cancel");
     // From Cooling, a Retired version returns to Retired.
     bed.commit(1);
     let out = bed
@@ -672,9 +708,182 @@ fn allow_cancel_returns_to_the_prior_state() {
     assert_eq!(bed.rec(1), before);
 }
 
+const HOUR: i64 = 3_600_000;
+
+/// The lower bound of an entry whose trusted-time upper bound is `upper`.
+fn lower_for_upper(upper: i64) -> i64 {
+    upper - WIDTH
+}
+
+#[test]
+fn approval_expiry_is_measured_on_the_upper_bound_with_checked_arithmetic() {
+    let at = UnixMillis::from_millis(T0);
+    let day = 24 * HOUR;
+    assert!(approvals::approval_counts(
+        at,
+        &now(lower_for_upper(T0 + day - 1))
+    ));
+    assert!(!approvals::approval_counts(
+        at,
+        &now(lower_for_upper(T0 + day))
+    ));
+    // the lower bound is still inside the day, the upper bound is not: expired (never late)
+    assert!(!approvals::approval_counts(at, &now(T0 + day - 1)));
+    // an end that overflows never counts
+    assert!(!approvals::approval_counts(
+        UnixMillis::from_millis(i64::MAX - 10),
+        &now(T0)
+    ));
+}
+
+#[test]
+fn deny_expired_approvals_do_not_count() {
+    let mut bed = Bed::new("expiry");
+    let req = request_op(1, COOLING_DAYS_DEFAULT);
+    bed.run(&bed.ctx(requester(), 1, T0), req).unwrap();
+    for a in [admin(1), admin(2)] {
+        bed.run(&bed.ctx(a, 1, T0), approve_op(1, COOLING_DAYS_DEFAULT))
+            .unwrap();
+    }
+    // approved_at is the approving entry's trusted-time lower bound
+    let intent = bed.rec(1).destroy.unwrap();
+    assert_eq!(
+        intent.approvers.get(&admin(1)),
+        Some(&UnixMillis::from_millis(T0))
+    );
+    // Request #2 whose upper bound is approved_at + 24 h + 1 s: both approvals expired; no commit, nothing written
+    let late = lower_for_upper(T0 + 24 * HOUR + 1000);
+    let before = bed.rec(1);
+    let out = bed.run(&bed.ctx(requester(), 1, late), req).unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::ApprovalPending {
+            counted: 0,
+            required: 2
+        }
+    );
+    assert_eq!(bed.rec(1), before);
+    // one fresh approval (admin 3, 23 h after T0) and two expired ones count as 1
+    bed.run(
+        &bed.ctx(admin(3), 1, T0 + 23 * HOUR),
+        approve_op(1, COOLING_DAYS_DEFAULT),
+    )
+    .unwrap();
+    let before = bed.rec(1);
+    let out = bed.run(&bed.ctx(requester(), 1, late), req).unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::ApprovalPending {
+            counted: 1,
+            required: 2
+        }
+    );
+    assert_eq!(bed.rec(1), before);
+    assert_eq!(bed.rec(1).state, KeyVersionState::Retired);
+    // the expired approvals are kept, not deleted
+    assert_eq!(bed.rec(1).destroy.unwrap().approvers.len(), 3);
+}
+
+#[test]
+fn allow_reapproval_after_expiry_refreshes_and_frozen_approvals_complete() {
+    let mut bed = Bed::new("refresh");
+    let req = request_op(1, COOLING_DAYS_DEFAULT);
+    bed.run(&bed.ctx(requester(), 1, T0), req).unwrap();
+    for a in [admin(1), admin(2)] {
+        bed.run(&bed.ctx(a, 1, T0), approve_op(1, COOLING_DAYS_DEFAULT))
+            .unwrap();
+    }
+    let late = lower_for_upper(T0 + 24 * HOUR + 1000);
+    // admin 1 approves again after expiry: a refresh, not a duplicate no-op
+    let out = bed
+        .run(
+            &bed.ctx(admin(1), 1, late),
+            approve_op(1, COOLING_DAYS_DEFAULT),
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::Approved {
+            counted: 1,
+            required: 2,
+            added: true
+        }
+    );
+    let refreshed = bed.rec(1).destroy.unwrap();
+    assert_eq!(
+        refreshed.approvers.get(&admin(1)),
+        Some(&UnixMillis::from_millis(late))
+    );
+    // a second approval while it counts is the idempotent duplicate
+    let before = bed.rec(1);
+    let out = bed
+        .run(
+            &bed.ctx(admin(1), 1, late),
+            approve_op(1, COOLING_DAYS_DEFAULT),
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::Approved {
+            counted: 1,
+            required: 2,
+            added: false
+        }
+    );
+    assert_eq!(bed.rec(1), before);
+    // admin 3 approves fresh; admin 2's approval stays expired
+    bed.run(
+        &bed.ctx(admin(3), 1, late),
+        approve_op(1, COOLING_DAYS_DEFAULT),
+    )
+    .unwrap();
+    // Request #2 commits with the two counting approvals, frozen into the Cooling intent (admin 2's is dropped)
+    let out = bed.run(&bed.ctx(requester(), 1, late), req).unwrap();
+    assert!(
+        matches!(out, DestroyOutcome::DestroyPending { .. }),
+        "{out:?}"
+    );
+    let cooling = bed.rec(1).destroy.unwrap();
+    assert_eq!(
+        cooling.approvers.keys().copied().collect::<Vec<_>>(),
+        vec![admin(1), admin(3)]
+    );
+    // Complete after 7 days of cooling: the frozen approvals are over 7 days old and still count (no expiry there)
+    let done = late + WIDTH + 7 * 24 * HOUR + 1;
+    let out = bed
+        .run(&bed.ctx(requester(), 1, done), complete_op(1))
+        .unwrap();
+    assert!(matches!(out, DestroyOutcome::Destroyed { .. }), "{out:?}");
+    assert_eq!(bed.rec(1).state, KeyVersionState::Destroyed);
+}
+
+#[test]
+fn erasure_state_never_claims_more_than_is_proven() {
+    let b = KmsBackupId::from_bytes(id16(0x73)).unwrap();
+    assert_eq!(
+        ErasureState::of(false, vec![]),
+        ErasureState::PendingCompaction {
+            kms_backup_ids: vec![]
+        }
+    );
+    assert_eq!(
+        ErasureState::of(false, vec![b]),
+        ErasureState::PendingCompaction {
+            kms_backup_ids: vec![b]
+        }
+    );
+    assert_eq!(
+        ErasureState::of(true, vec![b]),
+        ErasureState::PendingBackupExpiry {
+            kms_backup_ids: vec![b]
+        }
+    );
+    assert_eq!(ErasureState::of(true, vec![]), ErasureState::LiveDestroyed);
+}
+
 #[test]
 fn deny_cancel_once_the_cooling_period_has_certainly_ended() {
-    let bed = Bed::new("cancel-late");
+    let mut bed = Bed::new("cancel-late");
     bed.commit(1);
     bed.denied(
         &bed.ctx(requester(), 1, AFTER_COOLING),
@@ -707,7 +916,7 @@ fn assert_guard(err: &AdminRefusal, guard: u8) {
 
 #[test]
 fn deny_guard_1_version_state() {
-    let bed = Bed::new("g1");
+    let mut bed = Bed::new("g1");
     // a request on an Active version
     let err = bed.denied(
         &bed.ctx(requester(), 3, T0),
@@ -747,7 +956,7 @@ fn deny_guard_1_version_state() {
 
 #[test]
 fn deny_guard_2_clearance() {
-    let bed = Bed::new("g2");
+    let mut bed = Bed::new("g2");
     let mut none = bed.ctx(requester(), 1, T0);
     none.clearance = None;
     let err = bed.denied(&none, request_op(1, 7), 1, "KMS_RETENTION_BLOCKED");
@@ -767,7 +976,7 @@ fn deny_guard_2_clearance() {
 
 #[test]
 fn deny_guard_3_backup_dependency() {
-    let bed = Bed::new("g3");
+    let mut bed = Bed::new("g3");
     let mut c = bed.ctx(requester(), 1, T0);
     c.backup_key_dependencies = 1;
     let err = bed.denied(&c, request_op(1, 7), 1, "KMS_BACKUP_DEPENDENCY");
@@ -780,7 +989,7 @@ fn deny_guard_3_backup_dependency() {
 
 #[test]
 fn deny_guard_4_possibly_live_lease() {
-    let bed = Bed::new("g4");
+    let mut bed = Bed::new("g4");
     // a lease record on v1 from the store's lease family, live until T0 + 60 s + WIDTH
     bed.store()
         .record_lease(
@@ -815,7 +1024,7 @@ fn deny_guard_4_possibly_live_lease() {
 
 #[test]
 fn deny_guard_5_approvals() {
-    let bed = Bed::new("g5");
+    let mut bed = Bed::new("g5");
     let req = request_op(1, COOLING_DAYS_DEFAULT);
     bed.run(&bed.ctx(requester(), 1, T0), req).unwrap();
     // self-approval is refused
@@ -907,7 +1116,7 @@ fn deny_guard_5_approvals() {
 
 #[test]
 fn deny_guard_6_retention_strict() {
-    let bed = Bed::new("g6");
+    let mut bed = Bed::new("g6");
     let mut c = bed.ctx(requester(), 1, T0);
     c.retention_strict = true;
     let err = bed.denied(&c, request_op(1, 7), 1, "KMS_RETENTION_BLOCKED");
@@ -916,7 +1125,7 @@ fn deny_guard_6_retention_strict() {
 
 #[test]
 fn deny_guard_7_cooling() {
-    let bed = Bed::new("g7");
+    let mut bed = Bed::new("g7");
     // a period outside 1-90 days at request
     let err = bed.denied(
         &bed.ctx(requester(), 1, T0),
@@ -942,7 +1151,7 @@ fn deny_guard_7_cooling() {
 
 #[test]
 fn deny_guard_8_billing_reason() {
-    let bed = Bed::new("g8");
+    let mut bed = Bed::new("g8");
     for r in [DestroyReason::Billing, DestroyReason::Licensing] {
         let op = DestroyOp::Request {
             key: target(kid_a(), 1),
@@ -958,7 +1167,7 @@ fn deny_guard_8_billing_reason() {
 
 #[test]
 fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
-    let bed = Bed::new("tenancy");
+    let mut bed = Bed::new("tenancy");
     let foreign_before = bed.rec_in(scope_b(), kid_b(), 1);
     assert_eq!(foreign_before.state, KeyVersionState::Retired);
     let unknown = KeyId::from_bytes(id16(0x99)).unwrap();
@@ -1019,14 +1228,14 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
         cooling_days: 7,
     };
     assert!(matches!(
-        handle_destroy(bed.store(), &own, &op),
+        handle_destroy(bed.store.as_mut().unwrap(), &own, &op),
         Ok(DestroyOutcome::ApprovalPending { .. })
     ));
 }
 
 #[test]
 fn deny_a_principal_without_namespace_key_admin() {
-    let bed = Bed::new("role");
+    let mut bed = Bed::new("role");
     for roles in [
         BTreeSet::new(),
         [AdminRole::ReadOnly].into_iter().collect(),

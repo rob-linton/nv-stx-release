@@ -8,7 +8,7 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -390,7 +390,12 @@ fn cooling_rec() -> KeyVersionRecord {
         requester: principal(0xa0),
         reason: RevocationReason::KeyCompromised,
         cooling_days: 7,
-        approvers: [principal(0xb2), principal(0xb1)].into_iter().collect(),
+        approvers: [
+            (principal(0xb2), UnixMillis::from_millis(T0 + 60_000)),
+            (principal(0xb1), UnixMillis::from_millis(T0)),
+        ]
+        .into_iter()
+        .collect(),
         stage: DestroyStage::Cooling {
             prior: KeyVersionState::Revoked,
             requested_at: UnixMillis::from_millis(T0 + 1500),
@@ -724,9 +729,11 @@ fn destroy_intent_codec() {
     want.extend_from_slice(&[0xa0; 16]); // requester
     want.extend_from_slice(&[0, 2]); // reason key_compromised
     want.extend_from_slice(&[0, 0, 0, 7]); // cooling_days
-    want.extend_from_slice(&[0, 0, 0, 2]); // approvers: count, then ascending
+    want.extend_from_slice(&[0, 0, 0, 2]); // approvers: count, then (id, approved_at) ascending by id
     want.extend_from_slice(&[0xb1; 16]);
+    want.extend_from_slice(&T0.to_be_bytes());
     want.extend_from_slice(&[0xb2; 16]);
+    want.extend_from_slice(&(T0 + 60_000).to_be_bytes());
     want.extend_from_slice(&[0, 2]); // stage Cooling
     want.extend_from_slice(&[0, 4]); // prior Revoked
     want.extend_from_slice(&(T0 + 1500).to_be_bytes()); // requested_at
@@ -739,7 +746,7 @@ fn destroy_intent_codec() {
         requester: principal(0xa0),
         reason: RevocationReason::OperatorRequest,
         cooling_days: 1,
-        approvers: BTreeSet::new(),
+        approvers: BTreeMap::new(),
         stage: DestroyStage::AwaitingApprovals,
     });
     let aw = round_trip(&awaiting);
@@ -758,28 +765,39 @@ fn destroy_intent_codec() {
             RecordError::Invalid("destroy.cooling_days"),
         );
     }
+    // the approver entries: (id 16, approved_at 8) at i + 26 and i + 50; stage at i + 74, prior at i + 76
     refused_at::<KeyVersionRecord>(&bytes, i + 22, &[0, 0, 0, 9], RecordError::Malformed);
     let mut swapped = bytes.clone();
-    swapped[i + 26..i + 42].copy_from_slice(&[0xb2; 16]);
-    swapped[i + 42..i + 58].copy_from_slice(&[0xb1; 16]);
+    let (first, second) = (
+        bytes[i + 26..i + 50].to_vec(),
+        bytes[i + 50..i + 74].to_vec(),
+    );
+    swapped[i + 26..i + 50].copy_from_slice(&second);
+    swapped[i + 50..i + 74].copy_from_slice(&first);
     assert_eq!(
         KeyVersionRecord::from_record_bytes(&swapped).unwrap_err(),
         RecordError::Malformed,
         "approvers out of order"
     );
-    refused_at::<KeyVersionRecord>(&bytes, i + 42, &[0xb1; 16], RecordError::Malformed);
+    refused_at::<KeyVersionRecord>(&bytes, i + 50, &[0xb1; 16], RecordError::Malformed);
+    refused_at::<KeyVersionRecord>(
+        &bytes,
+        i + 26,
+        &[0; 16],
+        RecordError::Invalid("destroy.approvers"),
+    );
     refused_at::<KeyVersionRecord>(
         &bytes,
         i,
         &[0xb1; 16],
         RecordError::Invalid("destroy.approvers"),
     );
-    refused_at::<KeyVersionRecord>(&bytes, i + 58, &[0, 3], unknown("DestroyStage", 3));
-    refused_at::<KeyVersionRecord>(&bytes, i + 58, &[0, 0], unknown("DestroyStage", 0));
-    refused_at::<KeyVersionRecord>(&bytes, i + 60, &[0, 9], unknown("KeyVersionState", 9));
+    refused_at::<KeyVersionRecord>(&bytes, i + 74, &[0, 3], unknown("DestroyStage", 3));
+    refused_at::<KeyVersionRecord>(&bytes, i + 74, &[0, 0], unknown("DestroyStage", 0));
+    refused_at::<KeyVersionRecord>(&bytes, i + 76, &[0, 9], unknown("KeyVersionState", 9));
     refused_at::<KeyVersionRecord>(
         &bytes,
-        i + 60,
+        i + 76,
         &[0, 1],
         RecordError::Invalid("destroy.prior"),
     );
@@ -810,7 +828,8 @@ fn destroy_intent_codec() {
     destroy_refused(bad);
     let mut bad = cooling_rec();
     if let Some(i) = bad.destroy.as_mut() {
-        i.approvers.insert(principal(0xa0));
+        i.approvers
+            .insert(principal(0xa0), UnixMillis::from_millis(T0));
     }
     assert_eq!(
         bad.to_record_bytes().unwrap_err(),

@@ -1,17 +1,31 @@
 //! Approvals of op `0x0225` (SEAM-22 §3.19, §3.20 guard 5), kept on the version's `DestroyIntent`: no general
 //! approvals engine (`ApprovalRecord`, family 0x40) in this slice.
+//!
+//! Expiry (§3.19 `ApprovalRecord.expires_at`, default creation + 24 h; §3.24 "Approval expiry 24 h"): while a request
+//! awaits approvals, an approval counts only while `now.upper < approved_at + 24 h`, where `approved_at` is the
+//! trusted-time lower bound of the approving entry (the earliest it can have been) and `now.upper` the latest the
+//! deciding entry can be, so an approval never counts late. An expired approval is kept and counts again only when the
+//! same admin approves afresh.
 
+use std::collections::BTreeSet;
+
+use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::id::PrincipalId;
 
 use crate::destroy::{DESTROY_APPROVALS_DEFAULT, DestroyReason};
 use crate::state::records::DestroyIntent;
+
+/// How long an approval counts while the request awaits approvals (SEAM-22 §3.19, §3.24: 24 h).
+pub const APPROVAL_EXPIRY_MS: u64 = 86_400_000;
 
 /// What an approval does to an intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApproverCheck {
     /// The approver is new: record it.
     Add,
-    /// The approver already approved: nothing changes (idempotent).
+    /// The approver's earlier approval has expired: record it again with the new time.
+    Refresh,
+    /// The approver's approval still counts: nothing changes (idempotent).
     Duplicate,
 }
 
@@ -29,9 +43,24 @@ pub fn required_approvals(policy: Option<u8>) -> u8 {
     policy.unwrap_or(DESTROY_APPROVALS_DEFAULT)
 }
 
-/// The distinct approvers counted for guard 5 (never the requester: the record refuses it).
-pub fn counted(intent: &DestroyIntent) -> u32 {
-    u32::try_from(intent.approvers.len()).unwrap_or(u32::MAX)
+/// Whether an approval given at `approved_at` still counts at `now` (checked arithmetic: an end that overflows never
+/// counts).
+pub fn approval_counts(approved_at: UnixMillis, now: &QualifiedNow) -> bool {
+    // SEAM-22 INV-KMS-22: an expired approval never counts; the upper bound makes expiry early, never late.
+    approved_at
+        .checked_add_ms(APPROVAL_EXPIRY_MS)
+        .is_some_and(|end| now.upper() < end)
+}
+
+/// The approvers of an intent awaiting approvals whose approvals count at `now` (never the requester: the record
+/// refuses it).
+pub fn counting(intent: &DestroyIntent, now: &QualifiedNow) -> BTreeSet<PrincipalId> {
+    intent
+        .approvers
+        .iter()
+        .filter(|(_, at)| approval_counts(**at, now))
+        .map(|(a, _)| *a)
+        .collect()
 }
 
 /// Whether `reason` and `cooling_days` are the exact request the intent records (§3.19: an approver approves the
@@ -41,7 +70,7 @@ pub fn same_request(intent: &DestroyIntent, reason: DestroyReason, cooling_days:
 }
 
 /// Checks one approval of `intent` by `approver` (who holds `namespace.key-admin`, checked by the handler) for the
-/// request `(reason, cooling_days)`.
+/// request `(reason, cooling_days)` at `now`.
 ///
 /// # Errors
 /// [`ApprovalFault::OtherRequest`] for another request; [`ApprovalFault::SelfApproval`] for the requester.
@@ -50,6 +79,7 @@ pub fn check_approver(
     approver: PrincipalId,
     reason: DestroyReason,
     cooling_days: u32,
+    now: &QualifiedNow,
 ) -> Result<ApproverCheck, ApprovalFault> {
     if !same_request(intent, reason, cooling_days) {
         return Err(ApprovalFault::OtherRequest);
@@ -58,9 +88,9 @@ pub fn check_approver(
     if approver == intent.requester {
         return Err(ApprovalFault::SelfApproval);
     }
-    if intent.approvers.contains(&approver) {
-        Ok(ApproverCheck::Duplicate)
-    } else {
-        Ok(ApproverCheck::Add)
-    }
+    Ok(match intent.approvers.get(&approver) {
+        None => ApproverCheck::Add,
+        Some(at) if approval_counts(*at, now) => ApproverCheck::Duplicate,
+        Some(_) => ApproverCheck::Refresh,
+    })
 }
