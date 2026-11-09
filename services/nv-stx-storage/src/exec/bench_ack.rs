@@ -148,6 +148,11 @@ pub(crate) struct BenchAck {
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
     #[cfg(feature = "bed-config-source")]
     replayed: std::sync::atomic::AtomicBool,
+    /// S6.20 E3b-3: the T1 audit sealer whose reserve a one-sync PUT reads before its place and before its answer
+    /// (`super::audit_reserve`); set once by the exec host (`ExecHost::with_bench`). Unset: no reserve check (tests
+    /// of the bench path alone).
+    #[cfg(feature = "bed-config-source")]
+    sealer: std::sync::OnceLock<Arc<super::audit_sealer::AuditSealer>>,
 }
 
 /// Option (A) 1-sync (small-put-parity.md option (A) = F2; XO, 9 November 2026): the start's gate of the config key
@@ -376,6 +381,42 @@ impl BenchAck {
         self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
     }
 
+    /// S6.20 E3b-3: [`Self::pending`] summed over `buckets` (a namespace's), under one lock.
+    pub(crate) fn pending_in(&self, buckets: &[BucketId]) -> u64 {
+        let s = self.lock();
+        buckets.iter().fold(0u64, |n, b| {
+            n.saturating_add(
+                s.buckets
+                    .get(b)
+                    .map_or(0, |q| u64::try_from(q.len()).unwrap_or(u64::MAX)),
+            )
+        })
+    }
+
+    /// S6.20 E3b-3: whether every PUT of this process takes two-sync (S6.19: more than one storage node, or the
+    /// buckets' versioning unread), which the T1 reserve reads as Unknown.
+    pub(crate) fn two_sync_everywhere(&self) -> bool {
+        self.process_two_sync.load(Ordering::Acquire)
+    }
+
+    /// S6.20 E3b-3: sets the T1 audit sealer whose reserve one-sync PUTs read (once; a second call is ignored).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_sealer(&self, sealer: Arc<super::audit_sealer::AuditSealer>) {
+        let _ = self.sealer.set(sealer);
+    }
+
+    /// S6.20 E3b-3: the T1 audit sealer, when the host set one.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn sealer(&self) -> Option<&Arc<super::audit_sealer::AuditSealer>> {
+        self.sealer.get()
+    }
+
+    /// Review M1, S6.20 E3b-3: the eligible PUTs that took no early place (a full window, a fence, an Unknown reserve,
+    /// or a refusal at a reserve floor).
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks.load(Ordering::Relaxed)
+    }
+
     /// (published, lost): the background publications that committed, and those that did not after their answer.
     pub(crate) fn counts(&self) -> (u64, u64) {
         (
@@ -384,7 +425,8 @@ impl BenchAck {
         )
     }
 
-    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path.
+    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path. S6.20
+    /// E3b-3: also an eligible PUT refused at a T1 reserve floor, or sent to two-sync by an Unknown reserve.
     pub(crate) fn fell_back(&self) {
         let n = self
             .fallbacks
@@ -1314,6 +1356,16 @@ impl Slot {
         self.jobs
             .send((job, self.place))
             .map_err(|mpsc::SendError((job, place))| Unsent { job, place })
+    }
+
+    /// S6.20 E3b-3: keeps `job` and the place on the request (the thread ends with nothing published), so the caller
+    /// publishes it before the answer ([`Unsent::publish_inline`]): the T1 reserve turned Unknown between the place
+    /// and the answer, and an Unknown reserve never answers one-sync.
+    pub(crate) fn hold(self, job: Box<Job>) -> Unsent {
+        Unsent {
+            job,
+            place: self.place,
+        }
     }
 }
 

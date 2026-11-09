@@ -219,7 +219,7 @@ impl Mem {
         before - rows.len()
     }
     /// A publication's committed outbox event (its commit is the PUT's, not this test's).
-    fn publish(&self, p: u16, order: u64) {
+    pub(crate) fn publish(&self, p: u16, order: u64) {
         let (k, e) = event(p, order);
         self.outbox.lock().unwrap().insert((p, order), (k, e));
     }

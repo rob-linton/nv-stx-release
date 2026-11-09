@@ -437,6 +437,14 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Option (A) 1-sync: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
     #[cfg(feature = "bed-config-source")]
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
+    /// S6.20 E3b-3: the T1 reserve check the early answer re-runs after the carrier's flush
+    /// ([`Self::set_reserve_check`]); `None`: none (no reserve configured).
+    #[cfg(feature = "bed-config-source")]
+    reserve: Option<super::audit_reserve::ReserveCheck>,
+    /// S6.20 E3b-3: the re-check found the reserve Unknown: the early answer is sent only after its publication
+    /// ([`Self::publish_before_answer`]), never one-sync.
+    #[cfg(feature = "bed-config-source")]
+    publish_first: bool,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -600,6 +608,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             deferring: false,
             #[cfg(feature = "bed-config-source")]
             deferred: None,
+            #[cfg(feature = "bed-config-source")]
+            reserve: None,
+            #[cfg(feature = "bed-config-source")]
+            publish_first: false,
         })
     }
 
@@ -1626,6 +1638,32 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         self.object_meta = settles;
     }
 
+    /// S6.20 E3b-3: the request's kernel-minted context (the T1 reserve reads its namespace; the sealer kick queues it).
+    pub(crate) fn context(&self) -> &RequestContext {
+        &self.ctx
+    }
+
+    /// S6.20 E3b-3: the T1 reserve check the early answer re-runs after the carrier's flush (`route_put::bench_permit`
+    /// set it after the check before the place passed).
+    pub(crate) fn set_reserve_check(&mut self, check: Option<super::audit_reserve::ReserveCheck>) {
+        self.reserve = check;
+    }
+
+    /// S6.20 E3b-3: the early answer's re-check found the T1 reserve Unknown, so the caller publishes before it answers
+    /// (`Unsent::publish_inline`): an Unknown reserve never answers one-sync.
+    pub(crate) fn publish_before_answer(&self) -> bool {
+        self.publish_first
+    }
+
+    /// S6.20 E3b-3: refuses this PUT at a T1 reserve floor with `TEL_AUDIT_RESERVE_FULL` and abandons its candidate:
+    /// nothing is answered and nothing is published.
+    pub(crate) fn refuse_reserve_full(&mut self) -> PutRefused {
+        let e = code(nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+        // SEAM-18 INV-TEL-02: refused rather than answered before its audit event can be admitted
+        let r = refusal(PutCheck::Audit, engine_status(&e), e, false);
+        self.abandon(r)
+    }
+
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
     /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
     /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
@@ -1884,7 +1922,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         audit: px::AuditEvidence,
         committed_at_ns: i64,
     ) -> Early {
-        // SEAM-18 INV-TEL-02: ruling A5's pre-ack site; the T1 outbox reserve tier is read here once SEAM-03's budget exists
+        // ruling A5's pre-ack site: the T1 outbox reserve tier is re-read below, after the carrier's flush (S6.20 E3b-3)
         // the IDs publish_folded draws, drawn here, before the probe and the answer (the T1 event's ID rides the
         // OBJECT_META, E3, and names the event in the answer's carried ref, E3b-2)
         let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id)) = (
@@ -1947,6 +1985,24 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         if let Err(r) = marked {
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        }
+        // S6.20 E3b-3: the T1 reserve again, at the last point before the answer (after the flush), not counting this
+        // PUT's own place. A floor crossed since the check before the place refuses it, and the carrier is abandoned as
+        // a failed flush's is; never an ack. Unknown here sends the answer behind its own publication (bench_permit)
+        let recheck = self
+            .reserve
+            .as_ref()
+            .map(|c| c.verdict(&self.ctx, self.req.bucket, 1));
+        match recheck {
+            // SEAM-18 INV-TEL-02: the tier is checked before the answer, so the PUT is refused rather than acked
+            Some(super::audit_reserve::Verdict::Floor(_)) => {
+                if let Some(c) = self.reserve.clone() {
+                    c.kick(&self.ctx, self.req.bucket);
+                }
+                return Early::Answer(PutAnswer::Refused(self.refuse_reserve_full()));
+            }
+            Some(super::audit_reserve::Verdict::Unknown) => self.publish_first = true,
+            Some(super::audit_reserve::Verdict::Below(_)) | None => {}
         }
         // SEAM-18 INV-TEL-02: a carried ref is answered only after that flush returned Ok: the carrier, with this
         // event's MetaAudit (object_meta_value, the same audit_event_id), is durable before the answer names it

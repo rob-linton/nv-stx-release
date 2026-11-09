@@ -64,6 +64,9 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
+// S6.20 E3b-3: the namespace T1 audit reserve a one-sync PUT reads before its answer, kept by the sealer
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod audit_reserve;
 // WP-D0-11 (e) slice 2c-2: the bed's T1 audit sealer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod audit_sealer;

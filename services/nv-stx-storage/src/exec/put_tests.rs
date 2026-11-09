@@ -5983,6 +5983,300 @@ mod bed_rerun {
                 }
             }
 
+            /// S6.20 E3b-3: a one-sync start whose host set `sealer`, its T1 reserve budget 10 and, when `preload` is set,
+            /// every namespace known at once with that many unsealed events (the sealer paused: nothing drains it).
+            fn reserved(
+                preload: Option<u64>,
+            ) -> (
+                Arc<BenchAck>,
+                Arc<crate::exec::audit_sealer::AuditSealer>,
+            ) {
+                let sealer = Arc::new(crate::exec::audit_sealer::AuditSealer::new(
+                    [1; 16], None, None,
+                ));
+                sealer.reserve().set_budget(10);
+                if let Some(n) = preload {
+                    sealer.reserve().preload(n);
+                }
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_sealer(Arc::clone(&sealer));
+                (ack, sealer)
+            }
+
+            /// E3b-3 tests 1 and 2, the fail-closed pair (SEAM-18 INV-TEL-02; budget 10, sealer paused). DENY: at the
+            /// floor (9 unsealed: mutation-floor) a one-sync-eligible PUT is refused with `TEL_AUDIT_RESERVE_FULL`
+            /// (`Effect::None`), with no carrier mark, no publication on either port (no marker, no version, no E11
+            /// row), no place left, and the fallback count rises. ALLOW: one event below the floor (8: warn) the same
+            /// PUT is answered one-sync with its carried ref, and its publication runs in the background.
+            #[test]
+            fn e3b3_a_one_sync_put_at_the_floor_is_refused_and_one_below_is_acked() {
+                for (unsealed, refused) in [(9u64, true), (8, false)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, _sealer) = reserved(Some(unsealed));
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let before = ack.fallbacks();
+                    let r = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    );
+                    if refused {
+                        let f = r.expect_err("DENY: refused at the floor, never answered");
+                        assert_eq!(
+                            f.error.code(),
+                            nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL
+                        );
+                        assert_eq!(f.error.effect(), Effect::None);
+                        assert_eq!(ack.fallbacks(), before + 1, "fell_back counts it");
+                        assert_eq!(ack.pending(tid(BUCKET)), 0, "no early place");
+                        held.release();
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        assert!(store.metas.lock().unwrap().is_empty(), "no carrier mark");
+                        assert!(held.seen().is_empty(), "no background publication");
+                        assert_eq!(sync.count(), 0, "no publication: no version, no E11 row");
+                    } else {
+                        let c = r.expect("ALLOW: one below the floor is acked one-sync");
+                        let audit = c.audit.clone().unwrap();
+                        assert!(audit.required, "the one-sync answer carries its ref");
+                        assert_eq!(ack.fallbacks(), before);
+                        assert_eq!(store.metas.lock().unwrap().len(), 1, "its carrier");
+                        assert_eq!(sync.count(), 0, "answered before its publication");
+                        held.release();
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        assert_eq!(held.seen().len(), 1);
+                    }
+                }
+            }
+
+            /// E3b-3 test 3 (Unknown = two-sync): with no reading loaded the same PUT is neither refused nor answered
+            /// one-sync: it takes the normal path, is published before its answer and succeeds, with no carrier mark
+            /// and nothing in the background.
+            #[test]
+            fn e3b3_an_unknown_reserve_takes_two_sync_and_succeeds() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let (ack, _sealer) = reserved(None);
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let before = ack.fallbacks();
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .expect("Unknown never refuses");
+                assert!(committed_put(&c).etag == pv("etag-abc"));
+                assert_eq!(sync.count(), 1, "two-sync: published before its answer");
+                assert!(held.seen().is_empty(), "nothing answered one-sync");
+                assert!(store.metas.lock().unwrap().is_empty(), "no carrier mark");
+                assert_eq!(ack.fallbacks(), before + 1);
+            }
+
+            /// E3b-3 test 4 (relief): after a refusal at the floor the sealer, kicked by the refusal, drains the
+            /// namespace's backlog on its next pass, and the next PUT is acked one-sync. The backlog is 9 audit events
+            /// in partition 0 of the in-memory metadata double; nothing but the kick queues the namespace.
+            #[test]
+            fn e3b3_after_a_refusal_the_kicked_sealer_drains_and_the_next_put_is_acked() {
+                use crate::exec::audit_sealer::run_tests::Mem;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let (ack, sealer) = reserved(Some(9));
+                let mem = Mem::default();
+                for order in 1..=9 {
+                    mem.publish(0, order);
+                }
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let f = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .expect_err("at the floor");
+                assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                // bounded: three sealer ticks, never an open wait
+                let mut drained = 0;
+                for _ in 0..3 {
+                    drained += rt.block_on(sealer.run_once(&mem)).events;
+                    if drained >= 9 {
+                        break;
+                    }
+                }
+                assert_eq!(drained, 9, "the kicked sealer drained the backlog");
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .expect("relieved: acked");
+                assert!(c.audit.clone().unwrap().required, "one-sync");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1);
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// E3b-3 test 5 (re-check): the reserve is below the floor at the check before the place (8) and crosses it
+            /// (9) between the permit view and the answer. The re-check after the carrier's flush refuses the PUT with
+            /// `TEL_AUDIT_RESERVE_FULL` and abandons the carrier as a failed flush does: never acked, its background
+            /// publication never runs, its place is released. Residual (reported): the flushed carrier's mark stays on
+            /// disk, as a failed flush's may.
+            #[test]
+            fn e3b3_a_floor_crossed_before_the_answer_refuses_and_abandons_the_carrier() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let (ack, sealer) = reserved(Some(8));
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let grow = Arc::clone(&sealer);
+                crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || grow.reserve().grow_all(1)));
+                });
+                let f = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .expect_err("DENY: the re-check refuses, never an ack");
+                assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                assert_eq!(ack.pending(tid(BUCKET)), 0, "the place is released");
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert!(held.seen().is_empty(), "the carrier is abandoned: nothing published");
+                assert_eq!(sync.count(), 0);
+                assert_eq!(
+                    store.metas.lock().unwrap().len(),
+                    1,
+                    "the re-check runs after the flush (the residual)"
+                );
+            }
+
+            /// E3b-3: a background port whose first two publications CP-019 refuses with `MD_OUTBOX_BACKPRESSURE`
+            /// (SEAM-03's byte headroom, OD-BIL-08, not the T1 tier) and whose third commits. It counts reconciles (a
+            /// withdrawal) and read-only marker reads.
+            #[derive(Default)]
+            struct Backpressured {
+                publishes: std::sync::atomic::AtomicUsize,
+                reconciles: std::sync::atomic::AtomicUsize,
+                markers: std::sync::atomic::AtomicUsize,
+                committed: Mutex<Vec<CommitId>>,
+            }
+
+            impl Publish for Backpressured {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    if self.publishes.fetch_add(1, AtomicOrdering::SeqCst) < 2 {
+                        return Err(NvStxError::builder(
+                            nv_stx_errors::md::MD_OUTBOX_BACKPRESSURE,
+                        )
+                        .build());
+                    }
+                    self.committed.lock().unwrap().push(req.commit_id);
+                    Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: 1,
+                        commit_id: req.commit_id,
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                    })
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(Reconciled::Withdrawn)
+                }
+
+                async fn marker(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                    self.markers.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(if self.committed.lock().unwrap().contains(&commit_id) {
+                        MarkerState::Committed
+                    } else {
+                        MarkerState::Absent
+                    })
+                }
+            }
+
+            /// E3b-3 test 6 (two budgets): a background publication CP-019 refuses with `MD_OUTBOX_BACKPRESSURE` after a
+            /// one-sync answer stays Absent (Pending: its marker is only read, never reconciled), is published again
+            /// under the same commit and lands; it is never withdrawn and never counted lost. The code is `transient`,
+            /// the class the start's replay waits out rather than quarantining.
+            #[test]
+            fn e3b3_outbox_backpressure_after_a_one_sync_answer_stays_pending_and_is_never_withdrawn() {
+                let backpressure =
+                    NvStxError::builder(nv_stx_errors::md::MD_OUTBOX_BACKPRESSURE).build();
+                assert!(crate::exec::bench_ack::transient(&backpressure));
+                let rt = runtime();
+                let (ack, _sealer) = reserved(Some(0));
+                let port = Arc::new(Backpressured::default());
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).expect("answered");
+                let answered = committed_put(&c).commit_id.clone();
+                assert!(c.audit.clone().unwrap().required, "one-sync");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(port.publishes.load(AtomicOrdering::SeqCst), 3);
+                assert_eq!(port.markers.load(AtomicOrdering::SeqCst), 2, "Absent: Pending");
+                assert_eq!(
+                    port.reconciles.load(AtomicOrdering::SeqCst),
+                    0,
+                    "never withdrawn"
+                );
+                let committed = port.committed.lock().unwrap().clone();
+                assert_eq!(committed.len(), 1);
+                assert_eq!(committed[0].as_bytes().as_slice(), answered.as_slice());
+                assert_eq!(ack.counts(), (1, 0), "published, never lost");
+                assert_eq!(sync.count(), 0);
+            }
+
             /// DENY (never answered early): a PUT the ceiling does not cover takes the normal synchronous path under an
             /// active bench start. Here a B4 inline body (the server's default limits): the normal port publishes it
             /// before its answer, and nothing is queued in the background.

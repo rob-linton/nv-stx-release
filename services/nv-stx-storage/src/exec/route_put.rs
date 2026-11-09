@@ -618,12 +618,37 @@ where
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
     let slot = if put.early_eligible() {
-        let slot = bench.start(bucket, put.key_bytes(), put.staging_lease());
-        if slot.is_none() {
-            // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
-            bench.ack.fell_back();
+        // S6.20 E3b-3: the namespace's T1 audit reserve before the place. At mutation-floor or worse the PUT takes no
+        // early place and is refused (no marker, no version, no E11 row) and the sealer is kicked so the reserve drains;
+        // Unknown takes two-sync (the normal path below) and succeeds as before; below the floor nothing changes
+        let reserve = super::audit_reserve::ReserveCheck::of(&bench.ack);
+        let verdict = reserve
+            .as_ref()
+            .map(|c| c.verdict(put.context(), bucket, 0));
+        match verdict {
+            // SEAM-18 INV-TEL-02: refused before any side effect, never answered ahead of an audit event the reserve
+            // cannot admit
+            Some(super::audit_reserve::Verdict::Floor(_)) => {
+                bench.ack.fell_back();
+                if let Some(c) = &reserve {
+                    c.kick(put.context(), bucket);
+                }
+                return BenchStep::Done(Err(put.refuse_reserve_full().into()));
+            }
+            Some(super::audit_reserve::Verdict::Unknown) => {
+                bench.ack.fell_back();
+                None
+            }
+            Some(super::audit_reserve::Verdict::Below(_)) | None => {
+                put.set_reserve_check(reserve);
+                let slot = bench.start(bucket, put.key_bytes(), put.staging_lease());
+                if slot.is_none() {
+                    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+                    bench.ack.fell_back();
+                }
+                slot
+            }
         }
-        slot
     } else {
         None
     };
@@ -643,6 +668,23 @@ where
         ));
         match early {
             Early::Acked(c, job) => {
+                // S6.20 E3b-3: the reserve turned Unknown between the place and the answer: the publication runs here,
+                // before the answer (two-sync), never one-sync; the session is served meanwhile, as below
+                if put.publish_before_answer() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = a.rt;
+                    let published =
+                        super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
+                            .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    if let Err(e) = published {
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
+                    }
+                    return BenchStep::Done(Ok(*c));
+                }
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
                 #[cfg(feature = "dev-failpoints")]
                 let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {

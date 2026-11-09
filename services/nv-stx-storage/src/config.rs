@@ -85,6 +85,12 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
+    /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
+    /// only (every other build: unknown key, exit 78).
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default = "one_sync_audit_reserve_default")]
+    one_sync_audit_reserve_events: u64,
 }
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
@@ -92,6 +98,21 @@ pub(crate) struct Values {
 fn object_meta_one_sync_default() -> bool {
     true
 }
+
+/// S6.20 E3b-3: 65,536 events (256 × `MAX_OUTBOX_READ`; nv-stx5's default, to be confirmed by a c32 reading).
+#[cfg(feature = "bed-config-source")]
+fn one_sync_audit_reserve_default() -> u64 {
+    crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS
+}
+
+/// The key of the namespace T1 audit reserve's budget, in events (S6.20 E3b-3). 1 to [`MAX_AUDIT_RESERVE_EVENTS`]; 0
+/// is refused (a reserve with no budget is always at recovery-floor).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const ONE_SYNC_AUDIT_RESERVE_KEY: &str = "one_sync_audit_reserve_events";
+
+/// The largest budget the key accepts: 2^24 events (16 × the default).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MAX_AUDIT_RESERVE_EVENTS: u64 = 1 << 24;
 
 /// The key of the bench ceiling switch (XO GO 8 November 2026).
 #[cfg(feature = "bench-ack-before-publish")]
@@ -472,6 +493,9 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) one_sync_audit_reserve_events: u64,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -827,6 +851,11 @@ fn parse_inner(
         Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };
+    // S6.20 E3b-3: refused outside 1..=2^24 at start, never clamped silently
+    #[cfg(feature = "bed-config-source")]
+    if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
+        return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
+    }
     Ok(StorageConfig {
         pools,
         pd_endpoints,
@@ -859,6 +888,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "bed-config-source")]
+        one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
         generation: eff.generation,
     })
 }
