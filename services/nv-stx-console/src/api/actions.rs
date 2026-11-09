@@ -159,6 +159,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         ADMINISTRATORS_ADMIN,
         false,
     ),
+    // nv-stx3's ruling R1 + A1 (10 November 2026): the sys-scope metrics, console.admin only (not a read row)
+    row("GET", "/v1/system/metrics", ADMINISTRATORS_ADMIN, false),
     // WP-D1-14 slice 7 (§3.22): uploads are `console:packages.import`, the cache `console:packages.admin`; none is a
     // read (a session view names the uploader's artifact)
     row(
@@ -435,6 +437,7 @@ mod tests {
             ADMINISTRATORS_ADMIN,
             false,
         ),
+        ("GET", "/v1/system/metrics", ADMINISTRATORS_ADMIN, false),
         ("GET", "/dev/v1/sessions", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x", DEV_SESSION, false),
