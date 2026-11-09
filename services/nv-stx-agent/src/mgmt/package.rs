@@ -501,7 +501,22 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
     }
-    let view = match host.packages.as_deref() {
+    match trust_body(host.packages.as_deref()) {
+        Ok((b, Some(g))) => Answer::Tagged(200, b, format!("\"{g}\"")),
+        Ok((b, None)) => Answer::Json(200, b),
+        Err(code) => Answer::Refused(Refusal::problem(code)),
+    }
+}
+
+/// The `system.trust.get` body and its generation (the ETag), for the local route and the console channel alike
+/// (SEAM-23 §3.12 step 10: a channel request runs the same handler as the route).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the view cannot be built or encoded.
+pub(crate) fn trust_body(
+    packages: Option<&PackageHost>,
+) -> Result<(Vec<u8>, Option<u64>), ErrorCode> {
+    let view = match packages {
         // S6i C5: when the latest 0x8011 record is why no policy is in force, the view names it (reason and seq);
         // it still serves no policy (SEAM-19 INV-DEP-52)
         Some(p) => match trust_view(p.effective_trust()) {
@@ -518,14 +533,9 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         },
         None => Some((nv_stx_mgmt_api::trust::TrustView::unavailable(), None)),
     };
-    let Some((view, generation)) = view else {
-        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
-    };
-    match (serde_json::to_vec(&view), generation) {
-        (Ok(b), Some(g)) => Answer::Tagged(200, b, format!("\"{g}\"")),
-        (Ok(b), None) => Answer::Json(200, b),
-        (Err(_), _) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
-    }
+    let (view, generation) = view.ok_or(err::ERR_INTERNAL)?;
+    let body = serde_json::to_vec(&view).map_err(|_| err::ERR_INTERNAL)?;
+    Ok((body, generation))
 }
 
 /// `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R24), in the ruling's order: node.admin (the session is
