@@ -486,7 +486,7 @@ impl BrokerLease {
             }
             let now = Instant::now();
             if now >= deadline {
-                // SEAM-05 G2: never acknowledge a policy change while an old-generation publication may still commit
+                // SEAM-05 OD-IO-05: never acknowledge a policy change while an old-generation publication may commit
                 tracing::warn!(
                     open,
                     waited = ids.len(),

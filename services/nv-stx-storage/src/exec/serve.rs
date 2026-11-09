@@ -2325,7 +2325,7 @@ impl SessionExec {
         let authority = self.host.meta.authority();
         let outcome = self.host.rt.block_on(async {
             let CommitOutcome::Committed { commit_ts } = put_bucket_policy(authority, &req).await?;
-            // SEAM-05 G2, OD-IO-05 option 2: the change is answered only after every publication this process started
+            // SEAM-05 OD-IO-05: G2 option 2, the change is answered only after every publication this process started
             // before its commit has ended, so none that read the old document commits after the answer
             authority
                 .drain_writers_before(commit_ts, md_scope.deadline())

@@ -1873,7 +1873,7 @@ impl MetadataAuthority for TikvAuthority {
         // SEAM-03 INV-MD-21: in the broker lease's active set before the start timestamp is requested
         let active = self.gc_enter()?;
         if let Some(a) = &active {
-            // SEAM-05 G2: a guarded transaction can publish, so a policy writer's drain waits for it
+            // SEAM-05 OD-IO-05: a guarded transaction can publish, so a policy writer's drain (G2) waits for it
             a.writes();
         }
         let txn = self
