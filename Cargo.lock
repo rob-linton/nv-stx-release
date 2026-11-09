@@ -2930,6 +2930,7 @@ dependencies = [
  "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-kernel",
+ "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
  "nv-stx-metadata",

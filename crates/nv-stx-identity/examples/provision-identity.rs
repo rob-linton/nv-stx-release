@@ -31,6 +31,11 @@
 //!   service key `--key-name` (INV-ID-50). It seals the ring to that key and the leaf serial of `--identity`'s
 //!   `chain.pem`, signs the envelope with the member key, and writes it to `--out-file`. Before it returns, it loads
 //!   the identity and opens the envelope as storage does (without moving the store's generation floor).
+//! - `init --tenant-bootstrap-member` (S1.23 P9) also makes a second member key, `bootstrap.p8`/`bootstrap.der`,
+//!   whose only capability is `tenant-bootstrap`. `bootstrap` signs the first-tenant statement (tenant, namespace,
+//!   root principal and bucket names; the bundle's trust domain and cluster; a fresh nonce; `--ttl-s`, at most one
+//!   hour) with it, checks it with `verify_bootstrap` under the bundle, and writes it to `--out-file`: storage's
+//!   `identity.store.bootstrap_statement`.
 //! - Times are arguments; the tool reads no clock. Files are created 0600 and never overwrite an existing path. Exit 0 on
 //!   success, 2 on a usage error, 1 on any other failure (the message names the file, never key bytes).
 //! - Built with `bed-files` only for the raw decision signer (`decision::sign_decision`, INV-ID-02). The decisions it
@@ -79,7 +84,10 @@ fn usage(msg: &str) -> ExitCode {
          provision-identity issue --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <dir> \
          --now-ms <ms> [--key-name <name>] [--ttl-s <n>]\n       \
          provision-identity ring --pki <dir> --identity <dir> --key-store <dir> --purpose <p> --generation <n> \
-         --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>]"
+         --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>]\n       \
+         provision-identity bootstrap --pki <dir> --tenant <name> --namespace <name> --principal <name> \
+         --bucket <name> --out-file <file> --now-ms <ms> [--ttl-s <n>]\n       \
+         (init also takes --tenant-bootstrap-member, with no value)"
     );
     ExitCode::from(2)
 }
@@ -121,6 +129,11 @@ fn flags(args: &[String]) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut it = args.iter();
     while let Some(k) = it.next() {
+        // the one switch (init): it takes no value
+        if k == "--tenant-bootstrap-member" {
+            out.push((k.clone(), String::new()));
+            continue;
+        }
         let v = it.next().ok_or_else(|| format!("{k} needs a value"))?;
         if !k.starts_with("--") {
             return Err(format!("unexpected {k}"));
@@ -168,18 +181,45 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     rng.fill(&mut member_id)
         .map_err(|_| "randomness".to_owned())?;
     member_id[0] |= 1;
+    let mut members = vec![BundleMember {
+        id: member_id,
+        node: member_id,
+        cert: member_cert.clone(),
+        capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
+    }];
+    // S1.23 P9: a separate key for the first-tenant statement, never the admission member's (SEAM-13 one key per use)
+    let boot = if get(f, "--tenant-bootstrap-member").is_ok() {
+        let p8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| "tenant-bootstrap key".to_owned())?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, p8.as_ref())
+            .map_err(|_| "tenant-bootstrap key".to_owned())?;
+        let cert = root.issue_leaf(
+            key.public_key().as_ref(),
+            "nv-stx tenant-bootstrap member",
+            None,
+            now - SKEW_S,
+            now + CA_LIFETIME_S,
+        )?;
+        let mut id = [0u8; 16];
+        rng.fill(&mut id).map_err(|_| "randomness".to_owned())?;
+        id[0] |= 1;
+        members.push(BundleMember {
+            id,
+            node: id,
+            cert: cert.clone(),
+            capabilities: vec![Capability::TenantBootstrap],
+        });
+        Some((p8, cert))
+    } else {
+        None
+    };
     let content = TrustBundleContent {
         trust_domain: td.to_owned(),
         cluster_id: cluster,
         generation: 1,
         issued_at_ms: now_ms,
         planes: vec![(Plane::Svc, vec![svc_ca.cert_der().to_vec()])],
-        members: vec![BundleMember {
-            id: member_id,
-            node: member_id,
-            cert: member_cert.clone(),
-            capabilities: vec![Capability::AdmissionSign, Capability::FeedSign],
-        }],
+        members,
         feed_signers: vec![member_spki],
         retired: Vec::new(),
         min_peer_bundle: 1,
@@ -195,6 +235,10 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     write_new(&pki.join("svc-ca.der"), svc_ca.cert_der())?;
     write_new(&pki.join("member.p8"), member_p8.as_ref())?;
     write_new(&pki.join("member.der"), &member_cert)?;
+    if let Some((p8, cert)) = &boot {
+        write_new(&pki.join("bootstrap.p8"), p8.as_ref())?;
+        write_new(&pki.join("bootstrap.der"), cert)?;
+    }
     write_new(&pki.join("trust-bundle.cbor"), &bundle)?;
     write_new(
         &pki.join("root-pin.hex"),
@@ -449,6 +493,59 @@ fn ring(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// S1.23 P9: signs the first-tenant statement with `bootstrap.p8` (the bundle's tenant-bootstrap member, `init
+/// --tenant-bootstrap-member`) for the bundle's trust domain and cluster, valid from `--now-ms` for `--ttl-s` (at most
+/// the statement's one hour), and checks it with `verify_bootstrap` under the verified bundle before writing it.
+fn bootstrap(f: &[(String, String)]) -> Result<(), String> {
+    let pki = PathBuf::from(get(f, "--pki")?);
+    let out_file = PathBuf::from(get(f, "--out-file")?);
+    let now_ms: u64 = get(f, "--now-ms")?
+        .parse()
+        .map_err(|_| "--now-ms: a number")?;
+    let ttl_ms = match get(f, "--ttl-s") {
+        Ok(v) => v
+            .parse::<u64>()
+            .map_err(|_| "--ttl-s: a number")?
+            .saturating_mul(1000),
+        Err(_) => nv_stx_identity::bootstrap::MAX_LIFETIME_MS,
+    };
+    let bundle_bytes = read(&pki.join("trust-bundle.cbor"))?;
+    let root_der = read(&pki.join("root.der"))?;
+    let pin = cert_spki_sha256(&root_der).ok_or("root.der")?;
+    let bundle =
+        verify_trust_bundle(&bundle_bytes, &pin).map_err(|e| format!("trust-bundle.cbor: {e}"))?;
+    let p8 = zeroize::Zeroizing::new(read(&pki.join("bootstrap.p8"))?);
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &p8)
+        .map_err(|_| "bootstrap.p8: not a P-256 key".to_owned())?;
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "randomness".to_owned())?;
+    let s = nv_stx_identity::bootstrap::TenantBootstrap {
+        trust_domain: bundle.trust_domain().to_owned(),
+        cluster_id: bundle.cluster_id(),
+        tenant_name: get(f, "--tenant")?.to_owned(),
+        namespace_name: get(f, "--namespace")?.to_owned(),
+        principal_name: get(f, "--principal")?.to_owned(),
+        bucket_name: get(f, "--bucket")?.to_owned(),
+        nonce,
+        issued_at_ms: now_ms,
+        not_after_ms: now_ms.saturating_add(ttl_ms),
+    };
+    let bytes = nv_stx_identity::bootstrap::sign_bootstrap(&s, |tbs| {
+        key.sign(&SystemRandom::new(), tbs)
+            .ok()
+            .map(|sig| sig.as_ref().to_vec())
+    })
+    .map_err(|e| format!("statement: {e}"))?;
+    // never leave a statement storage would refuse
+    nv_stx_identity::bootstrap::verify_bootstrap(&bytes, &bundle, now_ms)
+        .map_err(|e| format!("statement does not verify under trust-bundle.cbor: {e}"))?;
+    write_new(&out_file, &bytes)?;
+    println!("bootstrap statement {} bytes", bytes.len());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -462,6 +559,7 @@ fn main() -> ExitCode {
         "init" => init(&f),
         "issue" => issue(&f),
         "ring" => ring(&f),
+        "bootstrap" => bootstrap(&f),
         c => return usage(&format!("unknown command {c}")),
     };
     match r {
@@ -484,6 +582,85 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<(String, String)> {
         flags(&v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// S1.23 P9. ALLOW: `init --tenant-bootstrap-member` then `bootstrap` writes a statement that verifies under the
+    /// bundle, signed by the tenant-bootstrap member (never the admission member). DENY: without the switch there is no
+    /// `bootstrap.p8` and `bootstrap` refuses; a statement checked at a time past its window is refused.
+    #[test]
+    fn init_with_a_bootstrap_member_then_bootstrap_verifies() {
+        let dir = std::env::temp_dir().join(format!("nvstx-provision-boot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = "1800000000000";
+        let init_args = |pki: &Path, boot: bool| {
+            let mut v = vec![
+                "--pki".to_owned(),
+                pki.to_str().unwrap().to_owned(),
+                "--trust-domain".to_owned(),
+                "prod".to_owned(),
+                "--cluster-id".to_owned(),
+                "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c".to_owned(),
+                "--now-ms".to_owned(),
+                now.to_owned(),
+            ];
+            if boot {
+                v.push("--tenant-bootstrap-member".to_owned());
+            }
+            flags(&v).unwrap()
+        };
+        let boot_args = |pki: &Path, out: &Path| {
+            s(&[
+                "--pki",
+                pki.to_str().unwrap(),
+                "--tenant",
+                "acme",
+                "--namespace",
+                "acme-ns",
+                "--principal",
+                "acme-root",
+                "--bucket",
+                "acme-data",
+                "--out-file",
+                out.to_str().unwrap(),
+                "--now-ms",
+                now,
+            ])
+        };
+        let pki = dir.join("pki");
+        init(&init_args(&pki, true)).unwrap();
+        let out = dir.join("statement");
+        bootstrap(&boot_args(&pki, &out)).unwrap();
+        let bundle = verify_trust_bundle(
+            &read(&pki.join("trust-bundle.cbor")).unwrap(),
+            &cert_spki_sha256(&read(&pki.join("root.der")).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let bytes = read(&out).unwrap();
+        let v = nv_stx_identity::bootstrap::verify_bootstrap(&bytes, &bundle, 1_800_000_000_000)
+            .unwrap();
+        assert_eq!(v.statement().bucket_name, "acme-data");
+        let boot_member = bundle
+            .content()
+            .members
+            .iter()
+            .find(|m| m.capabilities == vec![Capability::TenantBootstrap])
+            .unwrap();
+        assert_eq!(v.signer(), boot_member.id);
+        assert!(
+            nv_stx_identity::bootstrap::verify_bootstrap(
+                &bytes,
+                &bundle,
+                1_800_000_000_000 + 3_600_000
+            )
+            .is_err(),
+            "past its window"
+        );
+
+        let plain = dir.join("pki-plain");
+        init(&init_args(&plain, false)).unwrap();
+        assert!(!plain.join("bootstrap.p8").exists());
+        assert!(bootstrap(&boot_args(&plain, &dir.join("statement-2"))).is_err());
     }
 
     /// ALLOW: init then issue for storage and lb yields identities `service_identity::load` accepts (the tool's own

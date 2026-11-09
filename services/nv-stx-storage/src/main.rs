@@ -10,14 +10,15 @@
 //! the acceptor keeps answering every REQUEST `METHOD_UNSUPPORTED` until D9-4 wires the exec server.
 #![forbid(unsafe_code)]
 
-// P3a of the product data path: built in every build. A product build has the product identity (`[identity.store]`) but
-// no SEAM-06 trusted time yet (P8), so it starts no acceptor: `serve` refuses the store (78, OD-LK-25) and keeps D9-1a's
-// accept-and-close otherwise
+// P3a of the product data path: built in every build. A product build checks the product identity (`[identity.store]`)
+// at start (P9, `product_start`) but starts no acceptor yet (P3b): it keeps D9-1a's accept-and-close
 #[cfg_attr(
     not(feature = "bed-file-identity"),
-    allow(dead_code, reason = "a product start runs no acceptor until P8")
+    allow(dead_code, reason = "a product start runs no acceptor until P3b")
 )]
 mod acceptor;
+// S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
+mod product_start;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
