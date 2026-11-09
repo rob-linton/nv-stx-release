@@ -217,13 +217,18 @@ def build(d, opts):
     if o.get("known_file", True):
         write(os.path.join(mnt, ".nvmeof-write-test"), "known\n")
     cr = os.path.join(stub, "card", "root")
-    write(os.path.join(cr, "proc", "cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 nr_cpus=8 quiet\n")
-    write(os.path.join(cr, "etc", "default", "grub"), 'GRUB_CMDLINE_LINUX="nr_cpus=8"\n')
-    write(os.path.join(cr, "boot", "grub", "grub.cfg"), "linux /vmlinuz nr_cpus=8\n")
+    # `ramp_cores` n: the operator's core-count ramp (9 Nov 2026): nr_cpus gone from the boot line and grub, all 16
+    # cores present, cpu0..cpu<n-1> online (bf3-cpu-limit still boots at 8)
+    ramp = o.get("ramp_cores")
+    lim = "" if ramp else " nr_cpus=8"
+    write(os.path.join(cr, "proc", "cmdline"), f"BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2{lim} quiet\n")
+    write(os.path.join(cr, "etc", "default", "grub"), f'GRUB_CMDLINE_LINUX="{lim.strip()}"\n')
+    write(os.path.join(cr, "boot", "grub", "grub.cfg"), f"linux /vmlinuz{lim}\n")
     # root 0600 on the card: a plain read is refused, only the stub sudo below reads it
     os.chmod(os.path.join(cr, "boot", "grub", "grub.cfg"), 0)
     for k in ("possible", "present", "online"):
-        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), "0-7\n")
+        cpus = "0-7" if not ramp else (f"0-{ramp - 1}" if k == "online" else "0-15")
+        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), cpus + "\n")
     write(os.path.join(cr, "etc", "default", "bf3-cpu-limit"), "BF3_ONLINE_CPUS=8\n")
     write(os.path.join(cr, "proc", "sys", "kernel", "random", "boot_id"), "3f1e0c56-0000-4000-8000-000000000001\n")
     write(os.path.join(cr, "proc", "net", "dev"), "Inter-|   Receive |  Transmit\n face |bytes packets\n"
