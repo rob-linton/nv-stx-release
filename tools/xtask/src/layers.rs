@@ -9369,6 +9369,8 @@ mod tests {
             ("src/authority.rs:", "its marker is Storage"),
             ("src/any.rs:", "outside src/ids.rs"),
             ("src/wrap.rs:", "its marker is Storage"),
+            // P9 9b-2 (#1769 M1): a generic kind outside the bootstrap funnel could carry the first tenant's pair
+            ("src/wrap.rs:", "without a concrete kind marker"),
         ];
         assert_eq!(got.len(), want.len(), "{got:#?}");
         for (at, what) in want {
