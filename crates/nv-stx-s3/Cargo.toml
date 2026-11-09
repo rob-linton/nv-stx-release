@@ -17,6 +17,8 @@ nv-stx-dcbor  = { workspace = true }
 # SEAM-07 §3.6.3, §3.9 (C2): the adapter's skew check takes SEAM-06 `QualifiedNow`, over the SEAM-01-listed same-layer
 # edge nv-stx-s3 -> nv-stx-locks (schemas/workspace/layers.toml L2)
 nv-stx-locks  = { workspace = true }
+# SEAM-18 §3.2 INV-TEL-07 (CT-TEL-03): SigningKeyGrant is NeverEmit; L2 -> L1 downward edge (prost and tracing only)
+nv-stx-telemetry = { workspace = true }
 
 [lints]
 workspace = true

@@ -17,8 +17,12 @@ mod signing;
 // WP-D0-16 P5-3a: the lb's SEAM-19 §3.10 effective configuration (`nv-stx.lb-config.v1`)
 mod config;
 
-// WP-D0-16 P5-3c-1: the bed admission files, checked at load (SEAM-13 §3.15a); bed builds only (INV-ID-56)
-#[cfg(feature = "bed-file-identity")]
+// WP-D0-16 P5-3c-1: the bed admission files, checked at load (SEAM-13 §3.15a; their decoder bed builds only,
+// INV-ID-56); P3a of the product data path: the product identity (`identity.store`) in every build
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "a product start runs no session until P8")
+)]
 mod admission;
 // WP-D0-11 PR-3: the bed's nvstx.log.v1 log and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
@@ -27,7 +31,8 @@ mod bed_log;
 #[cfg(feature = "bed-file-identity")]
 mod bed_spans;
 
-// WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6); bed builds only (XO D-R3)
+// WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6); bed builds only (XO D-R3). P3a: it runs on
+// `admission::Identity`, bed or product; a product build links none of its dependencies until P8 (OD-LK-25)
 #[cfg(feature = "bed-file-identity")]
 mod session;
 
@@ -63,14 +68,22 @@ const EXIT_USAGE: u8 = 64;
 const EXIT_SOFTWARE: u8 = session::EXIT_SOFTWARE;
 /// Configuration invalid: never restarted (`RestartPreventExitStatus=64 69 78`).
 const EXIT_CONFIG: u8 = 78;
-/// The wait between attempts to re-establish a storage session lost after READY.
+/// The first wait between attempts to re-establish a storage session lost after READY; each later wait doubles, up to
+/// [`SESSION_RETRY_MAX`].
 #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
 const SESSION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
-/// How long a storage session lost after READY may take to re-establish (#830 review MED-1). Past it (a rotated storage
-/// certificate, a storage that stays down) the lb withdraws READY (`STOPPING=1`) and exits 75, so its supervisor
-/// restarts it and READY is earned again, never READY and failing indefinitely. Every attempt is cut at this deadline.
+/// The longest wait between re-establish attempts (q81: a storage that comes back is served again within this).
 #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
-const SESSION_REESTABLISH_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const SESSION_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(8);
+/// One re-establish attempt is cut here, so a storage that accepts and never answers cannot stall the retries.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const SESSION_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a storage session lost after READY may stay down before the lb reports itself degraded (`STATUS=`, one
+/// ERROR). q81 (XO, 9 November 2026) replaced #830 review MED-1's exit 75 at this point: a restart left clients with
+/// refused connections for the outage, where a running lb answers each request a clean 503 with Retry-After and is
+/// served again, with no restart, as soon as the session forms.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const SESSION_DEGRADED_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// The storage sessions that carry META only, beside an exec pool of more than one session. Storage answers META on a
 /// session's own thread, so on a session shared with exec work a lookup waited behind that work (b1, c32 1 MiB PUT:
 /// `ReadPolicyState` 26 ms p50 / 109 ms p90 at the lb against a 5.7 ms serve, authorization 92 / 180 ms; with these,
@@ -98,6 +111,20 @@ fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<us
         ((i < n_exec).then_some(i), i.checked_sub(n_exec))
     } else {
         (Some(i), Some(i))
+    }
+}
+
+/// q81 (#1666 review MED-2, raised to HIGH by the XO): `lose` is called with the index of every session task that has
+/// ended, so its places are marked lost at once. While the supervise loop retries one lost session, no other dead
+/// session keeps drawing traffic (the pool picks the least-loaded place, and a dead one's relays fail at once, so it
+/// would stay the least loaded). A task still running is left alone; an ended one is still re-established when the
+/// loop reaches it, and marking a place twice is harmless.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+fn sweep_finished<T>(tasks: &[tokio::task::JoinHandle<T>], mut lose: impl FnMut(usize)) {
+    for (j, t) in tasks.iter().enumerate() {
+        if t.is_finished() {
+            lose(j);
+        }
     }
 }
 
@@ -203,7 +230,8 @@ fn start_client(_cfg: &config::LbConfig, _start: &Start) -> u8 {
 /// session's inputs, the `lb.s3` inputs and `NOTIFY_SOCKET`; a refusal is 78, before any HELLO or bind), then on the
 /// service runtime: the storage session (75 for no session, 70 for a local failure), the `lb.s3` bind (78 or 70), and
 /// only then `READY=1`. After READY: a stop signal is `STOPPING=1`, GOAWAY on the session, the listener closed, exit 0;
-/// a lost session is exit 75.
+/// with CP-021 a lost session is re-established in its place with no exit (q81), and in the zero-plugin build a lost
+/// session is exit 75.
 #[cfg(feature = "bed-file-identity")]
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let id = match loaded(cfg, start.session.uids) {
@@ -428,11 +456,25 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let (me, ins, params) = (&id, &inputs, &start.session);
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
-            // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place,
-            // retried each second until it forms, a stop arrives or SESSION_REESTABLISH_BUDGET is spent (then READY is
-            // withdrawn and the lb exits 75); its place is passed over meanwhile and the other sessions keep serving.
-            // A stop still ends the lb (exit 0).
+            // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
+            // its place is passed over meanwhile and the other sessions keep serving. q81 (XO, 9 November 2026: during
+            // an outage clients get a clean S3 503 with Retry-After, never a refused connection): the retries never
+            // end and the lb never exits for a storage that stays away. They back off from SESSION_RETRY to
+            // SESSION_RETRY_MAX; past SESSION_DEGRADED_AFTER the lb reports itself degraded (`STATUS=`, one ERROR) and
+            // lb.s3 stays open, answering 503, until the session forms again. A stop still ends the lb (exit 0).
+            let note = &notifier;
             let supervise = async move {
+                let mut degraded = false;
+                // marks session `j`'s places lost (its exec place, its META place, or both when shared)
+                let mark = |j: usize| {
+                    let (x, m) = places(j, n_exec, !shared);
+                    if let Some(x) = x {
+                        pool_places.mark_lost(x);
+                    }
+                    if let Some(m) = m {
+                        meta_places.mark_lost(m);
+                    }
+                };
                 loop {
                     let (i, held) = std::future::poll_fn(|cx| {
                         for (i, t) in tasks.iter_mut().enumerate() {
@@ -451,29 +493,27 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     })
                     .await;
                     let lost = match held {
-                        session::Held::Stopped => break (session::Held::Stopped, false),
+                        session::Held::Stopped => break session::Held::Stopped,
                         session::Held::Lost(e) if *stop_watch.borrow() => {
-                            break (session::Held::Lost(e), false);
+                            break session::Held::Lost(e);
                         }
                         session::Held::Lost(e) => e,
                     };
                     lost.log("ready");
                     // #830 review MED-2: the lost place is passed over until it is replaced, so the gap's requests go
-                    // to the live sessions (a META-only session has a META place only, an exec one an exec place only)
+                    // to the live sessions (a META-only session has a META place only, an exec one an exec place only);
+                    // q81 (#1666 MED-2): so is every other session that has ended meanwhile, not only this one
                     let (exec_at, meta_at) = places(i, n_exec, !shared);
-                    if let Some(x) = exec_at {
-                        pool_places.mark_lost(x);
-                    }
-                    if let Some(m) = meta_at {
-                        meta_places.mark_lost(m);
-                    }
+                    mark(i);
+                    sweep_finished(&tasks, &mark);
                     tracing::warn!(
                         session = i,
                         "storage session lost after READY: lb.s3 keeps serving and the session is re-established"
                     );
-                    // #830 review MED-1: bounded by SESSION_REESTABLISH_BUDGET; Err(true) is the budget spent,
-                    // Err(false) a stop
-                    let deadline = tokio::time::Instant::now() + SESSION_REESTABLISH_BUDGET;
+                    // q81: retried until it forms or a stop arrives (`None`), never given up; each attempt is cut at
+                    // SESSION_ATTEMPT_BUDGET so a storage that accepts and never answers cannot stall the retries
+                    let lost_at = tokio::time::Instant::now();
+                    let mut wait = SESSION_RETRY;
                     // a session with an exec place is re-formed as an exec session, a META-only one as META-only
                     let kind = if exec_at.is_some() {
                         session::SessionKind::Exec
@@ -482,31 +522,40 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     };
                     let again = loop {
                         tokio::select! {
-                            r = session::establish_as(me, ins, params, kind) => match r {
-                                Ok(r) => break Ok(r),
-                                Err(e) => e.log("re-establish"),
+                            r = tokio::time::timeout(
+                                SESSION_ATTEMPT_BUDGET,
+                                session::establish_as(me, ins, params, kind),
+                            ) => match r {
+                                Ok(Ok(r)) => break Some(r),
+                                Ok(Err(e)) => e.log("re-establish"),
+                                Err(_) => tracing::warn!(
+                                    session = i,
+                                    budget_s = SESSION_ATTEMPT_BUDGET.as_secs(),
+                                    "a storage session re-establish attempt timed out"
+                                ),
                             },
-                            _ = stop_watch.wait_for(|s| *s) => break Err(false),
-                            () = tokio::time::sleep_until(deadline) => break Err(true),
+                            _ = stop_watch.wait_for(|s| *s) => break None,
                         }
-                        tokio::select! {
-                            () = tokio::time::sleep(SESSION_RETRY) => {}
-                            _ = stop_watch.wait_for(|s| *s) => break Err(false),
-                            () = tokio::time::sleep_until(deadline) => break Err(true),
-                        }
-                    };
-                    let r = match again {
-                        Ok(r) => r,
-                        Err(false) => break (session::Held::Stopped, false),
-                        Err(true) => {
+                        // q81 (#1666 MED-2): a session that ended while this one is retried is passed over at once
+                        sweep_finished(&tasks, &mark);
+                        if !degraded && lost_at.elapsed() >= SESSION_DEGRADED_AFTER {
+                            degraded = true;
                             tracing::error!(
                                 session = i,
-                                budget_s = SESSION_REESTABLISH_BUDGET.as_secs(),
-                                "storage session not re-established within its budget: READY withdrawn (STOPPING=1), \
-                                 exit 75 for a supervisor restart"
+                                after_s = SESSION_DEGRADED_AFTER.as_secs(),
+                                "storage session not re-established: lb degraded, lb.s3 stays open and answers 503 \
+                                 (Retry-After) while the session is retried"
                             );
-                            break (session::Held::Lost(session::SessionError::Timeout), true);
+                            notify_status(note, "degraded: storage session down, lb.s3 answers 503 while it is re-established");
                         }
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {}
+                            _ = stop_watch.wait_for(|s| *s) => break None,
+                        }
+                        wait = wait.saturating_mul(2).min(SESSION_RETRY_MAX);
+                    };
+                    let Some(r) = again else {
+                        break session::Held::Stopped;
                     };
                     let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                     if let Some(x) = exec_at {
@@ -519,6 +568,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         *slot = tokio::spawn(t);
                     }
                     tracing::info!(session = i, "storage session re-established");
+                    if degraded {
+                        degraded = false;
+                        tracing::info!(session = i, "lb no longer degraded: storage session re-established");
+                        notify_status(note, "serving");
+                    }
                 }
             };
             let stop_all = async move {
@@ -527,18 +581,13 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             tokio::pin!(supervise, serving, stop_all);
             let mut stopping = false;
-            let (h, withdraw) = loop {
+            loop {
                 tokio::select! {
                     h = &mut supervise => break h,
                     never = &mut serving => match never {},
                     () = &mut stop_all, if !stopping => stopping = true,
                 }
-            };
-            if withdraw {
-                // per SEAM-19 §3.12, no READY without a session: STOPPING=1 withdraws it before the exit (75)
-                notify_stopping(&notifier);
             }
-            h
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {
@@ -571,6 +620,14 @@ fn notify_stopping(n: &nv_stx_runtime::notify::Notifier) {
     }
 }
 
+/// `STATUS=` (SEAM-19 §3.12): the supervisor's view of a running lb (q81: degraded while a storage session is down).
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
+    if let Err(e) = n.status(status) {
+        tracing::warn!(error = %e, "STATUS= cannot be sent");
+    }
+}
+
 /// Resolves on the first stop signal (a reload is not a stop, and this service has none).
 #[cfg(feature = "bed-file-identity")]
 async fn stopped(signals: &mut nv_stx_runtime::service::ShutdownSignals) {
@@ -588,7 +645,7 @@ async fn stopped(signals: &mut nv_stx_runtime::service::ShutdownSignals) {
 fn loaded(
     cfg: &config::LbConfig,
     uids: config::UidView,
-) -> Result<admission::BedIdentity, config::LbConfigError> {
+) -> Result<admission::Identity, config::LbConfigError> {
     tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
     let now_ms = admission::system_now_ms()?;
     let id = admission::load(&cfg.identity, uids, now_ms)?;
@@ -691,10 +748,10 @@ impl FrontInputs {
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
 fn front_end_inputs(
     cfg: &config::LbConfig,
-    id: &admission::BedIdentity,
+    id: &admission::Identity,
     start: &Start,
 ) -> Result<FrontInputs, config::LbConfigError> {
-    let trust_domain = id.signers.trust_domain();
+    let trust_domain = id.peers.trust_domain.as_str();
     #[cfg(test)]
     let trust_domain = start.trust_domain.unwrap_or(trust_domain);
     #[cfg(not(test))]
@@ -730,13 +787,12 @@ fn front_end_inputs(
     }
     // SEAM-14 INV-AUZ-13: an S3 principal acts under the cluster the lb was admitted to (the admission signers', whose
     // decoder already refuses an all-zero id), never a node's
-    let cluster =
-        nv_stx_types::id::ClusterId::from_bytes(*id.signers.cluster_id()).map_err(|_| {
-            config::field(
-                "identity.files",
-                "the admission signers name an all-zero cluster",
-            )
-        })?;
+    let cluster = nv_stx_types::id::ClusterId::from_bytes(id.peers.cluster_id).map_err(|_| {
+        config::field(
+            "identity.files",
+            "the admission signers name an all-zero cluster",
+        )
+    })?;
     // interim (P5-3d-2): the adapter is named by the role release's digest until the lb's build record is readable at
     // run time; one CP-021 instance per process
     let adapter = nv_stx_cp_021_s3::adapter::Cp021Adapter::new(
@@ -796,7 +852,7 @@ fn cuobject_provider(
 /// The META-only sessions: how many beside a pool, and where a re-established session goes.
 #[cfg(all(test, feature = "bed-file-identity", feature = "provider-cp-021"))]
 mod meta_sessions {
-    use super::{META_SESSIONS, config::MAX_EXEC_SESSIONS, meta_sessions, places};
+    use super::{META_SESSIONS, config::MAX_EXEC_SESSIONS, meta_sessions, places, sweep_finished};
 
     #[test]
     fn a_pool_gets_meta_only_sessions_and_a_lone_session_shares() {
@@ -822,6 +878,43 @@ mod meta_sessions {
         assert_eq!(places(35, 32, true), (None, Some(3)));
         // shared: a single session is both
         assert_eq!(places(0, 1, false), (Some(0), Some(0)));
+    }
+
+    /// q81 (#1666 MED-2): two sessions that end together are both passed over at the first wake, not one per
+    /// re-establish, so every pick goes to the one healthy place while both are down.
+    #[test]
+    fn two_places_down_at_once_are_both_marked_lost_and_traffic_goes_to_the_healthy_one() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let down_a = tokio::spawn(async {});
+            let healthy = tokio::spawn(std::future::pending::<()>());
+            let down_b = tokio::spawn(async {});
+            while !(down_a.is_finished() && down_b.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+            let tasks = vec![down_a, healthy, down_b];
+            let pool = crate::pipeline::exec::ExecPool::new(vec![10_u32, 11, 12]).unwrap();
+            assert!(!pool.any_lost());
+            let mut swept = Vec::new();
+            sweep_finished(&tasks, |j| {
+                swept.push(j);
+                if let (Some(x), _) = places(j, 3, true) {
+                    pool.mark_lost(x);
+                }
+            });
+            assert_eq!(
+                swept,
+                vec![0, 2],
+                "both ended sessions, and only they, are swept"
+            );
+            assert!(pool.any_lost());
+            let held: Vec<u32> = (0..8).map(|_| *pool.pick()).collect();
+            assert_eq!(held, vec![11; 8], "every pick goes to the healthy place");
+            tasks[1].abort();
+        });
     }
 }
 

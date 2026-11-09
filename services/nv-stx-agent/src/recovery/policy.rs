@@ -371,6 +371,7 @@ pub(crate) fn event(
                 node_id: node.to_vec(),
                 service: "agent".into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         // SEAM-17 OD-MGT-13: only the uid-0 peer reaches the handler

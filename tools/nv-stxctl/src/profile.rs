@@ -13,8 +13,8 @@
 //! - Selection (S7-R2): `--profile <name>`, else `default_profile`, else none, which is explicit flags only, as before
 //!   profiles. `--endpoint`, `--ca-file` and `--output` override the profile's values one by one.
 //! - Tokens (S7-R3): with a profile and no `--token-file`, the token is `$XDG_STATE_HOME/nv-stxctl/<name>.token`
-//!   (else `$HOME/.local/state/nv-stxctl/<name>.token`), read under [`remote::load_token`]'s rules. The CLI never
-//!   writes a token.
+//!   (else `$HOME/.local/state/nv-stxctl/<name>.token`), read under [`remote::load_token`]'s rules. The CLI writes a
+//!   token only at `login` and removes it only at `logout` (WP-D1-14 task 2, `remote/login.rs`: 0600, atomic).
 //! - Authority (S7-R4): `--authority node|console|cluster` defaults to the profile's, else `node`. The endpoint fixes
 //!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
 //!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
@@ -378,11 +378,27 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         let slot = match a {
             "--profile" => &mut profile_flag,
             "--authority" => &mut authority_flag,
+            // WP-D1-14: `trust update`'s `--retry` is one token; the word after it is never its value
+            "--retry" => {
+                rest.push(a);
+                opts.push((a, None));
+                continue;
+            }
             _ => {
                 rest.push(a);
-                // every remote option takes a value: it stays with its option and is never read as a word
-                if a.starts_with("--") {
-                    let v = it.next().copied();
+                // WP-D1-14: `--wait[=<seconds>]` is one token and takes no separate value
+                if remote::is_wait_flag(a) {
+                    opts.push((a, None));
+                } else if a.starts_with("--") {
+                    // every other remote option takes a value (it stays with its option and is never read as a word),
+                    // except the console's value-less switches: reading the next argument as their value would hide
+                    // a following `--endpoint` or `--pin` from the retarget rule below and send the profile's token
+                    // to that target
+                    let v = if crate::console::VALUELESS_SWITCHES.contains(&a) {
+                        None
+                    } else {
+                        it.next().copied()
+                    };
                     rest.extend(v);
                     opts.push((a, v));
                 } else {

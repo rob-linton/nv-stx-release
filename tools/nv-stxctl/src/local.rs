@@ -8,10 +8,11 @@
 //!
 //! - The password is read from the TTY, typed twice with echo off, or from `--password-fd N`; never from an argument
 //!   (SEAM-17 INV-MGT-37). It travels only in the request body.
-//! - One `Idempotency-Key` per invocation: `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
+//! - One `Idempotency-Key` per invocation, from the CLI's one generator ([`idempotency_key`], `remote::idem`): per
+//!   SEAM-17 §3.24.1, `ik_` + 26 lowercase Crockford base32 digits of 16 bytes from the OS CSPRNG (SEAM-20 §3.16).
 //! - The agent decides who may claim from the socket's peer uid; the CLI asserts nothing about itself.
-//! - The response's tokens are not stored or printed: the token store arrives with `login` (S1.5 PR-3). The CLI prints
-//!   the administrator's account ID and the restricted session's ID and expiry.
+//! - The response's tokens are not stored or printed: `nv-stxctl login` (WP-D1-14 task 2) stores a session's token.
+//!   The CLI prints the administrator's account ID and the restricted session's ID and expiry.
 //! - Exit codes (SEAM-20 §3.26): 0 for 201; a problem exits by its kind and effect; no connection is 13; usage and an
 //!   unreadable password are 2.
 
@@ -199,27 +200,10 @@ fn password_from_tty() -> Result<String, String> {
     Ok(first)
 }
 
-/// `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
-pub(crate) fn idempotency_key() -> Result<String, String> {
-    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let mut raw = [0u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut raw))
-        .map_err(|e| format!("no random source for the Idempotency-Key: {e}"))?;
-    let n = u128::from_be_bytes(raw);
-    let key: String = (0..26u32)
-        .rev()
-        .map(|i| {
-            let shift = i.saturating_mul(5);
-            let digit = n.checked_shr(shift).unwrap_or(0) & 31;
-            ALPHABET
-                .get(usize::try_from(digit).unwrap_or(0))
-                .copied()
-                .map_or('0', char::from)
-        })
-        .collect();
-    Ok(format!("ik_{key}"))
-}
+/// The key for the local claim, `development` and `reprovision`: per SEAM-17 §3.24.1, the same generator `trust
+/// update` uses, `ik_` + 26 lowercase Crockford base32 digits of 16 bytes from the OS CSPRNG (SEAM-20 §3.16). A
+/// failed source is an `Err`, and the caller sends nothing.
+pub(crate) use crate::remote::idem::generate as idempotency_key;
 
 /// The request bytes.
 pub(crate) fn request(body: &[u8], key: &str) -> Vec<u8> {
@@ -435,17 +419,49 @@ mod tests {
         );
     }
 
+    /// Per SEAM-17 §3.24.1 and SEAM-20 §3.16, the shape every generated key has: `ik_`, then 26 digits of lowercase
+    /// Crockford base32 (no `i`, `l`, `o`, `u`) whose first is `0`-`7`, 29 bytes in all, accepted by the §3.14
+    /// validator. Written out here rather than read from `idem`, so a change to idem's alphabet fails it.
+    fn has_the_ik_shape(k: &str) -> bool {
+        const LOWER_CROCKFORD: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        k.len() == 29
+            && k.strip_prefix("ik_").is_some_and(|d| {
+                d.len() == 26
+                    && d.bytes().all(|b| LOWER_CROCKFORD.contains(&b))
+                    && d.bytes().next().is_some_and(|b| (b'0'..=b'7').contains(&b))
+            })
+            && nv_stx_mgmt_api::package::idempotency(k) == Ok(k)
+    }
+
+    /// WP-D1-14 (one generator): the key `node claim`, `node claim-info`, `development` and `reprovision` send
+    /// (`local::idempotency_key`) and the key `trust update` sends (`remote::idem::generate`) have the identical
+    /// format, and `local::idempotency_key` is that very function, not a second encoder.
     #[test]
-    fn the_idempotency_key_has_the_seam_20_form() {
-        let k = idempotency_key().unwrap();
-        assert_eq!(k.len(), 29, "{k}");
-        assert!(k.starts_with("ik_"));
-        assert!(
-            k[3..]
-                .bytes()
-                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+    fn every_call_site_key_has_the_one_ik_format() {
+        for _ in 0..64 {
+            let (local, remote) = (
+                idempotency_key().unwrap(),
+                crate::remote::idem::generate().unwrap(),
+            );
+            assert!(has_the_ik_shape(&local), "local: {local}");
+            assert!(has_the_ik_shape(&remote), "remote: {remote}");
+        }
+        // the re-export names the generator's own item, so both paths are one function
+        let (local, remote) = (
+            std::any::type_name_of_val(&idempotency_key),
+            std::any::type_name_of_val(&crate::remote::idem::generate),
         );
-        assert_ne!(k, idempotency_key().unwrap(), "one key per invocation");
+        assert_eq!(local, remote);
+        assert!(local.ends_with("remote::idem::generate"), "{local}");
+        // DENY: the retired uppercase form fails the shape, so the check is not vacuous
+        assert!(!has_the_ik_shape("ik_0123456789ABCDEFGHJKMNPQRS"));
+        assert!(!has_the_ik_shape(&format!("ik_8{}", "0".repeat(25))));
+    }
+
+    /// One key per invocation: two calls differ (16 fresh CSPRNG bytes each).
+    #[test]
+    fn the_idempotency_key_is_one_per_invocation() {
+        assert_ne!(idempotency_key().unwrap(), idempotency_key().unwrap());
     }
 
     #[test]

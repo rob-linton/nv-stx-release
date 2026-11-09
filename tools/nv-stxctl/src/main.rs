@@ -16,6 +16,7 @@
 
 mod console;
 mod core;
+mod core_update;
 mod development;
 mod local;
 mod profile;
@@ -65,6 +66,10 @@ fn main() -> ExitCode {
                 ExitCode::from(remote::EXIT_USAGE)
             }
         };
+    }
+    // WP-D1-03: `core update`, agent.admin.local only (no remote form)
+    if let Some(argv) = argv.as_deref().filter(|a| core_update::is_core_update(a)) {
+        return ExitCode::from(core_update::cli(argv, &mut stdout, &mut stderr));
     }
     // S1.6 S6-R27: `trust reprovision`, agent.admin.local only (no remote form)
     if let Some(argv) = argv.as_deref().filter(|a| reprovision::is_reprovision(a)) {

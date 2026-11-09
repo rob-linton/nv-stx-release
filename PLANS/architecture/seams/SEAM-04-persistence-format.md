@@ -766,7 +766,8 @@ pub fn span_len(prefix_len: u64, stored_length: u64, align: u32) -> Result<u64, 
 | 0x0005 | DEDUP_FINGERPRINT | no | no | only when CP-009 selected for the write | `alg u16 version u16 len u16 reserved u16 keyed_fingerprint[len ≤ 64]` | [PROPOSED] (OD-PF-13); keyed under the namespace fingerprint secret [ARCH] (MVP §10 L633) |
 | 0x0006 | MANIFEST_BINDING | yes | yes | `record_kind = 2` | `manifest_id[16] page_number u32 reserved u32 page_level u8 reserved[7]` (32 B); `page_number` is SEAM-02 `ManifestPageNo` (u32); reserved bytes must be 0 | [PROPOSED] |
 | 0x0007 | WRAPPED_DEK | yes | no | only when encrypted | `wrap_alg u16 wrapped_dek_len u16 reserved u32 key_id[16] key_version u64 wrapped_dek[wrapped_dek_len] sub-TLVs (PQ parameter/protocol identifiers)`; the wrap construction itself authenticates namespace, purpose, key/version and suite | [ARCH] authenticated wrapping (MVP §10 L713, L738); [PROPOSED] kept out of AAD so same-profile rewrap needs no re-encryption (MVP §10 L643) |
-| 0x0008-0x7FFF | reserved baseline | n/a | n/a | — | — | [PROPOSED] |
+| 0x0008 | OBJECT_META | yes | yes | only on a one-sync carrier record (the record that is the whole object; storage `object_meta_one_sync`, operator ruling q76) | §3.9.1 (v1 and v2, at most 7936 B) | [PROPOSED] (1.0, 9 November 2026) |
+| 0x0009-0x7FFF | reserved baseline | n/a | n/a | — | — | [PROPOSED] |
 | 0x8000-0x8FFF | confidential-layer authenticated extension context | set by writer | set by writer | never written by baseline | baseline readers: CRITICAL ⇒ reject `ProfileUnsupported` | [ARCH] reserved context (CONF §1.3 L74) |
 | 0xF000-0xFFFF | test-only | — | — | fixtures only | rejected on production-qualified pools | [PROPOSED] |
 
@@ -779,6 +780,102 @@ TLV rules tied to architecture statements:
 | DEDUP_FINGERPRINT is an internal keyed digest; it is never returned as an S3 ETag or substituted for full-object/part checksums, which SEAM-03/SEAM-07 keep in separate fields | [ARCH] | MVP §7 L528 |
 | Key/envelope TLVs (KEY_CONTEXT, WRAPPED_DEK, AEAD_PARAMS) are present only when the record is encrypted | [ARCH] | MKT §3 L125; CPD §4 L154 |
 | A TLV `flags` bit other than CRITICAL and IN_AAD is undefined, so it is a required bit of a newer writer. In a CRC-valid record or header image it is rejected with `PF_FORMAT_UNSUPPORTED`, never torn (§3.8, §5). TLV type 0 is never a TLV | [PROPOSED] (0.2, rulings on #57) | enforces INV-PF-04 |
+
+#### 3.9.1 OBJECT_META (0x0008)
+
+[PROPOSED] (1.0, 9 November 2026; option (A) of `PLANS/architecture/proposals/small-put-parity.md`, default ON by
+operator ruling q76; SEAM-04 owner lane nv-stx5; S6.20 E3a and the S4.6 tag set, lane nv-stx3, XO rulings of
+9 November 2026). OBJECT_META is a PUT's object metadata written into its own data segment after the PUT's verdict.
+Its presence in a CRC-verified record header is the commit mark, so the blocks hold what a crash replay publishes
+into the index. The TLV is CRITICAL and IN_AAD. The codec is `nv_stx_format::object_meta`; a reader built without
+it refuses the TLV as an unknown critical TLV (`PF_FORMAT_UNSUPPORTED`, INV-PF-04).
+
+**Value layout v1** (§3.1 conventions: little-endian, fixed width, then the variable parts in this order, no
+padding). The fixed part is 156 bytes:
+
+| Bytes | Field |
+|---|---|
+| 8 | magic `NVXOMETA` |
+| 2 | `version` = 1 |
+| 1 | `state`: 1 = committed (written only after the PUT's verdict); any other value is unsupported |
+| 1 | `carrier`: 0 = a separate commit record (the two-sync form; `records` lists every data record, at least one); 1 = the record carrying this TLV is the whole object (the one-sync form: the mark rides the data's own `fdatasync`; `records` is empty) |
+| 4 | reserved, zero |
+| 16 × 4 | `bucket`, `generation`, `commit_id`, `manifest_id` (SEAM-02 canonical bytes) |
+| 8 × 4 | `policy_generation`, `placement_generation`, `committed_at_ns` (i64), `logical_length` |
+| 32 | `sha256` of the payload |
+| 2 × 6 | `etag_len` (≤ 64), `key_len` (1..=1024), `content_type_len` (≤ 1024), `metadata_count`, `record_count`, `principal_len` (1..=128) |
+| … | `etag`, `key`, `content_type`, `principal` (the PUT's SEAM-02 DM-CBE `PrincipalContext`, opaque here), then per metadata entry `name_len u16, value_len u16, name, value`, then per record `record_id[16], locator[80]` (§3.14) |
+
+**Value layout v2.** `version` = 2. Three fixed fields follow the length block, so the fixed part is 190 bytes:
+
+| Bytes | Field |
+|---|---|
+| 16 | `request_id`: the PUT's SEAM-02 `RequestId` (its T1 audit event's `request_id` and `trace_id`, SEAM-18 INV-TEL-45); never all zero |
+| 16 | `audit_event_id`: the `AuditEventId` of the PUT's T1 `io.object.published` event, drawn before the answer (SEAM-18 INV-TEL-02); never all zero |
+| 2 | `tag_count` (0..=10): the size of the PUT's S4.6 `x-amz-tagging` set |
+
+Then v1's variable parts in v1's order (`etag`, `key`, `content_type`, `principal`, the metadata entries), then per
+tag `key_len u16` (1..=128), `value_len u16` (0..=256), `key`, `value`, in the PUT's order, then the records.
+
+| Rule | Tag |
+|---|---|
+| The value is at most 7936 bytes (`MAX_OBJECT_META_LEN`: the 8,192-byte header less the 192-byte fixed header, PROFILE_CONTEXT (48) and this TLV's own 8-byte header, rounded down to 8) in both versions | [PROPOSED] |
+| A decoder accepts version 1 (no audit fields, an empty tag set) and version 2; any other version is `PF_FORMAT_UNSUPPORTED` | [PROPOSED]; enforces INV-PF-04 |
+| The value decodes whole or not at all: any field out of its bounds (including `tag_count` over 10, a tag `key_len` of 0 or over 128, a `value_len` over 256), an all-zero v2 ID, a short value or bytes left over is `PF_FORMAT_UNSUPPORTED`. A damaged tag section never yields an accepted value with an empty or partial tag set | [PROPOSED]; enforces INV-PF-04 |
+| The codec applies no tag-set dedup or order rule; the lb refuses a duplicate key at admission, and the publication applies SEAM-03's tag-set rule | [PROPOSED] |
+| The writer writes v2 whenever it holds the audit fields; a tag set needs v2. A PUT whose v2 value would exceed the bound takes the two-sync path, with its tags and audit event published in the commit; it is never refused for size | [PROPOSED] |
+| The one-sync form is written only for an unencrypted bucket (`encryption = none`); the fields it holds are the ones SEAM-03's object version records hold, in the object's own namespace segment (INV-PF-06) | [PROPOSED] |
+| The current writer writes only `carrier` = 1. `carrier` = 0 (a commit record of the retired two-sync arm) still decodes; the replay refuses an unpublished one as the record's own content (`IO_INTEGRITY_FAILURE`), so it is quarantined after three attempts | [PROPOSED] |
+
+**Start replay of carriers** (SEAM-05 owns reconciliation; this records what the PF scan hands it) [PROPOSED]: the
+start's scan lists every committed OBJECT_META carrier. A carrier whose OBJECT_META does not decode stops that start
+attempt at that record, naming (segment, offset). A record refused for its own content on three consecutive start
+attempts is quarantined, and every other record publishes. A quarantined record is never published (in particular
+never published without its tags). Its segment stays off the replay floor (§3.9.2) and is held from this process's
+reclaim sweep (in memory; every start holds it again, since the segment stays off the floor).
+
+| Case | Quarantined region |
+|---|---|
+| A CRC-valid record the reader cannot accept (its length is trusted) | its own span only; the scan goes on at the next record |
+| A record whose prefix does not verify (its span is unknown) | the scan resyncs, and every record found after it in that segment is quarantined (S6.20 E5: a CRC is not a MAC) |
+| A segment header refused at offset 0 | the whole segment |
+
+Refusals that count as the record's own content (the allow-list; any other refusal, such as the metadata store, a
+guard or an ID draw, never counts toward quarantine):
+- a scan stop with `PF_FORMAT_UNSUPPORTED`, `PF_OWNERSHIP_MISMATCH` or `PF_LENGTH_OVERFLOW`;
+- an OBJECT_META that does not decode or validate, including carried IDs that do not decode;
+- a carried tag set that the publication's tag-set rule refuses (checked before the publication);
+- `IO_GENERATION_EXISTS` on publish: a different commit holds that generation. The record's own landed commit is
+  read as current or settled before any publish, so it never reaches this case.
+
+#### 3.9.2 Replay floor (`REPLAY.floor`)
+
+[PROPOSED] (1.0, 9 November 2026; S6.20 E5, #1651; SEAM-04 owner lane nv-stx5). The replay floor bounds the start's
+crash-replay scan by what can still be pending instead of by the pool. It lives at `a/<aa>/<allocation>/REPLAY.floor`
+and names the segments of one allocation that are closed for appends and whose every OBJECT_META carrier is settled
+(published, superseded or never answered). The codec is `nv_stx_format::replay_floor`; only a build with the
+object-meta feature reads or writes the file. Layout v1, little-endian, field by field, no padding:
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 8 | magic | `NVSTXRFL` |
+| 8 | 2 | `version` | 1 |
+| 10 | 2 | reserved | 0 |
+| 12 | 4 | `entry_count` | the number of 16-byte entries after the fixed part, at most 2^20 |
+| 16 | 16 | `allocation_id` | the allocation the floor belongs to; non-zero |
+| 32 | 8 | `allocation_generation` | the allocation generation it was written under |
+| 40 | 8 | `floor_seq` | one more on each write; diagnostics only, never orders anything |
+| 48 | 8 | `max_committed_at_ns` | i64: at least the newest `committed_at_ns` of any OBJECT_META in a listed segment (the commit clock's seed for what the start no longer reads) |
+| 56 | 8 | reserved | 0 |
+| 64 | 16 × n | `segment_id` | the settled segments, strictly ascending, each non-zero |
+| 64 + 16n | 4 | `crc32c` | over bytes `0 .. 64 + 16n` |
+
+| Rule | Tag |
+|---|---|
+| Classification follows §3.7 ("which field decides"): a file shorter than 68 bytes is torn; a failing CRC is a checksum mismatch; any rule broken in CRC-valid bytes (magic, version, reserved, `entry_count` against the length, the entry bound, a zero ID, entry order) is `PF_FORMAT_UNSUPPORTED` | [PROPOSED]; enforces INV-PF-04 |
+| Fail-safe: a missing or undecodable floor, or one of another allocation or allocation generation, means a full scan, never a skip. The floor only removes segments from the scan; a stale floor is only more scan | [PROPOSED] |
+| A segment is listed only when it is closed for appends and every carrier in it is settled. A segment with a damaged, quarantined or unverified region, or with a refused meta, is never listed. Today the rule is namespace-coarse: a start whose replay refused or quarantined any meta of a namespace lists none of that namespace's scanned segments | [PROPOSED] |
+| Written by the §3.5 protocol: a temporary file under `t/`, `fdatasync`, `renameat`, `fsync` of the allocation directory, `fsync` of `t/` | [PROPOSED] |
 
 ### 3.10 Code registry (`schemas/formats/pf-codes.v1.toml`)
 
@@ -2193,4 +2290,5 @@ Files that must change together when this seam changes (see router skill `nv-stx
 | 1.0 | 7 November 2026 | OD-PF-02 stays open with an updated interim that records the WP-M0-10 card measurement (lane nv-stx7; `m0-crypto-bench-1`, #982): `crc-fast` 14.4 GB/s and SHA-256 1.34 GB/s per A78AE core, known answers passing, and the crate qualification still owed a card run of `ct_pf_crc32c_differential` (the card answers cover only inputs of at most 32 bytes); clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | OD-PF-20: the decision cell carries its outcome record, the text of `tests/benchmarks/m0/xfs-METHOD.md` §4 (WP-M0-12 task 6), approved by the SEAM-04 owner (lane nv-stx5); SEAM-19 OD-DEP-20 points to it; clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | Contracts follow merged code; clarified in place at 1.0, all [PROPOSED]. (1) Pre-zeroed CP-014 segments (#1212, dac08e4f1; SEAM-04 owner lane nv-stx5 ruled 7 November 2026, text from lane nv-stx2): §3.7 Preallocation is zero-ahead by a per-lane background zeroer (4 MiB doubling to 64 MiB, at most two steps ahead, lazy on the first record of at most 2 MiB, its own open and `fdatasync`, a claimed 4 KiB-aligned range, no retry or poison on failure, stream lanes never), never `fallocate`; INV-PF-11 stays per record; no structure or format-version change. §3.7 end of log for the reclaim scan: a clean end only over an all-zero tail, anything else reported and never reclaimed. §3.19 torn tail followed by zeros as absent only after a RecordDirectory check (separate item, no code yet). §3.20 inspection reports the zero-tail length. §3.15 step 3 and the §3.18 stale-byte rule no longer name `fallocate`. (2) §3.17 step 4 (#1191, 515fe60eb, lane nv-stx4, XO ruling M1 (a); with SEAM-05 OD-IO-21): a whole-record read of a record longer than `MAX_READ_WINDOW` is issued as read-window range pieces with the range read's checks, the pieces' table CRCs combined in order equal to `payload_crc32c` (on a mismatch the last piece is not released); the trailer is checked on a window ending at the record's end (#1208, 8d8340df1) |
+| 1.0 | 9 November 2026 | Registers two stored formats before they ship; clarified in place at 1.0, all [PROPOSED]. SEAM-04 owner lane nv-stx5's ruling of 9 November 2026: "the OBJECT_META 0x0008 registration (§3.9 row and §3.9.1, v1 and v2, all [PROPOSED]) is approved … clarified in place at 1.0 (fragment 1.0-05) with no SEAM_VERSION move"; §5 is met because an older reader rejects the unknown critical TLV (INV-PF-04). Text from lane nv-stx3; XO: "a format must never ship unregistered". (1) §3.9: TLV 0x0008 OBJECT_META (CRITICAL, IN_AAD), only on a one-sync carrier record (operator ruling q76, `object_meta_one_sync` default ON); the reserved baseline range becomes 0x0009-0x7FFF. (2) New §3.9.1, the OBJECT_META value: layout v1 (fixed part 156 B) and v2 (190 B: v1 plus `request_id[16]`, `audit_event_id[16]` and `tag_count`, then a per-tag section of at most 10 tags, key 1..=128 B, value 0..=256 B, after the metadata entries; S6.20 E3a and the S4.6 tag set, #1661); at most 7936 B; versions 1 and 2 only; a whole-value decode, so any bound violation is `PF_FORMAT_UNSUPPORTED` and never a partial tag set; an oversized v2 value takes the two-sync path, never refused; one-sync only for unencrypted buckets; `carrier` 0 still decodes, and an unpublished one is quarantined. The start replay stops an attempt at a record refused for its own content (the allow-list: scan stops `PF_FORMAT_UNSUPPORTED`, `PF_OWNERSHIP_MISMATCH`, `PF_LENGTH_OVERFLOW`; an undecodable OBJECT_META; a carried tag set the publication's tag-set rule refuses; `IO_GENERATION_EXISTS`) and quarantines it after three attempts: its own span when its length is trusted, every later record in the segment after an unverified prefix, the whole segment for a refused header. A quarantined record is never published and is held off the replay floor and from the process's reclaim sweep (#1651, #1661). (3) New §3.9.2, the replay floor `a/<aa>/<allocation>/REPLAY.floor` v1 (S6.20 E5, #1651): a 64 B fixed part, ascending segment IDs, CRC-32C; §3.7 classification; fail-safe (anything else is a full scan); lists only closed, fully settled segments; written by the §3.5 protocol. No other structure, code or format version changes |
 <!-- nv-stx:seam-changelog end -->

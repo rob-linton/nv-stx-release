@@ -119,9 +119,10 @@ message AuditSource {
 }
 
 message LiveSource {
-  bytes node_id = 1;                            // 16 B NodeId
+  bytes node_id = 1;                            // 16 B NodeId; empty exactly when console_id is set
   string service = 2;                           // 1-32 B, the §3.4 `svc` value
   uint64 boot_epoch = 3;
+  bytes console_id = 4;                         // 16 B ConsoleId: a C1 (console store) event's producer, never a node
 }
 
 enum OriginalSource {
@@ -298,7 +299,12 @@ message AuditDetails {
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
+    ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
+    ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
+    ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
+    ConSourceChanged con_source_changed = 720915;                     // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
+    TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
 }
@@ -312,6 +318,7 @@ enum MgtOrigin {
   MGT_ORIGIN_LOCAL_SOCKET = 3;
   MGT_ORIGIN_CONSOLE_CHANNEL = 4;
   MGT_ORIGIN_RECOVERY = 5;
+  MGT_ORIGIN_HTTP_CONSOLE = 6;                  // the console's own console.api (C1)
 }
 
 // SEAM-17 §3.23's common management details, embedded in every mgt.* member.
@@ -431,6 +438,22 @@ message ConBindingRemoved {
   uint32 cause = 4;                             // 1-8, the 0x8023 key 11 claim-cause code
 }
 
+// con.desired_state.updated: an administrator replaced a registered card's desired state (SEAM-23 §3.15.2; nv-stx3's
+// ruling, 8 November 2026): which revision replaced which, without a join to the console's record.
+message ConDesiredStateUpdated {
+  uint64 from_revision = 1;                     // the revision replaced; 0 = absent (first PUT); a revision is never 0
+  uint64 to_revision = 2;                       // >= 1, > from_revision
+}
+
+// con.dev_session.invalidated: an accepted HELLO showed a pinned card at another epoch or out of development mode
+// (SEAM-23 §3.20.1; nv-stx3's ruling, 8 November 2026).
+message ConDevSessionInvalidated {
+  bytes node_id = 1;                            // 16 B, the card
+  uint64 pinned_epoch = 2;                      // >= 1, the session's pin for the card
+  uint64 observed_epoch = 3;                    // >= 1, the HELLO's development_epoch
+  uint32 observed_mode = 4;                     // 0-4, the HELLO's mode code (SEAM-23 §3.10.1 key 12)
+}
+
 // con.delegation.updated: the card applied a console's con.delegation.update, journalling 0x8021 keys 11 and 13 in the
 // same batch (SEAM-23 §3.13; nv-stx3's ruling R-C3-8). Never key material.
 message ConDelegationUpdated {
@@ -441,6 +464,20 @@ message ConDelegationUpdated {
   bytes approval_groups = 5;                    // 1-8 B, the console's approval set, one byte per SEAM-23 §3.5.3 code,
                                                 // strictly ascending
   bytes effective_groups = 6;                   // 0-8 B, approval ∩ the key-12 ceiling, strictly ascending (key 11)
+}
+
+// con.device_group.changed: an administrator created, renamed or deleted a device group (SEAM-23 §3.24; nv-stx3's
+// ruling D329g-R7). The group is the envelope's target; never its name.
+message ConDeviceGroupChanged {
+  uint32 change = 1;                            // 1-3: 1 created, 2 renamed, 3 deleted
+}
+
+// con.source.changed: an administrator created, updated or deleted a package source (SEAM-23 §3.16.1; nv-stx3's
+// ruling as SEAM-18 owner, 9 November 2026). The source is also the envelope's target. Identifiers only: never the
+// base URL, the allowed hosts or the credential reference (write-only, SEAM-17 INV-MGT-13).
+message ConSourceChanged {
+  bytes source_id = 1;                          // 16 B, the PackageSourceId (`po`)
+  uint32 change = 2;                            // 1-3: 1 created, 2 updated, 3 deleted
 }
 
 // --- SEAM-18 members ---
@@ -469,6 +506,12 @@ message TelAuditReserveTierChanged {
   ReserveTier from_tier = 1;                    // required
   ReserveTier to_tier = 2;                      // required, different from from_tier
   AuditReserve reserve = 3;                     // required
+}
+
+// tel.audit.refusal_ceiling_reached: the refused sign-in ceiling in force when it tripped; past it only the one
+// overflow record per kind per window is written.
+message TelAuditRefusalCeilingReached {
+  uint64 ceiling = 1;                           // >= 1
 }
 
 // --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---
@@ -515,10 +558,11 @@ enum ExternalStore {
   EXTERNAL_STORE_CONSOLE = 3;
 }
 
-// Each stream kind fixes its partition and position (SEAM-18 §3.5): T1 a 2-byte BE partition equal to
-// outbox.partition, with outbox; T2 a 2-byte BE partition, with head; S1 spool, J1 journal, K1/V1/C1 external with
-// store kms/verifier/console, each with an empty partition. Only canonical bytes decode: no unknown field, no default
-// written out, fields in number order (so SEAM-05 and SEAM-08 can store and compare them).
+// Each stream kind fixes its partition and position (SEAM-18 §3.5): T1 a 2-byte BE partition, with outbox (the
+// partition equal to outbox.partition) or carried (S6.20 E3b-1: no commit order yet); T2 a 2-byte BE partition, with
+// head; S1 spool, J1 journal, K1/V1/C1 external with store kms/verifier/console, each with an empty partition. Only
+// canonical bytes decode: no unknown field, no default written out, fields in number order (so SEAM-05 and SEAM-08
+// can store and compare them).
 message AuditRef {
   AuditStreamRef stream = 1;                    // required
   bytes event_id = 2;                           // 16 B, not all zero; required
@@ -528,6 +572,7 @@ message AuditRef {
     SpoolPosition spool = 5;
     JournalPosition journal = 6;
     ExternalPosition external = 7;
+    CarriedPosition carried = 8;                // T1 only
   }
 }
 
@@ -554,4 +599,10 @@ message JournalPosition {
 message ExternalPosition {
   ExternalStore store = 1;                      // required
   uint64 index = 2;
+}
+
+// S6.20 E3b-1: a T1 event durably admitted by the fdatasync of commit `commit_id`'s carrier record, before its outbox
+// commit order is assigned; a reader resolves it through SEAM-03 PublicationMarker(commit_id).
+message CarriedPosition {
+  bytes commit_id = 1;                          // 16 B SEAM-02 CommitId, not all zero; required
 }

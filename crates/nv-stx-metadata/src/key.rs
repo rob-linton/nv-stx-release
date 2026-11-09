@@ -73,6 +73,34 @@ pub enum TypedValue<'a> {
     Bytes(&'a [u8]),
 }
 
+/// An owned [`TypedValue`], for a typed key that outlives the value it was built from (IndexEntry `0x50`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum IndexValue {
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Timestamp(i64),
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
+impl IndexValue {
+    /// The borrowed form the key codec writes.
+    #[must_use]
+    pub fn as_typed(&self) -> TypedValue<'_> {
+        match self {
+            Self::Bool(b) => TypedValue::Bool(*b),
+            Self::I64(i) => TypedValue::I64(*i),
+            Self::U64(u) => TypedValue::U64(*u),
+            Self::F64(f) => TypedValue::F64(*f),
+            Self::Timestamp(t) => TypedValue::Timestamp(*t),
+            Self::Str(s) => TypedValue::Str(s),
+            Self::Bytes(b) => TypedValue::Bytes(b),
+        }
+    }
+}
+
 fn is_zero(id: &[u8; 16]) -> bool {
     id.iter().all(|b| *b == 0)
 }
@@ -418,6 +446,12 @@ impl<'a> KeyReader<'a> {
             Err(malformed("trailing bytes after the last component"))
         }
     }
+}
+
+/// A reader over tuple components `rest` that follow a prefix the caller already matched byte for byte (an index
+/// scan's fixed `bucket ‖ field ‖ value` prefix, whose typed value has no reader).
+pub(crate) fn tail_reader(rest: &[u8]) -> KeyReader<'_> {
+    KeyReader { rest }
 }
 
 /// Decodes and checks the common header of `key`, returning a reader positioned at the family tuple.
