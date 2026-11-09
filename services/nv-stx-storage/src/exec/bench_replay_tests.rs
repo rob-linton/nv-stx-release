@@ -859,6 +859,7 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
         }
         fn publish(&self, job: &Job) -> Result<(), NvStxError> {
             self.0.set(Some(Job {
+                tso_ordered: false,
                 ctx: job.ctx.clone(),
                 put: job.put.clone(),
                 verdict: job.verdict,
@@ -1329,23 +1330,23 @@ fn b_writes_sent_while_the_replay_runs_are_refused_and_nothing_is_lost_after_it(
 
 /// Residual (a) (XO HIGH, promotion): the host clock steps back across a restart by more than the downtime, and the
 /// key's current head was written on the NORMAL path (an inline PUT: no OBJECT_META, so the pool scan never sees its
-/// time). PD's TSO never goes back, so the start's seed from the TSO it already takes (physical time + the margin)
-/// puts every later commit time past that head: the later answered 1-sync overwrite wins, live (the head-age guard)
-/// and after a crash before its publication (the replay).
+/// time) at its TiKV commit TSO. PD's TSO never goes back, and since A2 an order stamp is the raw TSO (no seed, no
+/// lift), so a later write's stamp is past that head whatever the host clock did: the later answered 1-sync overwrite
+/// wins, live (the head-age guard) and after a crash before its publication (the replay). A head stamped from a wall
+/// clock (no TSO) never meets this guard: its next PUT takes two-sync (the permit view's `head_order`).
 #[test]
 fn a_a_backward_step_across_a_restart_never_loses_to_an_older_normal_path_head() {
     use super::bench_ack::publish_settled;
-    use super::route_put::{CommitClock, tso_seed_ns};
+    use super::route_put::tso_ns;
     const WALL: i64 = 1_762_646_400_000_000_000;
     // the previous process: an inline PUT of k committed at WALL + 10 s (its TiKV commit TSO then)
     let head_at = WALL + 10_000_000_000;
     let head_ms = u64::try_from(head_at / 1_000_000).unwrap();
     // restarted 1 s later with the host clock stepped back 11 s: wall = WALL; the TSO is past the head's commit
     let tso = ((head_ms + 1_000) << 18) | 7;
-    let clock = CommitClock::new();
-    // no OBJECT_META in the pool: the TSO alone seeds the clock
-    clock.observe(tso_seed_ns(tso));
-    let at = clock.issue(WALL);
+    // the answered overwrite's order stamp: the raw TSO, never the stepped-back host clock
+    let at = tso_ns(tso);
+    assert!(at > head_at);
     // live: the answered overwrite's background publication under the head-age guard
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1680,7 +1681,7 @@ fn published_then_crash_before_the_floor_advance_restarts_with_no_quarantine_and
 #[test]
 fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     use super::bench_ack::{replay_until_done, replay_write_gate, seed_commit_clock};
-    use super::route_put::{COMMIT_CLOCK, tso_seed_ns};
+    use super::route_put::{COMMIT_CLOCK, tso_ns};
     use nv_stx_rpc::proto::exec as px;
     use px::target_identity::Kind;
     let put = Kind::Put(px::PutTarget::default());
@@ -1702,7 +1703,7 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
             })?;
             assert_eq!(seeded, ts);
             assert!(
-                COMMIT_CLOCK.latest() >= tso_seed_ns(ts),
+                COMMIT_CLOCK.latest() >= tso_ns(ts),
                 "seeded before the replay"
             );
             replays += 1;
@@ -1712,4 +1713,156 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     );
     assert_eq!((reads, replays), (2, 1));
     assert_eq!(n.published, 1);
+}
+
+/// A publication port over every key's head: a one-sync publication (`publish_settled`) carries the head-age guard and
+/// replaces only an older stamp, as G3 on the locked head; an unconditional one (the two-sync path) replaces any head.
+/// A key's head in [`Heads`]: its generation, stamp and `tso_ordered`.
+type HeadRow = ([u8; 16], i64, bool);
+
+#[derive(Default)]
+struct Heads {
+    heads: std::sync::Mutex<HashMap<Vec<u8>, HeadRow>>,
+}
+
+impl super::put::Publish for Heads {
+    async fn publish(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        let mut heads = self.heads.lock().unwrap();
+        let key = req.put.key.as_bytes().to_vec();
+        match req.put.conditional {
+            PutCondition::HeadOlderThan(at) => {
+                if heads.get(&key).is_some_and(|h| h.1 >= at) {
+                    return Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build());
+                }
+            }
+            PutCondition::None => {}
+            _ => panic!("no conditional PUT here"),
+        }
+        heads.insert(
+            key,
+            (
+                *req.put.generation.as_bytes(),
+                req.committed_at_ns,
+                req.tso_ordered,
+            ),
+        );
+        Ok(nv_stx_object_io::pipeline::publication::PublishOutcome {
+            generation: req.put.generation,
+            version_seq: 1,
+            commit_id: req.commit_id,
+            commit_ts: 1,
+            superseded: None,
+            audit: None,
+        })
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("the arm never reconciles");
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
+}
+
+/// S6.22 slice A2 (XO required test 2): 64 one-sync PUTs run in parallel, half of them on one key and half on keys
+/// of their own, each in the route's order (its key's place first, `BenchPut::start`, then its order stamp from a TSO
+/// taken after it, `ordered_at_ns`), published by the background threads under the head-age guard. Every PUT gets
+/// a stamp of its own (raw TSOs, no process lift); each own-key PUT is its key's head; the shared key's head is its
+/// newest stamp; and a PUT of the shared key answered after all of them (the last acked) is then the head.
+#[test]
+fn a2_parallel_one_sync_puts_get_distinct_stamps_and_the_last_acked_is_the_head() {
+    use super::bench_ack::{BenchPut, BgPublish, READ_BARRIER, object_meta_gate};
+    use super::route_put::ordered_at_ns;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso;
+    use std::sync::Arc;
+    const N: u8 = 64;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let ack = object_meta_gate(None, true).unwrap();
+    let heads = Arc::new(Heads::default());
+    let bench = BenchPut {
+        ack: Arc::clone(&ack),
+        publisher: Arc::clone(&heads) as Arc<dyn BgPublish>,
+        live: None,
+        rt: rt.handle().clone(),
+        #[cfg(feature = "dev-failpoints")]
+        failpoints: Arc::default(),
+    };
+    let b: BucketId = tid(BUCKET);
+    let lease = tid(0x5E);
+    let shared = b"shared".to_vec();
+    let key_of = |g: u8| {
+        if g.is_multiple_of(2) {
+            shared.clone()
+        } else {
+            format!("own-{g}").into_bytes()
+        }
+    };
+    let put = |g: u8, key: &[u8]| -> i64 {
+        let slot = bench.start(b, key, lease).expect("an early place");
+        let at = ordered_at_ns(mem_tso());
+        let mut job = job_of(meta(BUCKET, key, g, at));
+        job.committed_at_ns = at;
+        job.tso_ordered = true;
+        slot.send(Box::new(job)).unwrap();
+        at
+    };
+    let stamps: Vec<(u8, i64)> = std::thread::scope(|s| {
+        let threads: Vec<_> = (1..=N)
+            .map(|g| {
+                let (put, key) = (&put, key_of(g));
+                s.spawn(move || (g, put(g, &key)))
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(ack.wait_bucket(b, READ_BARRIER));
+    let distinct: BTreeSet<i64> = stamps.iter().map(|(_, at)| *at).collect();
+    assert_eq!(
+        distinct.len(),
+        usize::from(N),
+        "every PUT has its own stamp"
+    );
+    {
+        let now = heads.heads.lock().unwrap();
+        for (g, at) in stamps.iter().filter(|(g, _)| !g.is_multiple_of(2)) {
+            assert_eq!(now[&key_of(*g)], (gen_id(*g), *at, true), "own key {g}");
+        }
+        let (newest, at) = stamps
+            .iter()
+            .filter(|(g, _)| g.is_multiple_of(2))
+            .max_by_key(|(_, at)| *at)
+            .unwrap();
+        assert_eq!(
+            now[&shared],
+            (gen_id(*newest), *at, true),
+            "the newest stamp is current"
+        );
+    }
+    let last = N + 1;
+    let at = put(last, &shared);
+    assert!(at > *distinct.last().unwrap(), "a later TSO, a later stamp");
+    assert!(ack.wait_bucket(b, READ_BARRIER));
+    assert_eq!(
+        heads.heads.lock().unwrap()[&shared],
+        (gen_id(last), at, true),
+        "the last acked PUT is the head"
+    );
 }
