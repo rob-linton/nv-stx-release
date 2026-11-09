@@ -68,4 +68,20 @@ base release declares none of them.
   path. Readiness, unsealed or not, is reported over the supervisor channel.
 - No unseal secret is ever kept beside the store, so the unit never passes shares itself (SEAM-22).
 
-Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14.
+## storage/: the worker slots' records and polkit rule (SEAM-19 §3.4, §3.5, §3.8; OD-DEP-06)
+
+What the storage release carries so that nv-stx-storage, which holds no capability, can run plugin and preview workers
+as `nvstx-worker@<uid>.service` (SEAM-16 §12.2, qualified on fsp01 by kit `wp-m0-15-tierp2`). The slot range is
+1,024 uids, [1000000, 1001023], for a §3.8 pool of at most 8 workers.
+
+| File | Installed as | SEAM-19 |
+|---|---|---|
+| `libexec/nv-stx-worker-slots-userdb` | `/usr/lib/nv-stx/storage/libexec/`, root:root 0755 | §3.4: the root generator of each slot's static userdb records (`nvstx-w-<uid>.user`/`.group` and the `<uid>.user`/`.group` symlinks in `/run/userdb`; uid = gid, home `/`, shell nologin, no membership). systemd 255 needs them to resolve `User=<uid>` (217/USER otherwise) |
+| `systemd/nv-stx-worker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: the root oneshot that runs the generator at boot (multi-user, before `nv-stx-storage`; 3.6 s on the BF3), no capability, `/run/userdb` its only writable path. Nothing else writes a record: not storage, not a launcher, and releasing a slot removes nothing |
+| `polkit-1/rules.d/50-nv-stx-worker.rules` | `/usr/share/polkit-1/rules.d/` | §3.5: `nvstx-storage` may start, stop and kill an in-range `nvstx-worker@<uid>.service`, and nothing else |
+
+The two range checks are independent: the polkit regex and storage's `nv_stx_config::worker_slots::SlotUid::parse`.
+`crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds both to the numeric range, and
+`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it.
+
+Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `storage/` added for OD-DEP-06.

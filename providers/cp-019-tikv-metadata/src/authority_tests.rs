@@ -355,6 +355,7 @@ fn marker_head(head_revision: u64) -> ObjectHead {
             etag: vec![],
             last_modified_ns: 2,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision,
         last_commit_id: vec![0x52; 16],

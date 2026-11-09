@@ -234,6 +234,9 @@ struct Seen {
     inline: Option<Vec<u8>>,
     /// S4.6 slice 3: the writer lock the publication was asked to hold (`Guard::WriterLockHeld`), if any.
     writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
+    /// S6.22 A2: the request's head-order flag, and whether it carried no condition (no head-age guard).
+    tso_ordered: bool,
+    unconditional: bool,
 }
 
 /// One marker read: the scope, bucket, key and generation it was made under, and the commit it asked about.
@@ -365,6 +368,11 @@ impl Publish for Pub {
                 .collect(),
             inline: req.inline.map(|b| b.bytes().to_vec()),
             writer: req.writer,
+            tso_ordered: req.tso_ordered,
+            unconditional: matches!(
+                req.put.conditional,
+                nv_stx_object_io::pipeline::engine::PutCondition::None
+            ),
         });
         let ok = |commit_id| PublishOutcome {
             generation: req.put.generation,
@@ -692,6 +700,8 @@ fn put_abc_publishes_with_the_oracle_permit() {
     let c = completed(run(&fx, &mut put, &p, &publisher));
     let o = committed_put(&c);
     assert_eq!(o.internal_generation, raw(GEN).to_vec());
+    // S6.22 A2 (nv-stx's condition): a PUT stamped from no raw TSO (option (A) off) writes a pre-TSO head
+    assert!(!publisher.seen.borrow()[0].tso_ordered);
     // WP-D0-11 (e): the Completed names the publication's T1 audit record, at the outbox position the publication
     // returned, as a SEAM-18 AuditRef its own codec reads back
     let audit = c.audit.as_ref().unwrap();
@@ -2431,8 +2441,32 @@ mod bed_rerun {
                 store: &MemStore,
                 edit: impl FnOnce(&mut px::PutTarget),
             ) -> Result<px::Completed, PutFailure> {
+                serve_bench_policy(
+                    script,
+                    publisher,
+                    bench,
+                    rt,
+                    limits,
+                    store,
+                    bed_view::store(BucketState::Active),
+                    edit,
+                )
+            }
+
+            /// [`serve_bench_target`] over the caller's policy-state store `policy` (S6.22 A2: a planted head).
+            #[allow(clippy::too_many_arguments, reason = "the harness's inputs, one each")]
+            fn serve_bench_policy(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                limits: EngineLimits,
+                store: &MemStore,
+                policy: nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+                edit: impl FnOnce(&mut px::PutTarget),
+            ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
-                let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                let reads = ExecReads::new(policy, &stand_ins);
                 let mut fx = Fx::from(spec());
                 let g = reserve_write(&mut fx, A, 1);
                 let mut env =
@@ -4640,6 +4674,104 @@ mod bed_rerun {
                 assert!(held.seen().is_empty());
                 assert_eq!(sync.count(), 0);
                 assert_eq!(ack.counts(), (0, 0));
+            }
+
+            /// S6.22 slice A2 (XO required test 1, the route half; object-io's
+            /// `a2_a_two_sync_publication_replaces_a_pre_tso_head_stamped_ahead_of_pd` is the publication half). DENY:
+            /// over a head stamped before A2 (`tso_ordered` false) 2 s ahead of PD, an eligible PUT is not answered
+            /// early: it takes the two-sync path once (counted), whose publication carries no head-age guard, is
+            /// TSO-ordered and is stamped by PD behind the planted head. ALLOW: the key's next PUT, over the
+            /// TSO-ordered head that publication wrote, is answered after one sync and published in the background.
+            #[test]
+            fn a2_a_put_over_a_pre_tso_head_takes_two_sync_once_then_one_sync() {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso;
+                use nv_stx_metadata::authority::{NamespaceKey as _, ObjectHeadKey};
+                use nv_stx_metadata::records::publication::{EntryKind, HeadSummary, ObjectHead};
+                let head_key = ObjectHeadKey {
+                    bucket: tid(BUCKET),
+                    key: nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap(),
+                }
+                .encode_in(&ns(A))
+                .unwrap();
+                let policy_with = |tso_ordered: bool, at: i64| {
+                    let mut p = bed_view::store(BucketState::Active);
+                    let head = ObjectHead {
+                        current: raw(0x71).to_vec(),
+                        current_kind: EntryKind::Object as i32,
+                        last_version_seq: 1,
+                        summary: Some(HeadSummary {
+                            logical_length: 3,
+                            etag: b"\"e\"".to_vec(),
+                            last_modified_ns: at,
+                            storage_class: 0,
+                            tso_ordered,
+                        }),
+                        head_revision: 1,
+                        last_commit_id: vec![0x99; 16],
+                        payload_inline: true,
+                        ..Default::default()
+                    };
+                    p.insert(
+                        head_key.clone(),
+                        encode_owned(&ns(A), &head_key, &head).unwrap(),
+                    );
+                    p
+                };
+                let ahead = super::route_put::tso_ns(mem_tso()) + 2_000_000_000;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                serve_bench_policy(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &MemStore::default(),
+                    policy_with(false, ahead),
+                    |_| {},
+                )
+                .unwrap();
+                assert_eq!(ack.pre_tso_count(), 1, "counted once");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert!(held.seen().is_empty(), "never published in the background");
+                assert_eq!(sync.count(), 1, "published two-sync");
+                let (unconditional, tso_ordered, at) = {
+                    let seen = sync.seen.borrow();
+                    (
+                        seen[0].unconditional,
+                        seen[0].tso_ordered,
+                        seen[0].committed_at_ns,
+                    )
+                };
+                assert!(
+                    unconditional,
+                    "the two-sync publication carries no head-age guard"
+                );
+                assert!(tso_ordered, "its head is TSO-ordered");
+                assert!(at < ahead, "stamped by PD, behind the planted head");
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                serve_bench_policy(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &MemStore::default(),
+                    policy_with(true, at),
+                    |_| {},
+                )
+                .unwrap();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "the next PUT is one-sync");
+                assert_eq!(sync.count(), 1);
+                assert_eq!(ack.pre_tso_count(), 1, "two-sync once");
             }
 
             /// DENY: a PUT with a precondition (`If-None-Match` or `If-Match`, guard G3) is never answered early: it is
