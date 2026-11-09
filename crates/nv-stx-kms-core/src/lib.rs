@@ -10,6 +10,7 @@ pub const SEAM_VERSION: &str = "1.0";
 pub mod authority;
 pub mod backup;
 pub mod consensus;
+pub mod destroy;
 pub mod hierarchy;
 pub mod lease_cbe;
 pub mod policy;
