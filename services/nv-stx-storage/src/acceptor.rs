@@ -67,7 +67,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 
-use crate::config::{IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
+use crate::config::{FeedConfig, IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
+use nv_stx_identity::revocation::client::{self, FeedClient, FeedClientConfig, FeedMember};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
 /// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
@@ -216,6 +217,20 @@ pub(crate) struct BedIdentity {
     device_admission: [u8; 16],
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
+    /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`BedIdentity::start_feed`]).
+    feed: Option<BedFeed>,
+}
+
+/// The running feed client and its rule 3 bound.
+struct BedFeed {
+    client: FeedClient,
+    max_staleness_ms: u64,
+}
+
+/// The feed client's clock: [`bed_system_clock`], the named bed stand-in for SEAM-06 trusted time (SEAM-13 §3.15a's
+/// bed-only system clock). A production consumer passes `QualifiedNow.upper`.
+fn bed_feed_clock() -> u64 {
+    bed_system_clock().0
 }
 
 impl core::fmt::Debug for BedIdentity {
@@ -377,7 +392,54 @@ impl BedIdentity {
             node_id,
             device_admission,
             service_key_spki_sha256,
+            feed: None,
         })
+    }
+
+    /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) on `verifier.api` with
+    /// storage's own `svc` leaf and key, the trust bundle's anchors for the verifier's leaf, and the signers file's
+    /// member keys for the feed's signature. From then on [`verify_lb`] refuses a revoked lb decision and, while the feed
+    /// is stale, every new session. Time is [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
+    pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
+        let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
+        let tls = client::svc_leaf_client_config(
+            store,
+            KEY_NAME,
+            &self.chain,
+            self.anchors.clone(),
+            self.signers.trust_domain(),
+        )
+        .map_err(|e| refused("identity.feed", e))?;
+        let members = self
+            .signers
+            .member_keys()
+            .iter()
+            .map(|k| FeedMember {
+                member_id: k.member_id,
+                public_key: k.public_key.to_vec(),
+            })
+            .collect();
+        let client = FeedClient::spawn(FeedClientConfig {
+            verifier: cfg.verifier,
+            tls,
+            members,
+            trust_domain: self.signers.trust_domain().to_owned(),
+            cluster_id: cfg.cluster_id,
+            max_skew_ms: cfg.max_skew_ms,
+            now_ms: bed_feed_clock,
+        })
+        .map_err(|e| refused("identity.feed", e))?;
+        tracing::info!(
+            verifier = %cfg.verifier,
+            max_staleness_ms = cfg.max_staleness_ms,
+            clock = "system-bed",
+            "storage revocation feed client started"
+        );
+        self.feed = Some(BedFeed {
+            client,
+            max_staleness_ms: cfg.max_staleness_ms,
+        });
+        Ok(())
     }
 
     /// D9-4: storage as the exec worker: its service (issuer and admission, from its verified decision) and the
@@ -908,12 +970,26 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
         now_ms,
         member_keys: &keys,
         require_production: false,
-        // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a)
+        // SEAM-13 INV-ID-56: no per-decision callback; with `[identity.feed]` the feed's entries apply below (S4.17 (a1))
         is_revoked: &never,
         presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
     };
     // SEAM-13 INV-ID-57: check 2, the lb's decision, bound to the leaf it presented (KeyHashMismatch otherwise)
-    let v = verify_decision(&vh.admission_result, &ctx).map_err(|e| id_refusal(e.code()))?;
+    let v = match &ident.feed {
+        None => verify_decision(&vh.admission_result, &ctx).map_err(|e| e.code()),
+        // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and only
+        // while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a session
+        // already Ready is never re-checked here, so it continues)
+        Some(f) => f.client.with_view(|view| {
+            if view.is_fresh(now_ms, f.max_staleness_ms) {
+                view.verify_decision(&vh.admission_result, &ctx)
+                    .map_err(|e| e.code())
+            } else {
+                Err(IdCode::RevocationFeedStale)
+            }
+        }),
+    }
+    .map_err(id_refusal)?;
     let svc = v
         .decision
         .service
