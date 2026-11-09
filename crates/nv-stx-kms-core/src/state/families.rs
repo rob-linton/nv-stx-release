@@ -205,10 +205,16 @@ pub fn assignment_key(scope: &NamespaceScope, node: &NodeId, instance: &Instance
     k
 }
 
-/// `20 ‖ tenant ‖ namespace ‖ lease_id`.
-pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
+/// `20 ‖ tenant ‖ namespace`: every lease record of a namespace.
+pub fn lease_prefix(scope: &NamespaceScope) -> Vec<u8> {
     let mut k = key(Family::Lease, 49);
     push_scope(&mut k, scope);
+    k
+}
+
+/// `20 ‖ tenant ‖ namespace ‖ lease_id`.
+pub fn lease_key(scope: &NamespaceScope, lease_id: &LeaseId) -> Vec<u8> {
+    let mut k = lease_prefix(scope);
     k.extend_from_slice(lease_id.as_bytes());
     k
 }

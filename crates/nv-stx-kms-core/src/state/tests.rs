@@ -28,7 +28,7 @@ use nv_stx_types::generation::{
 use nv_stx_types::id::{
     AdmissionId, BucketEncryptionProfileId, CustodyProviderId, InstanceId, KeyAuthorityId,
     KeyHierarchyId, KeyId, KeyRequestId, KmsApprovalId, KmsMemberId, LeaseId, NamespaceId, NodeId,
-    RestoreId, SecurityDomainId, TenantId,
+    PrincipalId, RestoreId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -58,10 +58,10 @@ use crate::state::families::{
 };
 use crate::state::records::{
     AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
-    KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
-    NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate, PolicySignature,
-    RevocationClass, RevocationReason, RevocationRecord, StoreMetaRecord, TrustDomain,
-    WRAP_ALG_KMS_KWP_CTX_V1,
+    DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord,
+    KeyVersionRecord, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
+    PolicySignature, RevocationClass, RevocationReason, RevocationRecord, StoreMetaRecord,
+    TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
     EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, OpenOptions, STORE_FILE,
@@ -376,7 +376,27 @@ fn version_rec() -> KeyVersionRecord {
         state_stamp: stamp(4),
         export_permitted: true,
         backup_coverage: None,
+        destroy: None,
     }
+}
+fn principal(b: u8) -> PrincipalId {
+    PrincipalId::from_bytes(id16(b)).unwrap()
+}
+/// A Revoked version with a committed (Cooling) intent: requester 0xa0, approvers 0xb1 and 0xb2.
+fn cooling_rec() -> KeyVersionRecord {
+    let mut rec = version_rec();
+    rec.state = KeyVersionState::DestroyPending;
+    rec.destroy = Some(DestroyIntent {
+        requester: principal(0xa0),
+        reason: RevocationReason::KeyCompromised,
+        cooling_days: 7,
+        approvers: [principal(0xb2), principal(0xb1)].into_iter().collect(),
+        stage: DestroyStage::Cooling {
+            prior: KeyVersionState::Revoked,
+            requested_at: UnixMillis::from_millis(T0 + 1500),
+        },
+    });
+    rec
 }
 fn revocation_rec() -> RevocationRecord {
     RevocationRecord {
@@ -669,9 +689,14 @@ fn version_record_codec() {
             code: 4,
         },
     );
-    // the trailing `destroy` tag: no DestroyIntent bytes in v1.
+    // the trailing `destroy` tag: 0x01 must be followed by a DestroyIntent; 0x02 is no tag.
     let last = bytes.len() - 1;
-    refused_at::<KeyVersionRecord>(&bytes, last, &[1], RecordError::Invalid("destroy"));
+    refused_at::<KeyVersionRecord>(
+        &bytes,
+        last,
+        &[1],
+        RecordError::Invalid("destroy.requester"),
+    );
     refused_at::<KeyVersionRecord>(&bytes, last, &[2], RecordError::Malformed);
     let mut bad = version_rec();
     bad.wrap_alg = 0x0102;
@@ -684,6 +709,112 @@ fn version_record_codec() {
     assert_eq!(
         bad.to_record_bytes().unwrap_err(),
         RecordError::Invalid("material")
+    );
+}
+
+/// The `DestroyIntent` bytes (WP-D3-14 task 6 slice 2): the layout spelled from the `records::DestroyIntent`
+/// documentation, the round trip of both stages, and every refusal.
+#[test]
+fn destroy_intent_codec() {
+    let start = version_rec().to_record_bytes().unwrap().len();
+    let bytes = round_trip(&cooling_rec());
+    common_refusals::<KeyVersionRecord>(&bytes);
+    assert_eq!(bytes[start - 1], 1, "the Option tag");
+    let mut want = Vec::new();
+    want.extend_from_slice(&[0xa0; 16]); // requester
+    want.extend_from_slice(&[0, 2]); // reason key_compromised
+    want.extend_from_slice(&[0, 0, 0, 7]); // cooling_days
+    want.extend_from_slice(&[0, 0, 0, 2]); // approvers: count, then ascending
+    want.extend_from_slice(&[0xb1; 16]);
+    want.extend_from_slice(&[0xb2; 16]);
+    want.extend_from_slice(&[0, 2]); // stage Cooling
+    want.extend_from_slice(&[0, 4]); // prior Revoked
+    want.extend_from_slice(&(T0 + 1500).to_be_bytes()); // requested_at
+    assert_eq!(&bytes[start..], want.as_slice());
+
+    // ALLOW: an intent awaiting approvals on a Retired version, no approvers yet.
+    let mut awaiting = version_rec();
+    awaiting.state = KeyVersionState::Retired;
+    awaiting.destroy = Some(DestroyIntent {
+        requester: principal(0xa0),
+        reason: RevocationReason::OperatorRequest,
+        cooling_days: 1,
+        approvers: BTreeSet::new(),
+        stage: DestroyStage::AwaitingApprovals,
+    });
+    let aw = round_trip(&awaiting);
+    assert_eq!(&aw[aw.len() - 2..], &[0, 1], "stage AwaitingApprovals");
+
+    // DENY at decode: unknown codes, out-of-range values, a non-canonical approver set, the requester approving.
+    let i = start;
+    let unknown = |kind, code| RecordError::UnknownVariant { kind, code };
+    refused_at::<KeyVersionRecord>(&bytes, i + 16, &[0, 9], unknown("RevocationReason", 9));
+    refused_at::<KeyVersionRecord>(&bytes, i + 16, &[0, 0], unknown("RevocationReason", 0));
+    for days in [0u32, 91] {
+        refused_at::<KeyVersionRecord>(
+            &bytes,
+            i + 18,
+            &days.to_be_bytes(),
+            RecordError::Invalid("destroy.cooling_days"),
+        );
+    }
+    refused_at::<KeyVersionRecord>(&bytes, i + 22, &[0, 0, 0, 9], RecordError::Malformed);
+    let mut swapped = bytes.clone();
+    swapped[i + 26..i + 42].copy_from_slice(&[0xb2; 16]);
+    swapped[i + 42..i + 58].copy_from_slice(&[0xb1; 16]);
+    assert_eq!(
+        KeyVersionRecord::from_record_bytes(&swapped).unwrap_err(),
+        RecordError::Malformed,
+        "approvers out of order"
+    );
+    refused_at::<KeyVersionRecord>(&bytes, i + 42, &[0xb1; 16], RecordError::Malformed);
+    refused_at::<KeyVersionRecord>(
+        &bytes,
+        i,
+        &[0xb1; 16],
+        RecordError::Invalid("destroy.approvers"),
+    );
+    refused_at::<KeyVersionRecord>(&bytes, i + 58, &[0, 3], unknown("DestroyStage", 3));
+    refused_at::<KeyVersionRecord>(&bytes, i + 58, &[0, 0], unknown("DestroyStage", 0));
+    refused_at::<KeyVersionRecord>(&bytes, i + 60, &[0, 9], unknown("KeyVersionState", 9));
+    refused_at::<KeyVersionRecord>(
+        &bytes,
+        i + 60,
+        &[0, 1],
+        RecordError::Invalid("destroy.prior"),
+    );
+    // the state and the stage must agree
+    refused_at::<KeyVersionRecord>(&bytes, 100, &[0, 3], RecordError::Invalid("destroy"));
+
+    // DENY at encode: every inconsistent state/intent pair, and the requester among its own approvers.
+    let destroy_refused = |bad: KeyVersionRecord| {
+        assert_eq!(
+            bad.to_record_bytes().unwrap_err(),
+            RecordError::Invalid("destroy")
+        );
+    };
+    let mut bad = cooling_rec();
+    bad.destroy = None;
+    destroy_refused(bad);
+    let mut bad = awaiting.clone();
+    bad.state = KeyVersionState::DestroyPending;
+    destroy_refused(bad);
+    let mut bad = awaiting.clone();
+    bad.state = KeyVersionState::DecryptOnly;
+    destroy_refused(bad);
+    let mut bad = cooling_rec();
+    bad.state = KeyVersionState::Destroyed;
+    bad.material = KeyMaterialRef::Destroyed {
+        commitment: [0xcc; 32],
+    };
+    destroy_refused(bad);
+    let mut bad = cooling_rec();
+    if let Some(i) = bad.destroy.as_mut() {
+        i.approvers.insert(principal(0xa0));
+    }
+    assert_eq!(
+        bad.to_record_bytes().unwrap_err(),
+        RecordError::Invalid("destroy.approvers")
     );
 }
 

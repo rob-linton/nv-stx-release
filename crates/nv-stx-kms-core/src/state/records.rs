@@ -15,7 +15,7 @@ use nv_stx_types::canon::{Cbe, Reader, Writer};
 use nv_stx_types::generation::{KeyPolicyGeneration, RecoveryGeneration};
 use nv_stx_types::id::{
     AdmissionId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId, KeyId,
-    KmsApprovalId, KmsBackupId, LeaseId, NodeId, RestoreId, SecurityDomainId,
+    KmsApprovalId, KmsBackupId, LeaseId, NodeId, PrincipalId, RestoreId, SecurityDomainId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -926,10 +926,125 @@ pub enum KeyMaterialRef {
     },
 }
 
+/// Most approvers one [`DestroyIntent`] records (`destroy_approvals` is a `u8`).
+pub const MAX_DESTROY_APPROVERS: usize = u8::MAX as usize;
+
+/// Where a destruction stands (SEAM-22 §3.19, §3.20; WP-D3-14 task 6 slice 2, chosen here: SEAM-22 gives
+/// `DestroyIntent` no fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestroyStage {
+    /// 1: `RequestKeyDestruction` found every guard but guard 5 passing; approvals are being collected for this exact
+    /// request. The version stays `Retired` or `Revoked` (its prior state is the record's own state).
+    AwaitingApprovals,
+    /// 2: the intent committed with every guard passing; the version is `DestroyPending` and the cooling period runs.
+    Cooling {
+        /// The state a cancel returns to: `Retired` or `Revoked`.
+        prior: KeyVersionState,
+        /// The trusted-time upper bound of the committing entry's `QualifiedNow`, so cooling never ends early.
+        requested_at: UnixMillis,
+    },
+}
+
+const STAGE_AWAITING_APPROVALS: u16 = 1;
+const STAGE_COOLING: u16 = 2;
+
+/// `DestroyIntent` (SEAM-22 §3.7 `KeyVersionRecord.destroy`, §3.20): what the guards re-read at every later phase.
+///
+/// DM-CBE/1, embedded after the `Option` tag `0x01`, in this order: `requester` (16), `reason` (u16, a §3.11
+/// [`RevocationReason`] code; billing and licensing have no code, so they can never be stored), `cooling_days` (u32,
+/// 1-90), `approvers` (a DM-CBE set of `PrincipalId`: u32 count ≤ 255, then 16-byte IDs strictly ascending, never the
+/// requester), `stage` (u16: 1 `AwaitingApprovals`; 2 `Cooling`, then `prior` (u16 `KeyVersionState` code, 3 or 4)
+/// and `requested_at` (i64 `UnixMillis`)). Unknown codes are refused at decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestroyIntent {
+    /// The key admin that requested the destruction.
+    pub requester: PrincipalId,
+    /// The stated reason (§3.11; guard 8).
+    pub reason: RevocationReason,
+    /// The cooling period in days (§3.24: 1-90).
+    pub cooling_days: u32,
+    /// The distinct key admins, other than the requester, that approved this exact request (guard 5).
+    pub approvers: BTreeSet<PrincipalId>,
+    /// Where the destruction stands.
+    pub stage: DestroyStage,
+}
+
+impl DestroyIntent {
+    fn check(&self) -> Result<(), RecordError> {
+        if !(crate::destroy::COOLING_DAYS_MIN..=crate::destroy::COOLING_DAYS_MAX)
+            .contains(&self.cooling_days)
+        {
+            return Err(RecordError::Invalid("destroy.cooling_days"));
+        }
+        // SEAM-22 INV-KMS-22: the requester is never one of its own approvers.
+        if self.approvers.len() > MAX_DESTROY_APPROVERS || self.approvers.contains(&self.requester)
+        {
+            return Err(RecordError::Invalid("destroy.approvers"));
+        }
+        if let DestroyStage::Cooling { prior, .. } = self.stage
+            && !matches!(prior, KeyVersionState::Retired | KeyVersionState::Revoked)
+        {
+            return Err(RecordError::Invalid("destroy.prior"));
+        }
+        Ok(())
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<(), RecordError> {
+        self.check()?;
+        self.requester.encode(w);
+        self.reason.write(w);
+        w.u32(self.cooling_days);
+        write_set(w, self.approvers.iter(), "destroy.approvers")?;
+        match self.stage {
+            DestroyStage::AwaitingApprovals => w.u16(STAGE_AWAITING_APPROVALS),
+            DestroyStage::Cooling {
+                prior,
+                requested_at,
+            } => {
+                w.u16(STAGE_COOLING);
+                prior.write(w);
+                requested_at.encode(w);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, RecordError> {
+        let requester = value(r, "destroy.requester")?;
+        let reason = RevocationReason::read(r)?;
+        let cooling_days = prim(r.u32())?;
+        let approvers = read_set::<PrincipalId>(r, MAX_DESTROY_APPROVERS)?
+            .into_iter()
+            .collect();
+        let stage = match prim(r.u16())? {
+            STAGE_AWAITING_APPROVALS => DestroyStage::AwaitingApprovals,
+            STAGE_COOLING => DestroyStage::Cooling {
+                prior: KeyVersionState::read(r)?,
+                requested_at: value(r, "destroy.requested_at")?,
+            },
+            code => {
+                return Err(RecordError::UnknownVariant {
+                    kind: "DestroyStage",
+                    code,
+                });
+            }
+        };
+        let intent = DestroyIntent {
+            requester,
+            reason,
+            cooling_days,
+            approvers,
+            stage,
+        };
+        intent.check()?;
+        Ok(intent)
+    }
+}
+
 /// `KeyVersionRecord` (struct 0x2214, family 0x14; SEAM-22 §3.7).
 ///
-/// `destroy` (`DestroyIntent`, §3.20) has no defined bytes yet: v1 writes its `Option` tag as `0x00` and refuses
-/// `0x01`, so a version with a destroy intent cannot be stored until WP-D3-14 task 6 fixes its bytes.
+/// `destroy` is the [`DestroyIntent`] (`Option` tag, then its bytes). A record is consistent only when `Cooling` ⇔
+/// `DestroyPending`, `AwaitingApprovals` ⇒ `Retired` or `Revoked`, and `Destroyed` carries no intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyVersionRecord {
     /// SEAM-15 `KeyRef v1`.
@@ -952,6 +1067,8 @@ pub struct KeyVersionRecord {
     pub export_permitted: bool,
     /// First completed KMS backup containing this version (§3.21).
     pub backup_coverage: Option<KmsBackupId>,
+    /// The destruction in progress (§3.20), if any.
+    pub destroy: Option<DestroyIntent>,
 }
 
 const MATERIAL_SOFTWARE: u16 = 1;
@@ -979,6 +1096,21 @@ impl KeyVersionRecord {
         // SEAM-22 INV-KMS-34: an unknown wrap construction is refused, never guessed.
         if self.wrap_alg != WRAP_ALG_KMS_KWP_CTX_V1 {
             return Err(RecordError::Invalid("wrap_alg"));
+        }
+        // SEAM-22 INV-KMS-19: DestroyPending exists only with a committed (Cooling) intent, and an intent only on a
+        // version the §3.7 machine lets it describe.
+        let consistent = match (&self.destroy, self.state) {
+            (None, s) => s != KeyVersionState::DestroyPending,
+            (Some(i), KeyVersionState::DestroyPending) => {
+                matches!(i.stage, DestroyStage::Cooling { .. })
+            }
+            (Some(i), KeyVersionState::Retired | KeyVersionState::Revoked) => {
+                i.stage == DestroyStage::AwaitingApprovals
+            }
+            (Some(_), _) => false,
+        };
+        if !consistent {
+            return Err(RecordError::Invalid("destroy"));
         }
         Ok(())
     }
@@ -1015,8 +1147,13 @@ impl Record for KeyVersionRecord {
         self.state_stamp.encode(&mut w);
         w.bool(self.export_permitted);
         w.option(self.backup_coverage.as_ref());
-        // `destroy`: no DestroyIntent bytes in v1.
-        w.u8(0);
+        match &self.destroy {
+            None => w.u8(0),
+            Some(intent) => {
+                w.u8(1);
+                intent.write(&mut w)?;
+            }
+        }
         Ok(w.into_bytes())
     }
 
@@ -1049,9 +1186,11 @@ impl Record for KeyVersionRecord {
         let state_stamp = value(&mut r, "state_stamp")?;
         let export_permitted = prim(r.bool())?;
         let backup_coverage = read_opt::<KmsBackupId>(&mut r, "backup_coverage")?;
-        if read_tag(&mut r)? {
-            return Err(RecordError::Invalid("destroy"));
-        }
+        let destroy = if read_tag(&mut r)? {
+            Some(DestroyIntent::read(&mut r)?)
+        } else {
+            None
+        };
         finish(&r)?;
         let rec = KeyVersionRecord {
             key,
@@ -1064,6 +1203,7 @@ impl Record for KeyVersionRecord {
             state_stamp,
             export_permitted,
             backup_coverage,
+            destroy,
         };
         rec.check()?;
         Ok(rec)

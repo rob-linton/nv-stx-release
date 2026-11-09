@@ -1,0 +1,1071 @@
+//! Tests of the op 0x0225 handler through [`handle_destroy`] on a real redb store (SEAM-22 §3.19, §3.20; WP-D3-14
+//! task 6 slice 2; CT-KMS-19 unit part): the allow walk to `Destroyed` and back from a reopened store, both cancels,
+//! one deny per guard through the handler, the tenancy and role denies, and every deny leaves the record unchanged.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
+use nv_stx_kms_proto::lease_types::AuthorityStamp;
+use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KmsClientRole, ReleaseMode, SigAlg};
+use nv_stx_locks::{QualifiedNow, TimeEvidenceId, UnixMillis};
+use nv_stx_types::generation::{
+    InstanceGeneration, KeyPolicyGeneration, RecoveryGeneration, TimePolicyGeneration,
+};
+use nv_stx_types::id::{
+    AdmissionId, CustodyProviderId, InstanceId, KeyAuthorityId, KeyHierarchyId, KeyId,
+    KeyRequestId, KmsApprovalId, KmsMemberId, LeaseId, NamespaceId, NodeId, PrincipalId,
+    SecurityDomainId, TenantId,
+};
+use nv_stx_types::profile::ProfileRef;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceRole;
+
+use super::*;
+use crate::destroy::{
+    COOLING_DAYS_DEFAULT, DestroyReason, DestroyRefusal, KeyRetentionClearanceView,
+};
+use crate::hierarchy::{Id16, KEY_LEN};
+use crate::policy::{
+    AuditIndex, AuditReserveTier, DomainState, KeyVersionState, LeaseRecord, LeaseState, Recipient,
+    RevocationSeq,
+};
+use crate::seal::manifest::{PinnedKey, ReleaseFloor};
+use crate::secret_memory::SecretArena;
+use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
+use crate::state::records::{
+    AuthorityRecord, DestroyStage, KeyClass, KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord,
+    NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate, RevocationClass,
+    RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
+};
+use crate::state::store::{
+    EntryContext, LineageCreate, OpenOptions, STORE_FILE, SekSource, Store, StoreError,
+    VersionCreate, ViewContext, destroy_commitment,
+};
+
+// ---- fixtures -----------------------------------------------------------------------------------------------
+
+const T0: i64 = 1_793_577_600_000;
+const DAY: i64 = 86_400_000;
+/// Every entry's interval is `[lower, lower + WIDTH]`.
+const WIDTH: i64 = 1500;
+/// A distinctive wrapped-key blob for each version.
+const BLOB: [u8; 40] = [0xa5; 40];
+
+fn id16(b: u8) -> [u8; 16] {
+    [b; 16]
+}
+fn profile(id: &str) -> ProfileRef {
+    ProfileRef {
+        id: id.parse().unwrap(),
+        version: 1,
+    }
+}
+/// The caller's namespace.
+fn scope_a() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes(id16(0x7e)).unwrap(),
+        namespace: NamespaceId::from_bytes(id16(0x55)).unwrap(),
+    }
+}
+/// Another tenant's namespace.
+fn scope_b() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes(id16(0x7f)).unwrap(),
+        namespace: NamespaceId::from_bytes(id16(0x56)).unwrap(),
+    }
+}
+fn authority() -> KeyAuthorityId {
+    KeyAuthorityId::from_bytes(id16(0x0a)).unwrap()
+}
+fn sd() -> SecurityDomainId {
+    SecurityDomainId::from_bytes(id16(0x5d)).unwrap()
+}
+fn kdomain(s: NamespaceScope) -> KeyDomain {
+    KeyDomain::new(s, Some(sd()), KeyPurpose::ObjectRecord).unwrap()
+}
+/// The caller's lineage.
+fn kid_a() -> KeyId {
+    KeyId::from_bytes(id16(0x6b)).unwrap()
+}
+/// The other tenant's lineage.
+fn kid_b() -> KeyId {
+    KeyId::from_bytes(id16(0x6c)).unwrap()
+}
+fn v(n: u64) -> KeyVersion {
+    KeyVersion::new(n).unwrap()
+}
+fn kref(s: NamespaceScope, kid: KeyId, n: u64) -> KeyRef {
+    KeyRef::new(authority(), kdomain(s), kid, v(n))
+}
+fn target(kid: KeyId, n: u64) -> KeyVersionTarget {
+    KeyVersionTarget {
+        key_id: kid,
+        version: v(n),
+    }
+}
+fn member() -> KmsMemberId {
+    KmsMemberId::from_bytes(id16(0x70)).unwrap()
+}
+fn provider() -> CustodyProviderId {
+    CustodyProviderId::from_bytes(id16(0x71)).unwrap()
+}
+fn node() -> NodeId {
+    NodeId::from_bytes(id16(0x11)).unwrap()
+}
+fn principal(b: u8) -> PrincipalId {
+    PrincipalId::from_bytes(id16(b)).unwrap()
+}
+fn requester() -> PrincipalId {
+    principal(0xa0)
+}
+fn admin(n: u8) -> PrincipalId {
+    principal(0xb0 + n)
+}
+fn now(lower: i64) -> QualifiedNow {
+    QualifiedNow::new(
+        UnixMillis::from_millis(lower),
+        UnixMillis::from_millis(lower + WIDTH),
+        TimePolicyGeneration::new(1).unwrap(),
+        TimeEvidenceId::new(42).unwrap(),
+        node(),
+    )
+    .unwrap()
+}
+fn software(sv: u32) -> ReleaseFloor {
+    ReleaseFloor {
+        artifact_name: "nv-stx-kms".to_owned(),
+        security_version: sv,
+    }
+}
+fn opts() -> OpenOptions {
+    OpenOptions::new(authority(), software(5))
+}
+
+struct TestSek([u8; KEY_LEN]);
+impl SekSource for TestSek {
+    fn current(&self) -> (u32, &[u8; KEY_LEN]) {
+        (1, &self.0)
+    }
+    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]> {
+        (generation == 1).then_some(&self.0)
+    }
+}
+fn sek() -> Arc<dyn SekSource> {
+    Arc::new(TestSek([0x3c; KEY_LEN]))
+}
+fn ausk() -> &'static Arc<AuskSigner> {
+    static A: OnceLock<Arc<AuskSigner>> = OnceLock::new();
+    A.get_or_init(|| {
+        let arena = SecretArena::new(rustix::param::page_size(), AUSK_SLOT_LEN).unwrap();
+        Arc::new(AuskSigner::generate(&arena, Id16([0xa5; 16])).unwrap())
+    })
+}
+fn pin() -> PinnedKey<'static> {
+    PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: ausk().key_id(),
+        public_key: ausk().public_key(),
+    }
+}
+fn signer() -> Arc<dyn AuthoritySigner> {
+    ausk().clone()
+}
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!(
+            "nvstx-kms-admin-{}-{tag}-{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn authority_rec() -> AuthorityRecord {
+    AuthorityRecord {
+        authority_id: authority(),
+        epoch: 1,
+        trust_domain: TrustDomain::new("dev-fsp01").unwrap(),
+        custody: profile("kms-custody-colocated-dev"),
+        admitted_transport: [profile("hybrid-kms")].into_iter().collect(),
+        officers: OfficerPolicy {
+            share_count: 1,
+            threshold: 1,
+            recovery_generation: RecoveryGeneration::new(1).unwrap(),
+        },
+        sek_generation: 1,
+        min_software: software(5),
+        ausk_public: vec![vec![0x30; 8]],
+        genesis_approval: KmsApprovalId::from_bytes(id16(0x74)).unwrap(),
+    }
+}
+fn domain_rec(s: NamespaceScope) -> NamespaceKeyDomainRecord {
+    NamespaceKeyDomainRecord {
+        scope: s,
+        hierarchy_id: KeyHierarchyId::from_bytes(id16(0x64)).unwrap(),
+        state: DomainState::Active,
+        custody: profile("kms-custody-colocated-dev"),
+        required_transport: profile("hybrid-kms"),
+        revocation_class: RevocationClass::Standard,
+        recovery_generation: RecoveryGeneration::new(1).unwrap(),
+        nrk: kref(s, KeyId::from_bytes(id16(0x01)).unwrap(), 1),
+        nrsk: kref(s, KeyId::from_bytes(id16(0x02)).unwrap(), 1),
+        security_domains: [sd()].into_iter().collect(),
+        provider: provider(),
+        restore: None,
+        created: AuditIndex(1),
+        state_stamp: AuthorityStamp::new(1, 1, member()),
+    }
+}
+fn policy_rec(s: NamespaceScope, generation: u64, destroy_approvals: u8) -> KeyPolicyRecord {
+    KeyPolicyRecord {
+        domain: kdomain(s),
+        policy_generation: KeyPolicyGeneration::new(generation).unwrap(),
+        allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
+        modes: vec![ReleaseMode::LeasedWorkingKey],
+        export_permitted: true,
+        all_secrets_in_hsm: false,
+        max_ttl_ms: 900_000,
+        revocation_class: RevocationClass::Standard,
+        confirm_within_ms: 0,
+        rate: PolicyRate {
+            leases_per_s: 200,
+            unwraps_per_s: 2000,
+            burst: 800,
+        },
+        pool: PolicyPool {
+            target: 64,
+            refill_at: 16,
+            max_batch: 256,
+        },
+        required_transport: profile("hybrid-kms"),
+        wrap_algs: [0x0001].into_iter().collect(),
+        destroy_approvals,
+        not_before: UnixMillis::from_millis(T0 - 1),
+        not_after: UnixMillis::from_millis(T0 + 365 * DAY),
+        signatures: Vec::new(),
+    }
+}
+fn lease_on(key: KeyRef, id: u8, lower: i64, ttl_ms: u32) -> LeaseRecord {
+    LeaseRecord {
+        lease_id: LeaseId::from_bytes(id16(id)).unwrap(),
+        key,
+        ops: KeyOps::WRAP.union(KeyOps::UNWRAP),
+        mode: ReleaseMode::LeasedWorkingKey,
+        recipient: Recipient {
+            node_id: node(),
+            admitted_role: ServiceRole::Storage,
+            role: KmsClientRole::Storage,
+            instance_id: InstanceId::from_bytes(id16(0x2b)).unwrap(),
+            instance_generation: InstanceGeneration::new(1).unwrap(),
+            admission_id: AdmissionId::from_bytes(id16(0x19)).unwrap(),
+            client_spki_sha256: [0x5a; 32],
+        },
+        request_id: KeyRequestId::from_bytes(id16(0x63)).unwrap(),
+        issued: AuthorityStamp::new(1, 9, member()),
+        issued_at: now(lower),
+        ttl_ms,
+        renewals: 0,
+        state: LeaseState::Active,
+        revocation_seq_at_issue: RevocationSeq(0),
+        policy_generation: KeyPolicyGeneration::new(1).unwrap(),
+        transport_digest: [0x0d; 32],
+        pool: None,
+        audit: AuditIndex(9),
+    }
+}
+
+/// A store with, in the caller's namespace A: v1 `Retired`, v2 `Revoked`, v3 `Active` (policy `destroy_approvals`
+/// 2); and in another tenant's namespace B: lineage `kid_b` with v1 `Retired`.
+struct Bed {
+    dir: TempDir,
+    store: Option<Store>,
+    seq: Cell<u64>,
+}
+
+impl Bed {
+    fn new(tag: &str) -> Bed {
+        let dir = TempDir::new(tag);
+        let store = Store::genesis(dir.path(), &opts(), &[pin()], sek(), signer()).unwrap();
+        let bed = Bed {
+            dir,
+            store: Some(store),
+            seq: Cell::new(0),
+        };
+        let s = bed.store();
+        s.init_authority(&bed.entry(T0 - DAY), &authority_rec())
+            .unwrap();
+        for (scope, kid, versions) in [(scope_a(), kid_a(), 3), (scope_b(), kid_b(), 2)] {
+            s.ensure_domain(&bed.entry(T0 - DAY), &domain_rec(scope))
+                .unwrap();
+            s.put_policy(&bed.entry(T0 - DAY), &policy_rec(scope, 1, 2))
+                .unwrap();
+            s.create_lineage(
+                &bed.entry(T0 - DAY),
+                &LineageCreate {
+                    key_id: kid,
+                    domain: kdomain(scope),
+                    class: KeyClass::Kek,
+                    parent: None,
+                    provider: provider(),
+                    rotation: None,
+                },
+            )
+            .unwrap();
+            for _ in 0..versions {
+                s.add_version(
+                    &bed.entry(T0 - DAY),
+                    &scope,
+                    &kid,
+                    &VersionCreate {
+                        material: KeyMaterialRef::Software {
+                            blob: BLOB.to_vec(),
+                        },
+                        wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                        wrapped_under: None,
+                        export_permitted: true,
+                    },
+                )
+                .unwrap();
+            }
+            s.transition_version(
+                &bed.entry(T0 - DAY),
+                &scope,
+                &kid,
+                v(1),
+                KeyVersionState::Retired,
+                None,
+            )
+            .unwrap();
+        }
+        s.transition_version(
+            &bed.entry(T0 - DAY),
+            &scope_a(),
+            &kid_a(),
+            v(2),
+            KeyVersionState::Revoked,
+            Some(RevocationReason::KeyCompromised),
+        )
+        .unwrap();
+        bed
+    }
+
+    fn store(&self) -> &Store {
+        self.store.as_ref().unwrap()
+    }
+
+    /// The next entry, its interval starting at `lower`.
+    fn entry(&self, lower: i64) -> EntryContext {
+        let i = self.seq.get() + 1;
+        self.seq.set(i);
+        EntryContext {
+            stamp: AuthorityStamp::new(1, i, member()),
+            audit: AuditIndex(i),
+            now: now(lower),
+        }
+    }
+
+    fn rec_in(&self, scope: NamespaceScope, kid: KeyId, n: u64) -> KeyVersionRecord {
+        let view = self
+            .store()
+            .view(ViewContext {
+                entry: self.entry(T0),
+                audit_tier: AuditReserveTier::Normal,
+            })
+            .unwrap();
+        view.version_record(&scope, &kid, v(n)).unwrap().unwrap()
+    }
+
+    fn rec(&self, n: u64) -> KeyVersionRecord {
+        self.rec_in(scope_a(), kid_a(), n)
+    }
+
+    /// A key admin of namespace A acting at `lower`, with every external fact passing for `kref(A, kid_a, n)`.
+    fn ctx(&self, who: PrincipalId, n: u64, lower: i64) -> AdminContext {
+        AdminContext {
+            principal: who,
+            roles: [AdminRole::NamespaceKeyAdmin].into_iter().collect(),
+            scope: scope_a(),
+            entry: self.entry(lower),
+            clearance: Some(KeyRetentionClearanceView {
+                namespace: scope_a(),
+                key_version: kref(scope_a(), kid_a(), n),
+                checked_protection_generation_watermark: 17,
+            }),
+            backup_key_dependencies: 0,
+            retained_kms_backups: 0,
+            leader_change_lease_floor: None,
+            retention_strict: false,
+        }
+    }
+
+    fn run(&self, ctx: &AdminContext, op: DestroyOp) -> Result<DestroyOutcome, AdminRefusal> {
+        handle_destroy(self.store(), ctx, &op)
+    }
+
+    /// Asserts `op` is refused with `code` and changes neither the version record nor any other version.
+    #[track_caller]
+    fn denied(&self, ctx: &AdminContext, op: DestroyOp, n: u64, code: &str) -> AdminRefusal {
+        let before: Vec<_> = (1..=3).map(|k| self.rec(k)).collect();
+        let foreign = self.rec_in(scope_b(), kid_b(), 1);
+        let err = self.run(ctx, op).unwrap_err();
+        assert_eq!(err.code(), Some(code), "{err:?}");
+        let after: Vec<_> = (1..=3).map(|k| self.rec(k)).collect();
+        assert_eq!(before, after, "a refusal writes nothing (v{n})");
+        assert_eq!(foreign, self.rec_in(scope_b(), kid_b(), 1));
+        err
+    }
+
+    fn reopen(&mut self) {
+        drop(self.store.take());
+        self.store =
+            Some(Store::open(self.dir.path(), &opts(), &[pin()], sek(), signer()).unwrap());
+        assert!(self.dir.path().join(STORE_FILE).exists());
+    }
+
+    /// Request (pending), approvals by admins 1 and 2, then Request again: v`n` is `DestroyPending` at `T0`.
+    fn commit(&self, n: u64) {
+        let req = request_op(n, COOLING_DAYS_DEFAULT);
+        assert!(matches!(
+            self.run(&self.ctx(requester(), n, T0), req),
+            Ok(DestroyOutcome::ApprovalPending { .. })
+        ));
+        for a in [admin(1), admin(2)] {
+            self.run(&self.ctx(a, n, T0), approve_op(n, COOLING_DAYS_DEFAULT))
+                .unwrap();
+        }
+        assert!(matches!(
+            self.run(&self.ctx(requester(), n, T0), req),
+            Ok(DestroyOutcome::DestroyPending { .. })
+        ));
+    }
+}
+
+fn reason() -> DestroyReason {
+    DestroyReason::Stated(RevocationReason::KeyCompromised)
+}
+fn request_op(n: u64, cooling_days: u32) -> DestroyOp {
+    DestroyOp::Request {
+        key: target(kid_a(), n),
+        reason: reason(),
+        cooling_days,
+    }
+}
+fn approve_op(n: u64, cooling_days: u32) -> DestroyOp {
+    DestroyOp::Approve {
+        key: target(kid_a(), n),
+        reason: reason(),
+        cooling_days,
+    }
+}
+fn complete_op(n: u64) -> DestroyOp {
+    DestroyOp::Complete {
+        key: target(kid_a(), n),
+    }
+}
+fn cancel_op(n: u64) -> DestroyOp {
+    DestroyOp::Cancel {
+        key: target(kid_a(), n),
+    }
+}
+/// Trusted time whose lower bound is just past the end of a default cooling period that committed at `T0`
+/// (`requested_at` is that entry's upper bound, `T0 + WIDTH`).
+const AFTER_COOLING: i64 = T0 + WIDTH + 7 * DAY + 1;
+
+// ---- allow ----------------------------------------------------------------------------------------------------
+
+#[test]
+fn allow_walk_request_approve_commit_complete_and_reopen() {
+    let mut bed = Bed::new("walk");
+    let before = bed.rec(1);
+    assert_eq!(before.state, KeyVersionState::Retired);
+
+    // Request #1: every guard but guard 5 passes, so the request waits for approvals; the state is unchanged.
+    let out = bed
+        .run(
+            &bed.ctx(requester(), 1, T0),
+            request_op(1, COOLING_DAYS_DEFAULT),
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::ApprovalPending {
+            counted: 0,
+            required: 2
+        }
+    );
+    let r = bed.rec(1);
+    assert_eq!(r.state, KeyVersionState::Retired);
+    assert_eq!(r.state_generation, before.state_generation);
+    let intent = r.destroy.clone().unwrap();
+    assert_eq!(intent.stage, DestroyStage::AwaitingApprovals);
+    assert_eq!(intent.requester, requester());
+    // A version awaiting destruction approvals changes state only by its cancel.
+    assert_eq!(
+        bed.store().transition_version(
+            &bed.entry(T0),
+            &scope_a(),
+            &kid_a(),
+            v(1),
+            KeyVersionState::DecryptOnly,
+            None
+        ),
+        Err(StoreError::Conflict("destroy intent"))
+    );
+
+    // Approvals by two distinct key admins.
+    for (i, a) in [admin(1), admin(2)].into_iter().enumerate() {
+        let out = bed
+            .run(&bed.ctx(a, 1, T0), approve_op(1, COOLING_DAYS_DEFAULT))
+            .unwrap();
+        assert_eq!(
+            out,
+            DestroyOutcome::Approved {
+                counted: u32::try_from(i).unwrap() + 1,
+                required: 2,
+                added: true
+            }
+        );
+    }
+
+    // Request #2 executes: DestroyPending, cooling from the entry's trusted-time upper bound.
+    let out = bed
+        .run(
+            &bed.ctx(requester(), 1, T0),
+            request_op(1, COOLING_DAYS_DEFAULT),
+        )
+        .unwrap();
+    let requested_at = UnixMillis::from_millis(T0 + WIDTH);
+    assert_eq!(
+        out,
+        DestroyOutcome::DestroyPending {
+            requested_at,
+            cooling_ends: UnixMillis::from_millis(T0 + WIDTH + 7 * DAY),
+        }
+    );
+    let r = bed.rec(1);
+    assert_eq!(r.state, KeyVersionState::DestroyPending);
+    assert_eq!(r.state_generation, before.state_generation + 1);
+    let intent = r.destroy.clone().unwrap();
+    assert_eq!(
+        intent.stage,
+        DestroyStage::Cooling {
+            prior: KeyVersionState::Retired,
+            requested_at,
+        }
+    );
+    assert_eq!(
+        intent.approvers,
+        [admin(1), admin(2)].into_iter().collect::<BTreeSet<_>>()
+    );
+
+    // Complete after cooling: Destroyed, the blob replaced by its commitment, the intent cleared.
+    let out = bed
+        .run(&bed.ctx(requester(), 1, AFTER_COOLING), complete_op(1))
+        .unwrap();
+    let commitment = destroy_commitment(&kref(scope_a(), kid_a(), 1), &BLOB);
+    assert_eq!(
+        out,
+        DestroyOutcome::Destroyed {
+            commitment,
+            erasure: ErasureState::LiveDestroyed,
+        }
+    );
+    assert_ne!(commitment, [0; 32]);
+    let destroyed = bed.rec(1);
+    assert_eq!(destroyed.state, KeyVersionState::Destroyed);
+    assert_eq!(destroyed.material, KeyMaterialRef::Destroyed { commitment });
+    assert_eq!(destroyed.destroy, None);
+    assert_eq!(destroyed.state_generation, before.state_generation + 2);
+
+    // The record reads back from a reopened store; the other versions are untouched.
+    bed.reopen();
+    assert_eq!(bed.rec(1), destroyed);
+    assert_eq!(bed.store().verify_records().map(|n| n > 0), Ok(true));
+    assert_eq!(bed.rec(2).state, KeyVersionState::Revoked);
+    assert_eq!(bed.rec(3).state, KeyVersionState::Active);
+    // Destroyed is final: a new request and a second completion are refused by guard 1.
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, AFTER_COOLING),
+        complete_op(1),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    assert_eq!(
+        err,
+        AdminRefusal::Guard(DestroyRefusal::VersionState(KeyVersionState::Destroyed))
+    );
+}
+
+#[test]
+fn allow_cancel_returns_to_the_prior_state() {
+    let bed = Bed::new("cancel");
+    // From Cooling, a Retired version returns to Retired.
+    bed.commit(1);
+    let out = bed
+        .run(&bed.ctx(admin(3), 1, T0 + DAY), cancel_op(1))
+        .unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::Cancelled {
+            state: KeyVersionState::Retired
+        }
+    );
+    let r = bed.rec(1);
+    assert_eq!(
+        (r.state, r.destroy.clone()),
+        (KeyVersionState::Retired, None)
+    );
+    // A Revoked version returns to Revoked, never to Retired.
+    bed.commit(2);
+    assert_eq!(bed.rec(2).state, KeyVersionState::DestroyPending);
+    let out = bed
+        .run(&bed.ctx(requester(), 2, T0 + DAY), cancel_op(2))
+        .unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::Cancelled {
+            state: KeyVersionState::Revoked
+        }
+    );
+    let r = bed.rec(2);
+    assert_eq!(
+        (r.state, r.destroy.clone()),
+        (KeyVersionState::Revoked, None)
+    );
+    // From AwaitingApprovals the intent is dropped and the record is as before the request.
+    let before = bed.rec(1);
+    bed.run(&bed.ctx(requester(), 1, T0), request_op(1, 3))
+        .unwrap();
+    bed.run(&bed.ctx(admin(1), 1, T0), approve_op(1, 3))
+        .unwrap();
+    assert!(bed.rec(1).destroy.is_some());
+    let out = bed.run(&bed.ctx(admin(2), 1, T0), cancel_op(1)).unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::Cancelled {
+            state: KeyVersionState::Retired
+        }
+    );
+    assert_eq!(bed.rec(1), before);
+}
+
+#[test]
+fn deny_cancel_once_the_cooling_period_has_certainly_ended() {
+    let bed = Bed::new("cancel-late");
+    bed.commit(1);
+    bed.denied(
+        &bed.ctx(requester(), 1, AFTER_COOLING),
+        cancel_op(1),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    // still within the period on the lower bound: allowed
+    bed.run(&bed.ctx(requester(), 1, AFTER_COOLING - 2), cancel_op(1))
+        .unwrap();
+    assert_eq!(bed.rec(1).state, KeyVersionState::Retired);
+    // nothing to cancel
+    bed.denied(
+        &bed.ctx(requester(), 1, T0),
+        cancel_op(1),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+}
+
+// ---- deny: one per guard, through the handler ------------------------------------------------------------------
+
+#[track_caller]
+fn assert_guard(err: &AdminRefusal, guard: u8) {
+    match err {
+        AdminRefusal::Guard(g) => assert_eq!(g.guard(), guard, "{g:?}"),
+        other => panic!("not a guard refusal: {other:?}"),
+    }
+}
+
+#[test]
+fn deny_guard_1_version_state() {
+    let bed = Bed::new("g1");
+    // a request on an Active version
+    let err = bed.denied(
+        &bed.ctx(requester(), 3, T0),
+        request_op(3, COOLING_DAYS_DEFAULT),
+        3,
+        "KMS_STATE_CONFLICT",
+    );
+    assert_eq!(
+        err,
+        AdminRefusal::Guard(DestroyRefusal::VersionState(KeyVersionState::Active))
+    );
+    // completion of a cancelled destruction
+    bed.commit(1);
+    bed.run(&bed.ctx(requester(), 1, T0 + DAY), cancel_op(1))
+        .unwrap();
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, AFTER_COOLING),
+        complete_op(1),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    assert_guard(&err, 1);
+    // completion of a request still awaiting approvals
+    bed.run(
+        &bed.ctx(requester(), 1, T0),
+        request_op(1, COOLING_DAYS_DEFAULT),
+    )
+    .unwrap();
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, AFTER_COOLING),
+        complete_op(1),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    assert_guard(&err, 1);
+}
+
+#[test]
+fn deny_guard_2_clearance() {
+    let bed = Bed::new("g2");
+    let mut none = bed.ctx(requester(), 1, T0);
+    none.clearance = None;
+    let err = bed.denied(&none, request_op(1, 7), 1, "KMS_RETENTION_BLOCKED");
+    assert_eq!(err, AdminRefusal::Guard(DestroyRefusal::NoClearance));
+    // a clearance for another KeyRef (v2) covers nothing here
+    let mut other = bed.ctx(requester(), 1, T0);
+    other.clearance = bed.ctx(requester(), 2, T0).clearance;
+    let err = bed.denied(&other, request_op(1, 7), 1, "KMS_RETENTION_BLOCKED");
+    assert_eq!(err, AdminRefusal::Guard(DestroyRefusal::ClearanceMismatch));
+    // and at completion: the kernel's clearance is checked again
+    bed.commit(1);
+    let mut late = bed.ctx(requester(), 1, AFTER_COOLING);
+    late.clearance = None;
+    let err = bed.denied(&late, complete_op(1), 1, "KMS_RETENTION_BLOCKED");
+    assert_guard(&err, 2);
+}
+
+#[test]
+fn deny_guard_3_backup_dependency() {
+    let bed = Bed::new("g3");
+    let mut c = bed.ctx(requester(), 1, T0);
+    c.backup_key_dependencies = 1;
+    let err = bed.denied(&c, request_op(1, 7), 1, "KMS_BACKUP_DEPENDENCY");
+    assert_guard(&err, 3);
+    let mut c = bed.ctx(requester(), 1, T0);
+    c.retained_kms_backups = 1;
+    let err = bed.denied(&c, request_op(1, 7), 1, "KMS_BACKUP_DEPENDENCY");
+    assert_guard(&err, 3);
+}
+
+#[test]
+fn deny_guard_4_possibly_live_lease() {
+    let bed = Bed::new("g4");
+    // a lease record on v1 from the store's lease family, live until T0 + 60 s + WIDTH
+    bed.store()
+        .record_lease(
+            &bed.entry(T0),
+            &lease_on(kref(scope_a(), kid_a(), 1), 0x22, T0, 60_000),
+        )
+        .unwrap();
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, T0 + 1000),
+        request_op(1, 7),
+        1,
+        "KMS_LIVE_LEASES",
+    );
+    assert_eq!(err, AdminRefusal::Guard(DestroyRefusal::LiveLeases));
+    // a lease on another version (v3) does not count; once v1's bound has certainly passed, the request may proceed
+    bed.store()
+        .record_lease(
+            &bed.entry(T0),
+            &lease_on(kref(scope_a(), kid_a(), 3), 0x23, T0, 900_000),
+        )
+        .unwrap();
+    assert!(matches!(
+        bed.run(&bed.ctx(requester(), 1, T0 + 62_000), request_op(1, 7)),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+    // the caller's leader-change floor (a stand-in until consensus) is honoured too
+    let mut c = bed.ctx(requester(), 2, T0 + 62_000);
+    c.leader_change_lease_floor = Some(UnixMillis::from_millis(T0 + 100_000));
+    let err = bed.denied(&c, request_op(2, 7), 2, "KMS_LIVE_LEASES");
+    assert_guard(&err, 4);
+}
+
+#[test]
+fn deny_guard_5_approvals() {
+    let bed = Bed::new("g5");
+    let req = request_op(1, COOLING_DAYS_DEFAULT);
+    bed.run(&bed.ctx(requester(), 1, T0), req).unwrap();
+    // self-approval is refused
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, T0),
+        approve_op(1, COOLING_DAYS_DEFAULT),
+        1,
+        "KMS_APPROVAL_SELF",
+    );
+    assert_eq!(err, AdminRefusal::ApprovalSelf);
+    // one approval, and its duplicate is idempotent and does not count twice
+    bed.run(
+        &bed.ctx(admin(1), 1, T0),
+        approve_op(1, COOLING_DAYS_DEFAULT),
+    )
+    .unwrap();
+    let before = bed.rec(1);
+    let out = bed
+        .run(
+            &bed.ctx(admin(1), 1, T0),
+            approve_op(1, COOLING_DAYS_DEFAULT),
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::Approved {
+            counted: 1,
+            required: 2,
+            added: false
+        }
+    );
+    assert_eq!(bed.rec(1), before);
+    // Request #2 with one approval stays pending and writes no DestroyPending
+    let out = bed.run(&bed.ctx(requester(), 1, T0), req).unwrap();
+    assert_eq!(
+        out,
+        DestroyOutcome::ApprovalPending {
+            counted: 1,
+            required: 2
+        }
+    );
+    assert_eq!(bed.rec(1), before);
+    assert_eq!(bed.rec(1).state, KeyVersionState::Retired);
+    // an approval of another request (another cooling period) is refused
+    bed.denied(
+        &bed.ctx(admin(2), 1, T0),
+        approve_op(1, 30),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    // Request #2 with another reason, or by another requester, is another op
+    let other_reason = DestroyOp::Request {
+        key: target(kid_a(), 1),
+        reason: DestroyReason::Stated(RevocationReason::OperatorRequest),
+        cooling_days: COOLING_DAYS_DEFAULT,
+    };
+    bed.denied(
+        &bed.ctx(requester(), 1, T0),
+        other_reason,
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    bed.denied(&bed.ctx(admin(3), 1, T0), req, 1, "KMS_STATE_CONFLICT");
+    // too few approvals at completion: the policy now requires three
+    bed.run(
+        &bed.ctx(admin(2), 1, T0),
+        approve_op(1, COOLING_DAYS_DEFAULT),
+    )
+    .unwrap();
+    bed.run(&bed.ctx(requester(), 1, T0), req).unwrap();
+    assert_eq!(bed.rec(1).state, KeyVersionState::DestroyPending);
+    bed.store()
+        .put_policy(&bed.entry(T0 + DAY), &policy_rec(scope_a(), 2, 3))
+        .unwrap();
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, AFTER_COOLING),
+        complete_op(1),
+        1,
+        "KMS_APPROVAL_REQUIRED",
+    );
+    assert_eq!(
+        err,
+        AdminRefusal::Guard(DestroyRefusal::ApprovalRequired {
+            counted: 2,
+            required: 3
+        })
+    );
+}
+
+#[test]
+fn deny_guard_6_retention_strict() {
+    let bed = Bed::new("g6");
+    let mut c = bed.ctx(requester(), 1, T0);
+    c.retention_strict = true;
+    let err = bed.denied(&c, request_op(1, 7), 1, "KMS_RETENTION_BLOCKED");
+    assert_eq!(err, AdminRefusal::Guard(DestroyRefusal::RetentionStrict));
+}
+
+#[test]
+fn deny_guard_7_cooling() {
+    let bed = Bed::new("g7");
+    // a period outside 1-90 days at request
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, T0),
+        request_op(1, 0),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    assert_eq!(
+        err,
+        AdminRefusal::Guard(DestroyRefusal::CoolingOutOfRange { days: 0 })
+    );
+    // completion before the period ends. The lower bound T0 + 7 d has passed the end measured from the commit's
+    // lower bound, but not the end measured from its upper bound, which is the one the intent records.
+    bed.commit(1);
+    let err = bed.denied(
+        &bed.ctx(requester(), 1, T0 + 7 * DAY),
+        complete_op(1),
+        1,
+        "KMS_STATE_CONFLICT",
+    );
+    assert_eq!(err, AdminRefusal::Guard(DestroyRefusal::CoolingPending));
+}
+
+#[test]
+fn deny_guard_8_billing_reason() {
+    let bed = Bed::new("g8");
+    for r in [DestroyReason::Billing, DestroyReason::Licensing] {
+        let op = DestroyOp::Request {
+            key: target(kid_a(), 1),
+            reason: r,
+            cooling_days: 7,
+        };
+        let err = bed.denied(&bed.ctx(requester(), 1, T0), op, 1, "KMS_REASON_REJECTED");
+        assert_eq!(err, AdminRefusal::Guard(DestroyRefusal::ReasonRejected(r)));
+    }
+}
+
+// ---- deny: tenancy and role -----------------------------------------------------------------------------------
+
+#[test]
+fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
+    let bed = Bed::new("tenancy");
+    let foreign_before = bed.rec_in(scope_b(), kid_b(), 1);
+    assert_eq!(foreign_before.state, KeyVersionState::Retired);
+    let unknown = KeyId::from_bytes(id16(0x99)).unwrap();
+    let ops = |kid: KeyId, n: u64| {
+        [
+            DestroyOp::Request {
+                key: target(kid, n),
+                reason: reason(),
+                cooling_days: 7,
+            },
+            DestroyOp::Approve {
+                key: target(kid, n),
+                reason: reason(),
+                cooling_days: 7,
+            },
+            DestroyOp::Cancel {
+                key: target(kid, n),
+            },
+            DestroyOp::Complete {
+                key: target(kid, n),
+            },
+        ]
+    };
+    for (foreign, missing) in ops(kid_b(), 1).into_iter().zip(ops(unknown, 1)) {
+        // The caller is a key admin of namespace A; even a clearance naming B's version does not reveal it.
+        let mut c = bed.ctx(requester(), 1, T0);
+        c.clearance = Some(KeyRetentionClearanceView {
+            namespace: scope_b(),
+            key_version: kref(scope_b(), kid_b(), 1),
+            checked_protection_generation_watermark: 1,
+        });
+        let f = bed.denied(&c, foreign, 1, "AUZ_NOT_FOUND");
+        let m = bed.denied(&bed.ctx(requester(), 1, T0), missing, 1, "AUZ_NOT_FOUND");
+        assert_eq!(f, m);
+        assert_eq!((f.code(), f.detail()), (m.code(), m.detail()));
+        assert_eq!(f, AdminRefusal::NotFound);
+    }
+    // a version number that does not exist in the caller's own lineage answers the same
+    let m = bed.denied(
+        &bed.ctx(requester(), 9, T0),
+        request_op(9, 7),
+        1,
+        "AUZ_NOT_FOUND",
+    );
+    assert_eq!(m, AdminRefusal::NotFound);
+    assert_eq!(bed.rec_in(scope_b(), kid_b(), 1), foreign_before);
+    // PRESERVE: B's own key admin reaches B's version.
+    let mut own = bed.ctx(requester(), 1, T0);
+    own.scope = scope_b();
+    own.clearance = Some(KeyRetentionClearanceView {
+        namespace: scope_b(),
+        key_version: kref(scope_b(), kid_b(), 1),
+        checked_protection_generation_watermark: 1,
+    });
+    let op = DestroyOp::Request {
+        key: target(kid_b(), 1),
+        reason: reason(),
+        cooling_days: 7,
+    };
+    assert!(matches!(
+        handle_destroy(bed.store(), &own, &op),
+        Ok(DestroyOutcome::ApprovalPending { .. })
+    ));
+}
+
+#[test]
+fn deny_a_principal_without_namespace_key_admin() {
+    let bed = Bed::new("role");
+    for roles in [
+        BTreeSet::new(),
+        [AdminRole::ReadOnly].into_iter().collect(),
+        [AdminRole::SystemKmsAdmin].into_iter().collect(),
+    ] {
+        let mut c = bed.ctx(requester(), 1, T0);
+        c.roles = roles;
+        let err = bed.denied(&c, request_op(1, 7), 1, "AUZ_DENIED");
+        assert_eq!(err, AdminRefusal::Denied);
+    }
+    // nor may such a principal approve a pending request
+    bed.run(&bed.ctx(requester(), 1, T0), request_op(1, 7))
+        .unwrap();
+    let mut c = bed.ctx(admin(1), 1, T0);
+    c.roles = [AdminRole::SystemKmsAdmin].into_iter().collect();
+    bed.denied(&c, approve_op(1, 7), 1, "AUZ_DENIED");
+    // PRESERVE: the same principal as a key admin may
+    assert!(matches!(
+        bed.run(&bed.ctx(admin(1), 1, T0), approve_op(1, 7)),
+        Ok(DestroyOutcome::Approved { added: true, .. })
+    ));
+}
+
+/// The two SEAM-14 code names this module spells by hand are the registered ones (`schemas/errors/auz.v1.toml`:
+/// `AUZ_DENIED` ordinal 16, `AUZ_NOT_FOUND` ordinal 17), read from the registry file itself.
+#[test]
+fn concealed_and_role_codes_are_the_registered_auz_codes() {
+    let registry = include_str!("../../../../schemas/errors/auz.v1.toml");
+    for (name, ordinal) in [("AUZ_DENIED", 16), ("AUZ_NOT_FOUND", 17)] {
+        let at = registry
+            .find(&format!("name           = \"{name}\""))
+            .unwrap_or_else(|| panic!("{name} not registered"));
+        let next = registry[at..]
+            .lines()
+            .find(|l| l.starts_with("ordinal"))
+            .unwrap();
+        assert_eq!(next.split('=').nth(1).unwrap().trim(), ordinal.to_string());
+    }
+    assert_eq!(AdminRefusal::NotFound.code(), Some("AUZ_NOT_FOUND"));
+    assert_eq!(AdminRefusal::Denied.code(), Some("AUZ_DENIED"));
+    assert_eq!(OP_KEY_DESTRUCTION, 0x0225);
+}
