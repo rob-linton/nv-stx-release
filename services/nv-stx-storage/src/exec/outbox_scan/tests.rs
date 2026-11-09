@@ -611,6 +611,7 @@ fn version_row(mem: &Mem, key: &[u8]) {
         owner_principal: vec![6; 16],
         payload_sha256: vec![],
         inline_payload: vec![],
+        upload_id: vec![],
         provider_attachment: vec![],
     };
     put_row(

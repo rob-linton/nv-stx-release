@@ -37,7 +37,8 @@ use crate::records::outbox::OutboxConsumer;
 pub enum FamilyOp {
     /// A point read (`get`, `get_for_update`, `get_many`).
     Get,
-    /// A range read (`outbox_after`, `heads_after`, `index_definitions_after`, `job_queue_after`, `last_audit_batch`).
+    /// A range read (`scan`, `outbox_after`, `heads_after`, `index_definitions_after`, `job_queue_after`,
+    /// `last_audit_batch`).
     Scan,
     /// A write (`put`, `put_if_revision`, `emit`).
     Put,
@@ -219,6 +220,16 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     pub fn scan(&self, family: u8) -> Result<(), MdError> {
         self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
+    }
+
+    /// Before a typed range read of `R` (`GuardedTxn::scan`), by the record's own domain and family. Its bounds are
+    /// built by the codec under the transaction's own scope (INV-MD-07), so the namespace needs no key check here.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set.
+    // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
+    pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)
     }
 
     /// Before a write of `v` (`R`) at `key`. `expected` is the compare-and-set revision of `put_if_revision`

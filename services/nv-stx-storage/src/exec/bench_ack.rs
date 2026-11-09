@@ -994,8 +994,9 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
-        // eligible PUTs are never inline and never chunked (`PutExec::early_eligible`)
-        inline: None,
+        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
+        // never chunked (`PutExec::early_eligible`)
+        inline: job.ready.inline(),
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
         tso_ordered: job.tso_ordered,

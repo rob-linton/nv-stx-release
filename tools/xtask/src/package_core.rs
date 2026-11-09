@@ -560,7 +560,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
 pub(crate) mod tests {
     use super::*;
 
-    fn packaging() -> PathBuf {
+    pub(crate) fn packaging() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/core")
     }
 

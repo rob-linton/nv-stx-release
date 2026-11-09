@@ -22,9 +22,11 @@ use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_metadata::authority::{
-    CommitOutcome, Guard, MdError, ObjectSelector, ReadSnapshot, ReadTs, Record, RecordKey,
-    SnapshotRecord, VersionRecordView, Versioned, ambiguous_commit, conflict,
+    CommitOutcome, Guard, MdError, ObjectSelector, OutboxEventKey, ReadSnapshot, ReadTs, Record,
+    RecordKey, ScanKey, ScanRows, ScopedRange, SnapshotRecord, VersionRecordView, Versioned,
+    ambiguous_commit, check_scan_limit, conflict,
 };
+use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
 use nv_stx_metadata::scope_gate::ScopeGate;
 use nv_stx_telemetry::audit::batch::source_range::Range;
 use nv_stx_types::context::{
@@ -351,6 +353,37 @@ impl GuardedTxn for MemTxn<'_> {
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
         let r = self.read(k);
         async move { r }
+    }
+    /// §3.7 `scan` over the committed rows, with the trait's bounds and limit rule (the double for storage callers'
+    /// unit tests; the real-TiKV half is `tikv-pd-fit` S31).
+    fn scan<R: Record>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let got = (|| {
+            check_scan_limit(limit)?;
+            // S6.25 (F) D3: the purpose's family gate, as CP-019 asks it
+            self.gate.scan_of::<R>()?;
+            let b = r.bounds(&self.scope)?;
+            let rows = self.mem.rows.lock().unwrap();
+            rows.range(b.start..b.end)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(k, (revision, body))| {
+                    Ok((
+                        R::Key::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<_>, MdError>>()
+        })();
+        async move { got }
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         let key = k.encode(&self.scope)?;
