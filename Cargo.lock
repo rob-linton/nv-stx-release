@@ -2583,6 +2583,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "zeroize",

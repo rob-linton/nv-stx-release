@@ -187,6 +187,9 @@ impl fmt::Debug for KmsAdmin {
     }
 }
 
+// SEAM-18 INV-TEL-07: carries an officer share (S5); Debug shows the op and the share's length only
+impl nv_stx_telemetry::scope::NeverEmit for KmsAdmin {}
+
 impl Body for KmsAdmin {
     fn check(&self) -> Result<(), FrameError> {
         let op = AdminOp::from_code(self.op).ok_or(field("op"))?;
@@ -212,6 +215,9 @@ impl fmt::Debug for SubmitUnsealShare {
     }
 }
 
+// SEAM-18 INV-TEL-07: holds an officer share (S5); Debug redacts it
+impl nv_stx_telemetry::scope::NeverEmit for SubmitUnsealShare {}
+
 /// A decoded request.
 #[derive(Debug)]
 pub enum AdminRequest {
@@ -222,6 +228,10 @@ pub enum AdminRequest {
     /// `AbortCeremony` (`0x0122`): every held share is zeroized.
     AbortCeremony,
 }
+
+// SEAM-18 INV-TEL-07: a `SubmitUnsealShare` request carries an officer share (S5); the derived Debug shows that
+// variant's redacted form
+impl nv_stx_telemetry::scope::NeverEmit for AdminRequest {}
 
 impl AdminRequest {
     /// The request's op.
@@ -394,6 +404,34 @@ mod tests {
             AdminRequest::decode_packet(&vec![0u8; MAX_PACKET + 1]),
             Err(FrameError::Oversize(_))
         ));
+    }
+
+    /// SEAM-18 INV-TEL-07 (XO): the share-carrying types are `NeverEmit` (this fails to compile without each impl),
+    /// and the Debug of each, holding a non-trivial share, names none of its bytes.
+    #[test]
+    fn share_types_are_never_emit_and_debug_names_no_share_byte() {
+        use nv_stx_telemetry::scope::{NeverEmit, debug_names_none_of};
+        fn never_emit<T: NeverEmit + ?Sized>() {}
+        never_emit::<KmsAdmin>();
+        never_emit::<SubmitUnsealShare>();
+        never_emit::<AdminRequest>();
+        let share: Vec<u8> = (0u8..33)
+            .map(|i| 0xA5 ^ i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        assert!(share.iter().any(|b| *b != share[0]), "a non-trivial share");
+        let req = AdminRequest::SubmitUnsealShare(SubmitUnsealShare {
+            share: Zeroizing::new(share.clone()),
+        });
+        let wire = KmsAdmin::decode_body(&req.encode_packet().unwrap()).unwrap();
+        assert_eq!(wire.share, share, "the decoded message holds the share");
+        assert!(debug_names_none_of(&wire, &share), "{wire:?}");
+        assert!(debug_names_none_of(&req, &share), "{req:?}");
+        match &req {
+            AdminRequest::SubmitUnsealShare(s) => {
+                assert!(debug_names_none_of(s, &share), "{s:?}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The progress answer round-trips and its rules hold.

@@ -62,6 +62,23 @@ pub(crate) struct Ceremony {
     pub(crate) window: Duration,
 }
 
+impl std::fmt::Debug for Ceremony {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEAM-22 INV-KMS-13: never a share byte; the threshold, the public x values held and the window only
+        let held_x: Vec<u8> = self.held.iter().map(|(x, _)| *x).collect();
+        f.debug_struct("Ceremony")
+            .field("k", &self.k)
+            .field("sealed", &self.unsealer.is_some())
+            .field("held_x", &held_x)
+            .field("window_started", &self.started.is_some())
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: holds the officer shares in their locked slots (S5)
+impl nv_stx_telemetry::scope::NeverEmit for Ceremony {}
+
 impl Ceremony {
     /// A sealed member's ceremony: the share arena is created and locked now.
     ///

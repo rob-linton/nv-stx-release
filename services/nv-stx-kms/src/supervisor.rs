@@ -69,6 +69,19 @@ pub(crate) struct SupervisorListener {
     slots: SecretArena,
 }
 
+impl std::fmt::Debug for SupervisorListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEAM-22 INV-KMS-13: the path and the arena's own redacted form (slot sizes), never a received byte
+        f.debug_struct("SupervisorListener")
+            .field("path", &self.path)
+            .field("slots", &self.slots)
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: its receive arena holds each request packet, an officer share included (S5)
+impl nv_stx_telemetry::scope::NeverEmit for SupervisorListener {}
+
 impl SupervisorListener {
     /// The socket's path.
     pub(crate) fn path(&self) -> &Path {

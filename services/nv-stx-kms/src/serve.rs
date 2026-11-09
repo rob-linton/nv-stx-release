@@ -665,6 +665,23 @@ pub(crate) struct Service {
     pub(crate) notifier: Notifier,
 }
 
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEAM-22 INV-KMS-13: the authority's and the ceremony's own redacted forms and the accounts; no TLS key, share
+        // or SEK byte. The ceremony is shown only when its lock is free (never waited for)
+        f.debug_struct("Service")
+            .field("authority", &self.authority.get())
+            .field("ceremony", &self.ceremony.try_lock().ok())
+            .field("client_uids", &self.client_uids)
+            .field("agent_uid", &self.agent_uid)
+            .field("active", &self.active.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: holds the TLS private key, the unsealed authority and the ceremony's shares (S5)
+impl nv_stx_telemetry::scope::NeverEmit for Service {}
+
 impl Service {
     /// A service unsealed at start (`--share-fd`): `k` is the manifest's threshold.
     pub(crate) fn unsealed(
@@ -782,6 +799,19 @@ pub(crate) struct Started {
     pub(crate) listener: UnixListenerHandle,
     pub(crate) supervisor: Option<Arc<SupervisorListener>>,
 }
+
+impl std::fmt::Debug for Started {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // the service's and the supervisor listener's own redacted forms
+        f.debug_struct("Started")
+            .field("svc", &self.svc)
+            .field("supervisor", &self.supervisor)
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: holds the service (TLS key, authority, shares; S5)
+impl nv_stx_telemetry::scope::NeverEmit for Started {}
 
 /// The `STATUS=` line sent with `READY=1`: it says sealed or unsealed, so `READY=1` is never read as unsealed.
 pub(crate) fn status_line(svc: &Service) -> &'static str {

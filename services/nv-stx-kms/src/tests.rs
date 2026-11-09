@@ -1456,6 +1456,50 @@ fn fewer_than_k_or_wrong_shares_leave_it_sealed() {
     assert!(b.svc().authority.get().is_none());
 }
 
+/// SEAM-18 INV-TEL-07 (XO): the types holding officer shares (the ceremony's held slots, the supervisor listener's
+/// receive arena, the service and its start result) are `NeverEmit` (this fails to compile without each impl), and
+/// with one share of two held, the `Debug` of each names no byte of it.
+#[test]
+fn share_holding_types_are_never_emit_and_debug_names_no_share() {
+    use nv_stx_telemetry::scope::{NeverEmit, debug_names_none_of};
+    fn never_emit<T: NeverEmit + ?Sized>() {}
+    never_emit::<crate::ceremony::Ceremony>();
+    never_emit::<crate::supervisor::SupervisorListener>();
+    never_emit::<Service>();
+    never_emit::<serve::Started>();
+    let own = proc_ids::current().unwrap().euid;
+    let b = sealed_bed("never-emit-shares", K2N3, own);
+    let s0 = b.fixture.shares[0].clone();
+    let (_, ()) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        progress_is(
+            &a.call(&submit(&s0)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+    });
+    let y = &s0[1..];
+    assert!(y.iter().any(|v| *v != y[0]), "the share is non-trivial");
+    let shown = {
+        let c = b.svc().ceremony.lock().unwrap();
+        let shown = format!("{:?}", *c);
+        assert!(
+            shown.contains(&format!("held_x: [{}]", s0[0])),
+            "the ceremony holds the share: {shown}"
+        );
+        assert!(debug_names_none_of(&*c, y), "{shown}");
+        assert!(debug_names_none_of(&*c, &s0), "{shown}");
+        shown
+    };
+    let svc_shown = format!("{:?}", b.svc());
+    assert!(svc_shown.contains(&shown), "{svc_shown}");
+    assert!(debug_names_none_of(b.svc().as_ref(), y), "{svc_shown}");
+    assert!(debug_names_none_of(&b.started, y), "{:?}", b.started);
+    let sup = b.started.supervisor.as_ref().expect("a supervisor socket");
+    assert!(debug_names_none_of(sup.as_ref(), y), "{sup:?}");
+}
+
 /// DENY: a supervisor-socket peer whose uid is not the configured agent's is refused before any of its bytes is read:
 /// it receives nothing, and the share it sent is never held.
 #[test]
