@@ -629,6 +629,19 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
     check_target(&a.target)?;
     let root = std::fs::canonicalize(&a.dir).map_err(|e| Failure::io(&a.dir, &e))?;
     let (name, version) = identity(&root)?;
+    // WP-D2-01 slice 2: the build path reads the pin, the lock and cargo's output under the project itself, which a
+    // nested workspace's member does not have; refuse it plainly before anything is built or written
+    if lock_root(&root) != root {
+        return Err(Failure::new(
+            ErrorKind::UnsupportedFeature,
+            format!(
+                "{} is a member of the workspace at {}: pack --build-only and pack build only a standalone project \
+                 so far (pack --check, dev and test serve a member)",
+                root.display(),
+                lock_root(&root).display()
+            ),
+        ));
+    }
     let head = check_git(&root)?;
     let spec = BuildSpec {
         root: root.clone(),

@@ -109,4 +109,31 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert_eq!(v["extension"]["hosting"]["entry"], NAME, "{v}");
     // nothing written into the checkout
     assert!(!Path::new(CP007).join("target").exists());
+
+    // DENY: building the artifact of a nested workspace's member is refused as unsupported (exit 9), before anything
+    // is built or written, never an internal error halfway through the build
+    for extra in [
+        &["--build-only"][..],
+        &[
+            "--kernel-min",
+            "6.8",
+            "--memory-bytes",
+            "1048576",
+            "--cpu-milli",
+            "100",
+        ],
+    ] {
+        let mut args = vec![
+            "pack",
+            "--dir",
+            CP007,
+            "--target",
+            "aarch64-unknown-linux-gnu",
+        ];
+        args.extend_from_slice(extra);
+        let (code, out, err) = tool(&args);
+        assert_eq!(code, 9, "{args:?}: {err}\n{out}");
+        assert!(err.contains("member of the workspace"), "{err}");
+        assert!(!Path::new(CP007).join("target").exists());
+    }
 }
