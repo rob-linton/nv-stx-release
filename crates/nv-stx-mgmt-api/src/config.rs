@@ -70,6 +70,11 @@ fn canonical_decimal(s: &str) -> Result<u64, ConfigWireError> {
 pub struct DesiredGeneration(u64);
 
 impl DesiredGeneration {
+    /// The generation `g`; `0` is "no desired document applied yet".
+    pub const fn new(g: u64) -> Self {
+        Self(g)
+    }
+
     /// The numeric value.
     pub const fn get(self) -> u64 {
         self.0

@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 786433, 786434, 983041"
+        tags = "131073, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 720914, 720915, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -612,6 +612,9 @@ pub mod audit_details {
         /// 0x000B0012 `con.device_group.changed` (SEAM-23; WP-D3-29 task 5).
         #[prost(message, tag = "720914")]
         ConDeviceGroupChanged(super::ConDeviceGroupChanged),
+        /// 0x000B0013 `con.source.changed` (SEAM-23; WP-D3-29 task 2).
+        #[prost(message, tag = "720915")]
+        ConSourceChanged(super::ConSourceChanged),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -948,6 +951,18 @@ pub struct LkWriterLockBroken {
     pub expected_fencing_counter: u64,
 }
 
+/// `ConSourceChanged` (SEAM-23 §3.16.1; nv-stx3's ruling, 9 November 2026): identifiers only, never the base URL, the
+/// allowed hosts or the credential reference.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConSourceChanged {
+    /// 16 bytes, the `PackageSourceId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub source_id: Vec<u8>,
+    /// 1-3: 1 created, 2 updated, 3 deleted.
+    #[prost(uint32, tag = "2")]
+    pub change: u32,
+}
+
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConBindingRemoved {
@@ -1068,8 +1083,8 @@ pub struct AuditRef {
     /// 16 bytes, not all zero; required.
     #[prost(bytes = "vec", tag = "2")]
     pub event_id: Vec<u8>,
-    /// Exactly one position.
-    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7")]
+    /// Exactly one position. Every member's tag is listed here: prost silently drops a member whose tag is missing.
+    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7, 8")]
     pub position: Option<audit_ref::Position>,
 }
 
@@ -1093,6 +1108,9 @@ pub mod audit_ref {
         /// K1, V1 or C1.
         #[prost(message, tag = "7")]
         External(super::ExternalPosition),
+        /// T1, carried by a commit's carrier record before its outbox commit order is assigned (S6.20 E3b-1).
+        #[prost(message, tag = "8")]
+        Carried(super::CarriedPosition),
     }
 }
 
@@ -1149,4 +1167,13 @@ pub struct ExternalPosition {
     /// The store's log index.
     #[prost(uint64, tag = "2")]
     pub index: u64,
+}
+
+/// `CarriedPosition` (S6.20 E3b-1): the T1 event was durably admitted by the fdatasync of commit `commit_id`'s
+/// carrier record; a reader resolves it to its outbox position through SEAM-03 `PublicationMarker(commit_id)`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CarriedPosition {
+    /// 16 bytes, a SEAM-02 `CommitId`, not all zero; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
 }

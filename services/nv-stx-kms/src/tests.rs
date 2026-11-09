@@ -4,7 +4,11 @@
 //! (deny); an admitted `kms_client_config` client gets a `LeaseGrant` decided over the store and recorded in it
 //! (allow); a revoked version is `KEY_REVOKED` while the active one in the same session is granted, and a revocation
 //! committed while serving refuses the next request (deny from state, paired); entry indices continue across a
-//! restart. The state is built with kms-core's public APIs the way `kms-feasibility genesis` does (the manifest codec,
+//! restart. A `--config` start is sealed: `READY=1` with a `STATUS=` that says sealed, `HELLO`/`AcquireLease` refused
+//! with `KEY_UNAVAILABLE`; k-1, duplicate, malformed, foreign-x and corrupted shares leave it sealed (the corrupted set
+//! zeroizes what was held), a supervisor peer off the agent uid is refused before any byte (deny); k valid shares over
+//! the supervisor socket unseal it and an admitted client gets a grant, with no share byte in any file (allow); the
+//! `--config` file refuses unknown keys, secrets and a mixed command line. The state is built with kms-core's public APIs the way `kms-feasibility genesis` does (the manifest codec,
 //! Shamir, the escrow constructions, `Store::genesis` and its write API); the PKI is run-scoped and in memory
 //! (nv-stx-identity's public mgmt issuers, server SAN `kms.local`), written to PEM files for `serve`'s inputs.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -17,7 +21,6 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use aws_lc_rs::encoding::AsDer;
@@ -33,21 +36,24 @@ use nv_stx_identity::tls::{TlsProfile, kms_client_config, verify_negotiated};
 use nv_stx_kms_core::hierarchy::KEY_LEN;
 use nv_stx_kms_core::policy::KeyVersionState;
 use nv_stx_kms_core::seal::manifest::UnsealManifest;
-use nv_stx_kms_core::seal::shamir::Share;
+use nv_stx_kms_core::seal::shamir::{SHARE_LEN, Share};
 use nv_stx_kms_core::seal::unseal::unseal_sek;
 use nv_stx_kms_core::state::records::RevocationReason;
 use nv_stx_kms_core::state::store::STORE_FILE;
 use nv_stx_kms_core::state::with_current_sek;
+use nv_stx_kms_proto::admin::{
+    AdminRequest, SealState, SubmitUnsealShare, UnsealProgress, UnsealRefusal,
+};
 use nv_stx_kms_proto::frame::{
     DEFAULT_MAX_BODY, Flags, FrameHeader, HEADER_LEN, decode_body, encode_frame,
 };
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::{KeySelector, KxClass, Separation};
 use nv_stx_kms_proto::messages::{
-    self as wire, Message, NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION, ProtocolVersion,
+    self as wire, Body, Message, NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION, ProtocolVersion,
 };
 use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, ReleaseMode};
-use nv_stx_net::proc_ids::{self, PeerRefusal};
+use nv_stx_net::proc_ids::{self, PeerRefusal, ProcessIds};
 use nv_stx_types::id::{ConsoleId, NodeId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -57,7 +63,7 @@ use crate::serve::{self, Served, Service, manifest_path, store_dir};
 use crate::session::{Authority, Ended, wall_clock_ms};
 // the scratch directories, the store genesis and PEM writing, shared with tests/client_e2e.rs
 use crate::test_fixtures::{
-    DEV, Fixture, Genesis, Scratch, genesis, pem, random16, test_now, write_file,
+    DEV, Fixture, Genesis, Scratch, base64, genesis, pem, random16, test_now, write_file,
 };
 
 // ---- the run-scoped PKI
@@ -203,7 +209,7 @@ impl Bed {
         self.svc.as_ref().unwrap()
     }
     fn authority(&self) -> &Authority {
-        &self.svc().authority
+        self.svc().authority.get().expect("the bed starts unsealed")
     }
     /// A new service over the same state (a restart): the old one releases the store first.
     fn restart(&mut self) {
@@ -218,16 +224,18 @@ impl Bed {
 }
 
 fn service(state_dir: &Path, f: &Fixture, pki: &Pki, client_uids: Vec<u32>) -> Arc<Service> {
+    // the pre-unseal checks first, as `serve`'s start runs them (the opened store then holds the file lock)
+    let k = serve::check_sealed(state_dir, &f.ausk_public).unwrap().k;
     let authority =
         serve::open_authority(state_dir, &f.ausk_public, &f.all_shares(), Separation::Dpu).unwrap();
     let tls = serve::load_tls(&pki.cert_chain, &pki.key_file, &pki.client_ca).unwrap();
-    Arc::new(Service {
-        tls: Arc::new(tls),
+    Arc::new(Service::unsealed(
+        Arc::new(tls),
         authority,
+        k,
         client_uids,
-        ids: proc_ids::current().unwrap(),
-        active: AtomicUsize::new(0),
-    })
+        proc_ids::current().unwrap(),
+    ))
 }
 
 fn bed(tag: &str, g: Genesis, client_uids: Vec<u32>) -> Bed {
@@ -285,11 +293,15 @@ fn one_session<T: Send>(b: &Bed, client: impl FnOnce() -> T + Send) -> (Served, 
 type Tls = StreamOwned<ClientConnection, UnixStream>;
 
 fn connect(b: &Bed) -> Tls {
-    let sock = UnixStream::connect(&b.socket).unwrap();
+    connect_to(&b.socket, &b.pki)
+}
+
+fn connect_to(socket: &Path, pki: &Pki) -> Tls {
+    let sock = UnixStream::connect(socket).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let conn = ClientConnection::new(
-        Arc::clone(&b.pki.client),
+        Arc::clone(&pki.client),
         ServerName::try_from("kms.local").unwrap().to_owned(),
     )
     .unwrap();
@@ -941,7 +953,7 @@ fn poisoned_lease_lock_refuses_hello() {
     let own = proc_ids::current().unwrap().euid;
     let b = bed("poison", DEV, vec![own]);
     let f = &b.fixture;
-    let applied = &b.svc().authority.applied;
+    let applied = &b.authority().applied;
     let poisoned = std::thread::scope(|s| {
         s.spawn(|| {
             let _held = applied.lock().unwrap();
@@ -982,22 +994,95 @@ fn key_file_must_be_private() {
     assert!(e.contains("group or other"), "{e}");
 }
 
+/// A descriptor number for `serve::read_shares`: the descriptor is never closed (kms-core claims a number once per
+/// process, so a closed and reused number would be refused to a later test as already read).
+fn leaked_fd(fd: impl std::os::fd::IntoRawFd) -> u32 {
+    u32::try_from(fd.into_raw_fd()).unwrap()
+}
+
+/// The read end of a pipe holding `bytes`, its write end closed.
+fn piped_share(bytes: &[u8]) -> u32 {
+    let (r, mut w) = std::io::pipe().unwrap();
+    w.write_all(bytes).unwrap();
+    drop(w);
+    leaked_fd(r)
+}
+
+/// The shares `serve` holds, decoded as its start decodes them (the slot's first 33 bytes).
+fn decoded(slots: &[nv_stx_kms_core::secret_memory::SecretSlot]) -> Vec<Share> {
+    slots
+        .iter()
+        .map(|s| {
+            s.expose(|b| Share::decode(&b[..SHARE_LEN]).unwrap())
+                .unwrap()
+        })
+        .collect()
+}
+
 /// A share is read from a descriptor: exactly 33 bytes decode; a short one is refused.
 #[test]
 fn share_is_read_from_a_descriptor() {
-    use std::os::fd::AsRawFd;
     let (_s, state_dir, f) = state_only("sharefd", DEV);
     let p = state_dir.join("share");
     write_file(&p, &f.shares[0], 0o600);
-    let file = fs::File::open(&p).unwrap();
-    let fd = u32::try_from(file.as_raw_fd()).unwrap();
-    let share = serve::read_share(fd).unwrap();
-    serve::open_authority(&state_dir, &f.ausk_public, &[share], Separation::Dpu).unwrap();
+    let fd = leaked_fd(fs::File::open(&p).unwrap());
+    let shares = serve::read_shares(&[fd]).unwrap();
+    serve::open_authority(
+        &state_dir,
+        &f.ausk_public,
+        &decoded(&shares),
+        Separation::Dpu,
+    )
+    .unwrap();
     let short = state_dir.join("short");
     write_file(&short, &f.shares[0][..32], 0o600);
-    let file = fs::File::open(&short).unwrap();
-    let e = serve::read_share(u32::try_from(file.as_raw_fd()).unwrap()).unwrap_err();
+    let e = serve::read_shares(&[leaked_fd(fs::File::open(&short).unwrap())]).unwrap_err();
     assert!(e.contains("33 bytes"), "{e}");
+}
+
+/// SEAM-22 INV-KMS-13: `serve` reads an inherited share descriptor as it is, never by reopening `/dev/fd/N`. ALLOW: a
+/// pipe whose write end is closed and a socket, which a reopen of `/dev/fd/N` cannot open (checked here as the oracle),
+/// each read into a locked slot with the share's exact bytes, and k of them unseal the store. DENY: a short share on
+/// a pipe and a long one are refused; descriptors 0-2 and a repeated number are refused before any read.
+#[test]
+fn share_descriptors_are_read_inherited_never_reopened() {
+    let (_s, state_dir, f) = state_only("sharepipe", K2N3);
+    let pipe = piped_share(&f.shares[0]);
+    let (sock, mut w) = std::os::unix::net::UnixStream::pair().unwrap();
+    w.write_all(&f.shares[1]).unwrap();
+    drop(w);
+    let sock = leaked_fd(sock);
+    assert!(
+        fs::File::open(format!("/dev/fd/{sock}")).is_err(),
+        "the oracle: a reopen of the socket fails"
+    );
+    let shares = serve::read_shares(&[pipe, sock]).unwrap();
+    assert_eq!(shares.len(), 2);
+    for (slot, want) in shares.iter().zip([&f.shares[0], &f.shares[1]]) {
+        slot.expose(|b| assert_eq!(&b[..SHARE_LEN], &want[..]))
+            .unwrap();
+    }
+    serve::open_authority(
+        &state_dir,
+        &f.ausk_public,
+        &decoded(&shares),
+        Separation::Dpu,
+    )
+    .unwrap();
+
+    let short = serve::read_shares(&[piped_share(&f.shares[2][..SHARE_LEN - 1])]).unwrap_err();
+    assert!(short.contains("33 bytes"), "{short}");
+    let mut long = f.shares[2].to_vec();
+    long.push(0);
+    let long = serve::read_shares(&[piped_share(&long)]).unwrap_err();
+    assert!(long.contains("33 bytes"), "{long}");
+    for fd in [0u32, 1, 2] {
+        let e = serve::read_shares(&[fd]).unwrap_err();
+        assert!(e.contains("stdin, stdout, stderr"), "{fd}: {e}");
+    }
+    let twice = piped_share(&f.shares[2]);
+    let e = serve::read_shares(&[twice, twice]).unwrap_err();
+    assert!(e.contains("named twice"), "{e}");
 }
 
 /// `serve`'s arguments: every required input, `--client-uid` and `--share-fd` repeatable, root, standard streams,
@@ -1059,6 +1144,879 @@ fn serve_arguments() {
             "/b",
         ][..],
         &["--client-uid", "1001", "--share-fd", "3", "--bogus", "1"][..],
+    ] {
+        assert!(serve::parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+// ---- sealed start (`--config`), the supervisor socket and the officer ceremony (SEAM-22 §3.14 U2, role end)
+
+const K2N3: Genesis = Genesis {
+    k: 2,
+    n: 3,
+    store: true,
+    revoke_v1: false,
+};
+
+/// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by
+/// nv-stx-config's own SEAM-19 §3.10 functions.
+fn effective_config(values: serde_json::Value) -> Vec<u8> {
+    effective_config_for("kms", values)
+}
+
+fn effective_config_for(role: &str, values: serde_json::Value) -> Vec<u8> {
+    use nv_stx_config::effective::{SCHEMA, canonical, digest_of};
+    let mut env = serde_json::Map::new();
+    env.insert("generation".into(), "1".into());
+    env.insert("preset".into(), "kms-dev".into());
+    env.insert(
+        "provenance".into(),
+        serde_json::Value::Object(serde_json::Map::new()),
+    );
+    env.insert("release".into(), "ab".repeat(32).into());
+    env.insert("role".into(), role.into());
+    env.insert("schema".into(), SCHEMA.into());
+    env.insert("values".into(), values);
+    let d = digest_of(&env).unwrap();
+    env.insert("digest".into(), d.into());
+    canonical(&serde_json::Value::Object(env)).unwrap()
+}
+
+/// The `values` of a kms role configuration (the unit's `current.json`) over a bed's files.
+fn kms_values(
+    state_dir: &Path,
+    ausk_public: &Path,
+    pki: &Pki,
+    run: &Path,
+    client_uid: u32,
+    agent_uid: u32,
+) -> serde_json::Value {
+    let s = |p: &Path| p.display().to_string();
+    serde_json::json!({
+        "state_dir": s(state_dir),
+        "ausk_public": s(ausk_public),
+        "separation": "dpu",
+        "client_uids": [client_uid],
+        "kms_local_socket": s(&run.join("kms/local.sock")),
+        "tls": {
+            "cert_chain": s(&pki.cert_chain),
+            "key_file": s(&pki.key_file),
+            "client_ca": s(&pki.client_ca),
+        },
+        "supervisor": {
+            "agent_uid": agent_uid,
+            "socket": s(&run.join("supervisor/kms/supervisor.sock")),
+        },
+    })
+}
+
+/// A service started from a `--config` file, sealed, with both sockets bound.
+struct SealedBed {
+    started: serve::Started,
+    fixture: Fixture,
+    pki: Pki,
+    state_dir: PathBuf,
+    run: PathBuf,
+    gid: u32,
+    /// The test's `NOTIFY_SOCKET` (the service's `Notifier::Path`).
+    notify: std::os::unix::net::UnixDatagram,
+    _scratch: Scratch,
+}
+
+impl SealedBed {
+    fn svc(&self) -> &Arc<Service> {
+        &self.started.svc
+    }
+    fn kms_socket(&self) -> PathBuf {
+        self.run.join("kms/local.sock")
+    }
+    fn supervisor_socket(&self) -> PathBuf {
+        self.run.join("supervisor/kms/supervisor.sock")
+    }
+}
+
+fn sealed_bed(tag: &str, g: Genesis, agent_uid: u32) -> SealedBed {
+    let scratch = Scratch::new(tag);
+    let state_dir = scratch.0.join("state-dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    let fixture = genesis(&state_dir, g);
+    let pki = pki(&scratch.0, &NodeId::from_bytes(fixture.node).unwrap());
+    let run = scratch.0.join("run");
+    fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+    fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let ausk = scratch.0.join("ausk.pub");
+    write_file(&ausk, &fixture.ausk_public, 0o644);
+    let ids = proc_ids::current().unwrap();
+    let cfg = scratch.0.join("current.json");
+    write_file(
+        &cfg,
+        &effective_config(kms_values(
+            &state_dir, &ausk, &pki, &run, ids.euid, agent_uid,
+        )),
+        0o600,
+    );
+    let args = crate::config::load(&cfg).unwrap();
+    assert!(
+        args.share_fds.is_empty(),
+        "a --config start never has shares"
+    );
+    let notify_path = scratch.0.join("notify.sock");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let gid = own_gid(&scratch.0);
+    let started = serve::start(
+        &args,
+        serve::load_inputs(&args).unwrap(),
+        ids,
+        &|_group: &str| Ok(gid),
+        nv_stx_runtime::notify::Notifier::Path(notify_path),
+    )
+    .unwrap();
+    SealedBed {
+        started,
+        fixture,
+        pki,
+        state_dir,
+        run,
+        gid,
+        notify,
+        _scratch: scratch,
+    }
+}
+
+/// Serves exactly one `kms.local` connection of `b` on a thread and runs `client` against the socket.
+fn sealed_kms_session<T: Send>(b: &SealedBed, client: impl FnOnce() -> T + Send) -> (Served, T) {
+    std::thread::scope(|s| {
+        let server = s.spawn(|| {
+            let (sock, cred) = b.started.listener.accept().unwrap();
+            serve::serve_connection(b.svc(), sock, &cred)
+        });
+        let got = client();
+        (server.join().unwrap(), got)
+    })
+}
+
+/// Serves exactly one supervisor connection of `b` on a thread and runs `client` against the socket.
+fn agent_session<T: Send>(
+    b: &SealedBed,
+    client: impl FnOnce() -> T + Send,
+) -> (crate::supervisor::AgentServed, T) {
+    let sup = b.started.supervisor.as_ref().expect("a supervisor socket");
+    std::thread::scope(|s| {
+        let server = s.spawn(|| {
+            let (conn, uid) = sup.accept().unwrap();
+            let mut slot = sup.recv_slot().unwrap();
+            crate::supervisor::serve_agent(b.svc(), conn, uid, &mut slot)
+        });
+        let got = client();
+        (server.join().unwrap(), got)
+    })
+}
+
+/// The agent end of the supervisor socket (test client: one packet per request).
+struct Agent(std::os::fd::OwnedFd);
+
+impl Agent {
+    fn connect(path: &Path) -> Agent {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
+        let fd = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::connect(&fd, &SocketAddrUnix::new(path).unwrap()).unwrap();
+        sockopt::set_socket_timeout(&fd, sockopt::Timeout::Recv, Some(Duration::from_secs(30)))
+            .unwrap();
+        Agent(fd)
+    }
+    fn send_raw(&self, packet: &[u8]) {
+        rustix::net::send(&self.0, packet, rustix::net::SendFlags::NOSIGNAL).unwrap();
+    }
+    /// One packet, or `None` when the KMS closed the connection.
+    fn recv_raw(&self) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 64 * 1024];
+        match rustix::net::recv(&self.0, &mut buf[..], rustix::net::RecvFlags::empty()) {
+            Ok((0, _)) | Err(_) => None,
+            Ok((n, _)) => Some(buf[..n].to_vec()),
+        }
+    }
+    fn call(&self, req: &AdminRequest) -> UnsealProgress {
+        self.send_raw(&req.encode_packet().unwrap());
+        UnsealProgress::decode_body(&self.recv_raw().expect("an answer")).unwrap()
+    }
+}
+
+fn submit(share: &[u8]) -> AdminRequest {
+    AdminRequest::SubmitUnsealShare(SubmitUnsealShare {
+        share: Zeroizing::new(share.to_vec()),
+    })
+}
+
+#[track_caller]
+fn progress_is(p: &UnsealProgress, received: u32, state: SealState, refusal: UnsealRefusal) {
+    assert_eq!(
+        (p.received, p.seal_state(), p.unseal_refusal()),
+        (received, Some(state), Some(refusal)),
+        "{p:?}"
+    );
+}
+
+/// While sealed, `HELLO` and an `AcquireLease` are each refused with `KEY_UNAVAILABLE` (detail `sealed`).
+#[track_caller]
+fn assert_key_operations_refused(b: &SealedBed) {
+    let f = &b.fixture;
+    let first_frames = [
+        (0u64, hello(f, NODE_MODE_DEVELOPMENT)),
+        (
+            1u64,
+            acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
+        ),
+    ];
+    for (stream, frame) in first_frames {
+        let (served, got) = sealed_kms_session(b, || {
+            let mut tls = connect_to(&b.kms_socket(), &b.pki);
+            send(&mut tls, stream, &frame);
+            recv(&mut tls).1
+        });
+        assert_eq!(
+            served,
+            Served::Session(Ended::SessionError(Some(KeyStatus::KeyUnavailable)))
+        );
+        match got {
+            Message::SessionError(e) => {
+                assert_eq!(e.status, u32::from(KeyStatus::KeyUnavailable.code()));
+                assert_eq!(e.detail, crate::session::SEALED_DETAIL);
+            }
+            other => panic!("expected SESSION_ERROR, got {other:?}"),
+        }
+    }
+}
+
+/// Every regular file under `dir`, recursively.
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let t = e.file_type().unwrap();
+        if t.is_dir() {
+            files_under(&e.path(), out);
+        } else if t.is_file() {
+            out.push(e.path());
+        }
+    }
+}
+
+/// DENY (SEAM-22 INV-KMS-14, SEAM-19 §3.5): a `--config` start is sealed: both sockets are bound with their modes,
+/// `READY=1` reaches the notify socket followed by a `STATUS=` that says sealed and that READY is not unsealed, and
+/// `HELLO` and `AcquireLease` on `kms.local` are refused with `KEY_UNAVAILABLE`; `Status` on the supervisor socket
+/// says Sealed with no share held and k = 2.
+#[test]
+fn config_start_is_sealed_sends_ready_and_refuses_key_operations() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = sealed_bed("sealed-ready", K2N3, own);
+    assert!(
+        b.svc().authority.get().is_none(),
+        "no authority while sealed"
+    );
+    // supervisor socket: <role>:<agent group> 0750 directory, 0660 socket (SEAM-19 §3.7)
+    let sup = b.supervisor_socket();
+    let d = fs::symlink_metadata(sup.parent().unwrap()).unwrap();
+    assert_eq!((d.mode() & 0o7777, d.gid()), (0o750, b.gid));
+    let s = fs::symlink_metadata(&sup).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(&s.file_type()));
+    assert_eq!((s.mode() & 0o7777, s.gid()), (0o660, b.gid));
+    serve::notify_ready(b.svc()).unwrap();
+    let mut buf = [0u8; 2048];
+    let n = b.notify.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"READY=1");
+    let n = b.notify.recv(&mut buf).unwrap();
+    let status = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(
+        status.starts_with("STATUS=sealed") && status.contains("not unsealed"),
+        "{status}"
+    );
+    assert_key_operations_refused(&b);
+    let (served, p) = agent_session(&b, || {
+        Agent::connect(&b.supervisor_socket()).call(&AdminRequest::Status)
+    });
+    assert_eq!(
+        served,
+        crate::supervisor::AgentServed::Closed { requests: 1 }
+    );
+    progress_is(&p, 0, SealState::Sealed, UnsealRefusal::None);
+    assert_eq!((p.op, p.k), (0x0120, 2));
+}
+
+/// DENY: k-1 shares leave the member sealed and refusing key operations; a duplicate, a malformed share (short, and
+/// x = 0) and a share whose x is no officer's are each refused without advancing the count; an abort zeroizes the
+/// held share; held shares expire with the ceremony window.
+#[test]
+fn fewer_than_k_or_wrong_shares_leave_it_sealed() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = sealed_bed("sealed-partial", K2N3, own);
+    let s0 = b.fixture.shares[0].clone();
+    let (_, ()) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        progress_is(
+            &a.call(&submit(&s0)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+        progress_is(
+            &a.call(&submit(&s0)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::AlreadySubmitted,
+        );
+        progress_is(
+            &a.call(&submit(&s0[..32])),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::MalformedShare,
+        );
+        let mut x0 = s0.clone();
+        x0[0] = 0;
+        progress_is(
+            &a.call(&submit(&x0)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::MalformedShare,
+        );
+        let mut stranger = s0.clone();
+        stranger[0] = 9;
+        progress_is(
+            &a.call(&submit(&stranger)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::NotAnOfficer,
+        );
+        progress_is(
+            &a.call(&AdminRequest::Status),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+    });
+    // one share of two held: still sealed, still refusing
+    assert!(b.svc().authority.get().is_none());
+    assert_key_operations_refused(&b);
+    let (_, ()) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        let p = a.call(&AdminRequest::AbortCeremony);
+        progress_is(&p, 0, SealState::Sealed, UnsealRefusal::None);
+        assert_eq!(p.op, 0x0122);
+        // the window: a held share expires once it has passed
+        b.svc().ceremony.lock().unwrap().window = Duration::ZERO;
+        progress_is(
+            &a.call(&submit(&s0)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+        progress_is(
+            &a.call(&AdminRequest::Status),
+            0,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+    });
+    assert!(b.svc().authority.get().is_none());
+}
+
+/// SEAM-18 INV-TEL-07 (XO): the types holding officer shares (the ceremony's held slots, the supervisor listener's
+/// receive arena, the service and its start result) are `NeverEmit` (this fails to compile without each impl), and
+/// with one share of two held, the `Debug` of each names no byte of it.
+#[test]
+fn share_holding_types_are_never_emit_and_debug_names_no_share() {
+    use nv_stx_telemetry::scope::{NeverEmit, debug_names_none_of};
+    fn never_emit<T: NeverEmit + ?Sized>() {}
+    never_emit::<crate::ceremony::Ceremony>();
+    never_emit::<crate::supervisor::SupervisorListener>();
+    never_emit::<Service>();
+    never_emit::<serve::Started>();
+    let own = proc_ids::current().unwrap().euid;
+    let b = sealed_bed("never-emit-shares", K2N3, own);
+    let s0 = b.fixture.shares[0].clone();
+    let (_, ()) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        progress_is(
+            &a.call(&submit(&s0)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+    });
+    let y = &s0[1..];
+    assert!(y.iter().any(|v| *v != y[0]), "the share is non-trivial");
+    let shown = {
+        let c = b.svc().ceremony.lock().unwrap();
+        let shown = format!("{:?}", *c);
+        assert!(
+            shown.contains(&format!("held_x: [{}]", s0[0])),
+            "the ceremony holds the share: {shown}"
+        );
+        assert!(debug_names_none_of(&*c, y), "{shown}");
+        assert!(debug_names_none_of(&*c, &s0), "{shown}");
+        shown
+    };
+    let svc_shown = format!("{:?}", b.svc());
+    assert!(svc_shown.contains(&shown), "{svc_shown}");
+    assert!(debug_names_none_of(b.svc().as_ref(), y), "{svc_shown}");
+    assert!(debug_names_none_of(&b.started, y), "{:?}", b.started);
+    let sup = b.started.supervisor.as_ref().expect("a supervisor socket");
+    assert!(debug_names_none_of(sup.as_ref(), y), "{sup:?}");
+}
+
+/// DENY: a supervisor-socket peer whose uid is not the configured agent's is refused before any of its bytes is read:
+/// it receives nothing, and the share it sent is never held.
+#[test]
+fn supervisor_peer_off_the_agent_uid_is_refused_before_any_byte() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = sealed_bed("sealed-deny-agent", K2N3, own.wrapping_add(1).max(1));
+    let s0 = b.fixture.shares[0].clone();
+    let (served, got) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        a.send_raw(&submit(&s0).encode_packet().unwrap());
+        a.recv_raw()
+    });
+    assert_eq!(
+        served,
+        crate::supervisor::AgentServed::PeerRefused(PeerRefusal::NotAllowed)
+    );
+    assert_eq!(got, None, "the refused peer received no byte");
+    let p = crate::ceremony::handle(b.svc(), AdminRequest::Status);
+    progress_is(&p, 0, SealState::Sealed, UnsealRefusal::None);
+}
+
+/// DENY: a supervisor directory someone else could swap (writable by group or others, a symlink, or owned by another
+/// account) refuses the bind before anything is created under it, so no other account can stand in for `supervisor/`
+/// or `kms/` and receive officer shares. ALLOW: the same tree, this process's and closed to others, binds the socket.
+#[test]
+fn supervisor_bind_refuses_a_swappable_directory_and_binds_a_closed_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let scratch = Scratch::new("sup-bind-dirs");
+    let run = scratch.0.join("run");
+    fs::DirBuilder::new().mode(0o755).create(&run).unwrap();
+    mode(&run, 0o755);
+    let sup = run.join("supervisor");
+    let sock = sup.join("kms/supervisor.sock");
+    let ids = proc_ids::current().unwrap();
+    assert_ne!(
+        ids.euid, 0,
+        "harness: run as a non-root account (root may own every directory)"
+    );
+    let gid = fs::metadata(&run).unwrap().gid();
+    let bind = |ids| crate::supervisor::bind_supervisor(&sock, gid, ids).map(|_| ());
+
+    // DENY: <runtime> writable by its group
+    mode(&run, 0o775);
+    let e = bind(ids).unwrap_err();
+    assert!(
+        e.contains(&run.display().to_string()) && e.contains("not writable"),
+        "{e}"
+    );
+    assert!(!sup.exists(), "nothing is created under a refused runtime");
+    mode(&run, 0o755);
+
+    // DENY: supervisor/ writable by others
+    fs::DirBuilder::new().mode(0o755).create(&sup).unwrap();
+    mode(&sup, 0o757);
+    let e = bind(ids).unwrap_err();
+    assert!(
+        e.contains(&sup.display().to_string()) && e.contains("not writable"),
+        "{e}"
+    );
+    assert!(
+        !sup.join("kms").exists(),
+        "no kms/ under a refused supervisor/"
+    );
+    mode(&sup, 0o755);
+
+    // DENY: supervisor/ a symlink to a directory this process owns
+    let elsewhere = scratch.0.join("elsewhere");
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&elsewhere)
+        .unwrap();
+    fs::remove_dir(&sup).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &sup).unwrap();
+    let e = bind(ids).unwrap_err();
+    assert!(e.contains("not a symlink"), "{e}");
+    assert!(
+        !elsewhere.join("kms").exists(),
+        "nothing is created through the link"
+    );
+    fs::remove_file(&sup).unwrap();
+    fs::DirBuilder::new().mode(0o755).create(&sup).unwrap();
+    mode(&sup, 0o755);
+
+    // DENY: the same closed tree judged as another, non-root account: <runtime> is neither its nor root's
+    let other = ProcessIds {
+        euid: ids.euid.wrapping_add(1).max(1),
+        overflow: ids.overflow,
+    };
+    assert_ne!(
+        other.euid, ids.overflow,
+        "harness: the other euid is a mapped one"
+    );
+    let e = bind(other).unwrap_err();
+    assert!(
+        e.contains(&run.display().to_string()) && e.contains("owned by this process or root"),
+        "{e}"
+    );
+    assert!(!sup.join("kms").exists(), "no kms/ for a refused owner");
+
+    // ALLOW: this process's tree, closed to group and other writes, binds a 0660 socket in a 0750 kms/
+    let l = crate::supervisor::bind_supervisor(&sock, gid, ids).expect("a closed tree binds");
+    let s = fs::symlink_metadata(&sock).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(&s.file_type()));
+    assert_eq!(s.permissions().mode() & 0o7777, 0o660);
+    assert_eq!(
+        fs::symlink_metadata(sup.join("kms"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o750
+    );
+    drop(l);
+}
+
+/// DENY: a set with one corrupted share fails the ARR commitment: the member stays sealed and refusing, the held shares
+/// are zeroized (received back to 0) and the refusal is reported. PRESERVE: the two valid shares then unseal it.
+#[test]
+fn corrupted_share_set_stays_sealed_and_zeroizes_held_shares() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = sealed_bed("sealed-corrupt", K2N3, own);
+    let (s0, s1) = (b.fixture.shares[0].clone(), b.fixture.shares[1].clone());
+    let mut bad = s1.clone();
+    bad[32] ^= 0x01;
+    let (_, ()) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        progress_is(
+            &a.call(&submit(&s0)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+        progress_is(
+            &a.call(&submit(&bad)),
+            0,
+            SealState::Sealed,
+            UnsealRefusal::CommitmentMismatch,
+        );
+        progress_is(
+            &a.call(&AdminRequest::Status),
+            0,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+    });
+    assert!(b.svc().authority.get().is_none());
+    assert_key_operations_refused(&b);
+    let (_, ()) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        progress_is(
+            &a.call(&submit(&s1)),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+        progress_is(
+            &a.call(&submit(&s0)),
+            0,
+            SealState::Unsealed,
+            UnsealRefusal::None,
+        );
+    });
+    assert!(b.svc().authority.get().is_some());
+}
+
+/// ALLOW (SEAM-22 §3.14 U2): k = 2 valid shares over the supervisor socket unseal the member: the completing answer and
+/// `Status` say Unsealed, a third share is refused as already unsealed, the `STATUS=` line says unsealed, and an
+/// admitted client then gets a lease grant decided over the persisted state and recorded in it. No share byte (the
+/// 33-byte encoding or its 32-byte y) is in any file under the state or runtime directory, or anywhere in the bed.
+#[test]
+fn k_shares_over_the_supervisor_socket_unseal_and_grant() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = sealed_bed("sealed-allow", K2N3, own);
+    let f = &b.fixture;
+    let (served, ()) = agent_session(&b, || {
+        let a = Agent::connect(&b.supervisor_socket());
+        progress_is(
+            &a.call(&submit(&f.shares[1])),
+            1,
+            SealState::Sealed,
+            UnsealRefusal::None,
+        );
+        let p = a.call(&submit(&f.shares[2]));
+        progress_is(&p, 0, SealState::Unsealed, UnsealRefusal::None);
+        assert_eq!((p.op, p.k), (0x0121, 2));
+        progress_is(
+            &a.call(&AdminRequest::Status),
+            0,
+            SealState::Unsealed,
+            UnsealRefusal::None,
+        );
+        progress_is(
+            &a.call(&submit(&f.shares[0])),
+            0,
+            SealState::Unsealed,
+            UnsealRefusal::AlreadyUnsealed,
+        );
+    });
+    assert_eq!(
+        served,
+        crate::supervisor::AgentServed::Closed { requests: 4 }
+    );
+    let mut buf = [0u8; 2048];
+    let n = b.notify.recv(&mut buf).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&buf[..n]).unwrap(),
+        format!("STATUS={}", crate::ceremony::UNSEALED_STATUS)
+    );
+    let authority = b.svc().authority.get().expect("unsealed");
+    assert_eq!(authority.store.lease_count().unwrap(), 0);
+    let (served, (ack, r)) = sealed_kms_session(&b, || {
+        let mut tls = connect_to(&b.kms_socket(), &b.pki);
+        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        let ack = hello_ack(&mut tls);
+        send(
+            &mut tls,
+            1,
+            &acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
+        );
+        let r = response(recv(&mut tls).1);
+        close(&mut tls);
+        (ack, r)
+    });
+    assert_eq!(served, Served::Session(Ended::Closed { requests: 1 }));
+    assert_eq!(ack.authority_id, f.authority.to_vec());
+    assert_eq!(r.status, u32::from(KeyStatus::Ok.code()));
+    let g = r.lease_grant().expect("a LeaseGrant");
+    assert_eq!(*g.key_ref().unwrap().key_id(), f.key_id);
+    // SEAM-22 INV-KMS-05: the grant is a committed lease record in the persisted store
+    assert_eq!(authority.store.lease_count().unwrap(), 1);
+    // SEAM-22 INV-KMS-13: no share is ever written: scan every file of the state, the runtime directory and the bed
+    let mut files = Vec::new();
+    files_under(&b.state_dir, &mut files);
+    files_under(&b.run, &mut files);
+    files_under(&b._scratch.0, &mut files);
+    assert!(
+        files.iter().any(|p| p.starts_with(&b.state_dir)),
+        "HARNESS: the scan reads the state store"
+    );
+    assert_eq!(share_bytes_in(&files, &f.shares), None);
+    // HARNESS control: the same scan finds a share's y written into a file of its own
+    let control = Scratch::new("share-scan-control");
+    let leak = control.0.join("leak");
+    write_file(&leak, &f.shares[2][1..], 0o600);
+    assert_eq!(
+        share_bytes_in(std::slice::from_ref(&leak), &f.shares),
+        Some(leak)
+    );
+}
+
+/// The first of `files` holding any share's 33-byte encoding or its 32-byte y.
+fn share_bytes_in(files: &[PathBuf], shares: &[Vec<u8>]) -> Option<PathBuf> {
+    files
+        .iter()
+        .find(|p| {
+            let bytes = fs::read(p).unwrap();
+            shares.iter().any(|s| {
+                [&s[..], &s[1..]]
+                    .iter()
+                    .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
+            })
+        })
+        .cloned()
+}
+
+/// `--config` parsing: the valid file gives the sealed settings with the SEAM-19 defaults; an unknown key (top level
+/// or nested), a share- or secret-named key, a secret-looking value (a 66-hex share, a base64 share, a PEM block), a
+/// relative path, another role's file and a root uid are each refused, and `serve` exits 78 for a refused file;
+/// `--config` beside another option, or without its file, is a usage error and `serve` exits 64.
+#[test]
+fn config_parsing_refuses_unknown_keys_secrets_and_mixed_forms() {
+    let p = |path: &str| PathBuf::from(path);
+    let pki = Pki {
+        cert_chain: p("/etc/nv-stx/kms/chain.pem"),
+        key_file: p("/var/lib/nv-stx/keys/kms/kms-leaf.key.pem"),
+        client_ca: p("/etc/nv-stx/kms/client-ca.pem"),
+        client: pki(
+            &Scratch::new("cfg-pki").0,
+            &NodeId::from_bytes(random16()).unwrap(),
+        )
+        .client,
+    };
+    let base = kms_values(
+        &p("/var/lib/nv-stx/kms"),
+        &p("/var/lib/nv-stx/kms/ausk.pub"),
+        &pki,
+        &p("/run/nv-stx"),
+        1001,
+        990,
+    );
+    let a = crate::config::parse(&effective_config(base.clone())).unwrap();
+    assert!(a.share_fds.is_empty());
+    assert_eq!(a.agent_uid, Some(990));
+    assert_eq!(a.agent_group, "nvstx-agent");
+    assert_eq!(a.client_group, "nvstx-kmsclient");
+    assert_eq!(
+        a.supervisor_socket,
+        p("/run/nv-stx/supervisor/kms/supervisor.sock")
+    );
+    assert_eq!(a.socket, p("/run/nv-stx/kms/local.sock"));
+    assert_eq!(a.client_uids, vec![1001]);
+    // the defaults when the optional keys are absent
+    let mut minimal = base.clone();
+    minimal.as_object_mut().unwrap().remove("kms_local_socket");
+    minimal["supervisor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("socket");
+    let m = crate::config::parse(&effective_config(minimal)).unwrap();
+    assert_eq!(
+        m.supervisor_socket,
+        p("/run/nv-stx/supervisor/kms/supervisor.sock")
+    );
+    assert_eq!(m.socket, p("/run/nv-stx/kms/local.sock"));
+
+    let with = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut v = base.clone();
+        edit(&mut v);
+        crate::config::parse(&effective_config(v))
+    };
+    let e = with(&|v| v["bogus"] = 1.into()).unwrap_err();
+    assert!(e.contains("DEP_CONFIG_UNKNOWN_KEY"), "{e}");
+    let e = with(&|v| v["tls"]["extra"] = "x".into()).unwrap_err();
+    assert!(e.contains("DEP_CONFIG_UNKNOWN_KEY"), "{e}");
+    let share_hex: String = (0u8..33).map(|b| format!("{b:02x}")).collect();
+    let e = with(&|v| v["share"] = share_hex.clone().into()).unwrap_err();
+    assert!(e.contains("never carries a share"), "{e}");
+    let e = with(&|v| v["supervisor"]["unseal_share_fd"] = 3.into()).unwrap_err();
+    assert!(e.contains("never carries a share"), "{e}");
+    for secret in [
+        format!("/var/lib/{share_hex}"),
+        format!("/var/lib/{}", base64(&(0u8..33).collect::<Vec<_>>())),
+        "-----BEGIN NVSTX OFFICER SHARE-----".to_owned(),
+    ] {
+        let e = with(&|v| v["state_dir"] = secret.clone().into()).unwrap_err();
+        assert!(
+            e.contains("looks like a secret") && !e.contains(&secret),
+            "{e}"
+        );
+    }
+    assert!(with(&|v| v["state_dir"] = "var/lib/kms".into()).is_err());
+    assert!(with(&|v| v["tls"]["key_file"] = "/a/../b".into()).is_err());
+    assert!(with(&|v| v["supervisor"]["agent_uid"] = 0.into()).is_err());
+    assert!(with(&|v| v["client_uids"] = serde_json::json!([0])).is_err());
+    assert!(with(&|v| v["client_uids"] = serde_json::json!([])).is_err());
+    assert!(with(&|v| v["separation"] = "both".into()).is_err());
+    assert!(crate::config::parse(&effective_config_for("lb", base.clone())).is_err());
+    assert!(crate::config::secret_looking(
+        "0123456789abcdef0123456789abcdef01234567"
+    ));
+    assert!(!crate::config::secret_looking(
+        "/var/lib/nv-stx/keys/kms/kms-leaf.key.pem"
+    ));
+    assert!(!crate::config::secret_looking(
+        "/run/nv-stx/supervisor/kms/supervisor.sock"
+    ));
+
+    // the command line: --config alone, never beside another option
+    let cmd =
+        |a: &[&str]| serve::parse_command(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    assert_eq!(
+        cmd(&["--config", "/var/lib/nv-stx/services/kms/current.json"]).unwrap(),
+        serve::Command::Config(p("/var/lib/nv-stx/services/kms/current.json"))
+    );
+    for bad in [
+        &["--config"][..],
+        &["--config", "/c", "--state-dir", "/s"][..],
+        &["--state-dir", "/s", "--config", "/c"][..],
+        &["--config", "/c", "--config", "/d"][..],
+        &["--config", "--share-fd"][..],
+    ] {
+        assert!(cmd(bad).is_err(), "{bad:?}");
+    }
+    let debug = |c: std::process::ExitCode| format!("{c:?}");
+    let code = |c: u8| debug(std::process::ExitCode::from(c));
+    let mixed: Vec<String> = ["--config", "/c", "--share-fd", "3"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(
+        debug(serve::serve_main(&mixed)),
+        code(nv_stx_runtime::exit::USAGE)
+    );
+    let s = Scratch::new("cfg-exit");
+    let bad_file = s.0.join("current.json");
+    let mut v = base.clone();
+    v["bogus"] = 1.into();
+    write_file(&bad_file, &effective_config(v), 0o600);
+    let args = vec!["--config".to_owned(), bad_file.display().to_string()];
+    assert_eq!(
+        debug(serve::serve_main(&args)),
+        code(nv_stx_runtime::exit::CONFIG)
+    );
+}
+
+/// The flag form's sealed start: no `--share-fd` with `--agent-uid` (and the SEAM-19 §3.7 defaults); the supervisor
+/// options without `--agent-uid`, and a root agent uid, are refused.
+#[test]
+fn serve_arguments_sealed_form() {
+    let base = [
+        "--state-dir",
+        "/s",
+        "--ausk-public",
+        "/a",
+        "--separation",
+        "dpu",
+        "--cert-chain",
+        "/c",
+        "--key-file",
+        "/k",
+        "--client-ca",
+        "/ca",
+        "--client-uid",
+        "1001",
+    ];
+    let args = |extra: &[&str]| -> Vec<String> {
+        base.iter().chain(extra).map(|s| (*s).to_owned()).collect()
+    };
+    let a = serve::parse_args(&args(&["--agent-uid", "990"])).unwrap();
+    assert!(a.share_fds.is_empty());
+    assert_eq!(a.agent_uid, Some(990));
+    assert_eq!(
+        a.supervisor_socket,
+        PathBuf::from("/run/nv-stx/supervisor/kms/supervisor.sock")
+    );
+    assert_eq!(a.agent_group, "nvstx-agent");
+    let a = serve::parse_args(&args(&[
+        "--agent-uid",
+        "990",
+        "--agent-group",
+        "g",
+        "--supervisor-socket",
+        "/r/supervisor/kms/supervisor.sock",
+    ]))
+    .unwrap();
+    assert_eq!(a.agent_group, "g");
+    for bad in [
+        &["--agent-group", "g", "--share-fd", "3"][..],
+        &["--supervisor-socket", "/x", "--share-fd", "3"][..],
+        &["--agent-uid", "0"][..],
+        &["--agent-uid", "x"][..],
+        &["--agent-uid", "990", "--agent-uid", "991"][..],
     ] {
         assert!(serve::parse_args(&args(bad)).is_err(), "{bad:?}");
     }
