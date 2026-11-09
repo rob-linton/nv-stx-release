@@ -1055,3 +1055,121 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
     assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
     assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
 }
+
+fn with_catalog(tag: &str, min: Value, floor: &str) -> Value {
+    let mut v = values(tag);
+    v["metadata"]["catalog"] = json!("/etc/nv-stx/metadata-catalog.cbor");
+    v["metadata"]["catalog_min_generation"] = min;
+    v["metadata"]["catalog_floor"] = json!(floor);
+    v
+}
+
+/// S1.23 P6 slice 2, ALLOW: every build takes the three catalog keys together; absent, there is no catalog.
+#[test]
+fn the_three_catalog_keys_load_together() {
+    let c = parse_t(&file(
+        with_catalog("cat", json!(3), "/var/lib/nv-stx/storage/catalog.floor"),
+        ROLE,
+    ))
+    .expect("valid");
+    assert_eq!(
+        c.catalog,
+        Some(CatalogConfig {
+            path: PathBuf::from("/etc/nv-stx/metadata-catalog.cbor"),
+            min_generation: std::num::NonZeroU64::new(3).expect("non-zero"),
+            floor: PathBuf::from("/var/lib/nv-stx/storage/catalog.floor"),
+        })
+    );
+    assert_eq!(
+        parse_t(&file(values("no-cat"), ROLE))
+            .expect("valid")
+            .catalog,
+        None
+    );
+}
+
+/// S1.23 P6 slice 2, DENY: a partial set (each key alone and each pair), a minimum of 0 or a negative one, a relative
+/// or dotted path, and a floor file equal to the catalog file are refused (exit 78); never defaulted.
+#[test]
+fn a_partial_or_bad_catalog_key_set_is_refused() {
+    for drop in [
+        &["catalog"][..],
+        &["catalog_min_generation"],
+        &["catalog_floor"],
+        &["catalog", "catalog_min_generation"],
+        &["catalog", "catalog_floor"],
+        &["catalog_min_generation", "catalog_floor"],
+    ] {
+        let mut v = with_catalog("cat-part", json!(1), "/var/lib/nv-stx/catalog.floor");
+        for k in drop {
+            v["metadata"].as_object_mut().expect("metadata").remove(*k);
+        }
+        assert_eq!(
+            refused(v),
+            StorageConfigError::Field {
+                key: CATALOG_KEY,
+                rule: "metadata.catalog, metadata.catalog_min_generation and metadata.catalog_floor are set together or not at all",
+            },
+            "{drop:?}"
+        );
+    }
+    assert_eq!(
+        refused(with_catalog(
+            "cat-0",
+            json!(0),
+            "/var/lib/nv-stx/catalog.floor"
+        )),
+        StorageConfigError::Field {
+            key: CATALOG_MIN_GENERATION_KEY,
+            rule: "must be at least 1",
+        }
+    );
+    assert!(matches!(
+        refused(with_catalog(
+            "cat-neg",
+            json!(-1),
+            "/var/lib/nv-stx/catalog.floor"
+        )),
+        StorageConfigError::Effective(_)
+    ));
+    for bad in ["catalog.floor", "/var/lib/../catalog.floor"] {
+        assert_eq!(
+            refused(with_catalog("cat-rel", json!(1), bad)).rule(),
+            "DEP_CONFIG_INVALID"
+        );
+    }
+    assert_eq!(
+        refused(with_catalog(
+            "cat-same",
+            json!(1),
+            "/etc/nv-stx/metadata-catalog.cbor"
+        )),
+        StorageConfigError::Field {
+            key: CATALOG_FLOOR_KEY,
+            rule: "must not be the catalog file",
+        }
+    );
+}
+
+/// S1.23 P6 slice 2, DENY: a bed build refuses a catalog together with `[metadata] bed_source` (one stand-in source,
+/// never merged). PRESERVE pair: either alone loads.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn a_catalog_with_a_bed_source_is_refused() {
+    let mut v = with_catalog("cat-bed", json!(1), "/var/lib/nv-stx/catalog.floor");
+    v["metadata"]["bed_source"] = json!("/etc/nvstx-bed/bed-metadata-source.json");
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: CATALOG_KEY,
+            rule: "must not be set with metadata.bed_source",
+        }
+    );
+    assert!(
+        parse_t(&file(
+            with_catalog("cat-bed-ok", json!(1), "/var/lib/nv-stx/catalog.floor"),
+            ROLE
+        ))
+        .is_ok()
+    );
+}

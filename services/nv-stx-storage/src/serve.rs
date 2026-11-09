@@ -557,6 +557,8 @@ async fn start_and_serve(
                 b.meta.clone(),
                 b.source.clone(),
                 service,
+                // SEAM-13 INV-ID-09: the crash replay mints only while storage's own decision verifies now
+                Arc::new(ident.own_admission()),
                 digest,
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),
@@ -580,6 +582,7 @@ async fn start_and_serve(
                     let host = host.with_gate(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
+                        cfg.dev_gate_buckets.clone(),
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),

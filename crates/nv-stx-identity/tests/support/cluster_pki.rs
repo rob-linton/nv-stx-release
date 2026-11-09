@@ -12,7 +12,7 @@ use std::time::Duration;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair};
 use nv_stx_identity::trust::{
-    TrustBundleContent, TrustBundleError, cert_spki_sha256, sign_trust_bundle,
+    TrustBundleContent, TrustBundleError, cert_spki_sha256, sign_catalog, sign_trust_bundle,
 };
 use rcgen::string::Ia5String;
 use rcgen::{
@@ -227,6 +227,22 @@ impl Ca {
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &pkcs8)
             .map_err(|_| TrustBundleError::Malformed("root key is not P-384"))?;
         sign_trust_bundle(content, &self.der, |tbs| {
+            pair.sign(&SystemRandom::new(), tbs)
+                .ok()
+                .map(|s| s.as_ref().to_vec())
+        })
+    }
+
+    /// `document` signed by this root as a v1 metadata catalog at `generation` (S1.23 P6; `trust::sign_catalog`).
+    pub(crate) fn sign_catalog(
+        &self,
+        generation: u64,
+        document: &[u8],
+    ) -> Result<Vec<u8>, TrustBundleError> {
+        let pkcs8 = self.pkcs8();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &pkcs8)
+            .map_err(|_| TrustBundleError::Malformed("root key is not P-384"))?;
+        sign_catalog(generation, document, &self.der, |tbs| {
             pair.sign(&SystemRandom::new(), tbs)
                 .ok()
                 .map(|s| s.as_ref().to_vec())
