@@ -70,9 +70,10 @@ pub const WRITER_WAIT: Duration = Duration::from_millis(2_300);
 pub const MARKS_MAX: usize = 65_536;
 /// How long a key of a local write whose outcome is unknown refuses every populate that begins over it (module doc).
 /// It covers the write's pessimistic locks: the vendored client takes them with a TTL of `MAX_TTL` (20 s) past its last
-/// heartbeat, and nothing heartbeats a transaction this process gave up, so its prewrite, which needs those locks, can
-/// no longer be accepted once they are resolved. A prewrite RPC that TiKV executes later than this is not covered
-/// (qualify in M0).
+/// heartbeat, and nothing heartbeats a transaction this process gave up (a dropped commit future drops it; the commit
+/// path drops it on an undetermined outcome before it settles), so the locks its prewrite needs become resolvable
+/// within the hold. A prewrite that TiKV accepts later than this, over a lock nobody resolved, is not covered (qualify
+/// in M0).
 pub const UNKNOWN_OUTCOME_HOLD: Duration = Duration::from_secs(20);
 /// Holders one lease row lists at most (revoked ones included); a populate that would exceed it caches nothing.
 pub const MAX_HOLDERS: usize = 16;
@@ -396,6 +397,17 @@ pub(crate) async fn settle(r: Revoke, authority: Option<&TikvAuthority>, wait: D
     if let Some(l) = authority.and_then(TikvAuthority::read_leases) {
         l.evict_attempted(&r.written, r.unknown);
     }
+    wait_out(r, authority, wait).await;
+}
+
+/// Whether a commit that returned `outcome` may still land later: TiKV answered `UndeterminedError` (the client's
+/// commit point classification: an async-commit or 1PC prewrite, or a primary commit, whose result it never learned).
+pub(crate) fn outcome_unknown<T>(outcome: &Result<T, tikv_client::Error>) -> bool {
+    matches!(outcome, Err(tikv_client::Error::UndeterminedError(_)))
+}
+
+/// [`settle`]'s wait: another process's lease waited out on the monotonic clock, then its holders removed.
+async fn wait_out(r: Revoke, authority: Option<&TikvAuthority>, wait: Duration) {
     if r.wait {
         tokio::time::sleep(wait).await;
         if let Some(a) = authority
@@ -424,6 +436,25 @@ impl<'a> PendingRevoke<'a> {
     /// The revoke, for [`settle`] (the drop then owes nothing).
     pub(crate) fn take(&mut self) -> Option<Revoke> {
         self.revoke.take()
+    }
+
+    /// Settles the revoke after the commit returned `outcome` ([`settle`], on every outcome): an unknown one
+    /// ([`outcome_unknown`]) also sticky-marks the attempted keys (MED-1 of #1716). The caller drops the commit's
+    /// transaction first on an unknown outcome, so no heartbeat of its locks outlives the hold.
+    pub(crate) async fn settle_after<T>(
+        mut self,
+        outcome: &Result<T, tikv_client::Error>,
+        authority: Option<&TikvAuthority>,
+        wait: Duration,
+    ) {
+        let Some(mut r) = self.revoke.take() else {
+            return;
+        };
+        r.unknown = outcome_unknown(outcome);
+        if let Some(l) = self.leases {
+            l.evict_attempted(&r.written, r.unknown);
+        }
+        wait_out(r, authority, wait).await;
     }
 }
 

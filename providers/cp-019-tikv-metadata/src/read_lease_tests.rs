@@ -750,25 +750,38 @@ fn pg_allow_marks_are_kept_only_while_a_populate_is_in_flight() {
     assert!(a.cache.lock().expect("lock").marks.is_empty());
 }
 
-/// The two ways a local write's outcome becomes unknown: its commit future dropped before it settled
-/// (`PendingRevoke`'s drop), and an undetermined commit settled with `unknown` (`settle` → `evict_attempted`).
+/// The two ways a local write's outcome becomes unknown, through the commit path's own calls: its commit future dropped
+/// before it settled (`PendingRevoke`'s drop), and a commit that returned TiKV's `UndeterminedError`, settled by
+/// `PendingRevoke::settle_after` with that result (which classifies it, as `TikvTxn::commit` hands it over).
 fn unknown_outcome_write(a: &ReadLeases, dropped: bool, written: Vec<Vec<u8>>) {
+    let pending = PendingRevoke::new(
+        Some(a),
+        Some(Revoke {
+            written,
+            ..Revoke::default()
+        }),
+    );
     if dropped {
-        drop(PendingRevoke::new(
-            Some(a),
-            Some(Revoke {
-                written,
-                ..Revoke::default()
-            }),
-        ));
+        drop(pending);
     } else {
-        a.evict_attempted(&written, true);
+        settled_with(pending, &Err(undetermined()));
     }
 }
 
+/// The error of a commit TiKV left undetermined (the client's commit point classification).
+fn undetermined() -> tikv_client::Error {
+    tikv_client::Error::UndeterminedError(Box::new(tikv_client::Error::ColumnFamilyError(
+        "prewrite outcome unknown".into(),
+    )))
+}
+
+/// `pending` settled after its commit returned `outcome`, as `TikvTxn::commit` settles it.
+fn settled_with(pending: PendingRevoke<'_>, outcome: &Result<(), tikv_client::Error>) {
+    rt().block_on(pending.settle_after(outcome, None, WAIT));
+}
+
 #[test]
-fn mlu_deny_a_populate_begun_after_an_unknown_outcome_write_inside_the_old_lease_window_caches_nothing()
- {
+fn mlu_deny_a_populate_begun_after_an_unknown_outcome_write_in_the_old_window_caches_nothing() {
     // DENY (MED-1 of #1716): the write may still land after this process gave it up, so a populate that BEGINS after
     // the give-up, inside what was the LEASE_TTL window, and reads the old value, never serves it: its entry over the
     // written key is refused, for the head, a policy stripe and the bucket record alike
@@ -786,11 +799,25 @@ fn mlu_deny_a_populate_begun_after_an_unknown_outcome_write_inside_the_old_lease
             );
         }
     }
-    // the contrast: a write whose outcome is known leaves a later populate cacheable (its own read saw the write)
-    let a = ReadLeases::with_node(A, TTL);
-    a.evict_written(&[head()]);
-    let later = a.populate_start();
-    assert!(insert_over_head_stripe_bucket(&a, &later, b"s"));
+    // the contrast: a commit whose outcome is known (committed, or a definite failure) settled the same way leaves a
+    // later populate cacheable (its own read sees the write, or there is none)
+    for known in [
+        Ok(()),
+        Err(tikv_client::Error::ColumnFamilyError("definite".into())),
+    ] {
+        let a = ReadLeases::with_node(A, TTL);
+        let pending = PendingRevoke::new(
+            Some(&a),
+            Some(Revoke {
+                written: vec![head()],
+                ..Revoke::default()
+            }),
+        );
+        settled_with(pending, &known);
+        let later = a.populate_start();
+        assert!(insert_over_head_stripe_bucket(&a, &later, b"s"));
+        assert_eq!(stat(&a, Stat::RefusedUnknown), 0);
+    }
 }
 
 #[test]
