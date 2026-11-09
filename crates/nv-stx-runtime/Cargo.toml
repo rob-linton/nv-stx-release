@@ -15,8 +15,6 @@ workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "time"] }
 # a failed watchdog ping is logged (SEAM-18 owns the fields; CLAUDE.md: log with tracing::)
 tracing = { workspace = true }
-# kernel_clock: the one read-only adjtimex(2) call (SEAM-06 OD-LK-25 widened; already in the graph via nv-stx-extension)
-libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "time", "macros"] }
@@ -26,7 +24,7 @@ seams-owned    = ["SEAM-19"]
 seams-consumed = ["SEAM-01", "SEAM-20"]
 layer          = "engine"
 role           = "library"
-unsafe-policy  = "restricted"
-unsafe-modules = ["kernel_clock"]
+unsafe-policy  = "forbid"
+unsafe-modules = []
 targets        = ["portable"]
 owner          = "framework"

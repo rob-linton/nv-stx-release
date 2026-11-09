@@ -14,7 +14,7 @@
 //!   clock sync is a hard dependency of the exception, enforced by the P5-3d-5 bed launcher (SEAM-06 §3.15.6).
 //! - [`SyncedClock`]: the product `QualifiedNow` producer, OD-LK-25 widened to product builds (XO ruling on q89
 //!   option A, 10 November 2026), for the same two head-time uses only. It reads the kernel clock through
-//!   `adjtimex(2)` (`nv_stx_runtime::kernel_clock`) on every request. A clock the kernel calls unsynchronised
+//!   `adjtimex(2)` (`nv_stx_kernel_clock`) on every request. A clock the kernel calls unsynchronised
 //!   (`TIME_ERROR` or `STA_UNSYNC`) or whose maximum error is over [`SYNC_MAX_ERROR_US`] gives no time, so the request
 //!   is 503 `AUZ_TIME_UNTRUSTED`. Otherwise the interval is the kernel's: `[now - maxerror, now + maxerror]`. The source
 //!   is not authenticated (SEAM-06 Step 7): a host clock rolled back can make an expired credential look valid until
@@ -23,8 +23,8 @@
 //! - [`HeadClock`]: the one the pipeline holds, either producer.
 
 use nv_stx_identity::names::is_dev_trust_domain;
+use nv_stx_kernel_clock::{self as kernel_clock, KernelClockReading};
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow, TimeEvidenceId, UnixMillis};
-use nv_stx_runtime::kernel_clock::{self, KernelClockReading};
 use nv_stx_types::generation::TimePolicyGeneration;
 use nv_stx_types::id::NodeId;
 
@@ -174,7 +174,7 @@ impl SyncedClock {
     /// `[now - maxerror, now + maxerror]` from one kernel reading; `None` when the read fails, the kernel calls the
     /// clock unsynchronised, or the maximum error is negative or over [`SYNC_MAX_ERROR_US`].
     pub(crate) fn now(&self) -> Option<QualifiedNow> {
-        // SEAM-06 OD-LK-25 (widened, q89 A): unauthenticated time, gated on the kernel's own sync state and bound
+        // SEAM-06 OD-LK-25: unauthenticated time, gated on the kernel's own sync state and bound (widened, q89 A)
         let r = (self.read)().ok()?;
         if !r.synchronised() || !(0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us) {
             return None;

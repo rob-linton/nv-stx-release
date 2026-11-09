@@ -9,7 +9,7 @@
 //! decision (synchronised, error bound) is the consumer's; this module only reads.
 //!
 //! The two `unsafe` blocks are the zeroed `timex` and the FFI call into the C library (allowlist row
-//! `nv-stx-runtime` / `kernel_clock`).
+//! `nv-stx-kernel-clock` / `adjtimex`).
 use std::io;
 
 /// `adjtimex`'s clock state for an unsynchronised clock (`TIME_ERROR`, `<sys/timex.h>`).

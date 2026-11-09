@@ -22,9 +22,9 @@ use std::time::Duration;
 
 use nv_stx_auth::decision::{ChoiceError, EvaluatorChoice};
 use nv_stx_errors::{NvStxError, auz, dm, err};
+use nv_stx_kernel_clock::{self as kernel_clock, KernelClockReading};
 use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential, SigningKey};
-use nv_stx_runtime::kernel_clock::{self, KernelClockReading};
 use nv_stx_s3::adapter::ParsedRequest;
 use nv_stx_scenarios::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
 use nv_stx_types::generation::{CredentialGeneration, TimePolicyGeneration};
