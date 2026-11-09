@@ -8,7 +8,8 @@
 //! how large the kernel believes the error is. Retention, leases, Object Lock and writer locks never read it. The
 //! decision (synchronised, error bound) is the consumer's; this module only reads.
 //!
-//! The one `unsafe` block is the FFI call into the C library (allowlist row `nv-stx-runtime` / `kernel_clock`).
+//! The two `unsafe` blocks are the zeroed `timex` and the FFI call into the C library (allowlist row
+//! `nv-stx-runtime` / `kernel_clock`).
 use std::io;
 
 /// `adjtimex`'s clock state for an unsynchronised clock (`TIME_ERROR`, `<sys/timex.h>`).
@@ -51,15 +52,15 @@ impl KernelClockReading {
 /// # Errors
 /// The OS error when the call fails.
 pub fn read() -> io::Result<KernelClockReading> {
+    // SAFETY: ownership: the value is a new local, owned here. bounds: `libc::timex` is a plain C struct of integers
+    // and padding, for which all-zero bytes are a valid value. aliasing: nothing else refers to it. lifetime: it lives
+    // until the end of this function.
+    let mut tx: libc::timex = unsafe { core::mem::zeroed() };
     // SAFETY: ownership: `tx` is a local the call only borrows for its duration. bounds: it is a whole `libc::timex`,
-    // the exact struct the kernel ABI expects, zero-initialised (a valid value for this plain C struct); `modes` 0 asks
-    // for a read and nothing is written to the clock. aliasing: the only pointer to `tx` is the one passed, and no
-    // reference to it exists during the call. lifetime: the kernel writes `tx` before returning and keeps no pointer.
-    let (state, tx) = unsafe {
-        let mut tx: libc::timex = core::mem::zeroed();
-        let state = libc::adjtimex(&raw mut tx);
-        (state, tx)
-    };
+    // the exact struct the kernel ABI expects; `modes` 0 asks for a read and nothing is written to the clock.
+    // aliasing: the only pointer to `tx` is the one passed, and no reference to it exists during the call. lifetime:
+    // the kernel writes `tx` before returning and keeps no pointer.
+    let state = unsafe { libc::adjtimex(&raw mut tx) };
     if state < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -69,13 +70,18 @@ pub fn read() -> io::Result<KernelClockReading> {
     } else {
         sub * 1_000
     };
-    Ok(KernelClockReading {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "c_long is i64 here but i32 on 32-bit targets"
+    )]
+    let reading = KernelClockReading {
         realtime_ns: i128::from(tx.time.tv_sec) * 1_000_000_000 + sub_ns,
         state,
         status: tx.status,
         max_error_us: i64::from(tx.maxerror),
         est_error_us: i64::from(tx.esterror),
-    })
+    };
+    Ok(reading)
 }
 
 #[cfg(test)]

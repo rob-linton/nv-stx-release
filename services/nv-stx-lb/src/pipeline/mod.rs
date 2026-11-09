@@ -83,7 +83,15 @@ pub(crate) mod double;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clock::{BedClock, BoottimeClock, HeadClock, SyncedClock};
+#[cfg_attr(
+    not(test),
+    allow(
+        unused_imports,
+        reason = "the product front end constructs it (nv-stx7's lb ungating on #1759); the tests do now"
+    )
+)]
+pub(crate) use clock::SyncedClock;
+pub(crate) use clock::{BedClock, BoottimeClock, HeadClock};
 pub(crate) use endpoint::EndpointDirectory;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`

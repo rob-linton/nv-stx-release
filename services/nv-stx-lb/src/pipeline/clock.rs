@@ -200,6 +200,13 @@ pub(crate) enum HeadClock {
     /// The bed's (a `dev-<id>` trust domain in a `bed-file-identity` build).
     Bed(BedClock),
     /// The product's.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the product front end constructs it (nv-stx7's lb ungating on #1759); the tests do now"
+        )
+    )]
     Synced(SyncedClock),
 }
 
