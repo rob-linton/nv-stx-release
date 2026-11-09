@@ -2981,16 +2981,17 @@ fn credit_bytes_takes_the_prorated_figure_and_checks_the_counters_against_every_
     }
 }
 
-/// RDMA R4's NVMe-oF control session (the XO's order, 8 November 2026): `session_kind: nvmeof-control` runs stage A's
-/// two fio passes on the data disk with the SF's vport_rdma counters read around each, and no arm, object or tier.
+/// RDMA R4's NVMe-oF control session (the XO's order and ruling (b), 8 November 2026): `session_kind: nvmeof-control`
+/// runs a guarded 8 GiB `dd` write (oflag=direct, conv=fsync) and then read (iflag=direct) of one file on the data
+/// disk, with the SF's vport_rdma counters read around each pass, and no arm, object, tier or fio.
 /// PRESERVE: k is the read pass's rx per disk byte read (the stub's 1.04) and the write pass's tx per disk byte written
 /// (1.05); it reaches the ledger and the summary, and a later session's `nvmeof_overhead: {from: <that summary>}`
-/// judges with it. Nothing S3 runs: no MinIO start, no client, no window.
+/// judges with it. Nothing S3 runs: no MinIO start, no client, no window; the control file is removed.
 #[test]
 fn preserve_a_control_session_measures_the_nvmeof_k_with_no_s3_traffic() {
     let b = Bed::new(
         "nvmeof-ctl",
-        json!({"fio": true, "config": {"session_kind": "nvmeof-control", "tiers": []}}),
+        json!({"config": {"session_kind": "nvmeof-control", "tiers": []}}),
     );
     let o = b.run();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
@@ -2998,7 +2999,7 @@ fn preserve_a_control_session_measures_the_nvmeof_k_with_no_s3_traffic() {
     for id in ["listener", "objcheck", "window"] {
         assert!(steps(&l, id).is_empty(), "{id}: {l}");
     }
-    for tool in ["drive-entries", "s3load", "mc"] {
+    for tool in ["drive-entries", "s3load", "mc", "fio"] {
         assert!(!b.logged(tool), "{tool} ran in a control session");
     }
     // warp only answered stage's `put|get --help` capture (X12), never a load
@@ -3008,10 +3009,59 @@ fn preserve_a_control_session_measures_the_nvmeof_k_with_no_s3_traffic() {
             "{c}"
         );
     }
+    let dd: Vec<Vec<String>> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["host"] == "card" && c["tool"] == "dd")
+        .map(|c| {
+            c["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(dd.len(), 2, "{dd:?}");
+    let file = b.p("mnt/minio/.g1-nvmeof-control");
+    let of = format!("of={}", file.display());
+    let iff = format!("if={}", file.display());
+    for want in [
+        "if=/dev/zero",
+        of.as_str(),
+        "bs=1M",
+        "count=8192",
+        "oflag=direct",
+        "conv=fsync",
+    ] {
+        assert!(dd[0].iter().any(|a| a == want), "write pass {want}: {dd:?}");
+    }
+    for want in [
+        iff.as_str(),
+        "of=/dev/null",
+        "bs=1M",
+        "count=8192",
+        "iflag=direct",
+    ] {
+        assert!(dd[1].iter().any(|a| a == want), "read pass {want}: {dd:?}");
+    }
+    for rid in ["nvmeof-write", "nvmeof-read"] {
+        let g: Vec<_> = steps(&l, "guard")
+            .into_iter()
+            .filter(|g| g["run_id"] == rid)
+            .collect();
+        assert_eq!(g.len(), 1, "{rid} is a guarded run: {l}");
+        assert!(
+            b.p(&format!("outbox/{SESSION}/raw/{rid}.txt")).exists(),
+            "{rid}"
+        );
+    }
+    assert!(!file.exists(), "the control file is removed");
     let k = &steps(&l, "stage-a.nvmeof")[0];
     assert_eq!(k["decision"], "ok", "{k}");
     let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
     assert_eq!(s["session_kind"], "nvmeof-control", "{s}");
+    assert_eq!(s["media_ceiling"]["tool"], "dd", "{s}");
     let m = &s["media_ceiling"]["nvmeof_overhead"];
     for (rw, want) in [("read", 1.04), ("write", 1.05)] {
         let got = m[rw].as_f64().unwrap_or(f64::NAN);
@@ -3020,6 +3070,7 @@ fn preserve_a_control_session_measures_the_nvmeof_k_with_no_s3_traffic() {
     }
     assert_eq!(m["source"], SESSION, "{m}");
     assert_eq!(m["passes"]["read"]["disk_read_B"], 8u64 << 30, "{m}");
+    assert_eq!(m["passes"]["write"]["disk_write_B"], 8u64 << 30, "{m}");
     // a later session's windows judged with this k, by its summary path
     let fx = rejudge_fixture(&b);
     let from = json!({"from": b.p(&format!("outbox/{SESSION}/summary.json.raw"))}).to_string();
@@ -3036,45 +3087,59 @@ fn preserve_a_control_session_measures_the_nvmeof_k_with_no_s3_traffic() {
 }
 
 /// DENY: a control session whose counters do not carry the disk's bytes (`rdma_flat`: k = 0) stops at
-/// `stage-a.nvmeof` and writes no k; a control session with tiers or without fio, and an `nvmeof_overhead` outside
-/// [1, 1.5], without a source, or with a relative `from`, are refused before anything runs.
+/// `stage-a.nvmeof`, and one whose dd copies short stops at `stage-a.dd`; neither writes a k. A control session with
+/// tiers or with fio, and an `nvmeof_overhead` outside [1, 1.5], without a source, or with a relative `from`, are
+/// refused before anything runs.
 #[test]
 fn deny_a_control_session_without_the_disk_on_the_counter_and_bad_k_configs() {
-    let b = Bed::new(
-        "nvmeof-flat",
-        json!({"fio": true, "config": {"session_kind": "nvmeof-control", "tiers": []},
-               "modes": {"rdma_flat": true}}),
-    );
-    let o = b.run();
-    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
-    assert_eq!(
-        b.stop().as_deref(),
-        Some("stage-a.nvmeof"),
-        "{}",
-        b.stop_detail()
-    );
-    assert!(
-        b.stop_detail().contains("outside [1.0, 1.5]"),
-        "{}",
-        b.stop_detail()
-    );
-    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
-    assert!(s["media_ceiling"].get("nvmeof_overhead").is_none(), "{s}");
+    for (tag, mode, stop, detail) in [
+        ("flat", "rdma_flat", "stage-a.nvmeof", "outside [1.0, 1.5]"),
+        (
+            "short",
+            "dd_short",
+            "stage-a.dd",
+            "write pass: dd copied 8588886016 B",
+        ),
+    ] {
+        let b = Bed::new(
+            &format!("nvmeof-{tag}"),
+            json!({"config": {"session_kind": "nvmeof-control", "tiers": []}, "modes": {mode: true}}),
+        );
+        let o = b.run();
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert_eq!(
+            b.stop().as_deref(),
+            Some(stop),
+            "{tag}: {}",
+            b.stop_detail()
+        );
+        assert!(
+            b.stop_detail().contains(detail),
+            "{tag}: {}",
+            b.stop_detail()
+        );
+        let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+        assert!(
+            s["media_ceiling"].get("nvmeof_overhead").is_none(),
+            "{tag}: {s}"
+        );
+        assert_eq!(s["media_ceiling"]["measured"], false, "{tag}: {s}");
+    }
     let k = |r: f64, w: Value, src: Value| json!({"read": r, "write": w, "source": src});
     for (tag, extra, want) in [
         (
             "ctl-tiers",
-            json!({"fio": true, "config": {"session_kind": "nvmeof-control"}}),
+            json!({"config": {"session_kind": "nvmeof-control"}}),
             "session_kind",
         ),
         (
-            "ctl-nofio",
-            json!({"config": {"session_kind": "nvmeof-control", "tiers": []}}),
+            "ctl-fio",
+            json!({"fio": true, "config": {"session_kind": "nvmeof-control", "tiers": []}}),
             "session_kind",
         ),
         (
             "ctl-kind",
-            json!({"fio": true, "config": {"session_kind": "other", "tiers": []}}),
+            json!({"config": {"session_kind": "other", "tiers": []}}),
             "session_kind",
         ),
         (

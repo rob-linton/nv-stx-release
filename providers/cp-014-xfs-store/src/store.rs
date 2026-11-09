@@ -46,6 +46,7 @@ use crate::lane::{
     Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader, allocation_dir,
     open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
 };
+use crate::zero_ahead::WriteLoad;
 
 /// Fresh segment IDs from the kernel's OS CSPRNG (INV-PF-34). Never content-derived.
 pub trait SegmentIdSource: Send + Sync {
@@ -104,8 +105,10 @@ struct LaneKey {
 }
 
 /// D36 lane fan-out: the largest payload a batch may carry and still be spread over a key's lanes. Its span stays well
-/// inside zero-ahead's [`crate::zero_ahead::ZERO_AHEAD_MAX_SPAN`], so a fanned-out lane is one that writes on
-/// pre-zeroed space (an appending lane gains nothing from fan-out: each appending `fdatasync` commits the journal).
+/// inside zero-ahead's [`crate::zero_ahead::ZERO_AHEAD_MAX_SPAN`]; a small batch (at most
+/// [`crate::zero_ahead::SMALL_BATCH_BYTES`]) always writes on pre-zeroed space (an appending lane gains nothing from
+/// fan-out: each appending `fdatasync` commits the journal), a larger one only while the pool's writes run one at a
+/// time ([`crate::zero_ahead::wants_zeros`]).
 pub const FANOUT_MAX_PAYLOAD: usize = 1 << 20;
 
 /// The most lanes per key [`XfsStore::with_small_record_lanes`] takes.
@@ -140,6 +143,10 @@ pub struct XfsStore {
     /// Round-robin over those lanes, one turn counter per key (its slot-0 form): a store-wide counter would let keys
     /// that alternate pin each key to one slot.
     next_slot: Mutex<HashMap<LaneKey, u8>>,
+    /// Zero-ahead's view of this pool's write load: every lane reads it, every lane write and its sync enters it
+    /// ([`crate::zero_ahead::wants_zeros`]: a batch over `SMALL_BATCH_BYTES` zeros ahead only while writes run one at
+    /// a time, so a bandwidth-bound device never writes each byte twice).
+    load: Arc<WriteLoad>,
 }
 
 fn mismatch() -> NvStxError {
@@ -188,6 +195,7 @@ impl XfsStore {
             streams: Mutex::new(HashMap::new()),
             small_record_lanes: 1,
             next_slot: Mutex::new(HashMap::new()),
+            load: Arc::new(WriteLoad::default()),
         }
     }
 
@@ -268,7 +276,9 @@ impl XfsStore {
             writer_epoch,
             tlvs: vec![profile.clone()],
         };
-        Lane::create(self.root.as_fd(), header)
+        let mut lane = Lane::create(self.root.as_fd(), header)?;
+        lane.set_write_load(Arc::clone(&self.load));
+        Ok(lane)
     }
 
     /// Waits until no lane's zero-ahead has a step wanted or in flight (tests and evidence: a pool's size is stable
@@ -443,6 +453,8 @@ impl XfsStore {
                 });
             }
             let mut attempt = 0u8;
+            // zero-ahead's load: this group's write is in flight from its lane write through its sync
+            let _busy = self.load.enter();
             // the records are written under the lane's lock; their sync is waited for after it is released, so the
             // writers that append meanwhile share the next `fdatasync` (§3.15 step 5 group commit)
             let (lane, sync, end) = loop {

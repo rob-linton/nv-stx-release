@@ -54,7 +54,7 @@ use rustix::fs::{
 };
 use rustix::io::{Errno, pread, pwritev};
 
-use crate::zero_ahead::{ZERO_AHEAD_MAX_SPAN, ZeroAhead, ZeroProgress};
+use crate::zero_ahead::{WriteLoad, ZeroAhead, ZeroProgress, wants_zeros};
 
 /// The segment header block (§3.7).
 const SEGMENT_HEADER_LEN: usize = 4096;
@@ -421,6 +421,10 @@ pub struct Lane {
     pending: Vec<Pending>,
     /// (D36, XO GO 7 Nov 2026) Written zeros ahead of the records, off the PUT path ([`crate::zero_ahead`]).
     zero: ZeroAhead,
+    /// The write load zero-ahead reads to decide on a larger batch: the store's, shared by its lanes and entered around
+    /// each lane write and its sync ([`Lane::set_write_load`]). A lane outside a store keeps a load nobody enters, so it
+    /// is never single-flight: a larger batch there never zeros ahead, small batches do.
+    load: Arc<WriteLoad>,
 }
 
 impl Lane {
@@ -511,7 +515,20 @@ impl Lane {
             crcs: Vec::new(),
             pending: Vec::new(),
             zero,
+            load: Arc::new(WriteLoad::default()),
         })
+    }
+
+    /// Makes the lane read `load` (its store's, shared by every lane of the pool) when it decides whether a batch
+    /// larger than [`crate::zero_ahead::SMALL_BATCH_BYTES`] zeros ahead. The store enters it around each lane write
+    /// and its sync.
+    pub fn set_write_load(&mut self, load: Arc<WriteLoad>) {
+        self.load = load;
+    }
+
+    /// The write load this lane reads ([`Lane::set_write_load`]).
+    pub fn write_load(&self) -> Arc<WriteLoad> {
+        Arc::clone(&self.load)
     }
 
     /// What the lane's zero-ahead has done (tests and evidence).
@@ -607,14 +624,20 @@ impl Lane {
             return Ok(0);
         }
         self.prepare(batch, reg)?;
-        // zero-ahead: wait out a zeroer claim on these spans, reserve them, and wake the zeroer for small records; before
-        // any I/O, so a refusal leaves the lane usable
+        // zero-ahead: wait out a zeroer claim on these spans, reserve them, and wake the zeroer when the policy wants
+        // zeros for this batch (small, or larger while the store's writes run one at a time); before any I/O, so a
+        // refusal leaves the lane usable
         let new_end = self
             .pending
             .last()
             .map_or(self.end, |p| p.offset.saturating_add(p.span));
-        let small = self.pending.iter().all(|p| p.span <= ZERO_AHEAD_MAX_SPAN);
-        self.zero.reserve(self.end, new_end, small)?;
+        let max_span = self.pending.iter().map(|p| p.span).max().unwrap_or(0);
+        let trigger = wants_zeros(
+            max_span,
+            new_end.saturating_sub(self.end),
+            self.load.single_flight(),
+        );
+        self.zero.reserve(self.end, new_end, trigger)?;
         // I/O: from here a failure poisons the lane (§3.15 step 8)
         if let Err(e) = self.write_pending(batch) {
             self.poisoned = true;
@@ -1832,6 +1855,9 @@ mod tests {
     #[test]
     fn zero_ahead_deny_bytes_past_a_torn_records_extent_make_the_scan_unclean() {
         let mut f = group_fixture("za-past");
+        // the zero tail must reach past the largest span a torn record could have (16 MiB payload): less than two
+        // default steps (8 MiB) do not, so this lane zeros in 32 MiB steps
+        f.lane.zero.set_step(32 << 20);
         let small = vec![0x5Au8; 64 << 10];
         let a = put_durable(&mut f, 0xA1, &small);
         f.lane.quiesce_zero();
@@ -1931,6 +1957,104 @@ mod tests {
                 .unwrap();
             assert_eq!(&out, payload);
         }
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// Bounded distance (falsifier of the start-up ramp): one small record leaves less than two steps of zeros past
+    /// it once the zeroer is idle (the doubling loop wrote 4 + 8 + 16 + 32 + 64 = 124 MiB here, per lane), and after
+    /// 96 records (about 6.4 MiB) the zeros still end less than two steps past the last record.
+    #[test]
+    fn zero_ahead_stays_within_two_steps_of_the_records() {
+        let mut f = group_fixture("za-bound");
+        let small = vec![0x5Au8; 64 << 10];
+        let a = put_durable(&mut f, 0xC1, &small);
+        f.lane.quiesce_zero();
+        let p = f.lane.zero_progress();
+        assert_eq!(p.failed, None, "{p:?}");
+        assert_eq!(p.step, crate::zero_ahead::FIRST_STEP, "{p:?}");
+        assert!(p.zeroed_to >= span_end(&a) + p.step, "{p:?}");
+        assert!(p.zeroed_to < span_end(&a) + 2 * p.step, "{p:?}");
+        assert_eq!(std::fs::metadata(za_file(&f)).unwrap().len(), p.zeroed_to);
+        let mut last = a;
+        for i in 1..=96u8 {
+            last = put_durable(&mut f, i, &small);
+        }
+        f.lane.quiesce_zero();
+        let p = f.lane.zero_progress();
+        assert_eq!(p.failed, None, "{p:?}");
+        assert!(p.steps >= 2, "{p:?}");
+        assert!(p.zeroed_to >= span_end(&last), "{p:?}");
+        assert!(p.zeroed_to < span_end(&last) + 2 * p.step, "{p:?}");
+        assert_eq!(std::fs::metadata(za_file(&f)).unwrap().len(), p.zeroed_to);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The load gate for a larger batch (1 MiB records), both halves:
+    /// - DENY: written while another write is in flight (concurrent load), it wakes no zeroer: the file ends at the
+    ///   record, so the device writes its bytes once.
+    /// - PRESERVE: once [`crate::zero_ahead::SINGLE_FLIGHT_STREAK`] writes in a row ran alone (c1), the next one zeros
+    ///   ahead (the c1 sync gain stays); the ones before it did not.
+    /// - Under concurrent load again, a 1 MiB record lands on the zeros and adds none, while a small record still
+    ///   tops them up.
+    #[test]
+    fn zero_ahead_a_larger_batch_zeros_only_while_writes_run_one_at_a_time() {
+        use crate::zero_ahead::SINGLE_FLIGHT_STREAK;
+        let mut f = group_fixture("za-load");
+        let load = f.lane.write_load();
+        let medium = vec![0x6Bu8; 1 << 20];
+        let len = |f: &GroupFixture| std::fs::metadata(za_file(f)).unwrap().len();
+        let r = {
+            let _other = load.enter();
+            let _me = load.enter();
+            put_durable(&mut f, 0xD0, &medium)
+        };
+        f.lane.quiesce_zero();
+        assert_eq!(f.lane.zero_progress().steps, 0);
+        assert_eq!(
+            len(&f),
+            span_end(&r),
+            "concurrent: no zeros past the record"
+        );
+        for i in 1..=SINGLE_FLIGHT_STREAK {
+            let g = load.enter();
+            let r = put_durable(&mut f, 0xD0 + u8::try_from(i).unwrap(), &medium);
+            drop(g);
+            f.lane.quiesce_zero();
+            let p = f.lane.zero_progress();
+            if i < SINGLE_FLIGHT_STREAK {
+                assert_eq!(p.steps, 0, "lone write {i} of the streak: {p:?}");
+                assert_eq!(len(&f), span_end(&r));
+            } else {
+                assert_eq!(p.failed, None, "{p:?}");
+                assert!(p.steps >= 1, "single-flight: zeros ahead: {p:?}");
+                assert!(p.zeroed_to >= span_end(&r) + p.step, "{p:?}");
+                assert_eq!(len(&f), p.zeroed_to);
+            }
+        }
+        let before = f.lane.zero_progress();
+        let r = {
+            let _other = load.enter();
+            let _me = load.enter();
+            put_durable(&mut f, 0xE0, &medium)
+        };
+        f.lane.quiesce_zero();
+        let p = f.lane.zero_progress();
+        assert!(span_end(&r) <= before.zeroed_to, "it lands on the zeros");
+        assert_eq!(p.steps, before.steps, "and adds none under load: {p:?}");
+        assert!(
+            p.zeroed_to - span_end(&r) < p.step,
+            "less than a step is left"
+        );
+        {
+            let _other = load.enter();
+            let _me = load.enter();
+            put_durable(&mut f, 0xE1, &vec![0x6Cu8; 64 << 10]);
+        }
+        f.lane.quiesce_zero();
+        assert!(
+            f.lane.zero_progress().steps > p.steps,
+            "a small record tops the zeros up under any load"
+        );
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 }

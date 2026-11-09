@@ -2064,7 +2064,9 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-dcbor",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
+ "serde_json",
  "zeroize",
 ]
 
@@ -2284,15 +2286,18 @@ dependencies = [
  "bytes",
  "http",
  "kio",
+ "nv-stx-extension-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
+ "nv-stx-types",
  "quinn",
  "rcgen",
  "rustix",
  "rustls",
  "serde_json",
  "tokio",
+ "tracing",
  "url",
  "web-transport-proto",
  "web-transport-quinn",
@@ -2319,7 +2324,9 @@ dependencies = [
 name = "nv-stx-cp-022-kms-adapters"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-kms-core",
+ "rustix",
 ]
 
 [[package]]
@@ -2470,6 +2477,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "serde_json",
+ "tracing",
  "x509-parser",
  "zeroize",
 ]
@@ -2514,6 +2522,7 @@ dependencies = [
 name = "nv-stx-kms"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-config",
  "nv-stx-cp-022-kms-adapters",
@@ -2522,10 +2531,14 @@ dependencies = [
  "nv-stx-kernel",
  "nv-stx-kms-core",
  "nv-stx-kms-proto",
+ "nv-stx-locks",
  "nv-stx-net",
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "rustls",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2541,6 +2554,7 @@ dependencies = [
  "nv-stx-kms-proto",
  "nv-stx-locks",
  "nv-stx-net",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "openraft",
  "redb",
@@ -2554,7 +2568,11 @@ dependencies = [
 name = "nv-stx-kms-proto"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "nv-stx-errors",
  "nv-stx-types",
+ "prost 0.14.4",
+ "zeroize",
 ]
 
 [[package]]
@@ -2619,7 +2637,9 @@ name = "nv-stx-metadata"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "crc-fast",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "toml",
@@ -2632,6 +2652,7 @@ version = "0.1.0"
 dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "serde",
  "serde_json",
@@ -2650,6 +2671,7 @@ dependencies = [
  "nv-stx-types",
  "rustix",
  "rustls",
+ "toml",
  "zeroize",
 ]
 
@@ -2714,6 +2736,7 @@ version = "0.1.0"
 dependencies = [
  "nv-stx-config",
  "nv-stx-mgmt-api",
+ "serde_json",
 ]
 
 [[package]]
@@ -2835,6 +2858,7 @@ dependencies = [
  "nv-stx-testkit",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
@@ -2883,6 +2907,7 @@ dependencies = [
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -2931,6 +2956,7 @@ dependencies = [
  "crc32c",
  "nv-stx-buffer-seal",
  "nv-stx-format",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "rustix",
 ]

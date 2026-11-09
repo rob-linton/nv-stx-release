@@ -27,6 +27,8 @@ pub enum Op {
     GetBucketLocation,
     /// (WP-D3-02) `GET /{b}?versioning` (SEAM-07 §3.8 row 6): the bucket's versioning state.
     GetBucketVersioning,
+    /// (S4.6 slice 1) `PUT /{b}?versioning` (SEAM-07 §3.8 row 7): decided by the version-lifecycle provider.
+    PutBucketVersioning,
     PutBucketPolicy,
     GetBucketPolicy,
     DeleteBucketPolicy,
@@ -42,6 +44,11 @@ pub enum Op {
     HeadObject,
     /// (S4.6, pilot) `GET /{bucket}/{key}?tagging`: the current version's tag set. A `versionId` with it is not served.
     GetObjectTagging,
+    /// (S4.6 tagging slice 2) `PUT /{bucket}/{key}?tagging`: replace the current version's tag set from the `Tagging`
+    /// document in the body. A `versionId` with it is not served.
+    PutObjectTagging,
+    /// (S4.6 tagging slice 2) `DELETE /{bucket}/{key}?tagging`: remove the current version's tag set.
+    DeleteObjectTagging,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
@@ -193,8 +200,10 @@ pub fn classify<'a>(
             {
                 Op::GetBucketLocation
             }
-            // exactly `versioning`, with no value or an empty one (PutBucketVersioning is not served)
+            // exactly `versioning`, with no value or an empty one
             b"GET" if only_flag(&ps, b"versioning") => Op::GetBucketVersioning,
+            // S4.6 slice 1: the write reaches storage, whose version-lifecycle provider decides (none installed: 501)
+            b"PUT" if only_flag(&ps, b"versioning") => Op::PutBucketVersioning,
             b"GET"
                 if ps
                     .iter()
@@ -222,6 +231,8 @@ pub fn classify<'a>(
         },
         // An object.
         (false, false) => match method {
+            // S4.6 slice 2: exactly `tagging`, as GetObjectTagging; with a copy source it is no operation
+            b"PUT" if only_flag(&ps, b"tagging") && !copy_source => Op::PutObjectTagging,
             b"PUT" if names_within(&ps, &[b"partNumber", b"uploadId"]) => {
                 match (has(&ps, b"partNumber"), has(&ps, b"uploadId"), copy_source) {
                     (false, false, false) => Op::PutObject,
@@ -241,6 +252,7 @@ pub fn classify<'a>(
             }
             b"HEAD" if names_within(&ps, none) => Op::HeadObject,
             b"DELETE" if ps.is_empty() => Op::DeleteObject,
+            b"DELETE" if only_flag(&ps, b"tagging") => Op::DeleteObjectTagging,
             b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::AbortMultipartUpload
             }
@@ -309,6 +321,13 @@ mod tests {
                 false,
                 Op::ListObjects,
             ),
+            (
+                "PUT",
+                "/b",
+                Some("versioning"),
+                false,
+                Op::PutBucketVersioning,
+            ),
             ("PUT", "/b", Some("policy"), false, Op::PutBucketPolicy),
             ("GET", "/b", Some("policy="), false, Op::GetBucketPolicy),
             (
@@ -321,6 +340,14 @@ mod tests {
             ("POST", "/b", Some("delete"), false, Op::DeleteObjects),
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
             ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
+            ("PUT", "/b/k", Some("tagging"), false, Op::PutObjectTagging),
+            (
+                "DELETE",
+                "/b/k",
+                Some("tagging="),
+                false,
+                Op::DeleteObjectTagging,
+            ),
             (
                 "GET",
                 "/b/k/x",
@@ -508,18 +535,22 @@ mod tests {
             ("GET", "/b", Some("policyStatus"), false),         // policy status is not served
             ("HEAD", "/b", Some("location"), false),
             ("GET", "/b/k", Some("location"), false),
-            ("PUT", "/b", Some("versioning"), false), // PutBucketVersioning is not served
+            ("PUT", "/b", Some("versioning=x"), false), // PutBucketVersioning takes no value
+            ("PUT", "/b/k", Some("versioning"), false), // nor a key
             ("GET", "/b", Some("versioning=x"), false), // GetBucketVersioning takes no value
             ("GET", "/b", Some("versioning&acl"), false), // nor a second parameter
             ("GET", "/b/k", Some("versioning"), false), // nor a key
-            ("GET", "/b/k", Some("tagging=x"), false), // GetObjectTagging takes no value
+            ("GET", "/b/k", Some("tagging=x"), false),  // GetObjectTagging takes no value
             ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
             ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
-            ("PUT", "/b/k", Some("tagging"), false), // PutObjectTagging
-            ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
+            ("PUT", "/b/k", Some("tagging&versionId=1abc"), false), // a version's PutObjectTagging
+            ("PUT", "/b/k", Some("tagging"), true), // a copy source on PutObjectTagging
+            ("PUT", "/b", Some("tagging"), false), // PutBucketTagging
+            ("DELETE", "/b/k", Some("tagging&versionId=1abc"), false), // a version's DeleteObjectTagging
+            ("DELETE", "/b/k", Some("tagging=x"), false), // DeleteObjectTagging takes no value
             ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
             ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
-            ("PUT", "/b/k", Some("partNumber=1"), true), // half a part copy's pair
+            ("PUT", "/b/k", Some("partNumber=1"), true),  // half a part copy's pair
             ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),

@@ -782,6 +782,8 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("system health show", get(Command::SystemHealthShow)),
         ("config show", get(Command::ConfigShow)),
+        ("me show", get(Command::MeShow)),
+        ("search", client.search_head(2).unwrap()),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -2046,4 +2048,113 @@ fn the_ownership_topology_and_trust_tables_tolerate_extra_members() {
     assert_eq!(code, 0);
     assert_eq!(lines, vec!["GET /v1/system/trust HTTP/1.1".to_owned()]);
     assert_eq!(out, format!("{trust_extra}\n").into_bytes());
+}
+
+/// `search` (S4.2 c). ALLOW: the verb parses into the JSON body it sends, and a page renders as KEY SIZE ETAG
+/// LAST-MODIFIED-MS rows. DENY: a missing scope option, a non-decimal `--page-size` and the search options on another
+/// verb are usage errors.
+#[test]
+fn the_search_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let base = [
+        "search",
+        "--tenant",
+        "tn_x",
+        "--namespace",
+        "ns_y",
+        "--bucket",
+        "photos",
+    ];
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--prefix", "a/", "--page-size", "5", "--cursor", "ab01"]
+            ]
+            .concat()
+        ),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: "a/".to_owned(),
+            page_size: Some(5),
+            cursor: Some("ab01".to_owned()),
+            content_type: None,
+        }))
+    );
+    // S4.2 (d): --content-type rides in the body
+    assert_eq!(
+        parse(&[&base[..], &["--content-type", "text/plain"]].concat()),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: Some("text/plain".to_owned()),
+        }))
+    );
+    assert!(
+        USAGE.contains("search --tenant <tenant_id> --namespace <namespace_id> --bucket <name>")
+    );
+    for bad in [
+        &["search", "--tenant", "t", "--namespace", "n"][..],
+        &[&base[..], &["--page-size", "+5"]].concat(),
+        &["trust", "show", "--bucket", "photos"],
+        &["health", "show", "--prefix", "a"],
+        &["trust", "show", "--content-type", "text/plain"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let page = br#"{"hits":[{"key":"a/1","size_bytes":"4000","etag":"\"e1\"","last_modified_ms":5}],"next_cursor":null}"#;
+    assert_eq!(
+        search_table(page).unwrap(),
+        "KEY  SIZE  ETAG  LAST-MODIFIED-MS\na/1  4000  \"e1\"  5\n"
+    );
+    assert!(search_table(b"{}").is_none());
+}
+
+/// `me show` (S0.7 WP-M0-07 task 7). ALLOW: the verb parses, sends `GET /v1/me`, and prints the caller's principal,
+/// roles (`-` for none), restriction and session as key/value rows. DENY: an extra word is a usage error, and a body
+/// that is not a `MeView` (another resource, an unknown field) prints the raw body instead of a table.
+#[test]
+fn the_me_show_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["me", "show"]), Ok(Command::MeShow));
+    assert!(parse(&["me", "show", "extra"]).is_err());
+    assert!(parse(&["me"]).is_err());
+    assert!(USAGE.contains("me show"));
+    assert_eq!(get_target(&Command::MeShow).as_deref(), Some("/v1/me"));
+
+    let me = |roles: &str, restricted: bool| {
+        format!(
+            r#"{{"principal_id":"pr_00000000000000000000000002","login":"alice","audience":"node:nd_00000000000000000000000001","roles":{roles},"session":{{"session_id":"cr_00000000000000000000000003","principal":{{"principal_id":"pr_00000000000000000000000002","login":"alice"}},"issuer":"nv-stx-node:nd_00000000000000000000000001","audience":"node:nd_00000000000000000000000001","mechanism":"local","assurance":["password"],"created_at":"2026-11-08T11:00:00.000Z","access_expires_at":"2026-11-08T11:15:00.000Z","refresh_expires_at":"2026-11-08T19:00:00.000Z","policy_generation":4,"restricted_host_maintenance":{restricted}}}}}"#
+        )
+    };
+    assert_eq!(
+        me_table(me(r#"["node.admin"]"#, false).as_bytes()).unwrap(),
+        "PRINCIPAL   pr_00000000000000000000000002\n\
+         LOGIN       alice\n\
+         AUDIENCE    node:nd_00000000000000000000000001\n\
+         ROLES       node.admin\n\
+         RESTRICTED  -\n\
+         SESSION     cr_00000000000000000000000003\n\
+         EXPIRES     2026-11-08T11:15:00.000Z\n"
+    );
+    let t = me_table(me(r#"["node.admin","node.read-only"]"#, true).as_bytes()).unwrap();
+    assert!(t.contains("ROLES       node.admin,node.read-only\n"));
+    assert!(t.contains("RESTRICTED  host_maintenance\n"));
+    assert!(
+        me_table(me("[]", false).as_bytes())
+            .unwrap()
+            .contains("ROLES       -\n")
+    );
+    let extra = me(r#"["node.admin"]"#, false).replacen('{', r#"{"x":1,"#, 1);
+    for bad in [extra.as_str(), r#"{"node_id":"nd_x"}"#, "not json"] {
+        assert_eq!(me_table(bad.as_bytes()), None, "{bad}");
+    }
 }

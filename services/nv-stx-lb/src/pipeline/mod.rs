@@ -74,6 +74,7 @@ mod multipart;
 mod relay;
 pub(crate) mod render;
 pub(crate) mod stage;
+mod tag_write;
 pub(crate) mod warn_gate;
 
 #[cfg(test)]
@@ -114,16 +115,25 @@ pub(crate) use endpoint::EndpointDirectory;
 /// GetObjectTagging likewise (S4.6, pilot): its oracle is CP-021's `get_object_tagging_args`, and it is answered from the
 /// resolved current version like a HEAD (`relay::tagging`), never relayed; its tag set is empty, as no version stores tags.
 /// GetBucketVersioning likewise (WP-D3-02): HeadBucket's checks and authorization (`s3:GetBucketVersioning`), then
-/// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026);
-/// PutBucketVersioning stays 501 (`versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved`).
+/// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026).
+/// PutBucketVersioning likewise (S4.6 slice 1): its oracles are CP-021's `put_bucket_versioning_args` and
+/// `parse_versioning`, authorized as `s3:PutBucketVersioning` on the bucket target, and dispatched as a `Bucket` target
+/// whose node version-lifecycle provider decides. No build installs one, so storage answers it 501 and no bucket is
+/// ever versioned: the unversioned answers above hold while storage's `versioning::installed()` is `None` (the
+/// tripwire `the_default_build_answers_501_not_installed`).
 /// UploadPartCopy likewise (S4.6, pilot): its oracle is CP-021's `upload_part_copy_args`, and it is relayed as a GET of
 /// the source's range and an UploadPart of the bytes (`copy::part_copy`), never normalized as one operation.
 /// ListObjects v1 likewise (WP-D3-02): its oracle is CP-021's `list_v1_args`, and it is answered over the same head scan
 /// as ListObjectVersions (`list_versions`), never relayed.
-pub(crate) const SERVED: [S3OperationId; 27] = [
+/// PutObjectTagging and DeleteObjectTagging likewise (S4.6 tagging slice 2): their oracles are CP-021's
+/// `put_object_tagging_args` and `delete_object_tagging_args`; the current version is resolved, then the write is
+/// dispatched as a `Metadata` target under a kind 14 `ObjectMetadata` token (`tag_write`), never normalized.
+pub(crate) const SERVED: [S3OperationId; 30] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
+    S3OperationId::PutObjectTagging,
+    S3OperationId::DeleteObjectTagging,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
@@ -131,6 +141,7 @@ pub(crate) const SERVED: [S3OperationId; 27] = [
     S3OperationId::HeadBucket,
     S3OperationId::GetBucketLocation,
     S3OperationId::GetBucketVersioning,
+    S3OperationId::PutBucketVersioning,
     S3OperationId::ListBuckets,
     S3OperationId::CreateBucket,
     S3OperationId::DeleteBucket,
@@ -662,6 +673,20 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // S4.6 slice 2: the tag writes' target, refused headers and body (PUT: 1 byte to 8 MiB with at most one
+        // digest; DELETE: none), before any lookup
+        let tagging_args = match p.op() {
+            S3OperationId::PutObjectTagging => {
+                nv_stx_cp_021_s3::adapter::put_object_tagging_args(&p).map(|_| ())
+            }
+            S3OperationId::DeleteObjectTagging => {
+                nv_stx_cp_021_s3::adapter::delete_object_tagging_args(&p)
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = tagging_args {
+            return fail(e, Stage::Parse);
+        }
         // per SEAM-07 §3.8 row 1, ListBuckets has no bucket, no body and no refused header, checked before any lookup
         if p.op() == S3OperationId::ListBuckets
             && let Err(e) = nv_stx_cp_021_s3::bucket::list_buckets_args(&p)
@@ -685,6 +710,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         let policy_args = match p.op() {
             S3OperationId::PutBucketPolicy => {
                 nv_stx_cp_021_s3::bucket::put_bucket_policy_args(&p).map(|_| ())
+            }
+            // S4.6 slice 1: PutBucketVersioning's name, refused headers (x-amz-mfa) and body (1..=1 KiB)
+            S3OperationId::PutBucketVersioning => {
+                nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(&p).map(|_| ())
             }
             S3OperationId::GetBucketPolicy | S3OperationId::DeleteBucketPolicy => {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(&p)
@@ -1139,7 +1168,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Some(SuccessOutcome::GetBucketLocation { region: &ep.region })
                     }
                     // GetBucketVersioning likewise: with no versioning provider the bucket is unversioned (SERVED's
-                    // note; the bucket record never says otherwise while PutBucketVersioning is 501)
+                    // note; the bucket record never says otherwise while storage installs no provider)
                     S3OperationId::GetBucketVersioning => {
                         Some(SuccessOutcome::GetBucketVersioningUnversioned)
                     }
@@ -1192,9 +1221,23 @@ impl<C: MonotonicClock> Pipeline<C> {
                         streamed: None,
                     };
                 }
-                if authz::policy_op(p.op()) {
+                if authz::policy_op(p.op()) || p.op() == S3OperationId::PutBucketVersioning {
                     // the document is read and checked first, so a malformed one is 400 whatever storage's state
-                    let write = if p.op() == S3OperationId::PutBucketPolicy {
+                    let write = if p.op() == S3OperationId::PutBucketVersioning {
+                        let Some(key) = body_key.as_ref() else {
+                            tracing::error!(
+                                "a PutBucketVersioning reached its body without a re-fetched grant"
+                            );
+                            return fail(
+                                S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                                Stage::Relay,
+                            );
+                        };
+                        match Box::pin(self.versioning_body(&p, ev, &header, key, body)).await {
+                            Ok(status) => create_bucket::BucketWrite::PutVersioning(status),
+                            Err(e) => return fail(e, Stage::Relay),
+                        }
+                    } else if p.op() == S3OperationId::PutBucketPolicy {
                         let Some(key) = body_key.as_ref() else {
                             tracing::error!(
                                 "a PutBucketPolicy reached its body without a re-fetched grant"
@@ -1286,6 +1329,19 @@ impl<C: MonotonicClock> Pipeline<C> {
                 } else if p.op() == S3OperationId::GetObjectTagging {
                     // S4.6: answered from metadata alone too, never relayed
                     self.tagging(r).await.map(relay::Relayed::Response)
+                } else if matches!(
+                    p.op(),
+                    S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging
+                ) {
+                    // S4.6 slice 2: resolved, then one unary Metadata dispatch, never relayed
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    Box::pin(self.tag_write(&exec, r, body))
+                        .await
+                        .map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
                     if let Err(e) = self.cuobject_precheck(&p) {
@@ -1312,6 +1368,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                         (c == auz::AUZ_STALE_GENERATION || c == dm::DM_STALE_GENERATION)
                             && before_accepted.load(std::sync::atomic::Ordering::Relaxed)
                     }
+                    // S4.6 slice 2: a tag write is never decided from the cache (`authz::policy_cacheable`), so
+                    // `from_cache` is false for it and this arm is never reached; storage re-reads its carried guards
+                    // before step 6 (`rereads_carried_guards`), so a revocation after the decision refuses it
+                    S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging => false,
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
                 let answered = match answered {

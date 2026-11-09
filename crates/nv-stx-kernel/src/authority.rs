@@ -68,6 +68,10 @@ pub mod op {
     pub const HEAD_OBJECT: OperationCode = OperationCode(22);
     /// SEAM-07 §3.9 `DeleteObject`.
     pub const DELETE_OBJECT: OperationCode = OperationCode(23);
+    /// SEAM-07 §3.9 `PutObjectTagging` (S4.6 tagging slice 2: a kind 14 `ObjectMetadata` token).
+    pub const PUT_OBJECT_TAGGING: OperationCode = OperationCode(27);
+    /// SEAM-07 §3.9 `DeleteObjectTagging` (S4.6 tagging slice 2).
+    pub const DELETE_OBJECT_TAGGING: OperationCode = OperationCode(28);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.
@@ -84,6 +88,9 @@ pub mod op {
     pub const PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
     /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
     pub const DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
+    /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1: a kind 13 `BucketAdmin` token naming its bucket; the change
+    /// is the versioning provider's to admit).
+    pub const PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
     /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `CreateTenantPrincipal` (55; SEAM-07 row owed in nv-stx's docs
     /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
     /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.

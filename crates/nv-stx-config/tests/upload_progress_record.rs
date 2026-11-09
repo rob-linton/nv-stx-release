@@ -112,7 +112,7 @@ fn accept_vectors_decode_and_re_encode_byte_identically() {
         assert_eq!(upload_id_hint(&v.bytes), Some(rec.upload_id), "{}", v.label);
         n += 1;
     }
-    assert_eq!(n, 25, "accept vectors read");
+    assert_eq!(n, 24, "accept vectors read");
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn refuse_vectors_are_refused_with_their_class() {
         assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
         n += 1;
     }
-    assert_eq!(n, 40, "refuse vectors read");
+    assert_eq!(n, 41, "refuse vectors read");
 }
 
 #[test]

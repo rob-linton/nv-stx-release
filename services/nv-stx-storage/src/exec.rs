@@ -72,6 +72,9 @@ pub(crate) mod bed_authority;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;
+// S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod index_feed;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
@@ -83,6 +86,9 @@ pub(crate) mod entropy;
 pub(crate) mod failpoint;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod serve;
+// S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
+#[cfg(any(test, feature = "bed-config-source"))]
+pub(crate) mod versioning;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spans;
@@ -620,6 +626,13 @@ pub(crate) enum AdmittedTarget {
         /// The upload completed.
         upload_id: UploadId,
     },
+    /// S4.6 tagging slice 2: a unary PutObjectTagging or DeleteObjectTagging of `MetadataTarget.generation`, the
+    /// version the lb resolved as current and the `ObjectMetadata` token binds. The op and the tags are read from the
+    /// Dispatch's target.
+    Metadata {
+        /// The generation whose tag set is written while it is still current.
+        generation: InternalGenerationId,
+    },
 }
 
 /// PILOT multipart: `UploadTarget.op`.
@@ -984,11 +997,17 @@ pub(crate) fn admit(
             (TargetKind::Complete, Some(px::target_identity::Kind::Complete(t))) => {
                 (&t.bucket, &t.key, &t.generation, None, None)
             }
+            // S4.6 tagging slice 2: a unary PutObjectTagging or DeleteObjectTagging of the version the lb resolved as
+            // current; it moves no byte
+            (TargetKind::Metadata, Some(px::target_identity::Kind::Metadata(t))) => {
+                (&t.bucket, &t.key, &t.generation, None, None)
+            }
             _ => return Err(structure()),
         };
     let delete = kind == TargetKind::Delete;
     let upload = kind == TargetKind::Upload;
     let complete = kind == TargetKind::Complete;
+    let metadata = kind == TargetKind::Metadata;
     // SEAM-08 INV-RPC-24: (a) the route names this worker at its current generation
     let chosen = d
         .route
@@ -1039,6 +1058,14 @@ pub(crate) fn admit(
         }
         // validate_target admits no other op
         Some(px::target_identity::Kind::Upload(_)) => return Err(structure()),
+        // S4.6: PutObjectTagging 27, DeleteObjectTagging 28, so a token for one never admits the other
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_PUT_TAGGING => {
+            Some(authority::op::PUT_OBJECT_TAGGING)
+        }
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_DELETE_TAGGING => {
+            Some(authority::op::DELETE_OBJECT_TAGGING)
+        }
+        Some(px::target_identity::Kind::Metadata(_)) => return Err(structure()),
         _ => None,
     };
     if expected_operation.is_some_and(|op| claim.operation != op) {
@@ -1073,7 +1100,7 @@ pub(crate) fn admit(
     // B3: an unresolved GET's length is not known until it resolves, so it asks for the whole object; only a token
     // bound to [0, u64::MAX) admits it, and the range served is cut from the resolved length (SEAM-14 INV-AUZ-68)
     let range = match (declared_len, target_range) {
-        _ if delete || upload || complete => ByteRange::new(0, 0),
+        _ if delete || upload || complete || metadata => ByteRange::new(0, 0),
         _ if unresolved => ByteRange::new(0, u64::MAX),
         (Some(len), _) => ByteRange::new(0, len),
         (None, Some(r)) => ByteRange::new(r.start, r.end_exclusive),
@@ -1085,8 +1112,12 @@ pub(crate) fn admit(
     // Write grant
     // a Complete carries an ObjectPublish token, ops exactly PUBLISH (SEAM-14 §3.15 CapOps table), paid from a Write
     // grant
+    // S4.6: a tag write carries an ObjectMetadata token, ops exactly TAG (SEAM-14 kind 14, nv-stx7's OK), paid from a
+    // Write grant
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
+    } else if metadata {
+        (CapOps::TAG, CreditClass::Write)
     } else if complete {
         (CapOps::PUBLISH, CreditClass::Write)
     } else if upload || declared_len.is_some() {
@@ -1120,6 +1151,10 @@ pub(crate) fn admit(
     // Complete names its kind: only an ObjectPublish token publishes an assembly
     // SEAM-14 INV-AUZ-31: a token of another kind never admits a Complete
     if complete && cap.header().kind != CapKind::ObjectPublish {
+        return Err(capability_invalid(AdmitCheck::Capability));
+    }
+    // S4.6: only an ObjectMetadata token writes a tag set (TAG is that kind's only op; the kind is named all the same)
+    if metadata && cap.header().kind != CapKind::ObjectMetadata {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
     // the bytes the PUBLISH re-run verifies again, copied only now that they verified (D9-3 plan §21.2)
@@ -1223,6 +1258,8 @@ pub(crate) fn admit(
         ) {
             // the DELETE's own transaction checks the head still names `generation` (XO ruling R2)
             _ if delete => AdmittedTarget::Delete { generation },
+            // S4.6: the tag write's own transaction checks the head still names `generation`, as the DELETE's does
+            _ if metadata => AdmittedTarget::Metadata { generation },
             // PILOT multipart: no version is named, so no W1 read; the part's and the upload's own transactions check the
             // upload record
             (Some(declared_len), Some(px::target_identity::Kind::Part(t))) => {
@@ -1287,6 +1324,13 @@ pub(crate) fn admit(
                             .user_metadata
                             .iter()
                             .map(|e| (e.name.clone(), e.value.clone()))
+                            .collect(),
+                        // S4.6, PutTarget 7, re-checked by validate_envelope's tag rule; the ObjectTags body checks it
+                        // once more at encode
+                        tags: t
+                            .tags
+                            .iter()
+                            .map(|e| (e.key.clone(), e.value.clone()))
                             .collect(),
                     },
                     _ => PutMetadata::default(),

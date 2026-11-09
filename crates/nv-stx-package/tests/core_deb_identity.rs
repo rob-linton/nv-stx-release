@@ -114,9 +114,11 @@ fn manifest_bytes(payload: &[u8]) -> Vec<u8> {
 /// A verified core artifact whose entrypoints are `BINS` and whose payload is `payload`.
 fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
     let manifest: ArtifactManifest = serde_json::from_value(manifest_json(payload, kind)).unwrap();
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     Verified {
-        artifact_digest: artifact_digest(&serde_json::to_vec(&manifest).unwrap()),
+        artifact_digest: artifact_digest(&manifest_bytes),
         manifest,
+        manifest_bytes,
         mode,
         signature_status: SignatureStatus::Verified,
         provenance_status: ProvenanceStatus::Verified,

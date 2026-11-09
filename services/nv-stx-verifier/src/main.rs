@@ -14,6 +14,7 @@
 
 use std::process::ExitCode;
 
+mod feed;
 mod serve;
 mod types;
 mod worker;

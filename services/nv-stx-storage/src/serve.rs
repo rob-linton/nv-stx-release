@@ -459,8 +459,15 @@ async fn start_and_serve(
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
-    let ident = crate::acceptor::BedIdentity::load(&cfg.identity)
+    let mut ident = crate::acceptor::BedIdentity::load(&cfg.identity)
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
+    // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed
+    #[cfg(feature = "bed-file-identity")]
+    if let Some(feed) = &cfg.identity_feed {
+        ident
+            .start_feed(feed)
+            .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
+    }
     // Q8 (bed-config-source build): the C2 META host is built before any pool or socket file is written: its C2
     // trust-domain gate and the bed source refuse with 78, an unreachable PD with 70, and neither reports READY
     #[cfg(feature = "bed-config-source")]
@@ -529,7 +536,8 @@ async fn start_and_serve(
                 ident.audit_seal_key(),
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
-            .with_inline_max(cfg.inline_max);
+            .with_inline_max(cfg.inline_max)
+            .with_content_type_index(cfg.content_type_index);
             // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`, and (task 5
             // slice 2) object.committed from the outbox, at least once. Two DevGates, so two sessions, each served on
             // its own worker: a slow or wedged observer never holds the gate's session (the XO's condition)

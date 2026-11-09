@@ -23,8 +23,9 @@
 //! Audit (WP-D0-11): a login and a logout write J1 `mgt.session.created`/`revoked` before the answer
 //! ([`super::session_audit`]); a refused login (`AUZ_LOGIN_FAILED`, the throttle's `AUZ_RATE_LIMITED`) is folded per
 //! source and written after the answer ([`ClaimHost::login_refused`]). A verified session asking for the development
-//! enable or disable (routes of `agent.admin.local` only) gets the concealed 404 after its `dev.mode.refused` record,
-//! actor the principal (WP-D1-04 task 6); an unauthenticated one gets the 401 and no record.
+//! enable or disable (routes of `agent.admin.local` only), by any method (POST, PATCH, PUT, DELETE, GET, ...), gets the
+//! concealed 404 after its `dev.mode.refused` record, action 5 or 6 by path, actor the principal (WP-D1-04 task 6); an
+//! unauthenticated one gets the 401 and no record.
 //!
 //! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; the
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
@@ -198,6 +199,25 @@ pub(crate) struct Head {
     pub(crate) declared: usize,
     /// Body bytes read with the head.
     prefix: Vec<u8>,
+}
+
+impl Head {
+    /// The head of a console channel request the card dispatches to a node route (WP-D1-02 E1; SEAM-23 §3.12 step
+    /// 10): its body follows in full from the request's reader, `declared` bytes.
+    pub(crate) fn for_channel(
+        method: &str,
+        target: String,
+        headers: Headers,
+        declared: usize,
+    ) -> Self {
+        Self {
+            method: method.to_owned(),
+            target,
+            headers,
+            declared,
+            prefix: Vec::new(),
+        }
+    }
 }
 
 /// What a route answered.
@@ -477,8 +497,9 @@ async fn route<S: AsyncRead + Unpin>(
         .split_once('?')
         .map_or(rq.target.as_str(), |(p, _)| p);
     // WP-D1-04 task 6: the development enable and disable are agent.admin.local's only; asked for here by a verified
-    // session they get the same concealed not_found, after their dev.mode.refused record (actor the principal)
-    if let Some(action) = development_action(&rq.method, path) {
+    // session, by any method, they get the same concealed not_found, after their dev.mode.refused record (actor the
+    // principal)
+    if let Some(action) = super::admin::development_action(path) {
         refuse_development(host, &session, action).await;
         return concealed();
     }
@@ -521,6 +542,8 @@ async fn route<S: AsyncRead + Unpin>(
         }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
+        // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
+        "search.query" => super::search::search(&rq.body, &session, host).await,
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),
@@ -530,17 +553,6 @@ async fn route<S: AsyncRead + Unpin>(
         // the rows served before this point (login, uploads, console registration) and the LocalOnly rows, which
         // exist only on agent.mgmt.local (SEAM-17 §3.1), are not routes of this listener
         _ => concealed(),
-    }
-}
-
-/// The SEAM-17 audit_code of `method path` when it is a development route of `agent.admin.local` (5 enable, 6 disable).
-fn development_action(method: &str, path: &str) -> Option<u32> {
-    use super::admin::{DISABLE_PATH, ENABLE_PATH};
-    use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE};
-    match (method, path) {
-        ("POST", ENABLE_PATH) => Some(ACTION_ENABLE),
-        ("POST", DISABLE_PATH) => Some(ACTION_DISABLE),
-        _ => None,
     }
 }
 
