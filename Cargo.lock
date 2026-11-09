@@ -2544,6 +2544,14 @@ dependencies = [
 [[package]]
 name = "nv-stx-kms-client"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-identity",
+ "nv-stx-kms-proto",
+ "nv-stx-locks",
+ "nv-stx-types",
+ "rustls",
+]
 
 [[package]]
 name = "nv-stx-kms-core"
