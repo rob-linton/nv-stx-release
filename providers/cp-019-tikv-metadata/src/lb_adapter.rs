@@ -38,7 +38,7 @@ use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
     PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey, S3CredentialKey, STRIPES,
-    StripeScope,
+    StripeScope, Versioned,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -142,6 +142,24 @@ pub trait PolicySnapshot: Send {
         }
     }
 
+    /// `key`'s stored value decoded as an `R` with every §3.5 check (`authority::decode_record`), or `None` when it
+    /// has no record. The default reads the bytes and decodes them; a leased entry (S6 B1) decodes each of its own
+    /// values once and answers later GETs from that (R2b), so a decode is never served past the entry's lease.
+    ///
+    /// # Errors
+    /// The store's failure class, or the decode's refusal.
+    fn get_decoded<R: Record + Clone + 'static>(
+        &mut self,
+        key: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        async move {
+            match self.get(key.clone()).await? {
+                None => Ok(None),
+                Some(bytes) => crate::authority::decode_record::<R>(&key, &bytes).map(Some),
+            }
+        }
+    }
+
     /// At most `limit` stored `(key, value)` pairs in `[start, end)`, in key order, at the snapshot's timestamp. The
     /// caller builds both bounds with `nv_stx_metadata`'s typed key builder (`list::HeadScan`), inside one family
     /// header (SEAM-03 INV-MD-07).
@@ -171,6 +189,13 @@ impl<P: PolicySnapshot> PolicySnapshot for &mut P {
         max_value_len: usize,
     ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, MdError>> + Send {
         (**self).get_many(keys, max_value_len)
+    }
+
+    fn get_decoded<R: Record + Clone + 'static>(
+        &mut self,
+        key: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        (**self).get_decoded::<R>(key)
     }
 
     fn scan(
@@ -1365,16 +1390,11 @@ fn malformed() -> NvStxError {
 }
 
 /// Reads `key` in `snap` and decodes it as an `R`, with every §3.5 check (the owner stamp included, INV-MD-05).
-async fn read_record<R: Record, P: PolicySnapshot>(
+async fn read_record<R: Record + Clone + 'static, P: PolicySnapshot>(
     snap: &mut P,
     key: Vec<u8>,
 ) -> Result<Option<R>, MdError> {
-    match snap.get(key.clone()).await? {
-        None => Ok(None),
-        Some(bytes) => Ok(Some(
-            crate::authority::decode_record::<R>(&key, &bytes)?.record,
-        )),
-    }
+    Ok(snap.get_decoded::<R>(key).await?.map(|v| v.record))
 }
 
 /// [`read_record`] for many keys at one timestamp through [`PolicySnapshot::get_many`]: the answers in `keys` order,
@@ -1525,6 +1545,21 @@ impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
             }
         }
         got
+    }
+
+    async fn get_decoded<R: Record + Clone + 'static>(
+        &mut self,
+        key: Vec<u8>,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        // R2b: only a read the cache does not answer and no log records goes to the snapshot's own typed read (a
+        // leased entry's decode-once); a primed or logged read decodes the bytes `get` answers, as before
+        if self.reads.is_some() || self.cache.contains_key(&key) {
+            return match self.get(key.clone()).await? {
+                None => Ok(None),
+                Some(bytes) => crate::authority::decode_record::<R>(&key, &bytes).map(Some),
+            };
+        }
+        self.snap.get_decoded::<R>(key).await
     }
 
     async fn get_many(

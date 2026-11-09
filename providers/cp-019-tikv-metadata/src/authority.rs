@@ -967,6 +967,27 @@ impl PolicySnapshot for TikvPolicySnapshot {
         snap.get(key).await.map_err(|e| map_client_error(&e, None))
     }
 
+    async fn get_decoded<R: Record + Clone + 'static>(
+        &mut self,
+        key: Vec<u8>,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        if let SnapSrc::Leased {
+            values,
+            leases,
+            entry,
+        } = &self.src
+        {
+            // R2b: the entry's decode of its own bytes, revoked with its lease; a key it lacks fails closed as in `get`
+            return values
+                .decoded::<R>(&key)
+                .unwrap_or_else(|| Err(lease_gap(leases, entry)));
+        }
+        match self.get(key.clone()).await? {
+            None => Ok(None),
+            Some(bytes) => decode_record::<R>(&key, &bytes).map(Some),
+        }
+    }
+
     async fn get_many(
         &mut self,
         keys: Vec<Vec<u8>>,
