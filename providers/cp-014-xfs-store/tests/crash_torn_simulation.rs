@@ -219,6 +219,7 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         principal: vec![0x16; 59],
         user_metadata: Vec::new(),
         records: Vec::new(),
+        audit: None,
         carrier_is_object: true,
     }
 }
