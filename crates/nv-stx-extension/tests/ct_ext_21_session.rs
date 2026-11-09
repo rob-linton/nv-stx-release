@@ -30,6 +30,7 @@ use std::thread;
 use std::time::Duration;
 
 use nv_stx_extension::broker::allowlist::Allowlist;
+use nv_stx_extension::gate::{self, GateDecision};
 use nv_stx_extension::rpc::hello::{
     BindingConfigOffer, BrokerOffer, ConfigRefusal, HelloRefusal, MAX_SETTINGS_JSON,
 };
@@ -39,7 +40,9 @@ use nv_stx_extension::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure
 use nv_stx_extension::sandbox::peer::ExpectedPeer;
 use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 use nv_stx_extension_api::errors::ExtError;
-use nv_stx_extension_api::hooks::{BoundedReason, DenyCode, GateOutcome, HookId, PluginCode};
+use nv_stx_extension_api::hooks::{
+    BoundedReason, DenyCode, FailurePolicy, GateOutcome, HookId, PluginCode,
+};
 use nv_stx_plugin_sdk::prelude::*;
 use nv_stx_plugin_sdk_rt::frame::{FrameHeader, FrameType, decode_header, encode_header};
 use nv_stx_plugin_sdk_rt::proto as wp;
@@ -1444,9 +1447,9 @@ fn deny_with(code: Option<DenyCode>) -> Result<GateOutcome, ExtError> {
 
 /// WP-D2-02 slice 6 with the real SDK worker. ALLOW: a declared code reaches `GateOutcome::Deny` as written; a deny
 /// without a code has none. DENY: a code the package does not declare is the undeclared marker
-/// (`ERR_PLUGIN_CODE_UNDECLARED`), never the plugin's string, and the decision stays Deny; a code the SDK refuses
-/// (syntax) is a typed author error, never a Deny without its code; a session with no declared codes reports every
-/// code undeclared.
+/// (`ERR_PLUGIN_CODE_UNDECLARED`), never the plugin's string, and the decision stays Deny; a code without V12's syntax
+/// is still a Deny marked undeclared, never an author error, and it denies under every failure policy, required or
+/// optional (SEAM-16 INV-EXT-18); a session with no declared codes reports every code undeclared.
 #[test]
 fn wp_d2_02_a_declared_deny_code_reaches_the_gate_outcome() {
     let (b, w) = pair();
@@ -1482,11 +1485,34 @@ fn wp_d2_02_a_declared_deny_code_reaches_the_gate_outcome() {
         go(&mut s, Some("other-code")),
         deny_with(Some(DenyCode::Undeclared))
     );
-    // the SDK refuses a code without V12's syntax as an author error: the gate fails, never a code-less Deny
+    // SEAM-16 INV-EXT-18 (nv-stx6's HIGH on #1836): a code without V12's syntax still denies, marked undeclared. It is
+    // never an author error (EXT_HOOK_ERROR), which an optional skip-on-timeout gate's failure policy would skip, so
+    // the veto would fail open. DENY under every policy, required or optional, including skip-on-timeout.
     for bad in ["Missing-Dataset-Id", "x", "ERR_PLUGIN_CODE_UNDECLARED"] {
-        assert_eq!(go(&mut s, Some(bad)), Err(ExtError::HookError), "{bad}");
+        let got = go(&mut s, Some(bad));
+        assert_eq!(got, deny_with(Some(DenyCode::Undeclared)), "{bad}");
+        for required in [true, false] {
+            for policy in [
+                FailurePolicy::Deny,
+                FailurePolicy::Queue,
+                FailurePolicy::SkipOnTimeout,
+                FailurePolicy::RetryThenDeadLetter,
+                FailurePolicy::BestEffort,
+            ] {
+                assert!(
+                    matches!(
+                        gate::decide(got.clone(), required, policy),
+                        GateDecision::Deny {
+                            code: ExtError::HookDenied,
+                            ..
+                        }
+                    ),
+                    "{bad} required={required} {policy:?}"
+                );
+            }
+        }
     }
-    // the session survives the author errors
+    // the session survives the refused codes
     assert_eq!(
         go(&mut s, Some("missing-dataset-id")),
         deny_with(PluginCode::new("missing-dataset-id").map(DenyCode::Declared))
@@ -1585,8 +1611,9 @@ fn wp_d2_02_the_sdk_and_broker_code_rules_agree_on_the_vectors() {
             *valid,
             "broker on {code:?}"
         );
-        // the SDK's wire answer: the code beside DENY, or an author error (an empty code is no code at all here,
-        // so it is sent only through `deny_with_code`, which refuses it)
+        // the SDK's wire answer is always DENY (SEAM-16 INV-EXT-18): the code itself when valid, the refused-code
+        // marker otherwise, never an author error that a failure policy could skip; the broker then reads the marker
+        // as undeclared
         let input = wp::hook_input::Input::Metadata(wp::MetadataInput {
             user_metadata: [("code".to_owned(), code.clone())].into_iter().collect(),
             content_type: String::new(),
@@ -1595,14 +1622,13 @@ fn wp_d2_02_the_sdk_and_broker_code_rules_agree_on_the_vectors() {
         stream += 2;
         match p {
             Some(wp::hook_result::Result::Decision(d)) => {
-                assert!(*valid, "SDK sent {code:?}");
+                let want = if *valid { code.as_str() } else { "!" };
                 assert_eq!(
                     (d.kind, d.code.as_str()),
-                    (wp::decision::Kind::Deny as i32, code.as_str())
+                    (wp::decision::Kind::Deny as i32, want),
+                    "SDK on {code:?}"
                 );
-            }
-            Some(wp::hook_result::Result::Error(e)) => {
-                assert!(!valid, "SDK refused {code:?}: {e:?}");
+                assert!(*valid || PluginCode::new(&d.code).is_none());
             }
             other => panic!("{code:?}: {other:?}"),
         }

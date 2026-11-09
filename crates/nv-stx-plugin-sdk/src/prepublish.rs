@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use nv_stx_plugin_sdk_rt::proto;
 
-use crate::decision::{Code, Reason, code_refused};
+use crate::decision::{Code, REFUSED_CODE, Reason};
 
 /// At most this many proposed entries.
 pub const MAX_PROPOSED_ENTRIES: usize = 16;
@@ -66,8 +66,8 @@ impl PrePublish {
     }
 
     /// A veto naming `code`, one of the package's declared `[[errors]]` codes, with a reason (as
-    /// [`crate::decision::Decision::deny_with_code`]): a code without V12's syntax makes the answer a typed author
-    /// error.
+    /// [`crate::decision::Decision::deny_with_code`]). A code without V12's syntax still vetoes; the host reports its
+    /// code as `ERR_PLUGIN_CODE_UNDECLARED`.
     pub fn deny_with_code(code: &str, text: &str) -> PrePublish {
         PrePublish::DenyWithCode(Code::new(code), Reason::new(text))
     }
@@ -77,16 +77,12 @@ impl PrePublish {
         PrePublish::Indeterminate(Reason::new(text))
     }
 
-    /// Checks a proposal against the SDK's bounds, and a veto's code against V12's syntax; a `Deny` or
-    /// `Indeterminate` always passes. Authors' unit tests may call it; the runtime calls it before anything is sent.
+    /// Checks a proposal against the SDK's bounds. A veto (`Deny`, `DenyWithCode` whatever its code) or an
+    /// `Indeterminate` always passes: SEAM-16 INV-EXT-18, a veto is never refused into an author error. Authors' unit
+    /// tests may call it; the runtime calls it before anything is sent.
     pub fn check(&self) -> Result<(), Reason> {
         let entries = match self {
             PrePublish::Publish(entries) => entries,
-            PrePublish::DenyWithCode(c, _) if !c.is_valid() => {
-                return Err(Reason::new(
-                    "a code is 2-64 bytes of ^[a-z][a-z0-9_.-]{1,63}$",
-                ));
-            }
             PrePublish::Deny(_) | PrePublish::DenyWithCode(..) | PrePublish::Indeterminate(_) => {
                 return Ok(());
             }
@@ -139,7 +135,10 @@ impl PrePublish {
         };
         match self {
             PrePublish::Deny(r) => decision(Kind::Deny, r, ""),
-            PrePublish::DenyWithCode(c, _) if !c.is_valid() => code_refused(),
+            // SEAM-16 INV-EXT-18: a malformed code never turns the veto into an author error a policy could skip
+            PrePublish::DenyWithCode(c, r) if !c.is_valid() => {
+                decision(Kind::Deny, r, REFUSED_CODE)
+            }
             PrePublish::DenyWithCode(c, r) => decision(Kind::Deny, r, c.as_str()),
             PrePublish::Indeterminate(r) => decision(Kind::Indeterminate, r, ""),
             PrePublish::Publish(entries) => match self.check() {
@@ -204,9 +203,10 @@ mod tests {
     }
 
     /// WP-D2-02 slice 6. ALLOW: `deny_with_code` is a DENY decision carrying the code. DENY: a code without V12's
-    /// syntax fails `check` and goes out as a typed author error, never as a veto without its code.
+    /// syntax passes `check` and still goes out as a DENY with its reason and the refused-code marker (never an author
+    /// error, which a failure policy could skip).
     #[test]
-    fn deny_with_code_carries_the_code_or_is_an_author_error() {
+    fn deny_with_code_carries_the_code_or_the_refused_marker() {
         use proto::decision::Kind;
         let p = PrePublish::deny_with_code("missing-dataset-id", "dataset-id metadata is required");
         assert_eq!(p.check(), Ok(()));
@@ -215,9 +215,10 @@ mod tests {
                 && d.reason == "dataset-id metadata is required"));
         for bad in ["", "Missing", "a", "a b"] {
             let p = PrePublish::deny_with_code(bad, "r");
-            assert!(p.check().is_err(), "{bad:?}");
+            assert_eq!(p.check(), Ok(()), "{bad:?}");
             assert!(
-                matches!(p.to_wire(), R::Error(e) if e.detail.starts_with("decision code refused")),
+                matches!(p.to_wire(), R::Decision(d) if d.kind == Kind::Deny as i32 && d.reason == "r"
+                    && d.code == REFUSED_CODE),
                 "{bad:?}"
             );
         }

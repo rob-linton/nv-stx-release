@@ -31,8 +31,10 @@ impl Reason {
 
 /// An error code a denial names (WP-D2-02 slice 6): one the package declares in `nv-stx-plugin.toml`'s `[[errors]]`
 /// (SEAM-16 §3.4.2), with V12's syntax `^[a-z][a-z0-9_.-]{1,63}$`. It is kept as written and checked when the answer
-/// is converted for the wire: a code without that syntax becomes a typed author error, never a denial without its code.
-/// The host reports a code the package does not declare as `ERR_PLUGIN_CODE_UNDECLARED`; S3 clients see the same
+/// is converted for the wire. A code without that syntax still goes out as a denial: its code is replaced by
+/// [`REFUSED_CODE`], which the host reports as `ERR_PLUGIN_CODE_UNDECLARED`. It is never an author error, because an
+/// optional gate's failure policy could skip that, and a veto would fail open (SEAM-16 INV-EXT-18). The host also
+/// reports a well-formed code the package does not declare as `ERR_PLUGIN_CODE_UNDECLARED`. S3 clients see the same
 /// denial either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Code(String);
@@ -66,17 +68,10 @@ pub fn code_syntax_ok(code: &str) -> bool {
         })
 }
 
-/// The typed author error a code without V12's syntax becomes.
-pub(crate) fn code_refused() -> proto::hook_result::Result {
-    proto::hook_result::Result::Error(proto::WorkerError {
-        code: String::new(),
-        detail: Reason::new(
-            "decision code refused: a code is 2-64 bytes of ^[a-z][a-z0-9_.-]{1,63}$, declared in [[errors]]",
-        )
-        .as_str()
-        .to_owned(),
-    })
-}
+/// The wire code a denial carries in place of a code without V12's syntax. It never has that syntax itself, so the
+/// host's resolution always reports it as `ERR_PLUGIN_CODE_UNDECLARED`, and the denial stands. SEAM-16 INV-EXT-18:
+/// a veto is never turned into an author error, which a failure policy could skip.
+pub(crate) const REFUSED_CODE: &str = "!";
 
 /// A gate decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +98,7 @@ impl Decision {
 
     /// A denial naming `code`, one of the package's declared `[[errors]]` codes, with a reason:
     /// `Decision::deny_with_code("missing-dataset-id", "dataset-id metadata is required")`. A code without V12's
-    /// syntax makes the answer a typed author error (the gate then fails under its failure policy).
+    /// syntax still denies; the host reports its code as `ERR_PLUGIN_CODE_UNDECLARED`.
     pub fn deny_with_code(code: &str, text: &str) -> Decision {
         Decision::DenyWithCode(Code::new(code), Reason::new(text))
     }
@@ -113,14 +108,15 @@ impl Decision {
         Decision::Indeterminate(Reason::new(text))
     }
 
-    /// The wire form (`hook.proto` `HookResult.result`): a `Decision`, or a typed author error for a code without
-    /// V12's syntax.
+    /// The wire form (`hook.proto` `HookResult.result`): always a `Decision`. A denial whose code lacks V12's syntax
+    /// carries [`REFUSED_CODE`] instead.
     pub(crate) fn to_wire(&self) -> proto::hook_result::Result {
         use proto::decision::Kind;
         let (kind, reason, code) = match self {
             Decision::Continue => (Kind::Continue, "", ""),
             Decision::Deny(r) => (Kind::Deny, r.as_str(), ""),
-            Decision::DenyWithCode(c, _) if !c.is_valid() => return code_refused(),
+            // SEAM-16 INV-EXT-18: a malformed code never turns the veto into an author error a policy could skip
+            Decision::DenyWithCode(c, r) if !c.is_valid() => (Kind::Deny, r.as_str(), REFUSED_CODE),
             Decision::DenyWithCode(c, r) => (Kind::Deny, r.as_str(), c.as_str()),
             Decision::Restrict(r) => (Kind::Restrict, r.as_str(), ""),
             Decision::RequireProfile(r) => (Kind::RequireProfile, r.as_str(), ""),
@@ -169,9 +165,10 @@ mod tests {
     }
 
     /// WP-D2-02 slice 6. ALLOW: `deny_with_code` puts the code on the wire beside the reason, and the 64-byte edge
-    /// passes. DENY: a code without V12's syntax is a typed author error, never a denial without its code.
+    /// passes. DENY: a code without V12's syntax still goes out as a DENY, with its reason and the refused-code
+    /// marker (never an author error, which a failure policy could skip; never a denial without a code).
     #[test]
-    fn deny_with_code_encodes_the_code_or_is_an_author_error() {
+    fn deny_with_code_encodes_the_code_or_the_refused_marker() {
         use proto::decision::Kind;
         let d = Decision::deny_with_code("missing-dataset-id", "dataset-id metadata is required");
         assert!(
@@ -193,9 +190,10 @@ mod tests {
         ] {
             assert!(
                 matches!(Decision::deny_with_code(bad, "r").to_wire(),
-                    R::Error(e) if e.code.is_empty() && e.detail.starts_with("decision code refused")),
+                    R::Decision(w) if w.kind == Kind::Deny as i32 && w.reason == "r" && w.code == REFUSED_CODE),
                 "{bad:?}"
             );
         }
+        assert!(!code_syntax_ok(REFUSED_CODE));
     }
 }
