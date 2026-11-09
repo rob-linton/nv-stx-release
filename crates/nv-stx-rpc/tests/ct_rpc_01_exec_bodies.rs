@@ -417,6 +417,13 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),
+    // S4.6 tagging slice 2: Put/DeleteObjectTagging (SEAM-08 §3.10 Metadata, the reserved tag 7)
+    ("exec", "TargetIdentity", "metadata", 7),
+    ("exec", "MetadataTarget", "op", 1),
+    ("exec", "MetadataTarget", "bucket", 2),
+    ("exec", "MetadataTarget", "key", 3),
+    ("exec", "MetadataTarget", "generation", 4),
+    ("exec", "MetadataTarget", "tags", 5),
     ("exec", "DeleteTarget", "bucket", 1),
     ("exec", "DeleteTarget", "key", 2),
     ("exec", "DeleteTarget", "generation", 3),

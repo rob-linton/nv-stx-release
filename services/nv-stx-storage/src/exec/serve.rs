@@ -47,6 +47,7 @@ use nv_stx_object_io::pipeline::multipart::{
 };
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
+use nv_stx_object_io::pipeline::tagging::{TagsRequest, write_tags};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -1982,6 +1983,79 @@ impl SessionExec {
             }
         }
     }
+
+    /// S4.6 tagging slice 2: the unary PutObjectTagging or DeleteObjectTagging. object-io's `write_tags` replaces or
+    /// removes the tag set of `generation` in one transaction, only while the head still names it, under a fresh
+    /// storage-minted `CommitId`; it is answered `Committed` as a DELETE is (no etag, no version ID). Refusals: another
+    /// generation current `IO_PUBLISH_CONFLICT` (the lb re-resolves); no head, or a delete marker, `IO_NOT_FOUND`. An
+    /// undetermined commit is answered as it failed (no reconcile in the pilot; a retried tag write is idempotent).
+    fn tag_write(
+        &mut self,
+        a: &Admitted,
+        t: &px::MetadataTarget,
+        generation: InternalGenerationId,
+    ) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // validate_target ran the tag-set rule on a PUT's tags and refused tags on a DELETE; the ObjectTags body codec
+        // applies the rule once more at encode
+        let tags: Vec<(Vec<u8>, Vec<u8>)> = if t.op == px::METADATA_OP_PUT_TAGGING {
+            t.tags
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = TagsRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            generation,
+            commit_id,
+            tags: &tags,
+        };
+        match self
+            .host
+            .rt
+            .block_on(write_tags(self.host.meta.authority(), &req))
+        {
+            Ok(done) => {
+                tracing::info!(tags = tags.len(), "exec: tag write committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                            internal_generation: done.generation.as_bytes().to_vec(),
+                            // PutObjectTagging answers no version ID on the current version (no `versionId` in the
+                            // pilot)
+                            public_version_id: Vec::new(),
+                            etag: Vec::new(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: tag write refused");
+                failure(status, &e)
+            }
+        }
+    }
 }
 
 impl SessionExec {
@@ -2360,6 +2434,7 @@ impl SessionExec {
             Some(px::target_identity::Kind::Part(t)) => &t.bucket,
             Some(px::target_identity::Kind::Upload(t)) => &t.bucket,
             Some(px::target_identity::Kind::Complete(t)) => &t.bucket,
+            Some(px::target_identity::Kind::Metadata(t)) => &t.bucket,
             // answered above
             Some(
                 px::target_identity::Kind::Bucket(_) | px::target_identity::Kind::Principal(_),
@@ -2509,6 +2584,10 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
             }
+            (
+                Some(px::target_identity::Kind::Metadata(t)),
+                AdmittedTarget::Metadata { generation },
+            ) => self.tag_write(&admitted, t, generation),
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
                 self.put(admitted, scope, io)

@@ -1585,6 +1585,31 @@ impl ExecClient {
         }
     }
 
+    /// S4.6 tagging slice 2: one PutObjectTagging or DeleteObjectTagging of `target.generation`, the current version
+    /// the lb resolved, as a DELETE is: reserve, then a unary `Dispatch` whose only answer is `Committed`, never
+    /// replayed (a client's retry resolves again).
+    pub(crate) async fn metadata(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<(), ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::Committed(_) => Ok(()),
+            _ => Err(internal("a tag write Completed outside its shape")),
+        }
+    }
+
     /// Pilot multipart: one unary CreateMultipartUpload or AbortMultipartUpload (`target.op`). Its only answer is
     /// `Completed` with `Meta` naming `target.upload_id`. Never replayed: a lost session is an unknown outcome.
     pub(crate) async fn upload(

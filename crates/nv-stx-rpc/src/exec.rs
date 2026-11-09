@@ -559,7 +559,16 @@ pub enum TargetKind {
     Bucket,
     /// `TargetIdentity::Principal` (S1.14 task 3, pilot CreateTenantPrincipal): unary; its `Completed` is `Principal`.
     Principal,
+    /// `TargetIdentity::Metadata` (S4.6 tagging slice 2, Put/DeleteObjectTagging): unary; its `Completed` is
+    /// `Committed` naming the tagged version, as a DELETE's names the removed one.
+    Metadata,
 }
+
+/// (S4.6 tagging slice 2) SEAM-07 §3.9 `S3OperationId` of PutObjectTagging: a `Metadata` Dispatch's `op` for
+/// `PUT_TAGGING` (2 bytes, big-endian).
+pub const METADATA_OPERATION_PUT_TAGGING: u16 = 27;
+/// SEAM-07 §3.9 `S3OperationId` of DeleteObjectTagging: a `Metadata` Dispatch's `op` for `DELETE_TAGGING`.
+pub const METADATA_OPERATION_DELETE_TAGGING: u16 = 28;
 
 /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateTenantPrincipal: a `Principal` Dispatch's
 /// `op` (2 bytes, big-endian).
@@ -1030,6 +1039,22 @@ pub fn validate_dispatch(
             rule: "a Principal Dispatch's op is CreateTenantPrincipal's S3OperationId",
         });
     }
+    // S4.6 tagging slice 2: a Metadata Dispatch's op is its target's S3OperationId, as a Bucket Dispatch's is
+    if let Some(px::target_identity::Kind::Metadata(m)) =
+        d.target.as_ref().and_then(|t| t.kind.as_ref())
+    {
+        // validate_target refused every other op above
+        let want = if m.op == px::METADATA_OP_PUT_TAGGING {
+            METADATA_OPERATION_PUT_TAGGING
+        } else {
+            METADATA_OPERATION_DELETE_TAGGING
+        };
+        if d.op.as_slice() != want.to_be_bytes() {
+            return Err(ExecError::Inconsistent {
+                rule: "a Metadata Dispatch's op is its target's S3OperationId",
+            });
+        }
+    }
     match need(&d.credit, "credit")?.kind {
         Some(px::credit_ref::Kind::GrantId(g)) => {
             nonzero(g, "credit.grant_id")?;
@@ -1361,6 +1386,29 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             Ok(TargetKind::Principal)
         }
+        // S4.6 tagging slice 2: the version the token binds, and for PUT_TAGGING the set the 0x15 body accepts (empty
+        // removes it); DELETE_TAGGING carries none
+        Some(px::target_identity::Kind::Metadata(m)) => {
+            id(&m.bucket, "target.bucket")?;
+            key(&m.key, "target.key")?;
+            id(&m.generation, "target.generation")?;
+            match m.op {
+                px::METADATA_OP_PUT_TAGGING => tags(&m.tags)?,
+                px::METADATA_OP_DELETE_TAGGING if m.tags.is_empty() => {}
+                px::METADATA_OP_DELETE_TAGGING => {
+                    return Err(ExecError::Unexpected {
+                        field: "target.tags",
+                    });
+                }
+                code => {
+                    return Err(ExecError::BadCode {
+                        field: "target.op",
+                        code,
+                    });
+                }
+            }
+            Ok(TargetKind::Metadata)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -1450,6 +1498,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Upload
         | TargetKind::Bucket
         | TargetKind::Principal
+        | TargetKind::Metadata
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -1460,7 +1509,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Complete
         | TargetKind::Upload
         | TargetKind::Bucket
-        | TargetKind::Principal => Err(ExecError::Unexpected {
+        | TargetKind::Principal
+        | TargetKind::Metadata => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -1538,7 +1588,8 @@ pub fn validate_accepted(
         | TargetKind::Complete
         | TargetKind::Upload
         | TargetKind::Bucket
-        | TargetKind::Principal => {
+        | TargetKind::Principal
+        | TargetKind::Metadata => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -1847,7 +1898,8 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         (Some(px::outcome::Kind::ReadDone(_)), TargetKind::Read) => {}
         // XO ruling R2: the removed generation, the DELETE's own commit, no ETag; storage sends an empty public version
         // (an unversioned bucket's DELETE names none). There is no Accepted to compare the commit with
-        (Some(px::outcome::Kind::Committed(o)), TargetKind::Delete) => {
+        // S4.6 tagging slice 2: a Metadata write answers as a DELETE does, naming the version it wrote
+        (Some(px::outcome::Kind::Committed(o)), TargetKind::Delete | TargetKind::Metadata) => {
             id(&o.internal_generation, "internal_generation")?;
             id(&o.commit_id, "commit_id")?;
             if !o.etag.is_empty() {

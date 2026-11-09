@@ -168,7 +168,7 @@ pub struct IssueRow {
 /// three multipart steps (UploadPart, Create, Abort), `ObjectPublish` only CompleteMultipartUpload. A (kind, operation)
 /// pair without a row is refused, and LIST has none (OD-AUZ-33).
 // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST has no row in v1 (no prefix binding in CapabilityBinding); MetadataRead is HEAD only
-pub const ISSUE_TABLE: [IssueRow; 8] = [
+pub const ISSUE_TABLE: [IssueRow; 10] = [
     IssueRow {
         kind: CapKind::ObjectRead,
         operation: op::GET_OBJECT,
@@ -229,6 +229,22 @@ pub const ISSUE_TABLE: [IssueRow; 8] = [
         ops: CapOps::PUBLISH,
         access: AccessClass::Write,
         target: TargetForm::Unresolved,
+    },
+    // S4.6 tagging slice 2 (the SEAM-14 owner's OK of 8 November 2026): PutObjectTagging and DeleteObjectTagging bind
+    // the current version the caller resolved, exactly `TAG`; a named version is refused in K1 (read_from_unresolved)
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::PUT_OBJECT_TAGGING,
+        ops: CapOps::TAG,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::DELETE_OBJECT_TAGGING,
+        ops: CapOps::TAG,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
     },
 ];
 
@@ -811,11 +827,16 @@ fn read_from_unresolved(
         return unresolved_current_read(req, row, target);
     };
     // SEAM-14 OD-AUZ-34: (XO ruling R2) a `Current` DELETE binds the resolved generation as a GET does; storage commits
-    // it only while the head's current generation is that one, on an unversioned bucket
-    if !matches!(row.kind, CapKind::ObjectRead | CapKind::ObjectDelete) {
+    // it only while the head's current generation is that one, on an unversioned bucket. S4.6 tagging slice 2: an
+    // `ObjectMetadata` (PutObjectTagging, DeleteObjectTagging) token likewise binds the resolved current version, and
+    // only at `Current` (below): a named version is refused here with nothing minted (the SEAM-14 owner's condition 2)
+    if !matches!(
+        row.kind,
+        CapKind::ObjectRead | CapKind::ObjectDelete | CapKind::ObjectMetadata
+    ) {
         return Err(refused(
             "K1",
-            "a resolved generation for a kind other than ObjectRead or ObjectDelete",
+            "a resolved generation for a kind other than ObjectRead, ObjectDelete or ObjectMetadata",
         ));
     }
     let ObjectTarget::Unresolved {

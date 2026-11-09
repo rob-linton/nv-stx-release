@@ -2913,6 +2913,102 @@ fn deny_pilot_complete_generation_exists_or_read_grant() {
 }
 
 // =====================================================================================================================
+// S4.6 tagging slice 2: PutObjectTagging and DeleteObjectTagging admission (an ObjectMetadata token, ops TAG, 27/28)
+// =====================================================================================================================
+
+/// A tag write in namespace `n` of `KEY`'s resolved generation `raw(GEN)`, the claim naming `operation`.
+fn tagging_with(n: u8, token: &str, op: u32, operation: u16, grant: u64) -> proto::Envelope {
+    let tags = if op == px::METADATA_OP_PUT_TAGGING {
+        vec![px::Tag {
+            key: b"env".to_vec(),
+            value: b"prod".to_vec(),
+        }]
+    } else {
+        Vec::new()
+    };
+    let mut env = multipart_dispatch_as(
+        n,
+        token,
+        grant,
+        px::target_identity::Kind::Metadata(px::MetadataTarget {
+            op,
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            generation: raw(GEN).to_vec(),
+            tags,
+        }),
+        operation,
+    );
+    // the Dispatch's op is the target's S3OperationId (validate_dispatch), whatever the claim names
+    let wire_op: u16 = if op == px::METADATA_OP_PUT_TAGGING {
+        27
+    } else {
+        28
+    };
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => d.op = wire_op.to_be_bytes().to_vec(),
+        _ => panic!("a Dispatch"),
+    }
+    env
+}
+
+/// ALLOW (the owner): a PutObjectTagging (claim 27) and a DeleteObjectTagging (claim 28), each with its own
+/// ObjectMetadata token for the resolved generation, are admitted on a Write grant, and the admitted target is that
+/// generation.
+#[test]
+fn tagging_admitted_with_its_object_metadata_token() {
+    for (op, operation, token) in [
+        (px::METADATA_OP_PUT_TAGGING, 27, "token-tag-put-a"),
+        (px::METADATA_OP_DELETE_TAGGING, 28, "token-tag-delete-a"),
+    ] {
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let a = admitted(fx.admit(&tagging_with(A, token, op, operation, g), fx.at(1)));
+        assert_eq!(
+            a.target,
+            AdmittedTarget::Metadata {
+                generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+            },
+            "{token}"
+        );
+        assert!(a.stage_pass.is_none());
+    }
+}
+
+/// DENY: a tag write is refused, spending no grant, for a GET or DELETE token (step 5, ops), namespace B's tag token in
+/// envelope A, the PutObjectTagging token on a DeleteObjectTagging (its binding names 27), a claim of the other
+/// tagging operation (b1), and a Read grant. PRESERVE on the same session: the unspent grant admits the owner's token.
+#[test]
+fn deny_tagging_with_another_token_namespace_operation_or_grant() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let put = px::METADATA_OP_PUT_TAGGING;
+    let del = px::METADATA_OP_DELETE_TAGGING;
+    for (i, env) in [
+        tagging_with(A, "token-get-a", put, 27, g),
+        tagging_with(A, "token-delete-a", put, 27, g),
+        tagging_with(A, "token-tag-put-b", put, 27, g),
+        tagging_with(A, "token-tag-put-a", del, 28, g),
+        tagging_with(A, "token-tag-put-a", del, 27, g),
+        tagging_with(A, "token-tag-delete-a", put, 28, g),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match fx.admit(env, fx.at(u64::try_from(i).unwrap() + 1)) {
+            Err(r) => assert_eq!(r.status, RpcStatus::CapabilityInvalid, "case {i}"),
+            Ok(_) => panic!("DENY case {i}: admitted"),
+        }
+    }
+    assert_eq!(fx.s.dedupe_len(), 0);
+    admitted(fx.admit(&tagging_with(A, "token-tag-put-a", put, 27, g), fx.at(10)));
+
+    let mut fx = Fx::std();
+    let read = fx.reserve(A, 1, fx.t0);
+    deny_credit(fx.admit(&tagging_with(A, "token-tag-put-a", put, 27, read), fx.at(1)));
+}
+
+// =====================================================================================================================
 // D9 E3: the bed's CP-019-backed view (plan-d9-e3 §3), over CP-019's in-memory store of real encoded records and the
 // sealed skeleton fixture (SEAM-03 OD-MD-29; SEAM-01 INV-WS-40: `LbAdapterFixture::for_test` in cfg(test) code only)
 // =====================================================================================================================
