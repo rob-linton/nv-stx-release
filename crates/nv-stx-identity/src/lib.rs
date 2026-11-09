@@ -12,6 +12,7 @@ pub const SEAM_VERSION: &str = "1.0";
 // `attest::FormatProvider`.
 #[cfg(feature = "verifier")]
 pub mod attest;
+pub mod bootstrap;
 pub mod cert;
 pub mod claims;
 pub mod decision;
