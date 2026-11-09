@@ -238,7 +238,8 @@ pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 /// S6.23 slice D2-1 (Z′): the answered PUTs this process's start replay gave up on (quarantined), per key. A DELETE of
 /// the key that commits withdraws them in its own transaction (their `Abandoned` markers), so a later start whose
 /// replay would now succeed never publishes one over the DELETE. In memory: every start's replay quarantines the
-/// same records again until a DELETE withdraws them (their segments stay off the replay floor until then).
+/// same records again (their segments stay off the replay floor), even one a DELETE already withdrew, because the
+/// intrinsic checks run before its marker read; the DELETE skips a commit whose marker exists.
 #[derive(Default)]
 pub(crate) struct GivenUp(std::sync::Mutex<GivenUpMap>);
 

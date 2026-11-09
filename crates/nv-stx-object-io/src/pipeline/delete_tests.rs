@@ -138,36 +138,77 @@ fn d2_deny_a_refused_delete_withdraws_nothing() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
 }
 
-/// S6.23 slice D2-1. DENY (SEAM-03 INV-MD-60): a given-up commit whose marker already exists is never overwritten; the
-/// DELETE conflicts as a whole and removes nothing.
+/// The marker row of given-up commit `w` (its withdrawal), as an earlier DELETE left it: (key, body).
+fn settled_row(ctx: &RequestContext, w: (CommitId, InternalGenerationId)) -> (Vec<u8>, Vec<u8>) {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let m = MarkerPut::withdrawal_of(
+        bucket_ctx().bucket,
+        ObjectKey::from_wire_bytes(KEY).unwrap(),
+        w.0,
+        w.1,
+    );
+    let mut body = Vec::new();
+    m.body().encode_body(&mut body).unwrap();
+    (m.key().encode(&scope).unwrap(), body)
+}
+
+/// S6.23 slice D2-1 (review HIGH on 7873360b2). A given-up commit whose marker already exists (withdrawn by an earlier
+/// DELETE, then re-quarantined and noted again by a later start) is settled: it is skipped, its marker is never
+/// rewritten (SEAM-03 INV-MD-60), and the DELETE commits, withdrawing the rest of its list.
 #[test]
-fn d2_deny_an_existing_marker_fails_the_whole_delete() {
+fn d2_an_already_settled_given_up_put_is_skipped_and_the_delete_commits() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let (k, body) = settled_row(&ctx, w[0]);
+    md.0.lock()
+        .unwrap()
+        .rows
+        .insert(k.clone(), (body.clone(), 1));
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
+    assert_eq!(
+        md.0.lock().unwrap().rows.get(&k),
+        Some(&(body, 1)),
+        "never rewritten"
+    );
+    let m = marker_row(&md, &ctx, w[1].0).expect("the other one withdrawn");
+    assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+}
+
+/// S6.23 slice D2-1. DENY (SEAM-03 INV-MD-60): a marker that appears between the DELETE's read and its commit fails
+/// that attempt as a whole (expected absent: nothing is overwritten or removed); the retry reads it, skips it and
+/// commits.
+#[test]
+fn d2_a_marker_written_after_the_read_conflicts_and_the_retry_skips_it() {
     let ctx = context();
     let md = Mem::default();
     seed_bucket(&md, &ctx, Versioning::Unversioned);
     put(&md, &ctx, GEN_A, 0x41);
     let w = [given_up(0xE1, GEN_B)];
-    // the commit's marker is already there (it published after all, or an earlier DELETE withdrew it)
-    {
-        let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
-        let m = MarkerPut::withdrawal_of(
-            bucket_ctx().bucket,
-            ObjectKey::from_wire_bytes(KEY).unwrap(),
-            w[0].0,
-            w[0].1,
-        );
-        let mut body = Vec::new();
-        m.body().encode_body(&mut body).unwrap();
-        md.0.lock()
-            .unwrap()
-            .rows
-            .insert(m.key().encode(&scope).unwrap(), (body, 1));
-    }
+    let (k, body) = settled_row(&ctx, w[0]);
+    let first = md.0.lock().unwrap().commits + 1;
+    let (hk, hb) = (k.clone(), body.clone());
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == first {
+            rows.insert(hk.clone(), (hb.clone(), 1));
+        }
+    }));
+    let commits_before = md.0.lock().unwrap().commits;
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
     assert_eq!(
-        delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap_err().code(),
-        io::IO_PUBLISH_CONFLICT
+        md.0.lock().unwrap().commits,
+        commits_before + 2,
+        "one conflict, one retry"
     );
-    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    assert_eq!(
+        md.0.lock().unwrap().rows.get(&k),
+        Some(&(body, 1)),
+        "never rewritten"
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
 }
 
 fn version_key(g: u8) -> ObjectVersionKey {

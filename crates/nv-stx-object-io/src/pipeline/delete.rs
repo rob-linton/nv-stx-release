@@ -16,8 +16,8 @@
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions,
-    VersionReleaseRowKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, PublicationMarkerKey, ScopePurpose,
+    TxnOptions, VersionReleaseRowKey,
 };
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::policy_state::Versioning;
@@ -225,7 +225,7 @@ pub async fn delete_current<Md: MetadataAuthority>(
         let mut stage = "begin";
         let attempted = match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
             // S6.23 slice D2-1: the given-up PUTs of this key are withdrawn with the DELETE, all or nothing
-            Ok(root) => withdraw_given_up(&mut txn, req).map(|()| root),
+            Ok(root) => withdraw_given_up(&mut txn, req).await.map(|()| root),
             Err(e) => Err(e),
         };
         match attempted {
@@ -261,12 +261,23 @@ pub async fn delete_current<Md: MetadataAuthority>(
     }
 }
 
-/// Queues one `Abandoned` marker per entry of `req.withdraw` (SEAM-03 `GuardedTxn::withdraw`).
-fn withdraw_given_up<T: GuardedTxn>(
+/// Queues one `Abandoned` marker per entry of `req.withdraw` whose marker is still absent (SEAM-03
+/// `GuardedTxn::withdraw`). A commit whose marker exists is settled already (withdrawn by an earlier DELETE, which a
+/// later start's replay re-quarantines and notes again; or published) and is skipped, so it never fails the DELETE
+/// (review HIGH on 7873360b2); the expected-absent write still refuses a marker that appears after this read.
+async fn withdraw_given_up<T: GuardedTxn>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
 ) -> Result<(), NvStxError> {
     for &(commit, generation) in req.withdraw {
+        let at = PublicationMarkerKey::Object {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            commit,
+        };
+        if txn.get::<PublicationMarker>(&at).await?.is_some() {
+            continue;
+        }
         txn.withdraw(MarkerPut::withdrawal_of(
             req.bucket,
             req.key.clone(),
