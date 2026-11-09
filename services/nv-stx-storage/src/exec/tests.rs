@@ -2343,8 +2343,8 @@ fn unresolved_get(token: &str, grant: u64) -> proto::Envelope {
 
 /// B3 PRESERVE: an unresolved GET with the unbound token is admitted as a Read of `UnresolvedCurrent`. DENY (1): the
 /// unbound token presented with a named generation; DENY (2): a resolved token presented for an unresolved read, and a
-/// DELETE token carrying the zero generation (refused at decode: only an ObjectRead body may be unbound). None of the
-/// refusals spends the grant.
+/// DELETE token carrying the zero generation presented with a named generation (S6.23 D2-3: an ObjectDelete body may now
+/// be unbound, so step 5 refuses the mismatch). None of the refusals spends the grant.
 #[test]
 fn b3_an_unresolved_get_is_admitted_only_with_an_unbound_read_token() {
     let mut fx = Fx::std();
@@ -2374,6 +2374,41 @@ fn b3_an_unresolved_get_is_admitted_only_with_an_unbound_read_token() {
             generation: BoundGeneration::UnresolvedCurrent
         }
     );
+    assert_eq!(
+        a.capability.body().binding.generation,
+        BoundGeneration::UnresolvedCurrent
+    );
+}
+
+/// S6.23 D2-3 (shape A; SEAM-14 INV-AUZ-68, the owner's conditions 2 and 3). PRESERVE: a DELETE with no generation and
+/// the unbound ObjectDelete token is admitted as `Withdraw`, the withdraw-only target that never reaches the head-removing
+/// `delete`. DENY: the unbound token with a named generation (it never removes a version), a resolved DELETE token with
+/// no generation (a resolved token never withdraws blind), and the unbound GET token on a blind DELETE (another kind and
+/// operation). None of the refusals spends the grant.
+#[test]
+fn d23_a_blind_delete_is_admitted_only_as_a_withdrawal_with_an_unbound_delete_token() {
+    fn blind(token: &str, grant: u64) -> proto::Envelope {
+        let mut del = delete_with(A, token, grant);
+        if let Some(Body::Dispatch(d)) = del.body.as_mut()
+            && let Some(px::target_identity::Kind::Delete(t)) =
+                d.target.as_mut().and_then(|t| t.kind.as_mut())
+        {
+            t.generation = Vec::new();
+        }
+        del
+    }
+    let mut fx = Fx::std();
+    let gw = reserve_write(&mut fx, A, 1);
+    // DENY: the unbound DELETE token never names (so never removes) a version
+    deny_capability(fx.admit(&delete_with(A, "token-delete-a-unresolved", gw), fx.at(1)));
+    // DENY: a token bound to a generation never admits a blind DELETE
+    deny_capability(fx.admit(&blind("token-delete-a", gw), fx.at(2)));
+    // DENY: the unbound GET token is not a DELETE token
+    deny_capability(fx.admit(&blind("token-get-a-unresolved", gw), fx.at(3)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // PRESERVE: the unbound DELETE token on a blind DELETE is a withdrawal, on the same unspent grant
+    let a = admitted(fx.admit(&blind("token-delete-a-unresolved", gw), fx.at(4)));
+    assert_eq!(a.target, AdmittedTarget::Withdraw);
     assert_eq!(
         a.capability.body().binding.generation,
         BoundGeneration::UnresolvedCurrent

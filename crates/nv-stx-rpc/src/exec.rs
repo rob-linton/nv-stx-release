@@ -1338,8 +1338,12 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
         Some(px::target_identity::Kind::Delete(t)) => {
             id(&t.bucket, "target.bucket")?;
             key(&t.key, "target.key")?;
-            // the generation the token binds; absent reads as empty in proto3, so absence is refused
-            id(&t.generation, "target.generation")?;
+            // the generation the token binds. S6.23 D2-3: empty is the blind DELETE of a key the lb resolved as absent
+            // or as a delete marker, which the worker admits only to withdraw the key's given-up records; a present
+            // one is exactly 16 non-zero bytes, as before
+            if !t.generation.is_empty() {
+                id(&t.generation, "target.generation")?;
+            }
             Ok(TargetKind::Delete)
         }
         // pilot multipart (the XO's approved plan): every target names the bucket, key and upload the token binds

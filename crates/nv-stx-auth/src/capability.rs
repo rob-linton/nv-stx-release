@@ -632,9 +632,10 @@ fn decode_body(r: &mut Reader<'_>, kind: CapKind) -> Result<CapBodyClaim, AuthEr
     if r.struct_header(body_code()?).map_err(dm)? != 1 {
         return Err(invalid());
     }
-    // SEAM-14 INV-AUZ-68: only an ObjectRead body may name the current version unresolved; every other kind refuses
-    // the all-zero generation at decode
-    let binding = if kind == CapKind::ObjectRead {
+    // SEAM-14 INV-AUZ-68: only an ObjectRead body, or (S6.23 D2-3) an ObjectDelete body, which storage admits only to
+    // withdraw the key's given-up records, may name the current version unresolved; every other kind refuses the
+    // all-zero generation at decode
+    let binding = if matches!(kind, CapKind::ObjectRead | CapKind::ObjectDelete) {
         CapabilityBindingClaim::decode_object_read(r)
     } else {
         CapabilityBindingClaim::decode(r)

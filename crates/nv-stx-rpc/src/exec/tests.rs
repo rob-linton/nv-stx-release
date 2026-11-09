@@ -728,6 +728,14 @@ fn delete_target_both_halves() {
         validate_envelope(&delete_with(vec![0x77; 16]), negotiated()),
         Ok(ExecRequest::Dispatch(_, TargetKind::Delete))
     ));
+    // S6.23 D2-3: no generation is the blind DELETE (withdraw-only at the worker, under an unbound token)
+    assert!(matches!(
+        validate_envelope(&delete_with(Vec::new()), negotiated()),
+        Ok(ExecRequest::Dispatch(_, TargetKind::Delete))
+    ));
+    let r = validate_envelope(&delete_with(vec![0x77; 15]), negotiated())
+        .expect_err("a short generation");
+    assert_eq!(r.status(), RpcStatus::ProtocolViolation);
     let r =
         validate_envelope(&delete_with(vec![0; 16]), negotiated()).expect_err("zero generation");
     assert_eq!(r.status(), RpcStatus::ProtocolViolation);

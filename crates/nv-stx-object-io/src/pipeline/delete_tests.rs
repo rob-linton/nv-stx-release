@@ -211,6 +211,176 @@ fn d2_a_marker_written_after_the_read_conflicts_and_the_retry_skips_it() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
 }
 
+fn withdraw_only(
+    md: &Mem,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    withdraw: &[(CommitId, InternalGenerationId)],
+) -> Result<Withdrawn, NvStxError> {
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(withdraw_given_up_only(
+        md,
+        &WithdrawRequest {
+            ctx,
+            bucket,
+            key: &key,
+            withdraw,
+        },
+    ))
+}
+
+/// S6.23 D2-3 (shape A). ALLOW: the blind DELETE of a key with no head withdraws each given-up PUT in one transaction
+/// whose own marker is the first withdrawal (CP-019 needs a marker on a write commit); the bucket's versioning is never
+/// read, so a versioned bucket withdraws too.
+#[test]
+fn d23_allow_a_blind_delete_withdraws_the_keys_given_up_puts() {
+    for versioning in [Versioning::Unversioned, Versioning::Enabled] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, versioning);
+        let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+        let commits_before = md.0.lock().unwrap().commits;
+        let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+        assert_eq!(done.withdrawn, vec![w[0].0, w[1].0]);
+        assert_eq!(
+            md.0.lock().unwrap().commits,
+            commits_before + 1,
+            "one transaction"
+        );
+        for (c, g) in w {
+            let m = marker_row(&md, &ctx, c).expect("withdrawn");
+            assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
+            assert_eq!(m.generation, g.as_bytes().to_vec());
+            assert_eq!(m.commit_id, c.as_bytes().to_vec());
+        }
+        assert!(
+            read::<ObjectHead>(&md, &ctx, &head_key()).is_none(),
+            "no head written"
+        );
+    }
+}
+
+/// S6.23 D2-3 (nv-stx3's #1775 review MED). A key with more given-up commits than one transaction may carry is withdrawn
+/// in batches of at most `WITHDRAW_BATCH`, one transaction each, so no transaction nears SEAM-03's 256-mutation bound:
+/// 300 commits take five transactions and all are withdrawn.
+#[test]
+fn d23_many_given_up_puts_are_withdrawn_in_bounded_batches() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w: Vec<(CommitId, InternalGenerationId)> = (0u16..300)
+        .map(|i| {
+            let mut c = [0xC0; 16];
+            c[..2].copy_from_slice(&i.to_be_bytes());
+            (CommitId::from_bytes(c).unwrap(), generation(GEN_B))
+        })
+        .collect();
+    assert!(WITHDRAW_BATCH * 2 < usize::from(nv_stx_metadata::authority::MAX_MUTATIONS));
+    let commits_before = md.0.lock().unwrap().commits;
+    let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert_eq!(done.withdrawn.len(), 300);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before + 300usize.div_ceil(WITHDRAW_BATCH),
+        "one transaction per batch"
+    );
+    for (c, _) in &w {
+        assert!(marker_row(&md, &ctx, *c).is_some());
+    }
+}
+
+/// S6.23 D2-3. DENY (SEAM-14 INV-AUZ-68, the owner's condition 2): a blind DELETE never touches a live head. A key
+/// whose current version was published after the lb resolved it as absent keeps its head and version; only the
+/// given-up record is withdrawn.
+#[test]
+fn d23_deny_a_blind_delete_never_removes_a_live_head() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let head_before = read::<ObjectHead>(&md, &ctx, &head_key()).expect("a head");
+    let w = [given_up(0xE1, GEN_B)];
+    withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key()),
+        Some(head_before),
+        "head untouched"
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    assert!(marker_row(&md, &ctx, w[0].0).is_some());
+}
+
+/// S6.23 D2-3. DENY: a refused blind DELETE (the context names another bucket) runs no transaction and withdraws
+/// nothing.
+#[test]
+fn d23_deny_a_refused_blind_delete_withdraws_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w = [given_up(0xE1, GEN_B)];
+    let commits_before = md.0.lock().unwrap().commits;
+    let other = BucketId::from_bytes([0x5A; 16]).unwrap();
+    assert_eq!(
+        withdraw_only(&md, &ctx, other, &w).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(md.0.lock().unwrap().commits, commits_before);
+    assert!(marker_row(&md, &ctx, w[0].0).is_none());
+}
+
+/// S6.23 D2-3 (nv-stx5's point 2). Every listed commit settled already: nothing is written and no transaction commits,
+/// so a re-noted record never makes its key's blind DELETEs conflict.
+#[test]
+fn d23_all_settled_writes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w = [given_up(0xE1, GEN_B)];
+    let (k, body) = settled_row(&ctx, w[0]);
+    md.0.lock()
+        .unwrap()
+        .rows
+        .insert(k.clone(), (body.clone(), 1));
+    let commits_before = md.0.lock().unwrap().commits;
+    let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert!(done.withdrawn.is_empty());
+    assert_eq!(md.0.lock().unwrap().commits, commits_before);
+    assert_eq!(md.0.lock().unwrap().rows.get(&k), Some(&(body, 1)));
+}
+
+/// S6.23 D2-3. DENY (SEAM-03 INV-MD-60): a marker written between the blind DELETE's read and its commit fails that
+/// attempt as a whole (the first withdrawal, the transaction's own marker, did not land either); the retry reads it,
+/// skips it and commits the rest, never rewriting it.
+#[test]
+fn d23_a_marker_written_after_the_read_conflicts_and_the_retry_skips_it() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let (k, body) = settled_row(&ctx, w[1]);
+    let first = md.0.lock().unwrap().commits + 1;
+    let (hk, hb) = (k.clone(), body.clone());
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == first {
+            rows.insert(hk.clone(), (hb.clone(), 1));
+        }
+    }));
+    let commits_before = md.0.lock().unwrap().commits;
+    let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert_eq!(done.withdrawn, vec![w[0].0]);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before + 2,
+        "one conflict, one retry"
+    );
+    assert_eq!(
+        md.0.lock().unwrap().rows.get(&k),
+        Some(&(body, 1)),
+        "never rewritten"
+    );
+    assert!(marker_row(&md, &ctx, w[0].0).is_some());
+}
+
 fn version_key(g: u8) -> ObjectVersionKey {
     ObjectVersionKey {
         bucket: bucket_ctx().bucket,
