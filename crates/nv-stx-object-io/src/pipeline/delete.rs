@@ -173,6 +173,9 @@ async fn attempt<T: GuardedTxn + Send>(
         .get_for_update::<ObjectVersion>(version_key)
         .await?
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    // SEAM-05 INV-IO-33: the destructive gate on the version this DELETE removes, read above in this transaction
+    // (SEAM-03 R5 condition 3, INV-MD-44/45)
+    super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // R8: a head without current carries no kind, summary or manifest; its revision is the stored one + 1
@@ -250,7 +253,7 @@ fn generation_of(bytes: &[u8]) -> Result<InternalGenerationId, NvStxError> {
 
 /// A version a client can see under its key (3b's listing rule): a `Versioned` one, or the head's null version.
 /// Anything else is a superseded null version awaiting reclamation.
-fn is_live(v: &ObjectVersion, null_version: &[u8]) -> bool {
+pub(crate) fn is_live(v: &ObjectVersion, null_version: &[u8]) -> bool {
     match PublicVersionKind::try_from(v.public_version) {
         Ok(PublicVersionKind::Versioned) => true,
         _ => !null_version.is_empty() && v.generation == null_version,
@@ -300,14 +303,10 @@ async fn delete_named<T: GuardedTxn + Send>(
     if !as_named || !is_live(&version.record, &head.record.null_version) {
         return Err(refuse(io::IO_NOT_FOUND));
     }
-    // the 3c lock condition: provider-owned state is never removed without its provider answering
-    if !version.record.provider_attachment.is_empty() {
-        match req.versioning {
-            Some(p) if !p.available() => return Err(refuse(err::ERR_PROVIDER_UNAVAILABLE)),
-            Some(p) if p.writes_attachment() => {}
-            _ => return Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
-        }
-    }
+    // SEAM-05 INV-IO-33: the destructive gate (SEAM-03 R5 condition 3, INV-MD-44/45): the version's field 64, read in
+    // this transaction, is removed only when the provider owning it admits it (a legal hold ON never is); provider
+    // state with no owner bound fails closed, as 3c's lock condition did
+    super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
     let null_version = if named_null {
         Vec::new()
     } else {
@@ -398,6 +397,29 @@ async fn delete_named<T: GuardedTxn + Send>(
         txn.emit_all(events).await?;
     }
     Ok(version.record.manifest_root)
+}
+
+/// SEAM-05 INV-IO-33: the destructive gate on the key's null version `prior`, which a Suspended publication or a null
+/// marker displaces (its row read in the caller's transaction; an absent row has no lock state left to protect).
+///
+/// # Errors
+/// [`super::versioning::removal_gate`]'s, and any store error.
+pub(crate) async fn null_version_gate<T: GuardedTxn + Send>(
+    txn: &mut T,
+    versioning: Option<&dyn VersionPolicy>,
+    bucket: BucketId,
+    key: &ObjectKey,
+    prior: InternalGenerationId,
+) -> Result<(), NvStxError> {
+    let key = ObjectVersionKey {
+        bucket,
+        key: key.clone(),
+        generation: prior,
+    };
+    match txn.get::<ObjectVersion>(&key).await? {
+        Some(v) => super::versioning::removal_gate(versioning, &v.record.provider_attachment),
+        None => Ok(()),
+    }
 }
 
 /// The newest live version of the key older than `below` (its order position), probing order positions downward in
@@ -592,6 +614,10 @@ async fn write_marker<T: GuardedTxn + Send>(
             .ok()
             .and_then(|b| InternalGenerationId::from_bytes(b).ok())
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // SEAM-05 INV-IO-33: the null version this marker displaces leaves the key, so it passes the destructive gate
+        // first (SEAM-03 R5 condition 3: its row read in this transaction; the head lock above serializes it with a
+        // legal-hold write, which locks the head too)
+        null_version_gate(txn, req.versioning, req.bucket, req.key, prior).await?;
         let h = Handoff::Superseded {
             bucket: req.bucket,
             key: req.key.clone(),

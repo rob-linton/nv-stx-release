@@ -11,13 +11,15 @@ publish.workspace = true
 nv-stx-extension-api = { workspace = true }
 # the registered refusal of a change S3 does not allow (SEAM-20)
 nv-stx-errors = { workspace = true }
+# S4.6 Object Lock slice 1: the SEAM-02 `ProviderRef` that owns this provider's lock state (ObjectVersion field 64)
+nv-stx-types = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-16", "SEAM-20"]
+seams-consumed = ["SEAM-02", "SEAM-06", "SEAM-16", "SEAM-20"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"

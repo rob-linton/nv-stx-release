@@ -17,7 +17,8 @@ use nv_stx_extension_api::version_lifecycle::{
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_object_io::pipeline::versioning::{
-    DeleteDisposition, PublicVersion, PublishDisposition, Supersede, VersionPolicy,
+    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Supersede,
+    VersionPolicy,
 };
 
 /// object-io's view of the installed SEAM-16 provider: the same decisions, in object-io's own types (object-io keeps no
@@ -60,6 +61,42 @@ impl VersionPolicy for Adapter {
     }
     fn available(&self) -> bool {
         self.0.available()
+    }
+    // S4.6 Object Lock slice 1: the provider's lock state, passed through unread
+    fn lock_owner(&self) -> Option<LockOwner> {
+        self.0.lock_owner().map(|o| LockOwner {
+            provider: o.provider,
+            schema: o.schema,
+        })
+    }
+    fn admit_legal_hold(&self, state: Versioning) -> Result<(), NvStxError> {
+        self.0.admit_legal_hold(state_of(state))
+    }
+    fn legal_hold(&self, lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
+        self.0.legal_hold(lock).map(hold_of)
+    }
+    fn set_legal_hold(
+        &self,
+        lock: Option<&[u8]>,
+        hold: LegalHold,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        self.0.set_legal_hold(
+            lock,
+            match hold {
+                LegalHold::Off => ext::LegalHold::Off,
+                LegalHold::On => ext::LegalHold::On,
+            },
+        )
+    }
+    fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        self.0.admit_removal(lock)
+    }
+}
+
+fn hold_of(h: ext::LegalHold) -> LegalHold {
+    match h {
+        ext::LegalHold::Off => LegalHold::Off,
+        ext::LegalHold::On => LegalHold::On,
     }
 }
 

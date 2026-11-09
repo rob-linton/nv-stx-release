@@ -801,3 +801,189 @@ fn a_version_with_provider_state_is_removed_only_while_its_provider_answers() {
     delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&plain)).unwrap();
     assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
 }
+
+// ---- S4.6 Object Lock slice 1: legal hold (legal_hold.rs) and the destructive gates ----
+
+use crate::pipeline::legal_hold::{LegalHoldRequest, get_legal_hold, put_legal_hold};
+use crate::pipeline::versioning::LegalHold;
+use crate::pipeline::versioning::tests::{Locking, held_field64};
+
+/// A legal-hold write of `hold` on generation `g` as the request named it (`selector`), under a fresh commit ID.
+fn hold_with(
+    md: &Mem,
+    selector: PublicVersionSelector,
+    g: u8,
+    hold: LegalHold,
+    versioning: Option<&dyn VersionPolicy>,
+) -> Result<(), NvStxError> {
+    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x01);
+    let c = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ctx = crate::pipeline::publication::tests::context_naming(selector);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(put_legal_hold(
+        md,
+        &LegalHoldRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([0xE0, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap(),
+            versioning,
+        },
+        hold,
+    ))
+    .map(|_| ())
+}
+
+fn hold(md: &Mem, selector: PublicVersionSelector, g: u8, h: LegalHold) -> Result<(), NvStxError> {
+    hold_with(md, selector, g, h, Some(&Locking))
+}
+
+fn hold_of(md: &Mem, selector: PublicVersionSelector, g: u8) -> Result<LegalHold, NvStxError> {
+    let ctx = crate::pipeline::publication::tests::context_naming(selector);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(get_legal_hold(
+        md,
+        &LegalHoldRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([0xEF; 16]).unwrap(),
+            versioning: Some(&Locking),
+        },
+    ))
+}
+
+/// The XO's slice-1 pair. DENY: while version B's legal hold is ON, DELETE ?versionId of exactly B is refused
+/// `LK_LEGAL_HOLD_ACTIVE` and every row of B stays; so is the noncurrent null version A's with `versionId=null`, and
+/// the current version B is untouched by A's hold. ALLOW: once OFF, the same DELETE removes B. GetObjectLegalHold
+/// reads ON, then OFF.
+#[test]
+fn a_legal_hold_refuses_the_version_delete_until_it_is_off() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::Off);
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::On);
+    let e = delete_named(&md, id_of(GEN_B), GEN_B, Some(&Locking)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    // the null version, held by name; the current version is another
+    hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap();
+    let e = delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&Locking)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_B; 16]
+    );
+    // OFF: the same DELETE succeeds
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::Off);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&Locking)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+}
+
+/// SEAM-03 R5 conditions 2 and 4: a hold write rewrites only field 64 of the version row, at its revision + 1, every
+/// other field byte-identical; ON writes exactly one valid attachment and OFF removes it (never zero bytes). An OFF on
+/// a version with no lock state writes no row.
+#[test]
+fn a_legal_hold_write_changes_only_field_64() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    let before = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    assert_eq!(
+        read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B))
+            .unwrap()
+            .revision,
+        before.revision,
+        "OFF with no lock state writes nothing"
+    );
+    hold(&md, PublicVersionSelector::Current, GEN_B, LegalHold::On).unwrap();
+    let on = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert_eq!(on.revision, before.revision + 1);
+    assert_eq!(on.record.provider_attachment, held_field64());
+    assert_eq!(
+        ObjectVersion {
+            provider_attachment: Vec::new(),
+            ..on.record.clone()
+        },
+        before.record
+    );
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    let off = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert_eq!(off.revision, before.revision + 2);
+    assert_eq!(off.record, before.record);
+}
+
+/// DENY, each with nothing written: a hold outside an Enabled bucket (`LK_OBJECT_LOCK_NOT_ENABLED`); no provider
+/// keeping lock state (none bound, or a versioning-only one: `ERR_FEATURE_NOT_INSTALLED`); at `Current`, a generation
+/// that is no longer current (`IO_PUBLISH_CONFLICT`); a named version that does not exist, and a delete marker
+/// (`IO_NOT_FOUND`).
+#[test]
+fn a_legal_hold_is_refused_where_it_cannot_apply() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let e = hold(&md, PublicVersionSelector::Current, GEN_A, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
+        let e = hold_with(&md, id_of(GEN_B), GEN_B, LegalHold::On, p).unwrap_err();
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
+    }
+    let e = hold(&md, PublicVersionSelector::Current, GEN_A, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    let e = hold(&md, id_of(0x3F), 0x3F, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    // a key DELETE writes a marker over B; the marker holds no lock state
+    delete_with(&md, &ctx, GEN_B, Some(&Locking), Some(MARKER)).unwrap();
+    let e = hold(&md, id_of(MARKER), MARKER, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    assert!(
+        read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B))
+            .unwrap()
+            .record
+            .provider_attachment
+            .is_empty()
+    );
+}
+
+/// SEAM-03 R5 condition 3 on the paths that displace the null version. DENY: with the null version A held, a
+/// Suspended PUT (which would hand A off) and a Suspended key DELETE (whose `null` marker would) are refused
+/// `LK_LEGAL_HOLD_ACTIVE`, and A stays the null version. ALLOW: once A's hold is OFF, the Suspended PUT commits (clearing a hold is admitted in any bucket; placing one only in an Enabled one).
+#[test]
+fn a_held_null_version_is_never_displaced() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap();
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let case = Case::new(0x33, 0x43, &[5]);
+    let req = PublishRequest {
+        versioning: Some(&Locking),
+        ..case.req(&ctx)
+    };
+    let e = block_on(publish(&md, &req)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    let e = delete_with(&md, &ctx, GEN_B, Some(&Locking), Some(MARKER)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.null_version, vec![GEN_A; 16]);
+    assert_eq!(head.record.current, vec![GEN_B; 16]);
+    // OFF is admitted in the Suspended bucket (only placing a hold needs an Enabled one), and then the PUT commits
+    hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::Off).unwrap();
+    let e = hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
+    block_on(publish(&md, &req)).unwrap();
+}

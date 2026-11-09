@@ -348,6 +348,13 @@ async fn drop_inline_in<T: GuardedTxn>(
     if !out_of_head(txn, s).await? {
         return Ok(Some(false));
     }
+    // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, SEAM-03 R5 condition 3, INV-MD-44/45; nv-stx's SEAM-05 shape) a
+    // version whose row, read for update here, still carries lock state (field 64) is never retired by CP-017, which
+    // has no provider to read it: still reachable, and the handoff is consumed. The destructive gates keep a held
+    // version from being displaced; this is their backstop
+    if !v.record.provider_attachment.is_empty() {
+        return Ok(Some(false));
+    }
     txn.delete::<ObjectVersion>(&key)?;
     txn.delete::<ObjectVersionOrder>(&ObjectVersionOrderKey {
         bucket: s.bucket,
@@ -419,6 +426,9 @@ async fn unreachable_root<T: GuardedTxn>(
         })
         .await?;
     Ok(match (&s.root, version) {
+        // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, R5 condition 3, INV-MD-44/45) a version whose row still carries
+        // lock state (field 64) is never retired here: still reachable, nothing retired (the gates' backstop)
+        (_, Some(v)) if !v.record.provider_attachment.is_empty() => None,
         // an overwrite: the version row stays, not current, and names its root
         (None, Some(v)) => v.record.manifest_root,
         // a DELETE: the version row is gone, and the root came from the DELETE's own read

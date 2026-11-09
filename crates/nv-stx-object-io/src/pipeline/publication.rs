@@ -1389,6 +1389,14 @@ async fn attempt<T: GuardedTxn + Send>(
     } else {
         None
     };
+    // SEAM-05 INV-IO-33 (S4.6 Object Lock slice 1, SEAM-03 R5 condition 3): a Suspended publication displaces the key's
+    // null version, which passes the destructive gate in this transaction first (a held one refuses the PUT). An
+    // unversioned overwrite (`Previous`) is not gated: a hold is admitted only in an Enabled bucket, which never
+    // returns to unversioned, and CP-017's recheck is the backstop
+    if let (Some(prior), Supersede::NullOnly) = (superseded, disposition.supersede) {
+        super::delete::null_version_gate(txn, req.versioning, req.put.bucket, &req.put.key, prior)
+            .await?;
+    }
     // E11 (SEAM-05, WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
     // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited
     let mut events = vec![super::published_audit::draft(req, set.version.version_seq)?];

@@ -1698,3 +1698,64 @@ fn a_complete_over_an_object_retires_the_version_it_replaces() {
         ProtectionState::Protected
     );
 }
+
+/// Rewrites generation `g`'s version row with `field64` (a direct row write, as no unversioned path writes lock state).
+fn set_field64(md: &Mem, ctx: &RequestContext, g: u8, field64: Vec<u8>) {
+    let k = ObjectVersionKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(g),
+    };
+    let mut v = read::<ObjectVersion>(md, ctx, &k).unwrap();
+    v.record.provider_attachment = field64;
+    let encoded = k.encode(&object_io(ctx)).unwrap();
+    let mut body = Vec::new();
+    v.record.encode_body(&mut body).unwrap();
+    md.0.lock()
+        .unwrap()
+        .rows
+        .insert(encoded, (body, v.revision + 1));
+}
+
+/// S4.6 Object Lock slice 1, CP-017's backstop of SEAM-03 R5 condition 3 (nv-stx's SEAM-05 shape). DENY: a superseded
+/// version whose row still carries lock state (field 64) retires nothing, and its row and record stay. ALLOW: the same
+/// version without field 64 retires, as before.
+#[test]
+fn a_superseded_version_with_lock_state_is_never_retired() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x41);
+    assert_eq!(put(&md, &ctx, 0x42).superseded, Some(generation(0x41)));
+    set_field64(
+        &md,
+        &ctx,
+        0x41,
+        crate::pipeline::versioning::tests::held_field64(),
+    );
+    let scope = maintenance(&ctx);
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x41, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 0, "lock state present: still reachable");
+    assert_eq!(
+        state(&md, &ctx, record_of(0x41)),
+        ProtectionState::Protected
+    );
+    set_field64(&md, &ctx, 0x41, Vec::new());
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x41, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(state(&md, &ctx, record_of(0x41)), ProtectionState::Retiring);
+}
