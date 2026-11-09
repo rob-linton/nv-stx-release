@@ -4,10 +4,11 @@
 //! of `node.admin`). The route applies its own checks (its body bounds, `Idempotency-Key`, chunk digests, package
 //! verification); its answer goes back as the RESPONSE.
 //!
-//! - **Routes.** The package upload routes and `GET /v1/system/trust` (`system.trust.get`, group `observe`; nv-stx3's
-//!   SEAM-17/23 ruling C1-C4) are delegable today (SEAM-17 registry); a row the registry marks delegable with no
-//!   dispatcher here is `ERR_UNSUPPORTED`, never served some other way. `PUT /v1/system/trust` is never delegable, so
-//!   check 6 refuses it before this module.
+//! - **Routes.** The package upload routes, the core-upgrade plan, start and view (`crate::mgmt::upgrades`, group
+//!   `core_upgrade`), `GET /v1/system/config` (group `observe`; WP-D1-03 T6a) and `GET /v1/system/trust`
+//!   (`system.trust.get`, group `observe`; nv-stx3's SEAM-17/23 ruling C1-C4) are delegable (SEAM-17 registry); a
+//!   row the registry marks delegable with no dispatcher here is `ERR_UNSUPPORTED`, never served some other way.
+//!   `PUT /v1/system/trust` is never delegable, so check 6 refuses it before this module.
 //! - **Trust.** `system.trust.get` answers with the local route's body ([`package::trust_body`]): 200, the
 //!   `TrustView`, `content-type` and, when a policy is in force, its generation as the ETag. Without a packages store
 //!   that is the view with `source` `none`, as on the local route.
@@ -31,6 +32,7 @@ use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelResponse, MAX_INLINE_BODY, ResponseHeader,
 };
 use nv_stx_errors::{ErrorCode, auz, con, err};
+use nv_stx_mgmt_api::config::CONFIG_PATH;
 use nv_stx_mgmt_api::package::{UPLOADS_PATH, UploadReservation};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::ArtifactKind;
@@ -67,16 +69,39 @@ pub(crate) async fn http(
         return trust(request_id, packages.map(Arc::as_ref));
     }
     let uploads = call.path == UPLOADS_PATH || call.path.starts_with(&format!("{UPLOADS_PATH}/"));
-    if !uploads {
+    let upgrades = crate::mgmt::upgrades::is_route(call.method, &call.path);
+    let config = call.method == "GET" && call.path == CONFIG_PATH;
+    if !uploads && !upgrades && !config {
         return refusal(request_id, err::ERR_UNSUPPORTED);
     }
     // SEAM-17 INV-MGT-34: no packages store on this card is an error, never a silent success
     let Some(p) = packages else {
         return refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE);
     };
+    // WP-D1-03 T6a: the configuration view (group observe), the agent.mgmt route's own builder
+    if config {
+        let Some(c) = p.channel_config() else {
+            return refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        let answer =
+            crate::mgmt::session::config_view(c.node, c.footprint.as_ref(), p.devmode(), Some(p))
+                .await;
+        return response(request_id, answer);
+    }
     let Some(owner) = delegate_principal(binding) else {
         return refusal(request_id, err::ERR_INTERNAL);
     };
+    // WP-D1-03 T6a: the core-upgrade plan, start and view (group core_upgrade only: check 6 put the request's group
+    // on the registry row's; checked again here, fail closed)
+    if upgrades {
+        if call.group != ActionGroup::CoreUpgrade {
+            return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
+        }
+        let (head, body) = channel_head(call);
+        let mut reader: &[u8] = &body;
+        let answer = crate::mgmt::upgrades::serve(&mut reader, head, owner, p, &request_id).await;
+        return response(request_id, answer);
+    }
     // the kind's group: the reserve's body, else the owner's session (a foreign or absent one is left to the route,
     // whose answer is the concealed 404)
     let kind = if call.path == UPLOADS_PATH {
@@ -102,6 +127,15 @@ pub(crate) async fn http(
             return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
         }
     }
+    let (head, body) = channel_head(call);
+    let mut reader: &[u8] = &body;
+    let answer = package::serve(&mut reader, head, owner, p).await;
+    response(request_id, answer)
+}
+
+/// The route's head for `call` (its body follows from the returned bytes): the request's headers, its length and its
+/// `operation_key` as the `Idempotency-Key`.
+fn channel_head(call: HttpCall) -> (Head, Vec<u8>) {
     let mut headers = call.headers;
     headers.push(("content-length".to_owned(), call.body.len().to_string()));
     if let Some(k) = &call.operation_key {
@@ -113,9 +147,7 @@ pub(crate) async fn http(
         Headers::from_pairs(headers),
         call.body.len(),
     );
-    let mut body: &[u8] = &call.body;
-    let answer = package::serve(&mut body, head, owner, p).await;
-    response(request_id, answer)
+    (head, call.body)
 }
 
 /// The RESPONSE of `system.trust.get` over `packages` (module doc, "Trust").

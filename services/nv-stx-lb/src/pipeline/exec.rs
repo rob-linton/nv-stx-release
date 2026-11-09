@@ -691,6 +691,13 @@ impl<T> ExecPool<T> {
         true
     }
 
+    /// q81: whether any place's session is lost and not yet replaced (the lb is re-establishing it).
+    pub(crate) fn any_lost(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.lost.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// How many sessions the pool holds.
     pub(crate) fn len(&self) -> usize {
         self.members.len()
@@ -1662,6 +1669,30 @@ impl ExecClient {
         {
             px::outcome::Kind::Committed(_) => Ok(()),
             _ => Err(internal("a tag write Completed outside its shape")),
+        }
+    }
+
+    /// (S4.6 writer locks) One unary WriterLock Acquire, Heartbeat or Release. Its only answer is `Completed` with
+    /// `WriterLockDone`. Never replayed: a lost session is an unknown outcome.
+    pub(crate) async fn writer_lock(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::WriterLockTarget,
+    ) -> Result<px::WriterLockDone, ExecFail> {
+        let op = Operation::writer_lock(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::WriterLock(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::WriterLock(done) => Ok(done),
+            _ => Err(internal("a writer-lock Completed outside its shape")),
         }
     }
 

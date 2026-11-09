@@ -456,6 +456,59 @@ impl fmt::Display for StoreGcmError {
 
 impl std::error::Error for StoreGcmError {}
 
+/// HKDF-Extract of RFC 5869 §2.2 computed here, `PRK = HMAC-Hash(key = salt, message = ikm)` with `alg`'s HMAC,
+/// returned as the `Prk` that `alg`'s HKDF-Expand takes. Byte for byte what `hkdf::Salt::new(alg, salt)
+/// .extract(ikm)` then `expand` produce (test `hand_extract_equals_salt_extract`), without its copy of `ikm`.
+fn hkdf_extract(
+    alg: hkdf::Algorithm,
+    salt: &[u8],
+    ikm: &[u8],
+) -> Result<hkdf::Prk, aws_lc_rs::error::Unspecified> {
+    // SEAM-22 INV-KMS-31: `Salt::extract` boxes a copy of its input keying material on the heap for the `Prk`'s
+    // lifetime, so a SEK passed to it left the locked arena on every store seal/open and AuSK wrap/unwrap. Here the
+    // SEK is only the HMAC message, read in place from its slot: the HMAC state that buffers it lives in this frame
+    // (aws-lc `HMAC_CTX` inline in the Rust context), is overwritten by `HMAC_Final` and cleansed when it drops.
+    let mut prk = Zeroizing::new([0u8; aws_lc_rs::digest::MAX_OUTPUT_LEN]);
+    let tag = hmac::sign_to_buffer(
+        &hmac::Key::new(alg.hmac_algorithm(), salt),
+        ikm,
+        prk.as_mut_slice(),
+    )?;
+    // SEAM-15 OD-KEY-23: residual. The `Prk` keeps the PRK (not the SEK) inline in its own value, on the caller's
+    // stack, outside the locked arena, until it drops at the end of the derivation (aws-lc-rs zeroizes it then; a
+    // by-value move inside aws-lc-rs may leave a stack copy until overwritten). Under the fixed kms-kwp-ctx-v1 salt
+    // that PRK derives the KWP key of every context of its wrapping key while it lives. The PRK bytes of this
+    // function are zeroized when `prk` drops on return.
+    Ok(hkdf::Prk::new_less_safe(alg, tag))
+}
+
+/// Test-only probe fired inside each derivation after its PRK exists and before its HKDF-Expand, so a test can
+/// look at this process's memory while a store or KWP operation is in flight (SEAM-22 INV-KMS-31 scan).
+#[cfg(test)]
+pub(crate) mod derive_probe {
+    use core::cell::RefCell;
+
+    /// The probe: called with the derivation site's name.
+    pub(crate) type Probe = Box<dyn FnMut(&'static str)>;
+
+    std::thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Installs (or with `None` removes) this thread's probe; returns the previous one.
+    pub(crate) fn set(probe: Option<Probe>) -> Option<Probe> {
+        PROBE.with(|p| p.replace(probe))
+    }
+
+    pub(super) fn fire(site: &'static str) {
+        PROBE.with(|p| {
+            if let Some(f) = p.borrow_mut().as_mut() {
+                f(site);
+            }
+        });
+    }
+}
+
 fn store_key(
     sek: &[u8; KEY_LEN],
     salt: &[u8; 16],
@@ -463,8 +516,10 @@ fn store_key(
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, StoreGcmError> {
     // Reading of the seam's §3.6 formula: HKDF-SHA-384(ikm = SEK of the generation, salt = per-value salt,
     // info = context, L = 32), the argument order kms-kwp-ctx-v1 names explicitly.
-    // SEAM-15 OD-KEY-23: the HKDF pseudo-random key is library state in aws-lc's heap, outside the locked arena.
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, salt).extract(sek);
+    // SEAM-22 INV-KMS-31: the extract step reads the SEK in place (no heap copy, `hkdf_extract`).
+    let prk = hkdf_extract(hkdf::HKDF_SHA384, salt, sek).map_err(|_| StoreGcmError::Crypto)?;
+    #[cfg(test)]
+    derive_probe::fire("store_key");
     let info = [ctx];
     let okm = prk
         .expand(&info, Len32)
@@ -505,6 +560,22 @@ fn store_seal_with(
     Ok(out)
 }
 
+/// Length of the `kms-store-gcm-v1` nonce.
+pub const STORE_GCM_V1_NONCE_LEN: usize = 12;
+/// Offset of the nonce in a `kms-store-gcm-v1` value (`0x01 ‖ g u32 ‖ salt[16] ‖ nonce[12] ‖ ct ‖ tag[16]`).
+const STORE_GCM_V1_NONCE_AT: usize = 1 + 4 + 16;
+
+/// The nonce of a `kms-store-gcm-v1` value: the 12 bytes after version, generation and salt, stored in the clear and
+/// drawn fresh from the random generator by every [`store_seal`]. `None` for anything that is not such a value.
+pub fn store_value_nonce(value: &[u8]) -> Option<[u8; STORE_GCM_V1_NONCE_LEN]> {
+    if value.first() != Some(&STORE_GCM_V1) || value.len() < STORE_GCM_V1_OVERHEAD {
+        return None;
+    }
+    value
+        .get(STORE_GCM_V1_NONCE_AT..STORE_GCM_V1_NONCE_AT + STORE_GCM_V1_NONCE_LEN)
+        .and_then(|b| <[u8; STORE_GCM_V1_NONCE_LEN]>::try_from(b).ok())
+}
+
 /// `kms-store-gcm-v1` seal of one state-store value under the SEK of generation `sek_generation`, bound to `ctx`.
 /// Salt and nonce are fresh from `rng` (the OS-backed `SystemRandom` in production).
 pub fn store_seal(
@@ -521,12 +592,12 @@ pub fn store_seal(
     store_seal_with(sek, sek_generation, &ctx.encode(), plaintext, salt, nonce)
 }
 
-fn store_open_raw<'a>(
-    sek_for: impl Fn(u32) -> Option<&'a [u8; KEY_LEN]>,
-    ctx: &[u8],
-    value: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, StoreGcmError> {
-    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+/// The SEK generation a `kms-store-gcm-v1` value names, after the same version and length checks [`store_open`]
+/// makes first (so a caller that looks the SEK up by closure refuses exactly as [`store_open`] does).
+///
+/// # Errors
+/// [`StoreGcmError::UnknownVersion`] or [`StoreGcmError::Truncated`].
+pub fn store_value_generation(value: &[u8]) -> Result<u32, StoreGcmError> {
     let (&version, rest) = value.split_first().ok_or(StoreGcmError::Truncated)?;
     // SEAM-22 INV-KMS-34: an unknown value version is rejected, never reinterpreted.
     if version != STORE_GCM_V1 {
@@ -535,12 +606,22 @@ fn store_open_raw<'a>(
     if value.len() < STORE_GCM_V1_OVERHEAD {
         return Err(StoreGcmError::Truncated);
     }
-    let (gen_bytes, rest) = rest.split_at(4);
+    let mut g = [0u8; 4];
+    g.copy_from_slice(rest.get(..4).ok_or(StoreGcmError::Truncated)?);
+    Ok(u32::from_be_bytes(g))
+}
+
+fn store_open_raw<'a>(
+    sek_for: impl Fn(u32) -> Option<&'a [u8; KEY_LEN]>,
+    ctx: &[u8],
+    value: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StoreGcmError> {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let generation = store_value_generation(value)?;
+    // version byte and generation, both checked above
+    let rest = value.get(5..).ok_or(StoreGcmError::Truncated)?;
     let (salt, rest) = rest.split_at(16);
     let (nonce, sealed) = rest.split_at(12);
-    let mut g = [0u8; 4];
-    g.copy_from_slice(gen_bytes);
-    let generation = u32::from_be_bytes(g);
     let sek = sek_for(generation).ok_or(StoreGcmError::UnknownSekGeneration(generation))?;
     let mut s = [0u8; 16];
     s.copy_from_slice(salt);
@@ -614,8 +695,11 @@ fn derive_kwp_key(
     wrapping_key: &[u8; KEY_LEN],
     context: &[u8],
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, HierarchyError> {
-    // SEAM-15 OD-KEY-23: the HKDF pseudo-random key is library state in aws-lc's heap, outside the locked arena.
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, KWP_CTX_V1_SALT).extract(wrapping_key);
+    // SEAM-22 INV-KMS-31: the extract step reads the wrapping key (the SEK for the AuSK) in place, no heap copy.
+    let prk = hkdf_extract(hkdf::HKDF_SHA384, KWP_CTX_V1_SALT, wrapping_key)
+        .map_err(|_| HierarchyError::Crypto)?;
+    #[cfg(test)]
+    derive_probe::fire("derive_kwp_key");
     let info = [context];
     let okm = prk
         .expand(&info, Len32)
@@ -681,15 +765,76 @@ pub fn kwp_ctx_v1_unwrap<C: NxkContext>(
     unwrap_raw(wrapping_key, &ctx.encode(), wrapped)
 }
 
+/// `kms-kwp-ctx-v1` unwrap straight into `out` (a locked arena slot), with no intermediate buffer of this crate's;
+/// returns the unwrapped length. `out` must hold at least `wrapped.len() - 8` bytes. On an error `out` may hold
+/// partial bytes: the caller wipes it (a slot zeroizes on drop).
+///
+/// # Errors
+/// [`HierarchyError::UnwrapFailed`] as [`kwp_ctx_v1_unwrap`], also when `out` is too short.
+pub fn kwp_ctx_v1_unwrap_into<C: NxkContext>(
+    wrapping_key: &[u8; KEY_LEN],
+    ctx: &C,
+    wrapped: &[u8],
+    out: &mut [u8],
+) -> Result<usize, HierarchyError> {
+    let k = derive_kwp_key(wrapping_key, &ctx.encode())?;
+    let kek = AesKek::new(&AES_256, k.as_slice()).map_err(|_| HierarchyError::Crypto)?;
+    kek.unwrap_with_padding(wrapped, out)
+        .map(|plain| plain.len())
+        .map_err(|_| HierarchyError::UnwrapFailed)
+}
+
+/// Test-only probe fired in [`commitment`] and [`verify_commitment`], whose HMAC key is the secret itself (SEK,
+/// canary or ARR): `enter` before the `hmac::Key` exists, `keyed` while it lives (in [`commitment`] beside its
+/// `hmac::Context`), `dropped` after both are dropped; with the secret's address, so a test can look at this process's
+/// memory while the secret keys an HMAC (SEAM-22 INV-KMS-31 scan).
+#[cfg(test)]
+pub(crate) mod commit_probe {
+    use core::cell::RefCell;
+
+    /// The probe: called with the function's name, the phase and the secret's address.
+    pub(crate) type Probe = Box<dyn FnMut(&'static str, &'static str, usize)>;
+
+    std::thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Installs (or with `None` removes) this thread's probe; returns the previous one.
+    pub(crate) fn set(probe: Option<Probe>) -> Option<Probe> {
+        PROBE.with(|p| p.replace(probe))
+    }
+
+    pub(super) fn fire(site: &'static str, phase: &'static str, secret: &[u8]) {
+        PROBE.with(|p| {
+            if let Some(f) = p.borrow_mut().as_mut() {
+                f(site, phase, secret.as_ptr() as usize);
+            }
+        });
+    }
+}
+
 fn commitment_raw(secret: &[u8], context: &[u8]) -> [u8; 32] {
-    // SEAM-15 OD-KEY-23: the HMAC key (the secret itself) is copied into aws-lc's heap, outside the locked arena.
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let mut c = hmac::Context::with_key(&key);
-    c.update(COMMIT_V1_PREFIX);
-    c.update(context);
-    let tag = c.sign();
+    #[cfg(test)]
+    commit_probe::fire("commitment", "enter", secret);
     let mut out = [0u8; 32];
-    out.copy_from_slice(tag.as_ref());
+    {
+        // SEAM-22 INV-KMS-31: the HMAC key (the secret itself) is read in place and not copied: aws-lc-rs holds the
+        // `HMAC_CTX` inline in the `hmac::Key` and `HMAC_Init_ex` cleanses its stack key block before returning
+        // (scan: `commitment_hmac_keys_are_not_copied`).
+        // SEAM-15 OD-KEY-23: residual. The `HMAC_CTX` in the `Key` and its clone in the `Context` (the SHA-256 states
+        // after `K ^ ipad` and `K ^ opad`, key-equivalent for this HMAC) sit on this stack outside the locked arena
+        // until they drop (cleansed by `HMAC_CTX_cleanup`; a by-value move inside aws-lc-rs may leave a stack copy).
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        let mut c = hmac::Context::with_key(&key);
+        c.update(COMMIT_V1_PREFIX);
+        c.update(context);
+        #[cfg(test)]
+        commit_probe::fire("commitment", "keyed", secret);
+        let tag = c.sign();
+        out.copy_from_slice(tag.as_ref());
+    }
+    #[cfg(test)]
+    commit_probe::fire("commitment", "dropped", secret);
     out
 }
 
@@ -701,12 +846,22 @@ pub fn commitment<C: NxkContext>(secret: &[u8], ctx: &C) -> [u8; 32] {
 
 /// Constant-time check of a commitment.
 pub fn verify_commitment<C: NxkContext>(secret: &[u8], ctx: &C, expected: &[u8; 32]) -> bool {
-    // SEAM-15 OD-KEY-23: the HMAC key (the secret itself) is copied into aws-lc's heap, outside the locked arena.
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    #[cfg(test)]
+    commit_probe::fire("verify_commitment", "enter", secret);
     let mut msg = Vec::with_capacity(COMMIT_V1_PREFIX.len().saturating_add(C::LEN));
     msg.extend_from_slice(COMMIT_V1_PREFIX);
     msg.extend_from_slice(&ctx.encode());
-    hmac::verify(&key, &msg, expected).is_ok()
+    let ok = {
+        // SEAM-22 INV-KMS-31: the HMAC key is read in place and not copied, as in `commitment_raw`.
+        // SEAM-15 OD-KEY-23: residual, the key-equivalent `HMAC_CTX` states on this stack, as in `commitment_raw`.
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        #[cfg(test)]
+        commit_probe::fire("verify_commitment", "keyed", secret);
+        hmac::verify(&key, &msg, expected).is_ok()
+    };
+    #[cfg(test)]
+    commit_probe::fire("verify_commitment", "dropped", secret);
+    ok
 }
 
 #[cfg(test)]
@@ -885,6 +1040,19 @@ mod tests {
             )
             .expect("seal");
             assert_eq!(ours, c["sealed"]);
+            // The nonce of the reference value is read back in the clear (the destruction scan's needle).
+            assert_eq!(store_value_nonce(&c["sealed"]), Some(nonce));
+            let mut other = c["sealed"].clone();
+            other[0] = 0x02;
+            assert_eq!(
+                store_value_nonce(&other),
+                None,
+                "not a kms-store-gcm-v1 value"
+            );
+            assert_eq!(
+                store_value_nonce(&c["sealed"][..STORE_GCM_V1_OVERHEAD - 1]),
+                None
+            );
             // The Rust open recovers the reference plaintext.
             let opened = store_open(|g| (g == generation).then_some(&sek), &ctx, &c["sealed"])
                 .expect("open");
@@ -957,6 +1125,100 @@ mod tests {
             assert_eq!(
                 unwrap_raw(&wk, &ctx, &bad).map(|_| ()),
                 Err(HierarchyError::UnwrapFailed)
+            );
+        }
+    }
+
+    struct OkmLen(usize);
+
+    impl hkdf::KeyType for OkmLen {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+
+    fn expand_to(prk: &hkdf::Prk, info: &[u8], len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        prk.expand(&[info], OkmLen(len))
+            .expect("expand")
+            .fill(&mut out)
+            .expect("fill");
+        out
+    }
+
+    /// The extract path the two derivation sites used before (#1479 review M1), kept only as this test's oracle:
+    /// `Salt::extract` then HKDF-Expand to `len` bytes.
+    fn salt_extract_expand(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+        expand_to(
+            &hkdf::Salt::new(hkdf::HKDF_SHA384, salt).extract(ikm),
+            info,
+            len,
+        )
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// KAT for the hand HKDF-Extract (SEAM-22 INV-KMS-31): the construction is RFC 5869's (A.1, an independent
+    /// vector), and for the reference SEK and wrapping keys every key the two sites derive (the kms-store-gcm-v1
+    /// value key, the kms-kwp-ctx-v1 key of every reference context) equals the old `Salt::extract` path's, as do
+    /// longer expansions of the same PRK, so no stored byte changes (the golden tests above check the stored bytes).
+    #[test]
+    fn hand_extract_equals_salt_extract() {
+        // RFC 5869 A.1 (HKDF-SHA-256): PRK = HMAC(salt, IKM), then the RFC's OKM from the hand-built Prk.
+        let ikm = [0x0b; 22];
+        let salt: Vec<u8> = (0x00..=0x0c).collect();
+        let info: Vec<u8> = (0xf0..=0xf9).collect();
+        assert_eq!(
+            hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &salt), &ikm).as_ref(),
+            hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5").as_slice()
+        );
+        let prk = hkdf_extract(hkdf::HKDF_SHA256, &salt, &ikm).expect("extract");
+        assert_eq!(
+            expand_to(&prk, &info, 42),
+            hex(
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+            )
+        );
+
+        // store_key: SEK of the reference vector, a per-value salt, info = the reference StoreValueContext.
+        let store = parse_vectors(include_str!("../tests/vectors/kms-store-gcm-v1.txt"));
+        let ctx = reference_store_value().encode();
+        let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
+        for c in &store {
+            let sek = key32(&c["sek"]);
+            assert_eq!(
+                store_key(&sek, &salt, &ctx).expect("store key").to_vec(),
+                salt_extract_expand(&salt, &sek, &ctx, KEY_LEN),
+                "store value key"
+            );
+            let prk = hkdf_extract(hkdf::HKDF_SHA384, &salt, &sek).expect("extract");
+            for len in [48, 96, 255 * 48] {
+                assert_eq!(
+                    expand_to(&prk, &ctx, len),
+                    salt_extract_expand(&salt, &sek, &ctx, len),
+                    "store PRK, {len}-byte expansion"
+                );
+            }
+        }
+
+        // derive_kwp_key: fixed salt, each reference wrapping key and context.
+        for (case, (name, ctx)) in vectors().iter().zip(reference_contexts()) {
+            let wk = key32(&case["wrapping_key"]);
+            assert_eq!(
+                derive_kwp_key(&wk, &ctx).expect("kwp key").to_vec(),
+                salt_extract_expand(KWP_CTX_V1_SALT, &wk, &ctx, KEY_LEN),
+                "{name}: kwp key"
+            );
+            let prk = hkdf_extract(hkdf::HKDF_SHA384, KWP_CTX_V1_SALT, &wk).expect("extract");
+            assert_eq!(
+                expand_to(&prk, &ctx, 96),
+                salt_extract_expand(KWP_CTX_V1_SALT, &wk, &ctx, 96),
+                "{name}: kwp PRK"
             );
         }
     }

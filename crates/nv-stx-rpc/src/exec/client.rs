@@ -160,6 +160,10 @@ enum Kind {
     /// event, then `Completed` with `PrincipalDone`. Never re-sent once dispatched: storage mints new IDs each time, so
     /// a re-sent create could make a second principal.
     Principal,
+    /// (S4.6 writer locks, pilot) A unary WriterLock Acquire, Heartbeat or Release (`TargetIdentity::WriterLock`): no
+    /// `Accepted`, no stream event, then `Completed` with `WriterLockDone`. Never re-sent once dispatched: a re-sent
+    /// acquire that had committed meets its own lock (`LK_LOCK_HELD`), and the token it minted would be lost.
+    WriterLock,
     /// Pilot multipart: a unary Create or Abort of `upload_id`; its `Completed` is `Meta` naming it.
     Upload { upload_id: Vec<u8> },
     /// Pilot multipart: a unary CompleteMultipartUpload publishing `generation`; its `Completed` is `Committed`.
@@ -292,6 +296,11 @@ impl Operation {
         Self::new(scope, Kind::Principal)
     }
 
+    /// (S4.6 writer locks) A unary WriterLock Acquire, Heartbeat or Release.
+    pub fn writer_lock(scope: proto::EnvelopeScope) -> Self {
+        Self::new(scope, Kind::WriterLock)
+    }
+
     fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
         Self {
             kind,
@@ -360,6 +369,7 @@ impl Operation {
             Kind::Metadata { .. } => TargetKind::Metadata,
             Kind::Bucket => TargetKind::Bucket,
             Kind::Principal => TargetKind::Principal,
+            Kind::WriterLock => TargetKind::WriterLock,
             Kind::Upload { .. } => TargetKind::Upload,
             Kind::Complete { .. } => TargetKind::Complete,
         }
@@ -373,6 +383,7 @@ impl Operation {
                 | Kind::Metadata { .. }
                 | Kind::Bucket
                 | Kind::Principal
+                | Kind::WriterLock
                 | Kind::Upload { .. }
                 | Kind::Complete { .. }
         )
@@ -543,6 +554,7 @@ impl Operation {
             | Kind::Metadata { .. }
             | Kind::Bucket
             | Kind::Principal
+            | Kind::WriterLock
             | Kind::Upload { .. }
             | Kind::Complete { .. } => Err(OrderError::Invalid(ExecError::BodyMismatch)),
         }
@@ -776,6 +788,7 @@ impl Operation {
             | Kind::Metadata { .. }
             | Kind::Bucket
             | Kind::Principal
+            | Kind::WriterLock
             | Kind::Upload { .. }
             | Kind::Complete { .. } => State::Dispatched,
         };
@@ -904,6 +917,11 @@ impl Operation {
             (Kind::Principal, State::Dispatched) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
             }
+            // S4.6 writer locks: a dispatched lock operation may have committed (an acquire's token would be lost), so
+            // it is never re-sent; the outcome is unknown
+            (Kind::WriterLock, State::Dispatched) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
+            }
             // Before execution: reselect, using the alternate (rows 1, 4). A DELETE's Dispatch may have committed: the
             // alternate re-sends the same generation-bound target, which storage commits only while that generation is
             // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
@@ -919,12 +937,13 @@ impl Operation {
                 state: s,
             }),
             // A multipart unary operation likewise
-            (Kind::Upload { .. } | Kind::Complete { .. } | Kind::Principal, s) => {
-                Err(OrderError::NotNow {
-                    input: "session_lost (unary)",
-                    state: s,
-                })
-            }
+            (
+                Kind::Upload { .. } | Kind::Complete { .. } | Kind::Principal | Kind::WriterLock,
+                s,
+            ) => Err(OrderError::NotNow {
+                input: "session_lost (unary)",
+                state: s,
+            }),
             // Row 6: payload windows sent and no permit: the lb never buffers the body to replay it.
             (Kind::Put { .. }, _) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::SessionLostBeforePermit)))
