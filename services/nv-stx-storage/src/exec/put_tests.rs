@@ -2424,6 +2424,7 @@ mod bed_rerun {
                         limits,
                         bench,
                         early_windows: 0,
+                        pre_publish: None,
                     },
                     script,
                     Seq(0xC1),
