@@ -714,7 +714,7 @@ pub(crate) struct CacheEntry {
     pub(crate) last_used_at_unix_ms: u64,
 }
 
-/// A deployment job (SEAM-23 §3.18.1; `0xC00E`; WP-D1-02 slice 1): one frozen artifact digest, one card and the
+/// A deployment job (SEAM-23 §3.18.1;`0xC00E`; WP-D1-02 slice 1): one frozen artifact digest, one card and the
 /// action, created by one administrator under one `Idempotency-Key`. The per-card state is its [`DeviceRollout`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

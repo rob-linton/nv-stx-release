@@ -312,3 +312,32 @@ fn the_real_socket_refuses_the_builders_non_root_uid() {
     assert_eq!(c.mode_frames(), 0);
     assert_eq!(c.dev.state().mode, NodeMode::Production);
 }
+
+/// WP-D1-03 `core update`. DENY: a non-root peer is refused 403 before its body, audited as `unrouted` (1) until the
+/// route has its own audit_code; with no packages store root gets 503 and nothing is queued; a malformed digest is
+/// 422 `MGT_FIELD_INVALID`. (The plan, the eligibility gate and the queued request: `package/tests.rs`.)
+#[test]
+fn core_update_is_root_only_and_needs_the_packages_store() {
+    let d = tmp("admin-core-update");
+    let c = dev_card(&d.0, true);
+    let body = format!(r#"{{"artifact":"sha256:{}"}}"#, "ab".repeat(32));
+    let (status, b) = ask(&c.dev, PEER, &keyed(CORE_UPDATE_PATH, &body));
+    assert_eq!(status, 403);
+    assert_eq!(detail(&b), "MGT_LOCAL_ONLY_OPERATION");
+    assert_eq!(refused_actions(&c), vec![ACTION_UNROUTED]);
+    let (status, b) = ask(&c.dev, ROOT, &keyed(CORE_UPDATE_PATH, &body));
+    assert_eq!(status, 503, "{b}");
+    let (status, b) = ask(
+        &c.dev,
+        ROOT,
+        &keyed(CORE_UPDATE_PATH, r#"{"artifact":"sha256:zz"}"#),
+    );
+    assert_eq!(status, 422, "{b}");
+    assert_eq!(detail(&b), "MGT_FIELD_INVALID");
+    let (status, _) = ask(
+        &c.dev,
+        ROOT,
+        &keyed(CORE_UPDATE_PATH, r#"{"artifact":"x","extra":1}"#),
+    );
+    assert_eq!(status, 400);
+}
