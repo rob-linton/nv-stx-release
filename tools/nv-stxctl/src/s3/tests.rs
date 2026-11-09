@@ -340,7 +340,7 @@ fn the_classifier_maps_answers_to_ids_and_exits() {
         created("nd_0123456789abcdefghjkmnpqrs"),
         String::new(),
     ] {
-        // SEAM-20: (§3.26) a 200 that is not the document leaves the create's outcome unknown: exit 12, never 0 or 1
+        // SEAM-20 INV-ERR-26: (§3.26) a 200 that is not the document leaves the create's outcome unknown: exit 12, never 0 or 1
         let (code, _) = classify(&create_op(), &answer(200, None, &bad)).unwrap_err();
         assert_eq!(code, 12, "{bad}");
     }
