@@ -946,6 +946,20 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x03` | RegistrationEpoch, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0315` | 1 | `RegistrationEpoch` |
 | `0x04` | GcCoordinatorLease, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0316` | 1 | `GcCoordinatorLease` |
 | `0x05` | ProtectedTimestampLease, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0317` | 1 | `ProtectedTimestampLease` |
+| `0x82` | Job (WP-D2-04 task 2 slice 1, #1632; `job.v1.proto`; semantics SEAM-16 §3.18.1) | `0x031E` | 1 | `Job` |
+| `0x83` | JobQueueIndex entry (#1632; `job.v1.proto`; key `state:u8, due_ns:u64, job_id:id128`) | `0x031F` | 1 | `JobQueueEntry` |
+
+[PROPOSED] (#1632, WP-D2-04 task 2 slice 1, lane nv-stx6) The Job body (`0x031E` v1, package `nvstx.md.v1`, Rust
+`nv-stx-metadata::records::job`) holds `job_id` (1, a SEAM-02 `JobId`, 16 bytes, never all-zero, equal to the key's
+`job_id`), `kind` (2, 1 = HookDelivery only in v1), `hook` (3, 1..=64 bytes), `state` (4, SEAM-16 §3.18.1 `JobState`
+codes 1 queued .. 9 cancelled), `fence` (5, 0 until the first claim, +1 on every lease grant), `lease_holder` (6),
+`lease_expires_ms` (7), `attempts` (8), `next_due_ms` (9), `progress` (10, ≤ 4,096 bytes), the HookDelivery input
+`input_partition` (11, below the namespace's P), `input_order` (12, ≥ 1) and `input_commit_id` (13, 16 bytes or
+empty), and `updated_ns` (14, advisory). The JobQueueIndex entry (`0x031F` v1) holds the job's `fence` (1) when the
+entry was written; its key orders due jobs by `(state, due_ns)`. A job and its index entry are written in one
+transaction. Decode rules R1, R2 and R4 apply, and every refusal is `MD_VALUE_MALFORMED`. Ownership is in the §3.5
+header, never in the body (INV-MD-05). The other SEAM-16 `JobRecord` fields are added append-only when their writer
+lands; field numbers are never reused.
 
 [PROPOSED] (S1.14 task 3, #993; XO rulings of 7 November 2026) The principal mirror row is PolicyStripe `0x05` with
 `scope_kind` `0x03` (Principal), `scope_id` = the principal and stripe 0 (`authority::PrincipalMirrorKey`; OD-MD-24

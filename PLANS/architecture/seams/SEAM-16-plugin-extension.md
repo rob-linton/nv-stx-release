@@ -1768,6 +1768,18 @@ Lease default 60 s, heartbeat every 15 s, takeover after expiry plus 5 s skew al
 OD-EXT-14). Output publication presents `JobFence { job, fence }` to `PublicationSink`, which the kernel
 checks in the same transaction as the publication (SEAM-05 guard set).
 
+Implemented subset (WP-D2-04 task 2 slice 1, #1632) [PROPOSED]. nv-stx-storage's job coordinator
+(`exec::jobs::Jobs`) keeps each job as a Job `0x82` record and one JobQueueIndex `0x83` entry (SEAM-03 §3.6.11),
+written in one CP-019 transaction; every step is its own transaction that locks the job row and writes it under its
+revision. `enqueue` makes a `queued` job (a fresh `JobId`, fence 0). `claim` is the leaderless conditional claim
+(OD-EXT-13 default (a)): a `queued` job, a due `retryable` one, or a leased one whose lease ended more than the 5 s
+skew ago becomes `leased` with `fence + 1`, one more attempt and a 60 s lease; a live lease refuses the claim.
+`heartbeat` (`leased` to `running`), `checkpoint` (progress ≤ 4 KiB) and `finish` act only under the lease they name
+(same holder, same fence, unexpired); anything else is refused explicitly with nothing written. The lease refusal is
+coded `MD_LEASE_FENCED` (kind `fenced`) until `EXT_LEASE_FENCED` is registered (interim). §3.18.4 as built in the bed:
+the storage `object.committed` consumer delivers each event as a HookDelivery job. Not yet: the idempotency key,
+binding, dependencies, outputs, authorised replay and a user-facing cancel route.
+
 #### 3.18.3 Idempotency key
 
 [ARCH] Key idempotence by namespace, binding generation, source immutable version, processing revision and
