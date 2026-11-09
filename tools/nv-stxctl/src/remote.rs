@@ -6,6 +6,8 @@
 //! - `health show`;
 //! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
+//! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
+//!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
 //! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
 //!   from `GET /v1/readiness` (one extra request, same session);
@@ -18,13 +20,20 @@
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
 //!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
-//! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
-//!   `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text;
+//! - `operations list` and `operations show <op_id> [--wait[=<seconds>]]` (S1.6 S6-R17; WP-D1-14): `GET
+//!   /v1/operations` and `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text. With `--wait` (only on
+//!   `operations show`; 300 s by default, 1..=3600) the read repeats with backoff until the state is terminal
+//!   ([`wait_operation`]): succeeded exits 0, failed by its `error.detail_code`'s kind, cancelled 13, and a limit
+//!   reached first 17 (accepted, never complete; per SEAM-17 §3.24.1 and SEAM-20 §3.26);
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
-//!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only).
+//!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only);
+//! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
+//!   the file, or else typed at a prompt on stdin with echo off when stdin is a terminal (WP-D1-14 (15)); `POST
+//!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
+//!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer.
 //!
 //! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
 //!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
@@ -46,18 +55,35 @@
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
+//! - `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26; WP-D1-14):
+//!   `PUT /v1/system/trust`. Per SEAM-17 §3.24.1 it sends the key given (checked by the §3.14 validator), else one the
+//!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
+//!   failure after the request was built (a non-2xx answer, a lost answer at 12, no connection at 13) ends with one
+//!   stderr line naming the key and the replay command; a success prints nothing more, so stdout stays the body.
+//! - `trust update ... --retry` (WP-D1-14; a bare flag, only on `trust update`): per SEAM-20 §3.10 (management mutation
+//!   lost response) and §3.12 profile `cli.mutation`, at most 3 attempts, each on its own verified connection with the
+//!   SAME key and the SAME body (the file is read once). It retries a transport failure (sent or not), a problem whose
+//!   `retry.class` is `backoff` or `reconcile` or whose `effect` is `unknown`, and a 429 or 503 without a problem; it
+//!   never retries a 2xx, an `effect` of `committed` or `partial`, or any other answer ([`idem::retry_reason`]).
+//!   The pause before attempt n+1 is full jitter in [0, min(5 s, 200 ms × 2^(n-1))], raised to the problem's
+//!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
+//!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
-mod upload;
+pub(crate) mod idem;
+pub(crate) mod upload;
+
+pub(crate) mod login;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nv_stx_errors::map::cli::exit_code;
+use nv_stx_errors::map::cli::{EXIT_ACCEPTED, exit_code};
 use nv_stx_errors::map::problem::Problem;
-use nv_stx_errors::{Effect, ErrorKind};
+use nv_stx_errors::{Effect, ErrorKind, registry};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::audit::{
@@ -67,11 +93,12 @@ use nv_stx_mgmt_api::auth::{ME_PATH, MeView};
 use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView, VerificationPolicyView};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{
-    CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
+    CAPABILITIES_PATH, Capabilities, OPENAPI_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH,
 };
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
+use nv_stx_mgmt_api::operation::OperationState;
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
@@ -91,6 +118,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      backup status | billing status | platform status   (the family's feature state; exit 9 until installed)\n          \
      readiness show\n          \
      api get <path>\n          \
+     api matrix\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -104,10 +132,10 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
-     trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
+     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
-     operations show <op_id>\n          \
+     operations show <op_id> [--wait[=<seconds>]]   (poll until terminal; default 300 s, 1..=3600; a timeout exits 17)\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
@@ -115,11 +143,17 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      console devices show <node_id>   (--authority console)\n          \
      console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_...]... [--no-groups] [--actions <a,b>]   (--authority console; each given set is replaced whole)\n          \
+     console devices revoke <node_id> [--reason <text>]   (--authority console)\n          \
+     console devices remove <node_id>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
+     console trust show   (--authority console)\n          \
+     console trust set --file <policy.json> --if-match <generation>   (--authority console)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
+     login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
+     logout   (node or console authority)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
@@ -139,6 +173,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("capabilities show", "discovery.capabilities.get"),
     ("readiness show", "discovery.readiness.get"),
     ("api get /v1/openapi.json", "discovery.openapi.get"),
+    ("api matrix", "discovery.openapi.get"),
     ("node footprint", "system.footprint.get"),
     ("node show", "discovery.readiness.get"),
     ("node show", "system.nodes.get"),
@@ -177,6 +212,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.plugin_packages.uploads.delete",
     ),
     ("console bindings show", "system.console_bindings.get"),
+    ("login", "auth.sessions.create"),
+    ("logout", "auth.sessions.delete_current"),
 ];
 // coverage:cli-calls:end
 /// Exit 2: usage or request invalid.
@@ -218,6 +255,8 @@ pub(crate) enum Command {
     ReadinessShow,
     /// `api get <path>` (S6-R5): a `GET` of one checked `/v1/` path ([`api_path`]).
     ApiGet(String),
+    /// `api matrix` (S0.7 WP-M0-07 task 7): `GET /v1/openapi.json`, printed as the action/role matrix table.
+    ApiMatrix,
     /// `node show [<node_id>]` (S6-R8): `GET /v1/system/nodes/{node_id}`; `None` reads the ID from `/v1/readiness`.
     NodeShow(Option<String>),
     /// `node roles [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/roles`; `None` reads the ID from readiness.
@@ -259,17 +298,29 @@ pub(crate) enum Command {
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
-    /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
+    /// `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26): `PUT
     /// /v1/system/trust` of the file's exact bytes under `If-Match: "<generation>"`.
     TrustUpdate {
         file: PathBuf,
         if_match: u64,
-        key: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes (WP-D1-14).
+        key: Option<String>,
+        /// `--retry` (WP-D1-14): replay a retryable failure under the same key, [`idem::CLI_MUTATION`]'s attempts.
+        retry: bool,
     },
     /// `operations list` (S6-R17): `GET /v1/operations`.
     OperationsList,
     /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
     OperationShow(String),
+    /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2, [`login`]): `POST /v1/auth/sessions`; the
+    /// access token goes to the token file. Without the file (`None`), the password is typed on stdin, a terminal,
+    /// with echo off (WP-D1-14 (15)).
+    Login {
+        username: String,
+        password_file: Option<PathBuf>,
+    },
+    /// `logout` (WP-D1-14 task 2, [`login`]): `DELETE /v1/auth/sessions/current`, then the token file is removed.
+    Logout,
 }
 
 impl Command {
@@ -609,6 +660,62 @@ pub(crate) fn config_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `api matrix` table (S0.7 WP-M0-07 task 7; ADMIN §8 L245): OPERATION, METHOD, PATH, ACTION and ROLES, one row
+/// per operation of the OpenAPI document, sorted by path then method. ACTION is the operation's `x-nv-stx-action`,
+/// ROLES its `x-nv-stx-roles` comma-joined (`-` when the row needs no node role). `None` when the body is not an
+/// OpenAPI document whose every operation carries both extensions, and the raw body is printed instead.
+pub(crate) fn matrix_table(body: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut rows = Vec::new();
+    for (path, item) in doc.get("paths")?.as_object()? {
+        for (method, op) in item.as_object()? {
+            // a path item also holds `parameters`; only HTTP methods are operations
+            if !["get", "put", "post", "delete", "patch"].contains(&method.as_str()) {
+                continue;
+            }
+            let roles: Vec<&str> = op
+                .get("x-nv-stx-roles")?
+                .as_array()?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<_>>()?;
+            rows.push([
+                op.get("operationId")?.as_str()?.to_owned(),
+                method.to_ascii_uppercase(),
+                path.clone(),
+                op.get("x-nv-stx-action")?.as_str()?.to_owned(),
+                if roles.is_empty() {
+                    "-".to_owned()
+                } else {
+                    roles.join(",")
+                },
+            ]);
+        }
+    }
+    rows.sort_by(|a, b| (&a[2], &a[1]).cmp(&(&b[2], &b[1])));
+    rows.insert(
+        0,
+        ["OPERATION", "METHOD", "PATH", "ACTION", "ROLES"].map(str::to_owned),
+    );
+    let mut widths = [0_usize; 5];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -634,6 +741,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CapabilitiesShow => Some(CAPABILITIES_PATH.to_owned()),
         Command::ReadinessShow => Some(READINESS_PATH.to_owned()),
         Command::ApiGet(p) => Some(p.clone()),
+        Command::ApiMatrix => Some(OPENAPI_PATH.to_owned()),
         Command::BindingShow(id) => Some(format!("{CONSOLE_BINDINGS_PATH}/{id}")),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
@@ -669,6 +777,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
         | Command::Search(_)
+        | Command::Login { .. }
+        | Command::Logout
         | Command::TrustUpdate { .. } => None,
     }
 }
@@ -716,6 +826,35 @@ pub(crate) struct Remote {
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
+    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only: how long [`wait_operation`] polls for a terminal state.
+    pub(crate) wait: Option<Duration>,
+}
+
+/// `--wait`'s limit when no value is given: the same as `plugins upload`'s wait for a verification.
+pub(crate) const WAIT_DEFAULT: Duration = upload::POLL_CAP;
+/// The largest `--wait=<seconds>`.
+pub(crate) const WAIT_MAX_S: u64 = 3600;
+
+/// Whether `a` is the `--wait` flag, `--wait` or `--wait=<seconds>`: one token that takes no separate value.
+pub(crate) fn is_wait_flag(a: &str) -> bool {
+    a == "--wait" || a.starts_with("--wait=")
+}
+
+/// The limit a `--wait` token names: [`WAIT_DEFAULT`] for the bare flag, else whole decimal seconds in
+/// `1..=`[`WAIT_MAX_S`].
+///
+/// # Errors
+/// A usage message.
+fn wait_limit(a: &str) -> Result<Duration, String> {
+    let Some(n) = a.strip_prefix("--wait=") else {
+        return Ok(WAIT_DEFAULT);
+    };
+    // digits only: `u64::from_str` would also take `+5`
+    n.parse::<u64>()
+        .ok()
+        .filter(|s| n.bytes().all(|b| b.is_ascii_digit()) && (1..=WAIT_MAX_S).contains(s))
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("--wait={n}: the limit is whole seconds, 1..={WAIT_MAX_S}"))
 }
 
 /// `https://host[:port][/]` into host and port (443 when absent). IPv6 literals are bracketed.
@@ -798,23 +937,48 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
 /// A usage message.
 pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
+    // WP-D1-14 task 2: `login`'s own options
+    let (mut username, mut password_file) = (None, None);
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
     let (mut file, mut if_match, mut key) = (None, None, None);
+    // WP-D1-14: `trust update`'s `--retry`, a bare flag
+    let mut retry = false;
     let mut node_flag = None;
     // S6m-R8: `system audit list`'s own options
     let (mut page_size, mut cursor) = (None, None);
     // S4.2 c: `search`'s own options (with --page-size and --cursor)
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
+    // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
+    let mut wait_flag = None;
     let mut content_type = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if is_wait_flag(a) {
+            if wait_flag.replace(a).is_some() {
+                return Err("--wait given twice".to_owned());
+            }
+            continue;
+        }
         let slot = match a {
             "--endpoint" => &mut endpoint,
             "--ca-file" => &mut ca_file,
             "--token-file" => &mut token_file,
             "--resume" => &mut resume,
+            "--username" => &mut username,
+            "--password-file" => &mut password_file,
+            // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
+            "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
+            _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
+                return Err(login::PASSWORD_ARGUMENT.to_owned());
+            }
+            _ if a.starts_with("--") && a.contains('=') => {
+                return Err(format!(
+                    "{}=…: an option and its value are two arguments (the value is not shown)",
+                    a.split('=').next().unwrap_or("--")
+                ));
+            }
             "--output" => &mut output_flag,
             "--file" => &mut file,
             "--if-match" => &mut if_match,
@@ -826,6 +990,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
             "--prefix" => &mut prefix,
+            // WP-D1-14: one token, no value; repeating it is a usage error
+            "--retry" => {
+                if retry {
+                    return Err("--retry given twice".to_owned());
+                }
+                retry = true;
+                continue;
+            }
             "--content-type" => &mut content_type,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
@@ -847,12 +1019,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--file, --if-match and --idempotency-key belong to `trust update` only".to_owned(),
         );
     }
+    if retry && !matches!(words.as_slice(), ["trust", "update"]) {
+        return Err("--retry belongs to `trust update` only".to_owned());
+    }
     let command = match (words.as_slice(), resume) {
         (["trust", "update"], None) => {
-            let (Some(file), Some(g), Some(key)) = update else {
-                return Err(
-                    "trust update needs --file, --if-match and --idempotency-key".to_owned(),
-                );
+            // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
+            let (Some(file), Some(g), key) = update else {
+                return Err("trust update needs --file and --if-match".to_owned());
             };
             // S6-R26: the If-Match generation is a decimal u64; the key passes the SEAM-20 §3.14 validator
             let if_match = g
@@ -860,14 +1034,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .ok()
                 .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))?;
-            nv_stx_mgmt_api::package::idempotency(key).map_err(|_| {
-                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
-                    .to_owned()
-            })?;
+            let key = key
+                .map(|k| {
+                    nv_stx_mgmt_api::package::idempotency(k)
+                        .map(str::to_owned)
+                        .map_err(|_| {
+                            "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                                .to_owned()
+                        })
+                })
+                .transpose()?;
             Command::TrustUpdate {
                 file: PathBuf::from(file),
                 if_match,
-                key: key.to_owned(),
+                key,
+                retry,
             }
         }
         (["health", "show"], None) => Command::HealthShow,
@@ -943,14 +1124,32 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
+        // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
+        (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
+            return Err("an argument looks like a token: a secret is never an argument".to_owned());
+        }
+        (["login"], None) => {
+            let Some(u) = username else {
+                return Err(format!(
+                    "login needs --username <name> (and --password-file <path>, or a terminal to prompt on); {}",
+                    login::PASSWORD_ARGUMENT
+                ));
+            };
+            Command::Login {
+                username: login::username(u)?,
+                password_file: password_file.map(PathBuf::from),
+            }
+        }
+        (["logout"], None) => Command::Logout,
         (["capabilities", "show"], None) => Command::CapabilitiesShow,
         ([word, "status"], None) => Command::FamilyStatus(family::family(word)?),
         (["readiness", "show"], None) => Command::ReadinessShow,
         (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
+        (["api", "matrix"], None) => Command::ApiMatrix,
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
+                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
@@ -983,6 +1182,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
+    if (username.is_some() || password_file.is_some()) && !matches!(command, Command::Login { .. })
+    {
+        return Err("--username and --password-file belong to `login` only".to_owned());
+    }
     if node_flag.is_some()
         && !matches!(
             command,
@@ -995,6 +1198,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
+    if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) {
+        return Err("--wait belongs to `operations show <op_id>` only".to_owned());
+    }
+    let wait = wait_flag.map(wait_limit).transpose()?;
     // S7-R2: an explicit flag overrides the profile's value, one by one
     let output = match output_flag.map(output).transpose()? {
         Some(o) => o,
@@ -1018,6 +1225,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             .or_else(|| fb.token_file.clone()),
         command,
         output,
+        wait,
     })
 }
 
@@ -1054,6 +1262,22 @@ pub(crate) fn process_owns(meta: &std::fs::Metadata) -> bool {
 /// # Errors
 /// A message naming the file, never its content.
 pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    let shown = path.display();
+    let text = read_secret_file(path, owned)?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    // one line of visible ASCII: nothing in it can end the Authorization header
+    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!("{shown} must hold exactly one token line"));
+    }
+    Ok(token.to_owned())
+}
+
+/// The whole content of the secret file `path` (a token, a password), read by the token file's rules: a regular file,
+/// never a link, of mode 0600 or stricter, that `owned` accepts.
+///
+/// # Errors
+/// A message naming the file, never its content.
+pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
     let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
@@ -1082,12 +1306,7 @@ pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, Stri
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
-    let token = text.strip_suffix('\n').unwrap_or(&text);
-    // one line of visible ASCII: nothing in it can end the Authorization header
-    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err(format!("{shown} must hold exactly one token line"));
-    }
-    Ok(token.to_owned())
+    Ok(text)
 }
 
 /// The `Host` header for the endpoint.
@@ -1242,6 +1461,162 @@ pub(crate) fn problem_exit(body: &[u8]) -> u8 {
         .unwrap_or(EXIT_INTERNAL)
 }
 
+/// The exit of a registered code `name` whose effect is none (nothing was installed or done), else 1.
+pub(crate) fn code_exit(name: &str) -> u8 {
+    registry::lookup_name(name)
+        .and_then(|e| exit_code(e.kind(), Effect::None))
+        .unwrap_or(EXIT_INTERNAL)
+}
+
+/// The pacing of `operations show --wait` (WP-D1-14): the first pause, doubled after each poll up to `cap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pace {
+    /// The pause after the first poll.
+    pub(crate) first: Duration,
+    /// The longest pause.
+    pub(crate) cap: Duration,
+}
+
+impl Pace {
+    /// The CLI's pacing: 250 ms, doubling, at most 5 s.
+    pub(crate) const REAL: Pace = Pace {
+        first: Duration::from_millis(250),
+        cap: Duration::from_secs(5),
+    };
+}
+
+/// The members of an `Operation` the wait reads; a view tolerates the members it does not know (XO ruling,
+/// 8 November 2026), so there is no `deny_unknown_fields`.
+#[derive(serde::Deserialize)]
+struct OperationPoll {
+    /// The snake_case state.
+    state: String,
+    /// Present on a failed operation.
+    #[serde(default)]
+    error: Option<OperationPollError>,
+}
+
+/// `error` of a failed operation.
+#[derive(serde::Deserialize)]
+struct OperationPollError {
+    /// The registered SEAM-20 code.
+    #[serde(default)]
+    detail_code: Option<String>,
+}
+
+/// `operations show <id> --wait` (WP-D1-14): per SEAM-17 §3.24.1, `GET /v1/operations/{id}` repeated, each on its own
+/// verified connection, with `pace`'s backoff, until the state is terminal or `limit` (counted from the first request)
+/// is reached. One stderr line per state change; stdout is the last body, printed once.
+///
+/// Exits (SEAM-20 §3.26): succeeded 0; failed by its `error.detail_code` (1 without one); cancelled 13; still not
+/// terminal at the limit 17; a refusal by its problem; a transport failure 13; a body without a known state 1.
+#[allow(clippy::too_many_arguments)]
+fn wait_operation(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    id: &str,
+    limit: Duration,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let target = format!("{OPERATIONS_PATH}/{id}");
+    let start = Instant::now();
+    let deadline = start.checked_add(limit).unwrap_or(start);
+    let mut pause = pace.first;
+    let mut shown: Option<String> = None;
+    let mut identified = false;
+    loop {
+        let req = match get_request(&target, host, token, USER_AGENT) {
+            Ok(q) => q,
+            Err(e) => {
+                let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+                return EXIT_USAGE;
+            }
+        };
+        let (status, body) = match exchange(r, pin, &[req.as_bytes()]) {
+            Ok(a) => a,
+            Err(f) => {
+                report_failure(r, &f, err);
+                // a GET is not a mutation: nothing was done
+                return transport_exit(&f, false);
+            }
+        };
+        if !identified {
+            print_identity(r, pin, err);
+            identified = true;
+        }
+        if !(200..300).contains(&status) {
+            print_body(r, &body, out);
+            let _ = writeln!(err, "HTTP {status}");
+            return problem_exit(&body);
+        }
+        let poll = serde_json::from_slice::<OperationPoll>(&body)
+            .ok()
+            .and_then(|p| {
+                let s = serde_json::from_value::<OperationState>(serde_json::Value::String(
+                    p.state.clone(),
+                ))
+                .ok()?;
+                Some((s, p))
+            });
+        let Some((state, poll)) = poll else {
+            print_body(r, &body, out);
+            let _ = writeln!(
+                err,
+                "nv-stxctl: HTTP {status} without an operation in a known state"
+            );
+            return EXIT_INTERNAL;
+        };
+        if shown.as_deref() != Some(poll.state.as_str()) {
+            let _ = writeln!(err, "operation {id}: {}", poll.state);
+            shown = Some(poll.state.clone());
+        }
+        match state {
+            OperationState::Succeeded => {
+                print_body(r, &body, out);
+                return 0;
+            }
+            OperationState::Failed => {
+                print_body(r, &body, out);
+                let code = poll.error.and_then(|e| e.detail_code);
+                return match code {
+                    Some(c) => {
+                        let _ = writeln!(err, "operation {id}: failed: {c}");
+                        code_exit(&c)
+                    }
+                    None => EXIT_INTERNAL,
+                };
+            }
+            OperationState::Cancelled => {
+                print_body(r, &body, out);
+                return exit_code(ErrorKind::Cancelled, Effect::None).unwrap_or(EXIT_INTERNAL);
+            }
+            OperationState::Queued
+            | OperationState::Running
+            | OperationState::Cancelling
+            | OperationState::AwaitingReconciliation => {}
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            print_body(r, &body, out);
+            let _ = writeln!(
+                err,
+                "operation {id}: still {} after {} s; `operations show {id}` reads the outcome",
+                poll.state,
+                limit.as_secs()
+            );
+            // SEAM-20 INV-ERR-26: an accepted operation is never reported as complete
+            return EXIT_ACCEPTED;
+        }
+        // never past the deadline: the last poll lands on it
+        std::thread::sleep(pause.min(deadline.saturating_duration_since(now)));
+        pause = pause.saturating_mul(2).min(pace.cap);
+    }
+}
+
 /// `node show` without an ID (S6-R8): `GET /v1/readiness` with the same token, and the `node_id` it names. A refusal
 /// is printed and exits as any response does; an answer without a valid `nd_…` ID is 1, and nothing more is sent.
 fn readiness_node(
@@ -1292,6 +1667,17 @@ pub(crate) fn run_with(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
+    run_paced(r, owned, Pace::REAL, out, err)
+}
+
+/// [`run_with`], `operations show --wait` paced by `pace` (tests pass a few milliseconds).
+pub(crate) fn run_paced(
+    r: &Remote,
+    owned: &OwnerCheck,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     let pin = match load_pin(r) {
         Ok(p) => p,
         Err(e) => {
@@ -1299,6 +1685,28 @@ pub(crate) fn run_with(
             return EXIT_USAGE;
         }
     };
+    // WP-D1-14 task 2: login writes the token file and logout removes it, so neither reads it as a bearer here
+    match &r.command {
+        Command::Login {
+            username,
+            password_file,
+        } => {
+            // WP-D1-14 (15): without --password-file the password is typed on stdin, which must be a terminal
+            let stdin = io::stdin();
+            let w = login::NodeWire { r, pin };
+            return login::run_login(
+                &w,
+                username,
+                password_file.as_deref(),
+                stdin.as_fd(),
+                owned,
+                out,
+                err,
+            );
+        }
+        Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
+        _ => {}
+    }
     let token = match r
         .token_file
         .as_deref()
@@ -1312,6 +1720,10 @@ pub(crate) fn run_with(
         }
     };
     let host = host_header(r);
+    // WP-D1-14: without --wait the verb is the single GET below, unchanged
+    if let (Command::OperationShow(id), Some(limit)) = (&r.command, r.wait) {
+        return wait_operation(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
+    }
     let client = UploadClient {
         host_header: &host,
         bearer: token.as_deref(),
@@ -1337,11 +1749,14 @@ pub(crate) fn run_with(
     };
     // S6-R26: the body sent after the head; the policy file's exact bytes for `trust update`, else nothing
     let mut payload = Vec::new();
+    // WP-D1-14: the line a failed `trust update` ends with, naming its key and the replay
+    let mut replay = None;
     let (built, mutation) = match &command {
         Command::TrustUpdate {
             file,
             if_match,
             key,
+            retry,
         } => {
             payload = match std::fs::read(file) {
                 Ok(b) => b,
@@ -1350,8 +1765,29 @@ pub(crate) fn run_with(
                     return EXIT_USAGE;
                 }
             };
+            // per SEAM-17 §3.24.1: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            // WP-D1-14: `--retry` replays a retryable failure under this same key; without it, the one exchange below
+            if *retry {
+                return match client.trust_update_head(*if_match, &key, payload.len()) {
+                    Ok(req) => {
+                        trust_update_retrying(r, pin, &req, &payload, *if_match, &key, out, err)
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "nv-stxctl: {}", request_error(e, &host));
+                        EXIT_USAGE
+                    }
+                };
+            }
+            replay = Some(replay_line(&key, *if_match));
             (
-                client.trust_update_head(*if_match, key, payload.len()),
+                client.trust_update_head(*if_match, &key, payload.len()),
                 true,
             )
         }
@@ -1392,6 +1828,7 @@ pub(crate) fn run_with(
             let table = (r.output == Output::Table && (200..300).contains(&status))
                 .then(|| match command {
                     Command::CapabilitiesShow => capabilities_table(&body),
+                    Command::ApiMatrix => matrix_table(&body),
                     Command::NodeOwnership(_) => ownership_table(&body),
                     Command::NodeTopology(_) => topology_table(&body),
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
@@ -1431,14 +1868,128 @@ pub(crate) fn run_with(
                 0
             } else {
                 let _ = writeln!(err, "HTTP {status}");
+                if let Some(line) = &replay {
+                    let _ = writeln!(err, "{line}");
+                }
                 problem_exit(&body)
             }
         }
         Err(f) => {
             report_failure(r, &f, err);
+            // SEAM-20 INV-ERR-14: a lost answer to a mutation names the key that replays it, never a new one
+            if let Some(line) = &replay {
+                let _ = writeln!(err, "{line}");
+            }
             transport_exit(&f, mutation)
         }
     }
+}
+
+/// The stderr line a failed `trust update` ends with (WP-D1-14): per SEAM-20 §3.26, how to reconcile, by replaying the
+/// same file and generation under the same `key`. A fixed form: the file's path and bytes are never echoed.
+pub(crate) fn replay_line(key: &str, if_match: u64) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match} \
+         --idempotency-key {key})"
+    )
+}
+
+/// `trust update --retry` (WP-D1-14): the request `head` and `payload`, sent up to [`idem::CLI_MUTATION`]'s attempts,
+/// each on its own verified connection, every one with the same head (so the same `key`) and the same body.
+///
+/// Per SEAM-20 §3.10, a lost answer to a management mutation is replayed by the CLI with the same idempotency key,
+/// and the node's idempotency record resolves it. Before each retry one stderr line names the attempt, the pause, the
+/// reason and the key. The attempt that ends the loop prints and exits exactly as a run without `--retry` does; when
+/// the attempts ran out, its key line ends with " after 3 attempts".
+#[allow(clippy::too_many_arguments)]
+fn trust_update_retrying(
+    r: &Remote,
+    pin: MgmtPin,
+    head: &str,
+    payload: &[u8],
+    if_match: u64,
+    key: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let profile = idem::CLI_MUTATION;
+    let mut attempts = 1u32;
+    // SEAM-20 INV-ERR-14: once any attempt's request may have reached the node unanswered, the run's outcome is
+    // unknown until an answer settles it, whatever the later attempts did (a failed handshake is not "nothing done")
+    let mut lost_earlier = false;
+    loop {
+        let outcome = exchange(r, pin, &[head.as_bytes(), payload]);
+        let again = idem::retry_reason(&outcome);
+        let exhausted = again.is_some() && attempts >= profile.max_attempts;
+        if let Some(again) = again.filter(|_| attempts < profile.max_attempts) {
+            let delay = idem::retry_delay(&profile, attempts, again.hint_ms, idem::draw());
+            let _ = writeln!(
+                err,
+                "attempt {}/{} in {} ms ({}), idempotency key {key}",
+                attempts.saturating_add(1),
+                profile.max_attempts,
+                delay.as_millis(),
+                again.why
+            );
+            if matches!(&outcome, Err(f) if f.sent) {
+                lost_earlier = true;
+            }
+            retry_sleep(delay);
+            attempts = attempts.saturating_add(1);
+            continue;
+        }
+        let unknown =
+            exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL);
+        let mut line = replay_line(key, if_match);
+        if exhausted {
+            line.push_str(&format!(" after {attempts} attempts"));
+        }
+        return match outcome {
+            Ok((status, body)) => {
+                print_identity(r, pin, err);
+                print_body(r, &body, out);
+                if (200..300).contains(&status) {
+                    0
+                } else {
+                    let _ = writeln!(err, "HTTP {status}");
+                    let _ = writeln!(err, "{line}");
+                    // a retryable refusal on the last attempt does not settle an earlier lost answer
+                    if lost_earlier && exhausted {
+                        let _ = writeln!(
+                            err,
+                            "nv-stxctl: an earlier attempt's answer was lost; it may have been applied (outcome unknown)"
+                        );
+                        unknown
+                    } else {
+                        problem_exit(&body)
+                    }
+                }
+            }
+            Err(f) => {
+                report_failure(r, &f, err);
+                // SEAM-20 INV-ERR-14: a lost answer to a mutation is never success, and names the key that replays it
+                let _ = writeln!(err, "{line}");
+                if lost_earlier {
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: an earlier attempt's answer was lost; it may have been applied (outcome unknown)"
+                    );
+                    unknown
+                } else {
+                    transport_exit(&f, true)
+                }
+            }
+        };
+    }
+}
+
+/// The pause before a retry; a test records it instead of sleeping (`tests::record_sleep`).
+fn retry_sleep(d: Duration) {
+    #[cfg(test)]
+    if tests::record_sleep(d) {
+        return;
+    }
+    std::thread::sleep(d);
 }
 
 #[cfg(test)]

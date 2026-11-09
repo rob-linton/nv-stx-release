@@ -7709,7 +7709,8 @@ mod tests {
 
     /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,
     /// condition 4): nv-stx-console mints `AuditEventId` 0x00A3 for its own C1 records, and its grant is exactly this
-    /// list, so a later widening fails here.
+    /// list, so a later widening fails here. WP-D1-14 #1382 (in #1652) widens it by `PackageUploadId` 0x004E (`pu_`),
+    /// the console's upload sessions (SEAM-23 §3.16.3, the SEAM-17 §3.14.2 contract the node serves).
     #[test]
     fn ct_ws_23_console_mints_its_c1_audit_event_ids() {
         let l = layers();
@@ -7739,6 +7740,7 @@ mod tests {
                     "0x0017",
                     "0x0018",
                     "0x001D",
+                    "0x004E",
                     "0x00A3",
                     "0x00C0-0x00CF",
                     "0x00D0",
