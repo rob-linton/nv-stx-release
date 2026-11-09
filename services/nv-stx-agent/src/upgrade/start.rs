@@ -54,8 +54,9 @@ impl Check {
 pub(crate) trait PlanSources {
     /// `cpu_bsp_abi`: the staged core against the node's CPU, BSP and ABI.
     fn cpu_bsp_abi(&self) -> Check;
-    /// `generations`: `(core_generation, config_generation)` from the journal, or the failing check.
-    fn generations(&self) -> Result<(u64, NonZeroU64), Check>;
+    /// `generations`: `(core_generation, config_generation)` from the journal, or the failing check. A config
+    /// generation of 0 is "no desired config applied yet" (XO ruling on SEAM-17, 9 November 2026).
+    fn generations(&self) -> Result<(u64, u64), Check>;
     /// `resources`: the install's space and memory.
     fn resources(&self) -> Check;
     /// `drain`: whether running services must drain first.
@@ -69,7 +70,7 @@ impl PlanSources for NoSources {
     fn cpu_bsp_abi(&self) -> Check {
         Check::no_source("cpu_bsp_abi")
     }
-    fn generations(&self) -> Result<(u64, NonZeroU64), Check> {
+    fn generations(&self) -> Result<(u64, u64), Check> {
         Err(Check::no_source("generations"))
     }
     fn resources(&self) -> Check {
@@ -100,8 +101,13 @@ fn settled(s: StateCode) -> bool {
 }
 
 /// The `from_digest` for a new plan, from the journal's `0x8041` records: the last `completed` record's `to_digest`,
-/// else [`BOOTSTRAP_FROM_DIGEST`]; refused while any upgrade's latest record is not settled.
-pub(crate) fn from_digest(frames: &[Frame]) -> Result<[u8; 32], HistoryError> {
+/// else [`BOOTSTRAP_FROM_DIGEST`]; refused while any upgrade's latest record is not settled. A `planned` upgrade (the
+/// `POST S/upgrades` route's, WP-D1-03 T6a) has no effect yet and blocks nothing, and `starting`, the planned upgrade
+/// being started, is not counted against itself.
+pub(crate) fn from_digest(
+    frames: &[Frame],
+    starting: Option<&nv_stx_types::id::OperationId>,
+) -> Result<[u8; 32], HistoryError> {
     let mut latest: HashMap<[u8; 16], StateCode> = HashMap::new();
     let mut from = BOOTSTRAP_FROM_DIGEST;
     for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
@@ -111,10 +117,67 @@ pub(crate) fn from_digest(frames: &[Frame]) -> Result<[u8; 32], HistoryError> {
             from = r.to_digest;
         }
     }
-    if latest.values().any(|s| !settled(*s)) {
+    if latest.iter().any(|(id, s)| {
+        !settled(*s) && *s != StateCode::Planned && Some(id) != starting.map(|o| o.as_bytes())
+    }) {
         return Err(HistoryError::InFlight);
     }
     Ok(from)
+}
+
+/// The journal `core_generation` (SEAM-19 §3.18: +1 per committed core upgrade): the last `completed` record's
+/// `expected_core_generation` + 1, else 0 (the bootstrap core). `None` when a record does not decode.
+pub(crate) fn core_generation(frames: &[Frame]) -> Option<u64> {
+    let mut g = 0u64;
+    for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
+        let r = rec::decode(&f.payload, f.payload_version).ok()?;
+        if r.state == StateCode::Completed {
+            g = r.expected_core_generation.saturating_add(1);
+        }
+    }
+    Some(g)
+}
+
+/// A planned upgrade's own values (`POST S/upgrades`, WP-D1-03 T6a): the start keeps its ID, expected generations and
+/// drain policy instead of drawing new ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Planned {
+    pub(crate) upgrade_id: nv_stx_types::id::OperationId,
+    pub(crate) expected_core_generation: u64,
+    /// 0: no config applied yet.
+    pub(crate) expected_config_generation: u64,
+    pub(crate) expected_development_epoch: NonZeroU64,
+    pub(crate) drain: Drain,
+}
+
+impl Planned {
+    /// The values of a `planned` record.
+    pub(crate) fn of(r: &CoreUpgradeRecord) -> Self {
+        Self {
+            upgrade_id: r.upgrade_id,
+            expected_core_generation: r.expected_core_generation,
+            expected_config_generation: r.expected_config_generation,
+            expected_development_epoch: r.expected_development_epoch,
+            drain: r.drain,
+        }
+    }
+}
+
+/// The latest `0x8041` record of `id` in `frames`; `Err(())` when a record of it does not decode.
+pub(crate) fn latest(
+    frames: &[Frame],
+    id: &nv_stx_types::id::OperationId,
+) -> Result<Option<(u64, CoreUpgradeRecord, u64)>, ()> {
+    let mut out = None;
+    let mut revision = 0u64;
+    for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
+        let r = rec::decode(&f.payload, f.payload_version).map_err(|_| ())?;
+        if r.upgrade_id == *id {
+            revision = revision.saturating_add(1);
+            out = Some((f.seq, r, revision));
+        }
+    }
+    Ok(out)
 }
 
 /// What the plan is for, besides the checks.
@@ -127,6 +190,27 @@ pub(crate) struct PlanTarget {
     pub(crate) target_identity: Check,
     /// `signature_policy`: the staged record is eligible at the node's mode and epoch now.
     pub(crate) signature_policy: Check,
+    /// The planned upgrade being started (`POST S/upgrades/{id}/start`), or `None` for a plan of its own (the local
+    /// `core update` verb, and `POST S/upgrades` itself).
+    pub(crate) planned: Option<Planned>,
+    /// The record's state when every check passes: `Started` for a start, `Planned` for `POST S/upgrades`.
+    pub(crate) pass_state: StateCode,
+}
+
+/// `planned`'s expected generations against the node's now (`sources`), the `revision_conflict` rule of SEAM-17
+/// §3.15 (`ERR_REVISION_CONFLICT`); a source that cannot say is its own failing check's code. The development epoch
+/// is the caller's (it holds the mode).
+pub(crate) fn generations_match(
+    expected_core: u64,
+    expected_config: u64,
+    s: &dyn PlanSources,
+) -> Result<(), ErrorCode> {
+    match s.generations() {
+        Ok((core, config)) if core == expected_core && config == expected_config => Ok(()),
+        Ok(_) => Err(nv_stx_errors::err::ERR_REVISION_CONFLICT),
+        Err(Check::Fail(c, _)) => Err(c),
+        Err(Check::Pass(_)) => Err(nv_stx_errors::err::ERR_INTERNAL),
+    }
 }
 
 fn record_check(c: &Check) -> PlanCheckRecord {
@@ -180,7 +264,18 @@ pub(crate) fn plan(t: &PlanTarget, s: &dyn PlanSources) -> (CoreUpgradeRecord, O
         Check::Fail(code, _) => Some(*code),
         Check::Pass(_) => None,
     });
-    let (core_gen, config_gen) = generations.unwrap_or((0, NonZeroU64::MIN));
+    // a planned upgrade keeps the values its plan was made for (the caller has compared them with the node's)
+    let (core_gen, config_gen, drain) = match &t.planned {
+        Some(p) => (
+            p.expected_core_generation,
+            p.expected_config_generation,
+            p.drain,
+        ),
+        None => {
+            let (core, config) = generations.unwrap_or((0, 1));
+            (core, config, drain)
+        }
+    };
     let record = CoreUpgradeRecord {
         upgrade_id: t.upgrade_id,
         to_digest: t.to_digest,
@@ -188,10 +283,9 @@ pub(crate) fn plan(t: &PlanTarget, s: &dyn PlanSources) -> (CoreUpgradeRecord, O
         expected_core_generation: core_gen,
         expected_config_generation: config_gen,
         expected_development_epoch: t.epoch,
-        state: if failure.is_some() {
-            StateCode::FailedBeforeBoundary
-        } else {
-            StateCode::Started
+        state: match failure {
+            Some(_) => StateCode::FailedBeforeBoundary,
+            None => t.pass_state,
         },
         dep_code: failure.map(|c| c.name().unwrap_or("DEP_NOT_READY").to_owned()),
         drain,
@@ -212,8 +306,8 @@ pub(crate) mod tests {
         fn cpu_bsp_abi(&self) -> Check {
             Check::Pass("test double".to_owned())
         }
-        fn generations(&self) -> Result<(u64, NonZeroU64), Check> {
-            Ok((3, NonZeroU64::new(7).unwrap()))
+        fn generations(&self) -> Result<(u64, u64), Check> {
+            Ok((3, 7))
         }
         fn resources(&self) -> Check {
             Check::Pass("test double".to_owned())
@@ -231,6 +325,8 @@ pub(crate) mod tests {
             epoch: NonZeroU64::new(2).unwrap(),
             target_identity: Check::Pass("this node".to_owned()),
             signature_policy: Check::Pass("eligible".to_owned()),
+            planned: None,
+            pass_state: StateCode::Started,
         }
     }
 
@@ -282,12 +378,16 @@ pub(crate) mod tests {
 
     #[test]
     fn from_digest_is_the_last_completed_upgrade_else_the_bootstrap_sentinel() {
-        assert_eq!(from_digest(&[]), Ok(BOOTSTRAP_FROM_DIGEST));
+        assert_eq!(from_digest(&[], None), Ok(BOOTSTRAP_FROM_DIGEST));
+        assert_eq!(core_generation(&[]), Some(0));
         assert_eq!(known(&BOOTSTRAP_FROM_DIGEST), None);
         assert_eq!(known(&[9; 32]), Some(&[9; 32]));
         let (mut r, _) = plan(&target(), &AllPass);
         // a started upgrade is in flight
-        assert_eq!(from_digest(&[frame(1, &r)]), Err(HistoryError::InFlight));
+        assert_eq!(
+            from_digest(&[frame(1, &r)], None),
+            Err(HistoryError::InFlight)
+        );
         let started = frame(1, &r);
         r.state = StateCode::Committing;
         r.loaded_digest_after_restart = Some([9; 32]);
@@ -295,11 +395,88 @@ pub(crate) mod tests {
         r.state = StateCode::Completed;
         let completed = frame(3, &r);
         assert_eq!(
-            from_digest(&[started.clone(), committing.clone()]),
+            from_digest(&[started.clone(), committing.clone()], None),
             Err(HistoryError::InFlight)
         );
-        assert_eq!(from_digest(&[started, committing, completed]), Ok([9; 32]));
+        assert_eq!(
+            from_digest(
+                &[started.clone(), committing.clone(), completed.clone()],
+                None
+            ),
+            Ok([9; 32])
+        );
+        // a completed upgrade is core generation + 1 (SEAM-19 §3.18)
+        assert_eq!(core_generation(&[started, committing, completed]), Some(4));
         let (failed, _) = plan(&target(), &NoSources);
-        assert_eq!(from_digest(&[frame(4, &failed)]), Ok(BOOTSTRAP_FROM_DIGEST));
+        assert_eq!(
+            from_digest(&[frame(4, &failed)], None),
+            Ok(BOOTSTRAP_FROM_DIGEST)
+        );
+    }
+
+    /// WP-D1-03 T6a: a `planned` upgrade has no effect and blocks no other plan or start, and the planned upgrade being
+    /// started is not in flight against itself. DENY: a started one still blocks, the one being started included once
+    /// it is no longer `planned` by another ID.
+    #[test]
+    fn a_planned_upgrade_blocks_nothing_and_never_itself() {
+        let mut t = target();
+        t.pass_state = StateCode::Planned;
+        let (planned, failure) = plan(&t, &AllPass);
+        assert_eq!((planned.state, failure), (StateCode::Planned, None));
+        assert_eq!(
+            rec::decode(&rec::encode(&planned).unwrap(), 1).unwrap(),
+            planned
+        );
+        let p = frame(1, &planned);
+        // ALLOW: another plan or start, and the start of this one
+        assert_eq!(
+            from_digest(std::slice::from_ref(&p), None),
+            Ok(BOOTSTRAP_FROM_DIGEST)
+        );
+        assert_eq!(
+            from_digest(std::slice::from_ref(&p), Some(&planned.upgrade_id)),
+            Ok(BOOTSTRAP_FROM_DIGEST)
+        );
+        // DENY: a started other upgrade is in flight for this one's start
+        let mut other = planned.clone();
+        other.upgrade_id = "op_01h00000000000000000000003".parse().unwrap();
+        other.state = StateCode::Started;
+        assert_eq!(
+            from_digest(&[p, frame(2, &other)], Some(&planned.upgrade_id)),
+            Err(HistoryError::InFlight)
+        );
+    }
+
+    /// A planned upgrade keeps its own expected values and drain; `generations_match` is the `revision_conflict` rule.
+    #[test]
+    fn a_planned_start_keeps_the_plans_values_and_compares_generations() {
+        let mut t = target();
+        t.planned = Some(Planned {
+            upgrade_id: t.upgrade_id,
+            expected_core_generation: 3,
+            expected_config_generation: 0,
+            expected_development_epoch: t.epoch,
+            drain: Drain::Required {
+                deadline_s: std::num::NonZeroU32::new(30).unwrap(),
+            },
+        });
+        let (r, failure) = plan(&t, &AllPass);
+        assert_eq!(failure, None);
+        assert_eq!(
+            (r.expected_core_generation, r.expected_config_generation),
+            (3, 0)
+        );
+        assert!(matches!(r.drain, Drain::Required { .. }));
+        assert_eq!(rec::decode(&rec::encode(&r).unwrap(), 1).unwrap(), r);
+        // ALLOW: the node's (3, 7) for (3, 7); DENY: any other pair, and no source
+        assert_eq!(generations_match(3, 7, &AllPass), Ok(()));
+        for (core, config) in [(3, 0), (3, 8), (2, 7), (4, 7)] {
+            assert_eq!(
+                generations_match(core, config, &AllPass),
+                Err(nv_stx_errors::err::ERR_REVISION_CONFLICT),
+                "{core} {config}"
+            );
+        }
+        assert_eq!(generations_match(3, 7, &NoSources), Err(dep::DEP_NOT_READY));
     }
 }

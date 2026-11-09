@@ -7,6 +7,7 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-22-kms-service.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
+pub mod admin;
 pub mod authority;
 pub mod backup;
 pub mod consensus;

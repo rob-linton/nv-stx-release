@@ -69,6 +69,11 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     // requests, `requests.other` like CreateTenantPrincipal; their SEAM-25 §3.7 rows are owed in nv-stx's docs PR
     (56, OTHER),
     (57, OTHER),
+    // SEAM-25 INV-BIL-24: the S4.6 writer-lock operations (pilot) WriterLockAcquire 58, WriterLockHeartbeat 59 and
+    // WriterLockRelease 60 are lock-record requests, `requests.other`; the SEAM-25 §3.7 rows are owed in the docs PR
+    (58, OTHER),
+    (59, OTHER),
+    (60, OTHER),
 ];
 
 /// The class meter of the operation with SEAM-07 code `code`; `None` for a code with no class, which is a CT-BIL-05

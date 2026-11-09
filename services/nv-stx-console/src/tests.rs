@@ -310,6 +310,7 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
 }
 
 mod admins;
+mod cache_evict;
 mod channel;
 mod desired;
 mod dev;
@@ -321,6 +322,9 @@ mod local;
 mod password;
 mod registry;
 mod restart;
+mod role;
 mod roles;
 mod signin;
 mod signout;
+mod sources;
+mod trust;
