@@ -353,6 +353,8 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
         op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
         op::PUT_BUCKET_VERSIONING => "s3:PutBucketVersioning",
+        op::CREATE_DESTINATION_GRANT => "nvstx:CreateDestinationGrant",
+        op::REVOKE_DESTINATION_GRANT => "nvstx:RevokeDestinationGrant",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -2561,6 +2563,9 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
         // S4.6 slice 1: the versioning write acts on the bucket too
         (op::PUT_BUCKET_VERSIONING, "s3:PutBucketVersioning"),
+        // WP-D2-05 task 2 PR-2: so do the two destination-grant writes, so neither acceptance issues for the other
+        (op::CREATE_DESTINATION_GRANT, "nvstx:CreateDestinationGrant"),
+        (op::REVOKE_DESTINATION_GRANT, "nvstx:RevokeDestinationGrant"),
     ];
     for (operation, own) in ops {
         let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
@@ -2586,5 +2591,58 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
             issue_delete(&ctx, &as_action(own), b"").is_ok(),
             "the {own} acceptance for its own context"
         );
+    }
+}
+
+/// WP-D2-05 task 2 PR-2 (pilot ordinals 56 and 57), CT-AUZ-68: the kernel's destination-grant codes are SEAM-07's
+/// (`S3OperationId` through the dev-dependency) and nv-stx-metadata's `BucketAdmin` operations. ALLOW: each issues a kind
+/// 13 token on the bucket target from a context naming its bucket, with its own acceptance. DENY, on the same fixtures:
+/// a context naming no bucket (the namespace target), a request carrying a name, and Write access instead of Admin.
+#[test]
+fn ct_auz_68_destination_grant_writes_issue_only_on_their_bucket() {
+    use nv_stx_metadata::authority::{OP_CREATE_DESTINATION_GRANT, OP_REVOKE_DESTINATION_GRANT};
+    assert_eq!(
+        op::CREATE_DESTINATION_GRANT.0,
+        S3OperationId::CreateDestinationGrant.code()
+    );
+    assert_eq!(
+        op::REVOKE_DESTINATION_GRANT.0,
+        S3OperationId::RevokeDestinationGrant.code()
+    );
+    assert_eq!(
+        (op::CREATE_DESTINATION_GRANT, op::REVOKE_DESTINATION_GRANT),
+        (OP_CREATE_DESTINATION_GRANT, OP_REVOKE_DESTINATION_GRANT)
+    );
+    assert_eq!(
+        (
+            op::CREATE_DESTINATION_GRANT.0,
+            op::REVOKE_DESTINATION_GRANT.0
+        ),
+        (56, 57)
+    );
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    for operation in [op::CREATE_DESTINATION_GRANT, op::REVOKE_DESTINATION_GRANT] {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)));
+        let acc = accepted_for(&ctx, &guards());
+        let unbucketed = create_ctx(NS, operation, AccessClass::Admin, false);
+        refuse(
+            issue_delete(&unbucketed, &accepted_for(&unbucketed, &ns_guards()), b""),
+            "a destination-grant context naming no bucket",
+        );
+        refuse(
+            issue_delete(&ctx, &acc, b"new-bucket"),
+            "a destination-grant request carrying a name",
+        );
+        let write = create_ctx(NS, operation, AccessClass::Write, true);
+        refuse(
+            issue_delete(&write, &accepted_for(&write, &guards()), b""),
+            "Write access instead of Admin",
+        );
+        // the paired PRESERVE on the same fixture
+        let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
+        assert!(!t.token().is_empty());
     }
 }

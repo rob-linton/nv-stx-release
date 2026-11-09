@@ -8,8 +8,10 @@
 //! [`PILOT_STEPS`] only: the builds, the tests, check-secrets, and the dependency guards that enforce the standing
 //! aws-lc-rs-only ruling (check-deps, cargo deny), plus check-seams (XO, 7 November 2026: #933 put an INV-WS-30 tag on
 //! main that no train step saw), and `evidence validate` (XO, 8 November 2026: 331 CT-WS-40 errors reached main
-//! because no train step ran it; #1299). The schema, layering, unsafe, codegen, coverage and benchmark-definition
-//! checks are no longer merge gates; `--all` or `--only <step>` still runs them.
+//! because no train step ran it; #1299), and the fast static checks check-layers, check-unsafe, check-schemas and
+//! `codegen --check` (XO GO, 10 November 2026: #1655's INV-WS-40 layering break merged green because no train step
+//! ran check-layers). The coverage, benchmark-definition and verification-manifest checks are not merge gates;
+//! `--all` or `--only <step>` still runs them.
 
 use crate::deps::FUZZ_DENY;
 use crate::evidence::manifests_counted;
@@ -176,6 +178,45 @@ pub(crate) const AGENT_CARD_BED_TEST_ARGS: &[&str] = &[
     "bed-probe-root",
 ];
 
+/// CP-019's `tikv-pd-fit` example tests, once per branch of its `scenarios::not_built()` cfg: default features, then
+/// `bed-config-source` (the storage bed's CP-019 graph), then `--all-features` (`test-doubles` on). Each is its own
+/// invocation of CP-019 alone, so no other package's features unify in. The `test` and feature-package steps run these
+/// tests only with `test-doubles` on: storage's dev edge to CP-019 enables it whenever storage's tests share the
+/// invocation, and a change to CP-019 always pulls storage into the scope. So main 183ec6124 merged a test that fails
+/// under default features (XO, 9 November 2026; the fix is nv-stx5's #1677).
+pub(crate) const TIKV_PD_FIT_EXAMPLE_TEST_ARGS: &[&[&str]] = &[
+    &[
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "-p",
+        "nv-stx-cp-019-tikv-metadata",
+        "--example",
+        "tikv-pd-fit",
+    ],
+    &[
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "-p",
+        "nv-stx-cp-019-tikv-metadata",
+        "--example",
+        "tikv-pd-fit",
+        "--features",
+        "bed-config-source",
+    ],
+    &[
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "-p",
+        "nv-stx-cp-019-tikv-metadata",
+        "--example",
+        "tikv-pd-fit",
+        "--all-features",
+    ],
+];
+
 /// The default-feature test step's arguments for a scope: the whole workspace for `None`, else one `-p` per package.
 pub(crate) fn scoped_test_args(scope: &Option<std::collections::BTreeSet<String>>) -> Vec<String> {
     match scope {
@@ -202,6 +243,7 @@ pub const STEPS: &[&str] = &[
     "test",
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
+    "test (cp-019 tikv-pd-fit example, three feature sets)",
     "zero-provider build",
     "check-layers",
     "check-seams",
@@ -227,7 +269,8 @@ pub const STEPS: &[&str] = &[
 /// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
 /// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
 /// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
-/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026). In
+/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026), and the
+/// fast static checks check-layers, check-unsafe, check-schemas and `codegen --check` (XO GO, 10 November 2026). In
 /// [`STEPS`] order.
 pub const PILOT_STEPS: &[&str] = &[
     "fmt",
@@ -236,11 +279,16 @@ pub const PILOT_STEPS: &[&str] = &[
     "test",
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
+    "test (cp-019 tikv-pd-fit example, three feature sets)",
     "zero-provider build",
+    "check-layers",
     "check-seams",
+    "check-unsafe",
     "check-allow-all",
     "cargo deny fetch (advisory database)",
     "check-deps",
+    "check-schemas",
+    "codegen --check",
     "evidence validate",
     "check-secrets",
     "cargo deny",
@@ -682,6 +730,32 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(ok)
     })?;
+    // CP-019's tikv-pd-fit example tests under each feature set its cfg branches on, every one in its own invocation;
+    // skipped when a scoped run changed nothing CP-019 depends on. Under `--nextest` no doctest half follows: an example
+    // has no doctests, and cargo refuses `--doc` with `--example`
+    r.step("test (cp-019 tikv-pd-fit example, three feature sets)", || {
+        if scope
+            .as_ref()
+            .is_some_and(|s| !s.contains("nv-stx-cp-019-tikv-metadata"))
+        {
+            println!(
+                "ci-scope: nv-stx-cp-019-tikv-metadata is not affected; its tikv-pd-fit example tests have nothing to run"
+            );
+            return Ok(true);
+        }
+        let mut ok = true;
+        for base in TIKV_PD_FIT_EXAMPLE_TEST_ARGS {
+            let base: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+            let args = if o.nextest {
+                nextest_args(&base, threads.as_deref())
+            } else {
+                base
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            ok &= run_status(&mut cargo(root, &args, j))?;
+        }
+        Ok(ok)
+    })?;
     // CT-WS-60 R4 (SEAM-01 0.44; the verifier since 0.50): every data service and the verifier build with no
     // provider, one invocation each so no other package's features unify in; the core-only artifacts link none at all
     // (INV-WS-09)
@@ -1017,6 +1091,7 @@ mod tests {
         "test",
         "test (feature packages, all features)",
         "test (agent card bed, bed-probe-root)",
+        "test (cp-019 tikv-pd-fit example, three feature sets)",
         "zero-provider build",
         "plugins (build)",
         "fuzz (build)",
@@ -1042,6 +1117,137 @@ mod tests {
             "{a:?}"
         );
         assert!(PILOT_STEPS.contains(&"test (agent card bed, bed-probe-root)"));
+    }
+
+    /// The tikv-pd-fit step tests that example of CP-019 alone, three times: default features, `bed-config-source`
+    /// alone, every feature. Never a second package or `--workspace`, so nothing unifies in; under `--nextest` each
+    /// keeps its example and features. The train runs it (a pilot step).
+    #[test]
+    fn the_tikv_pd_fit_step_tests_the_example_alone_under_three_feature_sets() {
+        let sets: Vec<Vec<&str>> = TIKV_PD_FIT_EXAMPLE_TEST_ARGS
+            .iter()
+            .map(|a| {
+                assert_eq!(
+                    a[..7],
+                    [
+                        "test",
+                        "--locked",
+                        "--no-fail-fast",
+                        "-p",
+                        "nv-stx-cp-019-tikv-metadata",
+                        "--example",
+                        "tikv-pd-fit"
+                    ],
+                    "{a:?}"
+                );
+                assert_eq!(a.iter().filter(|x| **x == "-p").count(), 1, "{a:?}");
+                assert!(!a.contains(&"--workspace"), "{a:?}");
+                let n = nextest_args(&s(a), None);
+                assert!(
+                    n.windows(2).any(|w| w == ["--example", "tikv-pd-fit"]),
+                    "{n:?}"
+                );
+                a[7..].to_vec()
+            })
+            .collect();
+        assert_eq!(
+            sets,
+            [
+                vec![],
+                vec!["--features", "bed-config-source"],
+                vec!["--all-features"]
+            ]
+        );
+        assert!(PILOT_STEPS.contains(&"test (cp-019 tikv-pd-fit example, three feature sets)"));
+    }
+
+    /// The oracle for the tikv-pd-fit step's graphs is cargo's own feature resolver, not the argument list: `cargo
+    /// tree` (it compiles nothing) on each invocation's `-p` and feature flags resolves CP-019 to one branch of
+    /// `not_built()`'s cfg each: no `test-doubles` and no `bed-config-source`; `bed-config-source` without
+    /// `test-doubles`, exactly as the storage bed build (`nv-stx-storage --features bed-config-source`) resolves it; and
+    /// `test-doubles`. Falsification: the `test` step's forms, `--workspace` and a scoped CP-019 change (which pulls
+    /// storage in), both resolve CP-019 with `test-doubles`, so that step never runs the first two branches.
+    #[test]
+    fn the_tikv_pd_fit_step_covers_each_cfg_branch_of_cp019() {
+        let root = crate::root();
+        let features = |args: &[&str]| -> std::collections::BTreeSet<String> {
+            let mut c = Command::new("cargo");
+            c.current_dir(&root)
+                .args([
+                    "tree",
+                    "--locked",
+                    "-e",
+                    "features",
+                    "-i",
+                    "nv-stx-cp-019-tikv-metadata",
+                ])
+                .args(args);
+            run_capture(&mut c)
+                .expect("cargo tree runs (harness)")
+                .lines()
+                .filter_map(|l| l.split_once("nv-stx-cp-019-tikv-metadata feature \""))
+                .filter_map(|(_, r)| r.split_once('"').map(|(f, _)| f.to_owned()))
+                .collect()
+        };
+        let resolver_args = |a: &[&str]| -> Vec<String> {
+            let mut v = Vec::new();
+            let mut it = a.iter();
+            while let Some(x) = it.next() {
+                if matches!(*x, "-p" | "--features") {
+                    v.push((*x).to_owned());
+                    v.extend(it.next().map(|y| (*y).to_owned()));
+                } else if *x == "--all-features" {
+                    v.push((*x).to_owned());
+                }
+            }
+            v
+        };
+        let got: Vec<std::collections::BTreeSet<String>> = TIKV_PD_FIT_EXAMPLE_TEST_ARGS
+            .iter()
+            .map(|a| {
+                let v = resolver_args(a);
+                features(&v.iter().map(String::as_str).collect::<Vec<_>>())
+            })
+            .collect();
+        let has = |set: &std::collections::BTreeSet<String>, f: &str| set.contains(f);
+        assert!(
+            !has(&got[0], "test-doubles") && !has(&got[0], "bed-config-source"),
+            "{:?}",
+            got[0]
+        );
+        assert!(
+            !has(&got[1], "test-doubles") && has(&got[1], "bed-config-source"),
+            "{:?}",
+            got[1]
+        );
+        assert!(has(&got[2], "test-doubles"), "{:?}", got[2]);
+        // the storage bed build's CP-019, normal edges only, is the second invocation's
+        let mut bed = Command::new("cargo");
+        bed.current_dir(&root).args([
+            "tree",
+            "--locked",
+            "-e",
+            "normal,build,features",
+            "-i",
+            "nv-stx-cp-019-tikv-metadata",
+            "-p",
+            "nv-stx-storage",
+            "--features",
+            "bed-config-source",
+        ]);
+        let bed: std::collections::BTreeSet<String> = run_capture(&mut bed)
+            .expect("cargo tree runs (harness)")
+            .lines()
+            .filter_map(|l| l.split_once("nv-stx-cp-019-tikv-metadata feature \""))
+            .filter_map(|(_, r)| r.split_once('"').map(|(f, _)| f.to_owned()))
+            .collect();
+        assert_eq!(bed, got[1]);
+        // falsification: the `test` step's own forms never leave test-doubles off
+        assert!(has(&features(&["--workspace"]), "test-doubles"));
+        assert!(has(
+            &features(&["-p", "nv-stx-cp-019-tikv-metadata", "-p", "nv-stx-storage"]),
+            "test-doubles"
+        ));
     }
 
     /// §7d item 1: under `--nextest` a test step keeps cargo test's packages, features and flags; only the runner
@@ -1126,8 +1332,9 @@ mod tests {
 
     /// CT-WS-67 PRESERVE: no selection is every step (what `--all` runs), and `STEPS` is the 23 steps in the order a
     /// real train run printed them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`,
-    /// the agent card bed tests, just after the feature-package tests, and `check-allow-all` (WP-D0-17 task 5), just
-    /// after `check-unsafe`. The fixture is a recorded run and stays as recorded.
+    /// the agent card bed tests, just after the feature-package tests, CP-019's tikv-pd-fit example tests just after
+    /// those, and
+    /// `check-allow-all` (WP-D0-17 task 5), just after `check-unsafe`. The fixture is a recorded run and stays as recorded.
     #[test]
     fn ct_ws_67_no_selection_runs_every_step_in_order() {
         assert_eq!(selection(&[], false).expect("no selection"), None);
@@ -1144,13 +1351,18 @@ mod tests {
             .position(|n| *n == "test (feature packages, all features)")
             .expect("the feature-package tests in the recorded run");
         want.insert(at + 1, "test (agent card bed, bed-probe-root)");
+        // and CP-019's tikv-pd-fit example tests (XO, 9 November 2026), just after the agent card bed tests
+        want.insert(
+            at + 2,
+            "test (cp-019 tikv-pd-fit example, three feature sets)",
+        );
         let at = want
             .iter()
             .position(|n| *n == "check-unsafe")
             .expect("check-unsafe in the recorded run");
         want.insert(at + 1, "check-allow-all");
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 26);
+        assert_eq!(STEPS.len(), 27);
         let r = Runner {
             select: &None,
             results: Vec::new(),
@@ -1366,8 +1578,8 @@ mod tests {
     }
 
     /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets, check-allow-all and the dependency
-    /// guards, check-seams and evidence validate, in `STEPS` order, and none of the schema, layering, unsafe, codegen,
-    /// coverage or benchmark-definition checks;
+    /// guards, check-seams, evidence validate and the fast static checks, in `STEPS` order, and none of the coverage,
+    /// benchmark-definition or verification-manifest checks;
     /// `--all` is every step; `--only` and `--preflight` keep their meaning; `--all` with either is refused.
     #[test]
     fn pilot_default_is_builds_tests_secrets_and_dependency_guards() {
@@ -1400,10 +1612,6 @@ mod tests {
             "evidence validate is a pilot merge gate and a static pre-flight step"
         );
         for gone in [
-            "check-layers",
-            "check-unsafe",
-            "check-schemas",
-            "codegen --check",
             "coverage-check",
             "evidence validate (benchmarks)",
             "verification manifest",
@@ -1422,6 +1630,26 @@ mod tests {
         );
         assert!(resolve(&s(&["fmt"]), false, true).is_err());
         assert!(resolve(&[], true, true).is_err());
+    }
+
+    /// XO GO, 10 November 2026: #1655's INV-WS-40 layering break merged green because the train's default `xtask ci`
+    /// ran no check-layers. The default selection now gates the four fast static checks, 24 of the 27 steps.
+    #[test]
+    fn pilot_selection_gates_the_fast_static_checks() {
+        let got = resolve(&[], false, false)
+            .expect("no flag")
+            .expect("a selection");
+        for gate in [
+            "check-layers",
+            "check-unsafe",
+            "check-schemas",
+            "codegen --check",
+        ] {
+            assert!(STEPS.contains(&gate), "{gate} is a ci step");
+            assert!(got.contains(&gate), "{gate} is a pilot merge gate");
+        }
+        assert_eq!(got.len(), 24, "{got:?}");
+        assert_eq!(STEPS.len(), 27);
     }
 
     /// CT-WS-67: `--only` is repeatable, one exact name per flag (a name may hold a comma), and runs in `STEPS` order.

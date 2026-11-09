@@ -17,7 +17,7 @@ use nv_stx_encoded_store::store::Representation;
 use nv_stx_errors::{Deadline, NvStxError, io, md};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
-use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
 use nv_stx_kernel::authority::{LiveNamespace, LocalService};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
@@ -149,8 +149,14 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
         content_type: b"application/octet-stream".to_vec(),
         principal: principal().to_cbe_vec(),
         user_metadata: Vec::new(),
+        tags: Vec::new(),
         records: Vec::new(),
         carrier_is_object: true,
+        // E3: v2, the T1 event's request and event IDs (the PUT's own, drawn before its answer)
+        audit: Some(MetaAudit {
+            request_id: carried_request(g),
+            audit_event_id: carried_event(g),
+        }),
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -192,6 +198,20 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
     (m, r)
 }
 
+/// The request ID a v2 meta of generation `g` carries.
+fn carried_request(g: u8) -> [u8; 16] {
+    let mut b = [0x52u8; 16];
+    b[15] = g;
+    b
+}
+
+/// The T1 event ID a v2 meta of generation `g` carries.
+fn carried_event(g: u8) -> [u8; 16] {
+    let mut b = [0xA3u8; 16];
+    b[15] = g;
+    b
+}
+
 /// One recorded publication: key, generation, commit and the first half of the verdict digest.
 type Published = (Vec<u8>, [u8; 16], [u8; 16], [u8; 16]);
 
@@ -203,6 +223,8 @@ struct Md {
     /// Commits withdrawn earlier (an `Abandoned` marker).
     abandoned: RefCell<BTreeSet<[u8; 16]>>,
     published: RefCell<Vec<Published>>,
+    /// E3: each publication's T1 event inputs, `(event_id, request_id)`, as the publication's event takes them.
+    audit: RefCell<Vec<([u8; 16], [u8; 16])>>,
     contexts: RefCell<Vec<(NamespaceScope, BucketId, PrincipalContext)>>,
     /// The batched head read: `None` answers an error (the default, as a port without one), `Some(true)` answers from
     /// `heads`, `Some(false)` answers one entry short.
@@ -299,6 +321,10 @@ impl ReplayPort for Md {
             *job.put.generation.as_bytes(),
             *job.commit_id.as_bytes(),
             *job.verdict.digest().first_chunk::<16>().unwrap(),
+        ));
+        self.audit.borrow_mut().push((
+            *job.audit_event_id.as_bytes(),
+            *job.ctx.request_id().as_bytes(),
         ));
         self.contexts
             .borrow_mut()
@@ -523,14 +549,106 @@ fn t2_replay_is_idempotent() {
     let md = Md::default();
     let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
     assert_eq!(run(&md, metas.clone()).unwrap().published, 2);
+    assert_eq!(md.audit.borrow().len(), 2, "one T1 event per publication");
     let again = run(&md, metas.clone()).unwrap();
     assert_eq!((again.published, again.current), (0, 2));
     assert_eq!(md.published.borrow().len(), 2);
-    // k2 deleted since (its head gone, its marker stays): settled by the marker
+    // E3: the publication already landed (Current): no second event
+    assert_eq!(md.audit.borrow().len(), 2);
+    // k2 deleted since (its head gone, its marker stays, as after io.w6.after_commit_before_reply's lost reply):
+    // settled by the marker, no second event
     md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
     let third = run(&md, metas).unwrap();
     assert_eq!((third.published, third.current, third.settled), (0, 1, 1));
     assert_eq!(md.published.borrow().len(), 2);
+    assert_eq!(md.audit.borrow().len(), 2);
+}
+
+/// S6.20 E3 (SEAM-18 INV-TEL-02), the replay half: a v2 meta is published with the T1 event ID and request ID it
+/// carries, never the fresh IDs the start drew (`run`'s `ids` answers event IDs 1, 2, ...), and nothing is counted as
+/// reminted. Red on the pre-E3 replay (a fresh event ID; the request ID made from the CommitId).
+#[test]
+fn e3_a_v2_meta_replays_the_event_and_request_it_carries() {
+    let md = Md::default();
+    let n = run(
+        &md,
+        vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)],
+    )
+    .unwrap();
+    assert_eq!((n.published, n.v1_audit_ids_reminted), (2, 0));
+    assert_eq!(
+        *md.audit.borrow(),
+        vec![
+            (carried_event(1), carried_request(1)),
+            (carried_event(2), carried_request(2)),
+        ]
+    );
+}
+
+/// A writer for [`logged`]: every line a subscriber writes, kept.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `f`'s result and every line it logged at WARN or above, as plain text (no colour).
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let out = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// S6.20 E3, a v1 meta (written before E3: no audit IDs; owner addendum, ruling A3 replaced): the start does not fail.
+/// The meta is published as before, with a fresh event ID (the start's) and the CommitId-derived request ID, and is
+/// named: one WARN per such meta (no key, no bucket) and the `v1_audit_ids_reminted` count. SEAM-18's envelope has no
+/// replayed-event marker (`source` is live or an SSH/OS/console reconciliation; origin bit1 is the actor's recovery
+/// role), so the marker is an owed SEAM-18 row. PRESERVE: a v2 meta in the same replay keeps its own IDs and is not
+/// counted; a v1 meta whose publication already landed is not counted again.
+#[test]
+fn e3_a_v1_meta_is_replayed_with_a_reminted_event_named_and_counted() {
+    let md = Md::default();
+    let (mut old, r) = meta(BUCKET, b"OLD-KEY", 1, 100);
+    old.audit = None;
+    let commit = old.commit_id;
+    let (n, log) = logged(|| {
+        run(
+            &md,
+            vec![(old.clone(), r.clone()), meta(BUCKET, b"new", 2, 101)],
+        )
+    });
+    let n = n.unwrap();
+    assert_eq!((n.published, n.v1_audit_ids_reminted), (2, 1));
+    let audit = md.audit.borrow().clone();
+    // the v1 meta (first in answer order): the start's first fresh ID, the CommitId as its request ID
+    assert_eq!(audit[0], (*tid::<AuditEventKind>(1).as_bytes(), commit));
+    // the v2 meta keeps its own
+    assert_eq!(audit[1], (carried_event(2), carried_request(2)));
+    let warns: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("a v1 OBJECT_META carries no audit IDs"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{log}");
+    assert!(warns[0].contains("WARN"), "{log}");
+    assert!(!warns[0].contains("OLD-KEY"), "no key in the line: {log}");
+    // the v1 meta's publication landed: a second start counts and warns nothing
+    let (again, log) = logged(|| run(&md, vec![(old, r)]));
+    assert_eq!(again.unwrap().v1_audit_ids_reminted, 0);
+    assert!(!log.contains("a v1 OBJECT_META"), "{log}");
 }
 
 /// T3 (R2): an older answered PUT never replaces a newer current version, and two pending PUTs of one key end with
@@ -741,6 +859,7 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
         }
         fn publish(&self, job: &Job) -> Result<(), NvStxError> {
             self.0.set(Some(Job {
+                tso_ordered: false,
                 ctx: job.ctx.clone(),
                 put: job.put.clone(),
                 verdict: job.verdict,
@@ -1211,23 +1330,23 @@ fn b_writes_sent_while_the_replay_runs_are_refused_and_nothing_is_lost_after_it(
 
 /// Residual (a) (XO HIGH, promotion): the host clock steps back across a restart by more than the downtime, and the
 /// key's current head was written on the NORMAL path (an inline PUT: no OBJECT_META, so the pool scan never sees its
-/// time). PD's TSO never goes back, so the start's seed from the TSO it already takes (physical time + the margin)
-/// puts every later commit time past that head: the later answered 1-sync overwrite wins, live (the head-age guard)
-/// and after a crash before its publication (the replay).
+/// time) at its TiKV commit TSO. PD's TSO never goes back, and since A2 an order stamp is the raw TSO (no seed, no
+/// lift), so a later write's stamp is past that head whatever the host clock did: the later answered 1-sync overwrite
+/// wins, live (the head-age guard) and after a crash before its publication (the replay). A head stamped from a wall
+/// clock (no TSO) never meets this guard: its next PUT takes two-sync (the permit view's `head_order`).
 #[test]
 fn a_a_backward_step_across_a_restart_never_loses_to_an_older_normal_path_head() {
     use super::bench_ack::publish_settled;
-    use super::route_put::{CommitClock, tso_seed_ns};
+    use super::route_put::tso_ns;
     const WALL: i64 = 1_762_646_400_000_000_000;
     // the previous process: an inline PUT of k committed at WALL + 10 s (its TiKV commit TSO then)
     let head_at = WALL + 10_000_000_000;
     let head_ms = u64::try_from(head_at / 1_000_000).unwrap();
     // restarted 1 s later with the host clock stepped back 11 s: wall = WALL; the TSO is past the head's commit
     let tso = ((head_ms + 1_000) << 18) | 7;
-    let clock = CommitClock::new();
-    // no OBJECT_META in the pool: the TSO alone seeds the clock
-    clock.observe(tso_seed_ns(tso));
-    let at = clock.issue(WALL);
+    // the answered overwrite's order stamp: the raw TSO, never the stepped-back host clock
+    let at = tso_ns(tso);
+    assert!(at > head_at);
     // live: the answered overwrite's background publication under the head-age guard
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1501,4 +1620,249 @@ fn a_node_fault_on_a_record_never_quarantines_it_and_writes_wait_for_it() {
     assert_eq!(seen, vec![0; 7], "six failed attempts, nothing quarantined");
     assert_eq!((n.quarantined, n.published), (0, 2));
     assert!(replay_write_gate(Some(&put), true).is_ok());
+}
+
+/// XO check on #1651 (014f65d3e): the ordinary crash after a publication and before the floor advanced. The restart's
+/// replay finds the record's own commit already landed and takes it as done: its head is its own generation
+/// (`current`), or, once a DELETE removed that head, its PublicationMarker under its commit ID is `Committed`
+/// (`settled`); both are read before any publication, so `IO_GENERATION_EXISTS` is never reached for its own commit.
+/// No strike, nothing quarantined, and the floor advances.
+#[test]
+fn published_then_crash_before_the_floor_advance_restarts_with_no_quarantine_and_the_floor_advances()
+ {
+    use super::bench_ack::replay_until_done;
+    use super::bench_replay::floor_may_advance;
+    let md = Md::default();
+    let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
+    let start = |md: &Md| {
+        let mut attempts = 0u32;
+        let n = replay_until_done(
+            |q| {
+                attempts += 1;
+                assert!(q.is_empty(), "never a strike");
+                run_quarantining(md, metas.clone(), q)
+            },
+            |_| Duration::from_micros(50),
+        );
+        (n, attempts)
+    };
+    // the crashed process's first start publishes both; the crash comes before its floor advance
+    let (first, _) = start(&md);
+    assert_eq!(first.published, 2);
+    // restart: both commits landed, the heads are their own generations
+    let (again, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (again.published, again.current, again.quarantined),
+        (0, 2, 0)
+    );
+    assert!(floor_may_advance(&again));
+    // k2 deleted since: its marker says its own commit landed
+    md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
+    let (third, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (
+            third.published,
+            third.current,
+            third.settled,
+            third.quarantined
+        ),
+        (0, 1, 1, 0)
+    );
+    assert!(floor_may_advance(&third));
+    assert_eq!(md.published.borrow().len(), 2, "never published twice");
+}
+
+/// Slice A review MED-1: with the skew guard retired, a start whose TSO read fails is a failed attempt naming no
+/// record, retried with writes at 503, never served with an unseeded commit clock. DENY: the first attempt has no TSO,
+/// so nothing is replayed and no write passes. ALLOW: the second reads one, seeds the clock past it (+ the margin) and
+/// the replay runs.
+#[test]
+fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
+    use super::bench_ack::{replay_until_done, replay_write_gate, seed_commit_clock};
+    use super::route_put::{COMMIT_CLOCK, tso_ns};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    let ts: u64 = (1_794_182_400_000 << 18) + 7;
+    let mut reads = 0u32;
+    let mut replays = 0u32;
+    let n = replay_until_done(
+        |q| {
+            reads += 1;
+            assert!(replay_write_gate(Some(&put), false).is_err(), "writes wait");
+            let read = if reads == 1 {
+                Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+            } else {
+                Ok(ts)
+            };
+            let seeded = seed_commit_clock(read).inspect_err(|f| {
+                assert_eq!(f.record, None, "no TSO names no record");
+            })?;
+            assert_eq!(seeded, ts);
+            assert!(
+                COMMIT_CLOCK.latest() >= tso_ns(ts),
+                "seeded before the replay"
+            );
+            replays += 1;
+            run_quarantining(&md, vec![meta(BUCKET, b"k", 1, 100)], q)
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!((reads, replays), (2, 1));
+    assert_eq!(n.published, 1);
+}
+
+/// A publication port over every key's head: a one-sync publication (`publish_settled`) carries the head-age guard and
+/// replaces only an older stamp, as G3 on the locked head; an unconditional one (the two-sync path) replaces any head.
+/// A key's head in [`Heads`]: its generation, stamp and `tso_ordered`.
+type HeadRow = ([u8; 16], i64, bool);
+
+#[derive(Default)]
+struct Heads {
+    heads: std::sync::Mutex<HashMap<Vec<u8>, HeadRow>>,
+}
+
+impl super::put::Publish for Heads {
+    async fn publish(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        let mut heads = self.heads.lock().unwrap();
+        let key = req.put.key.as_bytes().to_vec();
+        match req.put.conditional {
+            PutCondition::HeadOlderThan(at) => {
+                if heads.get(&key).is_some_and(|h| h.1 >= at) {
+                    return Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build());
+                }
+            }
+            PutCondition::None => {}
+            _ => panic!("no conditional PUT here"),
+        }
+        heads.insert(
+            key,
+            (
+                *req.put.generation.as_bytes(),
+                req.committed_at_ns,
+                req.tso_ordered,
+            ),
+        );
+        Ok(nv_stx_object_io::pipeline::publication::PublishOutcome {
+            generation: req.put.generation,
+            version_seq: 1,
+            commit_id: req.commit_id,
+            commit_ts: 1,
+            superseded: None,
+            audit: None,
+        })
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("the arm never reconciles");
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
+}
+
+/// S6.22 slice A2 (XO required test 2): 64 one-sync PUTs run in parallel, half of them on one key and half on keys
+/// of their own, each in the route's order (its key's place first, `BenchPut::start`, then its order stamp from a TSO
+/// taken after it, `ordered_at_ns`), published by the background threads under the head-age guard. Every PUT gets
+/// a stamp of its own (raw TSOs, no process lift); each own-key PUT is its key's head; the shared key's head is its
+/// newest stamp; and a PUT of the shared key answered after all of them (the last acked) is then the head.
+#[test]
+fn a2_parallel_one_sync_puts_get_distinct_stamps_and_the_last_acked_is_the_head() {
+    use super::bench_ack::{BenchPut, BgPublish, READ_BARRIER, object_meta_gate};
+    use super::route_put::ordered_at_ns;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso;
+    use std::sync::Arc;
+    const N: u8 = 64;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let ack = object_meta_gate(None, true).unwrap();
+    let heads = Arc::new(Heads::default());
+    let bench = BenchPut {
+        ack: Arc::clone(&ack),
+        publisher: Arc::clone(&heads) as Arc<dyn BgPublish>,
+        live: None,
+        rt: rt.handle().clone(),
+        #[cfg(feature = "dev-failpoints")]
+        failpoints: Arc::default(),
+    };
+    let b: BucketId = tid(BUCKET);
+    let lease = tid(0x5E);
+    let shared = b"shared".to_vec();
+    let key_of = |g: u8| {
+        if g.is_multiple_of(2) {
+            shared.clone()
+        } else {
+            format!("own-{g}").into_bytes()
+        }
+    };
+    let put = |g: u8, key: &[u8]| -> i64 {
+        let slot = bench.start(b, key, lease).expect("an early place");
+        let at = ordered_at_ns(mem_tso());
+        let mut job = job_of(meta(BUCKET, key, g, at));
+        job.committed_at_ns = at;
+        job.tso_ordered = true;
+        slot.send(Box::new(job)).unwrap();
+        at
+    };
+    let stamps: Vec<(u8, i64)> = std::thread::scope(|s| {
+        let threads: Vec<_> = (1..=N)
+            .map(|g| {
+                let (put, key) = (&put, key_of(g));
+                s.spawn(move || (g, put(g, &key)))
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(ack.wait_bucket(b, READ_BARRIER));
+    let distinct: BTreeSet<i64> = stamps.iter().map(|(_, at)| *at).collect();
+    assert_eq!(
+        distinct.len(),
+        usize::from(N),
+        "every PUT has its own stamp"
+    );
+    {
+        let now = heads.heads.lock().unwrap();
+        for (g, at) in stamps.iter().filter(|(g, _)| !g.is_multiple_of(2)) {
+            assert_eq!(now[&key_of(*g)], (gen_id(*g), *at, true), "own key {g}");
+        }
+        let (newest, at) = stamps
+            .iter()
+            .filter(|(g, _)| g.is_multiple_of(2))
+            .max_by_key(|(_, at)| *at)
+            .unwrap();
+        assert_eq!(
+            now[&shared],
+            (gen_id(*newest), *at, true),
+            "the newest stamp is current"
+        );
+    }
+    let last = N + 1;
+    let at = put(last, &shared);
+    assert!(at > *distinct.last().unwrap(), "a later TSO, a later stamp");
+    assert!(ack.wait_bucket(b, READ_BARRIER));
+    assert_eq!(
+        heads.heads.lock().unwrap()[&shared],
+        (gen_id(last), at, true),
+        "the last acked PUT is the head"
+    );
 }

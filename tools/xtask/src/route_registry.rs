@@ -41,6 +41,8 @@ const PAGE_SIZE_DEFAULT: u32 = 100;
 
 /// The one route served without a session (SEAM-17 OD-MGT-27): its OpenAPI `security` is empty.
 const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
+/// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today).
+const NODE_ROLES: [&str; 1] = ["node.admin"];
 /// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
 const CHANNEL_GROUPS: [(&str, &str); 8] = [
     ("observe", "Observe"),
@@ -76,6 +78,7 @@ struct Row {
     authorities: Vec<String>,
     class: Class,
     action: Action,
+    roles: Vec<String>,
     body: Body,
     idempotency: String,
     revision: String,
@@ -342,6 +345,15 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         if row.action.fixed != format!("mgmt:{op}") {
             err(format!("action {} is not mgmt:{op}", row.action.fixed));
         }
+        // WP-M0-07 task 7: the role column names only roles the host knows, each once
+        for (i, r) in row.roles.iter().enumerate() {
+            if !NODE_ROLES.contains(&r.as_str()) {
+                err(format!("role {r:?} is not a node role ({NODE_ROLES:?})"));
+            }
+            if row.roles[..i].contains(r) {
+                err(format!("role {r:?} is listed twice"));
+            }
+        }
         match (
             row.body.kind.as_str(),
             row.body.max_bytes,
@@ -488,6 +500,7 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
         "        action: {p}ActionSelector::Fixed({p}ActionName({:?})),",
         row.action.fixed
     )?;
+    writeln!(b, "        roles: &{:?},", row.roles)?;
     match (row.body.kind.as_str(), row.body.max_bytes) {
         ("json", Some(n)) => writeln!(b, "        body: {p}BodyKind::Json {{ max_bytes: {n} }},")?,
         ("chunk", Some(n)) => {
@@ -580,6 +593,7 @@ fn openapi_operation(row: &Row) -> Value {
         op.insert("x-nv-stx-stage".into(), json!(s));
     }
     op.insert("x-nv-stx-action".into(), json!(row.action.fixed));
+    op.insert("x-nv-stx-roles".into(), json!(row.roles));
     op.insert("x-nv-stx-feature".into(), json!(row.feature));
     op.insert("x-nv-stx-idempotency".into(), json!(row.idempotency));
     if let Some(k) = &row.async_kind {
@@ -859,7 +873,7 @@ mod tests {
     fn row(op: &str, method: &str, path: &str) -> String {
         format!(
             r#"{{"operation":"{op}","method":"{method}","path_template":"{path}","authorities":["node"],
-            "class":{{"kind":"builtin"}},"action":{{"fixed":"mgmt:{op}"}},"body":{{"kind":"none"}},
+            "class":{{"kind":"builtin"}},"action":{{"fixed":"mgmt:{op}"}},"roles":["node.admin"],"body":{{"kind":"none"}},
             "idempotency":"not_applicable","revision":"none","async_kind":null,"feature":"API-B03",
             "channel_delegable":false,"channel_group":null,"page_bounds":null,"dev_only":false,"audit_code":null,
             "response_schema":"MeView","openapi":{{"summary":"s","success":{{"status":200,"description":"d"}},
@@ -908,6 +922,8 @@ mod tests {
         let op = &doc["paths"]["/v1/things/{item_id}"]["get"];
         assert_eq!(op["operationId"], "things.get");
         assert_eq!(op["x-nv-stx-action"], "mgmt:things.get");
+        assert_eq!(op["x-nv-stx-roles"], json!(["node.admin"]));
+        assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
         assert_eq!(op["security"], json!([{ "session": [] }]));
         assert_eq!(op["responses"]["404"]["description"], "gone");
         assert_eq!(
@@ -1078,6 +1094,24 @@ mod tests {
         assert!(e.contains("schema NoSuchView is not in"), "{e}");
         let e = errs(&[row("me.get", "GET", "/v1/me").replace("mgmt:me.get", "mgmt:me.put")]);
         assert!(e.contains("action mgmt:me.put is not mgmt:me.get"), "{e}");
+    }
+
+    /// WP-M0-07 task 7. DENY: a role the host does not know, and a role listed twice. PRESERVE: no role at all.
+    #[test]
+    fn unknown_and_repeated_roles_are_refused() {
+        let me = row("me.get", "GET", "/v1/me");
+        let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.superuser\"]")]);
+        assert!(
+            e.contains("role \"node.superuser\" is not a node role"),
+            "{e}"
+        );
+        let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.admin\",\"node.admin\"]")]);
+        assert!(e.contains("role \"node.admin\" is listed twice"), "{e}");
+        let mut rows = good();
+        rows[0] = rows[0].replace("[\"node.admin\"]", "[]");
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(out[0].1.contains("roles: &[],"), "{}", out[0].1);
+        assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
     }
 
     /// DENY: templates whose parameter is not {snake_case}, has no schema, repeats, or whose literal is malformed.
