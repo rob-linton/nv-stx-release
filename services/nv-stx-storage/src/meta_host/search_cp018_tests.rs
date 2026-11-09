@@ -387,6 +387,7 @@ fn search(h: &FxHost, who: u8, prefix: &str) -> BrokerAnswer {
             key_prefix: prefix.as_bytes().to_vec(),
             page_size: NonZeroU16::new(1000).unwrap(),
             cursor: None,
+            content_type: None,
             want_count: true,
             facets: vec!["content_type".to_owned()],
         }),
