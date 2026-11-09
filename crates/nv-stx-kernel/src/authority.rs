@@ -68,6 +68,10 @@ pub mod op {
     pub const HEAD_OBJECT: OperationCode = OperationCode(22);
     /// SEAM-07 §3.9 `DeleteObject`.
     pub const DELETE_OBJECT: OperationCode = OperationCode(23);
+    /// SEAM-07 §3.9 `PutObjectTagging` (S4.6 tagging slice 2: a kind 14 `ObjectMetadata` token).
+    pub const PUT_OBJECT_TAGGING: OperationCode = OperationCode(27);
+    /// SEAM-07 §3.9 `DeleteObjectTagging` (S4.6 tagging slice 2).
+    pub const DELETE_OBJECT_TAGGING: OperationCode = OperationCode(28);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.
@@ -91,6 +95,19 @@ pub mod op {
     /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
     /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.
     pub const CREATE_PRINCIPAL: OperationCode = OperationCode(55);
+    /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `CreateDestinationGrant` (56; SEAM-07 row owed in nv-stx's
+    /// docs PR): a kind 13 `BucketAdmin` token naming its bucket. Equal to nv-stx-metadata's
+    /// `OP_CREATE_DESTINATION_GRANT`.
+    pub const CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
+    /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57): likewise.
+    pub const REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+    /// (S4.6 writer locks, pilot allocation; SEAM-07 row owed in the docs PR) `WriterLockAcquire` (58; 56 and 57 are
+    /// nv-stx's DestinationGrant operations): a kind 15 `WriterLock` token with no token fingerprint.
+    pub const WRITER_LOCK_ACQUIRE: OperationCode = OperationCode(58);
+    /// `WriterLockHeartbeat` (59): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_HEARTBEAT: OperationCode = OperationCode(59);
+    /// `WriterLockRelease` (60): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_RELEASE: OperationCode = OperationCode(60);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -928,6 +945,83 @@ pub fn revalidate(
                 namespace_epoch: ns.namespace_epoch,
                 writer: claim.fencing.writer,
                 placement: claim.fencing.placement,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// Option (A) (kernel feature `recovery-mint`, enabled only by nv-stx-storage's data path `bed-config-source`;
+/// `PLANS/architecture/proposals/small-put-parity-replay.md` §4): the context a crash replay publishes an
+/// acknowledged PUT under, minted with no request. Like [`revalidate`], every authority value comes from the live
+/// view, never from the caller: the profile, policy generation, storage format and namespace epoch from the
+/// namespace, the bucket context from the bucket, which must be the namespace's own. The principal is the PUT's,
+/// recorded beside the object; the same principal rules as a claim apply. The operation is `PutObject`, with no
+/// endpoint, range, writer fence or placement pin.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance admitted now, the namespace is not active,
+///   the bucket is not the namespace's, the principal acts under node authority or has another tenant as home.
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: a recovery context takes its authority from the live view only; the caller names, never grants
+#[cfg(feature = "recovery-mint")]
+#[allow(clippy::too_many_arguments)]
+pub fn mint_recovery_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    bucket: BucketId,
+    key: nv_stx_types::name::ObjectKey,
+    principal: PrincipalContext,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
+        return Err(DomainError::ScopeMismatch);
+    }
+    match live.admission(&local.issuer) {
+        None => return Err(DomainError::ScopeMismatch),
+        Some(a) if a != local.admission => return Err(DomainError::StaleGeneration),
+        Some(_) => {}
+    }
+    // SEAM-14 INV-AUZ-13: a node-authority principal never acts at namespace scope
+    if matches!(principal.authority, AuthorityScope::Node(_)) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-02 INV-DM-30: a tenant principal's home is the scope's own tenant
+    if matches!(principal.home, PrincipalHome::Tenant(t) if t != scope.tenant) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    // SEAM-02 INV-DM-18: the live view answers only a bucket this namespace owns
+    let bucket = live
+        .bucket(&scope, bucket)
+        .ok_or(DomainError::ScopeMismatch)?;
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::PUT_OBJECT,
+            access: AccessClass::Write,
+            bucket: Some(bucket),
+            object: Some(ObjectTarget::Unresolved {
+                key,
+                selector: nv_stx_types::version::PublicVersionSelector::Current,
+            }),
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
             },
             admission: local.admission,
             deadline,
@@ -1833,6 +1927,122 @@ mod tests {
             );
             // PRESERVE on the same fixtures: the unmodified claim still passes
             assert!(check(&claim(), &peer(), &live()).is_ok());
+        }
+
+        /// The bench arm's recovery mint (small-put-parity-replay.md §4, T5) on the same live view, with this storage
+        /// instance admitted.
+        #[cfg(feature = "recovery-mint")]
+        fn recover(
+            l: &Live,
+            local: &LocalService,
+            n: u8,
+            bucket: u8,
+            principal: PrincipalContext,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_recovery_context(
+                l,
+                local,
+                ns(n),
+                BucketId::from_bytes([bucket; 16]).unwrap(),
+                ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
+                principal,
+                RequestId::from_bytes([60; 16]).unwrap(),
+                deadline(),
+            )
+        }
+
+        #[cfg(feature = "recovery-mint")]
+        fn storage_live() -> Live {
+            let mut l = live();
+            l.admissions.insert(local().issuer, local().admission);
+            l
+        }
+
+        /// ALLOW: the namespace's own bucket, the PUT's principal: a PutObject write context whose authority values
+        /// are the live view's, with this storage instance as issuer, no endpoint and no writer fence.
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn a_recovery_context_takes_its_authority_from_the_live_view() {
+            let p = *authority(2, 1).principal();
+            let ctx = recover(&storage_live(), &local(), 2, 20, p).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(*ctx.principal(), p);
+            assert_eq!(ctx.policy_generation(), authority(2, 1).policy_generation);
+            assert_eq!(ctx.bucket(), Some(&owned_bucket(2, 20).context));
+            assert_eq!(ctx.operation(), op::PUT_OBJECT);
+            assert_eq!(ctx.access(), AccessClass::Write);
+            assert_eq!(ctx.issuer(), local().issuer);
+            assert!(ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none());
+            assert_eq!(
+                ctx.fencing().namespace_epoch,
+                NamespaceEpoch::new(1).unwrap()
+            );
+        }
+
+        /// DENY: another namespace's bucket (T5), an unknown namespace, a node-authority principal, a principal of
+        /// another tenant, an lb instance, and a storage instance not admitted now (absent or another generation).
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn a_recovery_context_is_refused_outside_the_live_view() {
+            let p = *authority(2, 1).principal();
+            let l = storage_live();
+            let mut other_ns = l.clone();
+            other_ns
+                .namespaces
+                .insert(ns(3), *l.namespaces.get(&ns(2)).unwrap());
+            other_ns.buckets.insert(
+                (ns(3), owned_bucket(3, 21).scope.bucket),
+                owned_bucket(3, 21).context,
+            );
+            // namespace 2 naming namespace 3's bucket: refused, concealed
+            assert_eq!(
+                recover(&other_ns, &local(), 2, 21, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "foreign bucket"
+            );
+            assert_eq!(
+                recover(&l, &local(), 9, 20, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "unknown namespace"
+            );
+            let mut node = p;
+            node.authority = AuthorityScope::Node(NodeId::from_bytes([8; 16]).unwrap());
+            assert_eq!(
+                recover(&l, &local(), 2, 20, node).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "node authority"
+            );
+            let mut foreign = p;
+            foreign.home = PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap());
+            assert_eq!(
+                recover(&l, &local(), 2, 20, foreign).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "another tenant's principal"
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                recover(&lb_admitted, &lb(), 2, 20, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an lb never mints a recovery context"
+            );
+            assert_eq!(
+                recover(&live(), &local(), 2, 20, p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "storage not admitted"
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                recover(&stale, &local(), 2, 20, p).unwrap_err(),
+                DomainError::StaleGeneration,
+                "another admission generation"
+            );
+            // PRESERVE on the same fixtures: namespace 3's own bucket from namespace 3
+            assert!(recover(&other_ns, &local(), 3, 21, p).is_ok());
         }
     }
 }

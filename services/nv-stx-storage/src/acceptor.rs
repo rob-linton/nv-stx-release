@@ -466,6 +466,13 @@ impl BedIdentity {
         )
     }
 
+    /// S4.6: the cluster of the admitted signers file, the cluster a writer-lock token is bound to; `None` for an
+    /// all-zero cluster id.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn cluster(&self) -> Option<nv_stx_types::id::ClusterId> {
+        nv_stx_types::id::ClusterId::from_bytes(*self.signers.cluster_id()).ok()
+    }
+
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer's signing key (SEAM-13 §3.19.2 `audit-seal`): storage's own `svc`
     /// leaf key and leaf, the registered T1 sealer role (SEAM-18 §3.8 Signers). `None` without a leaf.
     #[cfg(feature = "bed-config-source")]
@@ -822,6 +829,22 @@ fn relay_offered() -> bool {
     std::env::var_os("NVSTX_IPC_RELAY").is_none_or(|v| v != "0")
 }
 
+/// (D36 (c), feature bit 20) The most windows of one single-shot PutObject this worker holds before `Accepted`: the
+/// HELLO's `max_early_windows`. `NVSTX_STORAGE_EARLY_WINDOWS` (0 to the PUT arm's window credits); 0, unset or
+/// unparsable is off, and bit 20 is then not offered. Off by default until its A/B (nv-stx8 C7).
+pub(crate) fn early_windows_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("NVSTX_STORAGE_EARLY_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(0, |k| k.min(crate::exec::route_put::CREDITS));
+        // once per process: an A/B reads which arm offered bit 20 from storage's own log
+        tracing::info!(early_windows = cap, "storage: early-window cap");
+        cap
+    })
+}
+
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
 /// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported). Q8: `META_POLICY_STATE` (bit 15) is
 /// supported only when this process has a META host (`meta_host`), and is never required.
@@ -844,6 +867,10 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay_offered() {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
+    }
+    // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
+    if early_windows_cap() > 0 {
+        supported = supported.with(Feature::EXEC_EARLY_WINDOWS);
     }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
@@ -926,6 +953,11 @@ pub(crate) trait ExecServe: Send + Sync {
         permit_key: PermitKey,
         instance: ([u8; 16], u64),
     ) -> Option<Box<dyn ExecConn>>;
+
+    /// R4: the span sink META calls write their spans to (`exec::spans` "META spans"); none by default.
+    fn spans(&self) -> Option<Arc<crate::exec::spans::ExecSpans>> {
+        None
+    }
 }
 
 /// D9-4 PILOT: one session's exec requests, after `validate_envelope`.
@@ -1689,6 +1721,12 @@ fn handshake(
             trust_bundle_generation: BED_TRUST_BUNDLE_GENERATION,
             service_cert_chain: ident.chain.clone(),
             cap_key_share: our_share.to_vec(),
+            // D36 (c): named with bit 20 offered (`local_hello`), else 0
+            max_early_windows: if ours.offer.supported().contains(Feature::EXEC_EARLY_WINDOWS) {
+                early_windows_cap()
+            } else {
+                0
+            },
         }),
         cap_key_id: cap_key_id.get(),
         permit_key_ref: Vec::new(),
@@ -2021,6 +2059,10 @@ struct MetaInflight {
     wake: std::os::unix::net::UnixStream,
     waker: Arc<std::os::unix::net::UnixStream>,
     pending: usize,
+    /// R4: the exec server's span sink, when this process has one; each call started here writes its META span there
+    /// (`exec::spans` "META spans") once the sink is attached.
+    #[cfg(feature = "bed-config-source")]
+    spans: Option<Arc<crate::exec::spans::ExecSpans>>,
 }
 
 /// Where one started META call's response goes. Dropped unsent (the host dropped its `done` without calling it, as a
@@ -2084,6 +2126,8 @@ impl MetaInflight {
             wake,
             waker: Arc::new(waker),
             pending: 0,
+            #[cfg(feature = "bed-config-source")]
+            spans: None,
         })
     }
 
@@ -2097,6 +2141,14 @@ impl MetaInflight {
         host: &Arc<dyn MetaServe>,
         keys: &ReadyKeys,
     ) -> bool {
+        // R4: the call's span, from the hand-off to the host to its answer (nothing is read while spans are off)
+        #[cfg(feature = "bed-config-source")]
+        let span = self
+            .spans
+            .as_ref()
+            .filter(|s| s.attached())
+            .zip(env.as_ref().ok())
+            .map(|(s, e)| (Arc::clone(s), crate::exec::spans::MetaSpan::begin(e)));
         let call = match meta_call(env, keys.negotiated, keys.lb_node) {
             Ok(c) => c,
             Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
@@ -2112,7 +2164,13 @@ impl MetaInflight {
             call.method,
             call.body,
             call.budget,
-            Box::new(move |served| answer.send(served)),
+            Box::new(move |served| {
+                #[cfg(feature = "bed-config-source")]
+                if let Some((sink, span)) = span {
+                    span.end(&sink, served.is_ok());
+                }
+                answer.send(served);
+            }),
         );
         true
     }
@@ -2213,6 +2271,7 @@ fn answer_exec(
                 keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             exec.dispatch(env, d, kind, &mut io)
         }
@@ -2249,6 +2308,31 @@ struct ConnStream<'a> {
     pending: std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>,
     /// Credits for events received and not yet returned (fewer than the session's `credit_batch`).
     owed: u32,
+    /// The receive buffer's leading bytes a PUT window's frame left unwiped (the window's own bytes); wiped when the
+    /// stream ends (D36 (c), SEAM-09 INV-TR-05).
+    unwiped: usize,
+}
+
+/// (D36 (c), SEAM-09 INV-TR-05) Zeroes the bytes of every PUT window still held in `pending` (early windows of a PUT
+/// that ended before `Accepted`), in place, before they are freed.
+#[cfg(feature = "bed-config-source")]
+fn wipe_held(pending: &mut std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>) {
+    for ev in pending.iter_mut() {
+        if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &mut ev.event {
+            w.window.as_mut_slice().zeroize();
+        }
+    }
+}
+
+/// A stream's end (served, refused or lost): no held window and no window byte left in the receive buffer outlives it.
+#[cfg(feature = "bed-config-source")]
+impl Drop for ConnStream<'_> {
+    fn drop(&mut self) {
+        wipe_held(&mut self.pending);
+        if self.unwiped > 0 {
+            self.conn.wipe(self.unwiped);
+        }
+    }
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -2277,7 +2361,9 @@ impl ConnStream<'_> {
             let ev = nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n));
             // a PUT window's bytes (object bytes only, already copied out by the decode) stay until the next frame
             // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped
-            if !ev.as_ref().is_ok_and(payload_window) {
+            if ev.as_ref().is_ok_and(payload_window) {
+                self.unwiped = self.unwiped.max(n);
+            } else {
                 self.conn.wipe(n);
             }
             // the event is consumed: its credit goes back to the lb in batches of half the window
@@ -2461,6 +2547,16 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
                 return Ok(ev);
             }
         }
+    }
+
+    fn held_windows(&self) -> Vec<u32> {
+        self.pending
+            .iter()
+            .filter_map(|ev| match &ev.event {
+                Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) => Some(w.seq),
+                _ => None,
+            })
+            .collect()
     }
 
     fn keepalive(&mut self, slice: Duration) -> Result<(), crate::exec::route_put::StreamClosed> {
@@ -2704,6 +2800,11 @@ fn serve(
             })
             .ok()
     });
+    // R4: this session's META spans go to the exec server's span sink
+    #[cfg(feature = "bed-config-source")]
+    if let Some(q) = inflight.as_mut() {
+        q.spans = ctx.exec.as_ref().and_then(|e| e.spans());
+    }
     loop {
         let wake = inflight.as_ref().map(|q| q.wake.as_fd());
         match conn.recv_or_wake(stop, wake) {
@@ -3455,6 +3556,92 @@ mod tests {
         }
     }
 
+    /// D36 (c), nv-stx8 (SEAM-09 INV-TR-05): an early window the session read before `Accepted` is held, and when the
+    /// stream ends without it (a refusal, a deadline, a cancel, a lost peer: the `ConnStream` drops) its slot reads zero:
+    /// the receive buffer's window bytes and the held decoded copy alike.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn an_early_windows_slot_reads_zero_after_a_refusal() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        let (me, peer) = pair("early-wipe");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let window = px::StreamEvent {
+            event: Some(Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: 4096,
+                window: vec![0xA5; 4096],
+                crc32c: 1,
+            })),
+        };
+        let body = window.encode_to_vec();
+        let len = u32::try_from(body.len()).expect("len");
+        let eh =
+            FrameHeader::new(FrameType::Event, 0, id, len, DecodeLimits::PRE_HELLO).expect("hdr");
+        peer.send(&[&eh.encode()[..], &body[..]].concat())
+            .expect("early window");
+        let n = HEADER_LEN + body.len();
+        {
+            let mut io = ConnStream {
+                conn: &mut conn,
+                id,
+                stop: &stop,
+                meta: None,
+                keys: &keys,
+                pending: std::collections::VecDeque::new(),
+                owed: 0,
+                unwiped: 0,
+            };
+            // the session reads the early window while the worker admits the PUT (keepalive keeps it in `pending`)
+            let ev = io.pump().ok().flatten().expect("the early window");
+            io.pending.push_back(ev);
+            assert_eq!(crate::exec::route_put::StreamIo::held_windows(&io), vec![0]);
+            assert!(
+                io.conn.buf[HEADER_LEN..n].iter().any(|b| *b != 0),
+                "held: its bytes are still in the slot"
+            );
+            // the PUT is refused before Accepted: the stream drops
+        }
+        assert!(
+            conn.buf[..n].iter().all(|b| *b == 0),
+            "the receive slot reads zero after the refusal"
+        );
+        // the held decoded copy is zeroed in place before it is freed
+        let mut held = std::collections::VecDeque::from([window]);
+        wipe_held(&mut held);
+        let Some(Event::WindowPosted(w)) = &held[0].event else {
+            panic!("the held window");
+        };
+        assert_eq!(w.window.len(), 4096);
+        assert!(w.window.iter().all(|b| *b == 0), "the held copy reads zero");
+    }
+
     /// D36 per-window cost, receive side (the rule agreed with lane nv-stx8). PRESERVE: a received PUT window's frame
     /// bytes are not wiped (the decode copied them out; the next frame overwrites them). DENY: every other event
     /// (`Accepted`, with its payload-channel token) and a frame that fails to decode are wiped after the decode.
@@ -3528,6 +3715,7 @@ mod tests {
             keys: &keys,
             pending: std::collections::VecDeque::new(),
             owed: 0,
+            unwiped: 0,
         };
         // PRESERVE
         let n = send(&window.encode_to_vec());
@@ -3595,6 +3783,7 @@ mod tests {
             keys: &keys,
             pending: std::collections::VecDeque::new(),
             owed: 0,
+            unwiped: 0,
         };
         let event = |seq: u32| px::StreamEvent {
             event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
@@ -3714,6 +3903,7 @@ mod tests {
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             if serve {
                 assert_eq!(crate::exec::serve::serving(&mut io, op), Some(()));
@@ -3801,6 +3991,7 @@ mod tests {
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
                 owed: 0,
+                unwiped: 0,
             };
             assert!(io.send_event(post(262_144, reference.clone())));
             assert!(io.send_event(post(5, b"bytes".to_vec())));
@@ -4001,6 +4192,175 @@ mod tests {
         assert_ne!(r.status, RpcStatus::Ok.to_wire());
         assert_eq!(code_of(&r), "ERR_INTERNAL");
         assert!(r.body.is_none());
+    }
+
+    /// R4 instrumented cell (lane nv-stx4, XO ruling of 8 November 2026): each META call a session serves on its
+    /// concurrent path writes one span line, in the child form under the lb's root span, named by its method as the
+    /// lb's child class is, `calls` 1, with the host's time. PRESERVE: a forced `ResolveRead` answered OK is
+    /// `meta.resolve_read` `OK`; a forced `LookupCredential` the host fails is `meta.lookup_credential` `FAILED`
+    /// (`failed` 1). DENY: an unsampled, unforced success writes nothing (SEAM-18 §3.14 downstream of the root), and
+    /// no line holds a byte of a request body.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn each_served_meta_call_writes_one_span_line_under_the_lbs_root_span() {
+        use nv_stx_telemetry::trace::{TraceContext, TraceFlags, TraceScope};
+        struct Answers;
+        impl MetaServe for Answers {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                method: u16,
+                body: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                std::thread::sleep(Duration::from_millis(2));
+                if u32::from(method) == meta::method::LOOKUP_CREDENTIAL {
+                    return Err(MetaFailure::Failed(
+                        NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+                    ));
+                }
+                Ok(Zeroizing::new(body.to_vec()))
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let trace = |dev_forced: bool| {
+            TraceContext {
+                flags: TraceFlags {
+                    dev_forced,
+                    ..TraceFlags::default()
+                },
+                scope: TraceScope::Namespace,
+                trace_id: [0xab; 16],
+                parent_span_id: [0x12; 8],
+                sample_rate_ppm: 0,
+            }
+            .encode()
+            .to_vec()
+        };
+        let mount = std::env::temp_dir().join(format!("nvstx-meta-spans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mount);
+        let sink = Arc::new(crate::exec::spans::ExecSpans::default());
+        sink.attach(&mount);
+        let (me, peer) = pair("meta-spans");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let calls = [
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-resolve".to_vec(),
+                true,
+            ),
+            (
+                meta::method::LOOKUP_CREDENTIAL,
+                b"canary-body-lookup".to_vec(),
+                true,
+            ),
+            (
+                meta::method::RESOLVE_READ,
+                b"canary-body-unsampled".to_vec(),
+                false,
+            ),
+        ];
+        for (method, body, forced) in &calls {
+            let id = lb.open_stream().expect("open");
+            let mut e = envelope(*method, body.clone());
+            e.trace = trace(*forced);
+            let env = e.encode_to_vec();
+            let len = u32::try_from(env.len()).expect("len");
+            let req =
+                FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&req.encode()[..], &env[..]].concat())
+                .expect("request");
+        }
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let host: Arc<dyn MetaServe> = Arc::new(Answers);
+        let mut q = MetaInflight::new().expect("the wake pair");
+        q.spans = Some(Arc::clone(&sink));
+        for _ in &calls {
+            let Recv::Frame(h, n) = conn.recv(&stop) else {
+                panic!("the lb's REQUEST");
+            };
+            assert!(!conn.feed(h, n));
+            let env = proto::Envelope::decode(conn.body(n));
+            conn.wipe(n);
+            assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
+        }
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        sink.sync();
+        let text = std::fs::read_to_string(
+            crate::pools::spool::spool_dir(&mount).join(crate::exec::spans::SPAN_FILE),
+        )
+        .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&mount);
+        let mut lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+            .collect();
+        lines.sort_by_key(|l| l["op"].as_str().unwrap_or_default().to_owned());
+        let summary: Vec<(&str, u64, u64, &str)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    l["op"].as_str().unwrap(),
+                    l["calls"].as_u64().unwrap(),
+                    l["failed"].as_u64().unwrap(),
+                    l["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("meta.lookup_credential", 1, 1, "FAILED"),
+                ("meta.resolve_read", 1, 0, "OK"),
+            ],
+            "{text}"
+        );
+        let request = nv_stx_types::id::RequestId::from_bytes([0x44; 16])
+            .map(|r| r.to_text())
+            .unwrap_or_else(|_| "invalid".to_owned());
+        for l in &lines {
+            assert_eq!(l["svc"], "storage", "{l}");
+            assert_eq!(l["request_id"], request.as_str(), "{l}");
+            assert_eq!(l["trace_id"], "ab".repeat(16), "{l}");
+            assert_eq!(
+                l["parent_span_id"],
+                "12".repeat(8),
+                "the lb's root span: {l}"
+            );
+            assert!(
+                l["duration_ns"].as_u64().unwrap() >= 2_000_000,
+                "the host's time: {l}"
+            );
+        }
+        assert!(!text.contains("canary"), "no body byte in a span: {text}");
     }
 
     /// A Ready-free connection for the send-path tests (no session state is read by a send).

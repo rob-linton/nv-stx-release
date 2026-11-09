@@ -147,6 +147,14 @@ pub struct XfsStore {
     /// ([`crate::zero_ahead::wants_zeros`]: a batch over `SMALL_BATCH_BYTES` zeros ahead only while writes run one at
     /// a time, so a bandwidth-bound device never writes each byte twice).
     load: Arc<WriteLoad>,
+    /// Option (A), S6.20 E5: `(allocation, segment)` of every lane this store closed (rolled over, dropped after a
+    /// failure, or a released stream's), in close order, until [`XfsStore::take_retired`]. Nothing appends to them
+    /// again, so once every PUT answered before their close has settled they can join the replay floor.
+    #[cfg(feature = "object-meta")]
+    retired: Mutex<Vec<([u8; 16], [u8; 16])>>,
+    /// Option (A), S6.20 E5: one replay-floor write at a time (read, merge, replace).
+    #[cfg(feature = "object-meta")]
+    floor_lock: Mutex<()>,
 }
 
 fn mismatch() -> NvStxError {
@@ -176,6 +184,62 @@ fn lane_profile(profile: &Tlv) -> Vec<u8> {
     v
 }
 
+/// Option (A), S6.20 E5: where a replay scan stopped in one segment.
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanStop {
+    pub segment_id: [u8; 16],
+    pub offset: u64,
+    pub code: nv_stx_errors::ErrorCode,
+}
+
+/// Option (A), S6.20 E5: what [`XfsStore::scan_object_meta_bounded`] found.
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Debug)]
+pub struct ObjectMetaScan {
+    /// Every complete OBJECT_META carrier of the segments read, each with its rebuilt receipt, segment by segment in
+    /// file order.
+    pub metas: Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>,
+    /// The segments read in full with nothing damaged, quarantined or unverified in them: settled once the replay of
+    /// `metas` ends. Any other segment is never settled, so every start reports it again (never a silent absence).
+    pub scanned: Vec<[u8; 16]>,
+    /// The segments the floor listed, not read.
+    pub skipped: usize,
+    /// The silent tears treated as absent: the file ends inside the span (a header block's at offset 0).
+    pub torn: Vec<ScanStop>,
+    /// Non-zero tails no verified prefix explains, with nothing whole after them
+    /// ([`crate::lane::ReplayEnd::TailUnverified`]): reported, never published, never cut.
+    pub tail_unverified: Vec<ScanStop>,
+    /// Records whose whole span is on disk and does not verify, and gaps before a resync hit: skipped, never
+    /// published, while the valid chain records after them are listed ([`crate::lane::scan_segment_for_replay`]).
+    pub damaged: Vec<ScanRegion>,
+    /// Records reached only by resync after a damaged prefix (and every record after them in their segment): never
+    /// listed in `metas`.
+    pub quarantined: Vec<ScanRegion>,
+    /// The floor the scan ran with: only [`crate::replay_floor::FloorState::Loaded`] skipped anything.
+    pub floor: crate::replay_floor::FloorState,
+}
+
+/// Option (A), S6.20 E5: a byte range of one segment a replay scan reports (damaged or quarantined).
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanRegion {
+    pub segment_id: [u8; 16],
+    pub offset: u64,
+    pub len: u64,
+    /// From a CRC-verified prefix only.
+    pub record_id: Option<[u8; 16]>,
+}
+
+/// Option (A), S6.20 E5: a failed replay scan; `stop` names the segment and offset of a record this reader cannot
+/// accept (SEAM-04 §3.19 step 3's report), `None` for any other failure.
+#[cfg(feature = "object-meta")]
+#[derive(Debug)]
+pub struct ReplayScanError {
+    pub error: PfError,
+    pub stop: Option<ScanStop>,
+}
+
 impl XfsStore {
     /// A store over `root`, a pool-root descriptor already verified by the §3.4 pre-write checks.
     pub fn new(
@@ -196,6 +260,10 @@ impl XfsStore {
             small_record_lanes: 1,
             next_slot: Mutex::new(HashMap::new()),
             load: Arc::new(WriteLoad::default()),
+            #[cfg(feature = "object-meta")]
+            retired: Mutex::new(Vec::new()),
+            #[cfg(feature = "object-meta")]
+            floor_lock: Mutex::new(()),
         }
     }
 
@@ -341,8 +409,32 @@ impl XfsStore {
             && let Ok(mut old) = old.lock()
         {
             old.close();
+            // option (A), E5: recorded only once closed (under its lock, after any write in flight on it)
+            #[cfg(feature = "object-meta")]
+            self.retire(&old);
         }
         Ok(())
+    }
+
+    /// Option (A), S6.20 E5: records a closed lane's segment for the replay floor ([`Self::take_retired`]). A lock
+    /// poisoned by a panic records nothing: that segment is only scanned again at the next start.
+    #[cfg(feature = "object-meta")]
+    fn retire(&self, closed: &Lane) {
+        let h = closed.header();
+        if let Ok(mut r) = self.retired.lock() {
+            r.push((h.allocation_id, h.segment_id));
+        }
+    }
+
+    /// Option (A), S6.20 E5: every `(allocation, segment)` closed since the last call, in close order. No lane of this
+    /// store appends to any of them again; the caller lists one in the replay floor only after every PUT answered
+    /// before this call has settled.
+    #[cfg(feature = "object-meta")]
+    pub fn take_retired(&self) -> Vec<([u8; 16], [u8; 16])> {
+        self.retired
+            .lock()
+            .map(|mut r| std::mem::take(&mut *r))
+            .unwrap_or_default()
     }
 
     /// The §3.21a write path, synchronously (the future of [`EncodedStore::write_records`] runs this).
@@ -761,10 +853,25 @@ impl XfsStore {
             }
         }
         // the stream's lanes end here, kept or not: nothing appends to a stream after its release
-        self.lanes
-            .lock()
-            .map_err(|_| poisoned_lock())?
-            .retain(|k, _| !(k.allocation == alloc && k.stream == Some(s)));
+        {
+            let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+            #[cfg(feature = "object-meta")]
+            let ended: Vec<Arc<Mutex<Lane>>> = map
+                .iter()
+                .filter(|(k, _)| k.allocation == alloc && k.stream == Some(s))
+                .map(|(_, l)| Arc::clone(l))
+                .collect();
+            map.retain(|k, _| !(k.allocation == alloc && k.stream == Some(s)));
+            // option (A), E5: each ended stream lane is closed under the map (map -> lane, as `replace_lane`) and
+            // recorded for the replay floor
+            #[cfg(feature = "object-meta")]
+            for l in ended {
+                if let Ok(mut l) = l.lock() {
+                    l.close();
+                    self.retire(&l);
+                }
+            }
+        }
         {
             let mut streams = self.streams.lock().map_err(|_| poisoned_lock())?;
             if let Some(v) = streams.get_mut(&s) {
@@ -878,6 +985,359 @@ impl XfsStore {
             }
         }
         Ok(out)
+    }
+
+    /// The segment IDs under the allocation's `s/<ss>/` directories, by the §3.4 path form (any other name is not a
+    /// segment); none when the allocation never wrote one (no `s/`).
+    ///
+    /// # Errors
+    /// `PF_IO`; `PF_OWNERSHIP_MISMATCH` for a fan-out entry that is not a plain directory beneath the root.
+    #[cfg(feature = "object-meta")]
+    fn segment_ids(&self, alloc: &[u8; 16]) -> Result<Vec<[u8; 16]>, PfError> {
+        let Ok(s) = open_dir(self.root.as_fd(), &format!("{}/s", allocation_dir(alloc))) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for ss in dir_names(&s)? {
+            let Some([b]) = parse_hex::<1>(&ss) else {
+                continue;
+            };
+            let sub = open_dir(s.as_fd(), &format!("{b:02x}"))?;
+            for name in dir_names(&sub)? {
+                let Some(id) = name.strip_suffix(b".seg").and_then(parse_hex::<16>) else {
+                    continue;
+                };
+                if id[0] == b {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Option (A) (cargo feature `object-meta`; small-put-parity.md option (A) = F2): every committed object of the
+    /// scope's allocation, read from the blocks alone, in full (no replay floor): [`Self::scan_object_meta_bounded`]
+    /// with every segment read.
+    ///
+    /// # Errors
+    /// As [`Self::scan_object_meta_bounded`] (the stop report dropped).
+    #[cfg(feature = "object-meta")]
+    pub fn scan_object_meta_blocking(
+        &self,
+        scope: &StoreScope,
+    ) -> Result<Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>, PfError> {
+        self.scan_object_meta(scope, false, &std::collections::BTreeSet::new())
+            .map(|s| s.metas)
+            .map_err(|e| e.error)
+    }
+
+    /// Option (A), S6.20 E5: the start's crash-replay scan of the scope's allocation, bounded by the replay floor.
+    ///
+    /// - The floor ([`crate::replay_floor::read_floor`]) names the settled segments: closed for appends and every
+    ///   OBJECT_META carrier in them published, superseded or never answered. They are not read. Every other segment is
+    ///   read on the SEAM-04 §3.19 recovery view ([`crate::lane::scan_segment_for_replay`]). Fail-safe: a missing,
+    ///   unreadable, undecodable (an unknown version included) or other-generation floor reads every segment
+    ///   ([`ObjectMetaScan::floor`] says which, for the caller's WARN); the floor can only remove segments from the
+    ///   scan, never a record from a segment it reads.
+    /// - Each OBJECT_META comes with the receipt of the record that carries it (the whole object in the 1-sync form),
+    ///   rebuilt from the record's verified prefix and trailer exactly as the write issued it, except `sync_seq` (a
+    ///   lane counter, never on disk: 0). What a crash replay publishes into the index
+    ///   (`small-put-parity-replay.md` §5).
+    /// - Silent only where the file ends inside a record's span (a torn header block included) or the tail is all
+    ///   zero: that record is absent and the scan goes on (reported in [`ObjectMetaScan::torn`]). Nothing acknowledged
+    ///   is behind one: a lane's acknowledged records are a synced prefix of its segment, whole on disk.
+    /// - Anything else that does not verify is reported, never published, never cut: a record whose whole span is on
+    ///   disk ([`ObjectMetaScan::damaged`], the segment's last record included, the valid carriers after it listed);
+    ///   records reached only by resync past a damaged prefix ([`ObjectMetaScan::quarantined`]); non-zero tail bytes
+    ///   no verified prefix explains ([`ObjectMetaScan::tail_unverified`]). [`crate::lane::scan_segment_for_replay`]
+    ///   states the rule, its residual and its exit. Each keeps the segment out of `scanned` (off the floor), so it is
+    ///   reported at every start until an operator acts or the segment is reclaimed.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ or an allocation that does not match its `ALLOC.desc`; a
+    /// segment that cannot be opened or read (`PF_IO`; a recovery that skipped it would lose its commits); and, with the
+    /// segment and offset in [`ReplayScanError::stop`], a record that cannot be accepted although its framing verified
+    /// (`PF_FORMAT_UNSUPPORTED` and kin, a CRC-valid record or header of another owner, a malformed OBJECT_META): SEAM-04
+    /// §3.19 step 3's stop with a report. Nothing is cut or rewritten.
+    #[cfg(feature = "object-meta")]
+    pub fn scan_object_meta_bounded(
+        &self,
+        scope: &StoreScope,
+    ) -> Result<ObjectMetaScan, ReplayScanError> {
+        self.scan_object_meta(scope, true, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::scan_object_meta_bounded`], except that a stop the caller names in `quarantine` (a
+    /// [`ReplayScanError::stop`]'s `(segment_id, offset)` its replay refused on consecutive attempts) does not stop the
+    /// scan: it is reported in [`ObjectMetaScan::quarantined`] and the scan goes on.
+    /// - A record of the trusted chain this reader cannot accept, its span known from its CRC-verified prefix: only
+    ///   that span is quarantined and the chain goes on, so every acknowledged carrier after it is still listed (XO
+    ///   HIGH on 78bda90b7). Its span unknown (a length out of bounds): the scan resyncs past it and quarantines what
+    ///   resync finds, as for a prefix that does not verify ([`crate::lane::scan_segment_for_replay_quarantining`]).
+    /// - A segment header this reader cannot accept (offset 0): the whole segment is quarantined (`len` 0: to its end;
+    ///   no record of it is trusted).
+    /// - A carrier whose OBJECT_META or IDs do not decode: only its span is quarantined, and the scan goes on in its
+    ///   segment.
+    ///
+    /// Nothing is cut or rewritten, and the segment stays out of `scanned` (off the floor), so every start reports it
+    /// again: never a silent absence (SEAM-04 §3.19 step 3).
+    ///
+    /// # Errors
+    /// As [`Self::scan_object_meta_bounded`], for every stop not named in `quarantine`.
+    #[cfg(feature = "object-meta")]
+    pub fn scan_object_meta_bounded_quarantining(
+        &self,
+        scope: &StoreScope,
+        quarantine: &std::collections::BTreeSet<([u8; 16], u64)>,
+    ) -> Result<ObjectMetaScan, ReplayScanError> {
+        self.scan_object_meta(scope, true, quarantine)
+    }
+
+    #[cfg(feature = "object-meta")]
+    fn scan_object_meta(
+        &self,
+        scope: &StoreScope,
+        use_floor: bool,
+        quarantine: &std::collections::BTreeSet<([u8; 16], u64)>,
+    ) -> Result<ObjectMetaScan, ReplayScanError> {
+        use crate::lane::{ReplayEnd, scan_segment_for_replay_quarantining};
+        use crate::replay_floor::{FloorState, read_floor};
+        use nv_stx_format::object_meta::ObjectMetaV1;
+        use nv_stx_types::id::SecurityDomainId;
+        let plain = |error: PfError| ReplayScanError { error, stop: None };
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ).map_err(plain)?;
+        self.check_allocation(scope).map_err(plain)?;
+        let alloc = *scope.allocation.as_bytes();
+        let floor = if use_floor {
+            read_floor(self.root.as_fd(), &alloc, scope.allocation_generation)
+        } else {
+            FloorState::Absent
+        };
+        let mut out = ObjectMetaScan {
+            metas: Vec::new(),
+            scanned: Vec::new(),
+            skipped: 0,
+            torn: Vec::new(),
+            tail_unverified: Vec::new(),
+            damaged: Vec::new(),
+            quarantined: Vec::new(),
+            floor,
+        };
+        for id in self.segment_ids(&alloc).map_err(plain)? {
+            // E5: a settled segment is not read again (fail-safe: only a valid floor of this allocation skips)
+            if out.floor.loaded().is_some_and(|f| f.lists(&id)) {
+                out.skipped = out.skipped.saturating_add(1);
+                continue;
+            }
+            let here: Vec<u64> = quarantine
+                .iter()
+                .filter(|(s, _)| *s == id)
+                .map(|(_, o)| *o)
+                .collect();
+            let scan = scan_segment_for_replay_quarantining(
+                self.root.as_fd(),
+                &alloc,
+                &id,
+                self.reg.as_ref(),
+                &here,
+            )
+            .map_err(plain)?;
+            // a stop the caller quarantined: reported, never settled, never cut (SEAM-04 §3.19 step 3)
+            let mut held = false;
+            match scan.end {
+                ReplayEnd::Clean => {}
+                // SEAM-04 INV-PF-13: an incomplete write is absent, never listed and never a failed start
+                ReplayEnd::Torn { offset, code } => out.torn.push(ScanStop {
+                    segment_id: id,
+                    offset,
+                    code,
+                }),
+                ReplayEnd::TailUnverified { offset, code } => out.tail_unverified.push(ScanStop {
+                    segment_id: id,
+                    offset,
+                    code,
+                }),
+                ReplayEnd::Unsupported { offset, .. } if quarantine.contains(&(id, offset)) => {
+                    out.quarantined.push(ScanRegion {
+                        segment_id: id,
+                        offset,
+                        len: 0,
+                        record_id: None,
+                    });
+                    held = true;
+                }
+                ReplayEnd::Unsupported { offset, code } => {
+                    return Err(ReplayScanError {
+                        error: NvStxError::builder(code).build(),
+                        stop: Some(ScanStop {
+                            segment_id: id,
+                            offset,
+                            code,
+                        }),
+                    });
+                }
+            }
+            let Some(header) = scan.header else {
+                // a torn header block: created, never durable, so it holds nothing to replay (settled); a quarantined
+                // header holds unknown records, so it is never settled
+                if !held {
+                    out.scanned.push(id);
+                }
+                continue;
+            };
+            // SEAM-04 INV-PF-09: a segment of another tenant or namespace is never read for this scope (nor settled)
+            if header.tenant_id != *scope.tenant.as_bytes()
+                || header.namespace_id != *scope.namespace.as_bytes()
+            {
+                continue;
+            }
+            for r in &scan.carriers {
+                let malformed = || ReplayScanError {
+                    error: NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build(),
+                    stop: Some(ScanStop {
+                        segment_id: id,
+                        offset: r.locator.offset,
+                        code: pf::PF_FORMAT_UNSUPPORTED,
+                    }),
+                };
+                let c = r.carrier;
+                let (Ok(record_id), Ok(security_domain), Ok(staging_lease_id), Ok(meta)) = (
+                    RecordId::from_bytes(r.record_id),
+                    SecurityDomainId::from_bytes(header.security_domain_id),
+                    StagingLeaseId::from_bytes(r.staging_lease_id),
+                    ObjectMetaV1::decode(&r.object_meta),
+                ) else {
+                    if quarantine.contains(&(id, r.locator.offset)) {
+                        out.quarantined.push(ScanRegion {
+                            segment_id: id,
+                            offset: r.locator.offset,
+                            len: u64::from(r.locator.span_len),
+                            record_id: Some(r.record_id),
+                        });
+                        held = true;
+                        continue;
+                    }
+                    return Err(malformed());
+                };
+                // SEAM-04 INV-PF-11: the record verified complete; these are the values its receipt carried
+                let receipt = DurabilityReceipt {
+                    receipt_version: RECEIPT_VERSION,
+                    record_id,
+                    tenant: scope.tenant,
+                    namespace: scope.namespace,
+                    security_domain,
+                    node: self.cfg.node,
+                    locator: r.locator,
+                    allocation_generation: scope.allocation_generation,
+                    logical_length: c.logical_length,
+                    stored_length: c.stored_length,
+                    prefix_crc32c: r.locator.prefix_crc,
+                    payload_crc32c: c.payload_crc32c,
+                    representation: c.representation,
+                    flush_profile: self.cfg.flush_profile,
+                    qualification: self.cfg.qualification,
+                    sync_seq: 0,
+                    writer_epoch: header.writer_epoch,
+                    staging_lease_id,
+                    provider_digest: self.cfg.provider_digest,
+                    scope_capability: scope.capability,
+                };
+                out.metas.push((meta, receipt));
+            }
+            let region = |r: &crate::lane::ReplayRegion| ScanRegion {
+                segment_id: id,
+                offset: r.offset,
+                len: r.len,
+                record_id: r.record_id,
+            };
+            // never silent: a segment with damage, quarantined records or an unverified tail is reported, and stays
+            // unsettled (never on the floor) so every start reports it again until an operator acts or it is reclaimed
+            let unsettled = held
+                || !scan.damaged.is_empty()
+                || !scan.quarantined.is_empty()
+                || matches!(scan.end, ReplayEnd::TailUnverified { .. });
+            out.damaged.extend(scan.damaged.iter().map(region));
+            out.quarantined.extend(scan.quarantined.iter().map(region));
+            if !unsettled {
+                out.scanned.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Option (A), S6.20 E5: adds `settled` to the scope's replay floor and raises its commit-time bound to
+    /// `max_committed_at_ns`, by [`crate::replay_floor::write_floor`]'s atomic replace. The caller vouches that every
+    /// segment in `settled` is closed for appends and that every OBJECT_META carrier in it is settled: after the
+    /// start's replay, the segments that replay read ([`ObjectMetaScan::scanned`]); while serving, the segments
+    /// [`Self::take_retired`] answered once every PUT answered before that call has settled. `max_committed_at_ns` must
+    /// be at least the newest commit time of any OBJECT_META in them (the commit clock's latest).
+    ///
+    /// The new floor keeps the old one's segments (when it is a valid floor of this allocation at this generation;
+    /// otherwise it starts empty), adds `settled`, and drops every segment no longer on disk and every segment a lane
+    /// of this store still writes (never listed, whatever the caller says). Nothing to add and no higher bound: no
+    /// write. Returns whether it wrote.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, an allocation that does not match its `ALLOC.desc`, or a
+    /// missing `t/`; `PF_IO`, `PF_FLUSH_FAILED`; `PF_LENGTH_OVERFLOW` past the floor's entry bound. A failure leaves the
+    /// old floor (or the new one) in place: the next start only scans more.
+    #[cfg(feature = "object-meta")]
+    pub fn advance_replay_floor(
+        &self,
+        scope: &StoreScope,
+        settled: &[[u8; 16]],
+        max_committed_at_ns: i64,
+    ) -> Result<bool, PfError> {
+        use crate::replay_floor::{FloorState, read_floor, write_floor};
+        use nv_stx_format::replay_floor::ReplayFloorV1;
+        // SEAM-04 INV-PF-09: the floor names segments of the scope's own allocation only, under the scan's guard
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let _one = self.floor_lock.lock().map_err(|_| poisoned_lock())?;
+        let old = match read_floor(self.root.as_fd(), &alloc, scope.allocation_generation) {
+            FloorState::Loaded(f) => Some(f),
+            _ => None,
+        };
+        let mut present = self.segment_ids(&alloc)?;
+        present.sort_unstable();
+        // a segment some lane of this store still writes is never settled
+        let open: Vec<[u8; 16]> = self
+            .lanes
+            .lock()
+            .map_err(|_| poisoned_lock())?
+            .values()
+            .filter_map(|l| l.lock().ok().map(|l| l.header().segment_id))
+            .collect();
+        let mut segments: Vec<[u8; 16]> = old
+            .as_ref()
+            .map(|f| f.segments.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(settled.iter().copied())
+            .filter(|s| present.binary_search(s).is_ok() && !open.contains(s))
+            .collect();
+        segments.sort_unstable();
+        segments.dedup();
+        let max = old.as_ref().map_or(max_committed_at_ns, |f| {
+            f.max_committed_at_ns.max(max_committed_at_ns)
+        });
+        if let Some(f) = &old
+            && f.segments == segments
+            && f.max_committed_at_ns == max
+        {
+            return Ok(false);
+        }
+        let floor = ReplayFloorV1 {
+            allocation_id: alloc,
+            allocation_generation: scope.allocation_generation,
+            floor_seq: old.as_ref().map_or(1, |f| f.floor_seq.saturating_add(1)),
+            max_committed_at_ns: max,
+            segments,
+        };
+        write_floor(self.root.as_fd(), &floor)?;
+        Ok(true)
     }
 
     /// (WP-D0-13 task 6) [`EncodedStore::reclaim_dead_segment`], synchronously.

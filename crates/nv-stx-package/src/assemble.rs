@@ -120,10 +120,15 @@ fn text<'v>(v: &'v Value, path: &[&str]) -> Result<&'v str, AssembleError> {
         .ok_or_else(|| AssembleError::Record(format!("missing string {}", path.join("."))))
 }
 
-/// Whether a build is development-only: a `dev` profile, any `failpoint*` feature, or the caller's choice
-/// (MASTER_PLAN §9.5.13 task 3: "`development_only = true` for debug and failpoint builds").
+/// Whether a build is development-only: a `dev` profile, any `failpoint*` feature or `dev-failpoints` (the agent's
+/// feature, per SEAM-17 §3.18.6; WP-D1-11), or the caller's choice (MASTER_PLAN §9.5.13 task 3: "`development_only =
+/// true` for debug and failpoint builds").
 pub fn is_development_only(profile: &str, features: &[String], force: bool) -> bool {
-    force || profile == "dev" || features.iter().any(|f| f.starts_with("failpoint"))
+    force
+        || profile == "dev"
+        || features
+            .iter()
+            .any(|f| f.starts_with("failpoint") || f == "dev-failpoints")
 }
 
 /// Builds the unsigned manifest and the file list for one dist output (see the module doc).
@@ -285,5 +290,16 @@ mod tests {
         ));
         assert!(is_development_only("release", &[], true));
         assert!(!is_development_only("release", &["tls".into()], false));
+        // WP-D1-11: the agent's `dev-failpoints` marks the build; a name that only contains the word does not
+        assert!(is_development_only(
+            "release",
+            &["dev-failpoints".into()],
+            false
+        ));
+        assert!(!is_development_only(
+            "release",
+            &["no-dev-failpoints-here".into()],
+            false
+        ));
     }
 }

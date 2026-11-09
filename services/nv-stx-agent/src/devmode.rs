@@ -35,12 +35,17 @@
 //!   `revoke_development_capabilities`, before
 //!   `ProductionIneligible` is persisted. A root that cannot be created or reloaded in `Development` is a typed fault
 //!   ([`RootFault`]): the node stays in `Development` (the mode record is durable and is never rolled back) and
-//!   issuance is refused ([`DevMode::dev_root`]) until the next entry creates a new root. No route or CLI issues
-//!   leaves in this build (no DEV-0 caller); the status view carries no root field (SEAM-17 §3.18.3 has none), so the
-//!   trust domain and the root's SHA-256 fingerprint are logged at creation and at reload.
+//!   issuance is refused ([`DevMode::dev_root`]) until the next entry creates a new root. The one issuing caller is
+//!   `agent.svcadmit.local` ([`crate::service_admission`], WP-D3-17 B3: a supervised unit's leaf, issued on the card,
+//!   operator ruling q74 (c)); no route or CLI issues leaves. The status view carries no root field (SEAM-17
+//!   §3.18.3 has none), so the trust domain and the root's SHA-256 fingerprint are logged at creation and at reload.
 //! - **Lock order.** The state's lock, then the floors' (then the journal). A package verification takes the state's
 //!   read lock after its own lock and holds it across its stale-epoch check and its append, so a transition can never
 //!   land between the two.
+//! - **Armed failpoints** (WP-D1-11): the state holds the card's in-memory failpoint registry
+//!   ([`crate::mgmt::console::faults`]). Every durable transition clears it under the write lock, and
+//!   `dev.faults.arm` arms only under the read lock after checking `Development` at the request's epoch, so no fault
+//!   outlives the mode or epoch it was armed in. The registry's own lock is taken after the state's.
 //!
 //! **Preconditions** (SEAM-17 §3.18.2's eight names). Only `dedicated_card` has a live source in this build (the
 //! node.toml declaration read at start). Each other check rests on a stated build fact, given beside it:
@@ -79,6 +84,7 @@ use serde::Serialize;
 
 use crate::bootstrap_store::Journal;
 use crate::identity_floors::{JournalFloorStore, ModeWriteError, mode_records, persisted_mode};
+use crate::mgmt::console::faults::FaultRegistry;
 
 pub(crate) use audit::Peer;
 use audit::{ACTION_DISABLE, ACTION_ENABLE, DevEvent};
@@ -303,6 +309,10 @@ pub(crate) struct DevMode {
     /// it is created or reloaded, held in memory only (a restart in `Development` issues a new one), dropped with the
     /// root. Taken after `root` when both are held.
     agent: Mutex<Option<Arc<AgentIdentity>>>,
+    /// The armed failpoints (WP-D1-11; per SEAM-17 §3.18.6 "disarmed on … mode change or core restart"): process
+    /// memory, so a restart starts empty; every transition clears it under the state's write lock, and
+    /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`.
+    faults: FaultRegistry,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -371,6 +381,7 @@ impl DevMode {
             dev_identity,
             root: Mutex::new(RootSlot::Absent),
             agent: Mutex::new(None),
+            faults: FaultRegistry::default(),
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -490,13 +501,6 @@ impl DevMode {
     /// # Errors
     /// [`RootRefusal::NotInDevelopment`] outside `Development`; [`RootRefusal::Fault`] when the root is missing or
     /// damaged.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "S1.8 task 5: no DEV-0 route or CLI issues dev leaves; the issuing API is exercised by tests"
-        )
-    )]
     pub(crate) fn dev_root(&self) -> Result<Arc<DevRoot>, RootRefusal> {
         let state = self.read();
         // SEAM-13 INV-ID-17: a dev-* leaf is issued only in Development, never in a production or transitional state
@@ -556,8 +560,9 @@ impl DevMode {
     }
 
     /// The caller's wall-clock seconds, from the start's wall origin and the monotonic clock (the same source as the
-    /// audit stamps; the agent has no SEAM-06 trusted time yet).
-    fn now_s(&self) -> u64 {
+    /// audit stamps; the agent has no SEAM-06 trusted time yet). The root is created on it, so the local leaf issuance
+    /// of `agent.svcadmit.local` (WP-D3-17 B3) issues on it too.
+    pub(crate) fn now_s(&self) -> u64 {
         let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.wall_origin_ms.saturating_add(ms) / 1000
     }
@@ -634,6 +639,12 @@ impl DevMode {
         self.cell.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a transition would have to wait for a reader now (tests: a path holding the read lock blocks one).
+    #[cfg(test)]
+    pub(crate) fn transition_blocked(&self) -> bool {
+        self.cell.try_write().is_err()
+    }
+
     /// The state's read lock: a caller that must see no transition between a check and its append holds it across
     /// both (module doc, "Lock order").
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, ModeState> {
@@ -643,6 +654,26 @@ impl DevMode {
     /// The current state.
     pub(crate) fn state(&self) -> ModeState {
         *self.read()
+    }
+
+    /// The armed failpoints (WP-D1-11): `dev.faults.arm` arms into it holding [`Self::read`].
+    #[cfg(any(test, feature = "dev-failpoints"))]
+    pub(crate) fn faults(&self) -> &FaultRegistry {
+        &self.faults
+    }
+
+    /// Per SEAM-17 §3.18.6: a mode transition disarms every armed failpoint. Called under the write lock once the
+    /// transition's batch is durable.
+    fn disarm_faults(&self, to: ModeState) {
+        let n = self.faults.clear();
+        if n > 0 {
+            tracing::info!(
+                f.mode = to.mode.as_str(),
+                f.development_epoch = to.epoch.get(),
+                f.disarmed = n,
+                "development mode: armed failpoints disarmed at the transition"
+            );
+        }
     }
 
     fn now_ns(&self) -> i64 {
@@ -836,6 +867,8 @@ impl DevMode {
                     mode: rec.mode,
                     epoch: rec.development_epoch,
                 };
+                // every transition is durable here, under the write lock
+                self.disarm_faults(*cell);
                 Ok(*cell)
             }
             Err(e) => {

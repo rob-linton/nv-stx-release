@@ -49,10 +49,12 @@ use nv_stx_format::manifest::{
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
-    MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey,
-    OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey, RecordDirectoryKey, RecordOwnerKey,
-    ScopePurpose, StripeScope, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
+    ObjectVersionOrderKey, OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey,
+    RecordDirectoryKey, RecordOwnerKey, ScopePurpose, StripeScope, TxnOptions,
+    VersionReleaseRowKey, Versioned, commit_placed,
 };
+use nv_stx_metadata::records::object_tags::{ObjectTags, Tag};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, MetadataEntry, ObjectHead,
@@ -230,6 +232,9 @@ pub struct PublicationSet {
     pub release_key: VersionReleaseRowKey,
     /// The release row.
     pub release: VersionReleaseRow,
+    /// ObjectTags `0x15` and its body (S4.6), written expected-absent with the version; `None` for an untagged
+    /// version, which has no row.
+    pub tags: Option<(ObjectTagsKey, ObjectTags)>,
     /// ManifestPage `0x20`, the root page.
     pub page_key: ManifestPageKey,
     /// The SEAM-04 page bytes; `None` for an inline version (B4), which has no manifest.
@@ -1017,6 +1022,31 @@ pub(crate) fn version_rows(
             changed_at_ns: f.committed_at_ns,
             ..Default::default()
         },
+        // SEAM-07 INV-S3-11: the PUT's tag set as its own row, under the version's tail; encode_body applies the
+        // tag-set rule again, so a set GetObjectTagging would refuse is never written
+        tags: (!f.metadata.tags.is_empty()).then(|| {
+            (
+                ObjectTagsKey {
+                    bucket: bucket.bucket,
+                    key: key.clone(),
+                    generation: f.generation,
+                },
+                ObjectTags {
+                    bucket: bucket.bucket.as_bytes().to_vec(),
+                    key: key.as_bytes().to_vec(),
+                    generation: f.generation.as_bytes().to_vec(),
+                    tags: f
+                        .metadata
+                        .tags
+                        .iter()
+                        .map(|(k, v)| Tag {
+                            key: k.clone(),
+                            value: v.clone(),
+                        })
+                        .collect(),
+                },
+            )
+        }),
         page_key: ManifestPageKey {
             bucket: bucket.bucket,
             key: key.clone(),
@@ -1048,6 +1078,15 @@ fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
             !h.record.current.is_empty()
                 && h.record.current_kind == EntryKind::Object as i32
                 && h.record.summary.as_ref().is_some_and(|s| s.etag == *etag)
+        }),
+        // BENCH ARM (A): a current version of unknown age is never replaced
+        #[cfg(feature = "object-meta")]
+        PutCondition::HeadOlderThan(at) => head.is_none_or(|h| {
+            h.record.current.is_empty()
+                || h.record
+                    .summary
+                    .as_ref()
+                    .is_some_and(|s| s.last_modified_ns < *at)
         }),
     }
 }
@@ -1250,6 +1289,9 @@ async fn attempt<T: GuardedTxn + Send>(
     txn.put_if_revision(&set.version_key, &set.version, None)?;
     txn.put_if_revision(&set.order_key, &set.order, None)?;
     txn.put_if_revision(&set.release_key, &set.release, None)?;
+    if let Some((k, v)) = &set.tags {
+        txn.put_if_revision(k, v, None)?;
+    }
     // B4: an inline version writes no page and no directory entry; its bytes commit in the version row above
     if let Some(page) = &set.page {
         txn.put_if_revision(&set.page_key, page, None)?;

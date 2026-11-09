@@ -4,21 +4,34 @@
 //! 1. the `kms-mtls-v1` handshake (`nv_stx_identity::tls::kms_server_config`), then `verify_negotiated` before the
 //!    first frame is read (SEAM-15 INV-KEY-15);
 //! 2. `HELLO` → `HELLO_ACK` (or `SESSION_ERROR` and close);
-//! 3. `REQUEST` `AcquireLease` → `decide_lease` (SEAM-22 §3.10) over the stand-in view ([`crate::dev_state`]) →
-//!    `RESPONSE` with a `LeaseGrant` or a refusal status and its `ErrorStatus`, until the client closes.
+//! 3. `REQUEST` `AcquireLease` → `decide_lease` (SEAM-22 §3.10) over the state store's view at the next entry
+//!    (`Store::view`, a `StateView` of persisted state) → on `Granted`, `Store::record_lease` at that entry, then
+//!    `RESPONSE` with the `LeaseGrant`; otherwise a refusal status and its `ErrorStatus`, until the client closes.
+//!
+//! While the authority is sealed ([`run_sealed`]), the handshake runs the same way and the first `HELLO` or `REQUEST`
+//! is answered with `SESSION_ERROR` `KEY_UNAVAILABLE` (detail `sealed`): no key operation before unseal.
 //!
 //! Frames come and go through PR-A's codec (`nv_stx_kms_proto::frame`, `messages`), with its session limits: the
 //! header is checked before the body is allocated, `max_body` is the smaller of the client's and ours (64 KiB), and
 //! every refused frame is answered with the codec's `SESSION_ERROR` (none for a bad magic) before closing.
 //!
-//! **Decision only.** No key is generated or released: the policy admits only `prewrapped-pool`, so a grant carries
-//! no material and its frame never sets `SECRET_BODY`. Nothing is committed through consensus and no K1 audit record
-//! is written: granted leases live in this process's memory (the stand-in log), and `audit_ref` names the decision's
-//! position in it.
+//! **Entries.** Every decision runs at the entry one above the last applied one, under one lock (as a log would
+//! serialise them); the store's `applied` stamp is the starting point, so entry indices stay monotone across restarts
+//! (the store refuses a stale entry). A grant exists only once its lease record is committed in the store; a record
+//! that does not commit refuses the grant. A refusal writes nothing.
+//!
+//! **Decision only.** No key is generated or released: the genesis policy admits only `prewrapped-pool`, so a grant
+//! carries no material and its frame never sets `SECRET_BODY`. Nothing is committed through consensus and no K1 audit
+//! record is written: `audit_ref` names the entry's audit index.
+//!
+//! **Development stand-ins** (no source exists for them yet): the admission result is not verified (SEAM-13 check
+//! owed), so the session's admission ID is a digest of the presented result and its admitted role is `Storage`; the
+//! session must name a node and instance the store assigns to its namespace; admission and evidence run to one hour
+//! past receipt; the audit reserve tier is `Normal` (no K1 store); time is the wall clock ± 1 s; lease IDs come from
+//! `SystemRandom`.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,9 +41,11 @@ use nv_stx_errors::{ErrorCode, NvStxError, err, id, tel};
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::{NegotiatedSecurity, PeerAuthAlg, TlsProfile, verify_negotiated};
 use nv_stx_kms_core::policy::{
-    DenyDetail, DenyRow, KeyVersionState, LeaseDecision, LeaseKind, LeaseProposal, LeaseRecord,
-    Recipient, SessionFacts, decide_lease,
+    AuditIndex, AuditReserveTier, DenyDetail, DenyRow, KeyVersionState, LeaseDecision, LeaseKind,
+    LeaseProposal, LeaseRecord, Recipient, SessionFacts, StateView, decide_lease,
 };
+use nv_stx_kms_core::seal::unseal::UnsealedStore;
+use nv_stx_kms_core::state::{EntryContext, Store, ViewContext};
 use nv_stx_kms_proto::frame::{
     self, DEFAULT_MAX_BODY, FrameError, FrameHeader, HEADER_LEN, encode_frame,
 };
@@ -46,16 +61,23 @@ use nv_stx_kms_proto::registry::{KeyOps, KeyStatus, KmsClientRole, ReleaseMode};
 use nv_stx_locks::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_types::canon::Cbe;
 use nv_stx_types::generation::{InstanceGeneration, TimePolicyGeneration};
-use nv_stx_types::id::{KeyRequestId, LeaseId, NodeId};
+use nv_stx_types::id::{
+    AdmissionId, InstanceId, KeyAuthorityId, KeyRequestId, KmsMemberId, LeaseId, NodeId,
+};
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceRole;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use crate::dev_state::{DEV_MAX_TTL_MS, DevState, DevView};
-
 /// Bound on the handshake and on every later read and write of a session (an idle client is closed).
 pub(crate) const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest lease the development genesis policy grants (`kms-feasibility genesis`), announced in `HELLO_ACK`; the
+/// stored policy is what `decide_lease` applies.
+pub(crate) const DEV_MAX_TTL_MS: u32 = 900_000;
+/// The transport profile of every `kms-mtls-v1` session (SEAM-15 §3.12.2).
+const SESSION_PROFILE: &str = "hybrid-kms";
+/// Domain separation of the stand-in admission ID (a digest of the unverified admission result).
+const DEV_ADMISSION_LABEL: &[u8] = b"nv-stx-kms/dev-admission-id/v1";
 /// The development admission, evidence and feed horizon past receipt (stand-in: no verifier).
 const DEV_FACTS_MS: u64 = 3_600_000;
 /// Half-width of the development time interval (stand-in for SEAM-06 trusted time).
@@ -78,19 +100,86 @@ const LIMITS: wire::Limits = wire::Limits {
     max_body: DEFAULT_MAX_BODY,
 };
 
-/// What every session shares: where the stand-in state lives, the operator's separation statement, and the leases
-/// this process granted (the stand-in log; one lock serialises decisions, as a log would).
+/// What every session shares: the unsealed state store, the term and member of its entries, the operator's separation
+/// statement, and the last entry index applied (one lock serialises decisions and their writes, as a log would).
 pub(crate) struct Authority {
-    pub(crate) state_dir: PathBuf,
-    pub(crate) ausk_public: Vec<u8>,
+    pub(crate) store: Store,
+    /// The term of every entry: the store's last applied stamp's (the development authority's epoch).
+    pub(crate) term: u64,
+    /// The single development member that applies every entry.
+    pub(crate) member: KmsMemberId,
     pub(crate) separation: Separation,
-    pub(crate) leases: Mutex<Vec<LeaseRecord>>,
+    /// The last entry index applied, from the store's AuSK-authenticated `applied` stamp at open.
+    pub(crate) applied: Mutex<u64>,
 }
 
-impl Authority {
-    fn load(&self) -> Result<DevState, String> {
-        DevState::load(&self.state_dir, &self.ausk_public)
+impl core::fmt::Debug for Authority {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-22 INV-KMS-30: the store's own redacted form and the entry facts; no key byte, and no lock is taken
+        f.debug_struct("Authority")
+            .field("store", &self.store)
+            .field("term", &self.term)
+            .field("member", &self.member)
+            .field("separation", &self.separation)
+            .finish_non_exhaustive()
     }
+}
+
+// SEAM-18 INV-TEL-07: holds the unsealed store (its SEK source and AuSK signer, S5)
+impl nv_stx_telemetry::scope::NeverEmit for Authority {}
+
+impl Authority {
+    /// The authority of an unsealed store.
+    pub(crate) fn new(opened: UnsealedStore, separation: Separation) -> Authority {
+        Authority {
+            term: opened.applied.term(),
+            member: opened.applied.member_id(),
+            applied: Mutex::new(opened.applied.commit_index()),
+            store: opened.store,
+            separation,
+        }
+    }
+
+    pub(crate) fn authority_id(&self) -> KeyAuthorityId {
+        self.store.authority()
+    }
+
+    /// Entry `index` at the leader's time `now`; its K1 audit index is its index.
+    pub(crate) fn entry(&self, index: u64, now: QualifiedNow) -> EntryContext {
+        EntryContext {
+            stamp: AuthorityStamp::new(self.term, index, self.member),
+            audit: AuditIndex(index),
+            now,
+        }
+    }
+
+    /// A read view at entry `index` (audit tier `Normal`: no K1 store exists yet).
+    fn view_ctx(&self, index: u64, now: QualifiedNow) -> ViewContext {
+        ViewContext {
+            entry: self.entry(index, now),
+            audit_tier: AuditReserveTier::Normal,
+        }
+    }
+}
+
+/// The stand-in admission ID of a session (module docs): the first 16 bytes of SHA-256 over a label and the presented
+/// admission result, which is not verified yet.
+fn dev_admission_id(admission_result: &[u8]) -> Option<AdmissionId> {
+    let mut input = Vec::with_capacity(DEV_ADMISSION_LABEL.len() + admission_result.len());
+    input.extend_from_slice(DEV_ADMISSION_LABEL);
+    input.extend_from_slice(admission_result);
+    let d = digest(&SHA256, &input);
+    let bytes: [u8; 16] = d.as_ref().get(..16)?.try_into().ok()?;
+    AdmissionId::from_bytes(bytes).ok()
+}
+
+fn session_profile() -> Result<ProfileRef, String> {
+    Ok(ProfileRef {
+        id: SESSION_PROFILE
+            .parse()
+            .map_err(|e| format!("profile {SESSION_PROFILE}: {e:?}"))?,
+        version: 1,
+    })
 }
 
 /// How a session ended.
@@ -231,14 +320,16 @@ struct Admitted {
     scope: Option<wire::SessionScope>,
     role: KmsClientRole,
     instance_generation: InstanceGeneration,
-    state: DevState,
+    node: NodeId,
+    instance: InstanceId,
+    admission: AdmissionId,
     report: KeyTransportReport,
     max_body: u32,
 }
 
 /// The `KeyTransportReport` v2 of this session as the server observed it (SEAM-15 INV-KEY-20, INV-KEY-39).
 fn transport_report(
-    state: &DevState,
+    authority: KeyAuthorityId,
     neg: &NegotiatedSecurity,
     separation: Separation,
 ) -> Result<KeyTransportReport, String> {
@@ -249,8 +340,8 @@ fn transport_report(
     };
     // SEAM-15 INV-KEY-39: the observed values, the colocated custody and its development boundary
     KeyTransportReport::new(KeyTransportReportParts {
-        authority: state.authority,
-        profile: state.required.clone(),
+        authority,
+        profile: session_profile()?,
         transport: TransportKind::LocalUds,
         tls_version: neg.tls_version,
         cipher_suite: neg.cipher_suite,
@@ -295,51 +386,89 @@ impl Session<'_> {
             );
             return Err(KeyStatus::DevelopmentModeConflict);
         }
-        let state = self.auth.load().map_err(|e| {
-            tracing::error!(error = %e, "HELLO refused: the authority state cannot be loaded");
-            KeyStatus::KeyUnavailable
-        })?;
-        // Stand-in for the SEAM-13 admission check (owed): the admission result is not verified, and the session must
-        // name the development recipient's node and instance from the key state.
-        if hello.node_id != state.node.as_bytes() || hello.instance_id != state.instance.as_bytes()
-        {
-            tracing::warn!("HELLO refused: not the development recipient's node and instance");
-            return Err(KeyStatus::DeniedAdmission);
-        }
         let role = u8::try_from(hello.role)
             .ok()
             .and_then(KmsClientRole::from_code)
             .ok_or(KeyStatus::ProtocolViolation)?;
         let instance_generation = InstanceGeneration::new(hello.instance_generation)
             .ok_or(KeyStatus::ProtocolViolation)?;
-        let report = transport_report(&state, &self.neg, self.auth.separation).map_err(|e| {
+        let id16 = |b: &[u8]| <[u8; 16]>::try_from(b).ok();
+        let node = id16(&hello.node_id)
+            .and_then(|b| NodeId::from_bytes(b).ok())
+            .ok_or(KeyStatus::ProtocolViolation)?;
+        let instance = id16(&hello.instance_id)
+            .and_then(|b| InstanceId::from_bytes(b).ok())
+            .ok_or(KeyStatus::ProtocolViolation)?;
+        let admission =
+            dev_admission_id(&hello.admission_result).ok_or(KeyStatus::DeniedAdmission)?;
+        // Stand-in for the SEAM-13 admission check (owed): the admission result is not verified, and the session must
+        // name a node and instance the store assigns to its namespace, as storage.
+        let Some(scope) = hello
+            .scope
+            .as_ref()
+            .and_then(|s| s.namespace_scope().ok().flatten())
+        else {
+            tracing::warn!("HELLO refused: the development KMS serves namespace sessions only");
+            return Err(KeyStatus::DeniedAdmission);
+        };
+        let applied = *self.auth.applied.lock().map_err(|_| {
+            tracing::error!("HELLO refused: the entry lock is poisoned");
+            KeyStatus::KeyUnavailable
+        })?;
+        let at = qualified_now(node).map_err(|e| {
+            tracing::error!(error = %e, "HELLO refused: no time");
+            KeyStatus::KeyUnavailable
+        })?;
+        let view = self
+            .auth
+            .store
+            .view(self.auth.view_ctx(applied, at))
+            .map_err(|e| {
+                tracing::error!(code = e.code().unwrap_or("-"), error = %e, "HELLO refused: no store view");
+                KeyStatus::KeyUnavailable
+            })?;
+        let recipient = Recipient {
+            node_id: node,
+            admitted_role: ServiceRole::Storage,
+            role,
+            instance_id: instance,
+            instance_generation,
+            admission_id: admission,
+            client_spki_sha256: self.client_spki_sha256,
+        };
+        let assigned = view.instance_assigned(&scope, &recipient);
+        let revocation_seq = view.revocation_seq();
+        // SEAM-22 INV-KMS-05: a read that faulted never admits (the member is quarantined)
+        if let Some(fault) = view.fault() {
+            tracing::error!(code = fault.code().unwrap_or("-"), error = %fault, "HELLO refused: a store read failed");
+            return Err(KeyStatus::KeyUnavailable);
+        }
+        drop(view);
+        if !assigned {
+            tracing::warn!(
+                "HELLO refused: the node and instance are not assigned to the namespace"
+            );
+            return Err(KeyStatus::DeniedAdmission);
+        }
+        let authority = self.auth.authority_id();
+        let report = transport_report(authority, &self.neg, self.auth.separation).map_err(|e| {
             tracing::error!(error = %e, "HELLO refused: no transport report");
             KeyStatus::TransportProfileMismatch
         })?;
-        // SEAM-22 INV-KMS-05: a poisoned lease log has no trustworthy applied index, so HELLO is refused rather than
-        // stamped with a guessed one
-        let applied = self.auth.leases.lock().map(|l| l.len()).map_err(|_| {
-            tracing::error!("HELLO refused: the lease log lock is poisoned");
-            KeyStatus::KeyUnavailable
-        })?;
-        let stamp = AuthorityStamp::new(
-            state.term,
-            u64::try_from(applied).unwrap_or(u64::MAX),
-            state.member,
-        );
-        // The stand-in keeps no revocation item log, so a client behind (or ahead of) the sequence resyncs
-        let resync = hello.last_revocation_seq != state.revocation_seq.0;
+        let stamp = AuthorityStamp::new(self.auth.term, applied, self.auth.member);
+        // No revocation item log is kept yet, so a client behind (or ahead of) the sequence resyncs
+        let resync = hello.last_revocation_seq != revocation_seq.0;
         let ack = wire::HelloAck {
             version: Some(ProtocolVersion::CURRENT),
             accepted_features: 0,
-            authority_id: state.authority.as_bytes().to_vec(),
+            authority_id: authority.as_bytes().to_vec(),
             stamp: Some(wire::AuthorityStamp::from_typed(&stamp)),
             transport: Some(wire::TransportReport {
                 report: report.to_cbe_vec(),
             }),
             custody_profile: Some(wire::ProfileRef::from_typed(report.custody())),
             limits: Some(LIMITS),
-            revocation_seq: state.revocation_seq.0,
+            revocation_seq: revocation_seq.0,
             catch_up: Vec::new(),
             resync,
             server_time_unix_ms: wall_clock_ms()
@@ -351,14 +480,16 @@ impl Session<'_> {
             scope: hello.scope.clone(),
             role,
             instance_generation,
-            state,
+            node,
+            instance,
+            admission,
             report,
             max_body: hello.max_body.min(LIMITS.max_body),
         };
         Ok((ack, admitted))
     }
 
-    /// One `AcquireLease`: the decision over the stand-in view, as a `RESPONSE` body.
+    /// One `AcquireLease`: the decision over the store's view, as a `RESPONSE` body.
     fn acquire(&self, a: &Admitted, req: &wire::Request, body: &[u8]) -> wire::Response {
         match self.decide(a, req, body) {
             Ok(r) => r,
@@ -397,25 +528,20 @@ impl Session<'_> {
             .and_then(|b| KeyRequestId::from_bytes(b).ok())
             .ok_or("request_id")?;
         let scope: NamespaceScope = *domain.scope();
-        // re-read per request, so a revocation written since HELLO is seen (SEAM-22 INV-KMS-06)
-        let state = self.auth.load()?;
-        if state.authority != a.state.authority {
-            return Err("the authority changed under the session".to_owned());
-        }
-        let at = qualified_now(state.node)?;
+        let at = qualified_now(a.node)?;
         let until = at
             .upper()
             .checked_add_ms(DEV_FACTS_MS)
             .ok_or("development horizon out of range")?;
         let session = SessionFacts {
             recipient: Recipient {
-                node_id: state.node,
+                node_id: a.node,
                 // stand-in: the development recipient is admitted as storage (no SEAM-13 decision is read yet)
                 admitted_role: ServiceRole::Storage,
                 role: a.role,
-                instance_id: state.instance,
+                instance_id: a.instance,
                 instance_generation: a.instance_generation,
-                admission_id: state.admission,
+                admission_id: a.admission,
                 client_spki_sha256: self.client_spki_sha256,
             },
             admission_expires: until,
@@ -442,29 +568,51 @@ impl Session<'_> {
             requested_ttl_ms: acq.requested_ttl_ms,
             leader_received_at: at,
         };
-        let mut leases = self
+        // one entry at a time, one above the last applied (module docs "Entries")
+        let mut applied = self
             .auth
-            .leases
+            .applied
             .lock()
-            .map_err(|_| "the lease log lock is poisoned")?;
-        let view = DevView {
-            state: &state,
-            leases: &leases,
-            facts_until: until,
-        };
-        // SEAM-22 INV-KMS-05: the answer is the pure decision over the state view, and a grant is recorded before it
-        // is answered
+            .map_err(|_| "the entry lock is poisoned")?;
+        let index = applied.checked_add(1).ok_or("entry index overflow")?;
+        let ctx = self.auth.view_ctx(index, at);
+        let view = self
+            .auth
+            .store
+            .view(ctx)
+            .map_err(|e| format!("store view: {e}"))?;
+        // SEAM-22 INV-KMS-05: the answer is the pure decision over the persisted state at this entry (a revocation
+        // committed at an earlier entry is read here, INV-KMS-06), and a grant exists only once its record commits
         match decide_lease(&view, &proposal) {
             LeaseDecision::Granted {
                 record,
                 renew_after_ms,
             } => {
-                let grant = lease_grant(&state, &record, renew_after_ms)?;
-                leases.push(*record);
-                drop(leases);
+                let version_state = view
+                    .version(&scope, *record.key.key_id(), record.key.version())
+                    .map(|v| v.state);
+                if let Some(fault) = view.fault() {
+                    return Err(format!("store read: {fault}"));
+                }
+                drop(view);
+                let grant = lease_grant(version_state, &record, renew_after_ms)?;
+                if let Err(e) = self.auth.store.record_lease(&ctx.entry, &record) {
+                    drop(applied);
+                    let status = e.key_status().unwrap_or(KeyStatus::KeyUnavailable);
+                    tracing::error!(
+                        code = e.code().unwrap_or("-"),
+                        error = %e,
+                        status = status.name(),
+                        "AcquireLease refused: the lease record did not commit"
+                    );
+                    return Ok(refusal(status, None));
+                }
+                *applied = index;
+                drop(applied);
                 tracing::info!(
                     key_version = grant_version(&grant),
                     ttl_ms = grant.ttl_ms,
+                    entry = index,
                     "AcquireLease granted (decision only, no material)"
                 );
                 Ok(wire::Response {
@@ -474,7 +622,11 @@ impl Session<'_> {
                 })
             }
             LeaseDecision::Denied(status, detail) => {
-                drop(leases);
+                if let Some(fault) = view.fault() {
+                    tracing::error!(code = fault.code().unwrap_or("-"), error = %fault, "a store read failed");
+                }
+                drop(view);
+                drop(applied);
                 tracing::info!(status = status.name(), row = ?detail.row, "AcquireLease refused");
                 Ok(refusal(status, Some(detail)))
             }
@@ -487,18 +639,19 @@ fn grant_version(g: &wire::LeaseGrant) -> u64 {
     g.key_ref().map_or(0, |k| k.version().get())
 }
 
-/// The wire `LeaseGrant` of a committed record. No material: the grant is pool mode (module docs).
+/// The wire `LeaseGrant` of a granted record, given the state of its version in the same view. No material: the
+/// grant is pool mode (module docs).
 fn lease_grant(
-    state: &DevState,
+    version_state: Option<KeyVersionState>,
     record: &LeaseRecord,
     renew_after_ms: u32,
 ) -> Result<wire::LeaseGrant, String> {
-    let version_state = match state.version_state(&record.key) {
+    let version_state = match version_state {
         Some(KeyVersionState::Active) => VERSION_STATE_ACTIVE,
         Some(KeyVersionState::DecryptOnly) => VERSION_STATE_DECRYPT_ONLY,
         other => return Err(format!("a grant on a version in state {other:?}")),
     };
-    // stand-in: no durable K1 record exists; the reference is the decision's index in this process's lease log
+    // stand-in: no durable K1 record exists; the reference is the entry's K1 audit index
     let mut audit_ref = [0u8; 16];
     audit_ref
         .get_mut(8..)
@@ -538,9 +691,19 @@ fn session_error(
     status: KeyStatus,
     max_body: u32,
 ) -> Ended {
+    session_error_with(tls, status, "", max_body)
+}
+
+/// [`session_error`] with a `detail` (at most 256 bytes, never secret).
+fn session_error_with(
+    tls: &mut StreamOwned<ServerConnection, UnixStream>,
+    status: KeyStatus,
+    detail: &str,
+    max_body: u32,
+) -> Ended {
     let msg = Message::SessionError(wire::SessionError {
         status: u32::from(status.code()),
-        detail: String::new(),
+        detail: detail.to_owned(),
     });
     if let Err(e) = send(tls, 0, &msg, max_body) {
         tracing::warn!(error = %e, "SESSION_ERROR could not be sent");
@@ -554,13 +717,14 @@ fn close(tls: &mut StreamOwned<ServerConnection, UnixStream>) {
     let _ = tls.flush();
 }
 
-/// Serves one admitted connection to its end (module docs). `Err` is a session that failed before or outside the
-/// frame protocol (handshake, negotiated security, I/O): it is closed, never answered.
-pub(crate) fn run(
-    auth: &Authority,
+type ServerTls = StreamOwned<ServerConnection, UnixStream>;
+
+/// The `kms-mtls-v1` handshake every session starts with, sealed or not, and the negotiated-security check before any
+/// frame is read.
+fn handshake(
     cfg: Arc<ServerConfig>,
     sock: UnixStream,
-) -> Result<Ended, String> {
+) -> Result<(ServerTls, NegotiatedSecurity), String> {
     sock.set_read_timeout(Some(SESSION_IO_TIMEOUT))
         .and_then(|()| sock.set_write_timeout(Some(SESSION_IO_TIMEOUT)))
         .map_err(|e| format!("socket timeouts: {e}"))?;
@@ -572,13 +736,58 @@ pub(crate) fn run(
             .map_err(|e| format!("TLS handshake: {e}"))?;
     }
     // SEAM-15 INV-KEY-15: the version, group and suite are checked before the first frame is read
-    let neg = match verify_negotiated(&tls.conn, TlsProfile::KmsMtlsV1) {
-        Ok(n) => n,
+    match verify_negotiated(&tls.conn, TlsProfile::KmsMtlsV1) {
+        Ok(n) => Ok((tls, n)),
         Err(e) => {
             close(&mut tls);
-            return Err(format!("negotiated security refused: {e:?}"));
+            Err(format!("negotiated security refused: {e:?}"))
         }
-    };
+    }
+}
+
+/// The `SessionError.detail` of a sealed member's refusal (never secret).
+pub(crate) const SEALED_DETAIL: &str = "sealed";
+
+/// Serves one admitted connection while the authority is sealed ([`crate::serve`] "Sealed start"): the handshake as
+/// [`run`], then the first frame. `HELLO` and a `REQUEST` (`AcquireLease`) are key operations, refused with
+/// `KEY_UNAVAILABLE` (detail [`SEALED_DETAIL`]) and a log line that says sealed; any other frame is a protocol
+/// violation. Nothing of the state is read: a sealed member holds no store.
+pub(crate) fn run_sealed(cfg: Arc<ServerConfig>, sock: UnixStream) -> Result<Ended, String> {
+    let (mut tls, _neg) = handshake(cfg, sock)?;
+    let max_body = DEFAULT_MAX_BODY;
+    match read_frame(&mut tls, max_body) {
+        Ok(Inbound::Closed) => Ok(Ended::Closed { requests: 0 }),
+        Ok(Inbound::Frame(_, Message::Hello(_) | Message::Request(_), _)) => {
+            // SEAM-22 INV-KMS-14: a sealed member serves no key operation until k officer shares unseal it; its
+            // READY=1 means bound, never unsealed
+            tracing::warn!(
+                status = "KEY_UNAVAILABLE",
+                "kms.local: the authority is sealed; key operation refused"
+            );
+            Ok(session_error_with(
+                &mut tls,
+                KeyStatus::KeyUnavailable,
+                SEALED_DETAIL,
+                max_body,
+            ))
+        }
+        Ok(Inbound::Frame(..)) => Ok(session_error(
+            &mut tls,
+            KeyStatus::ProtocolViolation,
+            max_body,
+        )),
+        Err(e) => refused_frame(&mut tls, e, max_body),
+    }
+}
+
+/// Serves one admitted connection to its end (module docs). `Err` is a session that failed before or outside the
+/// frame protocol (handshake, negotiated security, I/O): it is closed, never answered.
+pub(crate) fn run(
+    auth: &Authority,
+    cfg: Arc<ServerConfig>,
+    sock: UnixStream,
+) -> Result<Ended, String> {
+    let (mut tls, neg) = handshake(cfg, sock)?;
     let client_spki_sha256 = tls
         .conn
         .peer_certificates()

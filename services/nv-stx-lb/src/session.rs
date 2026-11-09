@@ -929,6 +929,10 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
     if kind == SessionKind::Exec && relay::offered() {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
     }
+    // D36 (c): an exec session posts a PutObject's first windows with its Dispatch when storage offers bit 20 and a cap
+    if kind == SessionKind::Exec {
+        supported = supported.with(Feature::EXEC_EARLY_WINDOWS);
+    }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Lb,
@@ -986,6 +990,9 @@ pub(crate) struct StorageFacts {
     pub(crate) device_admission: AdmissionId,
     /// Key 33 of storage's verified decision.
     pub(crate) service_key_spki_sha256: [u8; 32],
+    /// (D36 (c)) Storage's HELLO `max_early_windows` (validated: at most `MAX_EARLY_WINDOWS`); used only with bit 20
+    /// negotiated.
+    pub(crate) early_cap: u32,
 }
 
 /// A refusal of storage's identity: the rule and the SEAM-13 code.
@@ -1096,6 +1103,7 @@ fn verify_storage(
         node_id,
         device_admission,
         service_key_spki_sha256: svc.service_key_spki_sha256,
+        early_cap: h.max_early_windows,
     };
     Ok(VerifiedStorage {
         facts,
@@ -1544,6 +1552,9 @@ pub(crate) struct ExecPeer {
     pub(crate) hop: Hop,
     /// (operator q44 R-E) The session's bound GET relay pool; `None`: every GET of the session is inline.
     pub(crate) relay: Option<Arc<relay::Relay>>,
+    /// (D36 (c)) The most windows a PutObject of this session may post before `Accepted`: storage's HELLO cap with bit
+    /// 20 negotiated, else 0.
+    pub(crate) early_windows: u32,
 }
 
 /// The hop between the lb and the storage worker of a session (operator q44 R-D, 7 November 2026 20:07). On the
@@ -1593,6 +1604,11 @@ impl Ready {
             own_admission,
             relay,
         } = self;
+        let early_windows = if negotiated.features.contains(Feature::EXEC_EARLY_WINDOWS) {
+            storage.early_cap
+        } else {
+            0
+        };
         (
             Live { conn, negotiated },
             ExecPeer {
@@ -1604,6 +1620,7 @@ impl Ready {
                 // a Ready session's socket is a SeqpacketSocket: AF_UNIX, so its peer is on this machine
                 hop: Hop::SameMachine,
                 relay,
+                early_windows,
             },
         )
     }
@@ -1946,6 +1963,8 @@ fn build_hello(
             .map(|c| c.as_ref().to_vec())
             .collect(),
         cap_key_share: share.to_vec(),
+        // D36 (c): only a storage worker holds early windows
+        max_early_windows: 0,
     }
 }
 

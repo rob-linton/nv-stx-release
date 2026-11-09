@@ -149,6 +149,10 @@ enum Kind {
     /// XO ruling R2: a unary key DELETE of the generation the lb resolved (`DeleteTarget.generation`): no `Accepted`,
     /// no stream event, then `Completed`.
     Delete { generation: Vec<u8> },
+    /// (S4.6 tagging slice 2) A unary Put/DeleteObjectTagging of the generation the lb resolved
+    /// (`MetadataTarget.generation`): no `Accepted`, no stream event, then `Completed`. Idempotent and generation-bound,
+    /// so a lost session takes the single alternate as a DELETE does.
+    Metadata { generation: Vec<u8> },
     /// Bucket ops: a unary CreateBucket or DeleteBucket (`TargetIdentity::Bucket`): no `Accepted`, no stream event,
     /// then `Completed` with `BucketDone`.
     Bucket,
@@ -156,6 +160,10 @@ enum Kind {
     /// event, then `Completed` with `PrincipalDone`. Never re-sent once dispatched: storage mints new IDs each time, so
     /// a re-sent create could make a second principal.
     Principal,
+    /// (S4.6 writer locks, pilot) A unary WriterLock Acquire, Heartbeat or Release (`TargetIdentity::WriterLock`): no
+    /// `Accepted`, no stream event, then `Completed` with `WriterLockDone`. Never re-sent once dispatched: a re-sent
+    /// acquire that had committed meets its own lock (`LK_LOCK_HELD`), and the token it minted would be lost.
+    WriterLock,
     /// Pilot multipart: a unary Create or Abort of `upload_id`; its `Completed` is `Meta` naming it.
     Upload { upload_id: Vec<u8> },
     /// Pilot multipart: a unary CompleteMultipartUpload publishing `generation`; its `Completed` is `Committed`.
@@ -181,6 +189,10 @@ pub struct Operation {
     inline: bool,
     bytes: u64,
     accepted: Option<(px::ExecutionRef, Vec<u8>)>,
+    /// (D36 (c), feature bit 20) The windows this PUT's `Dispatch` declared it posts before `Accepted` (k), and how
+    /// many it has posted so far.
+    early: u32,
+    early_posted: u32,
 }
 
 impl Operation {
@@ -268,6 +280,12 @@ impl Operation {
         Self::new(scope, Kind::Delete { generation })
     }
 
+    /// (S4.6 tagging slice 2) A unary Put/DeleteObjectTagging of `generation`, the current version the lb resolved and
+    /// the token binds; storage writes it only while that generation is still current.
+    pub fn metadata(scope: proto::EnvelopeScope, generation: Vec<u8>) -> Self {
+        Self::new(scope, Kind::Metadata { generation })
+    }
+
     /// A unary bucket operation (bucket ops PR2b: CreateBucket).
     pub fn bucket(scope: proto::EnvelopeScope) -> Self {
         Self::new(scope, Kind::Bucket)
@@ -276,6 +294,11 @@ impl Operation {
     /// (S1.14 task 3) A unary CreateTenantPrincipal.
     pub fn principal(scope: proto::EnvelopeScope) -> Self {
         Self::new(scope, Kind::Principal)
+    }
+
+    /// (S4.6 writer locks) A unary WriterLock Acquire, Heartbeat or Release.
+    pub fn writer_lock(scope: proto::EnvelopeScope) -> Self {
+        Self::new(scope, Kind::WriterLock)
     }
 
     fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
@@ -287,7 +310,39 @@ impl Operation {
             inline: false,
             bytes: 0,
             accepted: None,
+            early: 0,
+            early_posted: 0,
         }
+    }
+
+    /// (D36 (c), feature bit 20) A single-shot PUT's `Dispatch` declares `early_windows` k: the service may post windows
+    /// 0..k before `Accepted`, and `Accepted` must then carry `first_granted_seq` k. Before the `Dispatch` is sent
+    /// (`Selecting` or `Reserving`, or `Dispatched` with nothing posted); k = 0 turns it off.
+    pub fn early_windows(&mut self, k: u32) -> Result<(), OrderError> {
+        self.expect(
+            "early_windows",
+            &[State::Selecting, State::Reserving, State::Dispatched],
+        )?;
+        if k != 0 && (self.target() != TargetKind::Put || k > crate::hello::MAX_EARLY_WINDOWS) {
+            return Err(OrderError::NotNow {
+                input: "early_windows (not a single-shot PUT, or above MAX_EARLY_WINDOWS)",
+                state: self.state,
+            });
+        }
+        if self.early_posted != 0 {
+            return Err(OrderError::NotNow {
+                input: "early_windows after an early window",
+                state: self.state,
+            });
+        }
+        self.early = k;
+        Ok(())
+    }
+
+    /// Early windows already posted to this attempt's worker: they are never resent (D36 (c), nv-stx8 C4), so a
+    /// rejection before `Accepted` ends the operation instead of reselecting.
+    fn early_sent(&self) -> bool {
+        self.early_posted != 0
     }
 
     /// The current state.
@@ -311,8 +366,10 @@ impl Operation {
             Kind::Put { part: None, .. } => TargetKind::Put,
             Kind::Put { part: Some(_), .. } => TargetKind::Part,
             Kind::Delete { .. } => TargetKind::Delete,
+            Kind::Metadata { .. } => TargetKind::Metadata,
             Kind::Bucket => TargetKind::Bucket,
             Kind::Principal => TargetKind::Principal,
+            Kind::WriterLock => TargetKind::WriterLock,
             Kind::Upload { .. } => TargetKind::Upload,
             Kind::Complete { .. } => TargetKind::Complete,
         }
@@ -323,8 +380,10 @@ impl Operation {
         matches!(
             self.kind,
             Kind::Delete { .. }
+                | Kind::Metadata { .. }
                 | Kind::Bucket
                 | Kind::Principal
+                | Kind::WriterLock
                 | Kind::Upload { .. }
                 | Kind::Complete { .. }
         )
@@ -400,6 +459,10 @@ impl Operation {
                 input: "rejected_before_accepted(OK)",
                 state: self.state,
             }),
+            // D36 (c): the body's first windows went to this worker and are not resent: no alternate
+            other if self.early_sent() => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::Status(other))))
+            }
             // Rejected before execution: reselect with a new route_attempt, using the single alternate.
             RpcStatus::StaleGeneration | RpcStatus::Draining | RpcStatus::DeclinedIneligible => {
                 Ok(self.alternate())
@@ -415,13 +478,26 @@ impl Operation {
     /// abandoned at its staging-lease expiry.
     pub fn dispatch_timeout(&mut self) -> Result<(px::Cancel, Step), OrderError> {
         self.expect("dispatch_timeout", &[State::Dispatched])?;
-        Ok((cancel(CANCEL_DEADLINE), self.alternate()))
+        // D36 (c): early windows are never resent, so no alternate after them
+        let step = if self.early_sent() {
+            self.finish(State::Failed, Step::Fail(Failure::Deadline))
+        } else {
+            self.alternate()
+        };
+        Ok((cancel(CANCEL_DEADLINE), step))
     }
 
     /// `Accepted` arrived (§3.9). For a GET the `HeadConfirm` must be the resolved head (§3.13); a mismatch cancels.
     pub fn on_accepted(&mut self, a: &px::Accepted) -> Result<Step, OrderError> {
         self.expect("on_accepted", &[State::Dispatched])?;
         exec::validate_accepted(a, self.target(), &self.scope).map_err(OrderError::Invalid)?;
+        // D36 (c): the worker names the k early windows it holds, and grants only after them (nv-stx's item 4)
+        if a.first_granted_seq != self.early || a.windows.iter().any(|w| w.window_seq < self.early)
+        {
+            return Err(OrderError::Invalid(ExecError::Inconsistent {
+                rule: "Accepted.first_granted_seq is the Dispatch's early_windows, and no grant is below it",
+            }));
+        }
         let exec_ref = a
             .exec
             .clone()
@@ -475,8 +551,10 @@ impl Operation {
             Kind::Put { .. } => Ok(self.finish(State::Streaming, Step::Continue)),
             // validate_accepted refuses every Accepted of a unary operation; never reached
             Kind::Delete { .. }
+            | Kind::Metadata { .. }
             | Kind::Bucket
             | Kind::Principal
+            | Kind::WriterLock
             | Kind::Upload { .. }
             | Kind::Complete { .. } => Err(OrderError::Invalid(ExecError::BodyMismatch)),
         }
@@ -541,6 +619,18 @@ impl Operation {
 
     /// PUT: the lb posted a window of `len` bytes at `offset` (its own `WindowPosted`, before `StreamEnd`).
     pub fn window_posted(&mut self, offset: u64, len: u32) -> Result<Step, OrderError> {
+        // D36 (c): before Accepted, only the Dispatch's k early windows
+        if self.state == State::Dispatched && self.early_posted < self.early {
+            if len == 0 {
+                return Err(OrderError::Bytes {
+                    rule: "a window is never empty",
+                });
+            }
+            self.advance(offset, len, None)?;
+            // below `early`, a u32: never wraps
+            self.early_posted = self.early_posted.saturating_add(1);
+            return Ok(Step::Continue);
+        }
         self.expect("window_posted", &[State::Streaming])?;
         if !matches!(
             self.kind,
@@ -695,8 +785,10 @@ impl Operation {
             Kind::Put { .. } => State::PermitSent,
             // unary: the terminal answer to the Dispatch itself
             Kind::Delete { .. }
+            | Kind::Metadata { .. }
             | Kind::Bucket
             | Kind::Principal
+            | Kind::WriterLock
             | Kind::Upload { .. }
             | Kind::Complete { .. } => State::Dispatched,
         };
@@ -705,8 +797,9 @@ impl Operation {
         exec::validate_completed(c, self.target(), &commit_id).map_err(OrderError::Invalid)?;
         // XO ruling R2: a DELETE removes exactly the generation it was dispatched for, and an unversioned bucket's
         // version is "null" (an empty public version ID)
+        // S4.6 tagging slice 2: a Metadata write likewise names exactly the version it was dispatched for
         if let (
-            Kind::Delete { generation },
+            Kind::Delete { generation } | Kind::Metadata { generation },
             Some(px::Outcome {
                 kind: Some(px::outcome::Kind::Committed(o)),
             }),
@@ -824,12 +917,17 @@ impl Operation {
             (Kind::Principal, State::Dispatched) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
             }
+            // S4.6 writer locks: a dispatched lock operation may have committed (an acquire's token would be lost), so
+            // it is never re-sent; the outcome is unknown
+            (Kind::WriterLock, State::Dispatched) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
+            }
             // Before execution: reselect, using the alternate (rows 1, 4). A DELETE's Dispatch may have committed: the
             // alternate re-sends the same generation-bound target, which storage commits only while that generation is
             // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
             (_, State::Reserving | State::Dispatched) => Ok(self.alternate()),
             // A DELETE never leaves Dispatched but to a terminal state
-            (Kind::Delete { .. }, s) => Err(OrderError::NotNow {
+            (Kind::Delete { .. } | Kind::Metadata { .. }, s) => Err(OrderError::NotNow {
                 input: "session_lost (DELETE)",
                 state: s,
             }),
@@ -839,12 +937,13 @@ impl Operation {
                 state: s,
             }),
             // A multipart unary operation likewise
-            (Kind::Upload { .. } | Kind::Complete { .. } | Kind::Principal, s) => {
-                Err(OrderError::NotNow {
-                    input: "session_lost (unary)",
-                    state: s,
-                })
-            }
+            (
+                Kind::Upload { .. } | Kind::Complete { .. } | Kind::Principal | Kind::WriterLock,
+                s,
+            ) => Err(OrderError::NotNow {
+                input: "session_lost (unary)",
+                state: s,
+            }),
             // Row 6: payload windows sent and no permit: the lb never buffers the body to replay it.
             (Kind::Put { .. }, _) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::SessionLostBeforePermit)))
