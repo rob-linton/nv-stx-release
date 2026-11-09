@@ -69,7 +69,23 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
+    Ok(read_exec_facts_at(store, stand_ins, scope, bucket).await?.0)
+}
+
+/// [`read_exec_facts`], also returning the fresh TSO the snapshot read at ([`PolicySnapshot::read_ts`]; `None` for a
+/// store that takes none). S6.22 slice A: a one-sync PUT's order stamp, taken after the PUT registered its pending
+/// place, so every guard of the PUT is decided at that same timestamp.
+///
+/// # Errors
+/// As [`read_exec_facts`].
+pub async fn read_exec_facts_at<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: Option<BucketId>,
+) -> Result<(ExecFacts, Option<u64>), MdError> {
     let mut snap = store.snapshot().await?;
+    let ts = snap.read_ts();
     let mut snap = Prefetch::new(&mut snap);
     let bucket_key = bucket.map(|id| BucketRecordKey { bucket: id }.encode_in(scope));
     prime_view(
@@ -80,7 +96,7 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
         &[],
     )
     .await?;
-    facts_in(&mut snap, stand_ins, scope, bucket).await
+    Ok((facts_in(&mut snap, stand_ins, scope, bucket).await?, ts))
 }
 
 /// The raw snapshot [`read_exec_facts_held`] read the view at, held so that the same request's object reads (the GET

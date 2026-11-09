@@ -1652,9 +1652,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         self.outcome == Outcome::Pending
             && self.part.is_none()
             && matches!(self.req.conditional, PutCondition::None)
-            // S4.6 tagging (#1626): OBJECT_META carries no tag set, so a crash replay could not rebuild one; a tagged
-            // PUT keeps the synchronous publication
-            && self.req.metadata.tags.is_empty()
             && ready.inline().is_none()
             && chunk_count(ready.receipts().len()) == 0
             && raw
@@ -1668,22 +1665,36 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
-    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, the principal at most
-    /// `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value; each record 96).
+    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
+    /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
+    /// each tag 4 + key + value; each record 96). A PUT that does not fit is never held, so it takes the synchronous
+    /// publication (two syncs) and is never refused for it. A tag the codec cannot carry does not fit either: S3
+    /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
+    /// `object_meta::MAX_TAG_KEY` (a held PUT whose value does not encode is refused, `permit_early`).
     #[cfg(feature = "bed-config-source")]
     fn object_meta_fits(&self, records: usize) -> bool {
+        use nv_stx_format::object_meta::{MAX_TAG_KEY, MAX_TAG_VALUE, MAX_TAGS};
         let m = &self.req.metadata;
+        if m.tags.len() > MAX_TAGS
+            || m.tags
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.len() > MAX_TAG_KEY || v.len() > MAX_TAG_VALUE)
+        {
+            return false;
+        }
         let entries: usize = m
             .user_metadata
             .iter()
             .map(|(n, v)| 4 + n.len() + v.len())
             .sum();
+        let tags: usize = m.tags.iter().map(|(k, v)| 4 + k.len() + v.len()).sum();
         let len = nv_stx_format::object_meta::FIXED
             + nv_stx_format::object_meta::MAX_PRINCIPAL
             + 64
             + self.req.key.as_bytes().len()
             + m.content_type.len()
             + entries
+            + tags
             + 96 * records;
         len <= nv_stx_format::object_meta::MAX_OBJECT_META_LEN
     }
@@ -1760,11 +1771,17 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .map_err(|_| internal(PutCheck::Order))
     }
 
-    /// Option (A): this PUT's OBJECT_META value, naming the record that carries it as the whole object (1-sync: no
-    /// record list). `None` when it does not encode (a bound).
+    /// Option (A): this PUT's OBJECT_META value (v2), naming the record that carries it as the whole object (1-sync: no
+    /// record list), with the request ID and `audit_event_id`, the T1 event's ID drawn before the answer, so the
+    /// replay writes that very event. `None` when it does not encode (a bound).
     #[cfg(feature = "bed-config-source")]
-    fn object_meta_value(&self, etag: &[u8], committed_at_ns: i64) -> Option<Vec<u8>> {
-        use nv_stx_format::object_meta::ObjectMetaV1;
+    fn object_meta_value(
+        &self,
+        etag: &[u8],
+        committed_at_ns: i64,
+        audit_event_id: AuditEventId,
+    ) -> Option<Vec<u8>> {
+        use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
         let ready = self.ready.as_ref()?;
         let meta = ObjectMetaV1 {
             bucket: *self.req.bucket.as_bytes(),
@@ -1783,8 +1800,15 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // context for it (small-put-parity-replay.md §4)
             principal: nv_stx_types::Cbe::to_cbe_vec(self.ctx.principal()),
             user_metadata: self.req.metadata.user_metadata.clone(),
+            // S4.6 (E3a): the acked tag set rides the same fdatasync, so the replay publishes it (never none)
+            tags: self.req.metadata.tags.clone(),
             records: Vec::new(),
             carrier_is_object: true,
+            // SEAM-18 INV-TEL-02: the T1 event's non-derivable inputs ride the data fdatasync (no extra write or sync)
+            audit: Some(MetaAudit {
+                request_id: *self.ctx.request_id().as_bytes(),
+                audit_event_id: *audit_event_id.as_bytes(),
+            }),
         };
         meta.encode().ok()
     }
@@ -1804,7 +1828,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         peer_admission: AdmissionRef,
         p: &px::FinalValidationPermit,
         audit: px::AuditEvidence,
-        committed_at_ns: i64,
         at: Instant,
     ) -> Early
     where
@@ -1817,10 +1840,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let (scope, bucket) = self.read_scope();
         let t = super::spans::Timer::start();
         let view = reads
-            .view(&session.peer, peer_admission, scope, Some(bucket))
+            .view_at(&session.peer, peer_admission, scope, Some(bucket))
             .await;
         t.end("cp019.permit_view", view.is_ok());
-        let view = view.ok();
+        let (view, order_ts) = match view {
+            Ok((v, ts)) => (Some(v), ts),
+            Err(_) => (None, None),
+        };
         // PILOT (D9-4): step 6 over the admitted guard digest, as permit_over_reads' unfolded path
         let pilot = view
             .as_ref()
@@ -1831,6 +1857,19 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok(None) => return Early::Answer(PutAnswer::Ignored),
             Err(r) => return Early::Answer(PutAnswer::Refused(r)),
         };
+        // S6.22 slice A: the order stamp is the permit view's own TSO, read after this PUT registered its pending place
+        // (`BenchPut::start`), so the PUT is ordered after every PUT answered before it began, and its guards were
+        // decided at that same timestamp. A view without one (no TSO) is refused retryable, never stamped from a clock.
+        let Some(order_ts) = order_ts else {
+            let r = refusal(
+                PutCheck::Engine,
+                RpcStatus::AuthorityUnavailable,
+                NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+                false,
+            );
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        };
+        let committed_at_ns = super::route_put::ordered_at_ns(order_ts);
         self.early_answer(prepared, audit, committed_at_ns).await
     }
 
@@ -1854,7 +1893,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             let r = internal(PutCheck::Audit);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         }
-        // the IDs publish_folded draws, drawn here, before the answer
+        // SEAM-18 INV-TEL-02: ruling A5's pre-ack site; the T1 outbox reserve tier is read here once SEAM-03's budget exists
+        // the IDs publish_folded draws, drawn here, before the answer (the T1 event's ID rides the OBJECT_META, E3)
         let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id)) = (
             ids::mint::<Storage, AuditEventKind>(&mut self.entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
@@ -1869,7 +1909,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(feature = "bed-config-source")]
         {
             let marked = if self.deferred.is_some() {
-                match self.object_meta_value(&prepared.etag, committed_at_ns) {
+                match self.object_meta_value(&prepared.etag, committed_at_ns, audit_event_id) {
                     Some(meta) => self.flush_deferred(Some(meta)).await,
                     None => Err(internal(PutCheck::Engine)),
                 }

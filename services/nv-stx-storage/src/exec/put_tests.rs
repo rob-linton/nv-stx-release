@@ -120,6 +120,11 @@ struct MemStore {
     written: Mutex<Vec<Written>>,
     /// BENCH ARM (A): the OBJECT_META TLV value (type 0x0008) of each record that carries one, with its record ID.
     metas: Mutex<Vec<(RecordId, Vec<u8>)>>,
+    /// E3: the receipt of each record that carries an OBJECT_META, in `metas` order (what a CP-014 scan rebuilds).
+    meta_receipts: Mutex<Vec<DurabilityReceipt>>,
+    /// E3a: every TLV of each record that carries an OBJECT_META, in `metas` order (a test rewrites the carrier into a
+    /// real CP-014 store with the product's own PROFILE_CONTEXT).
+    meta_tlvs: Mutex<Vec<Vec<nv_stx_format::record::Tlv>>>,
 }
 
 impl EncodedStore for MemStore {
@@ -133,13 +138,14 @@ impl EncodedStore for MemStore {
         for r in batch.records {
             let n = w.len() as u64;
             w.push((r.record_id, r.payload.to_vec(), *r.staging_lease.as_bytes()));
-            if let Some(t) = r.tlvs.iter().find(|t| t.typ == 0x0008) {
+            let meta = r.tlvs.iter().find(|t| t.typ == 0x0008);
+            if let Some(t) = meta {
                 self.metas
                     .lock()
                     .unwrap()
                     .push((r.record_id, t.value.clone()));
             }
-            out.push(DurabilityReceipt {
+            let receipt = DurabilityReceipt {
                 receipt_version: 1,
                 record_id: r.record_id,
                 tenant: scope.tenant,
@@ -168,7 +174,12 @@ impl EncodedStore for MemStore {
                 staging_lease_id: r.staging_lease,
                 provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
                 scope_capability: scope.capability,
-            });
+            };
+            if meta.is_some() {
+                self.meta_receipts.lock().unwrap().push(receipt.clone());
+                self.meta_tlvs.lock().unwrap().push(r.tlvs.to_vec());
+            }
+            out.push(receipt);
         }
         Ok(out)
     }
@@ -2283,6 +2294,7 @@ mod bed_rerun {
             use std::sync::{Arc, Condvar, Mutex};
 
             use nv_stx_object_io::pipeline::engine::PutCondition;
+            use nv_stx_types::id::{AuditEventId, RequestId};
 
             use crate::exec::bench_ack::{BenchAck, BenchPut, BgPublish, READ_BARRIER};
             use crate::exec::put::Early;
@@ -2300,6 +2312,9 @@ mod bed_rerun {
                 cv: Condvar,
                 seen: Mutex<Vec<Published>>,
                 live: Option<Arc<Reclaimer>>,
+                /// E3: each publication's T1 `io.object.published` inputs, `(event_id, request_id)` (the event's
+                /// `trace_id` is its request ID, `published_audit::event`).
+                events: Mutex<Vec<(AuditEventId, RequestId)>>,
             }
 
             impl Held {
@@ -2336,6 +2351,10 @@ mod bed_rerun {
                         req.etag.clone(),
                         live,
                     ));
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push((req.audit_event_id, req.ctx.request_id()));
                     Ok(PublishOutcome {
                         generation: req.put.generation,
                         version_seq: 1,
@@ -2373,6 +2392,9 @@ mod bed_rerun {
                     publisher: Arc::clone(held) as Arc<dyn BgPublish>,
                     live: live.cloned(),
                     rt: rt.handle().clone(),
+                    // nothing armed: the product's behaviour
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
                 }
             }
 
@@ -2397,6 +2419,19 @@ mod bed_rerun {
                 limits: EngineLimits,
                 store: &MemStore,
             ) -> Result<px::Completed, PutFailure> {
+                serve_bench_target(script, publisher, bench, rt, limits, store, |_| {})
+            }
+
+            /// [`serve_bench_on`] with the Dispatch's `PutTarget` edited by `edit` first (its metadata, E3's fit).
+            fn serve_bench_target(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                limits: EngineLimits,
+                store: &MemStore,
+                edit: impl FnOnce(&mut px::PutTarget),
+            ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
                 let mut fx = Fx::from(spec());
@@ -2404,6 +2439,14 @@ mod bed_rerun {
                 let mut env =
                     put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
                 set_attempt(&mut env, 1);
+                if let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut()
+                    && let Some(px::target_identity::Kind::Put(t)) =
+                        d.target.as_mut().and_then(|t| t.kind.as_mut())
+                {
+                    edit(t);
+                } else {
+                    panic!("harness: put_with builds a PUT Dispatch");
+                }
                 let a = admitted(fx.admit(&env, fx.at(1)));
                 let meters = PutMeters::default();
                 route_put_with(
@@ -2539,6 +2582,1957 @@ mod bed_rerun {
                 assert!(ack.wait_bucket(b, READ_BARRIER));
                 assert_eq!(held.seen().len(), 1, "published in the background");
                 assert_eq!(sync.count(), 0);
+            }
+
+            /// S6.20 E3, ALLOW (SEAM-18 INV-TEL-02): unarmed, a one-sync PUT's background publication writes exactly
+            /// one T1 event, whose event ID and request ID are the ones its durable OBJECT_META (v2) carries; and the
+            /// request ID is the admitted request's own.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn e3_the_normal_one_sync_path_publishes_one_event_with_the_records_ids() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap();
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1);
+                let carried = ObjectMetaV1::decode(&metas[0].1)
+                    .unwrap()
+                    .audit
+                    .expect("a v2 value");
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let events = held.events.lock().unwrap().clone();
+                assert_eq!(events.len(), 1, "exactly one T1 event");
+                assert_eq!(*events[0].0.as_bytes(), carried.audit_event_id);
+                assert_eq!(*events[0].1.as_bytes(), carried.request_id);
+                assert_eq!(events[0].1, request_id(), "the admitted request's own ID");
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// The admitted PUT's request ID (the fixture's claim, `lb_claim_for`).
+            fn request_id() -> RequestId {
+                tid(REQUEST)
+            }
+
+            /// The names, in ascending order, of a user-metadata set whose fit term (`object_meta_fits`: 4 + name + value
+            /// per entry) is exactly `t` while names plus values stay within the 2,048-byte rule: the fewest entries
+            /// that can reach `t` (one-byte names, then two-byte ones), the rest of `t` in the first entry's value.
+            fn metadata_of_fit_term(t: usize) -> Vec<px::UserMetadataEntry> {
+                let names = (0..=255u8)
+                    .map(|a| vec![a])
+                    .chain((0..=255u8).flat_map(|a| (0..=255u8).map(move |b| vec![a, b])));
+                let c = (t - 2048).div_ceil(4);
+                let mut chosen: Vec<Vec<u8>> = names.take(c).collect();
+                let names_len: usize = chosen.iter().map(Vec::len).sum();
+                let value = t - 4 * c - names_len;
+                assert!(names_len + value <= 2048, "harness: within the 2 KiB rule");
+                chosen.sort();
+                chosen
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| px::UserMetadataEntry {
+                        name,
+                        value: if i == 0 {
+                            vec![b'v'; value]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .collect()
+            }
+
+            /// S6.20 E3, the fit boundary (owner addendum): with a 1 KiB content type, user metadata whose fit term is
+            /// the v2 maximum less one and the maximum is held and written with its OBJECT_META (one sync, answered
+            /// before its publication); one byte more never fits, so the PUT is not held, takes the synchronous
+            /// publication (two syncs, no mark) and is still answered with success, never refused.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn e3_metadata_past_the_v2_bound_falls_back_to_two_sync_and_still_succeeds() {
+                use nv_stx_format::object_meta::{
+                    FIXED, MAX_OBJECT_META_LEN, MAX_PRINCIPAL, ObjectMetaV1,
+                };
+                let content_type = vec![b'x'; 1024];
+                let max = MAX_OBJECT_META_LEN
+                    - FIXED
+                    - MAX_PRINCIPAL
+                    - 64
+                    - KEY.len()
+                    - content_type.len();
+                for (t, one_sync) in [(max - 1, true), (max, true), (max + 1, false)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let md = metadata_of_fit_term(t);
+                    let ct = content_type.clone();
+                    let c = serve_bench_target(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                        move |p| {
+                            p.content_type = ct;
+                            p.user_metadata = md;
+                        },
+                    )
+                    .unwrap_or_else(|f| panic!("term {t}: refused {f:?}"));
+                    assert_eq!(committed_put(&c).etag, pv("etag-abc"), "term {t}");
+                    let metas = store.metas.lock().unwrap().clone();
+                    assert_eq!(store.written.lock().unwrap().len(), 1, "term {t}");
+                    if one_sync {
+                        assert_eq!(metas.len(), 1, "term {t}: held and marked");
+                        let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                        assert!(m.audit.is_some(), "term {t}: v2");
+                        let term: usize = m
+                            .user_metadata
+                            .iter()
+                            .map(|(n, v)| 4 + n.len() + v.len())
+                            .sum();
+                        assert_eq!(term, t, "harness: the fit term written");
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        assert_eq!(
+                            held.seen().len(),
+                            1,
+                            "term {t}: published in the background"
+                        );
+                        assert_eq!(sync.count(), 0, "term {t}");
+                    } else {
+                        assert!(metas.is_empty(), "term {t}: no mark");
+                        assert_eq!(sync.count(), 1, "term {t}: published before its answer");
+                        assert!(held.seen().is_empty(), "term {t}");
+                        // the two-sync fallback's Completed names the publication's T1 audit record (`t1_evidence`):
+                        // required, and an AuditRef at the outbox position the publication returned (`Pub`: 3, 1)
+                        let audit = c
+                            .audit
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("term {t}: no audit evidence"));
+                        assert!(audit.required, "term {t}: required:true");
+                        let r = nv_stx_telemetry::audit::decode_audit_ref(&audit.persisted)
+                            .unwrap_or_else(|e| panic!("term {t}: AuditRef {e:?}"));
+                        let stream = r.stream.as_ref().unwrap();
+                        assert_eq!(
+                            stream.stream_kind,
+                            nv_stx_telemetry::audit::proto::StreamKind::T1 as i32,
+                            "term {t}: stream T1"
+                        );
+                        assert_eq!(stream.partition, vec![0, 3], "term {t}");
+                        assert!(
+                            matches!(
+                                r.position,
+                                Some(nv_stx_telemetry::audit::proto::audit_ref::Position::Outbox(ref at))
+                                    if at.partition == 3 && at.commit_order == 1
+                            ),
+                            "term {t}: the outbox position"
+                        );
+                    }
+                }
+            }
+
+            /// S6.20 E3, DENY (SEAM-18 INV-TEL-02; SEAM-05 owner conditions (c) and (d)): a crash right after the
+            /// answer. With `io.w7.after_ack` armed the one-sync PUT is answered and its background publication is held,
+            /// never sent; the process state is then dropped (the job, the bench state, the failpoints), leaving only
+            /// what the store made durable: the record and its OBJECT_META. The start's replay over that record runs the
+            /// REAL publication (`MdPublisher` → `publication::publish`, its E11 row built by `published_audit::draft`)
+            /// over an in-memory metadata store, and the test reads back what that store committed. Condition (c) in
+            /// full:
+            /// - exactly one publication, under the ORIGINAL CommitId and generation, with the ORIGINAL T1
+            ///   `io.object.published` event ID and request ID (those the held job was about to publish: an oracle
+            ///   independent of the record's bytes), and `trace_id == request_id` in the event and its outbox envelope
+            ///   (SEAM-18 INV-TEL-45);
+            /// - the client's acked ETag, generation, CommitId and version EQUAL the published version row's and E11
+            ///   event's (never a literal);
+            /// - after EACH replay the store holds exactly one version, one marker and one E11 row: a second replay
+            ///   (the version current) and a third (the head gone, the marker `Committed`, as after
+            ///   `io.w6.after_commit_before_reply`) add none, counted, not left to a double's panic.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3_a_crash_after_the_ack_replays_the_same_audit_event_once() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+                use nv_stx_telemetry::audit::proto::audit_details::Details as AuditDetail;
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+                use crate::exec::bench_replay::{RecoveryLive, replay_namespace};
+                use crate::exec::failpoint::Failpoints;
+
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let fp = Arc::new(Failpoints::parse(&format!(
+                    "io.w7.after_ack={}",
+                    String::from_utf8(KEY.to_vec()).unwrap()
+                )));
+                let mut b = bench(&ack, &held, None, &rt);
+                b.failpoints = Arc::clone(&fp);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                // the failpoint held the publication: it never ran on either port
+                let mut kept = fp.take_held();
+                assert_eq!(kept.len(), 1, "the publication is held");
+                let (slot, job) = kept.pop().unwrap();
+                let original = (
+                    job.audit_event_id,
+                    job.ctx.request_id(),
+                    job.commit_id,
+                    job.put.generation,
+                    job.etag.clone(),
+                );
+                let ctx = Arc::clone(&job.ctx);
+                // the crash: the process state is gone; its thread ends with nothing published
+                drop((slot, job, fp, ack));
+                assert!(held.seen().is_empty() && held.events.lock().unwrap().is_empty());
+                assert_eq!(sync.count(), 0);
+                assert_eq!(
+                    original.2.as_bytes().as_slice(),
+                    answered.commit_id.as_slice()
+                );
+                assert_eq!(
+                    original.3.as_bytes().as_slice(),
+                    answered.internal_generation.as_slice()
+                );
+                assert_eq!(original.4, answered.etag);
+                assert_eq!(original.1, request_id());
+
+                // what survived: the carrier record's OBJECT_META and its receipt (the CP-014 scan's output)
+                let metas: Vec<_> = store
+                    .metas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .zip(store.meta_receipts.lock().unwrap().iter())
+                    .map(|((_, v), r)| (ObjectMetaV1::decode(v).unwrap(), r.clone()))
+                    .collect();
+                assert_eq!(metas.len(), 1);
+                // the restarted node's live view (its own admission, the namespace and bucket as they are)
+                let issuer = ServiceInstanceRef {
+                    node: ctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*ctx.admission()
+                    },
+                };
+                let bucket = ctx.bucket().cloned().unwrap();
+                let live = RecoveryLive {
+                    local,
+                    scope: *ctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *ctx.profile(),
+                        policy_generation: ctx.policy_generation(),
+                        storage_format: ctx.storage_format(),
+                        namespace_epoch: ctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                };
+                drop(ctx);
+                let md = Outbox::default();
+                let replay = |md: &Outbox| {
+                    let mut n = 0u8;
+                    replay_namespace(
+                        md,
+                        &live,
+                        metas.clone(),
+                        &crate::exec::bench_replay::deadline,
+                        &mut || {
+                            // fresh IDs, as a start mints them: never the original
+                            n += 1;
+                            Ok((
+                                AuditEventId::from_bytes([0xE0 + n; 16]).unwrap(),
+                                nv_stx_types::id::OutboxEventId::from_bytes([0xF0 + n; 16])
+                                    .unwrap(),
+                                nv_stx_types::id::OutboxEventId::from_bytes([0xD0 + n; 16])
+                                    .unwrap(),
+                            ))
+                        },
+                        &mut |_| false,
+                    )
+                    .unwrap()
+                };
+                let first = replay(&md);
+                assert_eq!((first.published, first.v1_audit_ids_reminted), (1, 0));
+                assert_eq!(
+                    md.counts(),
+                    (1, 1, 1),
+                    "after the first replay: one version, one marker, one E11 row"
+                );
+
+                // what the real publication committed, read back from the store
+                let outcomes = md.outcomes.lock().unwrap().clone();
+                assert_eq!(outcomes.len(), 1, "one committed publication");
+                let published = outcomes[0];
+                let version = md.mem.rows_of::<ObjectVersion>().pop().unwrap();
+                let marker = md.mem.markers.lock().unwrap()[0].clone();
+                let envelope = md.e11_rows().pop().unwrap();
+                let decoded = nv_stx_telemetry::audit::decode(&envelope.data).unwrap();
+                let event = decoded.event();
+                let Some(AuditDetail::IoObjectPublished(details)) =
+                    event.details.as_ref().and_then(|d| d.details.as_ref())
+                else {
+                    panic!("an io.object.published event");
+                };
+
+                // the ORIGINAL identities, from the held job (independent of the record's bytes)
+                assert_eq!(published.commit_id, original.2, "the ORIGINAL CommitId");
+                assert_eq!(published.generation, original.3, "the ORIGINAL generation");
+                assert_eq!(marker.key().commit(), original.2, "the marker's commit");
+                assert_eq!(version.commit_id, original.2.as_bytes().to_vec());
+                assert_eq!(version.generation, original.3.as_bytes().to_vec());
+                assert_eq!(version.etag, original.4, "the job's ETag published");
+                assert_eq!(
+                    event.kind_code,
+                    nv_stx_telemetry::audit::kinds::IO_OBJECT_PUBLISHED
+                );
+                assert_eq!(
+                    event.event_id,
+                    original.0.as_bytes().to_vec(),
+                    "the ORIGINAL event ID"
+                );
+                assert_eq!(
+                    event.request_id,
+                    original.1.as_bytes().to_vec(),
+                    "the ORIGINAL request ID"
+                );
+                // SEAM-18 INV-TEL-45: the root trace is the request ID, in the event and its outbox envelope
+                assert_eq!(event.trace_id, event.request_id, "trace_id == request_id");
+                assert_eq!(envelope.trace_id, event.request_id);
+                assert_eq!(
+                    envelope.r#type,
+                    nv_stx_metadata::records::outbox::event_type(
+                        nv_stx_metadata::outbox::EventClass::AuditRequired
+                    )
+                );
+                assert_eq!(envelope.commit_id, original.2.as_bytes().to_vec());
+                assert_eq!(details.commit_id, original.2.as_bytes().to_vec());
+                assert_eq!(details.internal_generation, original.3.as_bytes().to_vec());
+                assert_eq!(details.version_seq, published.version_seq);
+                assert_eq!(version.version_seq, published.version_seq);
+
+                // the client's ack EQUALS what the publication produced (never a literal)
+                assert_eq!(answered.etag, version.etag, "acked ETag = published");
+                assert_eq!(
+                    answered.internal_generation, version.generation,
+                    "acked generation = published"
+                );
+                assert_eq!(
+                    answered.commit_id, version.commit_id,
+                    "acked CommitId = published"
+                );
+                assert_eq!(
+                    answered.public_version_id,
+                    details.public_version_id.as_bytes(),
+                    "acked version = the published event's version"
+                );
+                assert_eq!(
+                    version.public_version,
+                    nv_stx_metadata::records::publication::PublicVersionKind::Null as i32,
+                    "the version row is the unversioned (null) version the ack names"
+                );
+
+                // a second replay: the version is current, nothing is added
+                let second = replay(&md);
+                assert_eq!((second.published, second.current), (0, 1));
+                assert_eq!(
+                    md.counts(),
+                    (1, 1, 1),
+                    "after the second replay: still one version, one marker, one E11 row"
+                );
+                // a third: the head gone, the marker Committed (as after io.w6.after_commit_before_reply)
+                assert_eq!(
+                    md.mem.remove_all::<ObjectHead>(),
+                    1,
+                    "harness: the head removed"
+                );
+                let third = replay(&md);
+                assert_eq!((third.published, third.settled), (0, 1));
+                assert_eq!(
+                    md.counts(),
+                    (1, 1, 1),
+                    "after the third replay: still one version, one marker, one E11 row"
+                );
+                assert_eq!(
+                    md.outcomes.lock().unwrap().len(),
+                    1,
+                    "no second publication"
+                );
+            }
+
+            /// E3a: `tags` as the Dispatch's `PutTarget` 7 carries them.
+            fn px_tags(tags: &[(Vec<u8>, Vec<u8>)]) -> Vec<px::Tag> {
+                tags.iter()
+                    .map(|(k, v)| px::Tag {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect()
+            }
+
+            /// E3a: what a tagged one-sync PUT leaves after a crash right after its answer (`io.w7.after_ack` held its
+            /// publication; the bench state and failpoints are gone): the client's ack, the held job (the live
+            /// publication the crash lost, kept as the test's oracle of "before the kill"), the store's durable carrier
+            /// and the restarted node's live view.
+            #[cfg(feature = "dev-failpoints")]
+            struct TaggedCrash {
+                answered: px::CommittedOutcome,
+                job: Box<crate::exec::bench_ack::Job>,
+                store: MemStore,
+                live: crate::exec::bench_replay::RecoveryLive,
+            }
+
+            /// E3a: one 3-byte PUT of `KEY` with tag set `tags` (S3's rule: ascending, unique keys), answered one-sync
+            /// and then crashed as the E3 DENY crashes it: nothing published on either port.
+            #[cfg(feature = "dev-failpoints")]
+            fn tagged_crash(tags: &[(Vec<u8>, Vec<u8>)]) -> TaggedCrash {
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+                use crate::exec::failpoint::Failpoints;
+
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let fp = Arc::new(Failpoints::parse(&format!(
+                    "io.w7.after_ack={}",
+                    String::from_utf8(KEY.to_vec()).unwrap()
+                )));
+                let mut b = bench(&ack, &held, None, &rt);
+                b.failpoints = Arc::clone(&fp);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let sent = px_tags(tags);
+                let c = serve_bench_target(
+                    &mut s,
+                    &sync,
+                    Some(b),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                    move |p| p.tags = sent,
+                )
+                .unwrap();
+                let answered = committed_put(&c).clone();
+                let mut kept = fp.take_held();
+                assert_eq!(
+                    kept.len(),
+                    1,
+                    "harness: the publication is held (the PUT took the one-sync path)"
+                );
+                let (slot, job) = kept.pop().unwrap();
+                // the crash: the process state is gone; its thread ends with nothing published
+                drop((slot, fp, ack));
+                assert!(held.seen().is_empty() && held.events.lock().unwrap().is_empty());
+                assert_eq!(sync.count(), 0);
+                let ctx = &job.ctx;
+                let issuer = ServiceInstanceRef {
+                    node: ctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let bucket = ctx.bucket().cloned().unwrap();
+                let live = crate::exec::bench_replay::RecoveryLive {
+                    local: LocalService {
+                        issuer,
+                        admission: AdmissionRef {
+                            service: issuer,
+                            ..*ctx.admission()
+                        },
+                    },
+                    scope: *ctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *ctx.profile(),
+                        policy_generation: ctx.policy_generation(),
+                        storage_format: ctx.storage_format(),
+                        namespace_epoch: ctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                };
+                TaggedCrash {
+                    answered,
+                    job,
+                    store,
+                    live,
+                }
+            }
+
+            /// E3a: the carriers `store` holds, decoded, with their receipts (what the CP-014 scan lists).
+            #[cfg(feature = "dev-failpoints")]
+            fn carriers_of(
+                store: &MemStore,
+            ) -> Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)> {
+                store
+                    .metas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .zip(store.meta_receipts.lock().unwrap().iter())
+                    .map(|((_, v), r)| {
+                        (
+                            nv_stx_format::object_meta::ObjectMetaV1::decode(v).unwrap(),
+                            r.clone(),
+                        )
+                    })
+                    .collect()
+            }
+
+            /// E3a: the start's replay of `metas` into `md` (fresh IDs per run, as a start mints them).
+            #[cfg(feature = "dev-failpoints")]
+            fn replay_into(
+                md: &Outbox,
+                live: &crate::exec::bench_replay::RecoveryLive,
+                metas: Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>,
+            ) -> Result<crate::exec::bench_replay::Replayed, NvStxError> {
+                let mut n = 0u8;
+                crate::exec::bench_replay::replay_namespace(
+                    md,
+                    live,
+                    metas,
+                    &crate::exec::bench_replay::deadline,
+                    &mut || {
+                        n = n.wrapping_add(1);
+                        Ok((
+                            AuditEventId::from_bytes([0xE0 | (n & 0x0F); 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xB0 | (n & 0x0F); 16])
+                                .unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xC0 | (n & 0x0F); 16])
+                                .unwrap(),
+                        ))
+                    },
+                    &mut |_| false,
+                )
+            }
+
+            /// E3a: the tag set GetObjectTagging answers for (`bucket`, `key`) from `md`, read the way the read plan
+            /// reads it (`pipeline::get`): the head's current generation, then that version's ObjectTags `0x15` row
+            /// under (bucket, key, generation). `None`: no head, or no tag row (no tags).
+            #[cfg(feature = "dev-failpoints")]
+            fn stored_tags(
+                md: &Outbox,
+                ctx: &RequestContext,
+                bucket: BucketId,
+                key: &nv_stx_types::name::ObjectKey,
+            ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+                use nv_stx_metadata::authority::{
+                    MetadataScope, ObjectHeadKey, ObjectTagsKey, ScopePurpose,
+                };
+                use nv_stx_metadata::records::object_tags::ObjectTags;
+                use nv_stx_metadata::records::publication::ObjectHead;
+                let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+                let head = md.mem.get::<ObjectHead>(
+                    &scope,
+                    &ObjectHeadKey {
+                        bucket,
+                        key: key.clone(),
+                    },
+                )?;
+                let generation = InternalGenerationId::from_bytes(
+                    <[u8; 16]>::try_from(head.current.as_slice()).unwrap(),
+                )
+                .unwrap();
+                let row = md.mem.get::<ObjectTags>(
+                    &scope,
+                    &ObjectTagsKey {
+                        bucket,
+                        key: key.clone(),
+                        generation,
+                    },
+                )?;
+                Some(row.tags.into_iter().map(|t| (t.key, t.value)).collect())
+            }
+
+            /// E3a, TEST-ONLY: a tag-conditioned decision, allow iff the object's tag set holds `key` with exactly
+            /// `value` (the shape of an `s3:ExistingObjectTag/<key>` StringEquals condition). No product evaluator reads
+            /// object tags yet (nv-stx-auth names only the tagging actions; cp-018 none), so the test asserts the input
+            /// such a decision would consume and decides it with this predicate.
+            #[cfg(feature = "dev-failpoints")]
+            fn tag_condition(tags: &[(Vec<u8>, Vec<u8>)], key: &[u8], value: &[u8]) -> bool {
+                tags.iter().any(|(k, v)| k == key && v == value)
+            }
+
+            /// E3a, DENY (S4.6 under the XO's fail-closed rule: object tags can feed authorization): a tagged one-sync
+            /// PUT is answered and then lost with the process right after the 200 (the E3 DENY's crash). Its replay
+            /// from the carrier alone publishes the ORIGINAL commit and generation with the IDENTICAL tag set (same
+            /// pairs, same order, same bytes), read as GetObjectTagging reads it, and against two oracles: the literal
+            /// set the client sent, and the row the lost live publication commits (the held job published by
+            /// `publish_settled` into a store of its own: "before the kill"). A tag-conditioned allow/deny gives the
+            /// same verdict before and after; a changed value denies on both. Exactly one version, marker, E11 row and
+            /// tag row after each replay (a second adds none).
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3a_a_tagged_crash_after_the_ack_replays_the_acked_tag_set_with_authz_parity() {
+                use nv_stx_metadata::records::object_tags::ObjectTags;
+                use nv_stx_metadata::records::publication::ObjectVersion;
+
+                let tags = vec![
+                    (b"dept".to_vec(), b"eng".to_vec()),
+                    (b"env".to_vec(), b"prod".to_vec()),
+                    (b"team".to_vec(), Vec::new()),
+                ];
+                let crash = tagged_crash(&tags);
+                let reader = Arc::clone(&crash.job.ctx);
+                let bucket = reader.bucket().unwrap().bucket;
+                let key = crash.job.put.key.clone();
+                assert_eq!(
+                    crash.job.put.metadata.tags, tags,
+                    "the lost job carries the set"
+                );
+                let original = (crash.job.commit_id, crash.job.put.generation);
+
+                // BEFORE the kill: the row the live one-sync publication commits for this very job
+                let before = Outbox::default();
+                <Outbox as crate::exec::bench_replay::ReplayPort>::publish(&before, &crash.job)
+                    .unwrap();
+                assert_eq!(
+                    before.counts(),
+                    (1, 1, 1),
+                    "harness: the live publication ran"
+                );
+                let before_tags = stored_tags(&before, &reader, bucket, &key)
+                    .expect("the live publication writes the tag row");
+                drop(crash.job);
+
+                // what survived: the carrier record's OBJECT_META v2, with the set
+                let metas = carriers_of(&crash.store);
+                assert_eq!(metas.len(), 1);
+                assert!(metas[0].0.audit.is_some(), "a v2 value");
+                assert_eq!(metas[0].0.tags, tags, "the carrier names the acked set");
+
+                let md = Outbox::default();
+                let first = replay_into(&md, &crash.live, metas.clone()).unwrap();
+                assert_eq!(first.published, 1);
+                assert_eq!(
+                    md.counts(),
+                    (1, 1, 1),
+                    "one version, one marker, one E11 row"
+                );
+                assert_eq!(md.mem.rows_of::<ObjectTags>().len(), 1, "one tag row");
+                let version = md.mem.rows_of::<ObjectVersion>().pop().unwrap();
+                assert_eq!(version.commit_id, original.0.as_bytes().to_vec());
+                assert_eq!(version.generation, original.1.as_bytes().to_vec());
+                assert_eq!(crash.answered.internal_generation, version.generation);
+                let after_tags =
+                    stored_tags(&md, &reader, bucket, &key).expect("the replay writes the tag row");
+                // identical: the client's literal set, and the live publication's row
+                assert_eq!(after_tags, tags, "replayed = sent (pairs, order, bytes)");
+                assert_eq!(
+                    after_tags, before_tags,
+                    "replayed = the live publication's row"
+                );
+
+                // authz parity: one matching tag allows, a changed value denies, before and after alike
+                for (k, v, want) in [
+                    ("env", "prod", true),
+                    ("env", "dev", false),
+                    ("team", "", true),
+                    ("team", "x", false),
+                    ("owner", "", false),
+                ] {
+                    let pre = tag_condition(&before_tags, k.as_bytes(), v.as_bytes());
+                    let post = tag_condition(&after_tags, k.as_bytes(), v.as_bytes());
+                    assert_eq!(pre, want, "before the kill: {k:?}={v:?}");
+                    assert_eq!(post, pre, "after the replay = before the kill: {k:?}={v:?}");
+                }
+
+                // a second replay: the version is current; nothing added, the set unchanged
+                let second = replay_into(&md, &crash.live, metas).unwrap();
+                assert_eq!((second.published, second.current), (0, 1));
+                assert_eq!(md.counts(), (1, 1, 1));
+                assert_eq!(md.mem.rows_of::<ObjectTags>().len(), 1);
+                assert_eq!(stored_tags(&md, &reader, bucket, &key), Some(tags));
+            }
+
+            /// E3a, PRESERVE (the tagged DENY's pair): an untagged one-sync PUT crashed the same way still carries a v2
+            /// value whose tag count is 0 and nothing after the metadata (the only byte change E3a makes to it), and
+            /// its replay publishes one version with no tag row: a tag-conditioned allow is denied, as it was before.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3a_an_untagged_crash_replays_with_no_tag_row() {
+                use nv_stx_format::object_meta::FIXED;
+                use nv_stx_metadata::records::object_tags::ObjectTags;
+
+                let crash = tagged_crash(&[]);
+                let reader = Arc::clone(&crash.job.ctx);
+                let bucket = reader.bucket().unwrap().bucket;
+                let key = crash.job.put.key.clone();
+                drop(crash.job);
+                let raw = crash.store.metas.lock().unwrap()[0].1.clone();
+                assert_eq!(
+                    raw.get(FIXED - 2..FIXED),
+                    Some(&[0u8, 0][..]),
+                    "tag_count 0"
+                );
+                let metas = carriers_of(&crash.store);
+                assert!(metas[0].0.tags.is_empty());
+                let md = Outbox::default();
+                assert_eq!(replay_into(&md, &crash.live, metas).unwrap().published, 1);
+                assert_eq!(md.counts(), (1, 1, 1));
+                assert!(md.mem.rows_of::<ObjectTags>().is_empty(), "no tag row");
+                assert_eq!(stored_tags(&md, &reader, bucket, &key), None);
+                assert!(!tag_condition(&[], b"env", b"prod"));
+            }
+
+            /// E3a: a fresh pool root for one real CP-014 store; removed on drop.
+            #[cfg(feature = "dev-failpoints")]
+            struct RealPool(std::path::PathBuf);
+
+            #[cfg(feature = "dev-failpoints")]
+            impl Drop for RealPool {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+
+            /// E3a: segment IDs for the real store (distinct, non-zero; test-only, never a CSPRNG stand-in claim).
+            #[cfg(feature = "dev-failpoints")]
+            struct SegIds(std::sync::atomic::AtomicU64);
+
+            #[cfg(feature = "dev-failpoints")]
+            impl nv_stx_cp_014_xfs_store::store::SegmentIdSource for SegIds {
+                fn segment_id(&self) -> Result<[u8; 16], NvStxError> {
+                    let n = self.0.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                    let mut id = [0x5E; 16];
+                    id[8..].copy_from_slice(&n.to_le_bytes());
+                    Ok(id)
+                }
+            }
+
+            /// E3a: the product's carrier rewritten into a fresh REAL CP-014 store (`XfsStore` over a temporary root,
+            /// with the product's raw registry `BaselineRepr`): the same record ID, payload, staging lease, security
+            /// domain, representation and TLVs the one-sync PUT wrote (its PROFILE_CONTEXT included), once per entry of
+            /// `carriers`, in order, each with its own record ID and its value as the OBJECT_META. The store frames and
+            /// checksums each, so every record is CRC-valid whatever its value holds. Returns the pool, the store, its
+            /// READ scope and each carrier's (segment, offset), the record name a replay refusal and a quarantine carry.
+            #[cfg(feature = "dev-failpoints")]
+            fn real_carriers(
+                product: &MemStore,
+                carriers: &[(RecordId, &[u8])],
+                tag: &str,
+            ) -> (
+                RealPool,
+                nv_stx_cp_014_xfs_store::store::XfsStore,
+                StoreScope,
+                Vec<crate::exec::bench_replay::RecordAt>,
+            ) {
+                use nv_stx_cp_014_xfs_store::lane::allocation_dir;
+                use nv_stx_cp_014_xfs_store::store::{BaselineRepr, XfsStore, XfsStoreConfig};
+                use nv_stx_encoded_store::store::RecordWrite;
+                use nv_stx_format::desc::{
+                    AllocationDescriptorV1, AllocationState, MediaClass,
+                    encode_allocation_descriptor,
+                };
+                use nv_stx_format::record::{RecordKind, Tlv};
+                use nv_stx_format::segment::LaneClass;
+
+                let r = product.meta_receipts.lock().unwrap()[0].clone();
+                let product_tlvs = product.meta_tlvs.lock().unwrap()[0].clone();
+                let tlvs_with = |meta: &[u8]| -> Vec<Tlv> {
+                    product_tlvs
+                        .iter()
+                        .map(|t| {
+                            if t.typ == nv_stx_format::object_meta::TLV_OBJECT_META {
+                                Tlv {
+                                    value: meta.to_vec(),
+                                    ..t.clone()
+                                }
+                            } else {
+                                t.clone()
+                            }
+                        })
+                        .collect()
+                };
+                let payload = product
+                    .written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(id, _, _)| *id == r.record_id)
+                    .map(|(_, p, _)| p.clone())
+                    .unwrap();
+                let path =
+                    std::env::temp_dir().join(format!("nvstx-e3a-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&path);
+                let pool = RealPool(path.clone());
+                let alloc = r.locator.allocation_id;
+                std::fs::create_dir_all(path.join(allocation_dir(&alloc)))
+                    .unwrap_or_else(|e| panic!("harness: cannot create {}: {e}", path.display()));
+                let image = encode_allocation_descriptor(&AllocationDescriptorV1 {
+                    optional_features: 0,
+                    xfs_project_id: 0,
+                    allocation_id: alloc,
+                    pool_id: r.locator.pool_id,
+                    tenant_id: *r.tenant.as_bytes(),
+                    namespace_id: *r.namespace.as_bytes(),
+                    allocation_generation: r.allocation_generation,
+                    segment_generation_reserved_to: 1024,
+                    state: AllocationState::Active,
+                    granted_by_capability: *r.scope_capability.as_bytes(),
+                    descriptor_seq: 1,
+                    tlvs: Vec::new(),
+                })
+                .unwrap();
+                std::fs::write(
+                    path.join(format!("{}/ALLOC.desc", allocation_dir(&alloc))),
+                    image,
+                )
+                .unwrap();
+                std::fs::create_dir(path.join("t")).unwrap();
+                let root = std::os::fd::OwnedFd::from(std::fs::File::open(&path).unwrap());
+                let st = XfsStore::new(
+                    root,
+                    XfsStoreConfig {
+                        node: r.node,
+                        pool_id: r.locator.pool_id,
+                        flush_profile: r.flush_profile,
+                        qualification: r.qualification,
+                        provider_digest: r.provider_digest,
+                        record_alignment: 4096,
+                        check_block_size: 4096,
+                        target_size_bytes: 1 << 20,
+                        first_segment_generation: 1,
+                    },
+                    Arc::new(SegIds(std::sync::atomic::AtomicU64::new(0))),
+                    Arc::new(BaselineRepr),
+                );
+                let write = StoreScope {
+                    capability: r.scope_capability,
+                    tenant: r.tenant,
+                    namespace: r.namespace,
+                    allocation: AllocationId::from_bytes(alloc).unwrap(),
+                    allocation_generation: r.allocation_generation,
+                    ops: StoreOps::WRITE.union(StoreOps::READ),
+                    writer_epoch: Some(r.writer_epoch),
+                };
+                let mut offsets = Vec::new();
+                for (record_id, meta) in carriers {
+                    let tlvs = tlvs_with(meta);
+                    let rec = [RecordWrite {
+                        record_id: *record_id,
+                        kind: RecordKind::DataChunk,
+                        security_domain: r.security_domain,
+                        representation: r.representation,
+                        logical_length: r.logical_length,
+                        payload: &payload,
+                        tlvs: &tlvs,
+                        staging_lease: r.staging_lease_id,
+                    }];
+                    let written = block_on(st.write_records(
+                        &write,
+                        WriteBatch {
+                            lane: LaneClass::SmallActiveIngest,
+                            media: MediaClass::Nvme,
+                            records: &rec,
+                            stream: None,
+                        },
+                    ))
+                    .unwrap();
+                    offsets.push((written[0].locator.segment_id, written[0].locator.offset));
+                }
+                let read = StoreScope {
+                    ops: StoreOps::READ,
+                    writer_epoch: None,
+                    ..write
+                };
+                (pool, st, read, offsets)
+            }
+
+            /// One start attempt's result: the replay's counts, and from the scan the quarantined regions, the carriers
+            /// it listed (by segment and offset) and the segments it would settle on the replay floor.
+            #[cfg(feature = "dev-failpoints")]
+            struct StartAttempt {
+                replayed: crate::exec::bench_replay::Replayed,
+                quarantined: Vec<nv_stx_cp_014_xfs_store::store::ScanRegion>,
+                listed: Vec<crate::exec::bench_replay::RecordAt>,
+                scanned: Vec<[u8; 16]>,
+            }
+
+            /// E3a: one attempt of the start's replay of one allocation, the two steps `ExecHost::bench_replay` runs,
+            /// in its order, with the records quarantined so far: `serve::scan_replay` (the CP-014 bounded quarantining
+            /// scan, its report on the log), then `replay_namespace_quarantining` over what it listed (fresh IDs per
+            /// attempt, as a start mints them). The start runs it under `bench_ack::replay_until_done`.
+            #[cfg(feature = "dev-failpoints")]
+            fn start_replay(
+                st: &nv_stx_cp_014_xfs_store::store::XfsStore,
+                read: &StoreScope,
+                md: &Outbox,
+                live: &crate::exec::bench_replay::RecoveryLive,
+                quarantine: &std::collections::BTreeSet<crate::exec::bench_replay::RecordAt>,
+            ) -> Result<StartAttempt, crate::exec::bench_replay::ReplayFailure> {
+                let scan = crate::exec::serve::scan_replay(st, read, &live.scope, quarantine)?;
+                let listed = scan
+                    .metas
+                    .iter()
+                    .map(|(_, r)| (r.locator.segment_id, r.locator.offset))
+                    .collect();
+                let mut n = 0u8;
+                let replayed = crate::exec::bench_replay::replay_namespace_quarantining(
+                    md,
+                    live,
+                    scan.metas,
+                    &crate::exec::bench_replay::deadline,
+                    &mut || {
+                        n = n.wrapping_add(1);
+                        Ok((
+                            AuditEventId::from_bytes([0xE0 | (n & 0x0F); 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xB0 | (n & 0x0F); 16])
+                                .unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xC0 | (n & 0x0F); 16])
+                                .unwrap(),
+                        ))
+                    },
+                    &mut |_| false,
+                    quarantine,
+                )?;
+                Ok(StartAttempt {
+                    replayed,
+                    quarantined: scan.quarantined,
+                    listed,
+                    scanned: scan.scanned,
+                })
+            }
+
+            /// `f`'s result and every line it logged at WARN or above, as plain text.
+            #[cfg(feature = "dev-failpoints")]
+            fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+                #[derive(Clone, Default)]
+                struct Log(Arc<Mutex<Vec<u8>>>);
+                impl std::io::Write for Log {
+                    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                        self.0.lock().unwrap().extend_from_slice(b);
+                        Ok(b.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let log = Log::default();
+                let w = log.clone();
+                let sub = tracing_subscriber::fmt()
+                    .with_writer(move || w.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish();
+                let out = tracing::subscriber::with_default(sub, f);
+                let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+                (out, text)
+            }
+
+            /// E3a, DENY (fail closed): a CRC-valid carrier on a REAL CP-014 store whose v2 tag section is out of its
+            /// bounds (11 tags, key_len 0, key_len 129, value_len 257, a section cut short) never publishes the object,
+            /// with or without its tags. Each forged value is the product's own value from a tagged one-sync PUT,
+            /// patched at the field with every length kept consistent, so only the broken bound refuses it. A healthy
+            /// carrier of another key sits before it in the same segment (XO addition). The start runs as the product
+            /// runs it: attempts of `scan_replay` + `replay_namespace_quarantining` under
+            /// `bench_ack::replay_until_done` (the poison-record quarantine, option (A)).
+            /// - Attempts 1..`POISON_ATTEMPTS`: CP-014 refuses the OBJECT_META (`store.rs`, the decode's
+            ///   `malformed()`) with `PF_FORMAT_UNSUPPORTED`, the failure names the record's (segment, offset), the
+            ///   stop is logged with them, and nothing is published for either key (the scan fails the attempt before
+            ///   any replay).
+            /// - Then the record is quarantined (one ERROR naming its segment, offset and attempts): the next attempt's
+            ///   scan reports it in `quarantined` (its own span and record ID: CP-014's undecodable-carrier branch),
+            ///   never lists it, and keeps its segment off the replay floor. The damaged key has no head, version, marker, E11 row or tag row: never
+            ///   published with its tags dropped.
+            /// - The neighbour publishes with its tag set: one version, marker, E11 row and tag row.
+            ///
+            /// The base raises no audit event for a quarantine; the ERROR log lines name the record, never the key.
+            /// PRESERVE: the neighbour next to the unpatched value, through the same harness: both publish, each with
+            /// its tag set, nothing quarantined.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3a_an_out_of_bounds_tag_section_is_quarantined_and_its_neighbour_publishes() {
+                use crate::exec::bench_ack::{POISON_ATTEMPTS, replay_until_done};
+                use nv_stx_format::object_meta::{FIXED, ObjectMetaV1};
+                use nv_stx_metadata::records::object_tags::ObjectTags;
+
+                let tags: Vec<(Vec<u8>, Vec<u8>)> = (0..10u8)
+                    .map(|i| (vec![b't', b'0' + i], b"v".to_vec()))
+                    .collect();
+                let crash = tagged_crash(&tags);
+                let reader = Arc::clone(&crash.job.ctx);
+                let bucket = reader.bucket().unwrap().bucket;
+                let key = crash.job.put.key.clone();
+                drop(crash.job);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                assert_eq!(m.tags, tags, "harness: the product wrote the set");
+                // the tag section, by offset (the module table): after the metadata entries, ending the value
+                let at = FIXED
+                    + m.etag.len()
+                    + m.key.len()
+                    + m.content_type.len()
+                    + m.principal.len()
+                    + m.user_metadata
+                        .iter()
+                        .map(|(n, val)| 4 + n.len() + val.len())
+                        .sum::<usize>();
+                assert_eq!(
+                    v.len() - at,
+                    10 * (4 + 2 + 1),
+                    "harness: the section ends the value"
+                );
+                let count = |b: &mut Vec<u8>, n: u16| {
+                    b[FIXED - 2..FIXED].copy_from_slice(&n.to_le_bytes());
+                };
+                let one_tag = |k: &[u8], val: &[u8]| {
+                    let mut b = v[..at].to_vec();
+                    b.extend_from_slice(&u16::try_from(k.len()).unwrap().to_le_bytes());
+                    b.extend_from_slice(&u16::try_from(val.len()).unwrap().to_le_bytes());
+                    b.extend_from_slice(k);
+                    b.extend_from_slice(val);
+                    b
+                };
+                let mut eleven = v.clone();
+                eleven.extend_from_slice(&[1, 0, 1, 0, b'z', b'v']);
+                count(&mut eleven, 11);
+                let mut key0 = v.clone();
+                key0[at..at + 4].copy_from_slice(&[0, 0, 3, 0]);
+                let mut key129 = one_tag(&[b'k'; 129], b"v");
+                count(&mut key129, 1);
+                let mut value257 = one_tag(b"k", &[b'v'; 257]);
+                count(&mut value257, 1);
+                let truncated = v[..v.len() - 1].to_vec();
+
+                // a healthy neighbour in the same namespace replay (XO addition): the product's own value re-encoded
+                // for another key, with its own generation, commit, manifest and T1 IDs and its own record
+                let flip = |mut id: [u8; 16]| {
+                    id[15] ^= 0x5A;
+                    id
+                };
+                let mut n = m.clone();
+                n.key = b"n".to_vec();
+                n.generation = flip(n.generation);
+                n.commit_id = flip(n.commit_id);
+                n.manifest_id = flip(n.manifest_id);
+                n.audit = n.audit.map(|a| nv_stx_format::object_meta::MetaAudit {
+                    request_id: flip(a.request_id),
+                    audit_event_id: flip(a.audit_event_id),
+                });
+                let side = vec![(b"side".to_vec(), b"ok".to_vec())];
+                n.tags = side.clone();
+                let neighbour = n.encode().unwrap();
+                let neighbour_key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"n").unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                let neighbour_id = RecordId::from_bytes(flip(*main_id.as_bytes())).unwrap();
+
+                // PRESERVE: the neighbour next to the product's own value, through the same real store and start: both
+                // keys publish, each with its own tag set
+                let (_pool, st, read, _) = real_carriers(
+                    &crash.store,
+                    &[(neighbour_id, &neighbour[..]), (main_id, &v[..])],
+                    "ok",
+                );
+                let md = Outbox::default();
+                let out = start_replay(&st, &read, &md, &crash.live, &Default::default())
+                    .map_err(|f| f.error)
+                    .unwrap();
+                assert!(out.quarantined.is_empty(), "nothing quarantined");
+                assert_eq!(
+                    out.replayed.published, 2,
+                    "both well-formed tagged carriers are published"
+                );
+                assert_eq!(
+                    md.counts(),
+                    (2, 2, 2),
+                    "one version, marker and E11 row per key"
+                );
+                assert_eq!(stored_tags(&md, &reader, bucket, &key), Some(tags.clone()));
+                assert_eq!(
+                    stored_tags(&md, &reader, bucket, &neighbour_key),
+                    Some(side.clone())
+                );
+
+                for (name, forged) in [
+                    ("tag_count-11", eleven),
+                    ("key_len-0", key0),
+                    ("key_len-129", key129),
+                    ("value_len-257", value257),
+                    ("truncated", truncated),
+                ] {
+                    // harness, by bytes (never through the decoder this test watches): the forged value differs from
+                    // the product's only from the tag section on
+                    assert_eq!(forged[..FIXED - 2], v[..FIXED - 2], "harness: {name}");
+                    assert_ne!(forged, v, "harness: {name}");
+                    let (_pool, st, read, at) = real_carriers(
+                        &crash.store,
+                        &[(neighbour_id, &neighbour[..]), (main_id, &forged[..])],
+                        name,
+                    );
+                    let (neighbour_at, damaged_at) = (at[0], at[1]);
+                    assert_eq!(
+                        neighbour_at.0, damaged_at.0,
+                        "harness: {name}: one segment, the neighbour first"
+                    );
+                    let md = Outbox::default();
+                    let mut attempts = 0u32;
+                    let mut seen: Vec<usize> = Vec::new();
+                    let (done, log) = logged(|| {
+                        replay_until_done(
+                            |q| {
+                                attempts += 1;
+                                seen.push(q.len());
+                                let r = start_replay(&st, &read, &md, &crash.live, q);
+                                if let Err(f) = &r {
+                                    // 1. before the quarantine: refused, naming that record; nothing published for
+                                    // either key
+                                    assert_eq!(
+                                        f.error.code(),
+                                        nv_stx_errors::pf::PF_FORMAT_UNSUPPORTED,
+                                        "{name}: attempt {attempts}: refused as unsupported"
+                                    );
+                                    assert_eq!(
+                                        f.record,
+                                        Some(damaged_at),
+                                        "{name}: attempt {attempts}: the refusal names the damaged carrier"
+                                    );
+                                    assert_eq!(
+                                        md.counts(),
+                                        (0, 0, 0),
+                                        "{name}: attempt {attempts}: nothing published"
+                                    );
+                                    assert!(md.mem.rows_of::<ObjectTags>().is_empty(), "{name}");
+                                    assert!(md.outcomes.lock().unwrap().is_empty(), "{name}");
+                                    assert_eq!(stored_tags(&md, &reader, bucket, &key), None);
+                                    assert_eq!(
+                                        stored_tags(&md, &reader, bucket, &neighbour_key),
+                                        None,
+                                        "{name}: attempt {attempts}: the neighbour waits for the attempt"
+                                    );
+                                }
+                                r
+                            },
+                            |_| std::time::Duration::from_micros(50),
+                        )
+                    });
+                    // 2. quarantined after three refusals in a row; the fourth attempt answers
+                    assert_eq!(attempts, POISON_ATTEMPTS + 1, "{name}");
+                    assert_eq!(
+                        seen,
+                        vec![0, 0, 0, 1],
+                        "{name}: quarantined after three refusals in a row"
+                    );
+                    // CP-014's carrier branch (`store.rs` `scan_object_meta`): an OBJECT_META that does not decode
+                    // quarantines only its own span, with the record ID its verified prefix carries
+                    assert_eq!(
+                        done.quarantined
+                            .iter()
+                            .map(|q| (q.segment_id, q.offset, q.record_id))
+                            .collect::<Vec<_>>(),
+                        vec![(damaged_at.0, damaged_at.1, Some(*main_id.as_bytes()))],
+                        "{name}: reported as quarantined"
+                    );
+                    assert!(
+                        done.quarantined[0].len > 0,
+                        "{name}: only its span is quarantined"
+                    );
+                    assert_eq!(
+                        done.listed,
+                        vec![neighbour_at],
+                        "{name}: the damaged carrier is never listed for the replay"
+                    );
+                    assert!(
+                        !done.scanned.contains(&damaged_at.0),
+                        "{name}: its segment stays off the replay floor"
+                    );
+                    // the damaged key: no head, so never published, with or without its tags
+                    let scope = nv_stx_metadata::authority::MetadataScope::from_verified(
+                        &reader,
+                        nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                    )
+                    .unwrap();
+                    assert!(
+                        md.mem
+                            .get::<nv_stx_metadata::records::publication::ObjectHead>(
+                                &scope,
+                                &nv_stx_metadata::authority::ObjectHeadKey {
+                                    bucket,
+                                    key: key.clone(),
+                                },
+                            )
+                            .is_none(),
+                        "{name}: the damaged key is never published (no head)"
+                    );
+                    // 3. the neighbour publishes with its tag set; every row the store holds is the neighbour's, so
+                    // the damaged key has zero versions, markers, E11 rows and tag rows
+                    assert_eq!(done.replayed.published, 1, "{name}");
+                    assert_eq!(
+                        md.counts(),
+                        (1, 1, 1),
+                        "{name}: one version, marker and E11 row"
+                    );
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectTags>().len(),
+                        1,
+                        "{name}: one tag row"
+                    );
+                    assert_eq!(
+                        md.outcomes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|o| *o.generation.as_bytes())
+                            .collect::<Vec<_>>(),
+                        vec![n.generation],
+                        "{name}: the one publication is the neighbour's"
+                    );
+                    assert_eq!(
+                        stored_tags(&md, &reader, bucket, &neighbour_key),
+                        Some(side.clone()),
+                        "{name}: the neighbour's tag set"
+                    );
+                    // 4. the reports the start leaves (the base raises no audit event for a quarantine; its ERROR
+                    // lines name the record by segment and offset, never the key)
+                    let seg = damaged_at
+                        .0
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    let stops: Vec<&str> = log
+                        .lines()
+                        .filter(|l| {
+                            l.contains("a record whose framing verified cannot be accepted")
+                        })
+                        .collect();
+                    assert_eq!(
+                        stops.len(),
+                        3,
+                        "{name}: one stop report per refused attempt: {log}"
+                    );
+                    for l in &stops {
+                        assert!(l.contains("ERROR"), "{name}: {l}");
+                        assert!(l.contains(&format!("segment={seg}")), "{name}: {l}");
+                        assert!(
+                            l.contains(&format!("offset={}", damaged_at.1)),
+                            "{name}: {l}"
+                        );
+                        assert!(l.contains("PF_FORMAT_UNSUPPORTED"), "{name}: {l}");
+                    }
+                    let quarantine_line = log
+                        .lines()
+                        .find(|l| {
+                            l.contains(
+                                "refused permanently on consecutive start attempts is quarantined",
+                            )
+                        })
+                        .unwrap_or_else(|| panic!("{name}: the quarantine is logged: {log}"));
+                    assert!(
+                        quarantine_line.contains("ERROR"),
+                        "{name}: {quarantine_line}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("segment={seg}")),
+                        "{name}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("offset={}", damaged_at.1)),
+                        "{name}"
+                    );
+                    assert!(quarantine_line.contains("attempts=3"), "{name}");
+                    assert!(quarantine_line.contains("PF_FORMAT_UNSUPPORTED"), "{name}");
+                    assert!(
+                        log.lines().any(|l| l.contains("BENCH REPLAY: quarantined:")
+                            && l.contains(&format!("segment={seg}"))
+                            && l.contains(&format!("offset={}", damaged_at.1))),
+                        "{name}: the attempt that goes on reports the quarantined record: {log}"
+                    );
+                }
+            }
+
+            /// E3a, DENY (fail closed; review MED-1, raised to HIGH because object tags can feed authorization): a
+            /// CRC-valid carrier on a REAL CP-014 store whose v2 tag section keeps every byte bound the codec checks
+            /// but breaks the tag-set rule (unordered keys, a duplicate key, a non-UTF-8 key). The codec applies no
+            /// order, dedup or UTF-8 rule, so CP-014's decode accepts and lists it. The publication would refuse it only
+            /// inside the commit (`ObjectTags` `encode_body`: `MD_VALUE_MALFORMED`, which names no record, so the start
+            /// retried without end); the replay step (`bench_replay::replay_one`) applies the same `tag_set_rule` first
+            /// and refuses it as the record's own content. The start runs as the product runs it (`start_replay` under
+            /// `bench_ack::replay_until_done`), with the out-of-bounds test's healthy neighbour in the same namespace
+            /// replay; the damaged key (`k`) replays before it (`n`).
+            /// - Attempts 1..`POISON_ATTEMPTS`: writes are refused at the gate (`replay_write_gate`, retryable
+            ///   `MD_AUTHORITY_UNAVAILABLE`); the attempt is refused with `IO_INTEGRITY_FAILURE` naming the record's
+            ///   (segment, offset) as its own (the quarantine allow-list); nothing is published for either key.
+            /// - Then the record is quarantined: the next attempt still lists it (it decodes), never replays it
+            ///   (`Replayed::quarantined`), and keeps the replay floor back. The damaged key has no head, version,
+            ///   marker, E11 row or tag row: never published without its tags, nor with the refused set.
+            /// - The neighbour publishes with its tag set, and the write gate opens.
+            ///
+            /// Bounded: a start that never quarantines would retry without end (writes held at 503); the test stops it
+            /// after `POISON_ATTEMPTS + 1` attempts and reports every row's refusals. PRESERVE: the neighbour next to
+            /// the unpatched value (both publish, each with its tag set, nothing quarantined), and a valid set at the
+            /// rule's edges (ten tags, 128-byte keys, empty values) is never refused by the pre-check.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3a_a_tag_set_the_codec_accepts_but_the_publication_refuses_is_quarantined() {
+                use crate::exec::bench_ack::{
+                    POISON_ATTEMPTS, replay_until_done, replay_write_gate,
+                };
+                use crate::exec::bench_replay::{RecordAt, floor_may_advance};
+                use nv_stx_format::object_meta::{FIXED, ObjectMetaV1};
+                use nv_stx_metadata::records::object_tags::{ObjectTags, tag_set_rule};
+                use nv_stx_rpc::proto::exec as px;
+
+                let put = px::target_identity::Kind::Put(px::PutTarget::default());
+                type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+                let tags: Pairs = vec![
+                    (b"a".to_vec(), b"1".to_vec()),
+                    (b"b".to_vec(), b"2".to_vec()),
+                ];
+                let crash = tagged_crash(&tags);
+                let reader = Arc::clone(&crash.job.ctx);
+                let bucket = reader.bucket().unwrap().bucket;
+                let key = crash.job.put.key.clone();
+                drop(crash.job);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                assert_eq!(m.tags, tags, "harness: the product wrote the set");
+                let at = FIXED
+                    + m.etag.len()
+                    + m.key.len()
+                    + m.content_type.len()
+                    + m.principal.len()
+                    + m.user_metadata
+                        .iter()
+                        .map(|(n, val)| 4 + n.len() + val.len())
+                        .sum::<usize>();
+                assert_eq!(
+                    v.len() - at,
+                    2 * (4 + 1 + 1),
+                    "harness: the section ends the value"
+                );
+                // the product's value with its tag section replaced by `pairs`, count and lengths kept consistent
+                let section = |pairs: &Pairs| {
+                    let mut b = v[..at].to_vec();
+                    b[FIXED - 2..FIXED]
+                        .copy_from_slice(&u16::try_from(pairs.len()).unwrap().to_le_bytes());
+                    for (k, val) in pairs {
+                        b.extend_from_slice(&u16::try_from(k.len()).unwrap().to_le_bytes());
+                        b.extend_from_slice(&u16::try_from(val.len()).unwrap().to_le_bytes());
+                        b.extend_from_slice(k);
+                        b.extend_from_slice(val);
+                    }
+                    b
+                };
+                let rows: [(&str, Pairs); 3] = [
+                    (
+                        "unordered",
+                        vec![
+                            (b"b".to_vec(), b"2".to_vec()),
+                            (b"a".to_vec(), b"1".to_vec()),
+                        ],
+                    ),
+                    (
+                        "duplicate",
+                        vec![
+                            (b"a".to_vec(), b"1".to_vec()),
+                            (b"a".to_vec(), b"2".to_vec()),
+                        ],
+                    ),
+                    (
+                        "not-utf8",
+                        vec![(vec![0xff], b"1".to_vec()), (b"b".to_vec(), b"2".to_vec())],
+                    ),
+                ];
+
+                // the out-of-bounds test's healthy neighbour: the product's value re-encoded for key `n`, with its
+                // own generation, commit, manifest, T1 IDs, record and tag set
+                let flip = |mut id: [u8; 16]| {
+                    id[15] ^= 0x5A;
+                    id
+                };
+                let mut n = m.clone();
+                n.key = b"n".to_vec();
+                n.generation = flip(n.generation);
+                n.commit_id = flip(n.commit_id);
+                n.manifest_id = flip(n.manifest_id);
+                n.audit = n.audit.map(|a| nv_stx_format::object_meta::MetaAudit {
+                    request_id: flip(a.request_id),
+                    audit_event_id: flip(a.audit_event_id),
+                });
+                let side = vec![(b"side".to_vec(), b"ok".to_vec())];
+                n.tags = side.clone();
+                let neighbour = n.encode().unwrap();
+                let neighbour_key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"n").unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                let neighbour_id = RecordId::from_bytes(flip(*main_id.as_bytes())).unwrap();
+                assert!(
+                    key.as_bytes() < neighbour_key.as_bytes(),
+                    "harness: the damaged key replays first"
+                );
+                let scope = nv_stx_metadata::authority::MetadataScope::from_verified(
+                    &reader,
+                    nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                )
+                .unwrap();
+                let has_head = |md: &Outbox, k: &nv_stx_types::name::ObjectKey| {
+                    md.mem
+                        .get::<nv_stx_metadata::records::publication::ObjectHead>(
+                            &scope,
+                            &nv_stx_metadata::authority::ObjectHeadKey {
+                                bucket,
+                                key: k.clone(),
+                            },
+                        )
+                        .is_some()
+                };
+
+                // PRESERVE: a valid set at the rule's edges (ten tags, 128-byte keys, empty values), written by the
+                // product's own tagged PUT, replays through the pre-check and publishes with its whole set
+                let wide: Pairs = (0..10u8)
+                    .map(|i| (vec![b'a' + i; 128], Vec::new()))
+                    .collect();
+                assert!(
+                    tag_set_rule(wide.iter().map(|(k, val)| (k.as_slice(), val.as_slice())))
+                        .is_ok(),
+                    "harness: the rule accepts the edge set"
+                );
+                let wide_crash = tagged_crash(&wide);
+                let wide_reader = Arc::clone(&wide_crash.job.ctx);
+                let wide_key = wide_crash.job.put.key.clone();
+                drop(wide_crash.job);
+                let wide_v = wide_crash.store.metas.lock().unwrap()[0].1.clone();
+                assert_eq!(
+                    ObjectMetaV1::decode(&wide_v).unwrap().tags,
+                    wide,
+                    "harness: the product wrote the edge set"
+                );
+                let wide_id = wide_crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                let (_pool, st, read, _) =
+                    real_carriers(&wide_crash.store, &[(wide_id, &wide_v[..])], "rule-wide");
+                let md = Outbox::default();
+                let out = start_replay(&st, &read, &md, &wide_crash.live, &Default::default())
+                    .map_err(|f| f.error)
+                    .unwrap();
+                assert_eq!(
+                    (out.replayed.published, out.replayed.quarantined),
+                    (1, 0),
+                    "the edge set is never refused by the pre-check"
+                );
+                assert_eq!(md.counts(), (1, 1, 1));
+                assert_eq!(
+                    stored_tags(
+                        &md,
+                        &wide_reader,
+                        wide_reader.bucket().unwrap().bucket,
+                        &wide_key
+                    ),
+                    Some(wide.clone()),
+                    "published with its whole set"
+                );
+
+                // PRESERVE: the neighbour next to the product's own value, through the same store and start
+                let (_pool, st, read, _) = real_carriers(
+                    &crash.store,
+                    &[(neighbour_id, &neighbour[..]), (main_id, &v[..])],
+                    "rule-ok",
+                );
+                let md = Outbox::default();
+                let out = start_replay(&st, &read, &md, &crash.live, &Default::default())
+                    .map_err(|f| f.error)
+                    .unwrap();
+                assert!(out.quarantined.is_empty(), "nothing quarantined");
+                assert_eq!(out.replayed.published, 2, "both carriers are published");
+                assert_eq!(out.replayed.quarantined, 0);
+                assert_eq!(
+                    md.counts(),
+                    (2, 2, 2),
+                    "one version, marker and E11 row per key"
+                );
+                assert_eq!(stored_tags(&md, &reader, bucket, &key), Some(tags.clone()));
+                assert_eq!(
+                    stored_tags(&md, &reader, bucket, &neighbour_key),
+                    Some(side.clone())
+                );
+
+                let mut problems: Vec<String> = Vec::new();
+                for (name, pairs) in rows {
+                    let forged = section(&pairs);
+                    // harness: the value differs from the product's only from the tag section on; the codec
+                    // accepts exactly this set (inside its byte bounds) and the tag-set rule refuses it
+                    assert_eq!(forged[..FIXED - 2], v[..FIXED - 2], "harness: {name}");
+                    assert_eq!(
+                        ObjectMetaV1::decode(&forged).map(|d| d.tags).ok(),
+                        Some(pairs.clone()),
+                        "harness: {name}: the codec accepts it"
+                    );
+                    assert!(
+                        tag_set_rule(pairs.iter().map(|(k, val)| (k.as_slice(), val.as_slice())))
+                            .is_err(),
+                        "harness: {name}: the tag-set rule refuses it"
+                    );
+                    let (_pool, st, read, at) = real_carriers(
+                        &crash.store,
+                        &[(neighbour_id, &neighbour[..]), (main_id, &forged[..])],
+                        name,
+                    );
+                    let (neighbour_at, damaged_at) = (at[0], at[1]);
+                    assert_eq!(
+                        neighbour_at.0, damaged_at.0,
+                        "harness: {name}: one segment, the neighbour first"
+                    );
+                    let md = Outbox::default();
+                    let mut attempts = 0u32;
+                    let mut seen: Vec<usize> = Vec::new();
+                    let mut refusals: Vec<(nv_stx_errors::ErrorCode, Option<RecordAt>)> =
+                        Vec::new();
+                    let (done, log) = logged(|| {
+                        replay_until_done(
+                            |q| {
+                                attempts += 1;
+                                seen.push(q.len());
+                                if attempts > POISON_ATTEMPTS + 1 {
+                                    // bounded: the product would retry without end
+                                    return Ok(None);
+                                }
+                                // while any attempt is outstanding, writes are refused retryable (the 503)
+                                assert_eq!(
+                                    replay_write_gate(Some(&put), false).map_err(|e| e.code()),
+                                    Err(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE),
+                                    "{name}: attempt {attempts}: no write while replaying"
+                                );
+                                let r = start_replay(&st, &read, &md, &crash.live, q);
+                                match r {
+                                    Ok(a) => Ok(Some(a)),
+                                    Err(f) => {
+                                        // before the quarantine: nothing published for either key, with or without
+                                        // its tags
+                                        assert_eq!(
+                                            md.counts(),
+                                            (0, 0, 0),
+                                            "{name}: attempt {attempts}: nothing published"
+                                        );
+                                        assert!(
+                                            md.mem.rows_of::<ObjectTags>().is_empty(),
+                                            "{name}"
+                                        );
+                                        assert!(md.outcomes.lock().unwrap().is_empty(), "{name}");
+                                        assert_eq!(stored_tags(&md, &reader, bucket, &key), None);
+                                        assert_eq!(
+                                            stored_tags(&md, &reader, bucket, &neighbour_key),
+                                            None,
+                                            "{name}: attempt {attempts}: the neighbour waits for the attempt"
+                                        );
+                                        refusals.push((f.error.code(), f.record));
+                                        Err(f)
+                                    }
+                                }
+                            },
+                            |_| std::time::Duration::from_micros(50),
+                        )
+                    });
+                    // fail closed in every case: the damaged key never gets a head
+                    assert!(
+                        !has_head(&md, &key),
+                        "{name}: the damaged key is never published (no head)"
+                    );
+                    let Some(done) = done else {
+                        problems.push(format!(
+                            "{name}: NOT quarantined after {} refused start attempts (the product retries without \
+                             end, writes held at 503); refusals (code, record named) {refusals:?}; quarantine size \
+                             per attempt {seen:?}",
+                            POISON_ATTEMPTS + 1
+                        ));
+                        continue;
+                    };
+                    // 1. three refusals in a row, each by the replay's pre-check and naming the record as its own
+                    assert_eq!(
+                        refusals,
+                        vec![
+                            (io::IO_INTEGRITY_FAILURE, Some(damaged_at));
+                            POISON_ATTEMPTS as usize
+                        ],
+                        "{name}: refused before the commit, the record's own failure"
+                    );
+                    // 2. quarantined after three refusals in a row; the fourth attempt answers
+                    assert_eq!(attempts, POISON_ATTEMPTS + 1, "{name}");
+                    assert_eq!(
+                        seen,
+                        vec![0, 0, 0, 1],
+                        "{name}: quarantined after three refusals"
+                    );
+                    // the scan has nothing to report (the carrier decodes) and still lists it; the replay skips it
+                    assert!(done.quarantined.is_empty(), "{name}: no scan quarantine");
+                    assert_eq!(done.listed, vec![neighbour_at, damaged_at], "{name}");
+                    assert_eq!(
+                        done.replayed.quarantined, 1,
+                        "{name}: the replay quarantines it"
+                    );
+                    assert!(
+                        !floor_may_advance(&done.replayed),
+                        "{name}: the floor stays back"
+                    );
+                    // 3. the neighbour publishes with its tag set; every row the store holds is the neighbour's
+                    assert_eq!(done.replayed.published, 1, "{name}");
+                    assert_eq!(
+                        md.counts(),
+                        (1, 1, 1),
+                        "{name}: one version, marker and E11 row"
+                    );
+                    assert_eq!(
+                        md.mem.rows_of::<ObjectTags>().len(),
+                        1,
+                        "{name}: one tag row"
+                    );
+                    assert_eq!(
+                        md.outcomes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|o| *o.generation.as_bytes())
+                            .collect::<Vec<_>>(),
+                        vec![n.generation],
+                        "{name}: the one publication is the neighbour's"
+                    );
+                    assert_eq!(stored_tags(&md, &reader, bucket, &key), None, "{name}");
+                    assert_eq!(
+                        stored_tags(&md, &reader, bucket, &neighbour_key),
+                        Some(side.clone()),
+                        "{name}: the neighbour's tag set"
+                    );
+                    // the replay answered, so the start sets its flag and the write gate opens
+                    assert!(
+                        replay_write_gate(Some(&put), true).is_ok(),
+                        "{name}: writes open"
+                    );
+                    // 4. the quarantine is logged with the record and the refusal's code
+                    let seg = damaged_at
+                        .0
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    let quarantine_line = log
+                        .lines()
+                        .find(|l| {
+                            l.contains(
+                                "refused permanently on consecutive start attempts is quarantined",
+                            )
+                        })
+                        .unwrap_or_else(|| panic!("{name}: the quarantine is logged: {log}"));
+                    assert!(
+                        quarantine_line.contains("ERROR"),
+                        "{name}: {quarantine_line}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("segment={seg}")),
+                        "{name}"
+                    );
+                    assert!(
+                        quarantine_line.contains(&format!("offset={}", damaged_at.1)),
+                        "{name}"
+                    );
+                    assert!(quarantine_line.contains("attempts=3"), "{name}");
+                    assert!(
+                        quarantine_line.contains("IO_INTEGRITY_FAILURE"),
+                        "{name}: {quarantine_line}"
+                    );
+                    assert!(
+                        log.lines().any(|l| l.contains("BENCH REPLAY: quarantined:")
+                            && l.contains(&format!("segment={seg}"))
+                            && l.contains(&format!("offset={}", damaged_at.1))),
+                        "{name}: the attempt that goes on reports the quarantined record: {log}"
+                    );
+                }
+                assert!(problems.is_empty(), "{}", problems.join("\n"));
+            }
+
+            /// E3a, the fit with tags (the brief's Fit row): with ten tags at the codec's byte bounds (key 128, value
+            /// 256), a 1 KiB content type and user metadata whose fit term is the rest of the v2 bound, the PUT is held
+            /// and written with its OBJECT_META carrying the ten tags (one sync); one byte more never fits, so the PUT
+            /// takes the synchronous publication (two syncs, no mark) and still succeeds. A tag S3 accepts but the
+            /// codec cannot carry (a 128-character key of 2-byte characters: 256 bytes) is never held either: two syncs,
+            /// success, never the refusal a held PUT whose value does not encode would get.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn e3a_a_tagged_put_past_the_v2_bound_falls_back_to_two_sync_and_still_succeeds() {
+                use nv_stx_format::object_meta::{
+                    FIXED, MAX_OBJECT_META_LEN, MAX_PRINCIPAL, ObjectMetaV1,
+                };
+                let tags: Vec<(Vec<u8>, Vec<u8>)> = (0..10u8)
+                    .map(|i| (vec![b'a' + i; 128], vec![b'v'; 256]))
+                    .collect();
+                let tag_term: usize = tags.iter().map(|(k, v)| 4 + k.len() + v.len()).sum();
+                let content_type = vec![b'x'; 1024];
+                let max = MAX_OBJECT_META_LEN
+                    - FIXED
+                    - MAX_PRINCIPAL
+                    - 64
+                    - KEY.len()
+                    - content_type.len()
+                    - tag_term;
+                let wide = "\u{e9}".repeat(128).into_bytes();
+                assert_eq!(wide.len(), 256, "harness: 128 characters, 256 bytes");
+                let cases = [
+                    (Some(max), tags.clone(), true),
+                    (Some(max + 1), tags.clone(), false),
+                    (None, vec![(wide, b"v".to_vec())], false),
+                ];
+                for (n, (term, set, one_sync)) in cases.into_iter().enumerate() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let ct = content_type.clone();
+                    let sent = px_tags(&set);
+                    let c = serve_bench_target(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                        move |p| {
+                            if let Some(t) = term {
+                                p.content_type = ct;
+                                p.user_metadata = metadata_of_fit_term(t);
+                            }
+                            p.tags = sent;
+                        },
+                    )
+                    .unwrap_or_else(|f| panic!("case {n}: refused {f:?}"));
+                    assert_eq!(committed_put(&c).etag, pv("etag-abc"), "case {n}");
+                    assert_eq!(store.written.lock().unwrap().len(), 1, "case {n}");
+                    let metas = store.metas.lock().unwrap().clone();
+                    if one_sync {
+                        assert_eq!(metas.len(), 1, "case {n}: held and marked");
+                        let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                        assert_eq!(m.tags, set, "case {n}: the ten tags ride the mark");
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        assert_eq!(
+                            held.seen().len(),
+                            1,
+                            "case {n}: published in the background"
+                        );
+                        assert_eq!(sync.count(), 0, "case {n}");
+                    } else {
+                        assert!(metas.is_empty(), "case {n}: no mark");
+                        assert_eq!(sync.count(), 1, "case {n}: published before its answer");
+                        assert!(held.seen().is_empty(), "case {n}");
+                    }
+                }
+            }
+
+            /// S6.20 E3, PRESERVE (the DENY's pair): with `io.w7.after_ack` armed for ANOTHER key prefix, a one-sync PUT
+            /// of an unarmed key is answered, nothing is held, and its background publication runs as normal: one
+            /// publication under the answered CommitId, generation and ETag, one T1 event with the record's IDs.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn e3_an_unarmed_key_put_completes_normally_while_another_key_is_armed_after_ack() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+
+                use crate::exec::failpoint::Failpoints;
+
+                assert!(
+                    !KEY.starts_with(b"zz-armed/"),
+                    "harness: the PUT's key is unarmed"
+                );
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let fp = Arc::new(Failpoints::parse("io.w7.after_ack=zz-armed/"));
+                let mut b = bench(&ack, &held, None, &rt);
+                b.failpoints = Arc::clone(&fp);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                assert_eq!(answered.etag, pv("etag-abc"));
+                assert!(fp.take_held().is_empty(), "nothing held for an unarmed key");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let seen = held.seen();
+                assert_eq!(seen.len(), 1, "published in the background");
+                assert_eq!(seen[0].0.as_bytes().to_vec(), answered.commit_id);
+                assert_eq!(seen[0].1.as_bytes().to_vec(), answered.internal_generation);
+                assert_eq!(seen[0].2, answered.etag);
+                assert_eq!(sync.count(), 0, "one sync: not the synchronous port");
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1);
+                let carried = ObjectMetaV1::decode(&metas[0].1)
+                    .unwrap()
+                    .audit
+                    .expect("a v2 value");
+                let events = held.events.lock().unwrap().clone();
+                assert_eq!(events.len(), 1, "exactly one T1 event");
+                assert_eq!(*events[0].0.as_bytes(), carried.audit_event_id);
+                assert_eq!(*events[0].1.as_bytes(), carried.request_id);
+            }
+
+            /// The replay's metadata port for E3: the REAL publication ([`crate::exec::route_put::MdPublisher`], so
+            /// object-io's `publication::publish` and its E11 row from `published_audit::draft`) over the storage tests'
+            /// in-memory `MetadataAuthority` ([`crate::exec::audit_sealer::run_tests::Mem`]), which keeps every
+            /// committed row, its record type and each commit's marker. The port records each committed outcome
+            /// (version, generation, CommitId); the version rows, markers and `audit.required` outbox rows are read back
+            /// from what the store committed. Test-only, never integration evidence (the real-TiKV half is the bed).
+            #[cfg(feature = "dev-failpoints")]
+            #[derive(Default)]
+            struct Outbox {
+                mem: crate::exec::audit_sealer::run_tests::Mem,
+                outcomes: Mutex<Vec<PublishOutcome>>,
+            }
+
+            #[cfg(feature = "dev-failpoints")]
+            impl Outbox {
+                /// The committed `audit.required` outbox rows (each an E11 event's envelope).
+                fn e11_rows(&self) -> Vec<nv_stx_metadata::records::outbox::OutboxEvent> {
+                    let class = nv_stx_metadata::records::outbox::event_type(
+                        nv_stx_metadata::outbox::EventClass::AuditRequired,
+                    );
+                    self.mem
+                        .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
+                        .into_iter()
+                        .filter(|e| e.r#type == class)
+                        .collect()
+                }
+
+                /// (version rows, markers, E11 rows) the store holds
+                fn counts(&self) -> (usize, usize, usize) {
+                    (
+                        self.mem
+                            .rows_of::<nv_stx_metadata::records::publication::ObjectVersion>()
+                            .len(),
+                        self.mem.markers.lock().unwrap().len(),
+                        self.e11_rows().len(),
+                    )
+                }
+            }
+
+            #[cfg(feature = "dev-failpoints")]
+            impl Publish for Outbox {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    let out = crate::exec::route_put::MdPublisher(
+                        &self.mem, None, None, None, None, None,
+                    )
+                    .publish(req)
+                    .await?;
+                    self.outcomes.lock().unwrap().push(out);
+                    Ok(out)
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    panic!("the replay never reconciles (an absent marker would be withdrawn)");
+                }
+
+                async fn marker(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                    // a marker the store committed (every publication commit writes one, INV-MD-60)
+                    let committed = self
+                        .mem
+                        .markers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m.key().commit() == commit_id);
+                    Ok(if committed {
+                        MarkerState::Committed
+                    } else {
+                        MarkerState::Absent
+                    })
+                }
+            }
+
+            #[cfg(feature = "dev-failpoints")]
+            impl crate::exec::bench_replay::ReplayPort for Outbox {
+                /// The stored head of (`bucket`, `key`) and its current version's commit time, as the product's
+                /// `resolve` reads them.
+                fn head(
+                    &self,
+                    ctx: &RequestContext,
+                    bucket: BucketId,
+                    key: &nv_stx_types::name::ObjectKey,
+                ) -> Result<Option<crate::exec::bench_replay::Head>, NvStxError> {
+                    use nv_stx_metadata::authority::{
+                        MetadataScope, ObjectHeadKey, ObjectVersionKey, ScopePurpose,
+                    };
+                    use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+                    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+                    let head_key = ObjectHeadKey {
+                        bucket,
+                        key: key.clone(),
+                    };
+                    let Some(head) = self.mem.get::<ObjectHead>(&scope, &head_key) else {
+                        return Ok(None);
+                    };
+                    let generation = <[u8; 16]>::try_from(head.current.as_slice()).unwrap();
+                    let version_key = ObjectVersionKey {
+                        bucket,
+                        key: key.clone(),
+                        generation: InternalGenerationId::from_bytes(generation).unwrap(),
+                    };
+                    let version = self.mem.get::<ObjectVersion>(&scope, &version_key);
+                    Ok(Some(crate::exec::bench_replay::Head {
+                        generation,
+                        committed_at_ns: version.map(|v| v.committed_at_ns),
+                    }))
+                }
+
+                fn publish(&self, job: &crate::exec::bench_ack::Job) -> Result<(), NvStxError> {
+                    // with a timer: the real publication's conflict backoff sleeps on it (SEAM-05 INV-IO-52)
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap();
+                    crate::exec::bench_ack::publish_settled(self, rt.handle(), job)
+                }
+
+                fn marker(
+                    &self,
+                    job: &crate::exec::bench_ack::Job,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    block_on(<Self as Publish>::marker(
+                        self,
+                        &job.ctx,
+                        &job.put,
+                        job.commit_id,
+                    ))
+                }
             }
 
             /// Option (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
@@ -2677,7 +4671,6 @@ mod bed_rerun {
                         lb_service().admission,
                         &permit_abc(),
                         audit_ok(),
-                        LAST_MODIFIED_NS,
                         fx.at(3),
                     ));
                     assert!(
@@ -2689,23 +4682,73 @@ mod bed_rerun {
                 let store = MemStore::default();
                 let mut put = open(&mut fx, &store, 3);
                 send(&fx, &mut put, b"abc");
+                // S6.22 slice A: a TSO taken before the permit; the PUT's order stamp is its permit view's own, later
+                let before = nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso();
                 match bed_view::block(put.permit_early(
                     &fx.s,
                     &reads,
                     lb_service().admission,
                     &permit_abc(),
                     audit_ok(),
-                    LAST_MODIFIED_NS,
                     fx.at(3),
                 )) {
                     Early::Acked(c, job) => {
                         assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+                        assert!(
+                            job.committed_at_ns > super::route_put::tso_ns(before),
+                            "ordered after a TSO taken before its permit"
+                        );
                         assert_eq!(job.ready.receipts().len(), 1);
                         assert_eq!(job.commit_id, put.commit_id());
                     }
                     other => panic!("not answered: {other:?}"),
                 }
                 assert_eq!(put.state(), PutState::Committed);
+            }
+
+            /// S6.22 slice A, DENY (XO): a PUT whose permit view took no TSO of its own is refused retryable
+            /// (`AuthorityUnavailable`, `MD_AUTHORITY_UNAVAILABLE`), never answered and never stamped from a clock; and
+            /// with option (A) configured a two-sync PUT or Complete with no TSO gets no commit time (`commit_time` is
+            /// `None`: refused, never the wall clock). PRESERVE: the same PUT over a store that takes a TSO is answered
+            /// early (`a_precondition_put_is_never_answered_early`), and with option (A) off the commit time is
+            /// answered as before.
+            #[test]
+            fn a_put_with_no_tso_is_refused_retryable_and_never_stamped_from_the_wall_clock() {
+                let stand_ins = bed_view::fixture();
+                let mut store = bed_view::store(BucketState::Active);
+                store.set_no_tso(true);
+                let reads = ExecReads::new(store, &stand_ins);
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let mut put = open(&mut fx, &data, 3);
+                send(&fx, &mut put, b"abc");
+                assert!(put.early_eligible(), "harness: the stream is eligible");
+                match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &permit_abc(),
+                    audit_ok(),
+                    fx.at(3),
+                )) {
+                    Early::Answer(PutAnswer::Refused(r)) => {
+                        assert_eq!(r.status, RpcStatus::AuthorityUnavailable);
+                        assert_eq!(r.error.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+                    }
+                    other => panic!("answered with no TSO: {other:?}"),
+                }
+                assert_ne!(put.state(), PutState::Committed);
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let scope = put.read_scope().0;
+                assert_eq!(
+                    super::route_put::commit_time(&reads, rt.handle(), &scope, true),
+                    None,
+                    "option (A) configured: no TSO, no commit time"
+                );
+                assert!(
+                    super::route_put::commit_time(&reads, rt.handle(), &scope, false).is_some(),
+                    "option (A) off: the commit time as before"
+                );
             }
         }
     }

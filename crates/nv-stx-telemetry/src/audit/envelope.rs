@@ -927,9 +927,9 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     }
 }
 
-/// `AuditRef`: field 1 is an `AuditStreamRef`; fields 3-7 are the members of one oneof of leaf positions.
+/// `AuditRef`: field 1 is an `AuditStreamRef`; fields 3-8 are the members of one oneof of leaf positions.
 const REF_STREAM: Shape = WITH_SCOPE;
-const REF_POSITIONS: [u32; 5] = [3, 4, 5, 6, 7];
+const REF_POSITIONS: [u32; 6] = [3, 4, 5, 6, 7, 8];
 
 /// Encodes an `AuditRef` (§3.5, 0.15), refusing one the contract does not allow.
 ///
@@ -1004,10 +1004,13 @@ fn validate_ref(r: &proto::AuditRef) -> Result<(), AuditCodecError> {
     )?;
     ensure(id16(&r.event_id), "event_id")?;
     position_ok(r.position.as_ref())?;
-    // and its position: T1 outbox, T2 head, S1 spool, J1 journal, K1/V1/C1 external with the matching store
+    // and its position: T1 outbox or carried, T2 head, S1 spool, J1 journal, K1/V1/C1 external with the matching store
     let store = |s: proto::ExternalStore| matches!(r.position.as_ref(), Some(Position::External(e)) if e.store == s as i32);
     let matched = match kind {
-        proto::StreamKind::T1 => matches!(r.position, Some(Position::Outbox(_))),
+        // a carried position names its carrier commit, not yet an outbox commit order (S6.20 E3b-1)
+        proto::StreamKind::T1 => {
+            matches!(r.position, Some(Position::Outbox(_) | Position::Carried(_)))
+        }
         proto::StreamKind::T2 => matches!(r.position, Some(Position::Head(_))),
         proto::StreamKind::S1 => matches!(r.position, Some(Position::Spool(_))),
         proto::StreamKind::J1 => matches!(r.position, Some(Position::Journal(_))),
@@ -1017,7 +1020,7 @@ fn validate_ref(r: &proto::AuditRef) -> Result<(), AuditCodecError> {
         proto::StreamKind::Unspecified => false,
     };
     ensure(matched, "position")?;
-    // a T1 partition is the outbox partition, written twice: the two copies agree
+    // a T1 outbox partition is written twice: the two copies agree (a carried position has no partition of its own)
     match r.position.as_ref() {
         Some(Position::Outbox(o)) => ensure(
             stream.partition == u16::try_from(o.partition).unwrap_or(0).to_be_bytes(),
@@ -1045,6 +1048,8 @@ fn position_ok(p: Option<&proto::audit_ref::Position>) -> Result<(), AuditCodecE
             ),
             "position.store",
         ),
+        // a SEAM-02 CommitId: 16 bytes, never all zero
+        Some(Position::Carried(c)) => ensure(id16(&c.commit_id), "position.carried"),
         None => Err(AuditCodecError::Missing("position")),
     }
 }
@@ -1597,7 +1602,8 @@ mod tests {
         assert!(decode_audit_ref(&canonical).is_ok());
         let malformed = |b: &[u8]| decode_audit_ref(b).map_err(|e| e.reason());
         let mut unknown = canonical.clone();
-        unknown.extend_from_slice(&[0x40, 0x01]); // field 8, varint 1
+        // field 8 as varint 1: since S6.20 E3b-1 field 8 is `carried`, so a second, wrongly typed position
+        unknown.extend_from_slice(&[0x40, 0x01]);
         assert_eq!(malformed(&unknown), Err("Malformed".into()));
         // an external position with index 0 written out (`index` is implicit-presence)
         let ext = proto::AuditRef {
@@ -1722,6 +1728,124 @@ mod tests {
         assert_eq!(
             reason(&make(*k, vec![0x00, 0x08], pos.clone())),
             Err("Invalid(stream.partition)".into())
+        );
+    }
+
+    /// S6.20 E3b-1: a T1 event carried by its commit's carrier record. PRESERVE: a T1 `carried` reference (any 2-byte
+    /// partition, since it has no outbox partition to agree with) round-trips byte for byte and its largest form stays
+    /// under the 99-byte maximum, its carried member pinned byte for byte; DENY: a non-canonical carried encoding
+    /// (commit_id twice, the member out of order), a commit_id that is not 16 non-zero bytes, a carried position under
+    /// every other kind, a T1 partition of the wrong shape, and carried beside a second position.
+    #[test]
+    fn audit_ref_carried_is_t1_only_both_halves() {
+        use proto::StreamKind as K;
+        use proto::audit_ref::Position as P;
+        let commit = vec![0x63; 16];
+        let carried = |commit_id: Vec<u8>| P::Carried(proto::CarriedPosition { commit_id });
+        let make = |k: K, partition: Vec<u8>, p: P| proto::AuditRef {
+            stream: Some(proto::AuditStreamRef {
+                scope: Some(TelemetryScope {
+                    kind: proto::ScopeKind::Namespace as i32,
+                    node_id: vec![],
+                    tenant_id: vec![0x74; 16],
+                    namespace_id: vec![0x6e; 16],
+                }),
+                stream_kind: k as i32,
+                partition,
+            }),
+            event_id: vec![0xA0; 16],
+            position: Some(p),
+        };
+        let reason = |r: &proto::AuditRef| encode_audit_ref(r).map_err(|e| e.reason());
+        for partition in [vec![0x01, 0x2c], vec![0x00, 0x00], vec![0xff, 0xff]] {
+            let ok = make(K::T1, partition, carried(commit.clone()));
+            let bytes = encode_audit_ref(&ok).unwrap();
+            assert_eq!(decode_audit_ref(&bytes).unwrap(), ok);
+            // hand-counted: stream 2 + (2 + 38 scope + 2 kind + 4 partition) = 48, event_id 18, carried 2 + 18 = 20;
+            // a commit_id is always 16 bytes, so this is also its largest form (the S1 spool form stays the 99 maximum)
+            assert_eq!(bytes.len(), 86);
+            assert!(bytes.len() <= encode_audit_ref(&largest_ref()).unwrap().len());
+            // the canonical carried member, written out: field 8 (42), 18 bytes, then commit_id as CarriedPosition
+            // field 1 (0a), 16 bytes; nothing else, last in the reference
+            let mut tail = vec![0x42, 0x12, 0x0A, 0x10];
+            tail.extend_from_slice(&commit);
+            assert!(bytes.ends_with(&tail), "{bytes:02x?}");
+        }
+        // Q3 for the carried member (SEAM-08 co-owner): commit_id written twice inside it is not canonical
+        let canonical =
+            encode_audit_ref(&make(K::T1, vec![0x01, 0x2c], carried(commit.clone()))).unwrap();
+        let mut twice = canonical[..canonical.len() - 20].to_vec();
+        twice.extend_from_slice(&[0x42, 0x24, 0x0A, 0x10]);
+        twice.extend_from_slice(&commit);
+        twice.extend_from_slice(&[0x0A, 0x10]);
+        twice.extend_from_slice(&commit);
+        assert_eq!(
+            decode_audit_ref(&twice).map_err(|e| e.reason()),
+            Err("Malformed".to_owned())
+        );
+        // and the carried member moved before event_id (fields out of number order)
+        let st = 2 + usize::from(canonical[1]);
+        let mut swapped = canonical[..st].to_vec();
+        swapped.extend_from_slice(&canonical[canonical.len() - 20..]);
+        swapped.extend_from_slice(&canonical[st..canonical.len() - 20]);
+        assert_eq!(swapped.len(), canonical.len());
+        assert_eq!(
+            decode_audit_ref(&swapped).map_err(|e| e.reason()),
+            Err("Malformed".to_owned())
+        );
+        // the commit_id is a SEAM-02 CommitId: 16 bytes, never all zero
+        for bad in [vec![], vec![0; 16], vec![0x63; 15], vec![0x63; 17]] {
+            assert_eq!(
+                reason(&make(K::T1, vec![0x01, 0x2c], carried(bad.clone()))),
+                Err("Invalid(position.carried)".into()),
+                "{bad:?}"
+            );
+        }
+        // T1 only: under every other kind (with that kind's partition shape) the position is refused
+        for (k, partition) in [
+            (K::T2, vec![0x01, 0x2c]),
+            (K::S1, vec![]),
+            (K::J1, vec![]),
+            (K::K1, vec![]),
+            (K::V1, vec![]),
+            (K::C1, vec![]),
+        ] {
+            assert_eq!(
+                reason(&make(k, partition, carried(commit.clone()))),
+                Err("Invalid(position)".into()),
+                "{k:?}"
+            );
+        }
+        // T1's partition is still two bytes
+        for partition in [vec![], vec![0x01], vec![0x00, 0x01, 0x2c]] {
+            assert_eq!(
+                reason(&make(K::T1, partition.clone(), carried(commit.clone()))),
+                Err("Invalid(stream.partition)".into()),
+                "{partition:?}"
+            );
+        }
+        // exactly one position: carried beside an outbox position, in either order, is refused on the wire
+        let one =
+            encode_audit_ref(&make(K::T1, vec![0x01, 0x2c], carried(commit.clone()))).unwrap();
+        let outbox = [0x1A, 0x05, 0x08, 0xAC, 0x02, 0x10, 0x01]; // outbox {partition: 300, commit_order: 1}
+        let (head, tail) = one.split_at(one.len() - 20);
+        let mut before = head.to_vec();
+        before.extend_from_slice(&outbox);
+        before.extend_from_slice(tail);
+        let mut after = one.clone();
+        after.extend_from_slice(&outbox);
+        for two in [before, after] {
+            assert_eq!(
+                decode_audit_ref(&two).map_err(|e| e.reason()),
+                Err("Malformed".to_owned())
+            );
+        }
+        // a field 9 is a true unknown field: not canonical
+        let mut unknown = one;
+        unknown.extend_from_slice(&[0x48, 0x01]);
+        assert_eq!(
+            decode_audit_ref(&unknown).map_err(|e| e.reason()),
+            Err("Malformed".to_owned())
         );
     }
 

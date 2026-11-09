@@ -99,7 +99,10 @@ pub enum Shape {
 pub const GROUPED: [u8; 7] = [0x11, 0x12, 0x16, 0x19, 0x20, 0x22, 0x81];
 
 /// The families a ReadLease row may lease (SEAM-03 §3.4.4 `0x1A`; `md_registry.py` checks the document's list).
-pub const READ_LEASED: [u8; 10] = [0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81];
+/// ObjectTags `0x15` since #1662 (CP-019 leases it: every held GET reads its version's tag row).
+pub const READ_LEASED: [u8; 11] = [
+    0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x45, 0x81,
+];
 
 /// One registry row.
 #[derive(Debug)]
@@ -124,7 +127,7 @@ macro_rules! f {
 mod table;
 
 /// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16; 135 with D37 K-6's ObjectGroup `0xE7` and ReadLease
-/// `0x1A`; 136 with D37 K2's RecordOwner `0x2B`).
+/// `0x1A`; 136 with D37 K2's RecordOwner `0x2B`; 137 with WP-D2-04's JobIdempotencyIndex `0x86`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -365,7 +368,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 136);
+        assert_eq!(all().len(), 137);
         assert_eq!(lookup(Domain::Namespace, 0x10).unwrap().name, "ObjectHead");
         assert_eq!(
             lookup(Domain::Infrastructure, 0x19).unwrap().name,
@@ -417,6 +420,17 @@ mod tests {
             .id(&T)
             .unwrap();
         assert!(validate_key(&lease_of(&rel.finish().unwrap())).is_ok());
+        // ALLOW: the lease row of an ObjectTags row (CP-019 leases it since #1662: every held GET reads its version's
+        // tag row)
+        let mut tags = ns(0x15);
+        tags.id(&X).unwrap().esc(b"a/b").id(&T).unwrap();
+        assert_eq!(
+            validate_key(&lease_of(&tags.finish().unwrap()))
+                .unwrap()
+                .1
+                .name,
+            "ReadLease"
+        );
         // DENY: an unleased family (ObjectVersionOrder), a lease of a lease, a malformed remainder, no family byte,
         // a trailing byte
         let mut order = ns(0x19);
