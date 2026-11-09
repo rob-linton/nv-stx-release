@@ -2583,6 +2583,8 @@ mod bed_rerun {
                         bench,
                         early_windows: 0,
                         pre_publish: None,
+                        put_inspect: None,
+                        part_ready: None,
                     },
                     script,
                     Seq(0xC1),

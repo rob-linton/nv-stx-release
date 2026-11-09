@@ -317,6 +317,7 @@ mod tests {
         PutMetadata {
             content_type: b"text/plain".to_vec(),
             user_metadata: vec![(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())],
+            tags: Vec::new(),
         }
     }
 

@@ -4295,9 +4295,10 @@ mod put_admit_gate {
             ),
         ] {
             let read = std::cell::Cell::new(0);
-            let r = crate::exec::put_admit::then_put(&gate, None, false, &ctx, &target(false), || {
-                read.set(read.get() + 1)
-            });
+            let r =
+                crate::exec::put_admit::then_put(&gate, None, false, &ctx, &target(false), || {
+                    read.set(read.get() + 1)
+                });
             assert_eq!(r, Err((RpcStatus::Failed, want)));
             assert_eq!(read.get(), 0, "no window read before Continue");
         }
