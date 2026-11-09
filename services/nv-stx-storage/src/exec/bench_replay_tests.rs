@@ -47,6 +47,9 @@ use super::bench_replay::{
     Replayed, Settled, decide, replay_namespace, settle_until_clear,
 };
 
+// MASTER_PLAN S6.25: exactly one object.committed event and one job per acked one-sync PUT, over the real publication
+mod committed_once;
+
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
     b[15] = n;
