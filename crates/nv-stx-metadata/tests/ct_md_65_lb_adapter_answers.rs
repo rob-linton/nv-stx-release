@@ -136,3 +136,24 @@ fn ct_md_65_candidate_holder_from_an_instance_ref() {
         "§3.16: at most 4 useful holders per page"
     );
 }
+
+/// WP-D2-05 slice 1 (SEAM-14, nv-stx7). DENY: a credential answer naming an extension job's principal kind (0x0006)
+/// is refused at decode, so the lb never authorizes a request as an extension job: the kind holds no S3 credential.
+/// ALLOW: the same answer with a local user's kind decodes.
+#[test]
+fn ct_md_65_an_extension_job_kind_in_a_credential_answer_is_refused() {
+    use nv_stx_metadata::lb_adapter::wire::decode_credential_answer;
+    let ns = NamespaceId::from_bytes([0x0E; 16]).unwrap();
+    let ok = answer(1, 1, [0x0E; 16]);
+    let bytes = encode_credential_answer(&ok).unwrap();
+    assert_eq!(
+        decode_credential_answer(&bytes, &ns)
+            .unwrap()
+            .principal_kind,
+        PrincipalKind::LocalUser
+    );
+    let mut job = answer(1, 1, [0x0E; 16]);
+    job.principal_kind = PrincipalKind::ExtensionJob;
+    let bytes = encode_credential_answer(&job).unwrap();
+    assert!(decode_credential_answer(&bytes, &ns).is_err());
+}

@@ -988,6 +988,11 @@ pub fn revalidate(
     if matches!(claim.principal.authority, AuthorityScope::Node(_)) {
         return Err(DomainError::ScopeMismatch);
     }
+    // WP-D2-05 slice 1 (SEAM-14, nv-stx7): an extension job's principal is minted only by [`mint_job_context`], on the
+    // node that publishes its output; it never crosses a hop, so a claim naming one is refused
+    if claim.principal.kind == PrincipalKind::ExtensionJob {
+        return Err(DomainError::ScopeMismatch);
+    }
     // SEAM-02 INV-DM-30: a tenant principal's home is the claim's own tenant
     if matches!(claim.principal.home, PrincipalHome::Tenant(t) if t != claim.scope.tenant) {
         return Err(DomainError::ScopeMismatch);
@@ -2071,6 +2076,17 @@ mod tests {
                 DomainError::ScopeMismatch,
                 "node authority"
             );
+            // WP-D2-05 slice 1: an extension job's principal never arrives in a claim (only `mint_job_context` mints
+            // one, on the node that publishes)
+            let mut c = claim();
+            c.principal.kind = PrincipalKind::ExtensionJob;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "extension job principal"
+            );
+            // PRESERVE: the same claim with its own principal kind is still accepted
+            assert!(check(&claim(), &peer(), &live()).is_ok());
             let mut c = claim();
             c.principal.home = PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap());
             assert_eq!(
