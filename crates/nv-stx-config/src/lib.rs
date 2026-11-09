@@ -34,3 +34,4 @@ pub mod trust_record;
 pub mod updater_journal;
 pub mod upgrade_record;
 pub mod upload_progress;
+pub mod worker_slots;

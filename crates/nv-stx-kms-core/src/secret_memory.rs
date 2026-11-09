@@ -352,9 +352,16 @@ impl SecretArena {
             .len())
     }
 
+    /// Test hook: the address range `[start, end)` of the arena's mapping (the crate's memory scans skip it and
+    /// attribute what they find inside it to the arena).
+    #[cfg(test)]
+    pub(crate) fn range(&self) -> (usize, usize) {
+        self.inner.region.range()
+    }
+
     /// Test hook: the raw bytes of slot `index` (only meaningful for a free slot).
     #[cfg(test)]
-    fn raw_slot(&self, index: usize) -> Vec<u8> {
+    pub(crate) fn raw_slot(&self, index: usize) -> Vec<u8> {
         let off = index.saturating_mul(self.inner.slot_len);
         self.inner
             .region
@@ -379,6 +386,20 @@ impl SecretArena {
 impl SecretSlot {
     fn offset(&self) -> usize {
         self.index.saturating_mul(self.inner.slot_len)
+    }
+
+    /// Test hook: the slot's index in its arena (for [`SecretArena::raw_slot`] after the slot is dropped).
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Test hook: a handle to the slot's arena (keeps the mapping alive after the slot drops).
+    #[cfg(test)]
+    pub(crate) fn arena(&self) -> SecretArena {
+        SecretArena {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     fn zeroize_in_place(&self) {
@@ -505,8 +526,9 @@ pub(crate) fn read_inherited_fd_into(
     //     becomes one, so nothing here or elsewhere closes `fd`.
     //   bounds: `fd >= 3` (not -1 and not stdio) and open in this process's descriptor table, checked just above.
     //   aliasing: `CLAIMED_FDS` admits each number once per process, so no second borrow of `fd` is made through this
-    //     module; the only caller is the single-threaded `backup` CLI, before it holds any descriptor of its own or
-    //     starts a thread, so no descriptor of its own can have been given this number.
+    //     module; the only callers are the single-threaded `backup` CLI and `serve` start (before its runtime), each
+    //     before it holds any descriptor of its own or starts a thread, so no descriptor of its own can have been
+    //     given this number.
     //   lifetime: the borrow is used only by the `F_GETFD` check and the read loop below and does not leave this
     //     function; `fd` stays open meanwhile because nothing in the process owns or closes it.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
