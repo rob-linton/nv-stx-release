@@ -634,8 +634,10 @@ fn the_agent_is_refused_on_nvpv_and_served_only_the_mgmt_family_on_mgmt() {
     assert!(!contains(&hello, b"nv-stx.telemetry.v1"));
     drop(raw);
     let expect = mgmt_expectation(&cfg, me);
-    let stream = UnixStream::connect(&mgmt.path).unwrap();
-    let mut s = HostSession::handshake_exclusive(stream, &expect, Timeouts::default()).unwrap();
+    // SEAM-16 INV-EXT-80: an account check reads credentials only from a stream dialled with SO_PASSCRED
+    let dialled = HostSession::dial(&mgmt.path).unwrap();
+    let mut s =
+        HostSession::handshake_exclusive_dialled(dialled, &expect, Timeouts::default()).unwrap();
     assert!(s.accepts(0));
     let ids = DispatchIds::new(ReconcileRef::Operation { operation_id: 9 }, [0x3C; 32]).unwrap();
     for method in [1, 2, 0x7FFF] {

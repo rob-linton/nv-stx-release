@@ -17,7 +17,7 @@
 
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -126,9 +126,10 @@ fn fail(mut child: Child, what: String) -> ! {
 
 /// The agent's session on `mgmt`: the exclusive handshake, one dispatch answered `ERR_FEATURE_PLANNED`, shutdown.
 fn agent_session(path: &Path, uid: u32, child: Child) -> Child {
-    let stream = UnixStream::connect(path).expect("connect mgmt.sock");
-    let mut s = match HostSession::handshake_exclusive(
-        stream,
+    // SEAM-16 INV-EXT-80: an account check needs a stream dialled with SO_PASSCRED
+    let dialled = HostSession::dial(path).expect("connect mgmt.sock");
+    let mut s = match HostSession::handshake_exclusive_dialled(
+        dialled,
         &expectation("nv-stx.mgmt-handler.v1", uid),
         Timeouts::default(),
     ) {
@@ -217,10 +218,10 @@ fn the_activated_binary_serves_the_hosting_service_on_nvpv() {
     assert!(session.accepts(0), "the telemetry family is negotiated");
     session.shutdown(Duration::from_secs(5)).expect("shutdown");
     // DENY: the host's account on mgmt.sock is refused
-    let stream = UnixStream::connect(&mgmt).unwrap();
+    let dialled = HostSession::dial(&mgmt).unwrap();
     let mut child = child;
-    if HostSession::handshake_exclusive(
-        stream,
+    if HostSession::handshake_exclusive_dialled(
+        dialled,
         &expectation("nv-stx.mgmt-handler.v1", uid),
         Timeouts::default(),
     )
