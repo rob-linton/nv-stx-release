@@ -3113,7 +3113,9 @@ fn gated_complete(
                 len: c.len,
                 metadata: &none,
             },
-            None,
+            // WP-D2-03 task 3 (b): the Complete's receipt binds the ordered parts' digest, through the same release
+            // decision as a PUT's (a missing or not-clean receipt publishes nothing)
+            Some((req.generation, c.parts_digest)),
         )
         .map_err(|(_, code)| NvStxError::builder(code).build())
     };

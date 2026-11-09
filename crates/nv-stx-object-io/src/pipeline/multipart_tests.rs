@@ -1657,24 +1657,36 @@ fn a_gated_complete_publishes_only_its_candidate_with_the_gates_metadata() {
     ))
     .unwrap();
     assert_eq!(
-        cand,
-        CompleteCandidate {
-            len: MIN_PART_SIZE + 7,
-            etag: ETAG_E1_E2.to_vec()
-        }
+        (cand.len, cand.etag.as_slice()),
+        (MIN_PART_SIZE + 7, ETAG_E1_E2)
     );
+    // WP-D2-03 task 3 (b): the parts digest is set, and a second read of the same assembly gives the same one
+    assert_ne!(cand.parts_digest, [0u8; 32]);
+    let again = block_on(complete_candidate(
+        &md,
+        &gated_req(&ctx, &k, &listed, 0xC5, None, None),
+    ))
+    .unwrap();
+    assert_eq!(again, cand);
     assert_eq!(rows(&md), before, "the candidate pass writes nothing");
     assert_eq!(md.0.lock().unwrap().commits, commits);
     assert_eq!(state(&md, &ctx), UploadState::Initiated);
 
+    let mut other_parts = cand.parts_digest;
+    other_parts[0] ^= 0xFF;
     for other in [
         CompleteCandidate {
             len: cand.len + 1,
-            etag: cand.etag.clone(),
+            ..cand.clone()
         },
         CompleteCandidate {
-            len: cand.len,
             etag: b"0123456789abcdef0123456789abcdef-2".to_vec(),
+            ..cand.clone()
+        },
+        // DENY (task 3 (b)): the same length and ETag over other parts is another candidate
+        CompleteCandidate {
+            parts_digest: other_parts,
+            ..cand.clone()
         },
     ] {
         let e = block_on(complete_upload(
@@ -1754,12 +1766,10 @@ fn a_gate_denies_or_annotates_a_complete_with_nothing_published_on_a_deny() {
     }))
     .unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::ext::EXT_HOOK_DENIED);
+    assert_eq!(shown.len(), 1);
     assert_eq!(
-        shown,
-        [CompleteCandidate {
-            len: MIN_PART_SIZE + 7,
-            etag: ETAG_E1_E2.to_vec()
-        }]
+        (shown[0].len, shown[0].etag.as_slice()),
+        (MIN_PART_SIZE + 7, ETAG_E1_E2)
     );
     assert_eq!(rows(&md), before, "a denied Complete publishes nothing");
     assert_eq!(md.0.lock().unwrap().commits, commits);

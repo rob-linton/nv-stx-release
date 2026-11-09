@@ -646,13 +646,18 @@ pub struct CompleteRequest<'a> {
 }
 
 /// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
-/// transaction opens (SEAM-16 INV-EXT-17): the assembled object's length and multipart ETag.
+/// transaction opens (SEAM-16 INV-EXT-17): the assembled object's length and multipart ETag, and the digest of its
+/// ordered parts that a receipt binds (WP-D2-03 task 3 (b)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompleteCandidate {
     /// The assembled object's length.
     pub len: u64,
     /// Its multipart ETag (`<md5 of the part MD5s>-<parts>`).
     pub etag: Vec<u8>,
+    /// SHA-256 over the ordered part entries, each `part_manifest_id` (16) ‖ `logical_start` (u64 BE) ‖
+    /// `logical_end` (u64 BE) ‖ `part_root_sha256` (32): the assembly's identity at manifest level (the parts carry no
+    /// payload SHA-256, R19). A receipt for a Complete is bound to it, and the gated commit checks it again.
+    pub parts_digest: [u8; 32],
 }
 
 /// A committed CompleteMultipartUpload.
@@ -822,6 +827,8 @@ struct Assembly {
     entries: Vec<PartEntry>,
     total: u64,
     etag: Vec<u8>,
+    /// [`CompleteCandidate::parts_digest`].
+    parts_digest: [u8; 32],
 }
 
 /// C3-C5 inside the attempt's transaction. `lock` reads the listed parts for update (the commit); the read-only
@@ -965,10 +972,22 @@ async fn assemble<T: GuardedTxn>(
     let etags: Vec<&[u8]> = parts.iter().map(|p| p.etag.as_slice()).collect();
     let etag =
         multipart_etag(&etags).ok_or_else(|| integrity(ctx, "a part ETag is not an MD5 ETag"))?;
+    // WP-D2-03 task 3 (b): the ordered parts' identity, the digest a Complete's receipt binds
+    let mut framed = Vec::with_capacity(entries.len() * 64);
+    for e in &entries {
+        framed.extend_from_slice(&e.part_manifest_id);
+        framed.extend_from_slice(&e.logical_start.to_be_bytes());
+        framed.extend_from_slice(&e.logical_end.to_be_bytes());
+        framed.extend_from_slice(&e.part_root_sha256);
+    }
+    let parts_digest: [u8; 32] = sha256(&framed)
+        .try_into()
+        .map_err(|_| refuse(err::ERR_INTERNAL))?;
     Ok(Assembly {
         entries,
         total,
         etag,
+        parts_digest,
     })
 }
 
@@ -1005,6 +1024,7 @@ pub async fn complete_candidate<Md: MetadataAuthority>(
     Ok(CompleteCandidate {
         len: a.total,
         etag: a.etag,
+        parts_digest: a.parts_digest,
     })
 }
 
@@ -1116,10 +1136,9 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         }
         let a = assemble(txn, req, true).await?;
         // SEAM-05 INV-IO-26: a gated Complete publishes only the candidate its gate allowed
-        if req
-            .gated
-            .is_some_and(|g| g.len != a.total || g.etag != a.etag)
-        {
+        if req.gated.is_some_and(|g| {
+            g.len != a.total || g.etag != a.etag || g.parts_digest != a.parts_digest
+        }) {
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
         // C6: the root page, and above 509 parts the level-0 pages it names

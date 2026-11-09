@@ -3918,6 +3918,68 @@ mod put_admit_gate {
         }
     }
 
+    /// WP-D2-03 task 3 (b) (XO binding): a CompleteMultipartUpload's pre-publish answer mints a receipt bound to the
+    /// ordered parts' digest and goes through the same release decision as a PUT's. ALLOW: an allowing gate with a
+    /// clean receipt publishes. DENY: the same allow whose receipt expired before the decision (a clock that jumps past
+    /// its lifetime) is refused with nothing to publish (`complete_upload_gated` returns the gate's `Err` before any
+    /// commit), and so is a veto. The receipt names the Complete's candidate generation.
+    #[test]
+    fn a_gated_complete_publishes_only_on_a_releasing_receipt_over_its_parts() {
+        use crate::exec::receipts::ReceiptBook;
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static T: AtomicU64 = AtomicU64::new(1_000);
+        fn jumping() -> u64 {
+            T.fetch_add(10, Ordering::SeqCst)
+        }
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        let c = crate::exec::pre_publish::Candidate {
+            bucket: tid(BUCKET),
+            key: &key,
+            len: 6 << 20,
+            metadata: &none,
+        };
+        let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
+        let generation: InternalGenerationId = tid(BUCKET);
+        let parts_digest = [0x9A; 32];
+        let allow = || Ok(PrePublishOutcome::Publish { metadata: vec![] });
+        let gate = |answer, book: ReceiptBook| crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(answer)),
+            package: PKG,
+            optional: false,
+            receipts: Some(Arc::new(book)),
+        };
+        // ALLOW
+        let steady = ReceiptBook::with_clock(node, PKG, 1, None, || 1_000).unwrap();
+        let g = gate(allow(), steady);
+        assert_eq!(
+            crate::exec::pre_publish::run(&g, &ctx, &c, Some((generation, parts_digest))),
+            Ok(none.clone())
+        );
+        // DENY: the allow's receipt expired before the decision
+        let late = ReceiptBook::with_clock(node, PKG, 1, Some(1), jumping).unwrap();
+        let g = gate(allow(), late);
+        assert_eq!(
+            crate::exec::pre_publish::run(&g, &ctx, &c, Some((generation, parts_digest))),
+            Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL))
+        );
+        // DENY: a veto
+        let steady = ReceiptBook::with_clock(node, PKG, 1, None, || 1_000).unwrap();
+        let g = gate(
+            Ok(PrePublishOutcome::Deny {
+                reason: BoundedReason::new("no"),
+            }),
+            steady,
+        );
+        assert_eq!(
+            crate::exec::pre_publish::run(&g, &ctx, &c, Some((generation, parts_digest))),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+        );
+    }
+
     fn put_ctx() -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),

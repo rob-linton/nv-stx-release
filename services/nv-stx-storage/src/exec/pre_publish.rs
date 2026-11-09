@@ -55,7 +55,8 @@ pub(crate) struct PrePublishGate {
     pub(crate) package: [u8; 32],
     /// WP-D2-03 task 5: the bed declares this gate optional (`skip-on-timeout`); `false` is required (`deny`).
     pub(crate) optional: bool,
-    /// WP-D2-03 task 1: the receipts of this gate's answers on whole PUTs (object.pre-publish only); `None` mints none.
+    /// WP-D2-03 task 1: the receipts of this gate's answers on whole PUTs and Completes (object.pre-publish only); `None` mints
+    /// none.
     pub(crate) receipts: Option<Arc<super::receipts::ReceiptBook>>,
 }
 
@@ -90,7 +91,8 @@ impl<'a> Candidate<'a> {
 /// accepted proposal), `Err` the refusal's status and registered code. The call is the Dispatch's `ext.hook` span
 /// (SEAM-18 §3.14), as `put.admit`'s is.
 ///
-/// WP-D2-03 task 1: `content` is a whole PUT's candidate generation and logical-byte digest (`None` for a Complete).
+/// WP-D2-03 task 1: `content` is the candidate generation and the digest its receipt binds: a whole PUT's logical-byte
+/// SHA-256, or a Complete's ordered-parts digest (task 3 (b), `CompleteCandidate::parts_digest`).
 /// With both it and the gate's receipt book, each answer mints a receipt, and an allowing receipt that satisfies the
 /// whole §3.16.1 predicate answers in place of the gate (span outcome `reused`), when the bed turns reuse on.
 pub(crate) fn run(

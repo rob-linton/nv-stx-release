@@ -16,7 +16,7 @@
 //! its generation and the binding-set generation are both `[dev_gate] binding_generation`, the relevant metadata is
 //! everything the gate is shown (bucket, key, content type and every user metadata pair), and the gate reports no
 //! engines and inspects no bytes (pre-publish declares no byte access). Nothing persists a receipt (ProcessingState
-//! `0x81` is task 2's), and a CompleteMultipartUpload mints none (its gate has no whole-object digest yet).
+//! `0x81`). A CompleteMultipartUpload's receipt binds its ordered-parts digest (task 3 (b)) in place of a byte digest.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
