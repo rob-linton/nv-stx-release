@@ -128,7 +128,10 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectTagging and DeleteObjectTagging likewise (S4.6 tagging slice 2): their oracles are CP-021's
 /// `put_object_tagging_args` and `delete_object_tagging_args`; the current version is resolved, then the write is
 /// dispatched as a `Metadata` target under a kind 14 `ObjectMetadata` token (`tag_write`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 30] = [
+/// CreateDestinationGrant and RevokeDestinationGrant likewise (WP-D2-05 task 2 PR-2, pilot): their oracles are CP-021's
+/// `create_destination_grant_args` and `revoke_destination_grant_args`, authorized on the bucket target for its owner
+/// alone, and dispatched as `Bucket` targets whose storage mints a create's grant ID.
+pub(crate) const SERVED: [S3OperationId; 32] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -159,6 +162,8 @@ pub(crate) const SERVED: [S3OperationId; 30] = [
     S3OperationId::DeleteBucketPolicy,
     S3OperationId::CreateTenantPrincipal,
     S3OperationId::ListObjectVersions,
+    S3OperationId::CreateDestinationGrant,
+    S3OperationId::RevokeDestinationGrant,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -705,6 +710,23 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // WP-D2-05 task 2 PR-2: a destination-grant write has DeleteBucket's head and its one argument (the release
+        // digest, the grant's text), each malformed one 400 before any lookup
+        let grant_write = match p.op() {
+            S3OperationId::CreateDestinationGrant => {
+                match nv_stx_cp_021_s3::bucket::create_destination_grant_args(&p) {
+                    Ok(digest) => Some(create_bucket::BucketWrite::CreateGrant(digest)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::RevokeDestinationGrant => {
+                match nv_stx_cp_021_s3::bucket::revoke_destination_grant_args(&p) {
+                    Ok(grant) => Some(create_bucket::BucketWrite::RevokeGrant(grant)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            _ => None,
+        };
         // WP-D0-17 PR-2: a policy operation's name, refused headers and body (PUT: 1..=20 KiB; GET, DELETE: none),
         // before any lookup
         let policy_args = match p.op() {
@@ -1255,6 +1277,34 @@ impl<C: MonotonicClock> Pipeline<C> {
                     } else {
                         create_bucket::BucketWrite::DeletePolicy
                     };
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    let w = create_bucket::Delete {
+                        p: &p,
+                        ev,
+                        decided: &decided,
+                        authority: &authority,
+                        header: &header,
+                    };
+                    return match Box::pin(self.bucket_write(&exec, w, write)).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                            streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::Relay),
+                    };
+                }
+                // 8c''. WP-D2-05 task 2 PR-2: a destination-grant write, after the bucket owner's decision; one unary
+                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed
+                if let Some(write) = grant_write {
                     let Some(pool) = self.exec.as_ref() else {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                         return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);

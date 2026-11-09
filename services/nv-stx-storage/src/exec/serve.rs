@@ -22,9 +22,10 @@ use nv_stx_auth::s3cred::SECRET_LEN;
 use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
-    CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
-    PutBucketVersioningRequest, create_bucket, delete_bucket, put_bucket_policy,
-    put_bucket_versioning,
+    CreateBucketRequest, CreateDestinationGrantRequest, DeleteBucketRequest, OWNER_ONLY_POLICY,
+    PutBucketPolicyRequest, PutBucketVersioningRequest, RevokeDestinationGrantRequest,
+    create_bucket, create_destination_grant, delete_bucket, put_bucket_policy,
+    put_bucket_versioning, revoke_destination_grant,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
@@ -2206,6 +2207,13 @@ impl SessionExec {
                             &t.document,
                             super::versioning::installed(),
                         ),
+                    // WP-D2-05 task 2 PR-2: the grant writes act on the verified token's bucket (the context's)
+                    nv_stx_kernel::authority::op::CREATE_DESTINATION_GRANT => {
+                        self.create_destination_grant(&md_scope, *bucket, t)
+                    }
+                    nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
+                        self.revoke_destination_grant(&md_scope, *bucket, t)
+                    }
                     _ => self.delete_bucket(&md_scope, *bucket),
                 };
             }
@@ -2244,6 +2252,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2346,6 +2355,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2393,6 +2403,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2404,6 +2415,103 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// WP-D2-05 task 2 PR-2: the unary CreateDestinationGrant of the admitted bucket (SEAM-14 §3.16). Storage mints the
+    /// grant ID and the `CommitId`; CP-019's one guarded transaction writes the `Active` DestinationGrant `0x44` of the
+    /// verified token's bucket, granted by the context's principal, created at the bed clock with no expiry. The minted
+    /// grant goes back to the lb in `BucketDone.grant_id`.
+    fn create_destination_grant(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        t: &px::BucketTarget,
+    ) -> proto::ResponseEnvelope {
+        // `validate_target` admitted exactly 32 bytes; anything else here is a structure fault
+        let Some(release_digest) = super::destination_grant::release_digest(t) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-32: a call site of the `STORAGE_PILOT_ISSUED` kind DestinationGrantId (0x00D8), for
+        // CreateDestinationGrant only (WP-D2-05 task 2 PR-2 pilot); the grant ID is never taken from the request
+        let (Ok(grant), Ok(commit_id)) = (
+            ids::mint::<Storage, nv_stx_types::id::DestinationGrantKind>(&mut OsEntropy::new()),
+            ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
+        ) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        // the bed's system clock (this module exists only in a bed build), at least 1 (the body's rule)
+        let created_ms = crate::acceptor::bed_system_clock().0.max(1);
+        let req = CreateDestinationGrantRequest {
+            scope: md_scope,
+            bucket,
+            grant,
+            release_digest,
+            created_ms,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(create_destination_grant(self.host.meta.authority(), &req))
+        {
+            Ok(_) => {
+                tracing::info!(grant = %grant.to_text(), "exec: destination grant created");
+                ok_with(proto::response_envelope::Body::Completed(
+                    super::destination_grant::completed(bucket, commit_id, Some(grant)),
+                ))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: destination grant create refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// WP-D2-05 task 2 PR-2: the unary RevokeDestinationGrant of the admitted bucket. CP-019 revokes the grant only if
+    /// it is the token's bucket's (another bucket's is concealed as absent); a grant already revoked answers the same
+    /// `Completed` with nothing written.
+    fn revoke_destination_grant(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        t: &px::BucketTarget,
+    ) -> proto::ResponseEnvelope {
+        // `validate_target` admitted a 16-byte non-zero grant; anything else here is a structure fault
+        let Some(grant) = super::destination_grant::grant_of(t) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = RevokeDestinationGrantRequest {
+            scope: md_scope,
+            bucket,
+            grant,
+            now_ms: crate::acceptor::bed_system_clock().0,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(revoke_destination_grant(self.host.meta.authority(), &req))
+        {
+            Ok(written) => {
+                tracing::info!(
+                    grant = %grant.to_text(),
+                    already_revoked = written.is_none(),
+                    "exec: destination grant revoked"
+                );
+                ok_with(proto::response_envelope::Body::Completed(
+                    super::destination_grant::completed(bucket, commit_id, None),
+                ))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: destination grant revoke refused");
                 failure(status, &e)
             }
         }
@@ -2458,6 +2566,7 @@ impl SessionExec {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            grant_id: Vec::new(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
