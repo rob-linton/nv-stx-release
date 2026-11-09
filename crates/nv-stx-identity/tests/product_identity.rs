@@ -455,3 +455,106 @@ fn bundle_must_be_es384_under_the_root() {
     assert!(r.is_err(), "an ES256 signature is not the ES384 v1 form");
     assert!(verify(&w, &w.content()).is_ok());
 }
+
+/// A COSE_Sign1 over `payload` with `header`, signed by `w`'s P-384 root key unless `p256` is given (then ES256 by it):
+/// the hand-built forms `sign_trust_bundle` never emits (pilot review HIGH of afbee2237).
+fn raw(
+    w: &World,
+    header: &nv_stx_dcbor::cose::Sign1Header,
+    payload: &nv_stx_dcbor::DValue,
+    p256: Option<&EcdsaKeyPair>,
+) -> Vec<u8> {
+    use aws_lc_rs::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
+    let root = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &w.root.pkcs8()).unwrap();
+    let key = p256.unwrap_or(&root);
+    nv_stx_dcbor::cose::sign1(header, payload, b"", |tbs| {
+        key.sign(&SystemRandom::new(), tbs)
+            .ok()
+            .map(|s| s.as_ref().to_vec())
+    })
+    .unwrap()
+}
+
+/// The good bundle's protected header and payload, taken apart for the tests below to change one thing.
+fn parts(w: &World) -> (nv_stx_dcbor::cose::Sign1Header, nv_stx_dcbor::DValue) {
+    let good = w.root.sign_bundle(&w.content()).unwrap();
+    let v = nv_stx_dcbor::cose::verify1(&good, nv_stx_dcbor::MAX_CAP, b"", |_, _, _| true).unwrap();
+    (v.header, v.payload)
+}
+
+fn with_entry(
+    payload: &nv_stx_dcbor::DValue,
+    k: u64,
+    v: nv_stx_dcbor::DValue,
+) -> nv_stx_dcbor::DValue {
+    let mut e = match payload {
+        nv_stx_dcbor::DValue::Map(e) => e.clone(),
+        _ => Vec::new(),
+    };
+    e.push((nv_stx_dcbor::DValue::Uint(k), v));
+    nv_stx_dcbor::DValue::Map(e)
+}
+
+/// DENY: an unknown top-level payload key, and an extension marked critical. ALLOW: the same bundle re-signed as is, and
+/// with a non-critical extension, verifies.
+#[test]
+fn bundle_refuses_unknown_keys_and_critical_extensions() {
+    use nv_stx_dcbor::DValue;
+    let w = World::new("keys", "prod");
+    let pin = w.root.pin().unwrap();
+    let (h, p) = parts(&w);
+    assert!(verify_trust_bundle(&raw(&w, &h, &p, None), &pin).is_ok());
+
+    let unknown = with_entry(&p, 13, DValue::Uint(0));
+    assert_eq!(
+        verify_trust_bundle(&raw(&w, &h, &unknown, None), &pin).unwrap_err(),
+        TrustBundleError::Malformed("unknown payload key")
+    );
+
+    let ext = |critical: bool| {
+        with_entry(
+            &p,
+            12,
+            DValue::Map(vec![(
+                DValue::Text("x-future".to_owned()),
+                DValue::Array(vec![DValue::Bool(critical), DValue::Uint(1)]),
+            )]),
+        )
+    };
+    assert_eq!(
+        verify_trust_bundle(&raw(&w, &h, &ext(true), None), &pin).unwrap_err(),
+        TrustBundleError::UnknownCriticalExtension
+    );
+    assert!(verify_trust_bundle(&raw(&w, &h, &ext(false), None), &pin).is_ok());
+}
+
+/// DENY: x5chain empty, x5chain naming the root twice, a wrong content type, and an ES256 header signed by a P-256 key
+/// (each with otherwise the good payload). ALLOW: the good header.
+#[test]
+fn bundle_refuses_a_bad_header_or_x5chain() {
+    let w = World::new("header", "prod");
+    let pin = w.root.pin().unwrap();
+    let (h, p) = parts(&w);
+    let refused = |hh: &nv_stx_dcbor::cose::Sign1Header, k: Option<&EcdsaKeyPair>| {
+        verify_trust_bundle(&raw(&w, hh, &p, k), &pin).unwrap_err()
+    };
+
+    let mut empty = h.clone();
+    empty.x5chain.clear();
+    assert_eq!(refused(&empty, None), TrustBundleError::NotPinned);
+
+    let mut twice = h.clone();
+    twice.x5chain.push(twice.x5chain[0].clone());
+    assert_eq!(refused(&twice, None), TrustBundleError::NotPinned);
+
+    let mut ct = h.clone();
+    ct.content_type = Some("application/nvstx-admission+cbor;v=1".to_owned());
+    assert_eq!(refused(&ct, None), TrustBundleError::WrongHeader);
+
+    let p256 = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let mut es256 = h.clone();
+    es256.alg = nv_stx_dcbor::cose::CoseAlg::Es256;
+    assert_eq!(refused(&es256, Some(&p256)), TrustBundleError::WrongHeader);
+
+    assert!(verify_trust_bundle(&raw(&w, &h, &p, None), &pin).is_ok());
+}
