@@ -339,6 +339,16 @@ impl BenchAck {
         self.object_meta.load(Ordering::Relaxed) != 0
     }
 
+    /// S6.20 E3b-2 (SEAM-05 owner condition C1): the token that a PUT answered early under this start is published by
+    /// [`publish_settled`], which never withdraws its own commit. Exactly when [`Self::object_meta`] holds, the same
+    /// predicate [`publish_answered`] chooses the arm by; `object_meta` is set once, at the start, by
+    /// [`object_meta_gate`], and never cleared. Only a holder of the token can build a T1 carried `AuditRef`
+    /// (`put::carried_evidence`), so a carried ref is never minted for a publication [`publish_job`] could withdraw.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn settles(&self) -> Option<Settles> {
+        self.object_meta().then_some(Settles(()))
+    }
+
     /// Option (A): the crash replay finished; META reads are served from now on.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn mark_replayed(&self) {
@@ -934,6 +944,36 @@ pub(crate) fn publish_settled_with(
     }
 }
 
+/// S6.20 E3b-2 (SEAM-05 owner condition C1): proof that the background publication of an early-answered PUT is
+/// [`publish_settled`]. Built only by [`BenchAck::settles`] (its field is private to this module); `put::carried_evidence`
+/// takes one, so only the never-withdrawing arm can reach the carried-ref builder.
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Settles(());
+
+/// The one arm an early-answered PUT's publication runs on, for every caller (the background thread and the request's
+/// own fallback when that thread is gone): [`publish_settled`] when `ack` [`BenchAck::settles`], else [`publish_job`]
+/// (the ceiling, whose reconcile may withdraw its commit). A PUT answered with a T1 carried `AuditRef` held a
+/// [`Settles`] token, so its commit is never withdrawn here (C1).
+///
+/// # Errors
+/// The arm's.
+pub(crate) fn publish_answered(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    ack: &BenchAck,
+) -> Result<(), NvStxError> {
+    // SEAM-05 INV-IO-44: an answer carrying a T1 carried ref is never withdrawn (C1): the marker is only read, never CASed
+    #[cfg(feature = "bed-config-source")]
+    if ack.settles().is_some() {
+        return publish_settled(publisher, rt, job);
+    }
+    #[cfg(not(feature = "bed-config-source"))]
+    let _ = ack;
+    publish_job(publisher, rt, job)
+}
+
 /// Publishes `job` once, on the calling thread: `Ok` only when this job's commit is the one that committed. An
 /// ambiguous outcome is settled by its `CommitId` and never replayed.
 ///
@@ -1072,15 +1112,8 @@ impl BenchPut {
                 };
                 pending.ack.wait_turn(&pending.ticket);
                 // option (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
-                // withdrawn (an unsettled one is left to the next start's replay)
-                #[cfg(feature = "bed-config-source")]
-                let published = if pending.ack.object_meta() {
-                    publish_settled(&*publisher, &rt, &job)
-                } else {
-                    publish_job(&*publisher, &rt, &job)
-                };
-                #[cfg(not(feature = "bed-config-source"))]
-                let published = publish_job(&*publisher, &rt, &job);
+                // withdrawn (an unsettled one is left to the next start's replay); one arm selector (C1)
+                let published = publish_answered(&*publisher, &rt, &job, &pending.ack);
                 match published {
                     Ok(()) => {
                         let n = pending

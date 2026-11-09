@@ -13,7 +13,11 @@
 //! - the payload rides inline in `WindowPosted.window` (at most [`MAX_WINDOW`] bytes), not on a SEAM-09 payload
 //!   channel;
 //! - the loop passes `AuditEvidence { required: false }`; a PUT publication replaces it with the T1 `AuditRef` of the
-//!   `audit.required` outbox event its own transaction wrote (WP-D0-11 (e) slice 1); an UploadPart keeps it;
+//!   `audit.required` outbox event its own transaction wrote (WP-D0-11 (e) slice 1); a one-sync PUT answered before
+//!   its publication (option (A), OBJECT_META on) replaces it with a T1 *carried* `AuditRef` (commit, event, partition;
+//!   S6.20 E3b-2), built only after the fdatasync of the carrier record that holds the event's `MetaAudit` and resolved
+//!   at read time through the commit's PublicationMarker; the bench ceiling (no carrier record) keeps it; an
+//!   UploadPart keeps it;
 //! - [`MdPublisher::reconcile`] settles an ambiguous publication by its `CommitId` within the request deadline (D9
 //!   S1.13, object-io `reconcile`); only a store that stays unavailable to the deadline leaves `IO_COMMIT_AMBIGUOUS`.
 //!
@@ -600,9 +604,10 @@ where
     use super::bench_ack::READ_BARRIER;
     use super::put::Early;
     let (_, bucket) = put.read_scope();
-    // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
+    // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it; the token is also
+    // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)
     #[cfg(feature = "bed-config-source")]
-    put.set_object_meta(bench.ack.object_meta());
+    put.set_object_meta(bench.ack.settles());
     let eligible = put.early_eligible();
     let slot = if eligible {
         bench.start(bucket, put.key_bytes(), put.staging_lease())
@@ -644,7 +649,10 @@ where
                 tracing::error!(
                     "BENCH CEILING: the background publication thread is gone; publishing inline"
                 );
-                if let Err(e) = super::bench_ack::publish_job(&*bench.publisher, a.rt, &job) {
+                // C1: the thread's own arm, so an answer carrying a T1 carried ref is never withdrawn here either
+                if let Err(e) =
+                    super::bench_ack::publish_answered(&*bench.publisher, a.rt, &job, &bench.ack)
+                {
                     return BenchStep::Done(Err(PutFailure {
                         status: super::put::engine_status(&e),
                         error: e,
@@ -756,6 +764,8 @@ where
                 if let Some(t) = permit_wait.take() {
                     t.end("exec.permit_wait", true);
                 }
+                // the caller's evidence (module doc): a publication answers with its T1 outbox ref instead, a one-sync
+                // early answer with its T1 carried ref (`put::carried_evidence`); the ceiling and a part keep this one
                 let audit = px::AuditEvidence {
                     required: false,
                     persisted: Vec::new(),

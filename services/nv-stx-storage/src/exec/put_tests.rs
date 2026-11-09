@@ -125,6 +125,9 @@ struct MemStore {
     /// E3a: every TLV of each record that carries an OBJECT_META, in `metas` order (a test rewrites the carrier into a
     /// real CP-014 store with the product's own PROFILE_CONTEXT).
     meta_tlvs: Mutex<Vec<Vec<nv_stx_format::record::Tlv>>>,
+    /// S6.20 E3b-2: when set, a batch holding a record that carries an OBJECT_META fails as its fdatasync would
+    /// (`PF_FLUSH_FAILED`), before anything of it is recorded (the carrier never became durable).
+    fail_marked: std::sync::atomic::AtomicBool,
 }
 
 impl EncodedStore for MemStore {
@@ -133,6 +136,14 @@ impl EncodedStore for MemStore {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        if self.fail_marked.load(std::sync::atomic::Ordering::SeqCst)
+            && batch
+                .records
+                .iter()
+                .any(|r| r.tlvs.iter().any(|t| t.typ == 0x0008))
+        {
+            return Err(NvStxError::builder(nv_stx_errors::pf::PF_FLUSH_FAILED).build());
+        }
         let mut w = self.written.lock().unwrap();
         let mut out = Vec::new();
         for r in batch.records {
@@ -2800,6 +2811,14 @@ mod bed_rerun {
                     job.etag.clone(),
                 );
                 let ctx = Arc::clone(&job.ctx);
+                // E3b-2: the resolver's marker read names the job's context and request (read only)
+                let (rctx, rput) = ((*job.ctx).clone(), job.put.clone());
+                // E3b-2: the acked Completed carries the T1 carried ref of the held job's event and commit
+                let acked_ref = c.audit.clone().expect("audit evidence").persisted;
+                let (ref_partition, ref_event, ref_commit) = carried_parts(&acked_ref);
+                assert_eq!(ref_event, original.0.as_bytes().to_vec(), "the job's event");
+                assert_eq!(ref_commit, original.2, "the job's commit");
+                assert_eq!(ref_partition, key_partition());
                 // the crash: the process state is gone; its thread ends with nothing published
                 drop((slot, job, fp, ack));
                 assert!(held.seen().is_empty() && held.events.lock().unwrap().is_empty());
@@ -2873,12 +2892,27 @@ mod bed_rerun {
                     )
                     .unwrap()
                 };
+                // E3b-2: before the replay the acked ref resolves to Pending (no marker: the carrier holds the event)
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &rctx, &rput, &acked_ref),
+                    Resolved::Pending,
+                    "before the replay"
+                );
                 let first = replay(&md);
                 assert_eq!((first.published, first.v1_audit_ids_reminted), (1, 0));
                 assert_eq!(
                     md.counts(),
                     (1, 1, 1),
                     "after the first replay: one version, one marker, one E11 row"
+                );
+                // E3b-2: after it, to the same event exactly once, at the E11 row the replay wrote
+                let e11 = md.e11_rows().pop().unwrap();
+                let resolved_once = Resolved::Committed(vec![(ref_partition, e11.commit_order)]);
+                assert_eq!(e11.partition, u32::from(ref_partition));
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &rctx, &rput, &acked_ref),
+                    resolved_once,
+                    "after the replay"
                 );
 
                 // what the real publication committed, read back from the store
@@ -2978,6 +3012,12 @@ mod bed_rerun {
                     md.outcomes.lock().unwrap().len(),
                     1,
                     "no second publication"
+                );
+                // E3b-2: replays two and three add no second event with the ref's ID
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &rctx, &rput, &acked_ref),
+                    resolved_once,
+                    "after the third replay"
                 );
             }
 
@@ -4391,14 +4431,16 @@ mod bed_rerun {
             /// committed row, its record type and each commit's marker. The port records each committed outcome
             /// (version, generation, CommitId); the version rows, markers and `audit.required` outbox rows are read back
             /// from what the store committed. Test-only, never integration evidence (the real-TiKV half is the bed).
-            #[cfg(feature = "dev-failpoints")]
+            /// Since S6.20 E3b-2 also the background publisher of the carried-ref ALLOW (bed-config-source), so it
+            /// records each publication's context and request, for the test resolver's marker read.
             #[derive(Default)]
             struct Outbox {
                 mem: crate::exec::audit_sealer::run_tests::Mem,
                 outcomes: Mutex<Vec<PublishOutcome>>,
+                /// E3b-2: each publication's (context, request), in publication order.
+                requests: Mutex<Vec<(RequestContext, PutRequest)>>,
             }
 
-            #[cfg(feature = "dev-failpoints")]
             impl Outbox {
                 /// The committed `audit.required` outbox rows (each an E11 event's envelope).
                 fn e11_rows(&self) -> Vec<nv_stx_metadata::records::outbox::OutboxEvent> {
@@ -4413,6 +4455,7 @@ mod bed_rerun {
                 }
 
                 /// (version rows, markers, E11 rows) the store holds
+                #[cfg(feature = "dev-failpoints")]
                 fn counts(&self) -> (usize, usize, usize) {
                     (
                         self.mem
@@ -4424,12 +4467,15 @@ mod bed_rerun {
                 }
             }
 
-            #[cfg(feature = "dev-failpoints")]
             impl Publish for Outbox {
                 async fn publish(
                     &self,
                     req: &PublishRequest<'_>,
                 ) -> Result<PublishOutcome, NvStxError> {
+                    self.requests
+                        .lock()
+                        .unwrap()
+                        .push((req.ctx.clone(), req.put.clone()));
                     let out = crate::exec::route_put::MdPublisher(
                         &self.mem, None, None, None, None, None,
                     )
@@ -4527,6 +4573,377 @@ mod bed_rerun {
                         &job.put,
                         job.commit_id,
                     ))
+                }
+            }
+
+            /// S6.20 E3b-2: what a T1 carried `AuditRef` resolves to at read time (owner ruling B2), as
+            /// [`resolve_carried`] reads it.
+            #[derive(Debug, PartialEq, Eq)]
+            enum Resolved {
+                /// No marker: the carrier holds the event, and the start's replay publishes it under the same ID.
+                Pending,
+                /// The marker is Abandoned: an integrity alarm (unreachable under C1).
+                Lost,
+                /// The marker is Committed: `(partition, commit_order)` of every committed `audit.required` row of the
+                /// ref's partition whose event is the ref's event.
+                Committed(Vec<(u16, u64)>),
+            }
+
+            /// A carried `AuditRef`'s parts, decoded by the SEAM-18 codec and checked to be the T1 carried form:
+            /// (stream partition, event ID, commit).
+            fn carried_parts(persisted: &[u8]) -> (u16, Vec<u8>, CommitId) {
+                use nv_stx_telemetry::audit::proto;
+                let r = nv_stx_telemetry::audit::decode_audit_ref(persisted)
+                    .unwrap_or_else(|e| panic!("a canonical AuditRef: {e:?}"));
+                let stream = r.stream.expect("a stream");
+                assert_eq!(
+                    stream.stream_kind,
+                    proto::StreamKind::T1 as i32,
+                    "stream T1"
+                );
+                let Some(proto::audit_ref::Position::Carried(c)) = r.position else {
+                    panic!("a carried position, got {:?}", r.position);
+                };
+                let partition = u16::from_be_bytes(
+                    <[u8; 2]>::try_from(stream.partition.as_slice()).expect("a 2-byte partition"),
+                );
+                let commit =
+                    CommitId::from_bytes(<[u8; 16]>::try_from(c.commit_id.as_slice()).unwrap())
+                        .unwrap();
+                (partition, r.event_id, commit)
+            }
+
+            /// The test resolver of owner ruling B2 over `md` (never product code; B3: the SEAM-18 audit reader owns
+            /// resolution): the ref's commit's marker, read only (`BgPublish::marker_on`); for a Committed one, the
+            /// ref's event looked up among the committed `audit.required` rows of the ref's partition, each decoded.
+            fn resolve_carried(
+                md: &Outbox,
+                rt: &tokio::runtime::Handle,
+                ctx: &RequestContext,
+                put: &PutRequest,
+                persisted: &[u8],
+            ) -> Resolved {
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let (partition, event_id, commit) = carried_parts(persisted);
+                match md.marker_on(rt, ctx, put, commit).expect("a marker read") {
+                    MarkerState::Absent => Resolved::Pending,
+                    MarkerState::Abandoned => Resolved::Lost,
+                    MarkerState::Committed => Resolved::Committed(
+                        md.e11_rows()
+                            .into_iter()
+                            .filter(|row| row.partition == u32::from(partition))
+                            .filter(|row| {
+                                nv_stx_telemetry::audit::decode(&row.data)
+                                    .unwrap()
+                                    .event()
+                                    .event_id
+                                    == event_id
+                            })
+                            .map(|row| (partition, row.commit_order))
+                            .collect(),
+                    ),
+                }
+            }
+
+            /// The partition the PUT's E11 row lands in, from object-io's own stripe function (`partition_of`).
+            fn key_partition() -> u16 {
+                nv_stx_object_io::pipeline::committed_event::partition_of(
+                    tid(BUCKET),
+                    &nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap(),
+                )
+            }
+
+            /// S6.20 E3b-2, ALLOW (SEAM-18 INV-TEL-02; SEAM-05 INV-IO-48 as its owner accepted it, 9 November 2026): a
+            /// one-sync PUT's `Completed`, answered before its publication, carries `required: true` with a T1 carried
+            /// `AuditRef` whose partition is `partition_of(bucket, key)`, whose event is the one the durable
+            /// OBJECT_META carries, and whose commit is the stream's. Once the background publication (the REAL one,
+            /// `MdPublisher` over the in-memory store, on the `publish_settled` arm) lands, the ref resolves: the
+            /// marker is Committed, exactly one `audit.required` event with that ID sits in that partition, and its
+            /// (partition, commit_order) is the E11 row's and the position the publication itself returned.
+            #[test]
+            fn e3b_one_sync_completed_carries_the_resolvable_ref() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let c = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                let answered = committed_put(&c).clone();
+                let audit = c.audit.clone().expect("audit evidence");
+                assert!(audit.required, "required:true");
+                let (partition, event_id, commit) = carried_parts(&audit.persisted);
+                assert_eq!(
+                    partition,
+                    key_partition(),
+                    "partition = partition_of(bucket, key)"
+                );
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "one carrier record");
+                let meta = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                let carried = meta.audit.expect("a v2 value with its MetaAudit");
+                assert_eq!(
+                    event_id,
+                    carried.audit_event_id.to_vec(),
+                    "the OBJECT_META's audit_event_id"
+                );
+                assert_eq!(commit.as_bytes().as_slice(), answered.commit_id.as_slice());
+                assert_eq!(*commit.as_bytes(), meta.commit_id, "the stream's commit");
+                let r = nv_stx_telemetry::audit::decode_audit_ref(&audit.persisted).unwrap();
+                let scope = r.stream.unwrap().scope.unwrap();
+
+                // let the publication land
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let requests = md.requests.lock().unwrap().clone();
+                assert_eq!(requests.len(), 1, "one publication");
+                let (ctx, put) = requests[0].clone();
+                assert_eq!(
+                    scope.namespace_id,
+                    ctx.scope().namespace.as_bytes().to_vec()
+                );
+                assert_eq!(scope.tenant_id, ctx.scope().tenant.as_bytes().to_vec());
+                assert_eq!(sync.count(), 0, "the normal port published nothing");
+                assert_eq!(ack.counts(), (1, 0));
+                assert_eq!(
+                    md.marker_on(rt.handle(), &ctx, &put, commit).unwrap(),
+                    MarkerState::Committed,
+                    "marker_on reads Committed"
+                );
+                // the E11 row, read independently of the resolver
+                let rows = md.e11_rows();
+                assert_eq!(rows.len(), 1, "one audit.required row");
+                let row = &rows[0];
+                assert_eq!(
+                    nv_stx_telemetry::audit::decode(&row.data)
+                        .unwrap()
+                        .event()
+                        .event_id,
+                    event_id,
+                    "the E11 row is the carried event"
+                );
+                assert_eq!(row.partition, u32::from(partition), "in partition p");
+                assert_eq!(row.commit_id, commit.as_bytes().to_vec());
+                // the publication's own return (what the two-sync answer's t1_evidence names)
+                let at = md.outcomes.lock().unwrap()[0]
+                    .audit
+                    .expect("the publication's outbox position");
+                assert_eq!(
+                    (at.partition, at.commit_order),
+                    (partition, row.commit_order)
+                );
+                assert_eq!(
+                    resolve_carried(&md, rt.handle(), &ctx, &put, &audit.persisted),
+                    Resolved::Committed(vec![(partition, row.commit_order)]),
+                    "exactly one event with that ID in partition p, at the E11 row"
+                );
+            }
+
+            /// S6.20 E3b-2, DENY (false-safe, owner ruling B4): with OBJECT_META off (the bench ceiling: no carrier
+            /// record is written) an early answer claims no reference: `required: false`, `persisted` empty. PRESERVE
+            /// (the paired positive): the same PUT with OBJECT_META on writes its carrier and claims the carried ref.
+            #[test]
+            fn e3b_no_carrier_record_never_claims_a_ref() {
+                for object_meta in [false, true] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = if object_meta {
+                        crate::exec::bench_ack::object_meta_gate(None, true).unwrap()
+                    } else {
+                        Arc::new(BenchAck::default())
+                    };
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .unwrap();
+                    let audit = c.audit.clone().unwrap_or_default();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(
+                        held.seen().len(),
+                        1,
+                        "{object_meta}: published in the background"
+                    );
+                    assert_eq!(sync.count(), 0, "{object_meta}: answered early");
+                    let metas = store.metas.lock().unwrap().len();
+                    if object_meta {
+                        assert_eq!(metas, 1, "the carrier record");
+                        assert!(audit.required, "PRESERVE: the carried ref is claimed");
+                        assert_eq!(carried_parts(&audit.persisted).0, key_partition());
+                    } else {
+                        assert_eq!(metas, 0, "no carrier record");
+                        assert!(!audit.required, "DENY: required:false");
+                        assert!(audit.persisted.is_empty(), "DENY: no reference");
+                    }
+                }
+            }
+
+            /// S6.20 E3b-2, DENY (owner ruling B4): a store error when the carrier record is flushed (its fdatasync
+            /// fails) refuses the PUT: no `Completed`, so no reference, and nothing is published. PRESERVE: the same
+            /// store without the fault answers with the carried ref.
+            #[test]
+            fn e3b_flush_failure_refuses() {
+                for fail in [true, false] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    store
+                        .fail_marked
+                        .store(fail, std::sync::atomic::Ordering::SeqCst);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let r = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    );
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    if fail {
+                        let f =
+                            r.expect_err("DENY: a failed carrier flush is refused, never answered");
+                        assert_eq!(f.error.code(), nv_stx_errors::pf::PF_FLUSH_FAILED);
+                        assert!(store.metas.lock().unwrap().is_empty(), "no carrier record");
+                        assert!(held.seen().is_empty(), "nothing published");
+                        assert_eq!(sync.count(), 0, "nothing published");
+                    } else {
+                        let c = r.expect("PRESERVE: answered");
+                        let audit = c.audit.clone().unwrap();
+                        assert!(audit.required);
+                        assert_eq!(carried_parts(&audit.persisted).0, key_partition());
+                        assert_eq!(held.seen().len(), 1);
+                    }
+                }
+            }
+
+            /// E3b-2 (C1): a background port whose first publication is ambiguous (the commit did not land) and whose
+            /// later ones commit. It counts reconciles (the withdrawing arm's CAS: it answers `Withdrawn`, as the real
+            /// reconcile does over an absent marker) and read-only marker reads (the settling arm's).
+            #[derive(Default)]
+            struct Flaky {
+                publishes: std::sync::atomic::AtomicUsize,
+                reconciles: std::sync::atomic::AtomicUsize,
+                markers: std::sync::atomic::AtomicUsize,
+                committed: Mutex<Vec<CommitId>>,
+            }
+
+            impl Publish for Flaky {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    if self.publishes.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                        return Err(ambiguous(req.commit_id));
+                    }
+                    self.committed.lock().unwrap().push(req.commit_id);
+                    Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: 1,
+                        commit_id: req.commit_id,
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                    })
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(Reconciled::Withdrawn)
+                }
+
+                async fn marker(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                    self.markers.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(if self.committed.lock().unwrap().contains(&commit_id) {
+                        MarkerState::Committed
+                    } else {
+                        MarkerState::Absent
+                    })
+                }
+            }
+
+            /// S6.20 E3b-2, DENY (SEAM-05 owner condition C1): on the `publish_job` arm (OBJECT_META off), whose
+            /// reconcile withdraws an ambiguous commit, the answer is `required: false` with no carried ref, and the
+            /// arm is shown to be that one (the ambiguity was reconciled, the marker never read). PRESERVE: on the
+            /// `publish_settled` arm the same ambiguity is never reconciled (the marker is only read, the retry
+            /// commits) and the answer carries the ref of the commit that landed.
+            #[test]
+            fn e3b_c1_the_publish_job_arm_never_mints_a_carried_ref() {
+                for settles in [false, true] {
+                    let rt = runtime();
+                    let flaky = Arc::new(Flaky::default());
+                    let ack = if settles {
+                        crate::exec::bench_ack::object_meta_gate(None, true).unwrap()
+                    } else {
+                        Arc::new(BenchAck::default())
+                    };
+                    assert_eq!(ack.settles().is_some(), settles, "harness: the arm");
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let b = BenchPut {
+                        ack: Arc::clone(&ack),
+                        publisher: Arc::clone(&flaky) as Arc<dyn BgPublish>,
+                        live: None,
+                        rt: rt.handle().clone(),
+                        #[cfg(feature = "dev-failpoints")]
+                        failpoints: Arc::default(),
+                    };
+                    let c = serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).unwrap();
+                    let audit = c.audit.clone().unwrap_or_default();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let reconciles = flaky.reconciles.load(AtomicOrdering::SeqCst);
+                    let markers = flaky.markers.load(AtomicOrdering::SeqCst);
+                    if settles {
+                        assert_eq!(reconciles, 0, "PRESERVE: the settling arm never withdraws");
+                        assert!(markers >= 1, "PRESERVE: the marker was read");
+                        assert_eq!(flaky.publishes.load(AtomicOrdering::SeqCst), 2);
+                        assert!(audit.required, "PRESERVE: the carried ref");
+                        let (_, _, commit) = carried_parts(&audit.persisted);
+                        assert_eq!(*flaky.committed.lock().unwrap(), vec![commit]);
+                        assert_eq!(ack.counts(), (1, 0));
+                    } else {
+                        assert_eq!(reconciles, 1, "harness: the publish_job arm reconciled");
+                        assert_eq!(markers, 0);
+                        assert!(!audit.required, "DENY: required:false");
+                        assert!(audit.persisted.is_empty(), "DENY: no carried ref");
+                        assert_eq!(ack.counts(), (0, 1), "the ceiling's named loss");
+                    }
                 }
             }
 
