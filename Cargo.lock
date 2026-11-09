@@ -2321,7 +2321,9 @@ dependencies = [
 name = "nv-stx-cp-022-kms-adapters"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-kms-core",
+ "rustix",
 ]
 
 [[package]]

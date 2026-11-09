@@ -21,4 +21,4 @@ pub mod secret_memory;
 
 /// KMS adapter custody contract (`CustodyProvider`, `ProviderOperation`, `CustodyCapabilities`); the only module
 /// `nv-stx-cp-022-kms-adapters` may use through the `layers.toml` `[kms-providers]` edge (SEAM-22 §3.17).
-pub mod custody {}
+pub mod custody;
