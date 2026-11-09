@@ -26,5 +26,7 @@ pub mod policy;
 mod registry_check;
 pub mod revocation;
 pub mod service_peer;
+/// Signing use `authz-assertion`: the `KmsAdminAssertion` signer check (§3.19.1, INV-ID-49, CT-ID-52).
+pub mod signing;
 pub mod tls;
 pub mod verifier_rpc;

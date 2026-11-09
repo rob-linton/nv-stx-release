@@ -16,6 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nv_stx_auth::assertion::AssertionRefusal;
+use nv_stx_identity::signing::SignerRefusal;
+use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_locks::UnixMillis;
 use nv_stx_types::id::{KeyId, KmsBackupId, PrincipalId};
@@ -64,34 +67,63 @@ impl AdminRole {
 /// The already-authenticated caller and the facts that come from outside the KMS.
 ///
 /// The principal, roles and scope are the result of verifying the request's SEAM-14 `KmsAdminAssertion` (SEAM-22
-/// §3.19; SEAM-13 §3.19.1 `authz-assertion` signer check). That verification is owed (OD-KMS-15, with CT-ID-52): this
-/// slice takes the context as given.
+/// §3.19; SEAM-13 §3.19.1 `authz-assertion` signer check), done by
+/// [`verify_admin_request`](crate::admin::verify_admin_request) (slice 3a).
+///
+/// **Unforgeable outside this crate.** Every field is crate-private and the type has no public constructor, so the
+/// only way another crate (the `nv-stx-kms` binary, its SCC listener) obtains one is a successful
+/// `verify_admin_request`; [`handle_destroy`] takes nothing else, so no request reaches the handler unless its
+/// assertion verified. This crate's own unit tests build contexts directly to exercise the handler.
+///
+/// ```compile_fail,E0451
+/// use nv_stx_kms_core::admin::AdminContext;
+/// fn forge(c: AdminContext) -> AdminContext {
+///     AdminContext { retention_strict: false, ..c }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminContext {
     /// The authenticated principal.
-    pub principal: PrincipalId,
+    pub(crate) principal: PrincipalId,
     /// The roles it holds in `scope` at decision time.
-    pub roles: BTreeSet<AdminRole>,
+    pub(crate) roles: BTreeSet<AdminRole>,
     /// The namespace the request is scoped to (`KmsAdminRequest.scope.namespace`).
-    pub scope: NamespaceScope,
+    pub(crate) scope: NamespaceScope,
     /// The entry the request applies in: its stamp, its K1 `AuditIndex` (the index the result reports; this slice
     /// writes no K1 record) and the leader's `QualifiedNow`.
-    pub entry: EntryContext,
+    pub(crate) entry: EntryContext,
     /// Guard 2: the kernel's `KeyRetentionClearance` computed for this evaluation (SEAM-06 §3.18), `None` when it
     /// issued none.
-    pub clearance: Option<KeyRetentionClearanceView>,
+    pub(crate) clearance: Option<KeyRetentionClearanceView>,
     /// Guard 3: the number of SEAM-24 `BackupKeyDependency` entries naming the version. Stand-in: the KMS store has no
     /// such index, so the caller supplies the count.
-    pub backup_key_dependencies: u32,
+    pub(crate) backup_key_dependencies: u32,
     /// Guard 3: retained KMS backups that must stay restorable and hold the version. Stand-in: the store has no
     /// backup family (0x50) yet.
-    pub retained_kms_backups: u32,
+    pub(crate) retained_kms_backups: u32,
     /// Guard 4: after a leader change, the new leader's election plus `max_ttl` (§3.10). Stand-in: consensus is not
     /// wired, so the caller supplies it; the handler takes the later of it and the store's lease bound.
-    pub leader_change_lease_floor: Option<UnixMillis>,
+    pub(crate) leader_change_lease_floor: Option<UnixMillis>,
     /// Guard 6: the namespace's SEAM-06 `retention-strict` profile restricts key destruction. Stand-in: the store
     /// holds no retention profile.
-    pub retention_strict: bool,
+    pub(crate) retention_strict: bool,
+}
+
+impl AdminContext {
+    /// The verified principal.
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// The verified roles this KMS knows (unknown role names are dropped).
+    pub fn roles(&self) -> &BTreeSet<AdminRole> {
+        &self.roles
+    }
+
+    /// The verified namespace scope.
+    pub fn scope(&self) -> &NamespaceScope {
+        &self.scope
+    }
 }
 
 /// A key version named by the route (`N/keys/{key_id}`), resolved only under the caller's namespace.
@@ -245,6 +277,14 @@ pub enum AdminRefusal {
     StateConflict(&'static str),
     /// The store refused or failed.
     Store(StoreError),
+    /// Slice 3a: the request bytes are not a `KmsAdminRequest` this version carries (`ERR_MALFORMED_MESSAGE`; an
+    /// op it does not carry is `ERR_UNSUPPORTED`). A missing assertion lands here.
+    Request(FrameError),
+    /// Slice 3a: the SEAM-13 §3.19.1 signer check refused; its code is [`SignerRefusal::code`].
+    Signer(SignerRefusal),
+    /// Slice 3a: a SEAM-14 §3.20.1 payload check refused; its code is [`AssertionRefusal::code`] (`None` where §3.20.1
+    /// names none yet).
+    Assertion(AssertionRefusal),
 }
 
 impl From<StoreError> for AdminRefusal {
@@ -264,6 +304,10 @@ impl AdminRefusal {
             AdminRefusal::Guard(g) => Some(g.as_str()),
             AdminRefusal::StateConflict(_) => Some("KMS_STATE_CONFLICT"),
             AdminRefusal::Store(e) => e.code(),
+            AdminRefusal::Request(FrameError::Method(_)) => Some("ERR_UNSUPPORTED"),
+            AdminRefusal::Request(_) => Some("ERR_MALFORMED_MESSAGE"),
+            AdminRefusal::Signer(s) => s.code(),
+            AdminRefusal::Assertion(a) => a.code(),
         }
     }
 
@@ -276,6 +320,10 @@ impl AdminRefusal {
             AdminRefusal::Guard(_) => "a destruction guard refused",
             AdminRefusal::StateConflict(d) => d,
             AdminRefusal::Store(_) => "state store refused",
+            AdminRefusal::Request(_) => "malformed request",
+            AdminRefusal::Signer(_) | AdminRefusal::Assertion(_) => {
+                "the authorization assertion was refused"
+            }
         }
     }
 }

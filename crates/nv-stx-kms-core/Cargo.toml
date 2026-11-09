@@ -14,6 +14,9 @@ nv-stx-types     = { workspace = true }
 nv-stx-kms-proto = { workspace = true }
 nv-stx-locks     = { workspace = true }
 nv-stx-identity  = { workspace = true }
+# module admin::verify (WP-D3-14 task 6 slice 3a): the SEAM-14 §3.20.1 KmsAdminAssertion payload codec and checks
+# (`assertion`); L4 -> L2, downward. The SEAM-13 §3.19.1 signer check is nv-stx-identity's `signing` (edge above).
+nv-stx-auth      = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize   = { workspace = true }
 # SEAM-22 OD-KMS-02 candidate (b) under test (WP-M0-16 task 1); tokio features are the ones openraft 0.9 requires
@@ -32,6 +35,10 @@ nv-stx-telemetry = { workspace = true }
 # `kms-mtls-v1` session whose configs nv-stx-identity builds. No normal dependency of this crate changes.
 nv-stx-net = { workspace = true }
 rustls     = { workspace = true }
+# admin::verify tests (WP-D3-14 task 6 slice 3a): sign test assertions (COSE_Sign1, nvstx-dcbor-v1, L4 -> L1) and
+# encode a request the strict encoder refuses (prost), so the decoder's refusal is what the test sees
+nv-stx-dcbor = { workspace = true }
+prost        = { workspace = true }
 
 # WP-M0-16 test tooling (D17; SEAM-01 INV-WS-50: built off card with `xtask dist --example`, never packaged).
 # `test = true` so `cargo test -p nv-stx-kms-core` and `cargo test --workspace` (xtask ci, the build train) run it.
