@@ -32,6 +32,10 @@ aws-lc-rs = { workspace = true }
 toml = { workspace = true }
 serde = { workspace = true }
 
+[dev-dependencies]
+# Tests only: console_e2e claims the port it hands `serve --listen` through the shared flocked claim (ports)
+nv-stx-testkit = { workspace = true }
+
 [lints]
 workspace = true
 
