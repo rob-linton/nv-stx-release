@@ -721,19 +721,21 @@ fn e3b2_a_writer_behind_a_place_that_never_settles_is_refused_retryable_and_its_
     );
 }
 
-/// E3b-2 HIGH-2 fix, the order the fence gives (SEAM-05 INV-IO-45): a one-sync PUT takes its place before its view and
-/// its commit time after it (`admit`, then `issue`). A key's publications run in commit-time order, also when two PUTs
-/// of the key issue out of place order (the issue moves the ticket behind every time issued before); a key writer's
-/// time, issued through its fence after the key's places settled, is later than every one of them, whatever TSO it
-/// read (an older one included).
+/// E3b-2 HIGH-2 fix, the order the fence gives (SEAM-05 INV-IO-45; SEAM-05 owner ruling (b): raw TSO stamps): a
+/// one-sync PUT takes its place before its view and its commit time after it (`admit`, then `issue`). A key's
+/// publications run in commit-time order, never place order; a key writer's time, issued through its fence after the
+/// key's places settled, lands later than every one of them when its TSO is later (ALLOW), and an older or equal TSO is
+/// refused, never lifted (DENY; bug-only: PD's TSO is strictly increasing and the fence's is read after the grant).
 #[test]
 fn e3b2_publication_order_is_commit_time_order_and_a_fenced_writer_is_later() {
-    use super::bench_ack::fence_key_writer;
+    use super::bench_ack::{CommitAt, KeyWriterTimeRefused, fence_key_writer};
     use super::route_put::tso_ns;
     use nv_stx_cp_019_tikv_metadata::gc_safepoint::ts_at_ms;
     let ack = Arc::new(BenchAck::default());
     let late_ts = ts_at_ms(1_762_646_400_000);
     let early_ts = ts_at_ms(1_762_646_399_000);
+    let writer_ts = ts_at_ms(1_762_646_401_000);
+    let after_ts = ts_at_ms(1_762_646_402_000);
     // two places of the key, first then second; the second issues first (its view returned first)
     let first = ack.admit(bucket(1), b"k").unwrap();
     let second = ack.admit(bucket(1), b"k").unwrap();
@@ -770,7 +772,29 @@ fn e3b2_publication_order_is_commit_time_order_and_a_fenced_writer_is_later() {
     )
     .unwrap()
     .unwrap();
-    let tc = fence.issue(tso_ns(early_ts));
+    // DENY: an older TSO than the key's last answered stamp is refused, never lifted
+    assert_eq!(
+        fence.issue(CommitAt::Tso(early_ts)),
+        Err(KeyWriterTimeRefused {
+            at: tso_ns(early_ts),
+            answered: t1
+        }),
+        "an older TSO is refused"
+    );
+    // DENY: an equal one too (strictly later only)
+    assert_eq!(
+        fence.issue(CommitAt::Tso(late_ts)),
+        Err(KeyWriterTimeRefused {
+            at: t1,
+            answered: t1
+        }),
+        "an equal TSO is refused"
+    );
+    // ALLOW: a later TSO lands later, as its raw stamp
+    let tc = fence
+        .issue(CommitAt::Tso(writer_ts))
+        .expect("a later TSO is granted");
+    assert_eq!(tc, tso_ns(writer_ts), "the writer's stamp is its raw TSO");
     assert!(
         tc > t1 && tc > t2,
         "the writer's time is later than every answered PUT's"
@@ -779,7 +803,55 @@ fn e3b2_publication_order_is_commit_time_order_and_a_fenced_writer_is_later() {
     assert!(ack.admit(bucket(1), b"k").is_none());
     drop(fence);
     let t = ack.admit(bucket(1), b"k").unwrap();
-    let t3 = ack.issue(&t, early_ts);
+    let t3 = ack.issue(&t, after_ts);
     assert!(t3 > tc);
     ack.finish(&t);
+}
+
+/// SEAM-05 owner ruling (b), item 2 (SEAM-18 INV-TEL-02, SEAM-05 INV-IO-45): two one-sync PUTs of a key issued out of
+/// stamp order publish in stamp order. The first place reads the earlier TSO but issues last; it still publishes first,
+/// so the later-stamped PUT is never superseded by a lower-stamped later publication. PRESERVE: a PUT of another key is
+/// not held behind them.
+#[test]
+fn ruling_b_one_sync_puts_issued_out_of_stamp_order_publish_in_stamp_order() {
+    use super::route_put::tso_ns;
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::ts_at_ms;
+    let ack = Arc::new(BenchAck::default());
+    let early_ts = ts_at_ms(1_762_646_500_000);
+    let late_ts = ts_at_ms(1_762_646_501_000);
+    let first = ack.admit(bucket(1), b"k").unwrap();
+    let second = ack.admit(bucket(1), b"k").unwrap();
+    let other = ack.admit(bucket(1), b"other").unwrap();
+    // the second issues first, with the later TSO; the unissued first place stays ahead of it
+    let t_late = ack.issue(&second, late_ts);
+    assert_eq!(t_late, tso_ns(late_ts), "a raw stamp, never lifted");
+    assert!(ack.is_turn(&first) && !ack.is_turn(&second));
+    // the first issues last, with the earlier TSO: its raw stamp, lower than the second's
+    let t_early = ack.issue(&first, early_ts);
+    assert_eq!(t_early, tso_ns(early_ts), "a raw stamp, never lifted");
+    assert!(t_early < t_late);
+    // stamp order, not issue order: the first (earlier stamp) publishes first
+    assert!(
+        ack.is_turn(&first) && !ack.is_turn(&second),
+        "a lower-stamped publication would run after the higher-stamped one"
+    );
+    // PRESERVE: another key's PUT is not ordered behind this key's
+    assert!(ack.is_turn(&other));
+    let second_done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            ack.wait_turn(&second);
+            second_done.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(STILL);
+        assert!(
+            !second_done.load(Ordering::SeqCst),
+            "the later stamp waits for the earlier"
+        );
+        ack.finish(&first);
+        waiter.join().unwrap();
+    });
+    assert!(second_done.load(Ordering::SeqCst));
+    ack.finish(&second);
+    ack.finish(&other);
 }
