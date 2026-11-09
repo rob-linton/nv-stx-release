@@ -11,6 +11,8 @@
 #   python3 -I tools/fixture-ref/md_registry.py --check   fail if any committed output differs from the document
 #   python3 -I tools/fixture-ref/md_registry.py --check-lead [--doc PATH]   the order-free check the tests run: the
 #       document may lead (extra rows, a new Version), the committed registry may not disagree with it
+# --check and --check-lead also refuse a schema_id shared by two bodies in the TOML or the Rust record sources
+# (schema_id_dups; the document's §3.6.11 table is refused by body_schemas).
 #
 # Irregular rows get a named shape (reviewed by hand, listed in SHAPE below); every other tuple is normalised from
 # the table cell: parenthetical SEAM type notes dropped, bare ID names become id128, `inv_u64(x)` becomes x:inv_u64.
@@ -36,10 +38,6 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # D37 K2 (K-2): a record's RecordOwner intent row, the object its grouped directory entry lives under
            dict(domain="namespace", tag=0x2B, name="RecordOwner",
                 tuple=["record_id:id128"], alt=[], shape="plain", optional=False),
-           # WP-D2-04 task 2 slice 5 (SEAM-16 §3.18.3): the job holding each IdempotencyKey; tag cleared with nv-stx8
-           # and nv-stx5 (9 Nov 2026); the §3.4.4 row follows in the daily docs PR
-           dict(domain="namespace", tag=0x86, name="JobIdempotencyIndex",
-                tuple=["idem_key:digest"], alt=[], shape="plain", optional=False),
            # P9 9b-1: the system-scope first-tenant bootstrap latch (tuple none); tag cleared with nv-stx5 and nv-stx
            # (10 Nov 2026); the §3.4.6 row follows in the daily docs PR
            dict(domain="administrative", tag=0x2B, name="ClusterBootstrap",
@@ -119,9 +117,10 @@ def rows(exact=True):
     have = {(r["domain"], r["tag"]) for r in out}
     out += [r for r in PENDING if (r["domain"], r["tag"]) not in have]
     # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); 134 with namespace 0x1A ReadLease (#1140);
-    # 135 with the pending ObjectGroup 0xE7 (D37 K-6); 136 with the pending RecordOwner 0x2B (D37 K2); 137 with the
-    # pending JobIdempotencyIndex 0x86 (WP-D2-04); 138 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1).
-    # --check-lead lets the document lead: more rows there than in the code is not an error.
+    # 135 with the pending ObjectGroup 0xE7 (D37 K-6); 136 with the pending RecordOwner 0x2B (D37 K2); 137 with
+    # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR); 138 with the pending
+    # administrative ClusterBootstrap 0x2B (P9 9b-1). --check-lead lets the document lead: more rows there than in the
+    # code is not an error.
     if exact:
         assert len(out) == 138, f"expected 138 families, found {len(out)}"
     return out
@@ -174,6 +173,73 @@ def body_schemas(fams):
             out.setdefault((dom, tag), []).append((sid, ver, msg, src))
     assert out, "§3.6.11 lists no body schema"
     return out
+
+
+RECORDS = os.path.join(ROOT, "crates/nv-stx-metadata/src/records")
+TOML_SCHEMA = re.compile(r'\{ id = 0x([0-9A-Fa-f]{4}), version = \d+, file = "([^"]+)", message = "([^"]+)" \}')
+RS_SCHEMA_ID = re.compile(r"\bconst ([A-Z0-9_]*SCHEMA_ID): u16 = ([^;]+);")
+RS_BODY_IMPL = re.compile(r"^impl Body for ([A-Za-z0-9_]+)")
+
+
+def schema_id_dups():
+    """§3.5: one `schema_id` per body, over the sources a reader trusts besides the document (whose §3.6.11 table
+    `body_schemas` already refuses duplicates in): the committed key-layout.v1.toml `schemas` entries, and the Rust
+    record sources (`crates/nv-stx-metadata/src/records/**.rs`: every `const *SCHEMA_ID: u16`, a `Body` impl's own
+    constant naming its body). #1669 DestinationGrant and #1655 JobIdempotencyEntry both took 0x0321 and every other
+    check stayed green: the TOML lists neither body and the document is a docs PR behind. Returns the problems."""
+    bad = []
+    toml = {}
+    for m in TOML_SCHEMA.finditer(open(TOML, encoding="utf-8").read()):
+        toml.setdefault(int(m.group(1), 16), set()).add(f"{m.group(3)} ({m.group(2)})")
+    for sid, who in sorted(toml.items()):
+        if len(who) > 1:
+            bad.append(f"key-layout.v1.toml: duplicate schema_id 0x{sid:04X}: {'; '.join(sorted(who))}")
+    named, bodies, impls = {}, [], 0
+    for dirpath, dirs, files in os.walk(RECORDS):
+        dirs.sort()
+        for fn in sorted(f for f in files if f.endswith(".rs")):
+            rel = os.path.relpath(os.path.join(dirpath, fn), ROOT)
+            body = None
+            for i, line in enumerate(open(os.path.join(dirpath, fn), encoding="utf-8"), 1):
+                t = line.strip()
+                if t.startswith("//"):
+                    continue
+                m = RS_BODY_IMPL.match(t)
+                if m:
+                    impls, body = impls + 1, m.group(1)
+                elif t.startswith(("impl ", "impl<")):
+                    body = None
+                m = RS_SCHEMA_ID.search(t)
+                if not m:
+                    assert not re.search(r"\bconst [A-Z0-9_]*SCHEMA_ID: u16 =", t), f"{rel}:{i}: unparsed {t!r}"
+                    continue
+                name, raw, at = m.group(1), m.group(2).strip(), f"{rel}:{i}"
+                num = raw.replace("_", "")
+                val = int(num, 0) if re.fullmatch(r"0[xX][0-9A-Fa-f]+|\d+", num) else raw.split("::")[-1].strip()
+                if name == "SCHEMA_ID":
+                    assert body, f"{at}: `const SCHEMA_ID` outside `impl Body for`"
+                    bodies.append((body, val, at))
+                else:
+                    assert isinstance(val, int), f"{at}: named ID {name} is an alias, not a literal"
+                    assert name not in named, f"{at}: named ID {name} declared twice"
+                    named[name] = (val, at)
+    assert impls == len(bodies), f"{impls} `impl Body for` sites but {len(bodies)} `const SCHEMA_ID` parsed"
+    assert len(bodies) >= 30, f"only {len(bodies)} Body schema IDs found under {os.path.relpath(RECORDS, ROOT)}"
+    rust, used = {}, set()
+    for body, val, at in bodies:
+        if isinstance(val, str):
+            k = val
+            assert k in named, f"{at}: {body} names {val}, not declared under src/records"
+            used.add(k)
+            val, at = named[k][0], f"{k} {named[k][1]}"
+        rust.setdefault(val, []).append(f"{body} ({at})")
+    for name, (val, at) in named.items():
+        if name not in used:
+            rust.setdefault(val, []).append(f"{name} ({at})")
+    for sid, who in sorted(rust.items()):
+        if len(who) > 1:
+            bad.append(f"src/records: duplicate schema_id 0x{sid:04X}: {'; '.join(who)}")
+    return bad
 
 
 def q(xs):
@@ -386,6 +452,7 @@ def check_lead(fams):
         if name not in have or open(os.path.join(FIX, name), encoding="utf-8").read() != text:
             bad.append(f"fixture {name} differs from the document")
     bad += [f"fixture {n} is not rendered from the document" for n in sorted(have - set(want))]
+    bad += schema_id_dups()
     for b in bad:
         print("DIFFERS:", b)
     print("check-lead:", "FAIL" if bad else f"ok ({len(have_rows)} families and {len(want)} fixtures agree with the document)")
@@ -411,8 +478,11 @@ def main(mode):
         print("DIFFERS:", os.path.relpath(p, ROOT))
     for p in extra:
         print("UNEXPECTED fixture:", p)
-    print("check:", "FAIL" if bad or extra else f"ok ({len(want)} files match the document)")
-    return 1 if bad or extra else 0
+    dups = schema_id_dups()
+    for d in dups:
+        print("DIFFERS:", d)
+    print("check:", "FAIL" if bad or extra or dups else f"ok ({len(want)} files match the document)")
+    return 1 if bad or extra or dups else 0
 
 
 if __name__ == "__main__":
