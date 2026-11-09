@@ -8,19 +8,22 @@
 //! signature verified. nv-stx-kms-core composes the two (`admin::verify_admin_request`).
 //!
 //! **Codec.** [`encode_payload`] writes the deterministic `nvstx-dcbor-v1` map; [`decode_payload`] (from bytes) and
-//! [`decode_payload_value`] (from the item the COSE layer decoded) accept exactly the CDDL: integer keys 1-12, key 9
+//! [`decode_payload_value`] (from the item the COSE layer decoded) accept exactly the CDDL: integer keys 1-13, key 9
 //! optional, nothing else; an unknown key, a wrong type, an out-of-range value, an unsorted or duplicate role, a zero
 //! ID, console authority (wire value 3) or a payload above [`PAYLOAD_CAP`] is [`AssertionRefusal::Malformed`]. The
 //! dcbor profile itself refuses duplicate map keys, unsorted keys and non-shortest heads.
 //!
 //! **Checks.** [`check_payload`] runs, in this order, and the first failure wins:
-//! 1. `audience` is `kms:<this authority's KeyAuthorityId>` (§3.20.1);
+//! 1. `audience` is `kms:<this authority's KeyAuthorityId>` (§3.20.1), then `member` (key 13) is this KMS member's
+//!    `KmsMemberId`: the audience is authority-wide, so the member binding is what refuses an assertion presented to a
+//!    second member of the same authority (SEAM-14 owner decision, 9 Nov 2026, WP-D3-14 task 6 slice 3b XO gate);
 //! 2. `op` is the request's op, then `op_digest` is SHA-256 of the request's `op_body` (§3.20.1);
 //! 3. the binding to this exact request: `authority`, `scope` and `approval_id` equal the request's;
 //! 4. trusted time: none is [`AssertionRefusal::TimeUntrusted`] (`AUZ_TIME_UNTRUSTED`, §3.20.1); then
 //!    `issued_at_ms ≤ now` and `now < issued_at_ms + ttl_ms`, where `now` is the later of the caller's time and the
 //!    replay cache's high-water time ([`ReplayCache::now_ms`]), so a step back in trusted time never reopens a window;
-//! 5. the `nonce` is unseen within the assertion's lifetime ([`ReplayCache`], caller-held and bounded);
+//! 5. the `nonce` is unseen within the assertion's lifetime ([`ReplayCache`], caller-held and bounded; a KMS seeds it
+//!    from its persisted nonce set at start with [`ReplayCache::restore`], so a restart forgets no live nonce);
 //! 6. `roles` include the op's required role (§3.20.1 "Roles"; SEAM-22 §3.19 op table).
 //!
 //! Step 3 is not in §3.20.1's verification row; it runs before the time and nonce steps so that an assertion
@@ -70,6 +73,7 @@ const K_APPROVAL_ID: u64 = 9;
 const K_ISSUED_AT_MS: u64 = 10;
 const K_TTL_MS: u64 = 11;
 const K_NONCE: u64 = 12;
+const K_MEMBER: u64 = 13;
 
 const AUTHORITY_NODE: u64 = 1;
 const AUTHORITY_CLUSTER: u64 = 2;
@@ -116,6 +120,8 @@ pub struct KmsAdminAssertion {
     pub ttl_ms: u64,
     /// Key 12.
     pub nonce: [u8; NONCE_LEN],
+    /// Key 13: the one KMS member the assertion is for (SEAM-14 owner decision, 9 Nov 2026).
+    pub member: KmsMemberId,
 }
 
 /// Why an assertion payload was refused. Nothing is consumed for a refusal before step 5 (the nonce).
@@ -126,6 +132,8 @@ pub enum AssertionRefusal {
     Malformed(&'static str),
     /// Step 1: the audience is not this authority's.
     AudienceMismatch,
+    /// Step 1: `member` is not this KMS member (an assertion for another member of the same authority).
+    MemberMismatch,
     /// Step 2: `op` is not the request's op.
     OpMismatch,
     /// Step 2: `op_digest` is not SHA-256 of the request's `op_body` (an assertion replayed onto another request).
@@ -155,7 +163,7 @@ impl AssertionRefusal {
     ///
     /// `AUZ_TIME_UNTRUSTED` is §3.20.1's own. The rest are [PROPOSED], SEAM-14 owner decision, 9 Nov 2026 (§3.20.1
     /// names no code for them; the seam text follows in the daily docs PR):
-    /// - a malformed payload and every binding mismatch (audience, op, op_digest, authority, approval):
+    /// - a malformed payload and every binding mismatch (audience, member, op, op_digest, authority, approval):
     ///   `AUZ_TOKEN_INVALID`;
     /// - not yet valid or expired: `AUZ_TOKEN_EXPIRED`;
     /// - a replayed nonce: `AUZ_REPLAY`;
@@ -166,6 +174,7 @@ impl AssertionRefusal {
         Some(match self {
             AssertionRefusal::Malformed(_)
             | AssertionRefusal::AudienceMismatch
+            | AssertionRefusal::MemberMismatch
             | AssertionRefusal::OpMismatch
             | AssertionRefusal::OpDigestMismatch
             | AssertionRefusal::AuthorityMismatch
@@ -270,6 +279,7 @@ pub fn payload_value(a: &KmsAdminAssertion) -> Result<DValue, AssertionRefusal> 
         (DValue::Uint(K_ISSUED_AT_MS), DValue::Uint(a.issued_at_ms)),
         (DValue::Uint(K_TTL_MS), DValue::Uint(a.ttl_ms)),
         (DValue::Uint(K_NONCE), bytes(&a.nonce)),
+        (DValue::Uint(K_MEMBER), bytes(a.member.as_bytes())),
     ];
     if let Some(id) = &a.approval_id {
         m.push((DValue::Uint(K_APPROVAL_ID), bytes(id.as_bytes())));
@@ -325,7 +335,7 @@ pub fn decode_payload_value(v: &DValue) -> Result<KmsAdminAssertion, AssertionRe
             return Err(AssertionRefusal::Malformed("unknown key"));
         };
         // SEAM-14 OD-AUZ-27: an unknown key refuses the whole assertion, never skipped
-        if !(K_PRINCIPAL_ID..=K_NONCE).contains(k) {
+        if !(K_PRINCIPAL_ID..=K_MEMBER).contains(k) {
             return Err(AssertionRefusal::Malformed("unknown key"));
         }
         if fields.insert(*k, val).is_some() {
@@ -390,6 +400,10 @@ pub fn decode_payload_value(v: &DValue) -> Result<KmsAdminAssertion, AssertionRe
             .map_err(|_| AssertionRefusal::Malformed("nonce"))?,
         _ => return Err(AssertionRefusal::Malformed("nonce")),
     };
+    let member = KmsMemberId::from_bytes(
+        id16(req(K_MEMBER, "member")?).ok_or(AssertionRefusal::Malformed("member"))?,
+    )
+    .map_err(|_| AssertionRefusal::Malformed("member"))?;
     Ok(KmsAdminAssertion {
         principal_id,
         roles,
@@ -403,6 +417,7 @@ pub fn decode_payload_value(v: &DValue) -> Result<KmsAdminAssertion, AssertionRe
         issued_at_ms,
         ttl_ms,
         nonce,
+        member,
     })
 }
 
@@ -477,6 +492,8 @@ fn decode_scope(v: &DValue) -> Result<AssertionScope, AssertionRefusal> {
 pub struct Expected<'a> {
     /// This KMS authority (the audience).
     pub authority_id: &'a KeyAuthorityId,
+    /// This KMS member (key 13 must name it).
+    pub member: KmsMemberId,
     /// The request's op.
     pub op: u16,
     /// The request's `op_body`, exactly as carried.
@@ -531,6 +548,39 @@ impl ReplayCache {
         self.seen.is_empty()
     }
 
+    /// The monotonic high-water time: the latest `now` this cache has judged at (0 before the first).
+    pub fn high_water_ms(&self) -> u64 {
+        self.high_water_ms
+    }
+
+    /// A cache rebuilt from a persisted nonce set (a KMS restart, SEAM-14 owner decision, 9 Nov 2026): the stored
+    /// high-water time and every `(nonce, expires_at_ms)` still live at it. Entries whose lifetime ended at or before
+    /// `high_water_ms` are dropped, exactly as [`ReplayCache::check_and_record`] prunes them.
+    ///
+    /// # Errors
+    /// [`AssertionRefusal::ReplayCacheFull`] when more than `capacity` entries are live: the set is never truncated,
+    /// so a live nonce is never forgotten (fail closed).
+    pub fn restore(
+        capacity: usize,
+        high_water_ms: u64,
+        live: impl IntoIterator<Item = ([u8; NONCE_LEN], u64)>,
+    ) -> Result<Self, AssertionRefusal> {
+        let mut c = Self::new(capacity);
+        c.high_water_ms = high_water_ms;
+        for (nonce, exp) in live {
+            if exp <= high_water_ms {
+                continue;
+            }
+            // SEAM-14 OD-AUZ-27: a live nonce is never dropped to fit
+            if c.seen.len() >= c.capacity && !c.seen.contains_key(&nonce) {
+                return Err(AssertionRefusal::ReplayCacheFull);
+            }
+            let e = c.seen.entry(nonce).or_insert(exp);
+            *e = (*e).max(exp);
+        }
+        Ok(c)
+    }
+
     /// Records `nonce`, live until `expires_at_ms`, at `now_ms` (raised to the high-water time first).
     ///
     /// # Errors
@@ -578,6 +628,12 @@ pub fn check_payload(
     // SEAM-14 OD-AUZ-27: step 1, an assertion minted for another KMS authority is refused
     if a.audience != audience_for(exp.authority_id) {
         return Err(AssertionRefusal::AudienceMismatch);
+    }
+    // SEAM-14 OD-AUZ-27: step 1, the member binding (owner decision, 9 Nov 2026): the audience names the whole
+    // authority and members do not yet replicate the nonce set, so an assertion minted for one member is refused by
+    // every other, in the same class as the audience
+    if a.member != exp.member {
+        return Err(AssertionRefusal::MemberMismatch);
     }
     // SEAM-14 OD-AUZ-27: step 2, bound to this op and these exact op bytes (as received, never a re-encoding), so it
     // cannot be replayed onto another request

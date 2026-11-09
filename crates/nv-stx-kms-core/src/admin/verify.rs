@@ -38,7 +38,7 @@ use nv_stx_kms_proto::admin::{AdminScope, Body, DestroySubOp, KeyDestructionBody
 use nv_stx_kms_proto::admin::{REASON_BILLING, REASON_LICENSING};
 use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_locks::{QualifiedNow, UnixMillis};
-use nv_stx_types::id::{ClusterId, KeyAuthorityId, NodeId};
+use nv_stx_types::id::{ClusterId, KeyAuthorityId, KmsMemberId, NodeId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::admin::handlers::{
@@ -49,6 +49,7 @@ use crate::destroy::{DestroyReason, KeyRetentionClearanceView};
 use crate::state::EntryContext;
 use crate::state::codec::Code;
 use crate::state::records::RevocationReason;
+use crate::state::store::AdmittedNonce;
 
 /// The SEAM-14 role op 0x0225 needs (§3.19 op table "key-admin"; §3.20.1 "Roles": `namespace.key-admin`).
 pub const KEY_ADMIN_ROLE: &str = "namespace.key-admin";
@@ -76,6 +77,8 @@ pub struct DestroyStandIns {
 pub struct VerifyEnv<'a> {
     /// This authority (the assertion's audience).
     pub authority_id: KeyAuthorityId,
+    /// This KMS member (the assertion's key 13 `member` must name it; SEAM-14 owner decision, 9 Nov 2026).
+    pub member: KmsMemberId,
     /// Trusted time (SEAM-06), `None` when unavailable; its upper bound decides every validity window.
     pub trusted_now: Option<QualifiedNow>,
     /// The `svc` issuing CAs of the current trust bundle.
@@ -98,6 +101,7 @@ impl core::fmt::Debug for VerifyEnv<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VerifyEnv")
             .field("authority_id", &self.authority_id)
+            .field("member", &self.member)
             .field("trusted", &self.trusted_now.is_some())
             .field("svc_issuing_cas", &self.svc_issuing_cas.len())
             .field("feed", &self.feed.is_some())
@@ -191,6 +195,7 @@ pub fn verify_admin_request(
     // decision, 9 Nov 2026) is decoded only in step 5, after these bytes are bound
     let expected = Expected {
         authority_id: &env.authority_id,
+        member: env.member,
         op: req.op_code(),
         op_body: &req.op_body,
         authority: AuthorityScope::Cluster(env.cluster),
@@ -199,6 +204,13 @@ pub fn verify_admin_request(
         required_role: KEY_ADMIN_ROLE,
     };
     check_payload(&a, &expected, now_ms, replay).map_err(AdminRefusal::Assertion)?;
+    // SEAM-14 OD-AUZ-27 (owner decision, 9 Nov 2026, amended): from here the nonce is admitted, and handle_destroy
+    // persists it whatever it answers; a refusal below (step 5) writes nothing, but the cache already holds it
+    let nonce = AdmittedNonce {
+        nonce: a.nonce,
+        expires_ms: expires,
+        high_water_ms: replay.high_water_ms(),
+    };
     // Step 5: the body the assertion bound (the decoder carries op 0x0225 only)
     if req.op_code() != OP_KEY_DESTRUCTION {
         return Err(request(FrameError::Method(req.op)));
@@ -236,5 +248,5 @@ pub fn verify_admin_request(
     // SEAM-13 INV-ID-49: what the assertion authorizes ends with it, and never outlives its signer's leaf or CA
     // (check_lifetime above already refused an expiry past them; the minimum keeps the bound explicit)
     let expires_ms = expires.min(verified.not_after_ms());
-    Ok(VerifiedAdminRequest::seal(ctx, op, expires_ms))
+    Ok(VerifiedAdminRequest::seal(ctx, op, expires_ms, nonce))
 }

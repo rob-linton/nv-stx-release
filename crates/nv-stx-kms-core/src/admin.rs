@@ -14,10 +14,14 @@
 //! and the op `0x0225` body, producing one sealed [`VerifiedAdminRequest`] (the [`AdminContext`], the [`DestroyOp`] its
 //! assertion bound, and its expiry). It has no public constructor and is not `Clone`, so outside this crate
 //! `verify_admin_request` is the only way to one; [`handle_destroy`] consumes it by value and refuses it once expired.
-//! The SCC listener (slice 3b) must call `verify_admin_request` on every request before [`handle_destroy`].
+//! The SCC listener (slice 3b, `nv-stx-kms serve`) calls `verify_admin_request` on every request before
+//! [`handle_destroy`], with the replay cache [`open_admin_replay`] seeded from the store.
+//!
+//! Slice 3b adds the persisted nonce set (state family 0x41; SEAM-14 owner decision, 9 Nov 2026, amended): every
+//! nonce that passed verification is written before the answer, in the admitted op's transaction or one separate write
+//! the same for every refusal ([`handlers`] "The admitted nonce"), and key 13 `member` binds an assertion to one member.
 //!
 //! Not in this slice:
-//! - the SCC transport and any `nv-stx-kms` wiring (slice 3b: the binary's `serve` does not link this module yet);
 //! - the general approvals engine (`ApprovalRecord`, family 0x40): the approvals of op 0x0225 live on its
 //!   `DestroyIntent`;
 //! - provider-held material (`ProviderOperation::Destroy`, CP-022): completion is the software custody path only.
@@ -63,7 +67,30 @@ pub use handlers::{
     AdminContext, AdminRefusal, AdminRole, DestroyOp, DestroyOutcome, ErasureState,
     KeyVersionTarget, OP_KEY_DESTRUCTION, VerifiedAdminRequest, handle_destroy,
 };
+pub use nv_stx_auth::assertion::ReplayCache;
 pub use verify::{DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, verify_admin_request};
+
+use crate::state::Store;
+
+/// Live admitted nonces one KMS member holds at once, in memory and in state family 0x41 ([PROPOSED], WP-D3-14
+/// task 6 slice 3b). An assertion lives at most 60 s (SEAM-14 §3.20.1), so this is 1024 admin requests a minute; past
+/// it a new request is refused `AUZ_DEPENDENCY_UNAVAILABLE` rather than a live nonce forgotten.
+pub const ADMIN_REPLAY_CAPACITY: usize = 1024;
+
+/// The replay cache a KMS member passes to every [`verify_admin_request`], seeded from its store (SEAM-14 owner
+/// decision, 9 Nov 2026): every persisted nonce still live at the persisted high-water time, and that high-water time,
+/// so neither a restart nor a clock that is behind after one reopens a window. Call it once after the store opens.
+///
+/// # Errors
+/// [`AdminRefusal::NonceUnavailable`] when the persisted set cannot be read or holds more live nonces than
+/// [`ADMIN_REPLAY_CAPACITY`]: the caller then refuses every `KmsAdmin` (fail closed), never starting from an empty set.
+pub fn open_admin_replay(store: &Store) -> Result<ReplayCache, AdminRefusal> {
+    let (high_water_ms, live) = store
+        .admin_replay_state()
+        .map_err(|_| AdminRefusal::NonceUnavailable)?;
+    ReplayCache::restore(ADMIN_REPLAY_CAPACITY, high_water_ms, live)
+        .map_err(|_| AdminRefusal::NonceUnavailable)
+}
 
 #[cfg(test)]
 mod tests;

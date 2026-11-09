@@ -50,8 +50,8 @@ use redb::{
 use zeroize::Zeroizing;
 
 use crate::hierarchy::{
-    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal, store_value_generation,
-    store_value_nonce,
+    Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal,
+    store_value_generation, store_value_nonce,
 };
 use crate::policy::{
     AuditIndex, AuditReserveTier, BepView, DomainView, KeyVersionState, LeaseRecord, PolicyView,
@@ -65,16 +65,17 @@ use crate::state::ausk::{
 };
 use crate::state::codec::Record;
 use crate::state::families::{
-    Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admission_feed_key, admission_floor_key,
-    assignment_key, assignment_prefix, ausk_key, authority_key, bep_key, domain_key,
-    i64_from_ordered, lease_expiry_key, lease_key, lease_prefix, lineage_key, lineage_prefix,
-    meta_key, policy_key, revocation_key, seal_log_key, version_key,
+    ADMIN_NONCE_KEY_LEN, Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admin_nonce_key,
+    admin_replay_mark_key, admission_feed_key, admission_floor_key, assignment_key,
+    assignment_prefix, ausk_key, authority_key, bep_key, domain_key, i64_from_ordered,
+    lease_expiry_key, lease_key, lease_prefix, lineage_key, lineage_prefix, meta_key, policy_key,
+    revocation_key, seal_log_key, version_key,
 };
 use crate::state::records::{
-    AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord, AuthorityRecord, BepRecord,
-    DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord, KeyMaterialRef, KeyPolicyRecord,
-    KeyVersionRecord, MAX_DESTROY_APPROVERS, NamespaceKeyDomainRecord, RevocationReason,
-    RevocationRecord, StoreMetaRecord, VersionSealLog,
+    AdminNonceRecord, AdminReplayMark, AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord,
+    AuthorityRecord, BepRecord, DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord,
+    KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord, MAX_DESTROY_APPROVERS,
+    NamespaceKeyDomainRecord, RevocationReason, RevocationRecord, StoreMetaRecord, VersionSealLog,
 };
 
 /// The store file inside the caller's directory.
@@ -982,12 +983,18 @@ impl Store {
     /// # Errors
     /// `decide`'s error; [`StoreError::IllegalTransition`] or `Conflict` when the step does not fit the stored record;
     /// `Unsupported` to complete provider-held material (CP-022 `ProviderOperation::Destroy`, a later slice).
-    pub(crate) fn destroy_step<T, E: From<StoreError>>(
+    ///
+    /// `nonce` is the admitted assertion's nonce (SEAM-14 owner decision, 9 Nov 2026, amended): when `decide` admits
+    /// the op, it is written in this same transaction ([`Store::put_admin_nonce`]); a failure to write it is
+    /// [`NonceWriteFailed`] and nothing of the op commits. When `decide` refuses, nothing is written here: the caller
+    /// writes the nonce in one separate transaction ([`Store::record_admin_nonce`]).
+    pub(crate) fn destroy_step<T, E: From<StoreError> + From<NonceWriteFailed>>(
         &self,
         e: &EntryContext,
         scope: &NamespaceScope,
         key_id: &KeyId,
         version: KeyVersion,
+        nonce: &AdmittedNonce,
         decide: impl FnOnce(Option<&DestroyRead>) -> Result<(Option<DestroyStep>, T), E>,
     ) -> Result<T, E> {
         self.write_or(e, |txn| {
@@ -1001,14 +1008,95 @@ impl Store {
                 None => None,
             };
             let (step, out) = decide(read.as_ref())?;
-            let (Some(step), Some(read)) = (step, read) else {
-                return Ok(out);
-            };
-            let rec = apply_destroy_step(read.record, step, e)?;
-            let mut vt = Self::open_table(txn, Family::Version)?;
-            self.put_version(txn, &mut vt, scope, key_id, version.get(), &rec, false)?;
+            if let (Some(step), Some(read)) = (step, read) {
+                let rec = apply_destroy_step(read.record, step, e)?;
+                let mut vt = Self::open_table(txn, Family::Version)?;
+                self.put_version(txn, &mut vt, scope, key_id, version.get(), &rec, false)?;
+            }
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
             Ok(out)
         })
+    }
+
+    /// Records an admitted `KmsAdminAssertion` nonce in one transaction of its own at entry `e` (the handler refused
+    /// the op, so no op transaction carries it). The write is the same whatever the refusal was.
+    ///
+    /// # Errors
+    /// The store's refusal (a stale entry, I/O, sealing); the caller answers `AUZ_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) fn record_admin_nonce(
+        &self,
+        e: &EntryContext,
+        nonce: &AdmittedNonce,
+    ) -> Result<(), StoreError> {
+        self.write(e, |txn| self.put_admin_nonce(txn, nonce))
+    }
+
+    /// Inside `txn`: writes the nonce until its expiry, raises the stored high-water time to the verification's (it
+    /// never decreases), and removes every nonce whose expiry is at or before the new high-water time (a key-ordered
+    /// prefix range: the family is keyed by expiry). The persisted set therefore stays within the in-memory replay
+    /// cache's bound, which refused anything beyond it before this write.
+    fn put_admin_nonce(&self, txn: &WriteTransaction, n: &AdmittedNonce) -> Result<(), StoreError> {
+        let mut t = Self::open_table(txn, Family::AdminNonce)?;
+        let mark_key = admin_replay_mark_key();
+        let stored = self
+            .get_in::<AdminReplayMark>(&t, &mark_key)?
+            .map_or(0, |m| m.high_water_ms);
+        let high_water_ms = stored.max(n.high_water_ms);
+        // every nonce key with expires_ms <= high_water_ms (the mark key `41` sorts before `first`)
+        let first = admin_nonce_key(0, &[0u8; 16]);
+        let last = admin_nonce_key(high_water_ms, &[0xffu8; 16]);
+        let dead: Vec<Vec<u8>> = t
+            .range(first.as_slice()..=last.as_slice())
+            .map_err(io)?
+            .map(|item| item.map(|(k, _)| k.value().to_vec()).map_err(io))
+            .collect::<Result<_, _>>()?;
+        for k in dead {
+            t.remove(k.as_slice()).map_err(io)?;
+        }
+        if n.expires_ms > high_water_ms {
+            let rec = AdminNonceRecord {
+                nonce: n.nonce,
+                expires_ms: n.expires_ms,
+            };
+            self.put_in(&mut t, &admin_nonce_key(n.expires_ms, &n.nonce), &rec)?;
+        }
+        self.put_in(&mut t, &mark_key, &AdminReplayMark { high_water_ms })
+    }
+
+    /// The persisted admin replay state: the high-water time (0 when none was written) and every nonce live at it, in
+    /// expiry order. A store written before family 0x41 existed has none of either.
+    ///
+    /// # Errors
+    /// `Io`, or `Corrupt` for a record that does not authenticate or does not match its key.
+    pub(crate) fn admin_replay_state(&self) -> Result<(u64, Vec<([u8; 16], u64)>), StoreError> {
+        let rtx = self.db.begin_read().map_err(io)?;
+        let t = match rtx.open_table(table(Family::AdminNonce)) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok((0, Vec::new())),
+            Err(e) => return Err(io(e)),
+        };
+        let mut high_water_ms = 0;
+        let mut live = Vec::new();
+        for item in t.iter().map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            let k = k.value();
+            if k.len() == 1 {
+                let m: AdminReplayMark = self.open_value(k, v.value())?;
+                high_water_ms = m.high_water_ms;
+                continue;
+            }
+            let r: AdminNonceRecord = self.open_value(k, v.value())?;
+            if admin_nonce_key(r.expires_ms, &r.nonce).as_slice() != k {
+                return Err(StoreError::Corrupt {
+                    family: Family::AdminNonce.code(),
+                });
+            }
+            live.push((r.nonce, r.expires_ms));
+        }
+        live.retain(|(_, exp)| *exp > high_water_ms);
+        Ok((high_water_ms, live))
     }
 
     /// Writes a version record. When the record holds key material (anything but `Destroyed`), the
@@ -1120,6 +1208,17 @@ impl Store {
                 Some(l) => self.put_in(&mut lt, &lkey, l),
                 None => lt.remove(lkey.as_slice()).map(|_| ()).map_err(io),
             }
+        })
+    }
+
+    /// Replaces the admin replay mark with bytes that do not authenticate (tests: a nonce write that fails).
+    #[cfg(test)]
+    pub(crate) fn corrupt_admin_replay_mark(&self, e: &EntryContext) -> Result<(), StoreError> {
+        self.write(e, |txn| {
+            let mut t = Self::open_table(txn, Family::AdminNonce)?;
+            t.insert(admin_replay_mark_key().as_slice(), [0u8; 8].as_slice())
+                .map_err(io)?;
+            Ok(())
         })
     }
 
@@ -1769,6 +1868,35 @@ impl Store {
         n = n.saturating_add(self.check_family::<RevocationRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<AdmissionFloorRecord>(&rtx, |k| k.len() > 1)?);
         n = n.saturating_add(self.check_family::<AdmissionFeedRecord>(&rtx, |k| k.len() == 1)?);
+        // Family 0x41 is new in WP-D3-14 task 6 slice 3b: a store created before it has no such table. Every other
+        // key length is refused, and a nonce record must name its own key.
+        match rtx.open_table(table(Family::AdminNonce)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(io(e)),
+            Ok(t) => {
+                for item in t.iter().map_err(io)? {
+                    let (k, v) = item.map_err(io)?;
+                    let k = k.value();
+                    let ok = match k.len() {
+                        1 => {
+                            self.open_value::<AdminReplayMark>(k, v.value())?;
+                            true
+                        }
+                        ADMIN_NONCE_KEY_LEN => {
+                            let r: AdminNonceRecord = self.open_value(k, v.value())?;
+                            admin_nonce_key(r.expires_ms, &r.nonce).as_slice() == k
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
+                            family: Family::AdminNonce.code(),
+                        }));
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+        }
         let idx = rtx.open_table(table(Family::LeaseExpiry)).map_err(io)?;
         for item in idx.iter().map_err(io)? {
             let (k, v) = item.map_err(io)?;
@@ -1813,6 +1941,23 @@ impl Store {
         Ok(n)
     }
 }
+
+/// A `KmsAdminAssertion` nonce that passed verification, as the store persists it (family 0x41). Crate-private: only
+/// `admin::verify_admin_request` makes one, inside the sealed `VerifiedAdminRequest`, so nothing outside the admin path
+/// writes the family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdmittedNonce {
+    /// The assertion's nonce.
+    pub nonce: [u8; 16],
+    /// Its `issued_at_ms + ttl_ms`.
+    pub expires_ms: u64,
+    /// The replay cache's high-water time after the verification.
+    pub high_water_ms: u64,
+}
+
+/// The admitted op's nonce could not be written in its transaction: nothing of the op commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NonceWriteFailed;
 
 /// What a destruction step reads inside its write transaction (SEAM-22 §3.20).
 #[derive(Debug, Clone, PartialEq, Eq)]
