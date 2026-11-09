@@ -41,6 +41,10 @@
 //! - **Lock order.** The state's lock, then the floors' (then the journal). A package verification takes the state's
 //!   read lock after its own lock and holds it across its stale-epoch check and its append, so a transition can never
 //!   land between the two.
+//! - **Armed failpoints** (WP-D1-11): the state holds the card's in-memory failpoint registry
+//!   ([`crate::mgmt::console::faults`]). Every durable transition clears it under the write lock, and
+//!   `dev.faults.arm` arms only under the read lock after checking `Development` at the request's epoch, so no fault
+//!   outlives the mode or epoch it was armed in. The registry's own lock is taken after the state's.
 //!
 //! **Preconditions** (SEAM-17 §3.18.2's eight names). Only `dedicated_card` has a live source in this build (the
 //! node.toml declaration read at start). Each other check rests on a stated build fact, given beside it:
@@ -79,6 +83,7 @@ use serde::Serialize;
 
 use crate::bootstrap_store::Journal;
 use crate::identity_floors::{JournalFloorStore, ModeWriteError, mode_records, persisted_mode};
+use crate::mgmt::console::faults::FaultRegistry;
 
 pub(crate) use audit::Peer;
 use audit::{ACTION_DISABLE, ACTION_ENABLE, DevEvent};
@@ -303,6 +308,10 @@ pub(crate) struct DevMode {
     /// it is created or reloaded, held in memory only (a restart in `Development` issues a new one), dropped with the
     /// root. Taken after `root` when both are held.
     agent: Mutex<Option<Arc<AgentIdentity>>>,
+    /// The armed failpoints (WP-D1-11; per SEAM-17 §3.18.6 "disarmed on … mode change or core restart"): process
+    /// memory, so a restart starts empty; every transition clears it under the state's write lock, and
+    /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`.
+    faults: FaultRegistry,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -371,6 +380,7 @@ impl DevMode {
             dev_identity,
             root: Mutex::new(RootSlot::Absent),
             agent: Mutex::new(None),
+            faults: FaultRegistry::default(),
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -645,6 +655,26 @@ impl DevMode {
         *self.read()
     }
 
+    /// The armed failpoints (WP-D1-11): `dev.faults.arm` arms into it holding [`Self::read`].
+    #[cfg(any(test, feature = "dev-failpoints"))]
+    pub(crate) fn faults(&self) -> &FaultRegistry {
+        &self.faults
+    }
+
+    /// Per SEAM-17 §3.18.6: a mode transition disarms every armed failpoint. Called under the write lock once the
+    /// transition's batch is durable.
+    fn disarm_faults(&self, to: ModeState) {
+        let n = self.faults.clear();
+        if n > 0 {
+            tracing::info!(
+                f.mode = to.mode.as_str(),
+                f.development_epoch = to.epoch.get(),
+                f.disarmed = n,
+                "development mode: armed failpoints disarmed at the transition"
+            );
+        }
+    }
+
     fn now_ns(&self) -> i64 {
         let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         crate::mgmt::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(ms)).unwrap_or(0)
@@ -836,6 +866,8 @@ impl DevMode {
                     mode: rec.mode,
                     epoch: rec.development_epoch,
                 };
+                // every transition is durable here, under the write lock
+                self.disarm_faults(*cell);
                 Ok(*cell)
             }
             Err(e) => {

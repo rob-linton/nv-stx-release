@@ -77,10 +77,11 @@ pub fn forbidden_feature(name: &str) -> bool {
         .contains(&name)
 }
 
-/// A fault-point feature: the name rule `nv-stx-package::assemble::is_development_only` uses (`failpoint*`). Such a
-/// build is `development_only`, so a release artifact never resolves one on any package of its graph.
+/// A fault-point feature: the name rule `nv-stx-package::assemble::is_development_only` uses (`failpoint*`, and
+/// `dev-failpoints`, the feature SEAM-17 §3.18.6 names, WP-D1-11). Such a build is `development_only`, so a release
+/// artifact never resolves one on any package of its graph.
 pub fn failpoint_feature(name: &str) -> bool {
-    name.starts_with("failpoint")
+    name.starts_with("failpoint") || name == "dev-failpoints"
 }
 
 /// Third-party crates of the test tier only (SEAM-01 0.33, INV-WS-59): the AWS SDK for Rust of the DEV-0 S3 test

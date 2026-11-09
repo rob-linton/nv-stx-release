@@ -7,18 +7,22 @@
 //! binding (key 14) naming this card, this binding generation, and the node's current mode `Development` at its
 //! current epoch, within the shorter of the two TTLs. Reads are exempt from check 9 (`operation_key`): a key a read
 //! carries is ignored and no idempotency record is written. No dev read is audited (nv-stx3's ruling).
+//!
+//! `dev.faults.arm` (WP-D1-11) is the one write: check 9 applies, and its handler is [`super::faults::arm`].
 
 use std::num::NonZeroU64;
 
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP,
-    DevCapabilities, DevStateSnapshot,
+    BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_FAULTS_ARM_OP,
+    DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::err;
-use nv_stx_types::id::RequestId;
+use tokio::time::Instant;
 
 use super::delegation::refusal;
+use super::faults;
+use crate::devmode::DevMode;
 use crate::mgmt::console_channel::ChannelTarget;
 
 /// What serves a listed op.
@@ -28,14 +32,18 @@ pub(crate) enum Handler {
     Capabilities,
     /// [`snapshot`] (T6d).
     Snapshot,
+    /// [`faults::arm`] (WP-D1-11).
+    FaultsArm,
 }
 
 /// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
-/// journal high seq) and the node's mode and epoch now.
+/// journal high seq), the node's mode and epoch now, and the node's development-mode state (`dev.faults.arm` re-checks
+/// the mode under its lock and arms into its registry; `None` on a card without one).
 pub(crate) struct DevContext<'a> {
     pub(crate) target: &'a ChannelTarget,
     pub(crate) mode: ModeCode,
     pub(crate) development_epoch: NonZeroU64,
+    pub(crate) devmode: Option<&'a DevMode>,
 }
 
 /// One `dev.*` operation this card build serves.
@@ -59,6 +67,11 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         read: true,
         handler: Handler::Snapshot,
     },
+    DevOp {
+        name: DEV_FAULTS_ARM_OP,
+        read: false,
+        handler: Handler::FaultsArm,
+    },
 ];
 
 /// The listed op named `name`.
@@ -66,7 +79,9 @@ pub(crate) fn lookup(name: &str) -> Option<&'static DevOp> {
     DEV_OPS.iter().find(|o| o.name == name)
 }
 
-/// The `dev.capabilities.get` answer: the listed ops, sorted; no debug capability or failpoint is served yet.
+/// The `dev.capabilities.get` answer: the listed ops, sorted (`dev.faults.arm` on every build: without
+/// `dev-failpoints` it answers `unsupported_feature`); no debug capability is served yet, and no failpoint is named
+/// (no service hooks a failpoint site yet, and the failpoint registry of SEAM-17 §3.18.6 does not exist).
 pub(crate) fn capabilities() -> DevCapabilities {
     let mut ops: Vec<String> = DEV_OPS.iter().map(|o| o.name.to_owned()).collect();
     ops.sort();
@@ -92,11 +107,25 @@ pub(crate) fn snapshot(ctx: &DevContext<'_>) -> DevStateSnapshot {
     }
 }
 
-/// The RESPONSE of `request_id` for `op`, which passed the §3.12 checks, reading `ctx`.
-pub(crate) fn answer(op: &DevOp, request_id: RequestId, ctx: &DevContext<'_>) -> ChannelResponse {
+/// The RESPONSE of `req` (received at `received`, answered at `now`) for `op`, which passed the §3.12 checks, reading
+/// `ctx`.
+pub(crate) fn answer(
+    op: &DevOp,
+    req: &ChannelRequest,
+    received: Instant,
+    now: Instant,
+    ctx: &DevContext<'_>,
+) -> ChannelResponse {
+    let request_id = req.request_id;
     let body = match op.handler {
         Handler::Capabilities => capabilities().encode(),
         Handler::Snapshot => snapshot(ctx).encode(),
+        Handler::FaultsArm => {
+            match faults::arm(req, received, now, ctx.target.node_id, ctx.devmode) {
+                Ok(a) => a.encode(),
+                Err(code) => return refusal(request_id, code),
+            }
+        }
     };
     match body {
         Ok(b) => ChannelResponse {
