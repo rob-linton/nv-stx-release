@@ -36,6 +36,10 @@ pub struct SearchRequest {
     /// The previous page's `next_cursor`; absent for the first page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Only objects of exactly this content type (1..=1,024 bytes), through the bucket's built-in `content_type`
+    /// index; answered only when that index is `Ready` (otherwise 503 `MD_INDEX_NOT_READY`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
 }
 
 /// One hit: an object whose key starts with the prefix (delete markers are not hits).
@@ -58,6 +62,19 @@ pub struct SearchPageView {
     pub hits: Vec<SearchHitView>,
     /// The cursor for the next page, or `null` on the last one.
     pub next_cursor: Option<String>,
+    /// An indexed (`content_type`) search's index watermark: what the hits reflect. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<SearchWatermarkView>,
+}
+
+/// The index watermark of an indexed page (SEAM-03 §3.11 `IndexWatermark`): every committed change up to the outbox
+/// position `frontier` (the last commit order per partition) is reflected, as of the metadata timestamp `snapshot_ts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchWatermarkView {
+    /// The metadata timestamp, as a decimal string.
+    pub snapshot_ts: String,
+    /// The last outbox commit order reflected, per partition, as decimal strings.
+    pub frontier: Vec<String>,
 }
 
 /// Lowercase hex of `b`.
@@ -134,10 +151,26 @@ mod tests {
                 last_modified_ms: 5,
             }],
             next_cursor: None,
+            watermark: None,
         };
         assert_eq!(
             serde_json::to_string(&p).unwrap(),
             r#"{"hits":[{"key":"a/1","size_bytes":"7","etag":"\"e\"","last_modified_ms":5}],"next_cursor":null}"#
         );
+        // an indexed page carries its watermark; an older reader's view without the member still reads it
+        let w = SearchPageView {
+            hits: vec![],
+            next_cursor: None,
+            watermark: Some(SearchWatermarkView {
+                snapshot_ts: "9".into(),
+                frontier: vec!["3".into()],
+            }),
+        };
+        let text = serde_json::to_string(&w).unwrap();
+        assert_eq!(
+            text,
+            r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"9","frontier":["3"]}}"#
+        );
+        assert_eq!(serde_json::from_str::<SearchPageView>(&text).unwrap(), w);
     }
 }

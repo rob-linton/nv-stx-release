@@ -232,6 +232,18 @@ fn template_params(t: &str) -> Result<Vec<String>, String> {
 }
 
 /// Every rule violation, each prefixed `SEAM-17 §3.2:`; empty when the registry and frame are valid.
+/// Whether the console channel may carry `row` (SEAM-23 §3.12 check 6, INV-CON-14): node authority only (no cluster
+/// authority), not a `local_only` or `recovery` class, and not under `/local/` or `/v1/recovery`.
+fn channel_carriable(row: &Row) -> bool {
+    let path = row.path_template.as_str();
+    row.authorities.iter().all(|a| a == "node")
+        && !row.authorities.is_empty()
+        && !["local_only", "recovery"].contains(&row.class.kind.as_str())
+        && !path.starts_with("/local/")
+        && path != "/v1/recovery"
+        && !path.starts_with("/v1/recovery/")
+}
+
 fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
     let mut e = vec![];
     let mut err = |s: String| e.push(format!("SEAM-17 §3.2: {SOURCE}: {s}"));
@@ -384,6 +396,15 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
             g => err(format!(
                 "channel_group {g:?} must be a §3.25 group exactly when channel_delegable"
             )),
+        }
+        // SEAM-23 INV-CON-14: the console channel carries node-authority routes only, never a local-only, recovery or
+        // cluster route
+        if row.channel_delegable && !channel_carriable(row) {
+            err(
+                "channel_delegable needs node authority only, outside local_only/recovery classes and the /local/ \
+                 and /v1/recovery paths"
+                    .into(),
+            );
         }
         if row
             .page_bounds
@@ -1061,6 +1082,67 @@ mod tests {
             e.contains("parameter {thing_id} has no path_params schema"),
             "{e}"
         );
+    }
+
+    /// SEAM-23 INV-CON-14: a node-authority builtin row may be channel-delegable; a cluster, local-only or recovery
+    /// row, or a row under `/local/` or `/v1/recovery`, may not.
+    #[test]
+    fn only_a_node_authority_row_off_local_and_recovery_may_be_channel_delegable() {
+        let delegable = |r: String| {
+            r.replacen(
+                r#""channel_delegable":false,"channel_group":null"#,
+                r#""channel_delegable":true,"channel_group":"observe""#,
+                1,
+            )
+        };
+        let as_class = |r: String, k: &str| {
+            r.replacen(
+                r#""class":{"kind":"builtin"}"#,
+                &format!(r#""class":{{"kind":"{k}"}}"#),
+                1,
+            )
+        };
+        let refusal = "channel_delegable needs node authority only";
+        // ALLOW: a node-authority builtin row
+        let ok = delegable(row("me.get", "GET", "/v1/me"));
+        assert!(ok.contains(r#""channel_delegable":true"#), "{ok}");
+        let mut rows = good();
+        rows[0] = ok;
+        assert_eq!(errs(&rows), "", "a node builtin row may be delegable");
+        // DENY: each carriage the channel never has
+        let deny = [
+            (
+                "cluster authority",
+                delegable(row("me.get", "GET", "/v1/me")).replacen(
+                    r#""authorities":["node"]"#,
+                    r#""authorities":["node","cluster"]"#,
+                    1,
+                ),
+            ),
+            (
+                "local_only class",
+                as_class(delegable(row("me.get", "GET", "/v1/me")), "local_only"),
+            ),
+            (
+                "/local/ path",
+                delegable(row("local.node.claim", "POST", "/local/v1/node/claim")),
+            ),
+            (
+                "/v1/recovery path",
+                delegable(row("recovery.get", "GET", "/v1/recovery")),
+            ),
+            (
+                "/v1/recovery/ subpath",
+                delegable(row("recovery.evidence.get", "GET", "/v1/recovery/evidence")),
+            ),
+        ];
+        for (what, r) in deny {
+            assert!(r.contains(r#""channel_delegable":true"#), "{what}: {r}");
+            let mut rows = good();
+            rows.push(r);
+            let e = errs(&rows);
+            assert!(e.contains(refusal), "{what}: {e}");
+        }
     }
 
     /// A `local_only` row is served only on `agent.mgmt.local`: the network document has no path for it, while a

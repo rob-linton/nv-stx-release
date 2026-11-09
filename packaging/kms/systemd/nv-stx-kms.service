@@ -1,0 +1,55 @@
+# KMS release (artifact_kind kms-service): /usr/local/lib/systemd/system/nv-stx-kms.service (SEAM-19 §3.2, §3.5).
+# The helper installs it, digest-checked, only where the KMS role is assigned and selected features need keys
+# (SEAM-19 §3.2; INV-DEP-40: a deployment without key-using features has no nv-stx-kms unit at all).
+# The §3.5 role-unit sketch, with each comment on its own line because systemd reads "#" only at the start of a line.
+# CPU, memory, LimitMEMLOCK and TasksMax come from the rendered 50-nv-stx-preset.conf drop-in, never from this file.
+# The dev-combined-kms drop-in adds the development state path, the nvstx-kmsclient group and the kms.local socket
+# directory; this base unit holds no write access to a development path (SEAM-22 INV-KMS-27).
+[Unit]
+Description=nv-stx key management service (nv-stx-kms)
+# ordering only: no Requires=/BindsTo= between roles (INV-DEP-23)
+After=nv-stx-agent.service
+# a start that never reaches READY (or exits 0 without it) stops after 10 starts in 300 s, never an endless 5 s loop
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# READY=1 means local startup is done (bound and sealed); unsealed is reported as Readiness over the supervisor
+# channel, never by this unit's state (§3.5)
+Type=notify
+NotifyAccess=main
+User=nvstx-kms
+Group=nvstx-kms
+Slice=nvstx-kms.slice
+ExecStart=/var/lib/nv-stx/roles/kms/active/bin/nv-stx-kms serve --config /var/lib/nv-stx/services/kms/current.json
+Restart=on-failure
+RestartSec=5s
+# usage, platform unsupported, config invalid: an explicit failure, never a restart loop
+RestartPreventExitStatus=64 69 78
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+# empty: the KMS holds no capability; its listeners (7460, 7461) are unprivileged ports
+CapabilityBoundingSet=
+ProtectSystem=strict
+# its state and service keys (§3.9) and the supervisor socket directory the agent connects to (§3.7)
+ReadWritePaths=/var/lib/nv-stx/kms /var/lib/nv-stx/keys/kms /run/nv-stx/supervisor/kms
+ProtectHome=yes
+PrivateTmp=yes
+# a hardware-sealed bootstrap (TPM) will need a DeviceAllow= here when it is offered
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+# AF_INET/AF_INET6 for kms.client 7460 and kms.peer 7461
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# no core dumps of a key-holding role (§3.5)
+LimitCORE=0
+# IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
+IPAccounting=yes

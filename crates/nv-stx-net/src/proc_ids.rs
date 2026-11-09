@@ -14,6 +14,9 @@
 //!   uid (`/proc/sys/kernel/overflowuid`), and fails closed when either cannot be read or parsed.
 //! - [`owner_rule`] (pure) refuses first when the effective uid IS the overflow uid ([`OwnerRefusal::Unmapped`]), then
 //!   when the owner is another uid ([`OwnerRefusal::NotOwner`]). `SO_PEERCRED` uses it with the peer's uid as `owner`.
+//! - [`peer_uid_allowed`] (pure) is its allow-list form for a listener whose peers are other accounts (nv-stx-kms's
+//!   `kms.local`): the unmapped view first ([`PeerRefusal::Unmapped`]), then a peer whose uid is the overflow uid
+//!   ([`PeerRefusal::UnmappedPeer`]), then a uid off the list ([`PeerRefusal::NotAllowed`]).
 //!
 //! Why the overflow comparison: in a user namespace with no uid map, every owner the kernel reports, root's and this
 //! process's own included, reads as the overflow uid (measured under `unshare -U` on kernel 7.0: `Uid: 65534 65534
@@ -164,6 +167,60 @@ pub fn owner_rule(owner: u32, ids: ProcessIds) -> Result<(), OwnerRefusal> {
     Ok(())
 }
 
+/// Why [`peer_uid_allowed`] refused a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerRefusal {
+    /// This process's effective uid is the overflow uid (an unmapped user namespace): every peer's uid reads as that
+    /// uid, so no peer can be told apart.
+    Unmapped,
+    /// The peer's uid is the overflow uid: its account is not mapped into this namespace, so the uid names no account.
+    UnmappedPeer,
+    /// The peer's uid is not on the allow-list.
+    NotAllowed,
+}
+
+impl fmt::Display for PeerRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PeerRefusal::Unmapped => {
+                "the process uid is the overflow uid (an unmapped user namespace)"
+            }
+            PeerRefusal::UnmappedPeer => "the peer uid is the overflow uid (an unmapped account)",
+            PeerRefusal::NotAllowed => "the peer uid is not an admitted account",
+        })
+    }
+}
+
+impl std::error::Error for PeerRefusal {}
+
+/// Whether `peer_uid` (a peer's uid from the sealed `SO_PEERCRED` credential) is one of the `allowed` accounts, under
+/// `ids`: the allow-list form of [`owner_rule`], for a listener whose clients run as other accounts than the binder
+/// (the colocated development KMS's `kms.local`, whose clients are the admitted lb and storage accounts).
+///
+/// # Errors
+/// [`PeerRefusal::Unmapped`] when `ids.euid == ids.overflow` (checked first, whatever the list holds);
+/// [`PeerRefusal::UnmappedPeer`] when `peer_uid` is the overflow uid, even if the list names it;
+/// [`PeerRefusal::NotAllowed`] when `peer_uid` is not in `allowed`.
+pub fn peer_uid_allowed(
+    peer_uid: u32,
+    allowed: &[u32],
+    ids: ProcessIds,
+) -> Result<(), PeerRefusal> {
+    // SEAM-13 INV-ID-58: where every uid reads as the overflow uid, no uid comparison means anything
+    if ids.euid == ids.overflow {
+        return Err(PeerRefusal::Unmapped);
+    }
+    // an unmapped peer's uid is the overflow uid whoever it is, so it never matches an account
+    if peer_uid == ids.overflow {
+        return Err(PeerRefusal::UnmappedPeer);
+    }
+    if !allowed.contains(&peer_uid) {
+        return Err(PeerRefusal::NotAllowed);
+    }
+    Ok(())
+}
+
 /// SEAM-13 CT-ID-68 (0.24; INV-ID-58): the reader and the rule, both halves. The parse table and the owner rule are
 /// pure, so they hold in every environment; one test checks [`current`] against two independent oracles
 /// (`/proc/self/uid_map`, and the owner the kernel reports for a file this test creates).
@@ -276,6 +333,50 @@ mod ct_id_68 {
         }
         // PRESERVE: mapped and ours
         assert_eq!(owner_rule(1000, ids(1000, 65_534)), Ok(()));
+    }
+
+    /// The allow-list rule of `kms.local` (WP-D3-14 PR-B), both halves: the unmapped view first, whatever the list;
+    /// then an unmapped peer, even when listed; then a uid off the list. A uid on the list is admitted.
+    #[test]
+    fn peer_uid_allowed_both_halves() {
+        let admitted = [1001, 1002];
+        // DENY: unmapped view, whatever the peer (on the list, off it, the overflow uid) and whatever the list holds
+        for (peer, list) in [
+            (1001, &admitted[..]),
+            (4242, &admitted[..]),
+            (65_534, &[65_534][..]),
+        ] {
+            assert_eq!(
+                peer_uid_allowed(peer, list, ids(65_534, 65_534)),
+                Err(PeerRefusal::Unmapped),
+                "peer {peer}"
+            );
+        }
+        // DENY: an unmapped peer, even when the list names the overflow uid
+        assert_eq!(
+            peer_uid_allowed(65_534, &[1001, 65_534], ids(1000, 65_534)),
+            Err(PeerRefusal::UnmappedPeer)
+        );
+        // DENY: off the list, including this process's own uid and root, and anything against an empty list
+        for peer in [1000, 0, 1003] {
+            assert_eq!(
+                peer_uid_allowed(peer, &admitted, ids(1000, 65_534)),
+                Err(PeerRefusal::NotAllowed),
+                "peer {peer}"
+            );
+        }
+        assert_eq!(
+            peer_uid_allowed(1001, &[], ids(1000, 65_534)),
+            Err(PeerRefusal::NotAllowed)
+        );
+        // PRESERVE: every listed uid, under a mapped view
+        for peer in admitted {
+            assert_eq!(
+                peer_uid_allowed(peer, &admitted, ids(1000, 65_534)),
+                Ok(()),
+                "peer {peer}"
+            );
+        }
     }
 
     /// `current` against independent oracles. Both files are readable in every environment this runs in, so

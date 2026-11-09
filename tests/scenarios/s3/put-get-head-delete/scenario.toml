@@ -1,0 +1,41 @@
+# One object's life on the S3 path (WP-D1-09 task 1). Format: tests/scenarios/src/scenario/mod.rs.
+# Layout (per SEAM-01 §3.19): tests/scenarios/<seam-code>/<scenario>/scenario.toml; `code` and `name` are the two
+# directory names, and `s3` is SEAM-07's code.
+# Run: nv-stx-scenarios scenario run <this file> --endpoint <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file>
+#      --bucket <b> --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "s3"
+name    = "put-get-head-delete"
+seed    = 20261109
+purpose = "A 1 MiB PUT, a GET whose bytes must be the PUT's, a HEAD, a LIST of its prefix, a DELETE, then a HEAD that must answer 404."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+op   = "put"
+key  = "scenarios/s3/put-get-head-delete/object-1"
+size = 1048576
+
+[[step]]
+op     = "get"
+key    = "scenarios/s3/put-get-head-delete/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+op  = "head"
+key = "scenarios/s3/put-get-head-delete/object-1"
+
+[[step]]
+op  = "list"
+key = "scenarios/s3/put-get-head-delete/"
+
+[[step]]
+op     = "delete"
+key    = "scenarios/s3/put-get-head-delete/object-1"
+expect = { status = 204 }
+
+[[step]]
+op     = "head"
+key    = "scenarios/s3/put-get-head-delete/object-1"
+expect = { status = 404 }

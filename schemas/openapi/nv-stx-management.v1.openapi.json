@@ -866,7 +866,21 @@
             "maxItems": 1000,
             "type": "array"
           },
-          "next_cursor": { "type": ["string", "null"] }
+          "next_cursor": { "type": ["string", "null"] },
+          "watermark": {
+            "description": "An indexed (content_type) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "properties": {
+              "frontier": {
+                "items": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "maxItems": 256,
+                "minItems": 1,
+                "type": "array"
+              },
+              "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+            },
+            "required": ["snapshot_ts", "frontier"],
+            "type": "object"
+          }
         },
         "required": ["hits", "next_cursor"],
         "type": "object"
@@ -876,6 +890,12 @@
         "description": "POST /v1/search v1 (SEAM-03 §3.11, API-B09): nv-stx-mgmt-api `search::SearchRequest`. The namespace is the caller's selection; the broker admits it only through the session principal's Active membership",
         "properties": {
           "bucket": { "maxLength": 63, "minLength": 3, "type": "string" },
+          "content_type": {
+            "description": "S4.2 (d): only objects of exactly this content type, through the bucket's built-in content_type index; refused 503 MD_INDEX_NOT_READY unless that index is Ready",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
           "cursor": { "pattern": "^([0-9a-f]{2}){1,4096}$", "type": "string" },
           "key_prefix": { "maxLength": 1024, "type": "string" },
           "namespace_id": { "type": "string" },
@@ -1052,6 +1072,112 @@
         ],
         "type": "object"
       },
+      "UpgradePlanRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/upgrades (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradePlanRequest`. Every member is required. expected_config_generation is the generation GET /v1/system/config reports, and \"0\" means no config applied yet, which matches only a node that has applied none (XO ruling on SEAM-17, 9 November 2026); a missing member is refused, never read as 0",
+        "properties": {
+          "artifact_kind": { "enum": ["core"], "type": "string" },
+          "drain": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": { "mode": { "enum": ["not_required"], "type": "string" } },
+                "required": ["mode"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "deadline_s": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+                  "mode": { "enum": ["required"], "type": "string" }
+                },
+                "required": ["mode", "deadline_s"],
+                "type": "object"
+              }
+            ]
+          },
+          "expected_config_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "expected_core_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "expected_development_epoch": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "staged_artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" }
+        },
+        "required": [
+          "artifact_kind",
+          "staged_artifact_digest",
+          "expected_core_generation",
+          "expected_config_generation",
+          "expected_development_epoch",
+          "drain"
+        ],
+        "type": "object"
+      },
+      "UpgradeView": {
+        "description": "A core upgrade (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradeView`, ResourceMeta flattened in (kind core_upgrade, lifecycle_state = state), the projection of the latest SEAM-19 0x8041 CoreUpgrade record. failure is present exactly in failed_before_boundary, failed_after_boundary and activation_uncertain (an outcome_unknown problem with effect unknown, reconciled by the operation)",
+        "properties": {
+          "checks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "detail": { "maxLength": 1024, "type": "string" },
+                "name": { "type": "string" },
+                "result": { "enum": ["pass", "fail"], "type": "string" }
+              },
+              "required": ["name", "result"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failure": { "$ref": "#/components/schemas/Problem" },
+          "from_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "loaded_digest_after_restart": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "provenance_status": { "type": "string" },
+          "request": { "$ref": "#/components/schemas/UpgradePlanRequest" },
+          "signature_status": { "type": "string" },
+          "state": {
+            "enum": [
+              "planned",
+              "started",
+              "draining",
+              "installing",
+              "restarting",
+              "committing",
+              "completed",
+              "cancelled",
+              "failed_before_boundary",
+              "activation_uncertain",
+              "failed_after_boundary",
+              "reverted_uncommitted"
+            ],
+            "type": "string"
+          },
+          "to_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "unsafe_boundary_passed": { "type": "boolean" },
+          "upgrade_id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": [
+          "id",
+          "kind",
+          "parents",
+          "authority_scope",
+          "authority_id",
+          "revision",
+          "lifecycle_state",
+          "created_at",
+          "updated_at",
+          "links",
+          "permitted_actions",
+          "upgrade_id",
+          "request",
+          "state",
+          "unsafe_boundary_passed",
+          "checks",
+          "from_digest",
+          "to_digest",
+          "signature_status",
+          "provenance_status"
+        ],
+        "type": "object"
+      },
       "UploadFailure": {
         "additionalProperties": false,
         "properties": {
@@ -1084,7 +1210,6 @@
               "plugin",
               "native-dependency",
               "third-party-runtime",
-              "debug-tool",
               "profile"
             ],
             "type": "string"
@@ -1510,7 +1635,8 @@
         "summary": "This node's configuration state (SEAM-17 §3.22; S5c view v1): generation \"0\" and desired null while no desired document has been applied, the development-mode projection /v1/readiness carries, the verification policy the package verifier runs under and the footprint report GET /v1/system/footprint answers; sections[] and provider_view[] are not sent in v1. Needs an unrestricted node.admin session; a footprint that cannot be built is 503, never a fabricated 0",
         "x-nv-stx-action": "mgmt:system.config.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
@@ -1913,7 +2039,8 @@
         "summary": "Reserve a bounded upload session (SEAM-17 §3.14.2); needs an unrestricted node.admin session",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.create",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
@@ -1937,7 +2064,8 @@
         "summary": "Abort an open session and reclaim its bytes, or forget a settled one (a staged artifact stays)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.delete",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
@@ -1964,7 +2092,8 @@
         "summary": "Inspect a session: state, received ranges, verification outcome (SEAM-17 §3.14.2)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
@@ -2035,7 +2164,8 @@
         "summary": "Write one chunk at a byte offset; its digest is checked before the range is recorded (SEAM-17 §3.14.2)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.chunks.update",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
@@ -2089,7 +2219,8 @@
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.complete",
         "x-nv-stx-async": "upload_complete",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
@@ -2194,6 +2325,7 @@
         "responses": {
           "200": { "description": "Upgrades" },
           "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
           "501": { "$ref": "#/components/responses/Problem" },
           "503": { "$ref": "#/components/responses/Problem" }
         },
@@ -2209,6 +2341,137 @@
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Reserved",
         "x-nv-stx-stage": "M1"
+      },
+      "post": {
+        "operationId": "system.upgrades.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/UpgradePlanRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UpgradeView" } }
+            },
+            "description": "Planned (or the replay of the same key and body)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one 0x8041 planned record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
+        "x-nv-stx-action": "mgmt:system.upgrades.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 4, "name": "core_upgrade" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/upgrades/{upgrade_id}": {
+      "get": {
+        "operationId": "system.upgrades.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UpgradeView" } }
+            },
+            "description": "Upgrade"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A core upgrade's state (SEAM-17 §3.15), the latest 0x8041 record after SEAM-19 §3.18.2's reconciliation: a committing upgrade reads completed once management is ready within the gate",
+        "x-nv-stx-action": "mgmt:system.upgrades.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 4, "name": "core_upgrade" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/upgrades/{upgrade_id}/start": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.upgrades.start",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UpgradeView" } }
+            },
+            "description": "Started (or the replay of the same key)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one 0x8041 started record and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
+        "x-nv-stx-action": "mgmt:system.upgrades.start",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 4, "name": "core_upgrade" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
       }
     }
   },

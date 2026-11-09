@@ -20,8 +20,8 @@
         "properties": {
           "publisher_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"},
           "keys": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/key"}},
-          "allowed_kinds": {"type": "array", "minItems": 1, "items": {"enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "debug-tool", "profile"]}},
-          "allowed_classes": {"type": "array", "minItems": 1, "items": {"enum": ["core", "data-service", "kms-service", "management-service", "product-service-provider", "data-path-provider", "processing-worker", "auth-provider", "integration-adapter", "third-party-runtime", "debug-tool", "profile"]}}
+          "allowed_kinds": {"type": "array", "minItems": 1, "description": "debug-tool is retired (operator ruling q78; never reused): a policy naming it still loads, and the loader skips it with a WARN, so it never allows anything", "items": {"enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "debug-tool", "profile"]}},
+          "allowed_classes": {"type": "array", "minItems": 1, "description": "debug-tool is retired (operator ruling q78; never reused): a policy naming it still loads, and the loader skips it with a WARN, so it never allows anything", "items": {"enum": ["core", "data-service", "kms-service", "management-service", "product-service-provider", "data-path-provider", "processing-worker", "auth-provider", "integration-adapter", "third-party-runtime", "debug-tool", "profile"]}}
         }
       }
     },

@@ -229,6 +229,44 @@ fn only_a_pessimistic_retry_conflict_is_taken_again_in_place() {
     assert_eq!(code(&map_client_error(&retry, None)), md::MD_CONFLICT);
 }
 
+/// The answers the old log folded into "other-key-error" are named (the #1503 crash replay's MD_CONFLICT), and the
+/// locks behind one are found for the facts line; every one stays MD_CONFLICT.
+#[test]
+fn a_live_lock_and_the_other_key_errors_are_named_in_the_conflict_log() {
+    use tikv_client::Error as E;
+    let lock = tikv_client::ProtoLockInfo {
+        lock_ttl: 3000,
+        ..Default::default()
+    };
+    let live = E::ResolveLockError(vec![lock.clone()]);
+    assert_eq!(conflict_kind(&live), "resolve-lock:live");
+    assert_eq!(answer_locks(&live).len(), 1);
+    assert_eq!(code(&map_client_error(&live, None)), md::MD_CONFLICT);
+    let locked = E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        locked: Some(lock),
+        ..Default::default()
+    }));
+    assert_eq!(conflict_kind(&locked), "locked");
+    assert_eq!(
+        answer_locks(&locked).first().map(|l| l.lock_ttl),
+        Some(3000)
+    );
+    let nf = E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        txn_not_found: Some(Default::default()),
+        ..Default::default()
+    }));
+    assert_eq!(conflict_kind(&nf), "txn-not-found");
+    let rt = E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        retryable: "x".into(),
+        ..Default::default()
+    }));
+    assert_eq!(conflict_kind(&rt), "retryable");
+    assert_eq!(
+        conflict_kind(&E::KeyError(Box::default())),
+        "other-key-error"
+    );
+}
+
 /// The unavailable answer's logged cause names the client error and the region error's field from a fixed vocabulary,
 /// never the error's text (which can carry key bytes, INV-MD-41).
 #[test]
@@ -317,6 +355,7 @@ fn marker_head(head_revision: u64) -> ObjectHead {
             etag: vec![],
             last_modified_ns: 2,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision,
         last_commit_id: vec![0x52; 16],
@@ -959,6 +998,34 @@ fn the_fence_and_lock_keys_are_scoped() {
         key: ObjectKey::from_wire_bytes(b"k").unwrap(),
     };
     assert_ne!(lock.encode(&a).unwrap(), lock.encode(&b).unwrap());
+}
+
+/// S4.6 writer locks: `Guard::NoWriterLock`'s answer for a decoded record (nv-stx5's conditions). PRESERVE: a released
+/// lock admits. DENY: active, orphaned and recovery-blocked refuse by their own codes, and an unknown state, kind or
+/// format is `LK_UNSUPPORTED_RECORD`.
+#[test]
+fn the_writer_lock_guard_answers_by_the_records_state() {
+    use nv_stx_metadata::records::writer_lock::WriterLock;
+    let lock = |format_version, kind, state| WriterLock {
+        format_version,
+        kind,
+        state,
+        ..WriterLock::default()
+    };
+    assert!(super::writer_lock_admits(&lock(1, 1, 4)).is_ok());
+    for (l, code) in [
+        (lock(1, 1, 1), nv_stx_errors::lk::LK_LOCK_HELD),
+        (lock(1, 2, 1), nv_stx_errors::lk::LK_LOCK_HELD),
+        (lock(1, 1, 2), nv_stx_errors::lk::LK_LOCK_ORPHANED),
+        (lock(1, 1, 3), nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED),
+        (lock(1, 1, 0), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+        (lock(1, 1, 5), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+        (lock(1, 3, 4), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+        (lock(2, 1, 4), nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+    ] {
+        let e = super::writer_lock_admits(&l).unwrap_err();
+        assert_eq!(e.code(), code, "{l:?}");
+    }
 }
 
 /// D37: a batch read's pairs come back in any order and only for present keys; `get_many` answers one value per key,
