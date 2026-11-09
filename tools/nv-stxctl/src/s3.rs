@@ -22,7 +22,8 @@
 //!   default effect; otherwise by status (400 → 2, 401 → 3, 403 → 4, 404 → 5, 409/412 → 6, 429 → 11, 501 → 9, any
 //!   other 5xx → 10, anything else → 1). A refused handshake or connection is 13; no answer after the request was sent
 //!   is 12 (`outcome_unknown`: both verbs are mutations); usage, an unreadable CA file or a refused credentials file is
-//!   2; a `200` that is not a `CreateDestinationGrantResult`, or a revoke answered with another 2xx, is 1.
+//!   2; a `200` that is not a `CreateDestinationGrantResult` is 12 (the grant may exist: reconcile before a retry);
+//!   any other unexpected 2xx is 1.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -538,8 +539,10 @@ pub(crate) fn classify(
             .and_then(|id| DestinationGrantId::parse_text(id).ok())
             .map(Some)
             .ok_or_else(|| {
+                // SEAM-20 §3.26 INV-ERR-26: the create committed or not, unknown (a 200 was sent): effect unknown
+                // exits 12, so a caller reconciles (lists or revokes) before it retries a non-idempotent create
                 (
-                    EXIT_INTERNAL,
+                    exit_code(ErrorKind::Internal, Effect::Unknown).unwrap_or(EXIT_INTERNAL),
                     "HTTP 200 is not a CreateDestinationGrantResult (the grant may exist)"
                         .to_owned(),
                 )
