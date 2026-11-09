@@ -28,6 +28,8 @@ pub mod bed_source;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
 pub mod client;
+/// P9 9b-1: the first-tenant bootstrap's system-scope ClusterBootstrap `0x2B` latch.
+pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.

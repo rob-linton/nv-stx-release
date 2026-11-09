@@ -800,9 +800,21 @@ fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
     }
 }
 
-/// The value header a write of `R` carries under `scope`, its revision set at commit.
+/// The value header a write of `R` carries under `scope`, its revision set at commit. A system-scope administrative
+/// record (the `ClusterBootstrap` scope's latch) carries the all-zero owner §3.5 requires; every other scope stamps its
+/// own tenant and namespace.
 fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
-    let (t, n) = owner(scope)?;
+    let (t, n) = match (scope.domain(), scope.tenant_id(), scope.namespace_id()) {
+        // SEAM-03 INV-MD-05: a system administrative value's owner is all-zero, which the read path checks against
+        // the key header (`value::check_ownership`)
+        (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
+            ([0u8; 16], [0u8; 16])
+        }
+        _ => {
+            let (t, n) = owner(scope)?;
+            (*t.as_bytes(), *n.as_bytes())
+        }
+    };
     Ok(ValueHeader {
         domain: R::DOMAIN,
         family: R::FAMILY,
@@ -811,8 +823,8 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
         schema_version: R::SCHEMA_VERSION,
         flags: 0,
         // SEAM-03 INV-MD-03: the owner stamp is the scope's, never a caller's field
-        owner_tenant: *t.as_bytes(),
-        owner_namespace: *n.as_bytes(),
+        owner_tenant: t,
+        owner_namespace: n,
         record_revision: 0,
         required_caps: Vec::new(),
         ext: Vec::new(),
@@ -2743,8 +2755,13 @@ impl GuardedTxn for TikvTxn<'_> {
         {
             return Err(self.abort(e).await);
         }
-        let commit_id = marker.as_ref().map(|m| m.key().commit());
-        if marker.is_none() && !self.buf.is_empty() {
+        // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
+        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row
+        let commit_id = marker
+            .as_ref()
+            .map(|m| m.key().commit())
+            .or_else(|| self.scope.self_marked_commit().copied());
+        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
             // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
             // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
             let e = unsupported();

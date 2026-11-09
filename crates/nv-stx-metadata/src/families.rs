@@ -127,7 +127,8 @@ macro_rules! f {
 mod table;
 
 /// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16; 135 with D37 K-6's ObjectGroup `0xE7` and ReadLease
-/// `0x1A`; 136 with D37 K2's RecordOwner `0x2B`; 137 with WP-D2-04's JobIdempotencyIndex `0x86`).
+/// `0x1A`; 136 with D37 K2's RecordOwner `0x2B`; 137 with WP-D2-04's JobIdempotencyIndex `0x86`; 138 with P9's
+/// administrative ClusterBootstrap `0x2B`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -368,7 +369,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 137);
+        assert_eq!(all().len(), 138);
         assert_eq!(lookup(Domain::Namespace, 0x10).unwrap().name, "ObjectHead");
         assert_eq!(
             lookup(Domain::Infrastructure, 0x19).unwrap().name,

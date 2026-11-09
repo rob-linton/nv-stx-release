@@ -20,14 +20,19 @@
 //!
 //! Locking ahead, guards, fenced reads, `resolve` and read snapshots are refused under both purposes: neither feed uses
 //! them, and none names a family the gate could check.
+//!
+//! (P9 9b-1; nv-stx5's SEAM-03 ruling Q1) [`ScopePurpose::ClusterBootstrap`] is restricted the same way: get and put
+//! of the system-scope administrative ClusterBootstrap `0x2B` latch only, its key under the system administrative header
+//! `01 20 00`; no scan, no delete, no other family or domain, no marker (its commit is self-marked: the latch records the
+//! scope's CommitId), and the unchecked operations are refused.
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
-    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, MarkerPut, MdError,
-    MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
-    Versioned,
+    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
+    FAMILY_JOB_QUEUE_INDEX, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
+    MarkerPut, MdError, MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey,
+    ScopePurpose, Versioned,
 };
 use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
@@ -49,7 +54,7 @@ pub enum FamilyOp {
 pub fn restricts(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::OutboxScan | ScopePurpose::FeedDelivery
+        ScopePurpose::OutboxScan | ScopePurpose::FeedDelivery | ScopePurpose::ClusterBootstrap
     )
 }
 
@@ -64,6 +69,12 @@ pub fn family_admitted(
     use FamilyOp::{Delete, Get, Put, Scan};
     if !restricts(purpose) {
         return true;
+    }
+    if purpose == ScopePurpose::ClusterBootstrap {
+        // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch only (nv-stx5, Q1)
+        return domain == DomainClass::Administrative
+            && family == FAMILY_CLUSTER_BOOTSTRAP
+            && matches!(op, Get | Put);
     }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
@@ -139,6 +150,16 @@ impl ScopeGate {
             (Some(t), Some(n)) => ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?
                 .as_bytes()
                 .to_vec(),
+            // (P9 9b-1) the system administrative header `01 20 00`: the latch key less its family byte
+            (None, None) if scope.purpose() == ScopePurpose::ClusterBootstrap => {
+                let mut k = crate::key::KeyBuf::administrative(
+                    crate::key::AdminScope::System,
+                    FAMILY_CLUSTER_BOOTSTRAP,
+                )?
+                .finish()?;
+                k.pop();
+                k
+            }
             _ => Vec::new(),
         };
         Ok(Self {
@@ -291,7 +312,8 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 Q3(a) (SEAM-14), 0x16 is write-only, the commit's own marker beside a write
     pub fn marker(&self, m: &MarkerPut) -> Result<(), MdError> {
         match self.purpose {
-            ScopePurpose::OutboxScan => Err(violation()),
+            // (P9 9b-1) the bootstrap scope's commit is self-marked: it never writes a marker row
+            ScopePurpose::OutboxScan | ScopePurpose::ClusterBootstrap => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

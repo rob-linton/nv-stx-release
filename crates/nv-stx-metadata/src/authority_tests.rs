@@ -1250,7 +1250,8 @@ struct RogueKey {
 
 impl RecordKey for RogueKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = KeyBuf::namespace(scope.tenant.as_bytes(), &[self.namespace; 16], self.family)?;
+        let (t, _) = scope.ns_header()?;
+        let mut k = KeyBuf::namespace(t.as_bytes(), &[self.namespace; 16], self.family)?;
         k.id(&[0x30; 16])?.esc(b"k");
         Ok(k.finish()?)
     }
