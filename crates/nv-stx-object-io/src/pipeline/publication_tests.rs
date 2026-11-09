@@ -341,6 +341,21 @@ impl GuardedTxn for MemTxn {
         });
         Ok(())
     }
+    fn withdraw(&mut self, m: MarkerPut) -> Result<(), NvStxError> {
+        // as CP-019: an Abandoned object marker only, expected absent, in this transaction's write set
+        nv_stx_metadata::authority::check_withdrawal(&m)?;
+        let key = m.key().encode(&self.scope)?;
+        let mut body = Vec::new();
+        m.body().encode_body(&mut body)?;
+        self.ops.push(Op {
+            key,
+            body,
+            expect: Expect::Absent,
+            head_revision: None,
+            remove: false,
+        });
+        Ok(())
+    }
     async fn guard(&mut self, g: Guard) -> Result<(), NvStxError> {
         match g {
             Guard::HeadCondition { bucket, key, cond } => {

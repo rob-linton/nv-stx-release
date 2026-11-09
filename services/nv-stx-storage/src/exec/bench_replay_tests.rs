@@ -239,9 +239,20 @@ struct Md {
     head_fails: Cell<u32>,
     /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
     publish_fails: Cell<u32>,
+    /// S6.23 slice D2-1: the quarantined commits the replay noted for their key's DELETE.
+    given_up: super::bench_replay::GivenUp,
 }
 
 impl ReplayPort for Md {
+    fn given_up(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: nv_stx_types::id::CommitId,
+        generation: nv_stx_types::id::InternalGenerationId,
+    ) {
+        self.given_up.note(bucket, key, commit, generation);
+    }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         assert_eq!(*scope, ns(NS));
         self.events.borrow_mut().push("settle");
@@ -1551,6 +1562,49 @@ fn a_poison_record_is_quarantined_after_three_attempts_and_everything_else_publi
     );
     assert!(!floor_may_advance(&n), "its segment stays off the floor");
     assert!(replay_write_gate(Some(&put), true).is_ok(), "writes open");
+}
+
+/// S6.23 slice D2-1 (Z′): a quarantined record whose IDs decode (refused for its own content: an unpublished 2-sync
+/// carrier) is noted for its key, once however many attempts report it, so a DELETE of that key withdraws it; the
+/// records the replay published are never noted. A committed DELETE's list is forgotten, and a commit noted since
+/// stays.
+#[test]
+fn a_quarantined_record_is_given_up_for_its_keys_delete() {
+    use super::bench_ack::replay_until_done;
+    use nv_stx_types::id::{CommitId, InternalGenerationId};
+    let md = Md::default();
+    let (mut poison, poison_receipt) = meta(BUCKET, b"b", 2, 101);
+    poison.carrier_is_object = false;
+    let (commit, generation) = (
+        CommitId::from_bytes(poison.commit_id).unwrap(),
+        InternalGenerationId::from_bytes(poison.generation).unwrap(),
+    );
+    let metas = vec![meta(BUCKET, b"a", 1, 100), (poison, poison_receipt)];
+    let n = replay_until_done(
+        |q| {
+            // a later attempt reports it again: still one entry
+            let _ = run_quarantining(&md, metas.clone(), q);
+            run_quarantining(&md, metas.clone(), q)
+        },
+        |_| Duration::from_micros(50),
+    );
+    // the doubled run publishes `a` first, so the counted run finds it current
+    assert_eq!((n.quarantined, n.published + n.current), (1, 1));
+    let b: BucketId = tid(BUCKET);
+    let key = ObjectKey::from_wire_bytes(b"b").unwrap();
+    assert_eq!(md.given_up.of(b, &key), vec![(commit, generation)]);
+    assert!(
+        md.given_up
+            .of(b, &ObjectKey::from_wire_bytes(b"a").unwrap())
+            .is_empty(),
+        "a published record is never given up"
+    );
+    let later = (CommitId::from_bytes([0xC9; 16]).unwrap(), generation);
+    md.given_up.note(b, &key, later.0, later.1);
+    md.given_up.withdrawn(b, &key, &[(commit, generation)]);
+    assert_eq!(md.given_up.of(b, &key), vec![later]);
+    md.given_up.withdrawn(b, &key, &[later]);
+    assert!(md.given_up.of(b, &key).is_empty());
 }
 
 /// The other half: a record whose step fails only transiently (a metadata blip on its head read, five attempts in a

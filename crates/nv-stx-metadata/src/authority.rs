@@ -646,6 +646,31 @@ impl MarkerPut {
         }
     }
 
+    /// S6.23 slice D2-1 (Z′): the `Abandoned` marker that withdraws `commit`, an answered PUT of `key` at `generation`
+    /// whose publication was given up, queued by a later DELETE of the key in its own transaction
+    /// ([`GuardedTxn::withdraw`]).
+    #[must_use]
+    pub fn withdrawal_of(
+        bucket: BucketId,
+        key: ObjectKey,
+        commit: CommitId,
+        generation: InternalGenerationId,
+    ) -> Self {
+        Self::object_of(
+            bucket,
+            key,
+            commit,
+            PublicationMarker {
+                commit_id: Vec::new(),
+                outcome: bodies::MarkerOutcome::Abandoned as i32,
+                bucket_id: Vec::new(),
+                key: Vec::new(),
+                generation: generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            },
+        )
+    }
+
     /// The marker of a commit that publishes no object (bucket and principal admin, the audit sealer, the committed
     /// feed, the reclaim cursor): `0x16 ‖ commit_id`, whatever the body's bucket and key say.
     ///
@@ -688,6 +713,21 @@ pub async fn commit_placed<T: GuardedTxn>(
             Err(e)
         }
     }
+}
+
+/// S6.23 slice D2-1: what [`GuardedTxn::withdraw`] accepts, an object marker whose outcome is `Abandoned`; a
+/// `Committed` one is written only by its own publication (SEAM-03 INV-MD-60).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for any other outcome or a standalone placement.
+pub fn check_withdrawal(m: &MarkerPut) -> Result<(), MdError> {
+    if m.body.outcome != bodies::MarkerOutcome::Abandoned as i32 {
+        return Err(MdCodecError::ValueMalformed("a withdrawal marker is not Abandoned").into());
+    }
+    if !matches!(m.key, PublicationMarkerKey::Object { .. }) {
+        return Err(MdCodecError::ValueMalformed("a withdrawal marker names no object").into());
+    }
+    Ok(())
 }
 
 fn marker_commit(body: &PublicationMarker) -> Result<CommitId, MdError> {
@@ -2744,6 +2784,18 @@ pub trait GuardedTxn: Send {
     /// # Errors
     /// `MD_BOUND_EXCEEDED` past the transaction's bounds.
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError>;
+    /// S6.23 slice D2-1 (Z′): queues `m`, the `Abandoned` marker of another commit (a given-up answered PUT of the
+    /// key a DELETE removes, [`MarkerPut::withdrawal_of`]), expected absent, so it commits or fails with the rest of
+    /// this transaction. INV-MD-60 still holds: an `Abandoned` marker is written only by compare-and-swap on absence,
+    /// so a commit whose marker already exists fails the whole transaction (`MD_CONFLICT`). The default refuses.
+    ///
+    /// # Errors
+    /// [`check_withdrawal`]'s refusal; `MD_BOUND_EXCEEDED` past the transaction's bounds; `ERR_UNSUPPORTED` from an
+    /// implementor that writes no withdrawal.
+    fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
+        let _ = m;
+        Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
+    }
     /// Adds a guard; its key enters the write set (INV-MD-16).
     fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send;
     /// Reads `k` and evaluates [`Guard::NamespaceEpoch`] `{ expected }` from one snapshot read of both keys, so the

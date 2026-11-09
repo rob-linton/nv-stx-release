@@ -52,6 +52,10 @@ pub struct DeleteRequest<'a> {
     pub handoff_event_id: OutboxEventId,
     /// When the DELETE runs (the event's advisory time; informational, never a decision, SEAM-06 INV-LK-31).
     pub now_ns: i64,
+    /// S6.23 slice D2-1 (Z′): the key's answered PUTs whose publication was given up, as `(CommitId, generation)`.
+    /// Each is withdrawn (its `Abandoned` marker, expected absent) in the DELETE's own transaction, so a later replay
+    /// never publishes it over the DELETE; a DELETE that does not commit withdraws none. Empty for every other caller.
+    pub withdraw: &'a [(CommitId, InternalGenerationId)],
 }
 
 /// A committed DELETE.
@@ -219,7 +223,12 @@ pub async fn delete_current<Md: MetadataAuthority>(
     loop {
         let mut txn = begin(md, &scope, req).await?;
         let mut stage = "begin";
-        match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
+        let attempted = match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
+            // S6.23 slice D2-1: the given-up PUTs of this key are withdrawn with the DELETE, all or nothing
+            Ok(root) => withdraw_given_up(&mut txn, req).map(|()| root),
+            Err(e) => Err(e),
+        };
+        match attempted {
             Ok(manifest_root) => match txn.commit(Some(marker.clone())).await {
                 Ok(CommitOutcome::Committed { commit_ts }) => {
                     return Ok(DeleteOutcome {
@@ -250,6 +259,22 @@ pub async fn delete_current<Md: MetadataAuthority>(
         }
         retries += 1;
     }
+}
+
+/// Queues one `Abandoned` marker per entry of `req.withdraw` (SEAM-03 `GuardedTxn::withdraw`).
+fn withdraw_given_up<T: GuardedTxn>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+) -> Result<(), NvStxError> {
+    for &(commit, generation) in req.withdraw {
+        txn.withdraw(MarkerPut::withdrawal_of(
+            req.bucket,
+            req.key.clone(),
+            commit,
+            generation,
+        ))?;
+    }
+    Ok(())
 }
 
 async fn begin<'m, Md: MetadataAuthority>(

@@ -49,6 +49,15 @@ fn put(md: &Mem, ctx: &RequestContext, g: u8, c: u8) {
 }
 
 fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxError> {
+    delete_withdrawing(md, ctx, g, &[])
+}
+
+fn delete_withdrawing(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    withdraw: &[(CommitId, InternalGenerationId)],
+) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
         md,
@@ -60,8 +69,105 @@ fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxE
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            withdraw,
         },
     ))
+}
+
+/// The marker row of commit `c` (generation `g`'s given-up PUT), as stored: `None` when absent.
+fn marker_row(md: &Mem, ctx: &RequestContext, c: CommitId) -> Option<PublicationMarker> {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let k = MarkerPut::withdrawal_of(
+        bucket_ctx().bucket,
+        ObjectKey::from_wire_bytes(KEY).unwrap(),
+        c,
+        generation(GEN_B),
+    )
+    .key()
+    .encode(&scope)
+    .unwrap();
+    let s = md.0.lock().unwrap();
+    s.rows.get(&k).map(|(b, _)| {
+        nv_stx_metadata::records::publication::decode_body::<PublicationMarker>(b).unwrap()
+    })
+}
+
+fn given_up(c: u8, g: u8) -> (CommitId, InternalGenerationId) {
+    (CommitId::from_bytes([c; 16]).unwrap(), generation(g))
+}
+
+/// S6.23 slice D2-1 (Z′). ALLOW: a DELETE that commits withdraws each given-up PUT of its key in its own transaction:
+/// an `Abandoned` marker under that PUT's CommitId, naming its generation, which a later replay reads and never
+/// publishes over.
+#[test]
+fn d2_allow_a_committed_delete_withdraws_the_keys_given_up_puts() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let commits_before = md.0.lock().unwrap().commits;
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before + 1,
+        "one transaction"
+    );
+    for (c, g) in w {
+        let m = marker_row(&md, &ctx, c).expect("withdrawn");
+        assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
+        assert_eq!(m.generation, g.as_bytes().to_vec());
+        assert_eq!(m.commit_id, c.as_bytes().to_vec());
+    }
+}
+
+/// S6.23 slice D2-1. DENY: a DELETE that does not commit (another generation is current) withdraws nothing, so an
+/// answered PUT is never dropped without a committed DELETE of its key.
+#[test]
+fn d2_deny_a_refused_delete_withdraws_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B)];
+    assert_eq!(
+        delete_withdrawing(&md, &ctx, GEN_B, &w).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert!(marker_row(&md, &ctx, w[0].0).is_none());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+}
+
+/// S6.23 slice D2-1. DENY (SEAM-03 INV-MD-60): a given-up commit whose marker already exists is never overwritten; the
+/// DELETE conflicts as a whole and removes nothing.
+#[test]
+fn d2_deny_an_existing_marker_fails_the_whole_delete() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B)];
+    // the commit's marker is already there (it published after all, or an earlier DELETE withdrew it)
+    {
+        let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+        let m = MarkerPut::withdrawal_of(
+            bucket_ctx().bucket,
+            ObjectKey::from_wire_bytes(KEY).unwrap(),
+            w[0].0,
+            w[0].1,
+        );
+        let mut body = Vec::new();
+        m.body().encode_body(&mut body).unwrap();
+        md.0.lock()
+            .unwrap()
+            .rows
+            .insert(m.key().encode(&scope).unwrap(), (body, 1));
+    }
+    assert_eq!(
+        delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
 }
 
 fn version_key(g: u8) -> ObjectVersionKey {

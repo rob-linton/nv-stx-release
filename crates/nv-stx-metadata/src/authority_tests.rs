@@ -2098,3 +2098,30 @@ fn job_family_keys_validate_against_the_registry() {
         assert_eq!(validate_key(&k).unwrap().1.name, name);
     }
 }
+
+/// S6.23 slice D2-1. DENY: a withdrawal is never a `Committed` marker (INV-MD-60: only the publication writes one) and
+/// never a standalone one. ALLOW: [`MarkerPut::withdrawal_of`] is `Abandoned`, names its generation, and passes.
+#[test]
+fn a_withdrawal_is_an_abandoned_object_marker_only() {
+    let bucket = BucketId::from_bytes([0xB1; 16]).unwrap();
+    let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let commit = CommitId::from_bytes([0xC1; 16]).unwrap();
+    let generation = InternalGenerationId::from_bytes([0x61; 16]).unwrap();
+    let w = MarkerPut::withdrawal_of(bucket, key.clone(), commit, generation);
+    assert!(check_withdrawal(&w).is_ok());
+    assert_eq!(w.body().outcome, bodies::MarkerOutcome::Abandoned as i32);
+    assert_eq!(w.body().generation, generation.as_bytes().to_vec());
+    assert_eq!(w.key().commit(), commit);
+    let mut committed = w.body().clone();
+    committed.outcome = bodies::MarkerOutcome::Committed as i32;
+    let c = MarkerPut::object_of(bucket, key, commit, committed);
+    assert_eq!(
+        check_withdrawal(&c).unwrap_err().code(),
+        md::MD_VALUE_MALFORMED
+    );
+    let s = MarkerPut::standalone(w.body().clone()).unwrap();
+    assert_eq!(
+        check_withdrawal(&s).unwrap_err().code(),
+        md::MD_VALUE_MALFORMED
+    );
+}

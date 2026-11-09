@@ -444,6 +444,10 @@ pub(crate) struct ExecHost {
     /// ([`ExecHost::with_bench`]); `None` in every other start.
     #[cfg(feature = "bed-config-source")]
     bench: Option<Arc<super::bench_ack::BenchAck>>,
+    /// S6.23 slice D2-1 (Z′): the answered PUTs the start replay gave up on, per key; a committed DELETE of the key
+    /// withdraws them ([`super::bench_replay::GivenUp`]).
+    #[cfg(feature = "bed-config-source")]
+    given_up: Arc<super::bench_replay::GivenUp>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -541,6 +545,8 @@ impl ExecHost {
             index: None,
             #[cfg(feature = "bed-config-source")]
             bench: None,
+            #[cfg(feature = "bed-config-source")]
+            given_up: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cluster: None,
             writer_lock_acquire: false,
@@ -701,6 +707,7 @@ impl ExecHost {
                 },
                 rt: self.rt.clone(),
                 upto,
+                given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
             let meta_segments: std::collections::HashSet<[u8; 16]> =
@@ -2813,6 +2820,11 @@ impl SessionExec {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
+        #[cfg(feature = "bed-config-source")]
+        let withdraw = self.host.given_up.of(bucket, &key);
+        #[cfg(not(feature = "bed-config-source"))]
+        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -2821,6 +2833,7 @@ impl SessionExec {
             commit_id,
             handoff_event_id,
             now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
+            withdraw: &withdraw,
         };
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);
@@ -2874,6 +2887,17 @@ impl SessionExec {
         match done {
             Ok((deleted, _root)) => {
                 tracing::info!("exec: DELETE committed (pilot)");
+                // S6.23 slice D2-1: the withdrawals committed with the DELETE (a reconciled-committed DELETE too)
+                for (c, _) in &withdraw {
+                    tracing::warn!(
+                        commit_id = %c,
+                        "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
+                    );
+                }
+                #[cfg(feature = "bed-config-source")]
+                if !withdraw.is_empty() {
+                    self.host.given_up.withdrawn(bucket, &key, &withdraw);
+                }
                 // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
