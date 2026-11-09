@@ -153,6 +153,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::UploadPart
             | S3OperationId::CompleteMultipartUpload
             | S3OperationId::PutBucketPolicy
+            | S3OperationId::PutBucketVersioning
     )
 }
 
@@ -707,7 +708,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                 _ => None,
             },
         };
-        if let (true, Some(if_match)) = (get, unresolved_if_match) {
+        // WP RDMA R1: a cuObject GET (a signed `x-amz-rdma-token`, admitted by CP-021) keeps the resolved path below,
+        // which checks the client's region against the resolved length before any transfer and writes the body there;
+        // the unresolved read would serve it inline over the connection, a transport the client did not ask for
+        let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
+        if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;

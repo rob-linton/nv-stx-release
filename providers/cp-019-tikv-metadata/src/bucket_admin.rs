@@ -38,8 +38,8 @@ use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, GuardedTxn, MarkerPut,
     MdError, MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET,
-    OP_DELETE_BUCKET_POLICY, OP_PUT_BUCKET_POLICY, PolicyStripeKey, STRIPES, ScopePurpose,
-    StripeScope, TxnOptions, bucket_content_ranges, commit_placed,
+    OP_DELETE_BUCKET_POLICY, OP_PUT_BUCKET_POLICY, OP_PUT_BUCKET_VERSIONING, PolicyStripeKey,
+    STRIPES, ScopePurpose, StripeScope, TxnOptions, bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::records::policy_state::{
@@ -549,6 +549,83 @@ where
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
     match stage_put_policy(&mut txn, req).await {
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// A bucket versioning write (S4.6 slice 1): the bucket and the requested state. The state is the versioning
+/// provider's to admit (operator directive, 3 November 2026: S3-visible versioning is a SEAM-16 provider); core only
+/// stores the `BucketRecord` field the admission decided.
+pub struct PutBucketVersioningRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted context; its deadline bounds the transaction.
+    pub scope: &'a MetadataScope,
+    /// The bucket, resolved in the scope's namespace.
+    pub bucket: BucketId,
+    /// [`Versioning::Enabled`] or [`Versioning::Suspended`]; any other value is refused before anything is read.
+    pub to: Versioning,
+    /// The storage-minted commit identity the publication marker carries.
+    pub commit_id: CommitId,
+}
+
+/// The provider's admission of one versioning change, `(from, to)`, run inside the transaction against the record
+/// read for update, so the decision and the write see the same state.
+pub type AdmitVersioning<'a> = &'a (dyn Fn(Versioning, Versioning) -> Result<(), MdError> + Sync);
+
+async fn stage_put_versioning<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &PutBucketVersioningRequest<'_>,
+    admit: AdmitVersioning<'_>,
+) -> Result<PublicationMarker, MdError> {
+    let record_key = BucketRecordKey { bucket: req.bucket };
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is concealed; read
+    // for update, so two versioning writes of one bucket conflict instead of both admitting against the same state
+    let Some(current) = txn.get_for_update::<BucketRecord>(&record_key).await? else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    let from = Versioning::try_from(current.record.versioning)
+        .map_err(|_| integrity("the bucket record's versioning is not a known state"))?;
+    admit(from, req.to)?;
+    let mut record = current.record.clone();
+    record.versioning = req.to as i32;
+    // BucketContext carries no versioning input, so the record alone changes (R16 holds: 0x03 is the write)
+    txn.put_if_revision(&record_key, &record, Some(current.revision))?;
+    Ok(marker(req.bucket, req.commit_id))
+}
+
+/// Sets a bucket's versioning state in one guarded transaction (S4.6 slice 1), after `admit` (the versioning
+/// provider's decision) accepts the change from the record's current state.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `PutBucketVersioning`, before anything is read.
+/// - `MD_BOUND_EXCEEDED`: `to` is neither Enabled nor Suspended, before anything is read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
+/// - `admit`'s refusal, with nothing written.
+/// - `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn put_bucket_versioning<A>(
+    authority: &A,
+    req: &PutBucketVersioningRequest<'_>,
+    admit: AdmitVersioning<'_>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_PUT_BUCKET_VERSIONING)?;
+    if !matches!(req.to, Versioning::Enabled | Versioning::Suspended) {
+        return Err(refuse(md::MD_BOUND_EXCEEDED));
+    }
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_put_versioning(&mut txn, req, admit).await {
         // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
         Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
         Err(e) => {

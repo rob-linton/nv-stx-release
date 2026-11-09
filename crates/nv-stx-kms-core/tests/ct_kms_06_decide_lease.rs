@@ -178,6 +178,8 @@ struct TestState {
     lb_configured: Vec<KeyPurpose>,
     restore_target: bool,
     beps: Vec<(NamespaceScope, BucketEncryptionProfileId, BepView)>,
+    /// A read of the view failed (what a store-backed view reports after an I/O or integrity error).
+    fault: bool,
 }
 
 fn policy_view() -> PolicyView {
@@ -237,6 +239,7 @@ fn baseline() -> TestState {
                 suite_version: 1,
             },
         )],
+        fault: false,
     }
 }
 
@@ -306,6 +309,9 @@ impl StateView for TestState {
             .find(|(s, b, _)| s == scope && *b == bep)
             .map(|(_, _, v)| *v)
     }
+    fn read_fault(&self) -> bool {
+        self.fault
+    }
 }
 
 fn granted(view: &TestState, p: &LeaseProposal) -> (LeaseRecord, u32) {
@@ -357,6 +363,26 @@ fn ct_kms_06_baseline_is_granted_with_the_committed_facts() {
     );
     assert_eq!(rec.transport_digest.as_slice(), want.as_ref());
     assert!((300_000..=420_000).contains(&renew));
+}
+
+#[test]
+fn ct_kms_06_a_faulted_view_refuses_whatever_the_rows_say() {
+    // ALLOW: the baseline grants.
+    granted(&baseline(), &proposal());
+    // DENY: the same state and proposal over a view whose reads faulted: UNAVAILABLE with KMS_STATE_CORRUPT.
+    let mut faulted = baseline();
+    faulted.fault = true;
+    let want = LeaseDecision::Denied(
+        KeyStatus::Unavailable,
+        DenyDetail {
+            row: DenyRow::StateFault,
+            code: Some("KMS_STATE_CORRUPT"),
+        },
+    );
+    assert_eq!(decide_lease(&faulted, &proposal()), want);
+    // DENY: a refusal by a row is also reported as the fault, so the member's quarantine is not masked.
+    faulted.assigned = false;
+    assert_eq!(decide_lease(&faulted, &proposal()), want);
 }
 
 // ---- proposal pre-checks -------------------------------------------------------------------------------------

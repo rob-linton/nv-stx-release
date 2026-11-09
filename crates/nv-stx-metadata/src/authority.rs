@@ -270,6 +270,9 @@ pub const OP_DELETE_BUCKET: OperationCode = OperationCode(3);
 pub const OP_PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
 /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
 pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
+/// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
+/// write, which the versioning provider admits.
+pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -362,12 +365,14 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, and the two policy writes); any other operation's context never opens one
+        // context (create, delete, the two policy writes and the versioning write); any other operation's context
+        // never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
             OP_PUT_BUCKET_POLICY,
             OP_DELETE_BUCKET_POLICY,
+            OP_PUT_BUCKET_VERSIONING,
         ]
         .contains(&op)
         {
@@ -1540,6 +1545,99 @@ impl ReadSetKey for AuditBatchKey {
 }
 
 read_set_key!(OutboxConsumerKey, AuditBatchKey);
+
+/// IndexEntry and IndexDefinition family tags (§3.4.4; §3.6.5, §3.11).
+pub const FAMILY_INDEX_ENTRY: u8 = 0x50;
+pub const FAMILY_INDEX_DEFINITION: u8 = 0x51;
+
+/// IndexEntry `0x50` key (§3.4.4): `(bucket_id, field_id:u32, typed_value, key:esc, generation)`. Ungrouped (not under
+/// the D37 K1 ObjectGroup), so one index's entries for one value are one contiguous range of the bucket.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexEntryKey {
+    pub bucket: BucketId,
+    pub field_id: u32,
+    pub value: crate::key::IndexValue,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+}
+
+impl ReadSetKey for IndexEntryKey {
+    const FAMILY: u8 = FAMILY_INDEX_ENTRY;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: the typed value keeps its order-preserving encoding; the object key is escaped verbatim
+        k.id(self.bucket.as_bytes())?
+            .u32(self.field_id)
+            .typed(self.value.as_typed())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// IndexDefinition `0x51` key (§3.4.4): `(bucket_id, field_id:u32)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexDefinitionKey {
+    pub bucket: BucketId,
+    pub field_id: u32,
+}
+
+impl ReadSetKey for IndexDefinitionKey {
+    const FAMILY: u8 = FAMILY_INDEX_DEFINITION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?.u32(self.field_id);
+        Ok(())
+    }
+}
+
+read_set_key!(IndexEntryKey, IndexDefinitionKey);
+
+impl Record for crate::records::index::IndexDefinition {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_INDEX_DEFINITION;
+    const SCHEMA_ID: u16 = crate::records::index::INDEX_DEFINITION_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::index::INDEX_SCHEMA_VERSION;
+    type Key = IndexDefinitionKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, crate::records::index::INDEX_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<IndexDefinitionKey>, MdError> {
+        // SEAM-03 INV-MD-38: the definition names the (bucket, field) it is stored under (R9's rule)
+        let bucket = BucketId::from_bytes(self.bucket()?)
+            .map_err(|_| MdCodecError::ValueMalformed("bucket_id is not a BucketId"))?;
+        Ok(Some(IndexDefinitionKey {
+            bucket,
+            field_id: self.field_id,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        match self.self_key()? {
+            Some(k) => Ok(Some(k.encode_in(ns)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Record for crate::records::index::IndexEntry {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_INDEX_ENTRY;
+    const SCHEMA_ID: u16 = crate::records::index::INDEX_ENTRY_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::index::INDEX_SCHEMA_VERSION;
+    type Key = IndexEntryKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, crate::records::index::INDEX_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
 outbox_record!(
     outbox::OutboxConsumer,
     OutboxConsumerKey,

@@ -342,6 +342,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::HeadBucket => S3OperationId::HeadBucket,
         Op::GetBucketLocation => S3OperationId::GetBucketLocation,
         Op::GetBucketVersioning => S3OperationId::GetBucketVersioning,
+        Op::PutBucketVersioning => S3OperationId::PutBucketVersioning,
         Op::PutBucketPolicy => S3OperationId::PutBucketPolicy,
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
@@ -1724,6 +1725,12 @@ impl S3ProtocolAdapter for Cp021Adapter {
             | SuccessOutcome::PutBucketPolicy
             | SuccessOutcome::DeleteBucketPolicy => S3Response {
                 status: 204,
+                headers,
+                meta_headers: Vec::new(),
+                body: Vec::new(),
+            },
+            SuccessOutcome::PutBucketVersioning => S3Response {
+                status: 200,
                 headers,
                 meta_headers: Vec::new(),
                 body: Vec::new(),

@@ -1415,6 +1415,102 @@ impl Session {
     }
 }
 
+/// XO-raised HIGH (the #1579 server finding): the device PATCH holds approve's ceiling, `delegated_actions` ⊆ the card's
+/// `requested_actions`, through the real handler.
+/// - DENY, nothing written (revision, set and pending unchanged): a set past the card's request (`transfer` included,
+///   and one other group) is `CON_ACTION_NOT_DELEGATED`, before any channel rule; an authorization that cannot be
+///   found fails closed the same way.
+/// - ALLOW: a narrowing within the ceiling is 202 pending; a widening that stays within it passes the ceiling and
+///   meets only the channel rule (offline: `CON_CHANNEL_DISCONNECTED`, not the ceiling's code).
+#[test]
+fn a_device_patch_never_delegates_past_what_the_card_requested() {
+    rt().block_on(async {
+        let b = bed("chan-ceiling").await;
+        let a = Card::new(&b.console, 0x72, 1);
+        let node = a.node.to_text();
+        let names = |x: &[&str]| x.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // the card requested observe and dev at its enrollment, and holds observe and dev at revision 1
+        let set_request = |requested: &[&str], dz: &str| {
+            let (requested, dz) = (names(requested), dz.to_owned());
+            b.console
+                .store()
+                .transact(|e| {
+                    let mut d = e.device(&node).unwrap().clone();
+                    d.delegated_actions = names(&["observe", "dev"]);
+                    d.device_authorization_id = dz.clone();
+                    let mut auth = e.authorization("dz_test").unwrap().clone();
+                    auth.id = dz.clone();
+                    auth.requested_actions = requested.clone();
+                    Ok::<_, ()>((
+                        vec![crate::store::Rec::Authorization(auth), crate::store::Rec::Device(d)],
+                        (),
+                    ))
+                })
+                .unwrap();
+        };
+        set_request(&["observe", "dev"], "dz_ceiling");
+        let item = format!("/v1/system/registered-devices/{node}");
+        let patch = |rev: u64, body: &str| {
+            let req = format!(
+                "PATCH {item} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {}\r\nif-match: \"r{rev}\"\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                b.token,
+                body.len()
+            );
+            ask(&b.http, b.addr, req)
+        };
+        let state = || {
+            let d = b.console.store().read(|e| e.device(&node).cloned()).unwrap().unwrap();
+            (d.revision(), d.delegation_revision, d.delegated_actions.clone(), d.pending_delegation.clone())
+        };
+        let before = state();
+        assert_eq!(before, (1, 1, names(&["observe", "dev"]), None));
+
+        // DENY: past the request, transfer included; nothing written
+        for wide in [
+            r#"{"delegated_actions":["observe","dev","transfer"]}"#,
+            r#"{"delegated_actions":["transfer"]}"#,
+            r#"{"delegated_actions":["observe","packages"]}"#,
+            r#"{"labels":{"rack":"r1"},"delegated_actions":["observe","dev","transfer"]}"#,
+        ] {
+            let (st, body) = patch(1, wide).await.unwrap();
+            assert_eq!(detail_code(&body), "CON_ACTION_NOT_DELEGATED", "{wide}: {st} {body}");
+            assert!(st >= 400, "{wide}: {st}");
+            assert_eq!(state(), before, "{wide}: nothing written");
+        }
+        let d = b.console.store().read(|e| e.device(&node).cloned()).unwrap().unwrap();
+        assert!(d.labels.is_empty(), "a refused PATCH writes none of its members");
+
+        // ALLOW: a widening within the ceiling passes it and meets only the channel rule (the card is offline)
+        set_request(&["observe", "dev", "packages"], "dz_ceiling2");
+        let before = state();
+        let (st, body) = patch(1, r#"{"delegated_actions":["observe","dev","packages"]}"#).await.unwrap();
+        assert_eq!(detail_code(&body), "CON_CHANNEL_DISCONNECTED", "{st} {body}");
+        assert_eq!(state(), before);
+
+        // ALLOW: a narrowing within the ceiling is pending at revision 2
+        let (st, body) = patch(1, r#"{"delegated_actions":["observe"]}"#).await.unwrap();
+        assert_eq!(st, 202, "{body}");
+        let (rev, drev, set, pending) = state();
+        assert_eq!((rev, drev, set), (2, 1, names(&["observe", "dev"])));
+        assert_eq!(pending.map(|p| p.approval), Some(names(&["observe"])));
+
+        // DENY: an authorization that cannot be found fails closed
+        b.console
+            .store()
+            .transact(|e| {
+                let mut d = e.device(&node).unwrap().clone();
+                d.device_authorization_id = "dz_missing".to_owned();
+                d.pending_delegation = None;
+                Ok::<_, ()>((vec![crate::store::Rec::Device(d)], ()))
+            })
+            .unwrap();
+        let before = state();
+        let (st, body) = patch(before.0, r#"{"delegated_actions":["observe"]}"#).await.unwrap();
+        assert_eq!(detail_code(&body), "CON_ACTION_NOT_DELEGATED", "{st} {body}");
+        assert_eq!(state(), before);
+    });
+}
+
 /// WP-D1-01 T5b (SEAM-23 owner rulings R-C3-2..R-C3-4), the console half of `con.delegation.update`, against an
 /// in-test card that checks each REQUEST the console sends and answers it:
 ///

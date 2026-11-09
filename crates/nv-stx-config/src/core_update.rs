@@ -65,6 +65,23 @@ impl fmt::Display for RequestInvalid {
 
 impl std::error::Error for RequestInvalid {}
 
+/// `helper-request.v1` action verbs that are retired and never reused. An older peer may still queue one, so it gets
+/// its own refusal ([`RequestInvalid::is_retired_verb`]), which the helper answers `ERR_UNSUPPORTED`, never the
+/// generic shape refusal.
+///
+/// `launch_debugger`: retired by operator ruling q78; never reuse.
+pub const RETIRED_VERBS: [&str; 1] = ["launch_debugger"];
+
+/// The rule a request naming a [`RETIRED_VERBS`] verb is refused with.
+const RETIRED_VERB_RULE: &str = "a retired helper verb";
+
+impl RequestInvalid {
+    /// Whether the request named a retired verb ([`RETIRED_VERBS`]).
+    pub fn is_retired_verb(&self) -> bool {
+        self.0 == RETIRED_VERB_RULE
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
@@ -101,6 +118,13 @@ impl CoreUpdateRequest {
         }
         let s = std::str::from_utf8(bytes).map_err(|_| RequestInvalid("not UTF-8"))?;
         let v = crate::strict_json::parse(s).map_err(|_| RequestInvalid("not strict JSON"))?;
+        if v.get("action")
+            .and_then(|a| a.get("verb"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|verb| RETIRED_VERBS.contains(&verb))
+        {
+            return Err(RequestInvalid(RETIRED_VERB_RULE));
+        }
         let raw: Raw = serde_json::from_value(v)
             .map_err(|_| RequestInvalid("not the core_update request shape"))?;
         if raw.schema != REQUEST_SCHEMA {
@@ -136,6 +160,34 @@ impl CoreUpdateRequest {
     /// The queue file name this request must have: `<request_id>.json`.
     pub fn file_name(&self) -> String {
         format!("{}.json", self.request_id)
+    }
+
+    /// The request's bytes as the agent writes them: the module doc's shape, which [`CoreUpdateRequest::parse`] reads
+    /// back to the same request.
+    ///
+    /// # Errors
+    /// [`RequestInvalid`] when the manifest is not UTF-8 or larger than the container allows, or `journal_seq` is 0.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, RequestInvalid> {
+        if self.manifest.len() > MAX_MANIFEST_BYTES {
+            return Err(RequestInvalid(
+                "the manifest is larger than the container allows",
+            ));
+        }
+        if self.journal_seq == 0 {
+            return Err(RequestInvalid("journal_seq 0"));
+        }
+        let manifest = std::str::from_utf8(&self.manifest)
+            .map_err(|_| RequestInvalid("the manifest is not UTF-8"))?;
+        let v = serde_json::json!({
+            "schema": REQUEST_SCHEMA,
+            "request_id": self.request_id.to_text(),
+            "node_id": self.node_id.to_text(),
+            "journal_seq": self.journal_seq,
+            "expected_development_epoch": self.expected_development_epoch.get(),
+            "action": {"verb": "core_update", "upgrade_id": self.upgrade_id.to_text(),
+                       "artifact": self.artifact.to_string(), "manifest": manifest},
+        });
+        serde_json::to_vec(&v).map_err(|_| RequestInvalid("the request does not encode"))
     }
 }
 
@@ -211,5 +263,18 @@ mod tests {
         );
         assert!(CoreUpdateRequest::parse(dup.as_bytes()).is_err());
         assert!(CoreUpdateRequest::parse(b"\xff").is_err());
+    }
+
+    #[test]
+    fn a_written_request_reads_back_as_itself() {
+        let r = parse(&doc()).unwrap();
+        let bytes = r.to_bytes().unwrap();
+        assert_eq!(CoreUpdateRequest::parse(&bytes).unwrap(), r);
+        let mut bad = r.clone();
+        bad.manifest = vec![0xff];
+        assert!(
+            bad.to_bytes().is_err(),
+            "a manifest that is not UTF-8 is never written"
+        );
     }
 }

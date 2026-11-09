@@ -53,7 +53,7 @@ use super::channel::{ChannelView, Channels, Settled};
 use super::{Answer, Console, channel, entropy, grants};
 use crate::store::{
     AuditRecord, AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
-    PendingDelegation, Rec, RegisteredDevice, TxnError, role_name,
+    PendingDelegation, ROLE_PDK, Rec, RegisteredDevice, TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -638,7 +638,9 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             }
             match grant_digest.as_deref() {
                 None => recs.push(Rec::Authorization(rec)),
-                Some(digest) => recs.extend(apply_grant(e, digest, rec, now)),
+                Some(digest) => {
+                    recs.extend(apply_grant(e, digest, rec, now, c.store.identity().role))
+                }
             }
             Ok((recs, ()))
         })
@@ -679,16 +681,24 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
 /// node under another MK) approves `rec` with the grant's actions ∩ the requested ones (in request order) and is
 /// consumed by it, in this batch. Anything else leaves `rec` pending for a human. Either way one audit record names
 /// what happened; none carries the grant bytes.
-fn apply_grant(e: &Enrollment, digest: &str, rec: DeviceAuthorization, now: u64) -> Vec<Rec> {
+fn apply_grant(
+    e: &Enrollment,
+    digest: &str,
+    rec: DeviceAuthorization,
+    now: u64,
+    role: u8,
+) -> Vec<Rec> {
     let at = Some((rec.id.clone(), rec.node_id.clone()));
     let Some(g) = e.grant_by_digest(digest) else {
         let a = grants::audit(grants::AUDIT_MISMATCH, now, None, None, at, "unknown_grant");
         return vec![Rec::Authorization(rec), a];
     };
+    // the role ceiling holds for an unattended approval too: a production console's grant never delegates `dev`
     let delegated: Vec<String> = rec
         .requested_actions
         .iter()
         .filter(|r| g.delegated_actions.contains(r))
+        .filter(|r| role_delegates(role, std::slice::from_ref(*r)))
         .cloned()
         .collect();
     let refusal = match g.state {
@@ -878,10 +888,8 @@ pub(crate) async fn approve(
                     Err(con::CON_FINGERPRINT_MISMATCH),
                 ));
             }
-            if !req
-                .delegated_actions
-                .iter()
-                .all(|d| a.requested_actions.contains(d))
+            if !within_requested(&req.delegated_actions, &a.requested_actions)
+                || !role_delegates(c.store.identity().role, &req.delegated_actions)
             {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
@@ -1249,13 +1257,28 @@ fn approval(names: &[String]) -> Option<Vec<String>> {
     Some(groups.iter().map(|g| g.name().to_owned()).collect())
 }
 
+/// The delegation ceiling (per SEAM-23 §3.4.3: `delegated_actions` ⊆ `requested_actions`): a card is only ever
+/// delegated actions it requested. The one check both approve and the device PATCH use, so the two cannot drift.
+fn within_requested(delegated: &[String], requested: &[String]) -> bool {
+    delegated.iter().all(|d| requested.contains(d))
+}
+
+/// The console-role ceiling (per SEAM-23 §3.5.3: a production console never delegates `dev`): only a PDK console
+/// ([`ROLE_PDK`]) may delegate the `dev` group; any other role byte, production or one this build does not know, never
+/// does. Approve, the device PATCH and a consumed enrollment grant all use it, beside [`within_requested`].
+pub(crate) fn role_delegates(role: u8, delegated: &[String]) -> bool {
+    role == ROLE_PDK || !delegated.iter().any(|d| d == ActionGroup::Dev.name())
+}
+
 /// `PATCH /v1/system/registered-devices/{device_id}` (§11 `console:devices.admin`; labels, groups and
 /// `delegated_actions`): `If-Match: "r<revision>"` is required (missing: 428 `ERR_PRECONDITION_REQUIRED`; another
 /// revision or form: 412 `ERR_REVISION_CONFLICT`, nothing written). The session must be unrestricted and not under
 /// `must_change`. Answers the device's view at the next revision.
 ///
 /// `delegated_actions` (WP-D1-01 T5b; owner rulings R-C3-2..R-C3-4) is first stored as the device's pending change at
-/// the stored delegation revision + 1, which narrows the console's own use at once; a second change while one is
+/// the stored delegation revision + 1, which narrows the console's own use at once. A set that is not within the card's
+/// `requested_actions` (the approve ceiling, [`within_requested`]) is `CON_ACTION_NOT_DELEGATED` with nothing written;
+/// a second change while one is
 /// pending is `CON_CHANNEL_BUSY`, and a revoked or removed device 409 `CON_CREDENTIAL_REVOKED`. With a live session
 /// the change goes to the card as `con.delegation.update`: its 200 answers 200 with the card's effective set and the
 /// new revision, its refusal is relayed with the pending change cleared, and no answer (a timeout or a disconnect)
@@ -1320,6 +1343,16 @@ pub(crate) async fn patch_device(
                 Some(approval) => {
                     if !channel::not_revoked(d, d.credential_generation) {
                         return Err(con::CON_CREDENTIAL_REVOKED);
+                    }
+                    // the approve ceiling holds here too: never past what the card requested at its enrollment (an
+                    // authorization that cannot be found fails closed), and nothing is written
+                    let requested = e
+                        .authorization(&d.device_authorization_id)
+                        .map(|a| a.requested_actions.as_slice());
+                    if !requested.is_some_and(|r| within_requested(&approval, r))
+                        || !role_delegates(c.store.identity().role, &approval)
+                    {
+                        return Err(con::CON_ACTION_NOT_DELEGATED);
                     }
                     if d.pending_delegation.is_some() {
                         return Err(con::CON_CHANNEL_BUSY);

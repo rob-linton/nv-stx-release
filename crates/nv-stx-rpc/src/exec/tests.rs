@@ -1222,6 +1222,53 @@ fn bucket_policy_targets_both_halves() {
     }
 }
 
+/// S4.6 slice 1: a PUT_VERSIONING names its bucket and carries one byte, 2 Enabled or 3 Suspended; its Dispatch's `op`
+/// is S3OperationId 7. DENY: any other byte, an empty or two-byte document, a name, a zero bucket, DeleteBucket's code.
+#[test]
+fn bucket_versioning_target_both_halves() {
+    let target = |code: u16, name: &[u8], bucket: Vec<u8>, doc: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op: BUCKET_OP_PUT_VERSIONING,
+            name: name.to_vec(),
+            bucket,
+            document: doc,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let v = BUCKET_OPERATION_PUT_VERSIONING;
+    for state in [VERSIONING_ENABLED, VERSIONING_SUSPENDED] {
+        assert_eq!(
+            dispatched(&target(v, b"", vec![0x66; 16], vec![state])),
+            Ok(TargetKind::Bucket)
+        );
+    }
+    for doc in [vec![], vec![0], vec![1], vec![4], vec![2, 3]] {
+        assert_eq!(
+            dispatched(&target(v, b"", vec![0x66; 16], doc.clone())),
+            Err("Inconsistent"),
+            "{doc:?}"
+        );
+    }
+    assert_eq!(
+        dispatched(&target(v, b"abc", vec![0x66; 16], vec![2])),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        dispatched(&target(v, b"", vec![0; 16], vec![2])),
+        Err("BadId")
+    );
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OPERATION_DELETE,
+            b"",
+            vec![0x66; 16],
+            vec![2]
+        )),
+        Err("Inconsistent")
+    );
+}
+
 /// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
 /// 63-byte name and a DELETE naming a bucket dispatch as `TargetKind::Bucket`, and `Bucket` answers it. DENY: op 0 and
 /// 3, a 2- or 64-byte name, a CREATE that also names a bucket, a DELETE with a zero bucket or a name, any `Accepted`, a
@@ -1253,7 +1300,8 @@ fn bucket_target_both_halves() {
         dispatched(&bucket(BUCKET_OP_DELETE, b"", vec![0x66; 16])),
         Ok(TargetKind::Bucket)
     );
-    for op in [0, 5] {
+    // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1)
+    for op in [0, 6] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),

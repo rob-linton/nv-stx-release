@@ -23,7 +23,8 @@ use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
-    create_bucket, delete_bucket, put_bucket_policy,
+    PutBucketVersioningRequest, create_bucket, delete_bucket, put_bucket_policy,
+    put_bucket_versioning,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
@@ -69,6 +70,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
+use super::index_feed::{INDEX_TICK, IndexFeed};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -406,6 +408,9 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
+    /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
+    index: Option<Arc<IndexFeed>>,
 }
 
 impl ExecHost {
@@ -467,7 +472,21 @@ impl ExecHost {
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
             committed: None,
+            index: None,
         }
+    }
+
+    /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
+    /// `object.committed` event with its version, and a background thread writes the built-in content-type index's
+    /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
+    pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
+        if enabled {
+            let index = Arc::new(IndexFeed::default());
+            spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
+            self.index = Some(index);
+            tracing::info!("exec: the content_type index consumer runs");
+        }
+        self
     }
 
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
@@ -713,6 +732,22 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
         tracing::error!(
             "exec: the object.committed feed thread did not start; no event is delivered"
         );
+    }
+}
+
+/// S4.2 slice (d): the content-type index consumer's thread, one pass every [`INDEX_TICK`] for the life of the process.
+/// It blocks this thread only, never a request.
+fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
+    let spawned = std::thread::Builder::new()
+        .name("md-index-ct".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(INDEX_TICK);
+                rt.block_on(index.run_once(meta.authority()));
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!("exec: the content_type index thread did not start; no entry is written");
     }
 }
 
@@ -1451,6 +1486,7 @@ impl SessionExec {
             Some(&self.host.failpoints),
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
+            self.host.index.as_deref(),
         );
         let args = PutArgs {
             session: &self.session,
@@ -1542,6 +1578,13 @@ impl SessionExec {
                     nv_stx_kernel::authority::op::DELETE_BUCKET_POLICY => {
                         self.put_bucket_policy(&md_scope, *bucket, OWNER_ONLY_POLICY)
                     }
+                    nv_stx_kernel::authority::op::PUT_BUCKET_VERSIONING => self
+                        .put_bucket_versioning(
+                            &md_scope,
+                            *bucket,
+                            &t.document,
+                            super::versioning::installed(),
+                        ),
                     _ => self.delete_bucket(&md_scope, *bucket),
                 };
             }
@@ -1721,6 +1764,71 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
+    /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
+    /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
+    /// stores the state the provider admitted against the record read for update. No build installs one yet.
+    fn put_bucket_versioning(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        document: &[u8],
+        provider: Option<&dyn nv_stx_extension_api::version_lifecycle::VersionLifecycleProvider>,
+    ) -> proto::ResponseEnvelope {
+        let decider = match super::versioning::decider(provider) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(code = %e.code(), "exec: bucket versioning refused (provider)");
+                return failure(RpcStatus::Failed, &e);
+            }
+        };
+        // `validate_target` admitted only the two states; anything else here is a structure fault
+        let Some(to) = super::versioning::requested(document) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = PutBucketVersioningRequest {
+            scope: md_scope,
+            bucket,
+            to,
+            commit_id,
+        };
+        let admit = |from, to| {
+            decider.admit_change(
+                super::versioning::state_of(from),
+                super::versioning::state_of(to),
+            )
+        };
+        match self.host.rt.block_on(put_bucket_versioning(
+            self.host.meta.authority(),
+            &req,
+            &admit,
+        )) {
+            Ok(_) => {
+                tracing::info!("exec: bucket versioning committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                            bucket: bucket.as_bytes().to_vec(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused");
                 failure(status, &e)
             }
         }
@@ -1945,11 +2053,16 @@ impl SessionExec {
             .collect();
         let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
-        let committed_event_id = match self.host.committed.as_deref() {
-            Some(feed) => match feed.event_id() {
-                Some(id) => Some(id),
-                None => return code(RpcStatus::Internal, err::ERR_INTERNAL),
-            },
+        // (S4.2 (d): an enabled content-type index consumes the same event)
+        let minted = self
+            .host
+            .committed
+            .as_deref()
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.host.index.as_deref().map(IndexFeed::event_id));
+        let committed_event_id = match minted {
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
             None => None,
         };
         let req = CompleteRequest {
@@ -1992,6 +2105,16 @@ impl SessionExec {
                             nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
                         ),
                         Err(e) => feed.publish_failed(&a.ctx, bucket, e),
+                    }
+                }
+                if let Some(index) = self.host.index.as_deref() {
+                    match &done {
+                        Ok(_) => index.committed(
+                            &a.ctx,
+                            bucket,
+                            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                        ),
+                        Err(e) => index.publish_failed(&a.ctx, bucket, e),
                     }
                 }
                 complete_answer(done)

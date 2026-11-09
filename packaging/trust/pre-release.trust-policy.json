@@ -30,7 +30,6 @@
         "plugin",
         "native-dependency",
         "third-party-runtime",
-        "debug-tool",
         "profile"
       ],
       "allowed_classes": [
@@ -44,7 +43,6 @@
         "auth-provider",
         "integration-adapter",
         "third-party-runtime",
-        "debug-tool",
         "profile"
       ]
     }

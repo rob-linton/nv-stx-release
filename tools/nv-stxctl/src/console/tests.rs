@@ -295,6 +295,61 @@ fn a_console_profiles_token_goes_only_to_its_own_endpoint_and_pin() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Review HIGH on `console devices set`: a value-less switch (`--no-labels`, `--no-groups`) must not swallow a following
+/// `--pin` or `--endpoint`, or the retarget rule misses it and the profile's token goes to the other target.
+/// DENY: `--no-labels --pin X` / `--no-groups --endpoint E` send no token. ALLOW: `--no-labels` alone sends the profile's.
+#[test]
+fn a_valueless_switch_never_hides_a_retarget_from_the_profile_token_rule() {
+    let d = tmp("switch-retarget");
+    let (cfg, pin) = console_tls(&d);
+    let env = xdg(&d);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let p = pin_text(&pin);
+    write_config(
+        &d,
+        &format!(
+            "version = 1\ndefault_profile = \"c\"\n\n[profiles.c]\nauthority = \"console\"\nendpoint = \"{ep}\"\npin = \"{p}\"\n"
+        ),
+    );
+    write_token(&d, "c");
+    let set = [
+        "console",
+        "devices",
+        "set",
+        "nd_00000000000000000000000001",
+        "--if-match",
+        "3",
+    ];
+    let cases: [(Vec<&str>, bool); 4] = [
+        (vec!["--no-labels", "--pin", &p], false),
+        (vec!["--no-groups", "--endpoint", &ep], false),
+        (vec!["--no-labels"], true),
+        (vec!["--no-labels", "--no-groups"], true),
+    ];
+    for (tail, token) in cases {
+        let mut argv = set.to_vec();
+        argv.extend(tail);
+        let head = serve_once(&l, &cfg);
+        let (_, _, err) = cli(&argv, &env);
+        let head = String::from_utf8(head.recv().unwrap()).unwrap();
+        assert!(
+            head.starts_with("PATCH /v1/system/registered-devices/nd_"),
+            "{argv:?}: {head} {err}"
+        );
+        let sent = head.contains("\r\nAuthorization: Bearer nvx1a_csecret\r\n");
+        assert_eq!(sent, token, "{argv:?}: {head}");
+        if !token {
+            assert!(
+                !head.to_ascii_lowercase().contains("authorization"),
+                "{head}"
+            );
+        }
+        assert!(!err.contains("secret"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// S7-R8: the authority takes only its own verbs and pin, decided before any connection (exit 2, nothing accepted).
 #[test]
 fn verbs_and_pins_of_the_other_authority_are_refused_before_any_connection() {
@@ -867,4 +922,72 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
 
 mod dev_os_actions;
 mod dev_sessions;
+mod devices_set;
 mod groups;
+
+const EG: &str = "eg_00000000000000000000000001";
+const GRANTS: &str =
+    r#"{"items":[{"enrollment_grant_id":"eg_00000000000000000000000001","state":"active"}]}"#;
+const UNAUTHENTICATED: &str = "{\"type\":\"urn:nv-stx:problem:unauthenticated\",\"title\":\"Unauthenticated\",\
+\"status\":401,\"code\":\"unauthenticated\",\"detail_code\":\"AUZ_TOKEN_INVALID\",\"detail\":\"Log in again.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// ALLOW: `grants list` and `grants show <eg>` read the console's enrollment grants with the bearer, and print the
+/// body. DENY: the console's 401 (an expired or revoked session) is exit 3 with nothing on stdout; a request sent
+/// without a token carries no `Authorization` and gets the same; a malformed grant ID never connects.
+#[test]
+fn grants_list_and_show_read_the_enrollment_grants_with_the_bearer_only() {
+    let f = Fixture::new("grants");
+    for (verb, line) in [
+        (
+            vec!["console", "grants", "list"],
+            "GET /v1/system/enrollment-grants HTTP/1.1\r\n".to_owned(),
+        ),
+        (
+            vec!["console", "grants", "show", EG],
+            format!("GET /v1/system/enrollment-grants/{EG} HTTP/1.1\r\n"),
+        ),
+    ] {
+        // ALLOW
+        let got = serve_script(&f.l, &f.cfg, vec![(200, GRANTS)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        let head = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(head.starts_with(&line), "{head}");
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+            "{head}"
+        );
+        assert_eq!(out, format!("{GRANTS}\n"));
+        // DENY: the console refuses the session
+        let got = serve_script(&f.l, &f.cfg, vec![(401, UNAUTHENTICATED)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 3, "{verb:?}: {err}");
+        assert!(!out.contains("enrollment_grant_id"), "{out}");
+        let _ = got.recv().unwrap();
+        // DENY: no token, no Authorization header, and the console's 401
+        let got = serve_script(&f.l, &f.cfg, vec![(401, UNAUTHENTICATED)]);
+        let p = pin_text(&f.pin);
+        let mut a = vec!["--authority", "console", "--endpoint", &f.ep, "--pin", &p];
+        a.extend(&verb);
+        let (code, out, err) = cli(&a, &xdg(&f.d));
+        assert_eq!(code, 3, "{verb:?}: {err}");
+        assert!(!out.contains("enrollment_grant_id"), "{out}");
+        let head = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(
+            !head.to_ascii_lowercase().contains("\r\nauthorization:"),
+            "{head}"
+        );
+    }
+    for bad in [
+        "eg_x",
+        "../enrollment-grants",
+        "nd_00000000000000000000000001",
+        "eg_00000000000000000000000001/revoke",
+    ] {
+        let (code, _, err) = f.call(&f.pin, &["console", "grants", "show", bad]);
+        assert_eq!(code, EXIT_USAGE, "{bad}: {err}");
+        assert!(no_connection(&f.l), "{bad} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}

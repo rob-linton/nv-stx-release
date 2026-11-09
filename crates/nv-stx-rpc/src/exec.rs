@@ -547,6 +547,12 @@ pub const BUCKET_OPERATION_DELETE: u16 = 3;
 pub const BUCKET_OPERATION_PUT_POLICY: u16 = 8;
 /// SEAM-07 §3.9 `S3OperationId` of DeleteBucketPolicy: a `Bucket` Dispatch's `op` for `DELETE_POLICY`.
 pub const BUCKET_OPERATION_DELETE_POLICY: u16 = 13;
+/// SEAM-07 §3.9 `S3OperationId` of PutBucketVersioning: a `Bucket` Dispatch's `op` for `PUT_VERSIONING`.
+pub const BUCKET_OPERATION_PUT_VERSIONING: u16 = 7;
+/// `PUT_VERSIONING`'s one-byte `document`: Enabled (the `BucketRecord` versioning code).
+pub const VERSIONING_ENABLED: u8 = 2;
+/// `PUT_VERSIONING`'s one-byte `document`: Suspended.
+pub const VERSIONING_SUSPENDED: u8 = 3;
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
 pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
@@ -971,6 +977,7 @@ pub fn validate_dispatch(
             px::BUCKET_OP_CREATE => BUCKET_OPERATION_CREATE,
             px::BUCKET_OP_PUT_POLICY => BUCKET_OPERATION_PUT_POLICY,
             px::BUCKET_OP_DELETE_POLICY => BUCKET_OPERATION_DELETE_POLICY,
+            px::BUCKET_OP_PUT_VERSIONING => BUCKET_OPERATION_PUT_VERSIONING,
             _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1276,6 +1283,23 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     }
                     bounded(&b.document, 1, MAX_POLICY_DOCUMENT, "target.document")?;
                 }
+                // S4.6 slice 1: a versioning write names its bucket and carries the one-byte requested state
+                px::BUCKET_OP_PUT_VERSIONING => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if !matches!(
+                        b.document.as_slice(),
+                        [VERSIONING_ENABLED | VERSIONING_SUSPENDED]
+                    ) {
+                        return Err(ExecError::Inconsistent {
+                            rule: "PUT_VERSIONING's document is one byte, 2 Enabled or 3 Suspended",
+                        });
+                    }
+                }
                 code => {
                     return Err(ExecError::BadCode {
                         field: "target.op",
@@ -1283,7 +1307,10 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     });
                 }
             }
-            if b.op != px::BUCKET_OP_PUT_POLICY && !b.document.is_empty() {
+            if b.op != px::BUCKET_OP_PUT_POLICY
+                && b.op != px::BUCKET_OP_PUT_VERSIONING
+                && !b.document.is_empty()
+            {
                 return Err(ExecError::Unexpected {
                     field: "target.document",
                 });

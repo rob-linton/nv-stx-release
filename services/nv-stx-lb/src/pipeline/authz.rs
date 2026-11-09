@@ -60,6 +60,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         | S3OperationId::GetBucketLocation => Some("s3:ListBucket"),
         // WP-D3-02 (SEAM-14 §3.10 row 6, AWS): on the bucket target (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`)
         S3OperationId::GetBucketVersioning => Some("s3:GetBucketVersioning"),
+        // S4.6 slice 1 (SEAM-14 §3.10, AWS): likewise, the bucket's owner only; the provider then decides the change
+        S3OperationId::PutBucketVersioning => Some("s3:PutBucketVersioning"),
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
@@ -107,6 +109,7 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::HeadBucket
             | S3OperationId::GetBucketLocation
             | S3OperationId::GetBucketVersioning
+            | S3OperationId::PutBucketVersioning
             | S3OperationId::DeleteBucket
             | S3OperationId::ListMultipartUploads
             | S3OperationId::ListObjectVersions

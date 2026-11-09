@@ -635,6 +635,171 @@ fn run_set_cmd(args: &[String]) -> ExitCode {
     }
 }
 
+const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --endpoint <ip:port> [--host <sni>] \
+     --ca <ca.pem> --creds <0600 file> --bucket <b> --out <dir> [--region <r>] [--level real-card|unit] \
+     [--dev-limitation <registered>]... [--source-revision <40-hex>] [--step-timeout-s <s>]";
+
+/// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
+/// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
+/// a key the cleanup could not delete is named on stderr (`left behind: <key>`) and never changes the exit code.
+/// Credentials come only from the 0600 file (`Credentials::from_file`), never from argv, and are never printed.
+fn scenario_cmd(args: &[String]) -> ExitCode {
+    use nv_stx_scenarios::s3load::tls;
+    use nv_stx_scenarios::scenario::{Scenario, run};
+    use nv_stx_scenarios::sigv4::Credentials;
+    use nv_stx_testkit::evidence::{DEV_LIMITATIONS, Level, Outcome};
+    let usage = |e: &str| {
+        eprintln!("nv-stx-scenarios scenario: {e}\nusage: {SCENARIO_USAGE}");
+        ExitCode::from(2)
+    };
+    let (Some("run"), Some(path)) = (
+        args.get(2).map(String::as_str),
+        args.get(3).filter(|p| !p.starts_with("--")),
+    ) else {
+        return usage("expected `scenario run <scenario.toml>`");
+    };
+    let parsed = (|| -> Result<(Scenario, run::Endpoint, run::Options, PathBuf), String> {
+        let sc = Scenario::load(&PathBuf::from(path))?;
+        let addr: std::net::SocketAddr = arg(args, "--endpoint")
+            .ok_or("--endpoint is required")?
+            .parse()
+            .map_err(|_| "--endpoint is not ip:port")?;
+        let host = arg(args, "--host").unwrap_or_else(|| addr.ip().to_string());
+        let creds = Credentials::from_file(&PathBuf::from(
+            arg(args, "--creds").ok_or("--creds is required")?,
+        ))
+        .map_err(|e| e.to_string())?;
+        // server verification is not optional: there is no plain or no-verify path (per SEAM-01 INV-WS-53)
+        let tls = tls::client(tls::certs_pem(&PathBuf::from(
+            arg(args, "--ca").ok_or("--ca is required")?,
+        ))?)?;
+        let bucket = arg(args, "--bucket").ok_or("--bucket is required")?;
+        if bucket.is_empty()
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        {
+            return Err(format!("--bucket `{bucket}` is not an S3 bucket name"));
+        }
+        let level = match arg(args, "--level").as_deref() {
+            None | Some("real-card") => Level::RealCard,
+            Some("unit") => Level::Unit,
+            Some(v) => return Err(format!("--level `{v}` is not real-card or unit")),
+        };
+        let mut dev_limitations = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if a == "--dev-limitation" {
+                let v = args.get(i + 1).ok_or("--dev-limitation needs a value")?;
+                if !DEV_LIMITATIONS.contains(&v.as_str()) {
+                    return Err(format!("--dev-limitation `{v}` is not registered"));
+                }
+                dev_limitations.push(v.clone());
+            }
+        }
+        let source_revision = arg(args, "--source-revision")
+            .or_else(|| option_env!("NV_STX_SOURCE_REVISION").map(str::to_owned))
+            .ok_or("--source-revision is required when the binary was not built with NV_STX_SOURCE_REVISION")?;
+        if source_revision.len() != 40
+            || !source_revision
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "source revision `{source_revision}` is not a 40-hex git SHA"
+            ));
+        }
+        let step_timeout_s: f64 = arg(args, "--step-timeout-s")
+            .map(|v| v.parse().map_err(|_| format!("--step-timeout-s `{v}`")))
+            .transpose()?
+            .unwrap_or(60.0);
+        let step_timeout = Duration::try_from_secs_f64(step_timeout_s)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .ok_or("--step-timeout-s must be positive")?;
+        let ep = run::Endpoint {
+            addr,
+            host,
+            tls,
+            bucket,
+            region: arg(args, "--region").unwrap_or_else(|| "us-east-1".into()),
+            creds,
+        };
+        let opts = run::Options {
+            level,
+            source_revision,
+            dev_limitations,
+            step_timeout,
+        };
+        let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
+        Ok((sc, ep, opts, out))
+    })();
+    let (sc, ep, opts, out) = match parsed {
+        Ok(v) => v,
+        Err(e) => return usage(&e),
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return usage(&format!("runtime: {e}")),
+    };
+    let o = rt.block_on(run::run(&sc, &ep, &opts));
+    let written = match run::write(&out, &o) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("nv-stx-scenarios scenario: record not written: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let decided = o
+        .deciding_step()
+        .map(|s| {
+            format!(
+                " (step {} {} {}: {:?}{})",
+                s.step,
+                s.op,
+                s.key,
+                s.result,
+                s.detail
+                    .as_deref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default()
+            )
+        })
+        .unwrap_or_default();
+    // cleanup never changes the outcome or the exit code, but a key left behind is always said (run.rs module docs)
+    for c in o.left_behind() {
+        eprintln!(
+            "nv-stx-scenarios scenario: left behind: {} ({})",
+            c.key,
+            c.detail.as_deref().unwrap_or("not deleted")
+        );
+    }
+    let cleaned = if o.cleanup.is_empty() {
+        String::new()
+    } else {
+        let left = o.left_behind().count();
+        format!(
+            "; cleanup: {} deleted, {left} left behind",
+            o.cleanup.len() - left
+        )
+    };
+    println!(
+        "scenario {}/{}: {:?}{decided}{cleaned}; record {}",
+        sc.code,
+        sc.name,
+        o.record.outcome,
+        written.display()
+    );
+    match o.record.outcome {
+        Outcome::Pass => ExitCode::SUCCESS,
+        Outcome::ProductFailure => ExitCode::from(1),
+        Outcome::NoData | Outcome::HarnessFailure => ExitCode::from(3),
+        Outcome::Unsupported => ExitCode::from(4),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let usage = || {
@@ -644,11 +809,15 @@ fn main() -> ExitCode {
              nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--out <dir>] [--publish]\n       \
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
-             nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>"
+             nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>\n       \
+             {SCENARIO_USAGE}"
         );
         ExitCode::from(2)
     };
     let sub = args.get(1).map(String::as_str);
+    if sub == Some("scenario") {
+        return scenario_cmd(&args);
+    }
     if sub == Some("stage") || sub == Some("unstage") {
         let (Some(cfg), Some(mount), Some(dir)) = (
             arg(&args, "--ssh-config"),
