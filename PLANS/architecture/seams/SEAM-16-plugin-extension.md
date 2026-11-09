@@ -1782,6 +1782,23 @@ IdempotencyKey = SHA-256( "nvstx-ext-idem-v1" || namespace_id[16] || binding_id[
 `action` is the author-declared output action name (≤ 128 bytes). The job record and every derived output
 carry the key; a second staged output with the same key resolves to the first [PROPOSED].
 
+As built (#1655 d39f07bc1, WP-D2-04 task 2 slice 5, lane nv-stx6) [PROPOSED]:
+- **Key.** nv-stx-storage's `exec::jobs::idempotency_key` encodes the key above.
+  - On the development-gate `object.committed` feed, which has no PluginBinding record yet, `binding_id` is 16 zero bytes and `binding_generation` is 0.
+  - `source_generation_id` is the event's version generation, `processing_revision` is 0 and `action` is the hook name.
+  - The key never holds an outbox event ID or commit order, so a one-sync crash replay that re-drives the same version under a new event resolves to the first job.
+- **Index.** `Jobs::enqueue` reads SEAM-03 JobIdempotencyIndex `0x86`.
+  - A held key resolves to its job, whatever its state, and nothing is written.
+  - Otherwise the Job `0x82`, its `0x83` entry and the `0x86` entry are written expected-absent in one transaction. Of two racing enqueues, one commit fails and its retry resolves to the other's job.
+  - The entry is never removed, so after a restart a succeeded or refused event resolves to its ended job and is never delivered again.
+- **Automatic dead-letter replay (§3.18.1).**
+  - A dead-letter job keeps its JobQueueIndex `0x83` entry under state 8, which claiming never reads. Job field 17 `exhausted` marks spent attempts, never a refusal.
+  - A job is replayed automatically when it was dead-lettered with spent attempts and its `outcome` is an availability code (`EXT_PROVIDER_UNAVAILABLE`, `EXT_PROVIDER_MISSING`, `EXT_HOOK_TIMEOUT`, `EXT_WORKER_CRASHED`).
+  - The replay comes 60 s × 2^`replays` after its `next_due_ms`, with the factor capped at 64 (about an hour), at most 24 times (Job field 18 `replays`). After that it stays dead-letter; an authorised replay has no route yet.
+  - To replay, the feed moves the partition's cursor back to just before the earliest replayed event, then requeues each job (`queued`, attempts 0, `replays` + 1). Settled events in between resolve by their key, with no second delivery.
+  - A refusal (`EXT_HOOK_DENIED` as a provider status, `EXT_BINDING_SUSPENDED`, `EXT_BINDING_REVOKED`, `EXT_CAPABILITY_DENIED`) dead-letters at once, not exhausted, and is never replayed automatically.
+  - This automatic, system-started `dead_letter → queued` step is in addition to the authorised replay of the state diagram.
+
 #### 3.18.4 Outbox delivery to plugin and provider consumers
 
 [ARCH] Dispatch is built on the existing transactional outbox with a CloudEvents-compatible envelope,
@@ -3257,7 +3274,7 @@ uses the closed SEAM-20 §3.3 `ErrorKind` vocabulary, whose public `code` is the
 L42)); kinds and retry classes are [PROPOSED] and final at the M0 freeze with SEAM-20. A Retry class value in `code`
 style is the code's default SEAM-20 §3.10 `RetryClass` (the fragment's `retry`), and a class name in parentheses is
 also allowed at raise sites (`retry_allowed`); other parenthetical text only says what clears the condition. The rows
-still in prose (`EXT_BINDING_SUSPENDED`/`EXT_BINDING_REVOKED`, `EXT_HOOK_TIMEOUT`/`EXT_HOOK_ERROR`/
+still in prose (`EXT_HOOK_TIMEOUT`/`EXT_HOOK_ERROR`/
 `EXT_HOOK_INDETERMINATE`, `EXT_WORKER_CRASHED`/`EXT_WORKER_RESOURCE_EXCEEDED`, `EXT_LEASE_FENCED`,
 `EXT_OUTPUT_REJECTED`) take a class at the M0 freeze. Where SEAM-20 §3.6 lists a row for a code, that row's kind and
 retry win and this table follows it (SEAM-20 §3.4 registry rules).
@@ -3273,9 +3290,9 @@ retry win and this table follows it (SEAM-20 §3.4 registry rules).
 | `EXT_ABI_INCOMPATIBLE` | Runtime/family ABI unsupported at activation (provider family major/minor, §3.19.1); verification-time ABI failures are SEAM-19 `DEP_ABI_INCOMPATIBLE` | `after_change` (retry only after a compatible provider or host release is installed; never an on-card rebuild, MKT §5 L182) | `runtime_abi_incompatible` | - |
 | `EXT_UNSUPPORTED` | Reserved or unsupported feature/method | `no` | `unsupported_feature` | `501` |
 | `EXT_BINDING_INVALID` | Bundle/DAG/ceiling/config validation failed at bind | `no` | `validation_failed` | - |
-| `EXT_BINDING_SUSPENDED` / `EXT_BINDING_REVOKED` | Gate required by a suspended/revoked binding | not retryable until changed | `state_conflict` | per SEAM-20 §3.20 (`state_conflict` → `400 InvalidRequest`); another status needs a per-code `s3` override approved by SEAM-20 in `ext.v1.toml` |
+| `EXT_BINDING_SUSPENDED` / `EXT_BINDING_REVOKED` | Gate or delivery required by a suspended/revoked binding. Registered as `ext.v1.toml` ordinals 9 and 10 (#1655 d39f07bc1). When a provider answers either status, the code is kept: `put.admit` refuses the PUT with it (S3: the kind default, `400 InvalidRequest`; before #1655, `503` as `EXT_PROVIDER_UNAVAILABLE`), and an `object.committed` delivery is dead-lettered at once and never replayed automatically (§3.18.3) | `after_change` (retry only after the binding changes) | `state_conflict` | per SEAM-20 §3.20 (`state_conflict` → `400 InvalidRequest`); another status needs a per-code `s3` override approved by SEAM-20 in `ext.v1.toml` |
 | `EXT_GENERATION_STALE` | Pinned binding/pipeline/provider/config generation no longer current | `refresh` | `stale_generation` | internal retry, then `503` |
-| `EXT_CAPABILITY_DENIED` | Host call outside the allowlist or effective capability set | `no` | `permission_denied` | - (worker-side) |
+| `EXT_CAPABILITY_DENIED` | Host call outside the allowlist or effective capability set; also a provider's refusal status. Registered as `ext.v1.toml` ordinal 11 (#1655 d39f07bc1): at `put.admit` it refuses the PUT (before #1655, `503` as `EXT_PROVIDER_UNAVAILABLE`), and an `object.committed` delivery is dead-lettered at once and never replayed automatically | `no` | `permission_denied` | worker-side: -; through `put.admit`, the kind default `403 AccessDenied` |
 | `EXT_HANDLE_INVALID` | Unknown, foreign, expired or revoked handle | `no` | `invalid_argument` | - |
 | `EXT_HOOK_DENIED` | A gate returned Deny | `no` | `gate_rejected` | `403 AccessDenied` (SEAM-07 decides exact code) |
 | `EXT_HOOK_TIMEOUT` / `EXT_HOOK_ERROR` / `EXT_HOOK_INDETERMINATE` | Gate failed per its failure policy | per policy | `gate_indeterminate` | `403 AccessDenied` + product extension (SEAM-20 §3.20; SEAM-07 §3.23), or a committed `Pending` acknowledgement under `store-then-quarantine` |
