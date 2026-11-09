@@ -322,13 +322,14 @@ const TMPFILES_ARGV: [&str; 3] = [
     layout::TMPFILES_FRAGMENT,
 ];
 const GETENT_PASSWD_ARGV: [&str; 3] = [layout::GETENT, "passwd", AGENT_ACCOUNT];
-const GETENT_GROUP_ARGV: [&str; 6] = [
+const GETENT_GROUP_ARGV: [&str; 7] = [
     layout::GETENT,
     "group",
     AGENT_ACCOUNT,
     AGENT_GROUPS[0],
     AGENT_GROUPS[1],
     AGENT_GROUPS[2],
+    AGENT_GROUPS[3],
 ];
 
 impl Call {

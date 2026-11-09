@@ -556,9 +556,10 @@ fn dev_ops_are_served_only_on_a_negotiated_pdk_binding_with_dev_delegated_at_the
     )));
 }
 
-/// WP-D1-01 T6c (nv-stx3's ruling): one table. Every op in `DEV_OPS` passes check 6 in group `dev` and is answered
-/// 200, and `dev.capabilities.get` lists exactly the table's names, sorted; an op not in the table is not dispatched
-/// (`dev.traces.query` is refused at check 6 until a slice lists it).
+/// WP-D1-01 T6c (nv-stx3's ruling): one table. Every op in `DEV_OPS` passes checks 6-9 in group `dev` (a write
+/// carrying its operation key) and every read is answered 200 (the one write, `dev.faults.arm`, is answered by the
+/// WP-D1-11 tests below on both builds), and `dev.capabilities.get` lists exactly the table's names, sorted; an op not
+/// in the table is not dispatched (`dev.traces.query` is refused at check 6 until a slice lists it).
 #[test]
 fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
     use crate::mgmt::console::dev::{DEV_OPS, DevContext, answer, capabilities, lookup};
@@ -569,6 +570,7 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
         target: &t,
         mode: DEV_NOW.0,
         development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+        devmode: None,
     };
     let mut names: Vec<&str> = DEV_OPS.iter().map(|o| o.name).collect();
     names.sort_unstable();
@@ -582,19 +584,26 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
         );
         let mut r = dev_req(20 + u8::try_from(i).unwrap());
         r.op = ChannelOp::Named(op.name.to_owned());
+        if !op.read {
+            r.operation_key = Some(format!("con-dev-write-{i:032x}"));
+        }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        let resp = answer(op, r.request_id, &ctx);
-        assert_eq!(
-            (resp.http_status, resp.error.is_none()),
-            (200, true),
-            "{}",
-            op.name
-        );
+        if op.read {
+            let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
+            assert_eq!(
+                (resp.http_status, resp.error.is_none()),
+                (200, true),
+                "{}",
+                op.name
+            );
+        }
         assert!(lookup(op.name).is_some());
     }
     let resp = answer(
         lookup(DEV_CAPABILITIES_GET_OP).unwrap(),
-        RequestId::from_bytes([9; 16]).unwrap(),
+        &dev_req(9),
+        Instant::now(),
+        Instant::now(),
         &ctx,
     );
     let BodyDescriptor::Inline(b) = resp.body else {
@@ -625,11 +634,14 @@ fn the_state_snapshot_reads_the_journal_at_the_request() {
         let t = card.store.current(DelegationCard::binding_id()).unwrap();
         let resp = answer(
             op,
-            RequestId::from_bytes([7; 16]).unwrap(),
+            &dev_req(7),
+            Instant::now(),
+            Instant::now(),
             &DevContext {
                 target: &t,
                 mode: DEV_NOW.0,
                 development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+                devmode: None,
             },
         );
         assert_eq!((resp.http_status, resp.error), (200, None));
@@ -866,4 +878,402 @@ fn the_console_unregister_is_never_carried_over_the_channel() {
     );
     reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
     assert!(matches!(check(&mut a, &reserve), Ok(ConsoleOp::Http(_))));
+}
+
+// ---- WP-D1-11: dev.faults.arm (per SEAM-17 §3.18.4, §3.18.6)
+
+/// A card with the T6c binding (`DelegationCard`) and a real development-mode state in `Development` at epoch 2 (the
+/// devmode tests' card, enabled by root), whose registry `dev.faults.arm` arms into.
+struct FaultsCard {
+    deleg: DelegationCard,
+    _d: crate::devmode::tests::TmpDir,
+    dev: crate::devmode::tests::DevCard,
+}
+
+impl FaultsCard {
+    fn new(tag: &str) -> Self {
+        let d = crate::devmode::tests::tmp(tag);
+        let dev = crate::devmode::tests::dev_card(&d.0, true);
+        dev.dev
+            .enable(
+                crate::devmode::tests::ROOT,
+                &crate::devmode::tests::request(Some("area")),
+            )
+            .unwrap();
+        Self {
+            deleg: DelegationCard::new(tag),
+            _d: d,
+            dev,
+        }
+    }
+
+    /// The node's (mode code, epoch) now, as the channel reads it for check 8.
+    fn mode(&self) -> (ModeCode, u64) {
+        let s = self.dev.dev.state();
+        (
+            crate::mgmt::console_channel::mode_code(s.mode),
+            s.epoch.get(),
+        )
+    }
+
+    /// `r` through the §3.12 checks and, if they pass, its dev op's answer, received and answered at `at`.
+    fn run(
+        &self,
+        a: &mut SessionAuth,
+        r: &ChannelRequest,
+        at: Instant,
+    ) -> nv_stx_console_proto::envelope::ChannelResponse {
+        use crate::mgmt::console::delegation::refusal;
+        use crate::mgmt::console::dev::{DevContext, answer};
+        let mode = self.mode();
+        match a.authorize(r, at, at, mode) {
+            Ok(ConsoleOp::Dev(op)) => {
+                let t = self
+                    .deleg
+                    .store
+                    .current(DelegationCard::binding_id())
+                    .unwrap();
+                answer(
+                    op,
+                    r,
+                    at,
+                    at,
+                    &DevContext {
+                        target: &t,
+                        mode: mode.0,
+                        development_epoch: NonZeroU64::new(mode.1).unwrap(),
+                        devmode: Some(self.dev.dev.as_ref()),
+                    },
+                )
+            }
+            Ok(other) => panic!("not a dev op: {other:?}"),
+            Err(code) => refusal(r.request_id, code),
+        }
+    }
+
+    /// The journals' frame counts (the binding's and the development state's).
+    fn written(&self) -> (usize, usize) {
+        (self.deleg.frames(), self.dev.frames().len())
+    }
+
+    /// The registry's live entries at `at`.
+    fn armed(&self, at: Instant) -> usize {
+        self.dev.dev.faults().len(at)
+    }
+}
+
+/// A valid fault on the card `n`: `io.w6.before_commit` on `nv-stx-storage`, `delay{5}`, `always`, 10 hits, 60 s.
+fn fault(n: NodeId, seq: u32) -> nv_stx_console_proto::envelope::DevFaultArm {
+    use nv_stx_console_proto::envelope::{
+        DevFaultArm, FaultAction, FaultCleanup, FaultLifetime, FaultTarget, FaultTrigger,
+    };
+    DevFaultArm {
+        seq: std::num::NonZeroU32::new(seq).unwrap(),
+        failpoint: "io.w6.before_commit".to_owned(),
+        target: FaultTarget {
+            node_id: n,
+            service: "nv-stx-storage".to_owned(),
+            instance: None,
+        },
+        action: FaultAction::Delay { ms: 5 },
+        trigger: FaultTrigger::Always,
+        lifetime: FaultLifetime {
+            max_hits: 10,
+            expires_ms: 60_000,
+        },
+        cleanup: FaultCleanup::Auto,
+        critical_keys: Vec::new(),
+    }
+}
+
+/// `dev.faults.arm` of `f` with request ID byte `id`: group `dev`, an operation key, key 14 for this card at g 1 and
+/// development epoch 2.
+fn arm_req(id: u8, f: &nv_stx_console_proto::envelope::DevFaultArm) -> ChannelRequest {
+    use nv_stx_console_proto::envelope::DEV_FAULTS_ARM_OP;
+    let mut r = dev_req(id);
+    r.op = ChannelOp::Named(DEV_FAULTS_ARM_OP.to_owned());
+    r.operation_key = Some(format!("con-fault-{id:032x}"));
+    r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+    r.body = BodyDescriptor::Inline(f.encode().unwrap());
+    r
+}
+
+fn code_of(resp: &nv_stx_console_proto::envelope::ChannelResponse) -> Option<ErrorCode> {
+    resp.error
+        .as_ref()
+        .map(|e| ErrorCode::from_wire(e.code).unwrap())
+}
+
+/// What a valid arm answers on this build: per SEAM-17 §3.18.6, without `dev-failpoints` the kind
+/// `unsupported_feature` (`ERR_UNSUPPORTED`, 501); with it, 200 `armed`.
+#[cfg(not(feature = "dev-failpoints"))]
+fn assert_valid_arm_answer(resp: &nv_stx_console_proto::envelope::ChannelResponse) {
+    assert_eq!(
+        (resp.http_status, code_of(resp)),
+        (501, Some(err::ERR_UNSUPPORTED))
+    );
+    let e = resp.error.as_ref().unwrap();
+    assert_eq!(
+        e.kind,
+        u32::from(nv_stx_errors::ErrorKind::UnsupportedFeature.to_wire())
+    );
+}
+
+#[cfg(feature = "dev-failpoints")]
+fn assert_valid_arm_answer(resp: &nv_stx_console_proto::envelope::ChannelResponse) {
+    assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+}
+
+/// WP-D1-11 DENY (both builds), each with nothing armed and nothing written, beside the valid arm that reaches the
+/// arming step (the paired positive, so no refusal below passes vacuously):
+/// - (a) the faults delegation: on the card it is group `dev` (no finer `faults` permission exists), so an arm
+///   without `dev` delegated is `CON_ACTION_NOT_DELEGATED` at check 7;
+/// - (b) an unpinned card: a target node that is not this card, and a development binding for another node (check
+///   8), are `CON_TARGET_MISMATCH`;
+/// - (c) expires_ms 0 and 3 600 001, max_hits 0 and 1 000 001 are `ERR_MALFORMED_MESSAGE`;
+/// - (d) a failpoint in two parts, in uppercase, with a leading digit, or 129 bytes long is `ERR_MALFORMED_MESSAGE`;
+///   the 128-byte name passes (d).
+#[test]
+fn dev_faults_arm_refusals_arm_nothing_and_write_nothing() {
+    let card = FaultsCard::new("faults-deny");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let before = card.written();
+    let at = Instant::now();
+    let mut id = 100u8;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let refused = |a: &mut SessionAuth, r: ChannelRequest, want: ErrorCode, what: &str| {
+        let resp = card.run(a, &r, at);
+        assert_eq!(code_of(&resp), Some(want), "{what}");
+        assert_eq!(card.armed(at), 0, "{what}: nothing armed");
+        assert_eq!(card.written(), before, "{what}: nothing written");
+    };
+
+    // (a) group dev not delegated
+    let mut no_dev = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    no_dev.effective = vec![ActionGroup::Observe];
+    refused(
+        &mut no_dev,
+        arm_req(next(), &fault(me, 1)),
+        con::CON_ACTION_NOT_DELEGATED,
+        "(a) dev not delegated",
+    );
+
+    // (b) another card as the target; a development binding for another card
+    refused(
+        &mut a,
+        arm_req(next(), &fault(node(LAST + 1), 1)),
+        con::CON_TARGET_MISMATCH,
+        "(b) target another node",
+    );
+    let mut other_binding = arm_req(next(), &fault(me, 1));
+    other_binding.dev.as_mut().unwrap().node_id = node(LAST + 1);
+    refused(
+        &mut a,
+        other_binding,
+        con::CON_TARGET_MISMATCH,
+        "(b) DevBinding another node",
+    );
+
+    // (c) the lifetime
+    for (max_hits, expires_ms) in [(10, 0), (10, 3_600_001), (0, 60_000), (1_000_001, 60_000)] {
+        let mut f = fault(me, 1);
+        f.lifetime = nv_stx_console_proto::envelope::FaultLifetime {
+            max_hits,
+            expires_ms,
+        };
+        refused(
+            &mut a,
+            arm_req(next(), &f),
+            err::ERR_MALFORMED_MESSAGE,
+            &format!("(c) max_hits {max_hits} expires_ms {expires_ms}"),
+        );
+    }
+
+    // (d) the failpoint form
+    let long = |mid: usize| format!("{}.{}.c", "a".repeat(64), "b".repeat(mid));
+    assert_eq!((long(62).len(), long(61).len()), (129, 128));
+    for bad in [
+        "io.before_commit".to_owned(),
+        "IO.w6.before_commit".to_owned(),
+        "1o.w6.before_commit".to_owned(),
+        long(62),
+    ] {
+        let mut f = fault(me, 1);
+        f.failpoint.clone_from(&bad);
+        refused(
+            &mut a,
+            arm_req(next(), &f),
+            err::ERR_MALFORMED_MESSAGE,
+            &format!("(d) {bad}"),
+        );
+    }
+
+    // the paired positives: the valid fault, and the 128-byte name, reach the arming step
+    let resp = card.run(&mut a, &arm_req(next(), &fault(me, 1)), at);
+    assert_valid_arm_answer(&resp);
+    let mut f = fault(me, 2);
+    f.failpoint = long(61);
+    assert_valid_arm_answer(&card.run(&mut a, &arm_req(next(), &f), at));
+}
+
+/// WP-D1-11 ALLOW, default build (per SEAM-17 §3.18.6): a valid arm answers `unsupported_feature`, nothing is armed
+/// (a build without `dev-failpoints` has no registry storage) and nothing is written.
+#[cfg(not(feature = "dev-failpoints"))]
+#[test]
+fn without_dev_failpoints_a_valid_arm_is_unsupported_and_arms_nothing() {
+    let card = FaultsCard::new("faults-default");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let before = card.written();
+    let at = Instant::now();
+    let resp = card.run(&mut a, &arm_req(1, &fault(node(LAST), 1)), at);
+    assert_valid_arm_answer(&resp);
+    assert_eq!(resp.body, BodyDescriptor::Empty);
+    assert_eq!(card.armed(at), 0);
+    assert_eq!(card.written(), before);
+}
+
+/// WP-D1-11 ALLOW, `dev-failpoints` build: a valid arm answers 200 `armed` and the registry holds exactly that entry;
+/// a repeat (a new request, the same session and seq, the same fault) answers the same entry and writes nothing; the
+/// same key with another fault is `ERR_IDEMPOTENCY_KEY_REUSED`; the entry ends once the injected clock passes its
+/// monotonic deadline (receipt + expires_ms) and after `max_hits` hits; a mode change clears the registry.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_an_arm_is_held_until_its_deadline_hits_or_a_mode_change() {
+    use nv_stx_console_proto::envelope::{DevFaultArmed, FaultArmState, FaultLifetime};
+
+    use crate::mgmt::console::faults::ArmKey;
+    let card = FaultsCard::new("faults-armed");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let before = card.written();
+    let at = Instant::now();
+    let armed = |resp: &nv_stx_console_proto::envelope::ChannelResponse| {
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+        let BodyDescriptor::Inline(b) = &resp.body else {
+            panic!("an inline answer")
+        };
+        DevFaultArmed::decode(b).unwrap()
+    };
+    let first = armed(&card.run(&mut a, &arm_req(1, &fault(me, 1)), at));
+    assert_eq!(
+        (first.armed_id.get(), first.expires_in_ms, first.state),
+        (1, 60_000, FaultArmState::Armed)
+    );
+    let key = ArmKey {
+        dev_session: [0x62; 16],
+        seq: 1,
+    };
+    let reg = card.dev.dev.faults();
+    assert_eq!(card.armed(at), 1);
+    let e = reg.get(&key, at).unwrap();
+    assert_eq!(
+        (e.armed_id, e.fault.clone(), e.deadline, e.hits),
+        (
+            first.armed_id,
+            fault(me, 1),
+            at + Duration::from_millis(60_000),
+            0
+        )
+    );
+    // the repeat: the same entry, nothing new
+    let later = at + Duration::from_millis(1_000);
+    let again = armed(&card.run(&mut a, &arm_req(2, &fault(me, 1)), later));
+    assert_eq!(
+        (again.armed_id, again.expires_in_ms),
+        (first.armed_id, 59_000)
+    );
+    assert_eq!(card.armed(later), 1);
+    // the same key, another fault
+    let mut other = fault(me, 1);
+    other.failpoint = "io.w6.after_commit".to_owned();
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(3, &other), later)),
+        Some(err::ERR_IDEMPOTENCY_KEY_REUSED)
+    );
+    assert_eq!(reg.get(&key, later).unwrap().fault, fault(me, 1));
+    // the deadline, on the injected clock
+    assert_eq!(card.armed(at + Duration::from_millis(59_999)), 1);
+    assert_eq!(card.armed(at + Duration::from_millis(60_000)), 0);
+    assert!(!reg.hit(&key, at + Duration::from_millis(60_000)));
+    // max_hits: two hits end an entry of max_hits 2
+    let mut two = fault(me, 2);
+    two.lifetime = FaultLifetime {
+        max_hits: 2,
+        expires_ms: 60_000,
+    };
+    let t = Instant::now();
+    armed(&card.run(&mut a, &arm_req(4, &two), t));
+    let key2 = ArmKey { seq: 2, ..key };
+    assert!(reg.hit(&key2, t));
+    assert_eq!(reg.get(&key2, t).unwrap().hits, 1);
+    assert!(reg.hit(&key2, t));
+    assert!(reg.get(&key2, t).is_none());
+    assert!(!reg.hit(&key2, t));
+    // nothing of it was journalled
+    assert_eq!(card.written(), before);
+    // a mode change clears the registry
+    armed(&card.run(&mut a, &arm_req(5, &fault(me, 3)), t));
+    assert_eq!(card.armed(t), 1);
+    card.dev
+        .dev
+        .disable(crate::devmode::tests::ROOT, "done")
+        .unwrap();
+    assert_eq!(card.armed(t), 0);
+    // and the node is no longer in Development at that epoch: check 8 refuses a new arm
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(6, &fault(me, 4)), t)),
+        Some(con::CON_MODE_EPOCH_STALE)
+    );
+    assert_eq!(card.armed(t), 0);
+}
+
+/// WP-D1-11, `dev-failpoints` build: the registry holds at most 64 live entries; the 65th distinct arm is
+/// `ERR_LIMIT_EXCEEDED` and arms nothing, while a repeat of an armed one still answers.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_the_65th_distinct_arm_is_refused() {
+    use crate::mgmt::console::faults::MAX_ARMED;
+    let card = FaultsCard::new("faults-limit");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let me = node(LAST);
+    let at = Instant::now();
+    assert_eq!(MAX_ARMED, 64);
+    for seq in 1..=64u32 {
+        let id = u8::try_from(100 + seq).unwrap();
+        assert_eq!(
+            card.run(&mut a, &arm_req(id, &fault(me, seq)), at)
+                .http_status,
+            200,
+            "seq {seq}"
+        );
+    }
+    assert_eq!(card.armed(at), 64);
+    assert_eq!(
+        code_of(&card.run(&mut a, &arm_req(170, &fault(me, 65)), at)),
+        Some(err::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(card.armed(at), 64);
+    assert_eq!(
+        card.run(&mut a, &arm_req(171, &fault(me, 64)), at)
+            .http_status,
+        200
+    );
+}
+
+/// WP-D1-11: `dev.capabilities.get` lists `dev.faults.arm` on every build (without `dev-failpoints` the op answers
+/// `unsupported_feature`, so it is listed, never hidden), in group `dev`, and names no failpoint.
+#[test]
+fn capabilities_list_the_arm_op_on_every_build() {
+    use nv_stx_console_proto::envelope::DEV_FAULTS_ARM_OP;
+
+    use crate::mgmt::console::dev::{capabilities, lookup};
+    let c = capabilities();
+    assert!(c.ops.iter().any(|o| o == DEV_FAULTS_ARM_OP), "{:?}", c.ops);
+    assert!(c.faults.is_empty());
+    assert_eq!(console_op_group(DEV_FAULTS_ARM_OP), Some(ActionGroup::Dev));
+    assert!(!lookup(DEV_FAULTS_ARM_OP).unwrap().read);
 }

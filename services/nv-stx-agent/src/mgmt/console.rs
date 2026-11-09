@@ -1660,6 +1660,7 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
 pub(crate) mod delegation;
 pub(crate) mod dev;
 pub(crate) mod dispatch;
+pub(crate) mod faults;
 pub(crate) mod renew;
 
 #[cfg(test)]

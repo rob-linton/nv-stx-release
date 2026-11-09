@@ -53,7 +53,8 @@ use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CommitId, PrincipalId, SecurityDomainId,
 };
-use nv_stx_types::{BucketContext, BucketEncryptionSummary, Cbe, EncryptionSummary, Selection};
+use nv_stx_types::profile::{BucketTransformConfig, EncryptionMode};
+use nv_stx_types::{Cbe, Selection};
 
 /// The bucket policy document a new bucket gets: SEAM-14 `bucket-policy.v1` with no statement, so nothing grants
 /// beyond the owner-only evaluator's owner rule. Never a permissive default.
@@ -110,20 +111,20 @@ pub(crate) struct NewBucketRecords {
 pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, MdError> {
     // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
     // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out
-    let context = BucketContext {
-        bucket: b.bucket,
-        bucket_generation: BucketGeneration::new(1)
-            .ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
+    // SEAM-02 INV-DM-17: the empty pipeline is a valid configuration, built as the SEAM-02 §3.10 types
+    let config = BucketTransformConfig {
         pipeline_generation: PipelineGeneration::new(1)
             .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
         deduplication: Selection::None,
         compression: Selection::None,
-        encryption: BucketEncryptionSummary {
-            id: b.encryption_profile,
-            mode: EncryptionSummary::None,
-            security_domain: b.security_domain,
-        },
+        encryption: b.encryption_profile,
     };
+    let context = config.bucket_context(
+        b.bucket,
+        BucketGeneration::new(1).ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
+        &EncryptionMode::None,
+        b.security_domain,
+    );
     Ok(NewBucketRecords {
         catalog: BucketNameEntry {
             bucket_id: b.bucket.as_bytes().to_vec(),

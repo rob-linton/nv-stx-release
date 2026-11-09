@@ -831,6 +831,7 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
                     rule: "a ReserveInline credit requires exec.reserve-inline",
                 });
             }
+            validate_early_windows(e, d, kind)?;
             Ok(ExecRequest::Dispatch(d, kind))
         }
         (method::RECONCILE, Body::Reconcile(r)) => {
@@ -844,6 +845,35 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
         }
         _ => Err(ExecError::BodyMismatch),
     }
+}
+
+/// D36 (c), feature bit 20: `Dispatch.early_windows` k > 0 is a single-shot PutObject on the `local_ipc` plan that
+/// relies on bit 20 (INV-RPC-05), with k within the plan's `initial_window_credits` and [`hello::MAX_EARLY_WINDOWS`].
+/// The worker also holds k to its own HELLO `max_early_windows`, which this crate does not see.
+fn validate_early_windows(e: &proto::Envelope, d: &px::Dispatch, kind: TargetKind) -> Result<()> {
+    let k = d.early_windows;
+    if k == 0 {
+        return Ok(());
+    }
+    if !e
+        .required
+        .is_some_and(|r| FeatureSet::from(r).contains(Feature::EXEC_EARLY_WINDOWS))
+    {
+        return Err(ExecError::Inconsistent {
+            rule: "early windows require exec.early-windows",
+        });
+    }
+    let plan = need(&d.transport, "transport")?;
+    if kind != TargetKind::Put
+        || plan.kind != TRANSPORT_LOCAL_IPC
+        || k > plan.initial_window_credits
+        || k > crate::hello::MAX_EARLY_WINDOWS
+    {
+        return Err(ExecError::Inconsistent {
+            rule: "early windows: a local_ipc PutObject, k <= initial_window_credits and MAX_EARLY_WINDOWS",
+        });
+    }
+    Ok(())
 }
 
 /// EXEC 5 `BindRelayPool` (operator q44 R-E): the session-level bind of the lb's GET relay pool. It requires feature bit
@@ -1550,6 +1580,12 @@ pub fn validate_accepted(
             }
             if !a.windows.is_empty() {
                 return Err(ExecError::Unexpected { field: "windows" });
+            }
+            // D36 (c): early windows are a PUT's only
+            if a.first_granted_seq != 0 {
+                return Err(ExecError::Unexpected {
+                    field: "first_granted_seq",
+                });
             }
             let h = need(&a.head, "head")?;
             id(&h.internal_generation, "head.internal_generation")?;

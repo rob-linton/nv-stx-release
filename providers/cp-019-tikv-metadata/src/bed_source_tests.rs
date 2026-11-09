@@ -951,6 +951,29 @@ fn assigned_namespaces_answer_only_the_asked_nodes_rows() {
 }
 
 #[test]
+fn namespaces_lists_the_files_namespaces_whatever_the_assignment_rows_say() {
+    // bed run hbed (9 November 2026): the rows named only the lb's node, so the storage start-time checks that took
+    // the pool node's assigned namespaces saw none; `namespaces()` is the file's whole namespaces[] list
+    let d = Dir::new("all-ns");
+    let (token, seal) = keys(&d);
+    let mut v = doc(&token, &seal);
+    v["assignments"] = serde_json::json!([{
+        "node": NodeId::from_bytes([0x4C; 16]).unwrap().to_text(),
+        "tenant": scope().tenant.to_text(),
+        "namespace": scope().namespace.to_text(),
+    }]);
+    let src = load(&v).unwrap();
+    assert!(
+        src.assigned_namespaces(&NodeId::from_bytes([0x4E; 16]).unwrap())
+            .is_empty()
+    );
+    let all = src.namespaces();
+    assert!(all.contains(&scope()), "{all:?}");
+    let listed = v["namespaces"].as_array().map_or(0, Vec::len);
+    assert_eq!(all.len(), listed);
+}
+
+#[test]
 fn deny_holders_listing_a_node_twice() {
     let d = Dir::new("holders-node-twice");
     let (token, seal) = keys(&d);

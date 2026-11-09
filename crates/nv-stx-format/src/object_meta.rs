@@ -1,4 +1,4 @@
-//! BENCH ARM ONLY (cargo feature `bench-object-meta`; XO, 8 November 2026; `PLANS/architecture/proposals/small-put-parity.md`
+//! Option (A) (cargo feature `object-meta`, enabled by storage's data path; XO, 8 and 9 November 2026; `PLANS/architecture/proposals/small-put-parity.md`
 //! option (A) = F2): the `OBJECT_META` TLV, a PUT's object metadata written into the data segment after its verdict,
 //! with the commit mark, so the blocks hold what a recovery would replay into the index. It is not part of SEAM-04 v1:
 //! a reader built without the feature refuses the TLV as an unknown critical TLV (`PF_FORMAT_UNSUPPORTED`, INV-PF-04),

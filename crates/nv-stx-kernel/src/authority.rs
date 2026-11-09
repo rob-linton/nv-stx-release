@@ -940,8 +940,8 @@ pub fn revalidate(
     Ok(Arc::new(ctx))
 }
 
-/// BENCH ARM ONLY (kernel feature `bench-recovery-mint`, enabled only by nv-stx-storage's `bench-object-meta`; in no
-/// dist build; `PLANS/architecture/proposals/small-put-parity-replay.md` §4): the context a crash replay publishes an
+/// Option (A) (kernel feature `recovery-mint`, enabled only by nv-stx-storage's data path `bed-config-source`;
+/// `PLANS/architecture/proposals/small-put-parity-replay.md` §4): the context a crash replay publishes an
 /// acknowledged PUT under, minted with no request. Like [`revalidate`], every authority value comes from the live
 /// view, never from the caller: the profile, policy generation, storage format and namespace epoch from the
 /// namespace, the bucket context from the bucket, which must be the namespace's own. The principal is the PUT's,
@@ -953,7 +953,7 @@ pub fn revalidate(
 ///   the bucket is not the namespace's, the principal acts under node authority or has another tenant as home.
 /// - `StaleGeneration`: this instance's admission is not the live one.
 // SEAM-02 INV-DM-09: a recovery context takes its authority from the live view only; the caller names, never grants
-#[cfg(feature = "bench-recovery-mint")]
+#[cfg(feature = "recovery-mint")]
 #[allow(clippy::too_many_arguments)]
 pub fn mint_recovery_context(
     live: &dyn LiveAuthority,
@@ -1918,7 +1918,7 @@ mod tests {
 
         /// The bench arm's recovery mint (small-put-parity-replay.md §4, T5) on the same live view, with this storage
         /// instance admitted.
-        #[cfg(feature = "bench-recovery-mint")]
+        #[cfg(feature = "recovery-mint")]
         fn recover(
             l: &Live,
             local: &LocalService,
@@ -1938,7 +1938,7 @@ mod tests {
             )
         }
 
-        #[cfg(feature = "bench-recovery-mint")]
+        #[cfg(feature = "recovery-mint")]
         fn storage_live() -> Live {
             let mut l = live();
             l.admissions.insert(local().issuer, local().admission);
@@ -1947,7 +1947,7 @@ mod tests {
 
         /// ALLOW: the namespace's own bucket, the PUT's principal: a PutObject write context whose authority values
         /// are the live view's, with this storage instance as issuer, no endpoint and no writer fence.
-        #[cfg(feature = "bench-recovery-mint")]
+        #[cfg(feature = "recovery-mint")]
         #[test]
         fn a_recovery_context_takes_its_authority_from_the_live_view() {
             let p = *authority(2, 1).principal();
@@ -1969,7 +1969,7 @@ mod tests {
 
         /// DENY: another namespace's bucket (T5), an unknown namespace, a node-authority principal, a principal of
         /// another tenant, an lb instance, and a storage instance not admitted now (absent or another generation).
-        #[cfg(feature = "bench-recovery-mint")]
+        #[cfg(feature = "recovery-mint")]
         #[test]
         fn a_recovery_context_is_refused_outside_the_live_view() {
             let p = *authority(2, 1).principal();
