@@ -200,6 +200,25 @@ pub(crate) struct Head {
     prefix: Vec<u8>,
 }
 
+impl Head {
+    /// The head of a console channel request the card dispatches to a node route (WP-D1-02 E1; SEAM-23 §3.12 step
+    /// 10): its body follows in full from the request's reader, `declared` bytes.
+    pub(crate) fn for_channel(
+        method: &str,
+        target: String,
+        headers: Headers,
+        declared: usize,
+    ) -> Self {
+        Self {
+            method: method.to_owned(),
+            target,
+            headers,
+            declared,
+            prefix: Vec::new(),
+        }
+    }
+}
+
 /// What a route answered.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
