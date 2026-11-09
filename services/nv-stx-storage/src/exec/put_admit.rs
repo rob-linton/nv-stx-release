@@ -104,6 +104,11 @@ pub(crate) fn gate_failure(e: ExtError) -> ErrorCode {
         ExtError::ProviderMissing => ext::EXT_PROVIDER_MISSING,
         ExtError::HookTimeout => ext::EXT_HOOK_TIMEOUT,
         ExtError::WorkerCrashed => ext::EXT_WORKER_CRASHED,
+        // WP-D2-04 slice 5: a provider's binding or capability refusal keeps its own code (a failed gate still never
+        // reports the veto's EXT_HOOK_DENIED)
+        ExtError::BindingSuspended => ext::EXT_BINDING_SUSPENDED,
+        ExtError::BindingRevoked => ext::EXT_BINDING_REVOKED,
+        ExtError::CapabilityDenied => ext::EXT_CAPABILITY_DENIED,
         _ => ext::EXT_PROVIDER_UNAVAILABLE,
     }
 }
@@ -130,6 +135,19 @@ mod tests {
         assert_eq!(
             gate_failure(ExtError::ProviderUnavailable),
             ext::EXT_PROVIDER_UNAVAILABLE
+        );
+        // WP-D2-04 slice 5: the binding and capability refusals keep their own codes
+        assert_eq!(
+            gate_failure(ExtError::BindingRevoked),
+            ext::EXT_BINDING_REVOKED
+        );
+        assert_eq!(
+            gate_failure(ExtError::BindingSuspended),
+            ext::EXT_BINDING_SUSPENDED
+        );
+        assert_eq!(
+            gate_failure(ExtError::CapabilityDenied),
+            ext::EXT_CAPABILITY_DENIED
         );
         // every failure maps to a registered EXT code that is not the veto's: a failed gate is never a Deny
         for e in ExtError::ALL {

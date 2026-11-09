@@ -474,6 +474,112 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
     }
 
+    // the filters, ALLOW: the real console parses the query `devices list --label … --group …` sends (a malformed one
+    // would be its 400 `ERR_MALFORMED_MESSAGE`), and stdout is its own filtered answer, byte for byte
+    let gp = "gp_00000000000000000000000001";
+    let o = auth(&[
+        "console", "devices", "list", "--label", "env:lab", "--group", gp, "--label", "rack:",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    let (st, oracle) = console.ask(&format!(
+        "GET /v1/system/registered-devices?label=env:lab&group={gp}&label=rack: HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+    // the oracle discriminates: the same console refuses a key outside its rule
+    let (st, refused) = console.ask(&format!(
+        "GET /v1/system/registered-devices?label=Env:lab HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 400, "{refused}");
+    assert!(refused.contains("ERR_MALFORMED_MESSAGE"), "{refused}");
+
+    // slice 5, DENY: revoking or removing a card the console has not registered is its concealed 404 (5)
+    for verb in ["revoke", "remove"] {
+        let o = auth(&["console", "devices", verb, "nd_00000000000000000000000001"]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
+    }
+
+    // slice 7, ALLOW: an unsigned dev artifact uploads to this PDK console (the node's upload flow, the console's
+    // routes) and is cached with visibility `development`; steps 5-8 are left to the card, never shown as passed
+    let (nvx, digest) = artifact(MARKER);
+    let good = console.dir.join("good.nvx");
+    std::fs::write(&good, &nvx).unwrap();
+    let o = auth(&["console", "packages", "upload", good.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("verified: console-tls-v1"), "{stderr}");
+    let session: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(session["state"], "verified", "{session}");
+    let cache = || {
+        let o = auth(&["console", "packages", "cache"]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let items = cache();
+    assert_eq!(items.len(), 1, "{items:?}");
+    let e = &items[0];
+    assert_eq!(e["artifact"], digest.to_string());
+    assert_eq!(e["visibility"], "development");
+    assert_eq!(e["size"], nvx.len());
+    for s in e["steps"].as_array().unwrap() {
+        let n = s["step"].as_u64().unwrap();
+        // 5-8 need the card's facts; 12-13 a trust policy the PDK console does not hold: the card decides them
+        if (5..=8).contains(&n) || n == 12 || n == 13 {
+            assert_eq!(
+                (&s["result"], &s["decided_on"]),
+                (&"not_evaluated".into(), &"card".into())
+            );
+        } else {
+            assert_eq!(s["result"], "pass", "{s}");
+        }
+    }
+    // the same artifact again: verified, still one entry (the cached bytes are kept)
+    let o = auth(&["console", "packages", "upload", good.to_str().unwrap()]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(cache().len(), 1);
+
+    // slice 7, DENY: another artifact (its own digest, so its own reservation key: the same digest would replay the
+    // verified session above) with one byte of its packed binary changed fails the precheck at step 4; nothing more
+    // is cached
+    let (mut bad, _) = artifact(b"console e2e entrypoint, the tampered one");
+    let at = bad
+        .windows(MARKER.len())
+        .position(|w| w == MARKER)
+        .expect("the binary is stored as is");
+    bad[at] ^= 1;
+    let tampered = console.dir.join("bad.nvx");
+    std::fs::write(&tampered, &bad).unwrap();
+    let o = auth(&["console", "packages", "upload", tampered.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_ne!(o.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("failed: DEP_ARTIFACT_DIGEST_MISMATCH"),
+        "{stderr}"
+    );
+    assert_eq!(cache().len(), 1);
+
     // WP-D1-04 `console dev os-actions`, DENY: report and list on a session the console does not hold (another
     // administrator's is answered alike by the router's owner rule) are its concealed 404, exit 5, and nothing is
     // recorded. No ALLOW here: a live session needs a registered card whose binding delegates `dev`, which this test
@@ -532,4 +638,74 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         token.trim_end()
     ));
     assert_eq!(sessions_after, sessions_before, "nothing created");
+}
+
+/// The packed binary's tail, to find it in the `.nvx` (the writer stores files uncompressed).
+const MARKER: &[u8] = b"console e2e entrypoint";
+
+/// An unsigned `dev-local` core artifact as `nv-stx-plugin pack` makes one, and its digest.
+fn artifact(marker: &[u8]) -> (Vec<u8>, nv_stx_package::ArtifactDigest) {
+    use nv_stx_package::assemble::{DevPackOptions, DistInputs, dev_package_from_dist};
+    use nv_stx_package::{ArtifactWriter, WriterFile, sha256};
+    let mut bin = vec![0u8; 64];
+    bin[..4].copy_from_slice(b"\x7fELF");
+    bin[4] = 2;
+    bin[5] = 1;
+    bin[6] = 1;
+    bin[16..18].copy_from_slice(&2u16.to_le_bytes());
+    bin[18..20].copy_from_slice(&183u16.to_le_bytes());
+    bin.extend_from_slice(marker);
+    let rec = serde_json::json!({
+        "schema": "nv-stx.workspace.build-record.v1", "artifact": "nv-stxctl", "package": "nv-stxctl",
+        "version": "0.1.0", "artifact_class": "card", "profile": "release", "target": "aarch64-unknown-linux-gnu",
+        "cpu_baseline": "neon", "features": [],
+        "source": {"revision": "0123456789abcdef0123456789abcdef01234567", "dirty": false, "tree_sha256": "11".repeat(32)},
+        "lockfile_sha256": "22".repeat(32), "dependency_closure_sha256": "33".repeat(32),
+        "toolchain": {"rustc": "rustc 1.98.1 (48a229cea 2026-09-01)", "cargo": "cargo 1.98.1",
+                      "host": "aarch64-unknown-linux-gnu", "linker": "cc"},
+        "builder": {"image": "test", "network": "offline", "kind": "native-aarch64"}, "native_sdk": null,
+        "binary": {"sha256": nv_stx_package::digest::hex(&sha256(&bin)), "size_bytes": bin.len(),
+                   "build_id": "44".repeat(20), "elf_machine": "AArch64", "glibc_max": "GLIBC_2.34",
+                   "needed": ["libc.so.6", "libgcc_s.so.1"]},
+        "debug": {"path": format!(".build-id/44/{}.debug", "44".repeat(19)), "sha256": "55".repeat(32)},
+        "sbom": {"sha256": "66".repeat(32)}, "unsafe_inventory": {"sha256": "77".repeat(32)},
+        "checks": {"elf": "pass"}
+    });
+    let rec = serde_json::to_vec(&rec).unwrap();
+    let (sbom, inv) = (
+        b"{\"bomFormat\":\"CycloneDX\"}".to_vec(),
+        b"{\"blocks\":[]}".to_vec(),
+    );
+    let o = DevPackOptions {
+        artifact_kind: "core".into(),
+        execution_class: "core".into(),
+        entry_kind: "tool".into(),
+        kernel_min: "6.8".into(),
+        memory_bytes: 64 << 20,
+        cpu_milli: 100,
+        security_version: 0,
+        license_spdx: "LicenseRef-nv-stx-development".into(),
+        force_development_only: false,
+    };
+    let d = DistInputs {
+        artifact: "nv-stxctl",
+        binary: &bin,
+        build_record: &rec,
+        sbom: &sbom,
+        unsafe_inventory: &inv,
+    };
+    let p = dev_package_from_dist(&d, &o).unwrap();
+    let files: Vec<WriterFile<'_>> = p
+        .files
+        .iter()
+        .map(|(path, mode, b)| WriterFile {
+            path: path.clone(),
+            mode: *mode,
+            source: b,
+        })
+        .collect();
+    let w = ArtifactWriter::new(p.manifest, files).unwrap();
+    let mut out = Vec::new();
+    w.write_to(&mut out, &[]).unwrap();
+    (out, w.artifact_digest())
 }
