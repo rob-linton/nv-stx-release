@@ -3,7 +3,8 @@
 //!   [`crate::config::OBJECT_META_ONE_SYNC_KEY`] ([`object_meta_gate`]). An eligible PUT's data record carries its
 //!   OBJECT_META (metadata + commit mark) and is answered after that record's one fdatasync; a crash before its
 //!   publication commits is replayed at the next start before anything is served (`super::bench_replay`). Single
-//!   storage node only ([`single_node_gate`]).
+//!   storage node and unversioned buckets only: elsewhere PUTs take two-sync automatically ([`single_node_fallback`],
+//!   [`versioned_buckets`]; S6.19, never a refused start).
 //! - BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO, 8 November 2026; §4 item 1): the answer before publication with no
 //!   OBJECT_META. Compiled only with the cargo feature `bench-ack-before-publish`, which neither `default` nor
 //!   `generic` reaches (`main.rs` `bench_ack_feature_is_never_in_a_release_set`) and which `xtask dist` refuses in every
@@ -28,7 +29,7 @@
 //! ([`BenchAck::meta_barrier`]) wait until it is 0, at most [`READ_BARRIER`], then refuse with the retryable
 //! `MD_AUTHORITY_UNAVAILABLE`. Reads served by any other process do not see it (single node only).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -101,6 +102,9 @@ struct State {
     keys: HashMap<KeyRef, VecDeque<u64>>,
     /// E1: the DeleteBuckets in flight, per bucket ([`DeleteFence`]); a PUT of such a bucket takes no early place.
     deleting: HashMap<BucketId, usize>,
+    /// S6.19 (automatic fallback, §9.12.4 item 2): the buckets whose PUTs take two-sync (versioned at the start's read;
+    /// option (A)'s replay rule serves unversioned buckets only until S6.24).
+    two_sync_buckets: HashSet<BucketId>,
     total: usize,
     next: u64,
 }
@@ -120,6 +124,9 @@ pub(crate) struct BenchAck {
     skewed: std::sync::atomic::AtomicBool,
     /// Residual (a): how many times it did.
     skew_suspensions: AtomicU64,
+    /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
+    /// buckets' versioning could not be read at the start), never a refused start.
+    process_two_sync: std::sync::atomic::AtomicBool,
     /// Option (A) ([`object_meta_gate`]): 0 off; 2 the 1-sync form (an eligible one-record PUT holds its record and
     /// writes it with its OBJECT_META after the verdict, one fdatasync). 1 (the removed bench 2-sync form) is never set.
     #[cfg(feature = "bed-config-source")]
@@ -157,51 +164,34 @@ pub(crate) fn object_meta_gate(
 /// another storage node serves does not wait for it, so with more than one storage node a client could miss an
 /// acknowledged PUT until its publication commits. So `object_meta_one_sync` is refused (exit 78) whenever the bed
 /// source names more than one storage node: `holders` is the count of its `holders[]` rows, the storage nodes whose
-/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`). Off, any count passes.
-///
-/// # Errors
-/// The switch is on and `holders` > 1.
+/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`). S6.19 (XO GO 9 November 2026; MASTER_PLAN
+/// §9.12.4 item 2, transparent: no knob, no refused start): with the switch on and more than one storage node, the
+/// start goes on and every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]) until multi-node
+/// one-sync (S6.23); `true` means that fallback applies.
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn single_node_gate(one_sync: bool, holders: usize) -> Result<(), String> {
-    if one_sync && holders > 1 {
-        return Err(format!(
-            "`{}` is on (the default since q76) but the bed source names {holders} storage nodes (holders[]): option \
-             (A)'s read barrier is per process, so it is refused on more than one storage node; set `{}` to false",
-            crate::config::OBJECT_META_ONE_SYNC_KEY,
-            crate::config::OBJECT_META_ONE_SYNC_KEY
-        ));
-    }
-    Ok(())
+pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
+    one_sync && holders > 1
 }
 
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
-/// acknowledged PUT must stay readable as a noncurrent version). So `object_meta_one_sync` is refused (exit 78) while
-/// any bucket (`(bucket_id, BucketRecord.versioning)`) is anything but Unversioned. Off, any state passes. S4.6's
-/// PutBucketVersioning refuses the other direction while the switch is on.
-///
-/// # Errors
-/// The switch is on and a bucket is Enabled, Suspended or of an unknown state.
+/// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
+/// PUTs of every bucket (`(bucket_id, BucketRecord.versioning)`) that is anything but Unversioned take two-sync
+/// ([`BenchAck::two_sync_bucket`]). Returns those buckets; `None` when a bucket ID does not parse (the caller then
+/// turns one-sync off for the whole process, fail-safe). S4.6's PutBucketVersioning must drain the bucket's pending
+/// publications and call [`BenchAck::two_sync_bucket`] before it commits (S6.24 lifts this).
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn versioning_gate(one_sync: bool, buckets: &[(Vec<u8>, i32)]) -> Result<(), String> {
+pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<BucketId>> {
     use nv_stx_metadata::records::policy_state::Versioning;
-    if !one_sync {
-        return Ok(());
-    }
-    let versioned = buckets
+    buckets
         .iter()
         .filter(|(_, v)| *v != Versioning::Unversioned as i32)
-        .count();
-    if versioned > 0 {
-        return Err(format!(
-            "`{}` is on (the default since q76) but {versioned} bucket(s) of this node's namespaces are versioned \
-             (Enabled or Suspended): option (A)'s crash replay serves unversioned buckets only (versioning interplay \
-             follows S4.6); set `{} = false` to serve versioned buckets",
-            crate::config::OBJECT_META_ONE_SYNC_KEY,
-            crate::config::OBJECT_META_ONE_SYNC_KEY
-        ));
-    }
-    Ok(())
+        .map(|(b, _)| {
+            <[u8; 16]>::try_from(b.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok())
+        })
+        .collect()
 }
 
 /// One background publication's place in its key's order.
@@ -222,7 +212,12 @@ impl BenchAck {
     /// holds one-sync off (residual (a), [`Self::early_open`]).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
         let mut s = self.lock();
-        if s.total >= MAX_PENDING || s.deleting.contains_key(&bucket) || !self.early_open() {
+        if s.total >= MAX_PENDING
+            || s.deleting.contains_key(&bucket)
+            || !self.early_open()
+            || self.process_two_sync.load(Ordering::Acquire)
+            || s.two_sync_buckets.contains(&bucket)
+        {
             return None;
         }
         let seq = s.next;
@@ -276,6 +271,26 @@ impl BenchAck {
         drop(s);
         self.changed.notify_all();
         self.cleared.notify_waiters();
+    }
+
+    /// S6.19 (automatic fallback): every PUT of this process takes two-sync from now on (no early place), with one WARN
+    /// naming `why`; the start is never refused for it.
+    pub(crate) fn two_sync_process(&self, why: &str) {
+        if !self.process_two_sync.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                why,
+                "OPTION (A): one-sync is off for this process; every PUT takes two-sync (automatic, no operator action)"
+            );
+        }
+    }
+
+    /// S6.19 (automatic fallback): the PUTs of `bucket` take two-sync from now on (no early place).
+    pub(crate) fn two_sync_bucket(&self, bucket: BucketId) {
+        if self.lock().two_sync_buckets.insert(bucket) {
+            tracing::info!(
+                "OPTION (A): a bucket's PUTs take two-sync (versioned; automatic, no operator action)"
+            );
+        }
     }
 
     /// The bucket's background publications not yet finished.

@@ -80,8 +80,8 @@ pub(crate) struct Values {
     bench_ack_before_publish: bool,
     /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
     /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON, single storage node only). The start still refuses it on a multi-node bed
-    /// (`exec::bench_ack::single_node_gate`), so a multi-node bed sets it to `false`.
+    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
+    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,

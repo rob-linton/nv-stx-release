@@ -11,7 +11,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
-    single_node_gate, versioning_gate,
+    single_node_fallback, versioned_buckets,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -47,35 +47,37 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
 }
 
-/// Option (A)'s single-node rule (XO, 9 November 2026), DENY: the switch on with more than one storage node in the bed
-/// source refuses the start, naming the key.
+/// Option (A)'s single-node rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: the switch on with more
+/// than one storage node in the bed source sends every PUT of the process to two-sync (no early place, for any bucket);
+/// the start is never refused.
 #[test]
-fn option_a_on_a_multi_node_bed_is_refused() {
+fn option_a_on_a_multi_node_bed_falls_back_to_two_sync() {
     for holders in [2, 3, 16] {
-        let e = single_node_gate(true, holders).expect_err("refused");
-        assert!(
-            e.contains(crate::config::OBJECT_META_ONE_SYNC_KEY) && e.contains("holders[]"),
-            "{e}"
-        );
+        assert!(single_node_fallback(true, holders));
     }
+    let ack = object_meta_gate(None, true).expect("on");
+    ack.two_sync_process("test: 2 storage nodes");
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    assert!(ack.admit(bucket(2), b"other").is_none());
 }
 
-/// ALLOW: the switch on with one storage node (or none named) passes the gate, and `object_meta_gate` then sets the
-/// 1-sync form with no ceiling and no marker.
+/// ALLOW: the switch on with one storage node (or none named) needs no fallback, and `object_meta_gate` then sets the
+/// 1-sync form with no ceiling and no marker: an eligible PUT takes an early place.
 #[test]
 fn option_a_on_a_single_node_bed_starts() {
     for holders in [0, 1] {
-        assert!(single_node_gate(true, holders).is_ok());
+        assert!(!single_node_fallback(true, holders));
     }
     let ack = object_meta_gate(None, true).expect("on");
     assert!(ack.object_meta() && ack.one_sync());
+    assert!(ack.admit(bucket(1), b"k").is_some());
 }
 
-/// ALLOW: the switch off passes on a multi-node bed, and `object_meta_gate` leaves no early answer.
+/// ALLOW: the switch off needs no fallback on a multi-node bed, and `object_meta_gate` leaves no early answer.
 #[test]
 fn option_a_off_on_a_multi_node_bed_starts() {
     for holders in [2, 16] {
-        assert!(single_node_gate(false, holders).is_ok());
+        assert!(!single_node_fallback(false, holders));
     }
     assert!(object_meta_gate(None, false).is_none());
 }
@@ -369,11 +371,11 @@ fn the_meta_barrier_ignores_other_methods_and_garbage() {
     }
 }
 
-/// Option (A)'s versioning rule (XO, 9 November 2026). DENY: the switch on with any bucket Enabled, Suspended or of an
-/// unknown state refuses the start, naming the key. ALLOW: the switch on with every bucket Unversioned (or none), and
-/// the switch off with versioned buckets, start.
+/// Option (A)'s versioning rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: with any bucket Enabled,
+/// Suspended or of an unknown state, that bucket's PUTs take two-sync (no early place). ALLOW: an Unversioned bucket's
+/// PUTs keep one-sync; the start is never refused.
 #[test]
-fn option_a_refuses_a_versioned_bucket_and_starts_on_unversioned_ones() {
+fn option_a_sends_a_versioned_buckets_puts_to_two_sync_and_keeps_unversioned_ones() {
     use nv_stx_metadata::records::policy_state::Versioning;
     let un = (vec![1u8; 16], Versioning::Unversioned as i32);
     for v in [
@@ -383,23 +385,27 @@ fn option_a_refuses_a_versioned_bucket_and_starts_on_unversioned_ones() {
         9,
     ] {
         let states = [un.clone(), (vec![2u8; 16], v)];
-        let e = versioning_gate(true, &states).expect_err("refused");
-        assert!(
-            e.contains(crate::config::OBJECT_META_ONE_SYNC_KEY)
-                && e.contains("1 bucket(s)")
-                && e.contains("set `object_meta_one_sync = false`"),
-            "{e}"
-        );
-        assert!(versioning_gate(false, &states).is_ok());
+        // S6.19: the versioned bucket is named for two-sync, the unversioned one is not; nothing refuses the start
+        assert_eq!(versioned_buckets(&states), Some(vec![bucket(2)]));
+        let ack = BenchAck::default();
+        for b in versioned_buckets(&states).unwrap() {
+            ack.two_sync_bucket(b);
+        }
+        // DENY: a PUT of the versioned bucket takes no early place (two-sync)
+        assert!(ack.admit(bucket(2), b"k").is_none());
+        // ALLOW: a PUT of the unversioned bucket still does (one-sync)
+        assert!(ack.admit(bucket(1), b"k").is_some());
     }
-    assert!(
-        versioning_gate(
-            true,
-            &[un.clone(), (vec![3u8; 16], Versioning::Unversioned as i32)]
-        )
-        .is_ok()
+    assert_eq!(
+        versioned_buckets(&[un.clone(), (vec![3u8; 16], Versioning::Unversioned as i32)]),
+        Some(vec![])
     );
-    assert!(versioning_gate(true, &[]).is_ok());
+    assert_eq!(versioned_buckets(&[]), Some(vec![]));
+    // a bucket ID that does not parse: `None` (the caller turns one-sync off for the whole process, fail-safe)
+    assert_eq!(
+        versioned_buckets(&[(vec![2u8; 3], Versioning::Enabled as i32)]),
+        None
+    );
 }
 
 /// E1 (promotion, XO HIGH): while a DeleteBucket of a bucket is in flight (its fence held), DENY: no PUT of that bucket

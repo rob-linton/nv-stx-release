@@ -504,6 +504,8 @@ async fn start_and_serve(
     #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
         b.host.set_bench(Arc::clone(ack));
+        // S6.19: where one-sync cannot serve safely yet its PUTs take two-sync (automatic, never a refused start)
+        b.one_sync_fallback.apply(ack);
     }
     #[cfg(feature = "bed-config-source")]
     let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = bed

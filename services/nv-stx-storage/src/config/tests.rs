@@ -992,16 +992,16 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     );
 }
 
-/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on, and that default is still refused on a
-/// multi-node bed (the single-node rule is kept), while a single node starts with it.
+/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; on a multi-node bed that default falls
+/// back to two-sync automatically (the single-node rule is kept, S6.19: never a refused start), while a single node
+/// keeps one-sync.
 #[cfg(feature = "bed-config-source")]
 #[test]
-fn q76_absent_key_is_on_and_a_multi_node_bed_still_refuses_it() {
+fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
     let on = parse_t(&file(values("ometa-absent"), ROLE))
         .expect("valid")
         .object_meta_one_sync;
     assert!(on, "q76: absent is on");
-    let e = crate::exec::bench_ack::single_node_gate(on, 2).expect_err("multi-node refused");
-    assert!(e.contains("set `object_meta_one_sync` to false"), "{e}");
-    assert!(crate::exec::bench_ack::single_node_gate(on, 1).is_ok());
+    assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
+    assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
 }
