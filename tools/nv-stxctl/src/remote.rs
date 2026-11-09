@@ -47,7 +47,7 @@
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
 
-mod upload;
+pub(crate) mod upload;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -115,6 +115,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      console devices show <node_id>   (--authority console)\n          \
      console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_...]... [--no-groups] [--actions <a,b>]   (--authority console; each given set is replaced whole)\n          \
+     console devices revoke <node_id> [--reason <text>]   (--authority console)\n          \
+     console devices remove <node_id>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \

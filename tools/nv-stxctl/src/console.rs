@@ -10,6 +10,12 @@
 //! - `console devices set <node_id> --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups]
 //!   [--actions a,b,…]`: `PATCH /v1/system/registered-devices/{node_id}`; each member given replaces that set whole
 //!   ([`devices_set`]).
+//! - `console devices revoke <node_id> [--reason <text>]` (slice 5; SEAM-23 §3.6.2, §3.23):
+//!   `POST /v1/system/registered-devices/{node_id}/credentials/revoke` `{reason}`, and
+//!   `console devices remove <node_id>` (§3.7.3): `DELETE /v1/system/registered-devices/{node_id}` with no body. Each
+//!   ends the console's management of the card (a card is never unclaimed or reset by either, INV-CON-10, -11); a
+//!   repeat answers the same device with nothing written. An unknown card is the concealed 404 (5); a lost answer is
+//!   12.
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
 //!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
 //!   one pending authorization a card displays.
@@ -56,8 +62,10 @@ use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
+use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_types::id::{DeviceAuthorizationId, EnrollmentGrantId};
 
+use crate::remote::upload::{Link, run_over};
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
     parse_endpoint, problem_exit, transport_exit,
@@ -82,8 +90,12 @@ const DEFAULT_ACTIONS: [&str; 7] = [
 ];
 /// The approve `reason` when `--reason` is absent.
 const DEFAULT_REASON: &str = "approved with nv-stxctl";
+/// The revoke `reason` when `--reason` is absent.
+const DEFAULT_REVOKE_REASON: &str = "revoked with nv-stxctl";
 /// The deny `reason` when `--reason` is absent.
 const DEFAULT_DENY_REASON: &str = "denied with nv-stxctl";
+/// The console's package cache (SEAM-23 §3.16.4, §3.22).
+const PACKAGE_CACHE_PATH: &str = "/v1/system/package-cache";
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 
@@ -96,6 +108,15 @@ pub(crate) enum ConsoleCommand {
     DevicesShow(String),
     /// `console devices set <node_id> --if-match <rev> …` ([`devices_set`]).
     DevicesSet(devices_set::SetCommand),
+    /// `console devices revoke <node_id> [--reason …]`: `POST …/{node_id}/credentials/revoke`.
+    DevicesRevoke {
+        /// The card's `nd_…` ID.
+        node_id: String,
+        /// The revocation's reason.
+        reason: String,
+    },
+    /// `console devices remove <node_id>`: `DELETE …/{node_id}`.
+    DevicesRemove(String),
     /// `console authorizations list [--user-code <code>]`.
     AuthorizationsList {
         /// The user code a card displays; `None` lists every pending authorization.
@@ -109,6 +130,16 @@ pub(crate) enum ConsoleCommand {
         /// The denial's reason.
         reason: String,
     },
+    /// `console packages upload <file.nvx> [--resume <upload_id>]`: the SEAM-17 §3.14.2 upload contract against the
+    /// console's `S/plugin-packages/uploads` (SEAM-23 §3.22), the same flow as a node's `plugins upload`.
+    PackagesUpload {
+        /// The `.nvx` artifact.
+        file: PathBuf,
+        /// A session to resume (`pu_…`).
+        resume: Option<String>,
+    },
+    /// `console packages cache`: `GET /v1/system/package-cache`.
+    PackagesCache,
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
@@ -135,8 +166,18 @@ impl ConsoleCommand {
             Self::AuthorizationsApprove { .. }
                 | Self::AuthorizationsDeny { .. }
                 | Self::DevicesSet(_)
+                | Self::DevicesRevoke { .. }
+                | Self::DevicesRemove(_)
+                | Self::PackagesUpload { .. }
         )
     }
+}
+
+/// A node ID argument: the canonical SEAM-02 `nd_…` text only, so it can never reshape the path.
+fn node_id(s: &str) -> Result<String, String> {
+    nv_stx_types::id::NodeId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a node ID (nd_…)"))
 }
 
 /// A user code: 1-16 of `[A-Za-z0-9-]` (the console normalises case and `-`, SEAM-23 §3.4.3), so it can never reshape
@@ -228,6 +269,8 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
+    // slice 7: `packages upload`'s own option
+    let mut resume = None;
     let mut if_match = None;
     // `devices set`'s repeated flags and switches, in argv order
     let mut set_flags = Vec::new();
@@ -255,6 +298,7 @@ pub(crate) fn parse_argv_with(
             "--fingerprint" => &mut fingerprint,
             "--actions" => &mut actions_flag,
             "--reason" => &mut reason,
+            "--resume" => &mut resume,
             "--if-match" => &mut if_match,
             "--ca-file" => {
                 return Err(
@@ -280,11 +324,6 @@ pub(crate) fn parse_argv_with(
     }
     let command = match words.as_slice() {
         ["console", "devices", "list"] => ConsoleCommand::DevicesList,
-        ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(
-            nv_stx_types::id::NodeId::parse_text(id)
-                .map(|_| (*id).to_owned())
-                .map_err(|_| format!("{id} is not a node ID (nd_…)"))?,
-        ),
         ["console", "devices", "set", id] => ConsoleCommand::DevicesSet(devices_set::parse(
             id,
             if_match.take(),
@@ -294,6 +333,23 @@ pub(crate) fn parse_argv_with(
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
+        ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
+        ["console", "devices", "revoke", id] => {
+            let reason = reason.unwrap_or(DEFAULT_REVOKE_REASON);
+            if reason.len() > 256 {
+                return Err("--reason is at most 256 bytes".to_owned());
+            }
+            ConsoleCommand::DevicesRevoke {
+                node_id: node_id(id)?,
+                reason: reason.to_owned(),
+            }
+        }
+        ["console", "devices", "remove", id] => ConsoleCommand::DevicesRemove(node_id(id)?),
+        ["console", "packages", "upload", f] => ConsoleCommand::PackagesUpload {
+            file: PathBuf::from(f),
+            resume: resume.map(str::to_owned),
+        },
+        ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -332,9 +388,10 @@ pub(crate) fn parse_argv_with(
         ),
         _ => {
             return Err(
-                "console authority serves `console devices list|show <node_id>`, `console devices set <node_id> \
+                "console authority serves `console devices list|show|remove <node_id>`, `console devices set <node_id> \
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
-                 `console groups …`, `console authorizations list \
+                 `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
+                 <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]` and `console grants list|show <eg_id>`; node verbs need node authority"
@@ -366,8 +423,15 @@ pub(crate) fn parse_argv_with(
                 .to_owned(),
         );
     }
-    if !approve && !deny && reason.is_some() {
-        return Err("--reason belongs to `console authorizations approve|deny` only".to_owned());
+    let revoke = matches!(command, ConsoleCommand::DevicesRevoke { .. });
+    if resume.is_some() && !matches!(command, ConsoleCommand::PackagesUpload { .. }) {
+        return Err("--resume belongs to `console packages upload` only".to_owned());
+    }
+    if !approve && !deny && !revoke && reason.is_some() {
+        return Err(
+            "--reason belongs to `console authorizations approve|deny` and `console devices revoke` only"
+                .to_owned(),
+        );
     }
     let endpoint = endpoint
         .or(fb.endpoint.as_deref())
@@ -397,15 +461,22 @@ pub(crate) fn parse_argv_with(
     })
 }
 
-/// The `POST` head for `path` with a JSON body of `len` bytes: [`get_request`]'s head (its host and token checks, its
-/// header order) with the method and the body headers. `None` if that head is not the shape this expects.
-fn post_head(path: &str, host: &str, token: Option<&str>, len: usize) -> Option<String> {
+/// The `method` head for `path`: [`get_request`]'s head (its host and token checks, its header order) with the method
+/// and, for a JSON body of `json_len` bytes, the body headers. `None` if that head is not the shape this expects.
+fn head_for(
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    json_len: Option<usize>,
+) -> Option<String> {
     let head = get_request(path, host, token, USER_AGENT).ok()?;
     let rest = head.strip_prefix("GET ")?;
     let rest = rest.strip_suffix("Connection: close\r\n\r\n")?;
-    Some(format!(
-        "POST {rest}Content-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
-    ))
+    let body = json_len.map_or_else(String::new, |len| {
+        format!("Content-Type: application/json\r\nContent-Length: {len}\r\n")
+    });
+    Some(format!("{method} {rest}{body}Connection: close\r\n\r\n"))
 }
 
 /// One request to the console over a new connection verified by the pinned anchor (SEAM-23 INV-CON-13): the console is
@@ -448,6 +519,42 @@ fn answer(
     } else {
         let _ = writeln!(err, "HTTP {status}");
         problem_exit(body)
+    }
+}
+
+/// The console as an upload's [`Link`]: each request on its own connection verified by the pinned anchor.
+struct ConsoleLink<'a> {
+    c: &'a ConsoleRemote,
+    host: &'a str,
+}
+
+impl Link for ConsoleLink<'_> {
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+        send(self.c, parts)
+    }
+    fn failed(&self, f: &Failure, err: &mut dyn Write) {
+        let what = if f.sent {
+            "no response"
+        } else {
+            "no verified connection"
+        };
+        let _ = writeln!(err, "nv-stxctl: {}: {what}: {}", self.host, f.msg);
+    }
+    fn identify(&self, err: &mut dyn Write) {
+        let _ = writeln!(
+            err,
+            "console {} (verified: console-tls-v1, anchor {})",
+            self.host,
+            pin_text(&self.c.anchor)
+        );
+    }
+    fn body(&self, body: &[u8], out: &mut dyn Write) {
+        if !body.is_empty() {
+            let _ = out.write_all(body);
+            if self.c.output == Output::Table {
+                let _ = writeln!(out);
+            }
+        }
     }
 }
 
@@ -532,12 +639,56 @@ pub(crate) fn run(
     } else {
         format!("{}:{}", c.host, c.port)
     };
+    // slice 7: an upload is the node's flow (reserve, chunks, complete, poll) over this console's verified connections
+    if let ConsoleCommand::PackagesUpload { file, resume } = &c.command {
+        let client = UploadClient {
+            host_header: &host,
+            bearer: token.as_deref(),
+            user_agent: USER_AGENT,
+        };
+        let link = ConsoleLink { c, host: &host };
+        return run_over(&link, &client, file, resume.as_deref(), out, err);
+    }
+    // slice 5: the device mutations are one request each
+    let mutation = match &c.command {
+        ConsoleCommand::DevicesRevoke { node_id, reason } => Some((
+            "POST",
+            format!("{REGISTERED_DEVICES_PATH}/{node_id}/credentials/revoke"),
+            serde_json::json!({ "reason": reason })
+                .to_string()
+                .into_bytes(),
+        )),
+        ConsoleCommand::DevicesRemove(node_id) => Some((
+            "DELETE",
+            format!("{REGISTERED_DEVICES_PATH}/{node_id}"),
+            Vec::new(),
+        )),
+        _ => None,
+    };
+    if let Some((method, path, payload)) = mutation {
+        let json_len = (!payload.is_empty()).then_some(payload.len());
+        let Some(head) = head_for(method, &path, &host, token.as_deref(), json_len) else {
+            let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
+            return EXIT_USAGE;
+        };
+        return match send(c, &[head.as_bytes(), &payload]) {
+            Ok((status, body)) => answer(c, &host, status, &body, out, err),
+            Err(f) => failed(&host, &f, true, err),
+        };
+    }
     let get = |target: &str| get_request(target, &host, token.as_deref(), USER_AGENT);
     let (target, approve) = match &c.command {
         ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
         ConsoleCommand::DevicesShow(id) => (format!("{REGISTERED_DEVICES_PATH}/{id}"), None),
         ConsoleCommand::GrantsList => (ENROLLMENT_GRANTS_PATH.to_owned(), None),
         ConsoleCommand::GrantsShow(id) => (format!("{ENROLLMENT_GRANTS_PATH}/{id}"), None),
+        ConsoleCommand::PackagesCache => (PACKAGE_CACHE_PATH.to_owned(), None),
+        // answered above
+        ConsoleCommand::DevicesRevoke { .. }
+        | ConsoleCommand::DevicesRemove(_)
+        | ConsoleCommand::PackagesUpload { .. } => {
+            return EXIT_INTERNAL;
+        }
         ConsoleCommand::AuthorizationsList { user_code: None } => {
             (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
         }
@@ -642,7 +793,7 @@ pub(crate) fn run(
             )
         }
     };
-    let Some(head) = post_head(&path, &host, token.as_deref(), payload.len()) else {
+    let Some(head) = head_for("POST", &path, &host, token.as_deref(), Some(payload.len())) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
         return EXIT_USAGE;
     };

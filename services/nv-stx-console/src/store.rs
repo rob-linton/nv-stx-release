@@ -24,6 +24,9 @@
 //! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
 //!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
+//! - `0xC00D` `package_cache` (upsert by artifact digest; WP-D1-14 slice 7, both roles): a cached `.nvx` artifact
+//!   (SEAM-23 §3.16.4) and its target-independent precheck (§3.16.3), JSON. The bytes are `packages/cache/<hex>.nvx`,
+//!   made durable and renamed into place before this record commits; a file with no record is removed at start.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -53,9 +56,9 @@ mod enrollment;
 pub(crate) mod groups;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
-    CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
-    DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, OsAction, OsActionKind,
-    PendingDelegation, Rec, RegisteredDevice, TxnError,
+    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DevArtifact, DevBuild, DevBundle,
+    DevSession, DevSessionState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
+    OsAction, OsActionKind, PendingDelegation, Rec, RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -87,6 +90,8 @@ pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
+/// A package-cache entry (SEAM-23 §3.16.4; JSON payload, WP-D1-14 slice 7), upserted by artifact digest.
+pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -468,7 +473,8 @@ impl ConsoleStore {
                             | REC_CORE_BOOTSTRAP
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
-                            | REC_DEVICE_GROUP,
+                            | REC_DEVICE_GROUP
+                            | REC_PACKAGE_CACHE,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)

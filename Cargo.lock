@@ -3003,6 +3003,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-mgmt-api",
+ "nv-stx-package",
  "nv-stx-types",
  "rustls",
  "serde",
