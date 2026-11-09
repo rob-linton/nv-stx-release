@@ -8,6 +8,7 @@
 //! | Step | What it does |
 //! |---|---|
 //! | [`PutExec::accept`] | mints `CommitId`, `ManifestId` and `StagingLeaseId` (in that order), `PutSession::begin`, `WorkerPut::new` |
+//! | [`PutExec::reserve_quota`] | SEAM-21 slice 2 W1: the bucket's `logical_total_bytes` reservation, before `Accepted` |
 //! | [`PutExec::window`] | `WorkerPut::on_window`, then `PutSession::write` |
 //! | [`PutExec::stream_end`] | `WorkerPut::on_stream_end`, `PutSession::finish`, `WorkerPut::manifest_staged` |
 //! | [`PutExec::permit`] | [`PutExec::prepare`] then [`PutExec::publish_prepared`] (below) |
@@ -40,12 +41,14 @@ use nv_stx_encoded_store::store::{EncodedStore, SegmentRef, StoreScope};
 use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz, dm, err, io, md};
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{
     ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
+use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
 use nv_stx_rpc::exec::server::{
     AbandonReason, PermitFailure, PutState, PutStep, Timeouts, WorkerPut,
 };
@@ -59,8 +62,8 @@ use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AuditEventId, AuditEventKind, BucketId, CommitId, CommitKind, IdEntropy, InternalGenerationId,
-    ManifestId, ManifestKind, OutboxEventKind, RecordId, RecordKind, StagingLeaseId,
-    StagingLeaseKind, UploadId,
+    ManifestId, ManifestKind, OutboxEventKind, RecordId, RecordKind, ReservationId,
+    ReservationKind, StagingLeaseId, StagingLeaseKind, UploadId,
 };
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::version::ObjectIdentity;
@@ -108,6 +111,21 @@ pub(crate) trait Publish {
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
         let _ = (ctx, put, commit_id);
         Err(code(err::ERR_UNSUPPORTED))
+    }
+    /// SEAM-21 slice 2 W1 (`nv_stx_object_io::pipeline::quota::reserve`): the PUT's quota decision for its bucket,
+    /// `None` when the bucket is not limited. A port without a metadata store limits nothing.
+    async fn quota_reserve(
+        &self,
+        req: &ReserveRequest<'_>,
+    ) -> Result<Option<QuotaCommit>, NvStxError> {
+        let _ = req;
+        Ok(None)
+    }
+    /// SEAM-21 slice 2 R5 (`nv_stx_object_io::pipeline::quota::release`): returns a refused or aborted PUT's
+    /// reservation. A port without a metadata store holds none.
+    async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
+        let _ = req;
+        Ok(Released::Gone)
     }
 }
 
@@ -161,6 +179,8 @@ pub(crate) enum PutCheck {
     Publication,
     /// The engine (ID mint, `PutSession`) refused.
     Engine,
+    /// SEAM-21 slice 2 W1: the bucket's quota refused (or its reservation could not be taken).
+    Quota,
     /// The marker reconcile left the outcome open, abandoned it or contradicted it.
     Reconcile,
     /// The caller's audit evidence could never make a valid `Completed`.
@@ -245,6 +265,11 @@ fn refusal(
 
 fn code(code: ErrorCode) -> NvStxError {
     NvStxError::builder(code).build()
+}
+
+/// A W1 refusal: the error's own status (SEAM-08 §6.1; `ADM_QUOTA_EXCEEDED` is FAILED).
+fn quota_refusal(e: NvStxError) -> PutRefused {
+    refusal(PutCheck::Quota, engine_status(&e), e, false)
 }
 
 fn internal(check: PutCheck) -> PutRefused {
@@ -427,6 +452,16 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     publish_began: bool,
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
+    /// SEAM-21 slice 2: the W1 decision ([`Self::reserve_quota`]) its publication carries to E8; `None` for an
+    /// unlimited bucket, a part, or before W1.
+    quota: Option<QuotaCommit>,
+    /// R5: the durable reservation W1 took (or may have taken: an ambiguous W1), released by
+    /// [`Self::release_quota`] when the PUT ends without committing.
+    quota_reservation: Option<ReservationId>,
+    /// R6: the bytes this PUT holds in its bucket's in-process pending total (an in-process admission), from W1 until
+    /// its publication ends (moved into the background job when it is answered early).
+    #[cfg(feature = "bed-config-source")]
+    quota_hold: Option<super::bench_ack::QuotaHold>,
     /// Option (A): the active start asked for the OBJECT_META record ([`Self::set_object_meta`]).
     #[cfg(feature = "bed-config-source")]
     object_meta: bool,
@@ -588,6 +623,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             written: Vec::new(),
             publish_began: false,
             lease,
+            quota: None,
+            quota_reservation: None,
+            #[cfg(feature = "bed-config-source")]
+            quota_hold: None,
             ingest: Some(ingest),
             ready: None,
             entropy,
@@ -624,6 +663,123 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// The stream's commit.
     pub(crate) fn commit_id(&self) -> CommitId {
         self.commit_id
+    }
+
+    /// SEAM-21 slice 2 W1 (R3, R6), after `accept` and before `Accepted`: the PUT's `logical_total_bytes` decision for
+    /// its bucket, through `publisher` (one CP-019 transaction when it reserves). `pending` is the bucket's in-process
+    /// admitted bytes; `local` asks for an in-process admission (a one-sync candidate). A part reserves nothing: its
+    /// Complete is charged (R7, F8). The reservation and its transaction's `CommitId` are minted here (pilot
+    /// allocation of 0x00B0 to the storage kernel).
+    ///
+    /// # Errors
+    /// A [`PutRefused`], the stream then abandoned with nothing written: `ADM_QUOTA_EXCEEDED` (FAILED, 403
+    /// QuotaExceeded) when the PUT's growth does not fit; an ID-mint failure; the store's failure class. An ambiguous
+    /// W1 commit is answered `MD_AUTHORITY_UNAVAILABLE` (the PUT is definitely not published) and its reservation,
+    /// if it landed, is released with the others ([`Self::release_quota`]).
+    pub(crate) async fn reserve_quota<Pb: Publish>(
+        &mut self,
+        publisher: &Pb,
+        pending: u64,
+        local: bool,
+    ) -> Result<Option<QuotaCommit>, PutRefused> {
+        if self.part.is_some() {
+            return Ok(None);
+        }
+        let minted = ids::mint::<Storage, ReservationKind>(&mut self.entropy)
+            .and_then(|r| Ok((r, ids::mint::<Storage, CommitKind>(&mut self.entropy)?)));
+        let (reservation, commit_id) = match minted {
+            Ok(v) => v,
+            Err(e) => return Err(self.abandon(quota_refusal(NvStxError::from(e)))),
+        };
+        let req = ReserveRequest {
+            ctx: &self.ctx,
+            put: &self.req,
+            anchor: self.commit_id,
+            reservation,
+            commit_id,
+            pending,
+            local,
+        };
+        match publisher.quota_reserve(&req).await {
+            Ok(q) => {
+                if let Some(QuotaCommit {
+                    mode:
+                        QuotaMode::Reserved {
+                            reservation: Some(r),
+                            ..
+                        },
+                    ..
+                }) = q
+                {
+                    self.quota_reservation = Some(r);
+                }
+                self.quota = q;
+                Ok(q)
+            }
+            Err(e) if e.effect() == Effect::Unknown => {
+                // F7: the reservation may have landed; the PUT ends here unpublished, so it is released with the rest
+                tracing::warn!(code = %e.code(), "exec put: the W1 quota commit is ambiguous; the PUT is refused");
+                self.quota_reservation = Some(reservation);
+                Err(self.abandon(refusal(
+                    PutCheck::Quota,
+                    RpcStatus::AuthorityUnavailable,
+                    code(md::MD_AUTHORITY_UNAVAILABLE),
+                    false,
+                )))
+            }
+            Err(e) => Err(self.abandon(quota_refusal(e))),
+        }
+    }
+
+    /// SEAM-21 slice 2 R5: returns the durable reservation of a PUT that ended without committing (refused, aborted,
+    /// cancelled). The caller never calls it for an unresolved publication (`IO_COMMIT_AMBIGUOUS`): its holder is not
+    /// fenced. The release fences the PUT's publication (its marker `Abandoned`), a `Committed` marker makes it a
+    /// no-op, and a failure only logs (the bytes stay counted: over, never under; F7).
+    pub(crate) async fn release_quota<Pb: Publish>(&mut self, publisher: &Pb) {
+        let Some(reservation) = self.quota_reservation.take() else {
+            return;
+        };
+        let commit_id = match ids::mint::<Storage, CommitKind>(&mut self.entropy) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = ?e, "exec put: no ID for the quota release; the reservation stays counted");
+                return;
+            }
+        };
+        let req = ReleaseRequest {
+            ctx: &self.ctx,
+            put: &self.req,
+            anchor: self.commit_id,
+            reservation,
+            commit_id,
+        };
+        match publisher.quota_release(&req).await {
+            Ok(r) => tracing::debug!(outcome = ?r, "exec put: quota reservation released"),
+            Err(e) => tracing::warn!(
+                code = %e.code(),
+                "exec put: a quota reservation was not released; it stays counted"
+            ),
+        }
+    }
+
+    /// R6: counts this PUT's declared length in its bucket's in-process `pending` total (the caller holds `gate`'s
+    /// lock, as `pending`) until its publication ends.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn hold_quota(&mut self, gate: &Arc<std::sync::Mutex<u64>>, pending: &mut u64) {
+        self.quota_hold = Some(super::bench_ack::QuotaHold::take(
+            gate,
+            pending,
+            self.req.len,
+        ));
+    }
+
+    /// The W1 decision.
+    #[cfg_attr(
+        not(any(test, feature = "bed-config-source")),
+        allow(dead_code, reason = "read by the bench arm and the tests")
+    )]
+    pub(crate) fn quota(&self) -> Option<QuotaCommit> {
+        self.quota
     }
 
     /// The F2 outcome.
@@ -1361,7 +1517,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             etag: prepared.etag.clone(),
             committed_at_ns,
             placement_generation: self.placement,
-            quota: None,
+            // SEAM-21 slice 2 E8: the W1 decision (R4)
+            quota: self.quota,
             chunks: &chunks,
             audit_event_id,
             outbox_event_id,
@@ -1606,7 +1763,18 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let meta_ok = self.deferred.is_some() || !self.object_meta;
         #[cfg(not(feature = "bed-config-source"))]
         let meta_ok = true;
+        // SEAM-21 R6: a PUT holding a durable reservation (or admitted with a commit-time recheck) publishes in the
+        // request, so a refusal at E8 is answered and its reservation released; only an in-process admission or an
+        // unlimited bucket may be answered early
+        let quota_ok = !matches!(
+            self.quota,
+            Some(QuotaCommit {
+                mode: QuotaMode::Reserved { .. },
+                ..
+            })
+        );
         self.outcome == Outcome::Pending
+            && quota_ok
             && self.part.is_none()
             && matches!(self.req.conditional, PutCondition::None)
             && ready.inline().is_none()
@@ -1900,6 +2068,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                         etag: prepared.etag,
                         committed_at_ns,
                         placement_generation: self.placement,
+                        // R6: an in-process admission (or none); the hold ends with the background publication
+                        quota: self.quota,
+                        hold: self.quota_hold.take(),
                         audit_event_id,
                         outbox_event_id,
                         handoff_event_id,

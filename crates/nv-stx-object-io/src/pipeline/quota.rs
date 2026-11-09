@@ -510,6 +510,30 @@ pub async fn release<Md: MetadataAuthority>(
     }
 }
 
+/// R6 replay: the decision a replayed in-process admission publishes with. Its W1 reserved nothing durable (its bytes
+/// were counted in the crashed process only), so a limited bucket's replay commits as `AdmittedLocal` (never refused:
+/// the PUT was answered); an unlimited bucket's commits nothing (`None`). Read-only; the transaction is rolled back.
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` for a context of another bucket; `MD_VALUE_MALFORMED` for a stored ceiling that does not
+/// decode; the store's failure class.
+pub async fn admitted_local<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: BucketId,
+) -> Result<Option<QuotaCommit>, NvStxError> {
+    let scope = scope_of(ctx, bucket)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let ceiling = ceiling_in(&mut txn, bucket).await;
+    let _ = txn.rollback().await;
+    Ok(ceiling?.map(|ceiling| QuotaCommit {
+        ceiling,
+        mode: QuotaMode::AdmittedLocal,
+    }))
+}
+
 /// E8 (R4) inside the publication transaction `txn`, before the version rows are built: G10 for a durable
 /// reservation, then the shard converted by the net change `d` and the reservation deleted.
 ///

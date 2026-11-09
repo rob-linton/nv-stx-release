@@ -99,6 +99,36 @@ fn option_a_off_on_a_multi_node_bed_starts() {
     assert!(object_meta_gate(None, false).is_none());
 }
 
+/// SEAM-21 slice 2 R6: an in-process admission's hold counts its bytes in its own bucket's pending total until it is
+/// dropped (its publication ended, or its PUT did); another bucket's total never moves (isolation).
+#[test]
+fn a_quota_hold_counts_its_bytes_in_its_bucket_until_dropped() {
+    use super::bench_ack::QuotaHold;
+    let ack = BenchAck::default();
+    let g1 = ack.quota_gate(bucket(1));
+    let hold = {
+        let mut p = g1.lock().unwrap();
+        let h = QuotaHold::take(&g1, &mut p, 30);
+        assert_eq!(*p, 30);
+        h
+    };
+    let second = QuotaHold::take(&g1, &mut g1.lock().unwrap(), 5);
+    assert_eq!(
+        *ack.quota_gate(bucket(1)).lock().unwrap(),
+        35,
+        "the same gate"
+    );
+    assert_eq!(
+        *ack.quota_gate(bucket(2)).lock().unwrap(),
+        0,
+        "another bucket"
+    );
+    drop(hold);
+    assert_eq!(*g1.lock().unwrap(), 5);
+    drop(second);
+    assert_eq!(*g1.lock().unwrap(), 0);
+}
+
 /// The read barrier waits for the bucket's pending publication and ends when it finishes; another bucket never waits;
 /// a bound that runs out answers `false` (refused as unavailable), and the count returns to 0 after the finish.
 #[test]

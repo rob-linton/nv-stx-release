@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Effect, NvStxError, io};
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
@@ -132,6 +133,36 @@ pub(crate) struct BenchAck {
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
     #[cfg(feature = "bed-config-source")]
     replayed: std::sync::atomic::AtomicBool,
+    /// SEAM-21 slice 2 R6 (flag F1: per process, so one storage node's in-process admissions are not seen by
+    /// another's W1): each limited bucket's in-process admitted bytes `P`, behind its own gate; every W1 of the bucket
+    /// runs holding it ([`Self::quota_gate`]).
+    quota_pending: Mutex<HashMap<BucketId, Arc<Mutex<u64>>>>,
+}
+
+/// R6: one in-process admission's bytes, counted in its bucket's pending total until dropped (after its publication
+/// ends, committed or not; with the PUT when it never reached one).
+#[derive(Debug)]
+pub(crate) struct QuotaHold {
+    gate: Arc<Mutex<u64>>,
+    len: u64,
+}
+
+impl QuotaHold {
+    /// Counts `len` in `pending`, the value behind `gate`, whose lock the caller holds.
+    pub(crate) fn take(gate: &Arc<Mutex<u64>>, pending: &mut u64, len: u64) -> Self {
+        *pending = pending.saturating_add(len);
+        Self {
+            gate: Arc::clone(gate),
+            len,
+        }
+    }
+}
+
+impl Drop for QuotaHold {
+    fn drop(&mut self) {
+        let mut p = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        *p = p.saturating_sub(self.len);
+    }
 }
 
 /// Option (A) 1-sync (small-put-parity.md option (A) = F2; XO, 9 November 2026): the start's gate of the config key
@@ -210,6 +241,15 @@ pub(crate) struct Ticket {
 }
 
 impl BenchAck {
+    /// R6: `bucket`'s quota gate, holding its in-process admitted bytes.
+    pub(crate) fn quota_gate(&self, bucket: BucketId) -> Arc<Mutex<u64>> {
+        let mut gates = self
+            .quota_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(gates.entry(bucket).or_default())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -606,6 +646,10 @@ pub(crate) struct Job {
     pub(crate) etag: Vec<u8>,
     pub(crate) committed_at_ns: i64,
     pub(crate) placement_generation: u64,
+    /// SEAM-21 slice 2: the W1 decision (an in-process admission, or none) its publication carries to E8.
+    pub(crate) quota: Option<QuotaCommit>,
+    /// R6: the bytes the PUT holds in its bucket's pending total, released when the job is dropped.
+    pub(crate) hold: Option<QuotaHold>,
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
@@ -978,7 +1022,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
         placement_generation: job.placement_generation,
-        quota: None,
+        // R6: an in-process admission commits as AdmittedLocal (never refused: the PUT was answered)
+        quota: job.quota,
         chunks: &[],
         audit_event_id: job.audit_event_id,
         outbox_event_id: job.outbox_event_id,

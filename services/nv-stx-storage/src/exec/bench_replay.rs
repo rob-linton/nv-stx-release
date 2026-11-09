@@ -27,6 +27,7 @@ use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{Deadline, NvStxError, err, io, md};
 use nv_stx_format::object_meta::ObjectMetaV1;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::put::PutReady;
 use nv_stx_object_io::pipeline::reconcile::MarkerState;
@@ -146,6 +147,14 @@ pub(crate) trait ReplayPort {
     /// A failed sweep.
     fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+    /// SEAM-21 slice 2 R6: the quota decision `job`'s replayed publication carries (`AdmittedLocal` on a limited
+    /// bucket, `None` otherwise). A port without a metadata store limits nothing.
+    ///
+    /// # Errors
+    /// A failed read of the bucket's limit (the start fails closed and the next one retries).
+    fn quota(&self, _job: &Job) -> Result<Option<QuotaCommit>, NvStxError> {
+        Ok(None)
     }
 }
 
@@ -577,6 +586,9 @@ fn replay_one(
                 etag: m.etag,
                 committed_at_ns: m.committed_at_ns,
                 placement_generation: m.placement_generation,
+                // SEAM-21 R6: set below, before a publication, from the bucket's limit (`ReplayPort::quota`)
+                quota: None,
+                hold: None,
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
@@ -596,6 +608,12 @@ fn replay_one(
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
+                    // SEAM-21 R6: the answered PUT was admitted in process; its replay commits it as AdmittedLocal
+                    // on a limited bucket (never refused), so its bytes count once
+                    let job = Job {
+                        quota: port.quota(&job).map_err(|e| step_failed("quota", e))?,
+                        ..job
+                    };
                     port.publish(&job).map_err(|e| {
                         let e = step_failed("publish", e);
                         // the generation already names a committed version of this key: proven for this record
@@ -715,6 +733,15 @@ impl ReplayPort for MdReplay {
 
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
         super::bench_ack::publish_settled(&self.publisher, &self.rt, job)
+    }
+
+    fn quota(&self, job: &Job) -> Result<Option<QuotaCommit>, NvStxError> {
+        self.rt
+            .block_on(nv_stx_object_io::pipeline::quota::admitted_local(
+                self.meta.authority(),
+                &job.ctx,
+                job.put.bucket,
+            ))
     }
 
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {

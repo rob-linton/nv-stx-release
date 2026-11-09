@@ -37,13 +37,16 @@ use nv_stx_encoded_store::store::{
 use nv_stx_errors::{Effect, ErrorKind, NvStxError, ReconcileRef, io};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{GateFacts, PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
 use nv_stx_rpc::exec::server::{PutState, Timeouts};
 use nv_stx_rpc::exec::{CANCEL_CLIENT_ABORT, DIGEST_SHA256};
 use nv_stx_rpc::permit::{PERMIT_ALG_HMAC_SHA256, permit_mac_input, sign_permit};
 use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::ReservationId;
 use nv_stx_types::id::{
     AllocationId, BucketId, CommitId, IdEntropy, InternalGenerationId, NodeId, RecordId,
     ScopedCapabilityId,
@@ -257,6 +260,42 @@ struct Pub {
     attempts: RefCell<Vec<Attempt>>,
     /// Gate runs so far.
     gate_runs: core::cell::Cell<usize>,
+    /// SEAM-21 slice 2: what W1 answers (`None`: an unlimited bucket, the port's default).
+    w1: Option<W1>,
+    /// The quota decision each publication carried, in order.
+    quotas: RefCell<Vec<Option<QuotaCommit>>>,
+    /// Every release asked for: (reservation, the PUT's CommitId).
+    released: RefCell<Vec<(ReservationId, CommitId)>>,
+}
+
+/// A fake W1's answer (the route tests are bed-only).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+enum W1 {
+    /// The decision.
+    Decide(QuotaCommit),
+    /// A refusal with this code (nothing written).
+    Refuse(ErrorCode),
+    /// An ambiguous W1 commit.
+    Ambiguous,
+}
+
+/// The fake W1's durable reservation.
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+fn reservation_id() -> ReservationId {
+    ReservationId::from_bytes([0x5A; 16]).unwrap()
+}
+
+/// A durable W1 reservation of `amount` bytes under a 100-byte ceiling.
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+fn reserved_quota(amount: u64) -> QuotaCommit {
+    QuotaCommit {
+        ceiling: 100,
+        mode: QuotaMode::Reserved {
+            reservation: Some(reservation_id()),
+            amount,
+        },
+    }
 }
 
 /// One publication attempt's reads, as `GateFacts` borrows them.
@@ -307,7 +346,17 @@ impl Pub {
             live_at_publish: RefCell::new(Vec::new()),
             attempts: RefCell::new(default_attempts()),
             gate_runs: core::cell::Cell::new(0),
+            w1: None,
+            quotas: RefCell::new(Vec::new()),
+            released: RefCell::new(Vec::new()),
         }
+    }
+
+    /// With W1 answering `w1`.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    fn with_w1(mut self, w1: W1) -> Self {
+        self.w1 = Some(w1);
+        self
     }
 
     /// With the attempts' reads `attempts` (see [`Pub::attempts`]).
@@ -339,6 +388,7 @@ impl Publish for Pub {
                 })?;
             }
         }
+        self.quotas.borrow_mut().push(req.quota);
         if let Some(live) = &self.live {
             self.live_at_publish.borrow_mut().extend(
                 req.receipts
@@ -422,6 +472,25 @@ impl Publish for Pub {
             Mark::Withdrawn => Ok(Reconciled::Withdrawn),
             Mark::ReadFails => Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()),
         }
+    }
+
+    async fn quota_reserve(
+        &self,
+        req: &ReserveRequest<'_>,
+    ) -> Result<Option<QuotaCommit>, NvStxError> {
+        match self.w1 {
+            None => Ok(None),
+            Some(W1::Decide(q)) => Ok(Some(q)),
+            Some(W1::Refuse(c)) => Err(NvStxError::builder(c).build()),
+            Some(W1::Ambiguous) => Err(ambiguous(req.commit_id)),
+        }
+    }
+
+    async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
+        self.released
+            .borrow_mut()
+            .push((req.reservation, req.anchor));
+        Ok(Released::Released)
     }
 }
 
@@ -2067,6 +2136,95 @@ mod bed_rerun {
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
                 ev(Event::FinalValidationPermit(permit_abc())),
             ]);
+        }
+
+        /// SEAM-21 slice 2 W1 (R3), DENY: a PUT whose growth does not fit its bucket's `logical_total_bytes` ceiling is
+        /// FAILED with `ADM_QUOTA_EXCEEDED` (kind quota_exceeded: S3 403 QuotaExceeded) before `Accepted`: no window
+        /// read, nothing published, nothing to release. ALLOW: a PUT that fits commits, and its publication carries
+        /// W1's decision to E8 (R4); an unlimited bucket's carries none.
+        #[test]
+        fn w1_refuses_a_put_over_its_bucket_quota_before_accepted_and_one_under_it_commits() {
+            use nv_stx_errors::map::s3::{S3Resource, to_s3};
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher =
+                Pub::new(Then::Commit).with_w1(W1::Refuse(nv_stx_errors::adm::ADM_QUOTA_EXCEEDED));
+            let (r, _) = serve(&mut s, &publisher);
+            let f = r.expect_err("over the ceiling");
+            assert_eq!(f.status, RpcStatus::Failed);
+            assert_eq!(f.error.code(), nv_stx_errors::adm::ADM_QUOTA_EXCEEDED);
+            let m = to_s3(&f.error, S3Resource::Object);
+            assert_eq!((m.code, m.http), ("QuotaExceeded", 403));
+            assert!(s.sent.is_empty(), "no Accepted");
+            assert_eq!(s.inbox.len(), 3, "no window read");
+            assert!(publisher.seen.borrow().is_empty(), "nothing published");
+            assert!(publisher.released.borrow().is_empty());
+
+            for w1 in [None, Some(W1::Decide(reserved_quota(3)))] {
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let mut publisher = Pub::new(Then::Commit);
+                publisher.w1 = w1;
+                let (r, _) = serve(&mut s, &publisher);
+                assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+                let carried = w1.map(|_| reserved_quota(3));
+                assert_eq!(*publisher.quotas.borrow(), vec![carried]);
+                assert!(
+                    publisher.released.borrow().is_empty(),
+                    "a committed PUT keeps its bytes"
+                );
+            }
+        }
+
+        /// SEAM-21 slice 2 R5: a reserved PUT refused at its publication releases its reservation once (anchored on its
+        /// own CommitId); an unresolved ambiguous publication (IO_COMMIT_AMBIGUOUS, marker absent) keeps it (its holder
+        /// is not fenced); an ambiguous W1 commit refuses the PUT before Accepted (503-class, never "unknown") and
+        /// releases what may have landed.
+        #[test]
+        fn a_refused_put_releases_its_reservation_and_an_ambiguous_one_keeps_it() {
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Fail(io::IO_PRECONDITION_FAILED))
+                .with_w1(W1::Decide(reserved_quota(3)));
+            let (r, _) = serve(&mut s, &publisher);
+            assert_eq!(r.unwrap_err().error.code(), io::IO_PRECONDITION_FAILED);
+            let released = publisher.released.borrow().clone();
+            assert_eq!(released.len(), 1, "{released:?}");
+            assert_eq!(released[0].0, reservation_id());
+            let Some(Event::Accepted(a)) = s.sent.first().and_then(|e| e.event.clone()) else {
+                panic!("Accepted first");
+            };
+            assert_eq!(
+                released[0].1.as_bytes().to_vec(),
+                a.commit_id,
+                "anchored on the PUT's commit"
+            );
+
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher =
+                Pub::new(Then::Ambiguous(Mark::Absent)).with_w1(W1::Decide(reserved_quota(3)));
+            let (r, _) = serve(&mut s, &publisher);
+            assert_eq!(r.unwrap_err().error.code(), io::IO_COMMIT_AMBIGUOUS);
+            assert!(
+                publisher.released.borrow().is_empty(),
+                "an open outcome is not released"
+            );
+
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit).with_w1(W1::Ambiguous);
+            let (r, _) = serve(&mut s, &publisher);
+            let f = r.unwrap_err();
+            assert_eq!(f.status, RpcStatus::AuthorityUnavailable);
+            assert_eq!(f.error.code(), md::MD_AUTHORITY_UNAVAILABLE);
+            assert!(s.sent.is_empty(), "no Accepted");
+            assert!(publisher.seen.borrow().is_empty(), "nothing published");
+            assert_eq!(
+                publisher.released.borrow().len(),
+                1,
+                "what may have landed is released"
+            );
         }
 
         /// D36 (c), nv-stx8 C3/C6 and nv-stx's item 4. ALLOW: a PUT that declared one early window, held by the
