@@ -197,7 +197,7 @@ fn allow_a_subject_signing_its_challenge_is_verified() {
             assert_eq!(v.auth_time_ms, NOW);
             assert!(v.expires_at_ms > NOW);
             assert_eq!(v.aal, 1);
-            // SEAM-14 §3.6 FactorSet: bit 1 `public_key`, never bit 0 `password`
+            // §3.6 FactorSet: bit 1 `public_key`, never bit 0 `password`
             assert_eq!(v.factors, 1 << 1);
             assert_eq!(v.evidence_digest.len(), 32);
         }
