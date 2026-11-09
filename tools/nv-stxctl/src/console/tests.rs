@@ -25,6 +25,8 @@ use super::*;
 use crate::profile::{Env, parse, run as run_invocation};
 use crate::remote::process_owns;
 
+mod cache;
+
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn tmp(tag: &str) -> PathBuf {

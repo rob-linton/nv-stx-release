@@ -167,6 +167,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console packages cache`: `GET /v1/system/package-cache`.
     PackagesCache,
+    /// `console packages cache evict <sha256:hex>`: `DELETE /v1/system/package-cache/{digest}` ([`cache`]).
+    PackagesCacheEvict(String),
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
@@ -218,6 +220,7 @@ impl ConsoleCommand {
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
                 | Self::Jobs(jobs::JobsCommand::Deploy { .. })
+                | Self::PackagesCacheEvict(_)
         )
     }
 }
@@ -493,6 +496,9 @@ pub(crate) fn parse_argv_with(
             resume: resume.map(str::to_owned),
         },
         ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
+        ["console", "packages", "cache", "evict", d] => {
+            ConsoleCommand::PackagesCacheEvict(cache::digest(d)?)
+        }
         ["console", "administrators", rest @ ..] => ConsoleCommand::Administrators(admins::parse(
             rest,
             role_flag.take(),
@@ -568,7 +574,8 @@ pub(crate) fn parse_argv_with(
                  `console devices show|remove <node_id>`, `console devices set <node_id> \
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
                  `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
-                 <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
+                 <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console packages cache evict \
+                 <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
@@ -940,6 +947,7 @@ pub(crate) fn run(
             format!("{REGISTERED_DEVICES_PATH}/{node_id}"),
             Vec::new(),
         )),
+        ConsoleCommand::PackagesCacheEvict(d) => Some(("DELETE", cache::evict_path(d), Vec::new())),
         _ => None,
     };
     if let Some((method, path, payload)) = mutation {
@@ -970,7 +978,8 @@ pub(crate) fn run(
         // answered above
         ConsoleCommand::DevicesRevoke { .. }
         | ConsoleCommand::DevicesRemove(_)
-        | ConsoleCommand::PackagesUpload { .. } => {
+        | ConsoleCommand::PackagesUpload { .. }
+        | ConsoleCommand::PackagesCacheEvict(_) => {
             return EXIT_INTERNAL;
         }
         ConsoleCommand::AuthorizationsList { user_code: None } => {
@@ -1099,6 +1108,7 @@ pub(crate) fn run(
 }
 
 mod admins;
+mod cache;
 mod devices_set;
 mod grant_writes;
 mod groups;

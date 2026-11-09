@@ -61,6 +61,7 @@ use crate::store::{Accounts, ConsoleStore};
 pub(crate) mod actions;
 pub(crate) mod admins;
 pub(crate) mod audit;
+pub(crate) mod cache_evict;
 pub(crate) mod channel;
 pub(crate) mod desired;
 pub(crate) mod dev;
@@ -782,6 +783,14 @@ async fn route<S: AsyncRead + Unpin>(
             Ok(false) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
+    if let Some(rest) = head
+        .target
+        .strip_prefix(packages::PACKAGE_CACHE_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        return cache_evict::route(&head, rest, &session, console).await;
     }
     // WP-D1-14 slice 7: the package uploads and cache
     if head

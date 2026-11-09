@@ -183,6 +183,13 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         false,
     ),
     row("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+    // WP-D3-29 (§3.16.4): evicting one entry is `console:packages.admin`, never a read
+    row(
+        "DELETE",
+        "/v1/system/package-cache/*",
+        PACKAGES_ADMIN,
+        false,
+    ),
     // WP-D1-02 slice 1 (§3.22): a job's create, list and detail are `console:jobs.run`; its per-card states are
     // `console:jobs.read`, a read
     row("GET", "/v1/system/deployment-jobs", JOBS_RUN, false),
@@ -507,6 +514,12 @@ mod tests {
             "/v1/system/deployment-jobs/dj_x/devices",
             JOBS_READ,
             true,
+        ),
+        (
+            "DELETE",
+            "/v1/system/package-cache/sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            PACKAGES_ADMIN,
+            false,
         ),
     ];
 

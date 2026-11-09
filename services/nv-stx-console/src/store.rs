@@ -38,6 +38,8 @@
 //!   SHA-256 of the previous payload; a broken chain fails the open). Payload v1 is the legacy interim JSON of WP-D1-01
 //!   task 4 (a development bed only): read explicitly as legacy, never written again, never a C1 event. Every other
 //!   family is payload v1. No secret, grant bytes or credential.
+//! - `0xC014` `cache_evicted` (append; WP-D3-29): removes the `0xC00D` entry of one artifact digest
+//!   ([`cache_evict`]), JSON. A later `0xC00D` for the digest adds the entry again.
 //! - `0xC012` `package_source` (upsert by `po`, tombstone on delete; WP-D3-29 task 2): a package source, JSON
 //!   ([`sources`]).
 //!
@@ -65,8 +67,10 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+mod cache_evict;
 mod enrollment;
 pub(crate) mod groups;
+pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
 pub(crate) mod sources;
 pub(crate) mod trust;
 pub(crate) use enrollment::{
@@ -114,6 +118,8 @@ pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
 pub(crate) const REC_DEPLOYMENT_JOB: u16 = 0xC00E;
 /// One card's rollout in a job (SEAM-23 §3.18.2 `device_rollout`, upsert by (`dj`, `node_id`); JSON payload).
 pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
+/// A package-cache eviction (SEAM-23 §3.16.4; JSON payload, WP-D3-29): removes the `0xC00D` entry of its digest.
+pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
 /// A package source (SEAM-23 §3.16.1, upsert by `po`; JSON payload, WP-D3-29 task 2).
 pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
 /// The only payload version slice 1 writes or reads.
@@ -510,6 +516,7 @@ impl ConsoleStore {
                             | REC_PACKAGE_CACHE
                             | REC_DEPLOYMENT_JOB
                             | REC_DEVICE_ROLLOUT
+                            | REC_CACHE_EVICTED
                             | REC_PACKAGE_SOURCE,
                             true,
                         ) => enrollment.apply(
