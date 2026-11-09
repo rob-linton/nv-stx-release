@@ -332,6 +332,9 @@ async fn delete_named<T: GuardedTxn + Send>(
                     etag: s.etag.clone(),
                     last_modified_ns: s.committed_at_ns,
                     storage_class: 1,
+                    // S6.23 A2: the version row does not say whether its stamp was a raw TSO, so the key's next
+                    // one-sync PUT takes two-sync
+                    tso_ordered: false,
                 }),
                 head_revision,
                 last_commit_id: req.commit_id.as_bytes().to_vec(),
@@ -382,21 +385,6 @@ async fn delete_named<T: GuardedTxn + Send>(
             root: root.clone(),
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        events.push(ev);
-    }
-    if let (Some(id), true) = (
-        req.removed_event_id,
-        version.record.kind == EntryKind::Object as i32,
-    ) {
-        let r = removed_event::Removed {
-            bucket: req.bucket,
-            key: req.key.clone(),
-            generation: req.generation,
-            length: version.record.logical_length,
-            content_type: version.record.content_type.clone(),
-        };
-        let ev = removed_event::draft(req.ctx, id, req.commit_id, req.now_ns, &r)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         events.push(ev);
     }

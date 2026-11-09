@@ -65,7 +65,7 @@ impl Feature {
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 23] = [
+    pub const ALL: [Feature; 24] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,

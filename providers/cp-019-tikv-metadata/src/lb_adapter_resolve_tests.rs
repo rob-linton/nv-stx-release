@@ -1022,6 +1022,7 @@ fn a_named_version_reads_only_while_it_is_live() {
                     etag: vec![],
                     last_modified_ns: 1,
                     storage_class: 0,
+                    tso_ordered: false,
                 }),
                 // the value header's record_revision (`encode_owned` writes 1)
                 head_revision: 1,
