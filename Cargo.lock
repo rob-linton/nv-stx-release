@@ -2012,6 +2012,7 @@ dependencies = [
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
+ "nv-stx-cp-020-rack-telemetry",
  "nv-stx-cp-023-admin",
  "nv-stx-errors",
  "nv-stx-extension-api",

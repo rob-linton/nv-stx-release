@@ -327,6 +327,19 @@ Notes:
   recovery routes (ADMIN §1.1 L40); a plugin does not need its own HTTP server or listener (PCFG L13).
 - [PROPOSED] Multiple instances of one service on one card (development: two `nv-stx-lb` processes for
   multipart-across-members tests, SEAM-07 §9) use explicit `ListenerOverride` ports; there is no automatic offset.
+- [PROPOSED] `console.pdk.local` (0x0051) as built (#1276, WP-D1-01 T7, lane nv-stx4; on main through combined B
+  6685fa674; `services/nv-stx-console/src/api/local.rs`):
+  - **Binder.** Only a `role = pdk` console binds it, and that console refuses to start when it cannot.
+  - **Socket.** `<state_dir>/run/pdk.sock` under the console's own state directory (not the card's `/run/nv-stx/`),
+    an `AF_UNIX` stream at mode 0600. It is bound through `bind_unix` (§3.4 u1-u8) from a `ListenerSpec` the console
+    builds itself (`ProfileSelected("pdk")`). The row is not yet in `net-listeners.v1.toml` or §3.3.1.
+  - **Directory.** The console creates `run/` 0700 and refuses to start unless `run/` is a directory of its own uid
+    with no group or other bits.
+  - **Peer.** A connection is served only when its sealed `SO_PEERCRED` uid (INV-NET-39) is the console's own;
+    another uid is closed with nothing served. The peer check is in addition to the console session, never instead
+    of it: the socket serves `console.api`'s routes under the same bearer rules, so a same-uid connection without a
+    valid bearer gets 401.
+  - **Not built.** The stdio form of the row.
 
 ```rust
 // crates/nv-stx-net/src/registry.rs
