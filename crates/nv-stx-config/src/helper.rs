@@ -12,9 +12,18 @@
 //!             "expected_release": "sha256:…"}}
 //! ```
 //!
-//! This slice (S1.18 slice 2a) carries the `unit_control` verb only; core-update's fields join as another verb of the
-//! same envelope. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
-//! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, and a zero `journal_seq` or epoch are refused.
+//! The verbs are `unit_control` (S1.18 slice 2a), `install_release` and `activate_generation` (S1.7, SEAM-19 owner
+//! rulings Q1-Q3 of 10 November 2026):
+//!
+//! ```json
+//! {"verb": "install_release", "artifact": "sha256:<hex>"}
+//! {"verb": "activate_generation", "target": {"installation": "cp-023"}, "artifact": "sha256:<hex>", "generation": 0}
+//! ```
+//!
+//! Neither new verb carries a path (no `staged_dir`): the helper derives every path from `artifact` and the closed
+//! instance list. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
+//! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, a target other than a hostable installation, a
+//! `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
 //! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
 
 use std::fmt;
@@ -115,7 +124,49 @@ impl FromStr for UnitName {
     }
 }
 
-/// The request's action. Only `unit_control` in this slice.
+/// The largest `generation` a request may carry: 2^53 - 1, the largest integer every JSON reader holds exactly.
+pub const MAX_GENERATION: u64 = (1 << 53) - 1;
+
+/// A provider instance of the closed [`HOSTABLE_PROVIDERS`] list, holding the list's own `&'static str`: an instance
+/// is never text taken from a request.
+///
+/// [`HOSTABLE_PROVIDERS`]: crate::bootstrap::HOSTABLE_PROVIDERS
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedInstance(&'static str);
+
+impl HostedInstance {
+    /// The instance name, as the closed list spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl FromStr for HostedInstance {
+    type Err = RequestInvalid;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // SEAM-19 INV-DEP-34: the instance is an entry of the compiled list, never the request's text
+        crate::bootstrap::HOSTABLE_PROVIDERS
+            .iter()
+            .copied()
+            .find(|i| *i == s)
+            .map(Self)
+            .ok_or(RequestInvalid(
+                "target installation is not a hostable provider",
+            ))
+    }
+}
+
+/// What `ActivateGeneration` activates (SEAM-19 owner ruling Q2 of 10 November 2026): an installation keyed by its
+/// instance. `Role` is reserved and refused in v1, so it has no variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationTarget {
+    /// `installations/<instance>/`.
+    Installation(HostedInstance),
+}
+
+/// The request's action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelperAction {
     /// Start, stop, restart or reload one nv-stx unit.
@@ -129,6 +180,21 @@ pub enum HelperAction {
         /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit.
         instance_token: Option<String>,
     },
+    /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2). No path: the
+    /// helper derives `packages/staged/<artifact>/` and `<artifact>.manifest.json` itself (owner ruling Q1).
+    InstallRelease {
+        /// The verified artifact.
+        artifact: ArtifactDigest,
+    },
+    /// Point `installations/<instance>/active` at `releases/<hex>` and advance its generation (§3.17 step 3).
+    ActivateGeneration {
+        /// What to activate.
+        target: ActivationTarget,
+        /// The installed release.
+        artifact: ArtifactDigest,
+        /// The generation the agent expects is current (`n`); the helper writes `n + 1`.
+        generation: u64,
+    },
 }
 
 impl HelperAction {
@@ -137,6 +203,8 @@ impl HelperAction {
     pub const fn verb(&self) -> &'static str {
         match self {
             Self::UnitControl { .. } => "unit_control",
+            Self::InstallRelease { .. } => "install_release",
+            Self::ActivateGeneration { .. } => "activate_generation",
         }
     }
 }
@@ -189,6 +257,21 @@ enum RawAction {
         #[serde(default)]
         instance_token: Option<String>,
     },
+    InstallRelease {
+        artifact: String,
+    },
+    ActivateGeneration {
+        target: RawTarget,
+        artifact: String,
+        generation: u64,
+    },
+}
+
+/// `{"installation": <instance>}`; any other member (a reserved `role`) is refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTarget {
+    installation: String,
 }
 
 fn text<T: FromStr>(s: &str, rule: &'static str) -> Result<T, RequestInvalid> {
@@ -236,6 +319,23 @@ impl HelperRequest {
                         "expected_release is not an artifact digest",
                     )?,
                     instance_token,
+                }
+            }
+            RawAction::InstallRelease { artifact } => HelperAction::InstallRelease {
+                artifact: text(&artifact, "artifact is not an artifact digest")?,
+            },
+            RawAction::ActivateGeneration {
+                target,
+                artifact,
+                generation,
+            } => {
+                if generation > MAX_GENERATION {
+                    return Err(RequestInvalid("generation is larger than 2^53 - 1"));
+                }
+                HelperAction::ActivateGeneration {
+                    target: ActivationTarget::Installation(target.installation.parse()?),
+                    artifact: text(&artifact, "artifact is not an artifact digest")?,
+                    generation,
                 }
             }
         };
@@ -315,7 +415,12 @@ impl HelperResult {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)] // test module; SEAM-01 §3.11
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )] // test module; SEAM-01 §3.11
     use super::*;
     use serde_json::json;
 
@@ -345,7 +450,10 @@ mod tests {
             op,
             expected_release,
             instance_token,
-        } = r.action;
+        } = r.action
+        else {
+            panic!("not unit_control");
+        };
         assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
         assert_eq!(op, UnitOp::Start);
         assert_eq!(expected_release.0, [0xab; 32]);
@@ -360,7 +468,9 @@ mod tests {
         ] {
             let mut d = doc();
             d["action"]["op"] = json!(w);
-            let HelperAction::UnitControl { op, .. } = parse(&d).unwrap().action;
+            let HelperAction::UnitControl { op, .. } = parse(&d).unwrap().action else {
+                panic!("not unit_control");
+            };
             assert_eq!((op, op.as_str()), (o, w));
         }
     }
@@ -383,7 +493,7 @@ mod tests {
         }
         for (k, bad) in [
             ("verb", json!("core_update")),
-            ("verb", json!("install_release")),
+            ("verb", json!("remove_release")),
             ("unit", json!("sshd.service")),
             ("unit", json!("nv-stx-agent.timer")),
             ("unit", json!("nv-stx-Provider@cp-023.socket")),
@@ -415,6 +525,133 @@ mod tests {
         // PRESERVE: the same text without the duplicate reads
         let one = dup.replacen(&format!("\"schema\":\"{REQUEST_SCHEMA}\","), "", 1);
         assert!(HelperRequest::parse(one.as_bytes()).is_ok());
+    }
+
+    fn with_action(action: serde_json::Value) -> serde_json::Value {
+        let mut d = doc();
+        d["action"] = action;
+        d
+    }
+
+    fn install() -> serde_json::Value {
+        json!({"verb": "install_release", "artifact": format!("sha256:{}", "ab".repeat(32))})
+    }
+
+    fn activate() -> serde_json::Value {
+        json!({"verb": "activate_generation", "target": {"installation": "cp-023"},
+               "artifact": format!("sha256:{}", "ab".repeat(32)), "generation": 0})
+    }
+
+    #[test]
+    fn ct_dep_40_install_release_and_activate_generation_read() {
+        let r = parse(&with_action(install())).unwrap();
+        assert_eq!(r.action.verb(), "install_release");
+        assert_eq!(
+            r.action,
+            HelperAction::InstallRelease {
+                artifact: ArtifactDigest([0xab; 32])
+            }
+        );
+        for (inst, gen_) in [("cp-023", 0u64), ("cp-020", 7), ("cp-023", MAX_GENERATION)] {
+            let mut a = activate();
+            a["target"]["installation"] = json!(inst);
+            a["generation"] = json!(gen_);
+            let r = parse(&with_action(a)).unwrap();
+            assert_eq!(r.action.verb(), "activate_generation");
+            let HelperAction::ActivateGeneration {
+                target: ActivationTarget::Installation(i),
+                artifact,
+                generation,
+            } = r.action
+            else {
+                panic!("not activate_generation");
+            };
+            assert_eq!(
+                (i.as_str(), artifact, generation),
+                (inst, ArtifactDigest([0xab; 32]), gen_)
+            );
+            // the instance is a closed-list entry (its `&'static str` is the list's, by type, never the request's)
+            assert!(crate::bootstrap::HOSTABLE_PROVIDERS.contains(&i.as_str()));
+        }
+    }
+
+    #[test]
+    fn ct_dep_40_install_and_activate_refuse_every_other_shape() {
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        // Q1: no staged_dir (or any path) in v1
+        let mut a = install();
+        a["staged_dir"] = json!("/var/lib/nv-stx/packages/staged/x");
+        cases.push(a);
+        let mut a = activate();
+        a["staged_dir"] = json!("x");
+        cases.push(a);
+        for mut a in [install(), activate()] {
+            a["artifact"] = json!(format!("sha256:{}", "AB".repeat(32)));
+            cases.push(a.clone());
+            a["artifact"] = json!("ab".repeat(32));
+            cases.push(a.clone());
+            a.as_object_mut().unwrap().remove("artifact");
+            cases.push(a);
+        }
+        for bad in [
+            json!(-1),
+            json!(MAX_GENERATION + 1),
+            json!(u64::MAX),
+            json!(1.5),
+            json!("1"),
+        ] {
+            let mut a = activate();
+            a["generation"] = bad;
+            cases.push(a);
+        }
+        // Q2: an installation off the closed list, a path-like name, the reserved role kind, an extra member
+        for t in [
+            json!({"installation": "cp-099"}),
+            json!({"installation": "../x"}),
+            json!({"installation": "cp-023/../cp-020"}),
+            json!({"installation": "CP-023"}),
+            json!({"role": "nv-stx-lb"}),
+            json!({"installation": "cp-023", "role": "nv-stx-lb"}),
+            json!({}),
+            json!("cp-023"),
+        ] {
+            let mut a = activate();
+            a["target"] = t;
+            cases.push(a);
+        }
+        let mut a = activate();
+        a.as_object_mut().unwrap().remove("generation");
+        cases.push(a);
+        // a unit_control member on the new verbs
+        let mut a = install();
+        a["unit"] = json!("nv-stx-provider@cp-023.socket");
+        cases.push(a);
+        for (i, c) in cases.iter().enumerate() {
+            assert!(
+                parse(&with_action(c.clone())).is_err(),
+                "case {i} was accepted: {c}"
+            );
+        }
+        // PRESERVE: the unchanged fixtures still read
+        assert!(parse(&with_action(install())).is_ok());
+        assert!(parse(&with_action(activate())).is_ok());
+    }
+
+    #[test]
+    fn the_entrypoint_table_covers_the_hostable_list_in_order() {
+        let names: Vec<&str> = crate::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(names, crate::bootstrap::HOSTABLE_PROVIDERS);
+        assert_eq!(
+            crate::bootstrap::interim_provider_entrypoint("cp-023"),
+            Some("nv-stx-cp-023-admin")
+        );
+        assert_eq!(
+            crate::bootstrap::interim_provider_entrypoint("cp-099"),
+            None
+        );
     }
 
     #[test]
