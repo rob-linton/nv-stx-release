@@ -657,13 +657,21 @@ pub(crate) fn prepare_serving(
         .map_err(|_| tls_err("the tls.console configuration was refused"))?;
     let packages = api::packages::Packages::open(state_dir, &store)
         .map_err(|e| Failure(EX_CONFIG, format!("console package cache: {e}")))?;
-    let console =
-        api::Console::new(store, policy, now_ms, public, issuer, packages).ok_or_else(|| {
-            Failure(
-                EX_SOFTWARE,
-                "the CSPRNG or the login verifier failed".into(),
-            )
-        })?;
+    let console = api::Console::new(
+        store,
+        policy,
+        now_ms,
+        public,
+        issuer,
+        packages,
+        state_dir.to_path_buf(),
+    )
+    .ok_or_else(|| {
+        Failure(
+            EX_SOFTWARE,
+            "the CSPRNG or the login verifier failed".into(),
+        )
+    })?;
     Ok((Arc::new(console), Arc::new(cfg), leaf))
 }
 
