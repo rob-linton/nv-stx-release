@@ -2128,6 +2128,7 @@ fn job_family_keys_validate_against_the_registry() {
 const S625F_OWN: &str = "dev-gate/object.committed";
 
 /// A forged OutboxEvent row whose key names any namespace (the shape of [`RogueHead`]).
+#[derive(Debug)]
 struct RogueOutbox(outbox::OutboxEvent);
 
 impl Record for RogueOutbox {
