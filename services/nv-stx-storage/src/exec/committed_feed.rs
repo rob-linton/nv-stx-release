@@ -53,7 +53,7 @@ use nv_stx_types::id::{
 };
 
 use super::entropy::OsEntropy;
-use super::jobs::{JobInput, Jobs};
+use super::jobs::{Finish, JobInput, Jobs};
 use super::spans::{self, ExecSpans};
 use nv_stx_metadata::records::job::JobState;
 
@@ -130,6 +130,20 @@ pub(crate) struct FeedRun {
     pub(crate) delivered: usize,
     pub(crate) retried: usize,
     pub(crate) failed: usize,
+    /// (Slice 4) Events whose job ended with a recorded outcome other than success (dead-letter, cancelled): consumed
+    /// and accounted for by the job, not delivered.
+    pub(crate) recorded: usize,
+}
+
+/// What came of one event's job ([`CommittedFeed::deliver_job`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// Its job succeeded: delivered.
+    Delivered,
+    /// Its job ended `dead-letter` or `cancelled`: the outcome is on the durable job, and the cursor moves past it.
+    Recorded,
+    /// Not settled: delivered again later.
+    Retry,
 }
 
 /// The `object.committed` consumer: the namespaces and partitions queued for delivery and the delivery port.
@@ -213,7 +227,9 @@ impl CommittedFeed {
 
     /// WP-D2-04 task 2: `ev`, at `order` of `partition`, delivered as one HookDelivery job (module doc, step 2). The
     /// event is delivered only once its job is `running` under this holder's lease, and counts as delivered only when the
-    /// job finished `succeeded` under that lease; every refused or failed step leaves it to be delivered again.
+    /// job finished `succeeded` under that lease. (Slice 4) A job that ended `dead-letter` (its attempts spent, or
+    /// refused for good) or `cancelled` is [`Settled::Recorded`]: the event is accounted for by that durable job and the
+    /// partition moves past it. Every other refused or failed step leaves it to be delivered again.
     #[allow(
         clippy::too_many_arguments,
         reason = "one call site; the page's scope, bucket and position"
@@ -227,10 +243,10 @@ impl CommittedFeed {
         partition: u16,
         order: u64,
         ev: &CommittedEvent,
-    ) -> Delivery {
+    ) -> Settled {
         let Some(jobs) = self.jobs.as_ref() else {
             tracing::warn!("object.committed feed: no job coordinator; not delivered");
-            return Delivery::Retry;
+            return Settled::Retry;
         };
         let at = (ns, partition, order);
         let known = self.pending.lock().ok().and_then(|p| p.get(&at).copied());
@@ -254,7 +270,7 @@ impl CommittedFeed {
                     }
                     Err(e) => {
                         tracing::warn!(code = %e.code(), "object.committed feed: the event's job was not enqueued");
-                        return Delivery::Retry;
+                        return Settled::Retry;
                     }
                 }
             }
@@ -264,19 +280,23 @@ impl CommittedFeed {
             Err(_) => {
                 // a job whose finish committed although its commit answered an error is not claimable again: it is
                 // delivered, so the partition moves on instead of stopping at it (review M1)
-                if let Ok(Some(j)) = jobs.read(md, scope, job).await
-                    && j.job_state() == Some(JobState::Succeeded)
-                {
-                    if let Ok(mut p) = self.pending.lock() {
-                        p.remove(&at);
-                    }
-                    return Delivery::Delivered;
+                let ended = match jobs.read(md, scope, job).await {
+                    Ok(Some(j)) => match j.job_state() {
+                        Some(JobState::Succeeded) => Some(Settled::Delivered),
+                        // slice 4: a recorded outcome, not a lost event
+                        Some(JobState::DeadLetter | JobState::Cancelled) => Some(Settled::Recorded),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(settled) = ended {
+                    return settled;
                 }
-                return Delivery::Retry;
+                return Settled::Retry;
             }
         };
         if jobs.heartbeat(md, scope, bucket, &lease).await.is_err() {
-            return Delivery::Retry;
+            return Settled::Retry;
         }
         let (delivery, outcome) = self.deliver_one(ev);
         // the checkpoint records what the observer answered; a lease lost meanwhile refuses it, and the event is then
@@ -286,18 +306,21 @@ impl CommittedFeed {
             .await
             .is_err()
         {
-            return Delivery::Retry;
+            return Settled::Retry;
         }
-        let done = delivery == Delivery::Delivered;
-        match jobs.finish(md, scope, bucket, &lease, done).await {
-            Ok(JobState::Succeeded) => {
-                if let Ok(mut p) = self.pending.lock() {
-                    p.remove(&at);
-                }
-                Delivery::Delivered
-            }
-            Ok(_) | Err(_) => Delivery::Retry,
-        }
+        let how = if delivery == Delivery::Delivered {
+            Finish::Done
+        } else {
+            Finish::Retry(outcome)
+        };
+        let settled = match jobs.finish(md, scope, bucket, &lease, how).await {
+            Ok(JobState::Succeeded) => Settled::Delivered,
+            Ok(JobState::DeadLetter) => Settled::Recorded,
+            Ok(_) | Err(_) => return Settled::Retry,
+        };
+        // the event's job stays in `pending` until the cursor has moved past it ([`Self::drain_page`]), so a failed
+        // cursor commit settles it again from its durable job and never enqueues a second one (review M4)
+        settled
     }
 
     /// A fresh `object.committed` event ID for one publication (SEAM-02 0x0022, the storage kernel's); `None` when the
@@ -500,8 +523,9 @@ impl CommittedFeed {
                     .deliver_job(md, scope, bucket, ns, partition, *order, ev)
                     .await
                 {
-                    Delivery::Delivered => run.delivered = run.delivered.saturating_add(1),
-                    Delivery::Retry => {
+                    Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
+                    Settled::Recorded => run.recorded = run.recorded.saturating_add(1),
+                    Settled::Retry => {
                         stopped = true;
                         break;
                     }
@@ -509,9 +533,13 @@ impl CommittedFeed {
             }
             last = *order;
         }
-        // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads)
+        // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads); only
+        // once that commits are the settled events' jobs forgotten
         if last > acked {
             self.advance(md, scope, bucket, &ck, acked, last).await?;
+            if let Ok(mut p) = self.pending.lock() {
+                p.retain(|&(n, q, o), _| !(n == ns && q == partition && o > acked && o <= last));
+            }
         }
         Ok(if stopped {
             Drained::Stopped
