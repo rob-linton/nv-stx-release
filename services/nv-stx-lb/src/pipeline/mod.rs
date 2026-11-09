@@ -423,6 +423,15 @@ fn root_trace(request_id: &RequestId, flags: TraceFlags) -> [u8; 32] {
     .encode()
 }
 
+/// R4 (bed_spans): the child class of one policy-state read, by where it was answered from.
+fn policy_read_class(cached: bool) -> &'static str {
+    if cached {
+        "lb.policy.cached"
+    } else {
+        "lb.policy.fetched"
+    }
+}
+
 /// The span ID of the lb's root span of a request: the last 8 of its `RequestId`'s 16 CSPRNG bytes (SEAM-02 §3.2), never
 /// all zero (W3C: an all-zero span ID is invalid), so the envelope's `parent_span_id` and the lb's own span line name the
 /// same span without per-request state.
@@ -998,12 +1007,18 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut from_cache = false;
         let authz_timer = crate::bed_spans::Timer::start();
         let read = authz::read_policy_state_via(cache, hints, &self.meta, &header, ev, bucket, key);
+        // R4 (bed_spans): the policy-state read alone, named by where it was answered from (the cache or C2)
+        let read_timer = crate::bed_spans::Timer::start();
         let decided = match read.await {
             Ok((answer, cached)) => {
+                read_timer.end(policy_read_class(cached), true);
                 from_cache = cached;
                 authz::decide(&parts, &answer)
             }
-            Err(code) => Err(code),
+            Err(code) => {
+                read_timer.end(policy_read_class(false), false);
+                Err(code)
+            }
         };
         // A refusal decided from a cached answer is never final: the slot is dropped and the request decided once
         // more from a fresh read, which alone may refuse it
@@ -1013,9 +1028,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                 from_cache = false;
                 let read =
                     authz::read_policy_state_via(cache, None, &self.meta, &header, ev, bucket, key);
+                let read_timer = crate::bed_spans::Timer::start();
                 match read.await {
-                    Ok((answer, _)) => authz::decide(&parts, &answer),
-                    Err(code) => Err(code),
+                    Ok((answer, cached)) => {
+                        read_timer.end(policy_read_class(cached), true);
+                        authz::decide(&parts, &answer)
+                    }
+                    Err(code) => {
+                        read_timer.end(policy_read_class(false), false);
+                        Err(code)
+                    }
                 }
             }
             (d, _) => d,

@@ -1068,6 +1068,10 @@ fn authorized_peer(
 }
 
 impl ExecServe for ExecHost {
+    fn spans(&self) -> Option<Arc<super::spans::ExecSpans>> {
+        Some(Arc::clone(&self.spans))
+    }
+
     fn open(
         self: Arc<Self>,
         lb: LbExecPeer,
