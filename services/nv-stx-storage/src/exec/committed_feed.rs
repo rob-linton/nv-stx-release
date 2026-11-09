@@ -415,25 +415,26 @@ impl CommittedFeed {
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
         let now = self.jobs.as_ref().map_or(0, Jobs::clock);
         let revive_due = |s: &Space| self.jobs.is_some() && s.revive_at.is_some_and(|t| now >= t);
-        type Work = (NsKey, RequestContext, BucketId, Vec<u16>, bool, bool);
-        let work: Vec<Work> = match self.spaces.lock() {
-            Ok(mut spaces) => spaces
-                .iter_mut()
-                .filter(|(_, s)| !s.dirty.is_empty() || revive_due(s))
-                .map(|(ns, s)| {
-                    let revive = revive_due(s);
-                    (
-                        *ns,
-                        s.ctx.clone(),
-                        s.bucket,
-                        std::mem::take(&mut s.dirty).into_iter().collect(),
-                        s.resumed,
-                        revive,
-                    )
-                })
-                .collect(),
-            Err(_) => return FeedRun::default(),
-        };
+        // no type alias over RequestContext: CT-WS-64 refuses one (INV-WS-40, INV-DM-32)
+        let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>, bool, bool)> =
+            match self.spaces.lock() {
+                Ok(mut spaces) => spaces
+                    .iter_mut()
+                    .filter(|(_, s)| !s.dirty.is_empty() || revive_due(s))
+                    .map(|(ns, s)| {
+                        let revive = revive_due(s);
+                        (
+                            *ns,
+                            s.ctx.clone(),
+                            s.bucket,
+                            std::mem::take(&mut s.dirty).into_iter().collect(),
+                            s.resumed,
+                            revive,
+                        )
+                    })
+                    .collect(),
+                Err(_) => return FeedRun::default(),
+            };
         let mut run = FeedRun::default();
         for (ns, ctx, bucket, partitions, resumed, revive) in work {
             // slice 6: this namespace's backlog is what its partitions add to the run's
