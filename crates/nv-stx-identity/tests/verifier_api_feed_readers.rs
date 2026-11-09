@@ -43,6 +43,10 @@ fn tmp() -> Tmp {
     Tmp(base)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the leaves must be valid on the clock the verifier judges them with (UnixTime::now)"
+)]
 fn now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
