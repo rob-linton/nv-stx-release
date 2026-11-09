@@ -1,11 +1,21 @@
-//! The CP-020 provider process's side of `nvpv/1` (SEAM-16 §3.19.5; WP-D3-21 slice 1): the environment the agent
-//! writes through the unit, the socket-activation name of its listener (SEAM-19 §3.9 `nv-stx-provider@.socket`), the
-//! accept loop over [`nv_stx_provider_sdk::nvpv::serve`], and the dispatch handler of the family
-//! `nv-stx.telemetry.v1` over the process's one in-memory [`Baseline`].
+//! The CP-020 provider process's side of `nvpv/1` (SEAM-16 §3.19.5; WP-D3-21 slices 1 and 3): the environment the
+//! unit writes, the socket-activation names of its two listeners (SEAM-19 §3.9 `nv-stx-provider@.socket` and
+//! `nv-stx-provider-mgmt@.socket`), the accept loops over [`nv_stx_provider_sdk::nvpv::serve`], and the dispatch
+//! handler of the family `nv-stx.telemetry.v1` over the process's one in-memory [`Baseline`].
 //!
 //! The shape is CP-023's (`providers/cp-023-admin/src/provider.rs`), copied rather than shared; hoisting the common
-//! part into `nv-stx-provider-sdk` is a SEAM-16 follow-up. The process opens no listener of its own and no
-//! `mgmt.sock`: it serves only the socket unit's listener.
+//! part into `nv-stx-provider-sdk` is a SEAM-16 follow-up. The process opens no listener of its own: it serves the
+//! two listeners its socket units pass (WP-D3-21 slice 3; SEAM-16 §3.19.5, OD-EXT-27 (a); SEAM-19 §3.5, §3.9):
+//! - [`FD_NAME`] `nvpv` (`nv-stx-provider@cp-020.socket`, `providers/cp-020/nvpv.sock`, SEAM-12 0x0062): the session
+//!   with its HOSTING data service, nv-stx-lb (SEAM-19 §3.2), the only peer accepted there ([`ENV_HOST_UID`]). Its
+//!   `HELLO` offers `nv-stx.telemetry.v1`. nv-stx-agent is refused there (CT-EXT-80).
+//! - [`MGMT_FD_NAME`] `mgmt` (`nv-stx-provider-mgmt@cp-020.socket`, `provider-mgmt/cp-020/mgmt.sock`, SEAM-12 0x0063):
+//!   the management session with the local nv-stx-agent, the only peer accepted there ([`ENV_AGENT_UID`]). Its
+//!   `HELLO` offers only `nv-stx.mgmt-handler.v1` ([`MGMT_FAMILY`]). Every management `DISPATCH` is answered
+//!   [`NO_METHOD_STATUS`]: the racks routes are a later slice (SEAM-17 §3.20).
+//!
+//! The two uids must differ, so no one account can hold both sessions; the `mgmt` listener is required, like `nvpv`,
+//! because CP-020 declares `nv-stx.mgmt-handler.v1` (a missing one is exit 69).
 //!
 //! Methods of `nv-stx.telemetry.v1` in this slice (the SEAM-18 owner's rulings R6'-R9):
 //! - [`METHOD_CHECKPOINT`] (1): the body is one NVTC frame (layout SEAM-18 §3.20), taken through
@@ -42,11 +52,22 @@ pub const METHOD_RESUME: u16 = 2;
 /// echoes it in `HELLO` and never computes it itself.
 pub const ENV_RELEASE_DIGEST: &str = "NVSTX_PROVIDER_RELEASE_DIGEST";
 
-/// The agent's uid, decimal: the only account whose sessions are served (`SO_PEERCRED`).
+/// The hosting data service's uid (nv-stx-lb, SEAM-19 §3.2), decimal: the only account whose sessions are served on
+/// the `nvpv` listener (`SO_PEERCRED`). Never the agent's: nv-stx-agent is refused on `nvpv.sock` (CT-EXT-80).
 pub const ENV_HOST_UID: &str = "NVSTX_PROVIDER_HOST_UID";
+
+/// nv-stx-agent's uid, decimal: the only account whose sessions are served on the `mgmt` listener (`SO_PEERCRED`,
+/// SEAM-12 0x0063). It must differ from [`ENV_HOST_UID`].
+pub const ENV_AGENT_UID: &str = "NVSTX_PROVIDER_AGENT_UID";
 
 /// The `FileDescriptorName=` of the provider's `nvpv/1` socket.
 pub const FD_NAME: &str = "nvpv";
+
+/// The `FileDescriptorName=` of the provider's management socket (`nv-stx-provider-mgmt@cp-020.socket`).
+pub const MGMT_FD_NAME: &str = "mgmt";
+
+/// The one family offered on the management socket: `(id, major, minor)` (SEAM-16 §3.19.2 `nv-stx.mgmt-handler.v1`).
+pub const MGMT_FAMILY: (&str, u32, u32) = ("nv-stx.mgmt-handler.v1", 1, 0);
 
 /// sysexits(3) `EX_CONFIG`: every environment refusal (SEAM-19 §3.5: 78 is never restarted).
 pub const EX_CONFIG: u8 = 78;
@@ -97,29 +118,55 @@ const fn env_err(variable: &'static str, reason: &'static str) -> EnvError {
 pub struct ProviderConfig {
     /// The admitted release digest it announces in `HELLO`.
     pub release_digest: [u8; 32],
-    /// The agent's uid; a session from any other account is refused.
+    /// The hosting data service's uid; a session on `nvpv` from any other account is refused.
     pub host_uid: u32,
+    /// nv-stx-agent's uid; a session on `mgmt` from any other account is refused.
+    pub agent_uid: u32,
 }
 
 impl ProviderConfig {
-    /// Reads [`ENV_RELEASE_DIGEST`] and [`ENV_HOST_UID`] through `get` (the process environment in `main`).
+    /// Reads [`ENV_RELEASE_DIGEST`], [`ENV_HOST_UID`] and [`ENV_AGENT_UID`] through `get` (the process environment in
+    /// `main`).
     ///
     /// # Errors
-    /// [`EnvError`] naming the variable: absent, a digest that is not 64 lowercase hex characters or is all zero, or
-    /// a uid that is not a decimal `u32`.
+    /// [`EnvError`] naming the variable: absent, a digest that is not 64 lowercase hex characters or is all zero, a
+    /// uid that is not a decimal `u32`, or an agent uid equal to the host uid.
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self, EnvError> {
         let digest =
             get(ENV_RELEASE_DIGEST).ok_or_else(|| env_err(ENV_RELEASE_DIGEST, "is not set"))?;
         let release_digest =
             parse_digest(&digest).map_err(|reason| env_err(ENV_RELEASE_DIGEST, reason))?;
-        let uid = get(ENV_HOST_UID).ok_or_else(|| env_err(ENV_HOST_UID, "is not set"))?;
-        let host_uid = parse_decimal(&uid)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| env_err(ENV_HOST_UID, "must be a decimal u32"))?;
+        let uid_of = |var: &'static str| {
+            let uid = get(var).ok_or_else(|| env_err(var, "is not set"))?;
+            parse_decimal(&uid)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| env_err(var, "must be a decimal u32"))
+        };
+        let host_uid = uid_of(ENV_HOST_UID)?;
+        let agent_uid = uid_of(ENV_AGENT_UID)?;
+        // SEAM-16 INV-EXT-80: the agent is never the nvpv host; one account holding both sessions is refused at start
+        if agent_uid == host_uid {
+            return Err(env_err(
+                ENV_AGENT_UID,
+                "must differ from NVSTX_PROVIDER_HOST_UID",
+            ));
+        }
         Ok(Self {
             release_digest,
             host_uid,
+            agent_uid,
         })
+    }
+
+    /// The `HELLO` of the management socket: only [`MGMT_FAMILY`], the release digest, and an empty service identity
+    /// reference.
+    #[must_use]
+    pub fn mgmt_hello(&self) -> ProviderHello {
+        ProviderHello {
+            release_digest: self.release_digest,
+            families: vec![(MGMT_FAMILY.0.to_owned(), MGMT_FAMILY.1, MGMT_FAMILY.2)],
+            service_identity_ref: String::new(),
+        }
     }
 
     /// The `HELLO` this configuration announces: the one family, the release digest, and an empty service identity
@@ -311,12 +358,105 @@ pub fn serve_listener(
     state: &mut ProviderState,
     stop: &AtomicBool,
 ) -> u64 {
+    accept_loop(listener, stop, FD_NAME, |stream| {
+        serve_one(stream, cfg, state);
+    })
+}
+
+/// Serves management sessions on the `mgmt` listener, one connection at a time, until `stop` is set, as
+/// [`serve_listener`] does for `nvpv`. Returns the number of sessions it ran.
+pub fn serve_mgmt_listener(
+    listener: &UnixListener,
+    cfg: &ProviderConfig,
+    stop: &AtomicBool,
+) -> u64 {
+    accept_loop(listener, stop, MGMT_FD_NAME, |stream| {
+        serve_mgmt_one(stream, cfg)
+    })
+}
+
+/// How [`supervise_loops`] ended, which sets the process's exit status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopsEnded {
+    /// The `nvpv` loop returned (its stop flag was set) while the management loop still ran: exit 0, as before.
+    NvpvStopped,
+    /// A loop thread did not start or panicked, or the management loop ended: exit `EX_SOFTWARE` (70), so systemd
+    /// restarts the provider. The text says which.
+    Failed(&'static str),
+}
+
+/// Runs the management loop `mgmt` and the `nvpv` loop `nvpv` on their own threads and returns when the first of
+/// them ends. The process serves both or neither: a management loop that ends or panics is [`LoopsEnded::Failed`],
+/// so the provider never goes on serving `nvpv` with no management session for nv-stx-agent. Threads still running
+/// when `main` returns end with the process.
+pub fn supervise_loops(
+    nvpv: impl FnOnce() + Send + 'static,
+    mgmt: impl FnOnce() + Send + 'static,
+) -> LoopsEnded {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if spawn_noticed("cp020-mgmt", Loop::Mgmt, tx.clone(), mgmt).is_err() {
+        return LoopsEnded::Failed("the management thread did not start");
+    }
+    if spawn_noticed("cp020-nvpv", Loop::Nvpv, tx, nvpv).is_err() {
+        return LoopsEnded::Failed("the nvpv thread did not start");
+    }
+    match rx.recv() {
+        Ok((Loop::Nvpv, false)) => LoopsEnded::NvpvStopped,
+        Ok((Loop::Nvpv, true)) => LoopsEnded::Failed("the nvpv loop panicked"),
+        Ok((Loop::Mgmt, false)) => LoopsEnded::Failed("the management loop ended"),
+        Ok((Loop::Mgmt, true)) => LoopsEnded::Failed("the management loop panicked"),
+        Err(_) => LoopsEnded::Failed("both loops ended unreported"),
+    }
+}
+
+/// Which accept loop a thread runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loop {
+    Nvpv,
+    Mgmt,
+}
+
+/// Sends `(which, panicking)` when its thread's body ends, by returning or by unwinding.
+struct EndNotice {
+    which: Loop,
+    tx: std::sync::mpsc::Sender<(Loop, bool)>,
+}
+
+impl Drop for EndNotice {
+    fn drop(&mut self) {
+        // a closed receiver means the process is already ending; nothing is left to tell
+        let _ = self.tx.send((self.which, std::thread::panicking()));
+    }
+}
+
+fn spawn_noticed(
+    name: &str,
+    which: Loop,
+    tx: std::sync::mpsc::Sender<(Loop, bool)>,
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _notice = EndNotice { which, tx };
+            body();
+        })
+        .map(drop)
+}
+
+/// The accept loop both listeners share; `socket` names the listener in the log.
+fn accept_loop(
+    listener: &UnixListener,
+    stop: &AtomicBool,
+    socket: &'static str,
+    mut serve: impl FnMut(&mut UnixStream),
+) -> u64 {
     let mut sessions = 0u64;
     while !stop.load(Ordering::SeqCst) {
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
             Err(e) => {
-                tracing::warn!(provider = "cp-020", error = %e, "nvpv/1: accept failed");
+                tracing::warn!(provider = "cp-020", socket, error = %e, "nvpv/1: accept failed");
                 // a persistent failure (EMFILE) must not spin
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
@@ -326,29 +466,51 @@ pub fn serve_listener(
             break;
         }
         sessions = sessions.saturating_add(1);
-        serve_one(&mut stream, cfg, state);
+        serve(&mut stream);
     }
     sessions
 }
 
-/// Serves one `nvpv/1` session on an accepted `stream`: this configuration's `HELLO`, the agent's uid, and
+/// Serves one `nvpv/1` session on an accepted `stream`: this configuration's `HELLO`, the hosting service's uid, and
 /// [`ProviderState::handle`] with the monotonic instant of each dispatch. The end, or the refusal, is logged.
 pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig, state: &mut ProviderState) {
     // SEAM-16 INV-EXT-85: serve reads SO_PEERCRED only in the initial pid namespace and refuses another account
     // before sending anything
     let handler =
         |family: u16, method: u16, body: &[u8]| state.handle(family, method, body, Instant::now());
-    match nvpv::serve(stream, &cfg.hello(), Some(cfg.host_uid), handler) {
+    // SEAM-16 INV-EXT-80: on nvpv only the hosting data service is served; the agent's uid is refused here
+    log_end(
+        FD_NAME,
+        nvpv::serve(stream, &cfg.hello(), Some(cfg.host_uid), handler),
+    );
+}
+
+/// Serves one management session on an accepted `stream` of the `mgmt` listener: [`ProviderConfig::mgmt_hello`]
+/// (only `nv-stx.mgmt-handler.v1`), nv-stx-agent's uid, and [`NO_METHOD_STATUS`] for every `DISPATCH`. It never
+/// touches the baseline.
+pub fn serve_mgmt_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
+    // SEAM-16 INV-EXT-80: on mgmt.sock only nv-stx-agent is served (SEAM-12 0x0063), and only the mgmt family offered
+    log_end(
+        MGMT_FD_NAME,
+        nvpv::serve(stream, &cfg.mgmt_hello(), Some(cfg.agent_uid), |_, _, _| {
+            Err(NO_METHOD_STATUS)
+        }),
+    );
+}
+
+/// Logs how a session on `socket` ended, or why it was refused.
+fn log_end(socket: &'static str, outcome: Result<ServeEnd, nvpv::ServeError>) {
+    match outcome {
         Ok(end) => {
             let end = match end {
                 ServeEnd::Shutdown => "shutdown",
                 ServeEnd::HostClosed => "host_closed",
                 ServeEnd::HostError(_) => "host_error",
             };
-            tracing::info!(provider = "cp-020", end, "nvpv/1 session ended");
+            tracing::info!(provider = "cp-020", socket, end, "nvpv/1 session ended");
         }
         Err(e) => {
-            tracing::warn!(provider = "cp-020", error = ?e, "nvpv/1 session refused");
+            tracing::warn!(provider = "cp-020", socket, error = ?e, "nvpv/1 session refused");
         }
     }
 }

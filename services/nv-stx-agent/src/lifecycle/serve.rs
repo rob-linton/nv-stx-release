@@ -540,25 +540,30 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
-    // S1.18 slice 1: the CP-023 provider supervisor, on its own thread, only when node.toml's interim [providers]
-    // hosts cp-023; nothing hosted never touches the provider socket path. A bed's provider account is the owner of
-    // its state root (the test-only bed-probe-root build)
+    // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
+    // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
+    // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
+    // root (the test-only bed-probe-root build)
     #[cfg(feature = "bed-probe-root")]
-    let provider_cfg = a.state_root.as_ref().map_or_else(
-        || mgmt::providers::SupervisorConfig::production(&runtime_dir),
-        |s| {
-            let uid =
-                std::fs::metadata(s).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
-            mgmt::providers::SupervisorConfig::bed(s, uid)
-        },
-    );
+    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
+        a.state_root.as_ref().map_or_else(
+            || mgmt::providers::SupervisorConfig::production(&runtime_dir, spec),
+            |s| {
+                let uid = std::fs::metadata(s)
+                    .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+                mgmt::providers::SupervisorConfig::bed(s, uid, spec)
+            },
+        )
+    };
     #[cfg(not(feature = "bed-probe-root"))]
-    let provider_cfg = mgmt::providers::SupervisorConfig::production(&runtime_dir);
-    let (provider_status, mut provider_supervisor) = mgmt::providers::Supervisor::start(
-        providers.hosts(mgmt::providers::INSTANCE),
-        provider_cfg,
-    );
-    let claim_host = claim_host.with_provider(provider_status);
+    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
+        mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
+    };
+    let ([cp023_status, cp020_status], mut provider_supervisors) =
+        mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+    let claim_host = claim_host
+        .with_provider(cp023_status)
+        .with_cp020_provider(cp020_status);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {
@@ -735,8 +740,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                         );
                     }
                 }
-                // S1.18 slice 1: the provider supervisor ends off the runtime, sending SHUTDOWN on an open session
-                if let Some(sup) = provider_supervisor.take() {
+                // S1.18 slice 1: the provider supervisors end off the runtime, sending SHUTDOWN on an open session
+                for sup in std::mem::take(&mut provider_supervisors) {
                     let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
                 }
                 return stop(event, &notifier, watchdog);
