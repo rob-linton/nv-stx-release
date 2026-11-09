@@ -581,6 +581,11 @@ pub const LOCK_TOKEN_LEN: usize = 210;
 pub const METADATA_OPERATION_PUT_TAGGING: u16 = 27;
 /// SEAM-07 §3.9 `S3OperationId` of DeleteObjectTagging: a `Metadata` Dispatch's `op` for `DELETE_TAGGING`.
 pub const METADATA_OPERATION_DELETE_TAGGING: u16 = 28;
+/// (S4.6 Object Lock slice 1) `S3OperationId` of PutObjectLegalHold: a `Metadata` Dispatch's `op` for
+/// `PUT_LEGAL_HOLD`.
+pub const METADATA_OPERATION_PUT_LEGAL_HOLD: u16 = 44;
+/// `S3OperationId` of GetObjectLegalHold: a `Metadata` Dispatch's `op` for `GET_LEGAL_HOLD`.
+pub const METADATA_OPERATION_GET_LEGAL_HOLD: u16 = 45;
 
 /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateTenantPrincipal: a `Principal` Dispatch's
 /// `op` (2 bytes, big-endian).
@@ -1096,10 +1101,11 @@ pub fn validate_dispatch(
         d.target.as_ref().and_then(|t| t.kind.as_ref())
     {
         // validate_target refused every other op above
-        let want = if m.op == px::METADATA_OP_PUT_TAGGING {
-            METADATA_OPERATION_PUT_TAGGING
-        } else {
-            METADATA_OPERATION_DELETE_TAGGING
+        let want = match m.op {
+            px::METADATA_OP_PUT_TAGGING => METADATA_OPERATION_PUT_TAGGING,
+            px::METADATA_OP_PUT_LEGAL_HOLD => METADATA_OPERATION_PUT_LEGAL_HOLD,
+            px::METADATA_OP_GET_LEGAL_HOLD => METADATA_OPERATION_GET_LEGAL_HOLD,
+            _ => METADATA_OPERATION_DELETE_TAGGING,
         };
         if d.op.as_slice() != want.to_be_bytes() {
             return Err(ExecError::Inconsistent {
@@ -1491,10 +1497,31 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&m.bucket, "target.bucket")?;
             key(&m.key, "target.key")?;
             id(&m.generation, "target.generation")?;
+            // S4.6 Object Lock slice 1: legal_hold is OFF or ON on PUT_LEGAL_HOLD and absent on every other op
+            match (m.op, m.legal_hold) {
+                (px::METADATA_OP_PUT_LEGAL_HOLD, px::LEGAL_HOLD_OFF | px::LEGAL_HOLD_ON) => {}
+                (px::METADATA_OP_PUT_LEGAL_HOLD, code) => {
+                    return Err(ExecError::BadCode {
+                        field: "target.legal_hold",
+                        code,
+                    });
+                }
+                (_, 0) => {}
+                (_, _) => {
+                    return Err(ExecError::Unexpected {
+                        field: "target.legal_hold",
+                    });
+                }
+            }
             match m.op {
                 px::METADATA_OP_PUT_TAGGING => tags(&m.tags)?,
-                px::METADATA_OP_DELETE_TAGGING if m.tags.is_empty() => {}
-                px::METADATA_OP_DELETE_TAGGING => {
+                px::METADATA_OP_DELETE_TAGGING
+                | px::METADATA_OP_PUT_LEGAL_HOLD
+                | px::METADATA_OP_GET_LEGAL_HOLD
+                    if m.tags.is_empty() => {}
+                px::METADATA_OP_DELETE_TAGGING
+                | px::METADATA_OP_PUT_LEGAL_HOLD
+                | px::METADATA_OP_GET_LEGAL_HOLD => {
                     return Err(ExecError::Unexpected {
                         field: "target.tags",
                     });
@@ -2046,6 +2073,17 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
                 MAX_PUBLIC_VERSION_ID,
                 "public_version_id",
             )?;
+        }
+        // S4.6 Object Lock slice 1: a GET_LEGAL_HOLD answers the version it read and its hold (the lb takes it only for
+        // the GET it dispatched; a write's Committed and this never stand in for each other there)
+        (Some(px::outcome::Kind::LegalHold(h)), TargetKind::Metadata) => {
+            id(&h.internal_generation, "internal_generation")?;
+            if !matches!(h.status, px::LEGAL_HOLD_OFF | px::LEGAL_HOLD_ON) {
+                return Err(ExecError::BadCode {
+                    field: "legal_hold.status",
+                    code: h.status,
+                });
+            }
         }
         // pilot multipart: the committed part record, under the Accepted's commit
         (Some(px::outcome::Kind::PartStaged(s)), TargetKind::Part) => {

@@ -864,6 +864,12 @@ impl Operation {
                 == *upload_id)
                 .then_some(())
                 .ok_or("a Meta names the upload dispatched"),
+            // S4.6 Object Lock slice 1: a GetObjectLegalHold's answer names the version it was dispatched for
+            (Kind::Metadata { generation }, Some(px::outcome::Kind::LegalHold(h))) => {
+                (h.internal_generation == *generation)
+                    .then_some(())
+                    .ok_or("a LegalHoldDone names the generation dispatched")
+            }
             (Kind::Complete { generation }, Some(px::outcome::Kind::Committed(o))) => {
                 if o.internal_generation != *generation {
                     Err("a Complete's Completed names the generation it was dispatched for")

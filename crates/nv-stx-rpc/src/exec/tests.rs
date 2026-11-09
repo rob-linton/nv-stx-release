@@ -802,6 +802,7 @@ fn metadata_target_both_halves() {
                 key: b"photos/a b.jpg".to_vec(),
                 generation,
                 tags,
+                legal_hold: 0,
             })),
         });
         e
@@ -909,6 +910,149 @@ fn metadata_target_both_halves() {
         validate_completed(&done(b"\"e\"".to_vec()), TargetKind::Metadata, &[])
             .map_err(ExecError::name),
         Err("Unexpected")
+    );
+}
+
+/// S4.6 Object Lock slice 1. ALLOW: PUT_LEGAL_HOLD with OFF or ON under op 44, and GET_LEGAL_HOLD with none under
+/// op 45, validate as `Metadata` and survive a prost round trip; a `LegalHoldDone` naming a version and OFF or ON is a
+/// valid `Completed` for it. DENY: PUT_LEGAL_HOLD with no or an unknown hold, a hold on any other op, tags on either,
+/// the wrong `Dispatch.op`, and a `LegalHoldDone` with an unknown status or no version.
+#[test]
+fn a_legal_hold_metadata_target_is_validated() {
+    fn hold(op: u32, wire: u16, legal_hold: u32, tags: Vec<Tag>) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Metadata(MetadataTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation: vec![0x77; 16],
+                tags,
+                legal_hold,
+            })),
+        });
+        e
+    }
+    let (put_op, get_op) = (
+        crate::exec::METADATA_OPERATION_PUT_LEGAL_HOLD,
+        crate::exec::METADATA_OPERATION_GET_LEGAL_HOLD,
+    );
+    for e in [
+        hold(
+            METADATA_OP_PUT_LEGAL_HOLD,
+            put_op,
+            LEGAL_HOLD_OFF,
+            Vec::new(),
+        ),
+        hold(
+            METADATA_OP_PUT_LEGAL_HOLD,
+            put_op,
+            LEGAL_HOLD_ON,
+            Vec::new(),
+        ),
+        hold(METADATA_OP_GET_LEGAL_HOLD, get_op, 0, Vec::new()),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::Metadata));
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(dispatched(&back), Ok(TargetKind::Metadata));
+    }
+    let one = vec![Tag {
+        key: b"env".to_vec(),
+        value: b"prod".to_vec(),
+    }];
+    for (e, why) in [
+        (
+            hold(METADATA_OP_PUT_LEGAL_HOLD, put_op, 0, Vec::new()),
+            "BadCode",
+        ),
+        (
+            hold(METADATA_OP_PUT_LEGAL_HOLD, put_op, 3, Vec::new()),
+            "BadCode",
+        ),
+        (
+            hold(
+                METADATA_OP_GET_LEGAL_HOLD,
+                get_op,
+                LEGAL_HOLD_ON,
+                Vec::new(),
+            ),
+            "Unexpected",
+        ),
+        (
+            hold(
+                METADATA_OP_PUT_TAGGING,
+                crate::exec::METADATA_OPERATION_PUT_TAGGING,
+                LEGAL_HOLD_ON,
+                one.clone(),
+            ),
+            "Unexpected",
+        ),
+        (
+            hold(
+                METADATA_OP_PUT_LEGAL_HOLD,
+                put_op,
+                LEGAL_HOLD_ON,
+                one.clone(),
+            ),
+            "Unexpected",
+        ),
+        (
+            hold(METADATA_OP_GET_LEGAL_HOLD, get_op, 0, one),
+            "Unexpected",
+        ),
+        (
+            hold(
+                METADATA_OP_PUT_LEGAL_HOLD,
+                get_op,
+                LEGAL_HOLD_ON,
+                Vec::new(),
+            ),
+            "Inconsistent",
+        ),
+        (
+            hold(METADATA_OP_GET_LEGAL_HOLD, put_op, 0, Vec::new()),
+            "Inconsistent",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why));
+    }
+    let done = |internal_generation: Vec<u8>, status: u32| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::LegalHold(LegalHoldDone {
+                internal_generation,
+                status,
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    for s in [LEGAL_HOLD_OFF, LEGAL_HOLD_ON] {
+        assert!(validate_completed(&done(vec![0x77; 16], s), TargetKind::Metadata, &[]).is_ok());
+        let back = Completed::decode(done(vec![0x77; 16], s).encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back, done(vec![0x77; 16], s));
+    }
+    for (c, why) in [
+        (done(vec![0x77; 16], 0), "BadCode"),
+        (done(vec![0x77; 16], 3), "BadCode"),
+        (done(Vec::new(), LEGAL_HOLD_ON), "BadId"),
+    ] {
+        assert_eq!(
+            validate_completed(&c, TargetKind::Metadata, &[]).map_err(ExecError::name),
+            Err(why)
+        );
+    }
+    // only a Metadata dispatch takes it
+    assert!(
+        validate_completed(
+            &done(vec![0x77; 16], LEGAL_HOLD_ON),
+            TargetKind::Delete,
+            &[]
+        )
+        .is_err()
     );
 }
 

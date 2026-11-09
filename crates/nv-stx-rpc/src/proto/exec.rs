@@ -278,15 +278,39 @@ pub struct MetadataTarget {
     /// 16-byte `InternalGenerationId`: the version the lb resolved as current and the token binds.
     #[prost(bytes = "vec", tag = "4")]
     pub generation: Vec<u8>,
-    /// PUT_TAGGING: the new tag set (0-10 tags, keys strictly ascending; empty removes the set); DELETE_TAGGING: none.
+    /// PUT_TAGGING: the new tag set (0-10 tags, keys strictly ascending; empty removes the set); every other op: none.
     #[prost(message, repeated, tag = "5")]
     pub tags: Vec<Tag>,
+    /// (S4.6 Object Lock slice 1) PUT_LEGAL_HOLD: [`LEGAL_HOLD_OFF`] or [`LEGAL_HOLD_ON`]; every other op: 0.
+    #[prost(uint32, tag = "6")]
+    pub legal_hold: u32,
 }
 
 /// `MetadataTarget.op`: PutObjectTagging (replace the version's tag set).
 pub const METADATA_OP_PUT_TAGGING: u32 = 1;
 /// `MetadataTarget.op`: DeleteObjectTagging (remove the version's tag set).
 pub const METADATA_OP_DELETE_TAGGING: u32 = 2;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 1): PutObjectLegalHold, with a kind 14 `LEGAL_HOLD` token; the version
+/// may be a named one (`generation` is the version the token binds). Answered `Committed`.
+pub const METADATA_OP_PUT_LEGAL_HOLD: u32 = 3;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 1): GetObjectLegalHold, with an `ObjectRead` token. Answered
+/// `LegalHoldDone`.
+pub const METADATA_OP_GET_LEGAL_HOLD: u32 = 4;
+/// `MetadataTarget.legal_hold` and `LegalHoldDone.status`: `OFF`.
+pub const LEGAL_HOLD_OFF: u32 = 1;
+/// `MetadataTarget.legal_hold` and `LegalHoldDone.status`: `ON`.
+pub const LEGAL_HOLD_ON: u32 = 2;
+
+/// (S4.6 Object Lock slice 1) The legal hold a `GET_LEGAL_HOLD` read.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct LegalHoldDone {
+    /// 16-byte `InternalGenerationId` of the version read (the one dispatched).
+    #[prost(bytes = "vec", tag = "1")]
+    pub internal_generation: Vec<u8>,
+    /// [`LEGAL_HOLD_OFF`] or [`LEGAL_HOLD_ON`].
+    #[prost(uint32, tag = "2")]
+    pub status: u32,
+}
 
 /// (S1.14 task 3, pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR) A CreateTenantPrincipal
 /// target, carrying a SEAM-14 kind 13 token whose binding target is `CreatePrincipal`. It names nothing but the
@@ -749,7 +773,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -779,6 +803,9 @@ pub mod outcome {
         /// (S4.6 writer locks, pilot) A committed lock operation, with the new token on acquire.
         #[prost(message, tag = "7")]
         WriterLock(super::WriterLockDone),
+        /// (S4.6 Object Lock slice 1) A GetObjectLegalHold's answer.
+        #[prost(message, tag = "8")]
+        LegalHold(super::LegalHoldDone),
     }
 }
 
