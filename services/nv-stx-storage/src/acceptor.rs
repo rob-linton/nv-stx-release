@@ -466,6 +466,13 @@ impl BedIdentity {
         )
     }
 
+    /// S4.6: the cluster of the admitted signers file, the cluster a writer-lock token is bound to; `None` for an
+    /// all-zero cluster id.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn cluster(&self) -> Option<nv_stx_types::id::ClusterId> {
+        nv_stx_types::id::ClusterId::from_bytes(*self.signers.cluster_id()).ok()
+    }
+
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer's signing key (SEAM-13 §3.19.2 `audit-seal`): storage's own `svc`
     /// leaf key and leaf, the registered T1 sealer role (SEAM-18 §3.8 Signers). `None` without a leaf.
     #[cfg(feature = "bed-config-source")]

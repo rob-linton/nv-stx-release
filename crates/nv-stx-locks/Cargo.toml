@@ -10,7 +10,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-nv-stx-types = { workspace = true }
+nv-stx-types  = { workspace = true }
+# SEAM-06 §6.2: writer-lock refusals carry the registered LK_* codes (schemas/errors/lk.v1.toml)
+nv-stx-errors = { workspace = true }
+# SEAM-06 §3.5 identity digest (SHA-256) and §3.8 lock-token AEAD (AES-256-GCM): the workspace crypto provider
+aws-lc-rs     = { workspace = true }
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-06"]

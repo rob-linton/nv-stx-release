@@ -462,7 +462,8 @@ stateDiagram-v2
     Revoked --> DecryptOnly: ReinstateKey (dual approval, new revocation_seq, never a rollback)
     Retired --> DestroyPending: RequestKeyDestruction (clearance + approvals + no backup dependency)
     Revoked --> DestroyPending: RequestKeyDestruction (same guards)
-    DestroyPending --> Retired: CancelKeyDestruction (within cooling period)
+    DestroyPending --> Retired: CancelKeyDestruction (within cooling period, from Retired)
+    DestroyPending --> Revoked: CancelKeyDestruction (within cooling period, from Revoked)
     DestroyPending --> Destroyed: cooling period elapsed, guards re-checked at apply
     Destroyed --> [*]
 ```
@@ -835,6 +836,7 @@ Minorities must not renew leases or roll back revocation; valid cached worker le
 | `AuthorityStamp` | `{term u64, commit_index u64, member_id}` (SEAM-15); `term = (authority_epoch << 40) \| raft_term` so a restored authority (§3.21) always compares higher than any stamp a client saw before; requires `authority_epoch < 2^24` and `raft_term < 2^40` (a member that would exceed either refuses to campaign and raises `KMS_STATE_CONFLICT`; restore refuses an epoch that would overflow) | [PROPOSED] (OD-KMS-07) |
 | Restore jump | a restored authority sets `RevocationSeq = backup_seq + 2^32` and answers every reconnect with `resync = true` | [PROPOSED]; serves [ARCH] no rollback of revocation (MVP §18 L1321) |
 | `ConfirmLeases` | answered from applied state; a member whose applied index lags the leader's commit index by more than 5 s answers `NOT_AUTHORITATIVE` | [PROPOSED] |
+| Development revocation (`kms-feasibility key-revoke`, #1479) | WP-M0-16 test tooling, never packaged. `key-revoke --state-dir D --version N --ausk-public P --share-fd F...` unseals with k shares (§3.14 "As built"). It commits the revocation in the state store first (`Store::transition_version` to `Revoked`, `RevocationSeq + 1`, one transaction), then marks its own `feasibility/keys.v1`, and only then prints `verdict=REVOKED`. Every refusal prints `verdict=NOT_REVOKED` and exits 2, including a store held open by a running `nv-stx-kms serve`. Nothing queues or retries a refused revocation: stop `serve` and run the command again | [PROPOSED] |
 
 ### 3.12 State store: families, key encoding, values
 
@@ -845,6 +847,11 @@ implementation is selected at M0 for the scoped policy/key-reference journal and
 [PROPOSED] The state store is an embedded replicated KV under the selected library (OD-KMS-02), on the member's own
 state device under `/var/lib/nv-stx/kms/` (development profile: `/var/lib/nv-stx/dev/kms`; paths owned by SEAM-19;
 never on a CP-014 pool (SEAM-04), a TiKV device or a host-exported disk).
+
+As built [PROPOSED] (#1469, #1479): the single-member store is one redb file, `<state-dir>/state/kms-state.redb` (`state::store::STORE_FILE`). The unseal manifest is `<state-dir>/unseal/manifest.v1` (§3.14), and both directories are 0700.
+- **Creation.** Only `Store::genesis` creates the file, and it refuses a directory that already holds one. Today the only genesis is the development tool's (`kms-feasibility genesis`, WP-M0-16). It refuses before writing anything when `state/` already exists, and it writes the authority, its sealed AuSK and the development facts while the SEK and the AuSK are still in memory.
+- **No re-creation.** `Store::open` and `nv-stx-kms serve` never create a store. An absent file, an emptied one (no Meta) or one with no applied entry is `StoreError::Uninitialized`, reported as `KMS_STATE_CORRUPT` (`serve` exits 78), because a re-created store would hold no revocation (INV-KMS-06).
+- **One writer.** A store held open by a running `serve` refuses a second writer (the redb file lock).
 
 ```rust
 // crates/nv-stx-kms-core/src/state/machine.rs
@@ -905,6 +912,12 @@ the member refuse to unseal (`KMS_STATE_FORMAT_UNKNOWN`) [ARCH] unknown required
 Consensus metadata kept by the library (term, vote, commit index, membership) stays plaintext so sealed members can
 vote and store entries; every entry payload (`Entry`) is encrypted under SEK; snapshot chunks (≤ 1 MiB) likewise.
 Snapshots are taken every 10 000 entries or 64 MiB of log, whichever first [PROPOSED; measured in M0].
+
+**Family `0x1A` VersionSealLog** [PROPOSED] (#1683 5630872d0): key `1A ‖ tenant ‖ namespace ‖ key_id ‖ version u64`, value struct `0x221A`, under the SEK like every value.
+- **Content.** The value is `complete` (bool), a u32 count ≤ 1024, and the 12-byte `kms-store-gcm-v1` nonces, in write order, of every write of that version's `KeyVersionRecord` while it held key material. It holds no ciphertext and nothing derived from a key.
+- **Writes.** Each such write appends its nonce in the same transaction. A version created with the log starts complete. A version with no log (written before this family existed) gets an incomplete one at its next write. A write past 1024 nonces clears `complete` and drops nothing.
+- **Retention.** The log is kept after destruction, so the §3.20 erasure proof can be run again.
+- **Older stores.** A store created before this family has no such table, which is not an error. The `KeyVersionRecord` bytes are unchanged.
 
 `MemberRecord` (0x2202) [PROPOSED]: `member_id, node_id, role (Learner|Voter), state (Joining|Active|Removing|
 Removed), site/rack/server/power (SEAM-11 inventory at join), admission_id, kms_cert_spki_sha256, listeners
@@ -1034,7 +1047,7 @@ pub struct UnsealManifest {                     // /var/lib/nv-stx/kms/unseal/ma
     pub arr_commitment: [u8; 32],               // HMAC-SHA-256(ARR, "nvstx-kms-commit-v1" ‖ ArrCommitContext 0x0102, §3.6)
     pub sek_escrows: Vec<EscrowRecord>, pub canary_escrow: EscrowRecord,
     pub min_software: ReleaseFloor, pub store_format: u16,
-    pub signatures: Vec<RecordSignature>,       // AuSK over the signing input below (checked after unseal); 0.9: a list
+    pub signatures: Vec<RecordSignature>,       // AuSK over the signing input below (checked before unseal against the pinned AuSK keys, #1479); 0.9: a list
 }
 pub struct ReleaseFloor { pub artifact_name: ArtifactName, pub security_version: u32 }   // SEAM-19 anti-rollback
 pub struct RecordSignature { pub sig_alg: SigAlg, pub signer_key_id: KeyId, pub signature: Vec<u8> } // SEAM-15 §3.18
@@ -1066,6 +1079,25 @@ without reading SEK-encrypted state. It lives on the KMS state device in a direc
 | U2 officer ceremony | all members sealed (full restart), or policy `peer_unseal = false` | k officers submit shares (below) → reconstruct ARR → verify `arr_commitment` → unwrap SEK → open store → verify manifest signature and `min_software` → unwrap NSKs; the first unsealed member then serves U1 to the others | configured approval quorum [ARCH] (MVP §10 L678) |
 | U3 TPM-assisted | `kms-custody-tpm-bootstrap` only, after qualification | TPM unseals LBK under the measured policy → unwrap the member's bundle (ARR) → as U2 from "verify"; TPM commands, PCR selection and sealing APIs: qualify in M0 against the exact BSP (TPM presence on fsp01 not probed) | [ARCH] optional, measured unseal policy, pinned release, never isolates running keys from the trusted OS (MVP §10 L673, L694, L698) |
 | U4 development auto-submit | `kms-custody-colocated-dev` only | the PDK session submits the single development share (k = n = 1) after each restart through the same ceremony API | [ARCH] real implementation in development (PDE §2 L35) |
+
+**As built** [PROPOSED] (#1479 a187f97d8, WP-D3-14; `nv-stx-kms-core::seal::unseal::{unseal_sek, open_store}`, shared by `nv-stx-kms serve`, its officer ceremony and the `kms-feasibility` tool). The U2 steps run in this order, which differs from the table above: the manifest signature is checked against the pinned AuSK before any share is used, not after the store opens.
+
+1. The caller decodes `<state-dir>/unseal/manifest.v1` and checks its `min_software` against its own artifact (`serve` accepts the artifact names `nv-stx-kms` and `kms-feasibility` at a `security_version` no higher than its own).
+2. `Store::verify_sealed` checks Meta's AuSK signature against the pinned keys, then the store format and release floor, with no SEK. The store must hold an applied entry.
+3. The manifest's AuSK signatures are checked against the same pinned keys, and its `authority_id` against the store's.
+4. `shamir::combine_verified` rebuilds ARR inside a locked arena slot and checks each candidate against `arr_commitment` in place. Fewer than k shares, or a corrupt set, refuses.
+5. Every SEK escrow is unwrapped under ARR straight into a slot of the SEK arena and checked against its commitment, then the canary escrow. ARR and the canary are then dropped and zeroized.
+6. `Store::unseal_ausk` opens the SEK-sealed AuSK (§3.12 family `0x01`) into a locked slot, then `Store::open` and `Store::verify_records` run (INV-KMS-29).
+
+No NSK escrow is unwrapped yet. Any refusal leaves the member sealed; `serve` exits 78 and logs the SEAM-22 code where one applies.
+
+Memory (INV-KMS-31): ARR, each SEK generation and the AuSK live only in locked, `MADV_DONTDUMP` arena slots. `SekSource` lends a SEK only to a closure (`with_current`, `with_generation`), and HKDF-Extract over the SEK is computed by hand, so no heap copy of the SEK is made. An arena that cannot be created or locked refuses unseal and genesis; nothing falls back to pageable memory. Copies kept inside the crypto library remain SEAM-15 OD-KEY-23 residuals.
+
+`serve` has two start forms:
+- `nv-stx-kms serve --config FILE`, the unit's form, always starts sealed and is unsealed by the officer ceremony over the supervisor socket.
+- The flag form takes `--share-fd N` once per share, k in all. Descriptors 0-2 and repeats are refused when the arguments are parsed. Each share is read through `/dev/fd/N` as exactly 33 bytes (`x ‖ y`), never from an argument. With shares, this form opens the store before anything listens; without them it starts sealed.
+
+In either form steps 1-3 run before `kms.local` is bound.
 
 **Officer ceremony** [PROPOSED; ARCH rules cited]:
 
@@ -1379,7 +1411,7 @@ pub struct ApprovalRecord {                        // struct 0x2240
 ```
 
 An approver must hold the named role at decision time, must differ from the requester and from every other approver,
-and approves the exact `op_digest`; execution re-checks every guard at apply time.
+and approves the exact `op_digest`; execution re-checks every guard at apply time. Op `0x0225` keeps its approvals on the version's `DestroyIntent` instead (§3.20, #1683).
 
 ### 3.20 Destruction, retention clearance and namespace teardown
 
@@ -1411,6 +1443,36 @@ when the cooling period ends and in `ProviderOperation::Destroy` [PROPOSED]:
 member is zeroized, and HSM objects are destroyed through the provider. [PROPOSED] Erasure is reported honestly as
 `erasure_state = live_destroyed | pending_backup_expiry {kms_backup_ids} | complete`: KMS backups made before
 destruction still hold the escrowed version until they are deleted.
+
+**Destruction as built** [PROPOSED] (#1683 5630872d0, WP-D3-14 task 6 slice 2). `nv_stx_kms_core::admin::handle_destroy` for op `0x0225` is the only public path to a destruction write. It is not yet reachable over the SCC, and the `KmsAdminAssertion` check that yields its caller context is still owed (OD-KMS-15).
+
+- **Intent.** `DestroyIntent` sits in `KeyVersionRecord.destroy` (DM-CBE/1, after the `Option` tag `0x01`), in this order:
+  - `requester` (16);
+  - `reason` (u16, a §3.11 `RevocationReason` code, so billing and licensing can never be stored);
+  - `cooling_days` (u32, 1-90);
+  - `approvers` (u32 count ≤ 255, then `PrincipalId` (16) ‖ `approved_at` (i64 `UnixMillis`) for each, strictly ascending by ID, never the requester);
+  - `stage` (u16: 1 `AwaitingApprovals`; 2 `Cooling`, then `prior` (u16 state code 3 `Retired` or 4 `Revoked`) ‖ `requested_at` (i64)).
+
+  Unknown codes are refused at decode, and the record refuses any state and intent pair that does not fit. Each step reads the version only under the caller's namespace and writes in one store transaction; a refusal writes nothing. While a version holds an intent, its state changes only through these steps.
+- **Request before guard 5.** The first `RequestKeyDestruction` runs every guard. If guard 5 is the only failure (`evaluate_except_approvals` passes; it never authorises), the handler writes an `AwaitingApprovals` intent and the version stays `Retired` or `Revoked`. Any other failure writes nothing.
+- **Approvals.** Op `0x0225` keeps its approvals on the intent, not in an `ApprovalRecord`.
+  - An approver holds `namespace.key-admin`, is not the requester (`KMS_APPROVAL_SELF`) and approves the exact request: the same reason and cooling period, otherwise `KMS_STATE_CONFLICT`. A repeat is idempotent.
+  - Each approval records the trusted-time lower bound of its entry. It counts only while `QualifiedNow.upper` < `approved_at` + 24 h (`admin::approvals::APPROVAL_EXPIRY_MS`).
+  - An expired approval is kept, and counts again only when the same admin approves afresh.
+- **Commit.** The requester's second, identical request runs every guard again with the approvals that still count. On a pass:
+  - the version becomes `DestroyPending`;
+  - the intent becomes `Cooling` from the entry's `QualifiedNow.upper`;
+  - only the approvals that counted are kept. They are frozen, and count without expiry when cooling ends and at the destroy, because cooling lasts at least a day.
+
+  Guard 5 still re-reads the policy's current `destroy_approvals`.
+- **Cancel.** A cancel drops an `AwaitingApprovals` intent, leaving the state unchanged, or returns a `Cooling` version to its `prior` state. A `Revoked` version stays `Revoked` (§3.7 diagram), so a cancel never lets `RecoverKey` bypass `ReinstateKey`.
+- **Complete.** Completion runs the guards at `CoolingEnded`, and again at `ProviderDestroy` immediately before the write. It replaces the software blob with `KeyMaterialRef::Destroyed {commitment}`, a SHA-256 commitment over a fixed label, the `KeyRef` and the blob, and zeroizes the blob. Provider-held material is refused until CP-022's `ProviderOperation::Destroy` exists.
+- **Erasure state.** After completion the handler compacts the redb file and scans its raw bytes for every nonce in the version's `VersionSealLog` (§3.12 family `0x1A`; `Store::prove_erased`).
+  - `live_destroyed` is reported only when the log is complete and no logged nonce is found.
+  - Anything else reports the new state `pending_compaction {kms_backup_ids}` [PROPOSED]: an incomplete log, a hit, a failed compaction or a failed scan. The store file may still hold a sealed copy that the SEK could open.
+  - Precedence is `pending_compaction` > `pending_backup_expiry` > `live_destroyed`. Each pending state lists the backups known to hold the version.
+  - `complete` is not produced yet.
+  - The proof covers only the store file's bytes. Blocks that the filesystem or the device freed earlier (device remnants) are out of its scope and are not claimed erased.
 
 **Namespace teardown** [PROPOSED order]: `Deleting` domains destroy versions as clearances arrive; NRK, NRSK and NSK are destroyed
 last, then the namespace escrow is deleted and the domain is `Tombstoned` forever [ARCH] (MVP §6 L464).
@@ -1540,7 +1602,7 @@ except where tagged.
 | Members per authority | 3 | 5 [ARCH] (MVP §10 L676); placeholder max 5 (SEAM-11 OD-TOP-10) |
 | Officers | n = 5, k = 3 | 2 ≤ k ≤ n ≤ 16 and n ≥ 3 (production); k = n = 1 (development) |
 | Unseal ceremony window | 30 min | 2 h |
-| Approval expiry | 24 h | 7 d |
+| Approval expiry | 24 h (op `0x0225`, #1683: fixed in code, `admin::approvals::APPROVAL_EXPIRY_MS`, counted per approval from its entry's trusted-time lower bound; approvals that counted at the commit are frozen, §3.20) | 7 d |
 | Destruction cooling period | 7 d | 1-90 d |
 | Namespaces per authority | — | 10 000 (placeholder, measured M0/M3) (OD-KMS-22) |
 | Security domains per namespace | — | 256 |

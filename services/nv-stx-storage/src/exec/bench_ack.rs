@@ -58,10 +58,6 @@ pub(crate) const MARKER: &str = "ceiling-not-crash-safe";
 pub(crate) const READ_BARRIER: Duration = Duration::from_secs(5);
 /// The most background publications in flight in this process; past it a PUT takes the normal path.
 pub(crate) const MAX_PENDING: usize = 256;
-/// Residual (a) (option (A) promotion, XO ruling): the most storage's wall clock may be behind the TSO's physical time
-/// while one-sync is on ([`BenchAck::observe_skew`]), and the margin the start's commit-clock seed adds to the TSO
-/// (`route_put::tso_seed_ns`).
-pub(crate) const TSO_SKEW_MARGIN: Duration = Duration::from_secs(2);
 
 /// The start's bench gate: `Ok(None)` when the config does not ask for the ceiling; `Ok(Some(_))`, with one WARN line,
 /// when it does and `marker` (the environment's [`MARKER_ENV`]) is [`MARKER`].
@@ -120,10 +116,8 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
-    /// Residual (a): the skew guard turned one-sync off ([`BenchAck::observe_skew`]); no PUT takes an early place.
-    skewed: std::sync::atomic::AtomicBool,
-    /// Residual (a): how many times it did.
-    skew_suspensions: AtomicU64,
+    /// S6.22 slice A2: eligible PUTs over a head with no raw TSO stamp (`HeadOrder::PreTso`), taken two-sync once.
+    pre_tso: AtomicU64,
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
@@ -173,6 +167,16 @@ pub(crate) fn single_node_fallback(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
+/// S6.25 interim (XO ruling, 9 November 2026; MASTER_PLAN §9.12.4 items 1 and 2): one-sync acks a PUT before its
+/// publication and only the publication checks the key's writer lock, so with writer-lock acquire on
+/// (`namespace_profiles.writer_lock_acquire`) every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]):
+/// no acknowledged write can meet a lock, and the start is never refused. `true` means that fallback applies. S6.25
+/// slice 1 (the pre-ack lock read) narrows it to the locked keys.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn writer_lock_fallback(one_sync: bool, writer_lock_acquire: bool) -> bool {
+    one_sync && writer_lock_acquire
+}
+
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
@@ -208,13 +212,12 @@ impl BenchAck {
     }
 
     /// Takes the next place in `(bucket, key)`'s order and counts it against the bucket's barrier; `None` at
-    /// [`MAX_PENDING`], while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]), and while the skew guard
-    /// holds one-sync off (residual (a), [`Self::early_open`]).
+    /// [`MAX_PENDING`], while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]), and under an automatic
+    /// two-sync fallback (S6.19). No clock turns it off (S6.22 slice A: order and `Last-Modified` come from the TSO).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
         let mut s = self.lock();
         if s.total >= MAX_PENDING
             || s.deleting.contains_key(&bucket)
-            || !self.early_open()
             || self.process_two_sync.load(Ordering::Acquire)
             || s.two_sync_buckets.contains(&bucket)
         {
@@ -317,69 +320,33 @@ impl BenchAck {
         }
     }
 
+    /// S6.22 slice A2: an eligible PUT found its key's head stamped before raw TSO ordering and took two-sync once.
+    pub(crate) fn pre_tso_two_sync(&self) {
+        let n = self
+            .pre_tso
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, "S6.22 A2: a pre-TSO head; this PUT takes two-sync once");
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// The count of [`Self::pre_tso_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn pre_tso_count(&self) -> u64 {
+        self.pre_tso.load(Ordering::Relaxed)
+    }
+
     /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path).
     pub(crate) fn log_counts(&self) {
         tracing::info!(
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
-            skew_suspensions = self.skew_suspensions.load(Ordering::Relaxed),
+            pre_tso = self.pre_tso.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
-    }
-
-    /// Residual (a) (option (A) promotion, XO ruling), the skew guard: one comparison of storage's wall clock with a
-    /// fresh TSO's physical time (at start, and on every MVCC lease renewal, `exec::serve::spawn_gc`). Behind it by more
-    /// than [`TSO_SKEW_MARGIN`], one-sync is off for this process ([`Self::early_open`]: every eligible PUT takes the
-    /// normal path, whose order does not depend on the clock); back within the margin, it is on again. One WARN with the
-    /// skew and one count per suspension ([`Self::skew_suspensions`], in the counts line); one INFO per resumption.
-    pub(crate) fn observe_skew(&self, wall_ms: u64, tso_physical_ms: u64) {
-        let behind = i128::from(tso_physical_ms) - i128::from(wall_ms);
-        let margin = i128::try_from(TSO_SKEW_MARGIN.as_millis()).unwrap_or(i128::MAX);
-        let skew_ms = i64::try_from(behind).unwrap_or(i64::MAX);
-        if behind > margin {
-            self.suspend(Some(skew_ms));
-        } else if self.skewed.swap(false, Ordering::AcqRel) {
-            tracing::info!(
-                skew_ms,
-                margin_ms = TSO_SKEW_MARGIN.as_millis(),
-                "OPTION (A): storage's wall clock is back within the margin of the TSO; one-sync is on again"
-            );
-        }
-    }
-
-    /// Residual (a): no TSO could be read, so the skew is unknown: one-sync is off until a later comparison (fail
-    /// closed).
-    pub(crate) fn tso_unavailable(&self) {
-        self.suspend(None);
-    }
-
-    fn suspend(&self, skew_ms: Option<i64>) {
-        if self.skewed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let n = self
-            .skew_suspensions
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        tracing::warn!(
-            skew_ms,
-            margin_ms = TSO_SKEW_MARGIN.as_millis(),
-            suspensions = n,
-            "OPTION (A): storage's wall clock is behind the TSO by more than the margin (or no TSO was read); \
-             one-sync is off for this process: eligible PUTs take the normal path"
-        );
-        self.log_counts();
-    }
-
-    /// Residual (a): whether PUTs may take an early place (the skew guard has not turned one-sync off).
-    pub(crate) fn early_open(&self) -> bool {
-        !self.skewed.load(Ordering::Acquire)
-    }
-
-    /// Residual (a): the times the skew guard turned one-sync off.
-    pub(crate) fn skew_suspensions(&self) -> u64 {
-        self.skew_suspensions.load(Ordering::Relaxed)
     }
 
     /// Option (A): whether the start passed [`object_meta_gate`] with the key set.
@@ -654,6 +621,9 @@ pub(crate) struct Job {
     pub(crate) manifest_id: ManifestId,
     pub(crate) etag: Vec<u8>,
     pub(crate) committed_at_ns: i64,
+    /// S6.23 A2: `committed_at_ns` is a raw TSO stamp of this process (a live early answer); `false` for a replayed
+    /// carrier, whose stamp may predate A2 (lifted), so its head reads pre-TSO and the key's next PUT takes two-sync.
+    pub(crate) tso_ordered: bool,
     pub(crate) placement_generation: u64,
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
@@ -758,6 +728,29 @@ pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
 /// Option (A): how many consecutive start-replay attempts one record must fail permanently before it is quarantined.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const POISON_ATTEMPTS: u32 = 3;
+
+/// Option (A), S6.22 slice A (review MED-1; A2: no margin): records the start's TSO `ts` on the commit clock (its
+/// `latest`, the replay floor's bound) and answers it, the lock sweeps' bound too. Order stamps are raw TSOs
+/// (`route_put::ordered_at_ns`), so no seed lifts them: every TSO-stamped head is below a later TSO, and a head without
+/// a TSO stamp takes two-sync at its next PUT (the permit view reads its stamp source at `T`). No TSO is a failed start attempt
+/// naming no record ([`replay_until_done`] retries it, writes stay at 503): with the skew guard retired, a start never
+/// serves a write with an unseeded clock, which could stamp an acked overwrite below an existing head.
+///
+/// # Errors
+/// The timestamp read's error, naming no record.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn seed_commit_clock(
+    ts: Result<u64, NvStxError>,
+) -> Result<u64, super::bench_replay::ReplayFailure> {
+    let ts = ts.inspect_err(|e| {
+        tracing::warn!(
+            code = %e.code(),
+            "BENCH REPLAY: no TSO at start; the commit clock is not seeded, nothing is served yet (retried)"
+        );
+    })?;
+    super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_ns(ts));
+    Ok(ts)
+}
 
 /// Option (A), S6.22 (XO, review M3 raised to HIGH): runs the start's crash replay until one attempt succeeds and
 /// answers its value; never gives up. Each failure logs one ERROR with its code and attempt, then waits
@@ -1001,10 +994,12 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
-        // eligible PUTs are never inline and never chunked (`PutExec::early_eligible`)
-        inline: None,
+        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
+        // never chunked (`PutExec::early_eligible`)
+        inline: job.ready.inline(),
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
+        tso_ordered: job.tso_ordered,
         placement_generation: job.placement_generation,
         chunks: &[],
         audit_event_id: job.audit_event_id,
@@ -1028,6 +1023,9 @@ pub(crate) struct BenchPut {
     pub(crate) live: Option<Arc<Reclaimer>>,
     /// The runtime the publication runs on.
     pub(crate) rt: tokio::runtime::Handle,
+    /// E3: the bed failpoints, for `io.w7.after_ack` (`dev-failpoints` builds only).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) failpoints: Arc<super::failpoint::Failpoints>,
 }
 
 impl core::fmt::Debug for BenchPut {
