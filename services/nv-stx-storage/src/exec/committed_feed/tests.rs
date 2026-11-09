@@ -495,4 +495,90 @@ mod jobs {
         assert_eq!(acked(&mem, &c), 1);
         assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
     }
+
+    /// Slice 2, ALLOW: a process that left a delivery's job `retryable` stops; a new process (another holder, nothing
+    /// in memory) resumes that same job from the queue instead of enqueuing the event again, and finishes it.
+    #[test]
+    fn a_restarted_feed_resumes_the_unfinished_job_instead_of_enqueuing_again() {
+        static NOW: AtomicU64 = AtomicU64::new(50_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        let (a, sa) = feed();
+        let a = a.with_jobs(Jobs::with_holder(A, now));
+        sa.answers.lock().unwrap().push_back(RETRY);
+        a.committed(&c, bucket(), P);
+        assert_eq!(block_on(a.run_once(&mem)).retried, 1);
+        let left = enqueued(&a);
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            job(&mem, &c, left[0]).job_state(),
+            Some(JobState::Retryable)
+        );
+        drop(a);
+        // the restart
+        let (b, sb) = feed();
+        let b = b.with_jobs(Jobs::with_holder(B, now));
+        b.committed(&c, bucket(), P);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        assert!(enqueued(&b).is_empty(), "no second job for the event");
+        assert_eq!(keys(&sb), vec![b"k1".to_vec()]);
+        let j = job(&mem, &c, left[0]);
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!((j.fence, j.attempts), (2, 2));
+        assert_eq!(j.lease_holder, B.to_vec());
+        assert_eq!(acked(&mem, &c), 1);
+    }
+
+    /// Slice 2, DENY: a process died holding a live lease on a delivery's job. The restarted feed resumes that job but
+    /// may not claim it while the lease runs: nothing is delivered and no second job is enqueued. ALLOW: once the lease
+    /// and the skew allowance passed, it takes the job over (fence 2) and delivers it.
+    #[test]
+    fn a_dead_holder_s_live_lease_blocks_the_resumed_job_until_it_lapses() {
+        static NOW: AtomicU64 = AtomicU64::new(60_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        // the dead process: it enqueued, claimed and started the event's job, then stopped
+        let dead = Jobs::with_holder(A, now);
+        let sc = scope(&c);
+        let input = crate::exec::jobs::JobInput {
+            hook: "object.committed",
+            partition: P,
+            order: 1,
+            commit_id: Some([0x21; 16]),
+        };
+        let jid = block_on(dead.enqueue(&mem, &sc, bucket(), input)).unwrap();
+        let l = block_on(dead.claim(&mem, &sc, bucket(), jid)).unwrap();
+        block_on(dead.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
+        let (b, sb) = feed();
+        let b = b.with_jobs(Jobs::with_holder(B, now));
+        b.committed(&c, bucket(), P);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (0, 1));
+        assert!(
+            keys(&sb).is_empty(),
+            "nothing delivered under another holder's live lease"
+        );
+        assert!(
+            enqueued(&b).is_empty(),
+            "the event's job is resumed, not enqueued again"
+        );
+        assert_eq!(b.pending_job(ns_of(&c), P, 1), Some(jid));
+        assert_eq!(job(&mem, &c, jid).lease_holder, A.to_vec());
+        assert_eq!(acked(&mem, &c), 0);
+        // the lease and its skew allowance pass
+        NOW.fetch_add(LEASE_MS + SKEW_MS, Ordering::SeqCst);
+        let run = block_on(b.run_once(&mem));
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        let j = job(&mem, &c, jid);
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!((j.fence, j.lease_holder.clone()), (2, B.to_vec()));
+        assert_eq!(acked(&mem, &c), 1);
+    }
 }

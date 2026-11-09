@@ -12,15 +12,14 @@
 //!
 //! Each transition logs one `ext.job` line (job, state, fence, attempt): the job's state on the storage log.
 //! Residuals of this slice (SEAM-16 §3.18): no idempotency key, binding, dependencies, outputs, cancellation or
-//! dead-letter yet (attempts are counted, never exhausted); a retry is due at once, not on the `ext.job` backoff; and
-//! nothing scans the queue index yet, so a job left unfinished by a restart is not resumed (its event is, from the
-//! outbox, as a new job). The lease refusal is coded `MD_LEASE_FENCED` (kind `fenced`) until SEAM-16 §6.1's
+//! dead-letter yet (attempts are counted, never exhausted); a retry is due at once, not on the `ext.job` backoff.
+//! [`Jobs::unfinished`] (slice 2) pages the queue index so a restarted coordinator resumes the jobs it left. The lease refusal is coded `MD_LEASE_FENCED` (kind `fenced`) until SEAM-16 §6.1's
 //! `EXT_LEASE_FENCED` is registered.
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    GuardedTxn, JobKey, JobQueueIndexKey, MarkerPut, MetadataAuthority, MetadataScope, TxnOptions,
-    commit_placed,
+    GuardedTxn, JobKey, JobQueueIndexKey, MAX_JOB_QUEUE_READ, MarkerPut, MetadataAuthority,
+    MetadataScope, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::records::job::{
     JOB_KIND_HOOK_DELIVERY, Job, JobQueueEntry, JobState, MAX_JOB_PROGRESS_LEN,
@@ -256,6 +255,57 @@ impl Jobs {
             })
             .await?;
         Ok(j.job_state().unwrap_or(JobState::Retryable))
+    }
+
+    /// (Slice 2) Every unfinished HookDelivery job of `scope`'s namespace (queued, leased, running or retryable), at
+    /// most `cap`, from one read-only transaction that pages the JobQueueIndex state by state and reads each job: what
+    /// a restarted coordinator resumes instead of enqueuing its events again. A job whose record no longer holds the
+    /// indexed state (it moved on after the read timestamp) is skipped.
+    pub(crate) async fn unfinished<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        cap: usize,
+    ) -> Result<Vec<(JobId, Job)>, NvStxError> {
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let read = async {
+            let mut out = Vec::new();
+            for state in [
+                JobState::Queued,
+                JobState::Retryable,
+                JobState::Leased,
+                JobState::Running,
+            ] {
+                let mut after = None;
+                loop {
+                    let page = t
+                        .job_queue_after(state.code(), after, MAX_JOB_QUEUE_READ)
+                        .await?;
+                    let full = page.len() >= MAX_JOB_QUEUE_READ as usize;
+                    for (k, _) in &page {
+                        if out.len() >= cap {
+                            return Ok(out);
+                        }
+                        if let Some(j) = t.get::<Job>(&JobKey { job: k.job }).await?
+                            && j.record.job_state() == Some(state)
+                            && j.record.kind == JOB_KIND_HOOK_DELIVERY
+                        {
+                            out.push((k.job, j.record));
+                        }
+                    }
+                    match page.last() {
+                        Some((k, _)) if full => after = Some(*k),
+                        _ => break,
+                    }
+                }
+            }
+            Ok::<_, NvStxError>(out)
+        }
+        .await;
+        let _ = t.rollback().await;
+        read
     }
 
     /// The job's record, from a read-only transaction; `None` if there is none.

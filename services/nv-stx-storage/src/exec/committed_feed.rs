@@ -13,7 +13,9 @@
 //!    HookDelivery job (WP-D2-04 task 2, [`super::jobs`]): the event is enqueued as a Job `0x82` (once per event while
 //!    this process runs), claimed under a lease, heartbeated (`running`) before the observer is called, checkpointed
 //!    with the observer's answer and finished `succeeded`; a refused step (a lease another holder holds, or one that
-//!    expired while the observer ran) is an undelivered event, and the job is claimed again on the next tick;
+//!    expired while the observer ran) is an undelivered event, and the job is claimed again on the next tick. Before
+//!    this process first drains a namespace, it reads the namespace's unfinished jobs from the JobQueueIndex, so after
+//!    a restart an event is delivered as the job it already has (taken over once a dead holder's lease lapsed);
 //! 3. a second transaction advances `acked_order` to the last event delivered (guarded by the row's revision) and
 //!    commits.
 //!
@@ -117,6 +119,8 @@ struct Space {
     ctx: RequestContext,
     bucket: BucketId,
     dirty: BTreeSet<u16>,
+    /// (WP-D2-04 task 2, slice 2) Whether this process has loaded the namespace's unfinished jobs into `pending`.
+    resumed: bool,
 }
 
 /// What one [`CommittedFeed::run_once`] did.
@@ -320,6 +324,7 @@ impl CommittedFeed {
                     ctx: ctx.clone(),
                     bucket,
                     dirty: (0..PARTITIONS).collect(),
+                    resumed: false,
                 },
             );
         } else {
@@ -348,7 +353,8 @@ impl CommittedFeed {
     /// Drains every queued partition once (page after page while a partition has more), and re-queues one that
     /// stopped at an undelivered event or failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
-        let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>)> = match self.spaces.lock() {
+        let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>, bool)> = match self.spaces.lock()
+        {
             Ok(mut spaces) => spaces
                 .iter_mut()
                 .filter(|(_, s)| !s.dirty.is_empty())
@@ -358,13 +364,23 @@ impl CommittedFeed {
                         s.ctx.clone(),
                         s.bucket,
                         std::mem::take(&mut s.dirty).into_iter().collect(),
+                        s.resumed,
                     )
                 })
                 .collect(),
             Err(_) => return FeedRun::default(),
         };
         let mut run = FeedRun::default();
-        for (ns, ctx, bucket, partitions) in work {
+        for (ns, ctx, bucket, partitions, resumed) in work {
+            // slice 2: before this process first drains a namespace, the jobs a restart left unfinished are taken up
+            // again, so their events are delivered as those jobs, never enqueued a second time
+            if !resumed && !self.resume(md, ns, &ctx).await {
+                run.failed = run.failed.saturating_add(1);
+                for p in partitions {
+                    self.requeue(ns, p);
+                }
+                continue;
+            }
             for p in partitions {
                 loop {
                     let scope = MetadataScope::for_maintenance(
@@ -390,6 +406,52 @@ impl CommittedFeed {
             }
         }
         run
+    }
+
+    /// Loads `ns`'s unfinished jobs into `pending` by their event's partition and commit order (the first one found
+    /// for an event), and marks the namespace resumed; `false` when the queue could not be read (retried next tick).
+    async fn resume<M: MetadataAuthority>(&self, md: &M, ns: NsKey, ctx: &RequestContext) -> bool {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return false;
+        };
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        let found = match jobs.unfinished(md, &scope, PENDING_CAP).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "object.committed feed: unfinished jobs not read; retried next tick");
+                return false;
+            }
+        };
+        let mut taken = 0usize;
+        if let Ok(mut p) = self.pending.lock() {
+            for (job, j) in found {
+                let Ok(partition) = u16::try_from(j.input_partition) else {
+                    continue;
+                };
+                if j.hook != HOOK || p.len() >= PENDING_CAP {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(v) =
+                    p.entry((ns, partition, j.input_order))
+                {
+                    v.insert(job);
+                    taken = taken.saturating_add(1);
+                }
+            }
+        }
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            s.resumed = true;
+        }
+        if taken > 0 {
+            tracing::info!(
+                jobs = taken,
+                "object.committed feed: unfinished jobs resumed"
+            );
+        }
+        true
     }
 
     fn requeue(&self, ns: NsKey, partition: u16) {
