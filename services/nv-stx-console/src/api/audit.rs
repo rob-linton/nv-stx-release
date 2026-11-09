@@ -10,12 +10,13 @@
 //! - **Target.** A console session (system scope, `console_session`, its `CredentialId`); an enrollment grant (system
 //!   scope, or the redeeming card's node when one is known, `enrollment_grant`, its ID); a registered card (its node's
 //!   scope, `registered_device`, the binding ID the console learned, empty when it never learned one); a device group
-//!   (system scope, `console_device_group`, its ID).
+//!   (system scope, `console_device_group`, its ID); a console administrator (system scope, `console_administrator`,
+//!   its `PrincipalId`).
 //! - **Action.** SEAM-17 audit codes: 8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 19
 //!   `auth.sessions.expire` (actor system: the console itself), 13
 //!   `system.console_bindings.revoke`, 14 `system.console_bindings.delete`, 15 `console.enrollment_grants.create`, 16
-//!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`, 29 (a device group's create, rename
-//!   or delete).
+//!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`, 25 (a console administrator's create
+//!   or role change), 29 (a device group's create, rename or delete).
 //! - **Event ID.** `AuditEventId` 0x00A3 from the OS CSPRNG through the kind's generate path (nv-stx's SEAM-01 grant
 //!   of 8 November 2026), one per record, never derived from another ID.
 //!
@@ -143,6 +144,8 @@ pub(crate) const ACTION_DESIRED_STATE_UPDATE: u32 = 21;
 pub(crate) const ACTION_DEV_SESSIONS_START: u32 = 23;
 /// SEAM-17 audit code 24, `dev.sessions.invalidate`: the console fenced a session on a card's HELLO.
 pub(crate) const ACTION_DEV_SESSIONS_INVALIDATE: u32 = 24;
+/// SEAM-17 audit code 25: a console administrator's create with a role, or its role change (WP-D1-01 T3).
+pub(crate) const ACTION_ADMINISTRATORS_ROLE_CHANGE: u32 = 25;
 /// SEAM-17 audit code 13, `system.console_bindings.revoke`.
 pub(crate) const ACTION_BINDINGS_REVOKE: u32 = 13;
 /// SEAM-17 audit code 14, `system.console_bindings.delete`.
@@ -209,6 +212,8 @@ pub(crate) enum What {
     Credential([u8; 16]),
     /// A PDK development session (its `DevSessionId`; WP-D1-01 T6b).
     DevSession([u8; 16]),
+    /// A console administrator (its `PrincipalId`; WP-D1-01 T3).
+    Administrator([u8; 16]),
 }
 
 /// One event to record.
@@ -289,6 +294,11 @@ pub(crate) fn event(
             scope: Some(system()),
             resource_kind: "console_credential".into(),
             resource_id: c.to_vec(),
+        },
+        What::Administrator(p) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "console_administrator".into(),
+            resource_id: p.to_vec(),
         },
         What::DevSession(ds) => proto::AuditTarget {
             scope: Some(system()),
