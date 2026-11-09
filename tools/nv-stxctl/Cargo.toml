@@ -31,8 +31,16 @@ aws-lc-rs = { workspace = true }
 # serde (derive) shapes `profile list|show --output json`. Both [library] and already in the graph through nv-stx-config
 toml = { workspace = true }
 serde = { workspace = true }
+# WP-D1-14 (15), `login`'s terminal prompt (per SEAM-17 §3.24.1, a secret from a TTY without echo): rustix's safe
+# `termios` (isatty, tcgetattr, tcsetattr; ECHO off, then restored), so nv-stxctl stays forbid(unsafe_code). [library]
+# and already in this package's graph (nv-stx-identity → nv-stx-net); linux_raw backend, no libc; no new crate
+rustix = { workspace = true, features = ["termios"] }
 
 [dev-dependencies]
+# Tests only: rustix `pty` (openpt, grantpt, unlockpt, ptsname) opens a real pseudo-terminal for the prompt's echo tests
+rustix = { workspace = true, features = ["termios", "pty"] }
+# WP-D1-14 slice 7: the console e2e packs a real `.nvx` (the dev packer's path) to upload
+nv-stx-package = { workspace = true }
 # Tests only: console_e2e claims the port it hands `serve --listen` through the shared flocked claim (ports)
 nv-stx-testkit = { workspace = true }
 

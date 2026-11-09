@@ -34,6 +34,7 @@ use crate::records::audit_batch::{
 use crate::records::credential;
 use crate::records::multipart;
 use crate::records::namespace_fence;
+use crate::records::object_tags;
 use crate::records::outbox;
 use crate::records::policy_state;
 use crate::records::publication::{
@@ -270,6 +271,16 @@ pub const OP_DELETE_BUCKET: OperationCode = OperationCode(3);
 pub const OP_PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
 /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
 pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
+/// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
+/// write, which the versioning provider admits.
+pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `CreateDestinationGrant` (56; `POST
+/// /{bucket}?x-nv-stx-destination-grants`): the operation a `BucketAdmin` scope carries for a DestinationGrant `0x44`
+/// create. Equal to the kernel's `op::CREATE_DESTINATION_GRANT`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
+/// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
+/// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
+pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -362,12 +373,16 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, and the two policy writes); any other operation's context never opens one
+        // context (create, delete, the two policy writes, the versioning write and the two destination-grant writes);
+        // any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
             OP_PUT_BUCKET_POLICY,
             OP_DELETE_BUCKET_POLICY,
+            OP_PUT_BUCKET_VERSIONING,
+            OP_CREATE_DESTINATION_GRANT,
+            OP_REVOKE_DESTINATION_GRANT,
         ]
         .contains(&op)
         {
@@ -1404,6 +1419,291 @@ multipart_record!(
     FAMILY_MULTIPART_PART
 );
 
+/// The ObjectTags family tag (§3.4.1).
+pub const FAMILY_OBJECT_TAGS: u8 = 0x15;
+
+/// ObjectTags `0x15` key (§3.4.1): `(bucket_id, key:esc, generation)`, one row per tagged version, next to its
+/// ObjectVersion `0x11` row under the same tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectTagsKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub generation: InternalGenerationId,
+}
+
+impl ReadSetKey for ObjectTagsKey {
+    const FAMILY: u8 = FAMILY_OBJECT_TAGS;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes())
+            .id(self.generation.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(ObjectTagsKey);
+
+impl Record for object_tags::ObjectTags {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_TAGS;
+    const SCHEMA_ID: u16 = object_tags::OBJECT_TAGS_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = object_tags::OBJECT_TAGS_SCHEMA_VERSION;
+    type Key = ObjectTagsKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, object_tags::OBJECT_TAGS_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<ObjectTagsKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the version it is stored under (R9's rule), never another version's
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl object_tags::ObjectTags {
+    fn own_key(&self) -> Result<ObjectTagsKey, MdError> {
+        let id16 = |v: &[u8]| -> Result<[u8; 16], MdCodecError> {
+            v.try_into()
+                .map_err(|_| MdCodecError::ValueMalformed("an id is not 16 bytes"))
+        };
+        Ok(ObjectTagsKey {
+            bucket: BucketId::from_bytes(id16(&self.bucket)?)
+                .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
+            key: ObjectKey::from_wire_bytes(&self.key)
+                .map_err(|_| MdCodecError::ValueMalformed("key is not an ObjectKey"))?,
+            generation: InternalGenerationId::from_bytes(id16(&self.generation)?)
+                .map_err(|_| MdCodecError::ValueMalformed("generation is not an id"))?,
+        })
+    }
+
+    /// The tag set as `(key, value)` pairs, in stored (ascending) order.
+    #[must_use]
+    pub fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.tags
+            .iter()
+            .map(|t| (t.key.clone(), t.value.clone()))
+            .collect()
+    }
+}
+
+/// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).
+pub const FAMILY_DESTINATION_GRANT: u8 = 0x44;
+
+/// DestinationGrant `0x44` key (§3.4.4): `(grant_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DestinationGrantKey {
+    pub grant: nv_stx_types::id::DestinationGrantId,
+}
+
+impl ReadSetKey for DestinationGrantKey {
+    const FAMILY: u8 = FAMILY_DESTINATION_GRANT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.grant.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(DestinationGrantKey);
+
+impl Record for crate::records::destination_grant::DestinationGrant {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DESTINATION_GRANT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION;
+    type Key = DestinationGrantKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<DestinationGrantKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the grant it is stored under, so a revoke by grant ID finds the row a
+        // publish reads (fail closed: a row whose body names another grant is refused, never covered)
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::destination_grant::DestinationGrant {
+    fn own_key(&self) -> Result<DestinationGrantKey, MdError> {
+        let id: [u8; 16] = self
+            .grant_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("grant_id is not 16 bytes"))?;
+        Ok(DestinationGrantKey {
+            grant: nv_stx_types::id::DestinationGrantId::from_bytes(id).map_err(|_| {
+                MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
+            })?,
+        })
+    }
+}
+
+/// The job family tags (§3.4.4; SEAM-16 §3.18; WP-D2-04 task 2).
+pub const FAMILY_JOB: u8 = 0x82;
+pub const FAMILY_JOB_QUEUE_INDEX: u8 = 0x83;
+
+/// Job `0x82` key (§3.4.4): `(job_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobKey {
+    pub job: nv_stx_types::id::JobId,
+}
+
+impl ReadSetKey for JobKey {
+    const FAMILY: u8 = FAMILY_JOB;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.job.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// JobQueueIndex `0x83` key (§3.4.4): `(state:u8, due_ns:u64, job_id)`, so due jobs of one state are one range in
+/// due order (SEAM-16 §3.18.2). `state` is a [`crate::records::job::JobState`] code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobQueueIndexKey {
+    pub state: u8,
+    pub due_ns: u64,
+    pub job: nv_stx_types::id::JobId,
+}
+
+impl ReadSetKey for JobQueueIndexKey {
+    const FAMILY: u8 = FAMILY_JOB_QUEUE_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if crate::records::job::JobState::from_code(u32::from(self.state)).is_none() {
+            return Err(
+                MdCodecError::KeyMalformed("job queue state is not a JobState code").into(),
+            );
+        }
+        k.u8(self.state).u64(self.due_ns).id(self.job.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// (WP-D2-04 task 2, slice 5) The JobIdempotencyIndex family tag: SEAM-16 §3.18.3, one row per `IdempotencyKey`
+/// naming the job that holds it. Its §3.4.4 row and the regenerated registry are owed with the seam text (the daily
+/// docs PR).
+pub const FAMILY_JOB_IDEMPOTENCY_INDEX: u8 = 0x86;
+
+/// JobIdempotencyIndex `0x86` key: `(idem_key:digest)`, the job's 32-B `IdempotencyKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobIdempotencyKey {
+    pub key: [u8; 32],
+}
+
+impl ReadSetKey for JobIdempotencyKey {
+    const FAMILY: u8 = FAMILY_JOB_IDEMPOTENCY_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.digest_sha256(&self.key);
+        Ok(())
+    }
+}
+
+read_set_key!(JobKey, JobQueueIndexKey, JobIdempotencyKey);
+
+impl JobQueueIndexKey {
+    /// The key a JobQueueIndex `0x83` row of `scope`'s namespace was written under (WP-D2-04 task 2, slice 2).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x83` header, of another shape, or with a state that is not a
+    /// `JobState` code.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_JOB_QUEUE_INDEX, key)?;
+        let state = r.byte()?;
+        let due_ns = r.u64()?;
+        let job = nv_stx_types::id::JobId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("job queue job_id is not a JobId"))?;
+        r.finish()?;
+        if crate::records::job::JobState::from_code(u32::from(state)).is_none() {
+            return Err(
+                MdCodecError::KeyMalformed("job queue state is not a JobState code").into(),
+            );
+        }
+        Ok(Self { state, due_ns, job })
+    }
+}
+
+/// The scan range of [`GuardedTxn::job_queue_after`]: JobQueueIndex `0x83` keys of `state` in `scope`'s namespace,
+/// strictly after `after` when it is given (the key bytes plus one zero byte, the next key in byte order), up to
+/// `strinc(H ‖ u8(state))`; both bounds inside the one state's range (INV-MD-07).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for a state that is not a `JobState` code, or an `after` key of another state.
+pub fn job_queue_range(
+    scope: &MetadataScope,
+    state: u8,
+    after: Option<&JobQueueIndexKey>,
+) -> Result<crate::key::KeyRange, MdError> {
+    if crate::records::job::JobState::from_code(u32::from(state)).is_none() {
+        return Err(MdCodecError::KeyMalformed("job queue state is not a JobState code").into());
+    }
+    let mut h = scope.key(FAMILY_JOB_QUEUE_INDEX)?;
+    h.u8(state);
+    let end = crate::key::strinc(h.as_bytes())?;
+    let start = match after {
+        None => h.finish()?,
+        Some(k) if k.state == state => {
+            let mut s = k.encode(scope)?;
+            s.push(0);
+            s
+        }
+        Some(_) => {
+            return Err(MdCodecError::KeyMalformed("job queue cursor of another state").into());
+        }
+    };
+    Ok(crate::key::KeyRange { start, end })
+}
+
+/// The most JobQueueIndex rows one [`GuardedTxn::job_queue_after`] returns.
+pub const MAX_JOB_QUEUE_READ: u32 = 256;
+
+macro_rules! job_record {
+    ($body:ty, $key:ty, $family:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = $family;
+            const SCHEMA_ID: u16 = <$body as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = crate::records::job::JOB_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(schema_version, crate::records::job::JOB_SCHEMA_VERSION)?;
+                Ok(bodies::decode_body(body)?)
+            }
+        }
+    };
+}
+
+job_record!(crate::records::job::Job, JobKey, FAMILY_JOB);
+job_record!(
+    crate::records::job::JobQueueEntry,
+    JobQueueIndexKey,
+    FAMILY_JOB_QUEUE_INDEX
+);
+job_record!(
+    crate::records::job::JobIdempotencyEntry,
+    JobIdempotencyKey,
+    FAMILY_JOB_IDEMPOTENCY_INDEX
+);
+
 /// The outbox family tags (§3.4.4; §3.6.6).
 pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;
 pub const FAMILY_OUTBOX_PARTITION_HEAD: u8 = 0x71;
@@ -1692,6 +1992,82 @@ fn tail_in<'a>(
     Ok(r)
 }
 
+impl ObjectHeadKey {
+    /// Parses an ObjectHead `0x10` key read back under `scope` (a [`GuardedTxn::heads_after`] row).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x10` header or of another shape.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_OBJECT_HEAD, key)?;
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("head bucket id"))?;
+        let k = ObjectKey::from_wire_bytes(&r.esc()?)
+            .map_err(|_| MdCodecError::KeyMalformed("head object key"))?;
+        r.finish()?;
+        Ok(Self { bucket, key: k })
+    }
+}
+
+/// The scan range of [`GuardedTxn::heads_after`]: the ObjectHead `0x10` keys of `bucket` strictly after object key
+/// `after` (all of them for `None`), `[H ‖ esc(after) ‖ 0x00, strinc(H))` with `H` = the scope's `0x10` header +
+/// bucket (INV-MD-07).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` from the codec.
+pub fn heads_after_range(
+    scope: &MetadataScope,
+    bucket: &BucketId,
+    after: Option<&[u8]>,
+) -> Result<crate::key::KeyRange, MdError> {
+    let mut h = scope.key(FAMILY_OBJECT_HEAD)?;
+    h.id(bucket.as_bytes())?;
+    let h = h.as_bytes().to_vec();
+    let end = crate::key::strinc(&h)?;
+    let start = match after {
+        Some(k) => crate::key::start_after_last(&h, k),
+        None => h,
+    };
+    Ok(crate::key::KeyRange { start, end })
+}
+
+impl IndexDefinitionKey {
+    /// Parses an IndexDefinition `0x51` key read back under `scope` (a [`GuardedTxn::index_definitions_after`] row).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x51` header or of another shape.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_INDEX_DEFINITION, key)?;
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("index definition bucket id"))?;
+        let field_id = r.u32()?;
+        r.finish()?;
+        Ok(Self { bucket, field_id })
+    }
+}
+
+/// The scan range of [`GuardedTxn::index_definitions_after`]: the IndexDefinition `0x51` keys of the scope's
+/// namespace strictly after `after` (all of them for `None`), `[K(after) ‖ 0x00, strinc(H))` with `H` the scope's
+/// `0x51` header (INV-MD-07). The key is fixed-width, so `K ‖ 0x00` is the first key past `K`.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` from the codec.
+pub fn index_definitions_after_range(
+    scope: &MetadataScope,
+    after: Option<&IndexDefinitionKey>,
+) -> Result<crate::key::KeyRange, MdError> {
+    let h = scope.key(FAMILY_INDEX_DEFINITION)?.as_bytes().to_vec();
+    let end = crate::key::strinc(&h)?;
+    let start = match after {
+        Some(k) => {
+            let mut s = k.encode(scope)?;
+            s.push(0x00);
+            s
+        }
+        None => h,
+    };
+    Ok(crate::key::KeyRange { start, end })
+}
+
 impl OutboxEventKey {
     /// Parses an OutboxEvent `0x70` key read back under `scope` (a scan's row).
     ///
@@ -1950,8 +2326,8 @@ impl ReadSetKey for NamespaceFenceKey {
     }
 }
 
-/// WriterLock `0x12` key (§3.4.4): `(bucket_id, key:esc)`, the one lock record of an object key. No body schema exists
-/// yet, so it is read only for presence ([`Guard::NoWriterLock`]).
+/// WriterLock `0x12` key (§3.4.4): `(bucket_id, key:esc)`, the one lock record of an object key. Its body is
+/// [`crate::records::writer_lock::WriterLock`] (S4.6); [`Guard::NoWriterLock`] decodes it when present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterLockKey {
     pub bucket: BucketId,
@@ -1969,7 +2345,77 @@ impl ReadSetKey for WriterLockKey {
     }
 }
 
-read_set_key!(NamespaceFenceKey, WriterLockKey, PrincipalMirrorKey);
+/// The WriterLockStateIndex family tag (§3.4.4; SEAM-06 §3.6).
+pub const FAMILY_WRITER_LOCK_STATE_INDEX: u8 = 0x18;
+
+/// WriterLockStateIndex `0x18` key (§3.4.4): `(state:u8, bucket_id, key:esc)`, one row per lock record, under its
+/// current state (S4.6; nv-stx5's condition (2)): every state change deletes the old row and puts the new one in the
+/// same transaction as the `0x12` write; a heartbeat touches `0x12` only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterLockStateIndexKey {
+    /// The SEAM-06 §3.6 state code, 1..=4.
+    pub state: u8,
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+}
+
+impl ReadSetKey for WriterLockStateIndexKey {
+    const FAMILY: u8 = FAMILY_WRITER_LOCK_STATE_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if !(1..=4).contains(&self.state) {
+            return Err(MdCodecError::KeyMalformed("writer-lock index state is not 1..=4").into());
+        }
+        k.u8(self.state)
+            .id(self.bucket.as_bytes())?
+            .esc(self.key.as_bytes());
+        Ok(())
+    }
+}
+
+read_set_key!(
+    NamespaceFenceKey,
+    WriterLockKey,
+    WriterLockStateIndexKey,
+    PrincipalMirrorKey
+);
+
+impl Record for crate::records::writer_lock::WriterLock {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_WRITER_LOCK;
+    const SCHEMA_ID: u16 = crate::records::writer_lock::WRITER_LOCK_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION;
+    type Key = WriterLockKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
+impl Record for crate::records::writer_lock::WriterLockStateIndexEntry {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_WRITER_LOCK_STATE_INDEX;
+    const SCHEMA_ID: u16 = crate::records::writer_lock::WRITER_LOCK_STATE_INDEX_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION;
+    type Key = WriterLockStateIndexKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::writer_lock::WRITER_LOCK_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
 
 /// The namespace's principal mirror row (SEAM-03 OD-MD-24 (a)): PolicyStripe `0x05` with `scope_kind` `0x03`,
 /// `scope_id` = the principal, stripe 0. One row per (namespace, principal); its body is
@@ -2065,9 +2511,11 @@ pub enum Guard {
     NamespaceEpoch {
         expected: NamespaceEpoch,
     },
-    /// No WriterLock `0x12` record exists for this object key (WP-D0-13 task 5: the lock-record family read in the
-    /// guard, empty). Locks are not supported yet, so a present record refuses with `ERR_FEATURE_DISABLED`, never read
-    /// as "no lock". The key enters the write set.
+    /// No writer lock holds this object key (SEAM-06 §3.9 rows 9-13, S4.6). An absent WriterLock `0x12` record, or one
+    /// in state `released`, passes. A present record is decoded in the same read (nv-stx5's condition 1): `active` is
+    /// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`, an unknown state,
+    /// kind or format `LK_UNSUPPORTED_RECORD`; a header, owner or body fault keeps its MD class (condition 2). Until
+    /// slice 3 carries the token, an owner's own PUT is refused under its lock too. The key enters the write set.
     NoWriterLock {
         bucket: BucketId,
         key: ObjectKey,
@@ -2479,6 +2927,66 @@ pub trait GuardedTxn: Send {
         let _ = (partition, after, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
+    /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this
+    /// transaction's own namespace, in key order, strictly after object key `after` (from the first for `None`), read
+    /// (not locked) at the transaction's read timestamp over [`heads_after_range`] only (INV-MD-07). Every row passes
+    /// the §3.5 owner check. The caller is storage's own index backfill, never a facade. Implementors without a range
+    /// read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` of 0 or above [`MAX_OUTBOX_READ`]; the
+    /// store's failure class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a
+    /// row that fails decode.
+    fn heads_after(
+        &mut self,
+        bucket: BucketId,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(ObjectHeadKey, ObjectHead)>, MdError>> + Send {
+        let _ = (bucket, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// S4.2 (d) backfill pick-up: at most `limit` (≤ [`MAX_OUTBOX_READ`]) IndexDefinition `0x51` rows of this
+    /// transaction's own namespace, in key order, strictly after `after` (from the first for `None`), read (not
+    /// locked) at the transaction's read timestamp over [`index_definitions_after_range`] only (INV-MD-07). Every row
+    /// passes the §3.5 owner check. The caller is storage's own index thread, which resumes a Building definition's
+    /// backfill after a restart; never a facade. Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` of 0 or above [`MAX_OUTBOX_READ`]; the
+    /// store's failure class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a
+    /// row that fails decode.
+    fn index_definitions_after(
+        &mut self,
+        after: Option<IndexDefinitionKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<Vec<(IndexDefinitionKey, crate::records::index::IndexDefinition)>, MdError>,
+    > + Send {
+        let _ = (after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// (WP-D2-04 task 2, slice 2; SEAM-16 §3.18.2) At most `limit` (≤ [`MAX_JOB_QUEUE_READ`]) JobQueueIndex `0x83`
+    /// rows of `state` in this namespace, in `(due_ns, job_id)` order, strictly after `after` when given, read (not
+    /// locked) at the transaction's read timestamp over [`job_queue_range`] only. Every row passes the §3.5 owner
+    /// check. The job coordinator pages it to resume the jobs a restart left unfinished. Implementors without a range
+    /// read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a state that is not a `JobState` code or a `limit`
+    /// of 0 or above [`MAX_JOB_QUEUE_READ`]; the store's failure class (never a short answer); `MD_VALUE_MALFORMED` or
+    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn job_queue_after(
+        &mut self,
+        state: u8,
+        after: Option<JobQueueIndexKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<Vec<(JobQueueIndexKey, crate::records::job::JobQueueEntry)>, MdError>,
+    > + Send {
+        let _ = (state, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
     /// The newest AuditBatch `0x90` of `(stream_kind, partition)` in this namespace (WP-D0-11 (e) slice 2c): one
     /// reverse read of limit 1 over [`audit_batch_range`], at the transaction's read timestamp, so the sealer learns the
     /// previous `batch_seq` and digest. `None`: no batch yet (the genesis). Implementors without a range read refuse.
@@ -2555,7 +3063,7 @@ mod sealed {
 /// }
 /// impl SnapshotRecord for Foreign {}
 /// ```
-pub trait SnapshotRecord: Record + sealed::Sealed {}
+pub trait SnapshotRecord: Record + Clone + 'static + sealed::Sealed {}
 
 macro_rules! snapshot_record {
     ($($r:ty),* $(,)?) => {$(
@@ -2570,6 +3078,7 @@ snapshot_record!(
     VersionReleaseRow,
     ManifestPageBody,
     RecordDirectoryEntry,
+    object_tags::ObjectTags,
 );
 
 /// §3.7b: the key bytes of `k` under `scope`, for a read snapshot. Every implementor of [`ReadSnapshot::get`] builds its
@@ -2902,6 +3411,27 @@ pub trait ReadSnapshot: Send {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+
+    /// The records at every key of `ks` as of [`ReadSnapshot::read_ts`], one answer per key in `ks` order (`None` for
+    /// a key with no record, a key asked twice answered twice). Each answer is exactly what [`ReadSnapshot::get`] of
+    /// that key would answer, with the same checks; only the round trips differ. An implementor with a batch read
+    /// overrides it (D36: a 64 MiB GET's plan read its 16 RecordDirectory entries one round trip each). The default
+    /// reads one key at a time, in `ks` order.
+    ///
+    /// # Errors
+    /// As [`ReadSnapshot::get`]; the first failure ends the read, never a short answer in place of it (INV-MD-19).
+    fn get_many<R: SnapshotRecord>(
+        &mut self,
+        ks: &[R::Key],
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<R>>>, MdError>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(ks.len());
+            for k in ks {
+                out.push(self.get::<R>(k).await?);
+            }
+            Ok(out)
+        }
+    }
 
     /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and
     /// the directory entries the caller reads next come from the same timestamp (SEAM-05 R1). `Current` and `Null`

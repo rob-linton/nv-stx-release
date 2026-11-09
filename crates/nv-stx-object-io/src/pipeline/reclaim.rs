@@ -34,12 +34,13 @@ use nv_stx_format::manifest::{
 };
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut, MetadataAuthority,
-    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, RecordOwnerKey, TxnOptions,
-    VersionReleaseRowKey, Versioned, commit_placed,
+    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectTagsKey,
+    ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, RecordOwnerKey,
+    TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
+use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::outbox::{OutboxConsumer, class_of};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -336,6 +337,12 @@ async fn drop_inline_in<T: GuardedTxn>(
         version_seq: v.record.version_seq,
     })?;
     txn.delete::<VersionReleaseRow>(&VersionReleaseRowKey {
+        bucket: s.bucket,
+        key: s.key.clone(),
+        generation: s.generation,
+    })?;
+    // S4.6: the reclaimed version's ObjectTags 0x15 row goes with it, never left behind
+    txn.delete::<ObjectTags>(&ObjectTagsKey {
         bucket: s.bucket,
         key: s.key.clone(),
         generation: s.generation,

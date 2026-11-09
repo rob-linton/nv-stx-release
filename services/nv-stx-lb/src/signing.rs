@@ -678,19 +678,29 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         now: &QualifiedNow,
     ) -> Result<FactGrant, SigningKeyError> {
         let key = key_of(endpoint, akid, date, region);
+        // R4 (bed_spans): whether the grant came from the cache, as the child class `lb.grant.cached` or
+        // `lb.grant.fetched`; outside a request's collector the timer reads no clock
+        #[cfg(feature = "bed-file-identity")]
+        let timer = crate::bed_spans::Timer::start();
         // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, as on the synchronous path
         let asked_at_ns = self.clock.boottime_ns();
         if let Some(cached) = self.cached(&key, asked_at_ns) {
             // SEAM-14 INV-AUZ-41: an expired grant is never answered from the cache (measured on the protective side)
             if !expired(&cached.grant, now) {
+                #[cfg(feature = "bed-file-identity")]
+                timer.end("lb.grant.cached", true);
                 return Ok(cached);
             }
             self.with_cache(|c| c.evict(&key));
         }
         let answer = f.fetch(&request_of(endpoint, &key), &endpoint.scope).await;
-        self.admit(endpoint, &key, asked_at_ns, answer)
+        let fetched = self
+            .admit(endpoint, &key, asked_at_ns, answer)
             .map(|entry| entry.fact_grant())
-            .map_err(SigningKeyError)
+            .map_err(SigningKeyError);
+        #[cfg(feature = "bed-file-identity")]
+        timer.end("lb.grant.fetched", fetched.is_ok());
+        fetched
     }
 
     /// The checks of one C2 answer, then the cache update (both fronts).
