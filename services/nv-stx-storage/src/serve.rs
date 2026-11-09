@@ -580,6 +580,7 @@ async fn start_and_serve(
                     let host = host.with_gate(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
+                        cfg.dev_gate_buckets.clone(),
                     );
                     // WP-D2-05 slice 1: the feed publishes the observer's derived outputs, under the DestinationGrant
                     // `[dev_gate] output_grant` names (slice D)

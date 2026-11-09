@@ -84,6 +84,9 @@ mod bench_replay_tests;
 pub(crate) mod committed_feed;
 #[cfg(feature = "dev-gate")]
 pub(crate) mod derived;
+// WP-D1-07 task 3, interim: the bed's list of buckets bound to the development gate
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod gate_buckets;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod index_feed;

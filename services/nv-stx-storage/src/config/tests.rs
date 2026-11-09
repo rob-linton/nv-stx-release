@@ -1066,6 +1066,7 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
         socket: "/run/x.sock".into(),
         release_digest: "ab".repeat(32),
         provider_uid: 1000,
+        buckets: None,
         output_grant: grant.map(str::to_owned),
     };
     let id = "000000000000000000000000000000d8";
