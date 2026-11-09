@@ -1417,7 +1417,6 @@ where
             }
             debug!("CleanupLocks::execute, meet locks:{}", locks.len());
 
-            let lock_size = locks.len();
             match lock_resolver
                 .cleanup_locks(
                     self.store.clone().unwrap(),
@@ -1427,8 +1426,9 @@ where
                 )
                 .await
             {
-                Ok(()) => {
-                    result.resolved_locks += lock_size;
+                // nv-stx patch 0007: the locks removed, not the locks scanned
+                Ok(removed) => {
+                    result.resolved_locks += removed;
                 }
                 Err(Error::ExtractedErrors(mut errors)) => {
                     // Propagate errors to `retry_multi_region` for retry.

@@ -945,6 +945,18 @@ pub fn verify_decision(
     bytes: &[u8],
     ctx: &VerifyContext<'_>,
 ) -> Result<VerifiedDecision, DecisionError> {
+    verify_decision_with(bytes, ctx, &|_| false)
+}
+
+/// [`verify_decision`] with a second revocation predicate over the decoded decision, applied at the same step as
+/// [`VerifyContext::is_revoked`] (either revokes). It is how `revocation::RevocationView::verify_decision` applies
+/// feed subjects that name more than the lineage (a node, a service role, a certificate serial), so the §3.10 rule 2
+/// order is unchanged.
+pub(crate) fn verify_decision_with(
+    bytes: &[u8],
+    ctx: &VerifyContext<'_>,
+    revoked: &dyn Fn(&AdmissionDecision) -> bool,
+) -> Result<VerifiedDecision, DecisionError> {
     if bytes.len() > DECISION_CAP {
         return Err(DecisionError::TooLarge);
     }
@@ -1028,7 +1040,7 @@ pub fn verify_decision(
     if ctx.require_production && c.mode != DecisionMode::Production {
         return Err(DecisionError::DevelopmentMode);
     }
-    if (ctx.is_revoked)(&c.admission_id, c.generation) {
+    if (ctx.is_revoked)(&c.admission_id, c.generation) || revoked(&d) {
         return Err(DecisionError::Revoked);
     }
     if let Some(s) = &d.service {

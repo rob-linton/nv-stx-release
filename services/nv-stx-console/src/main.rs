@@ -33,11 +33,14 @@
 //!   before); `serve` and `pin` read it from the store, so one store has one role for life. A production console
 //!   serves no `/dev/v1` and delegates no `dev` group ([`api::role`]).
 //!
+//! `init` and `serve` log one `nvstx.log.v1` line per event to stderr ([`log_sink`]); stdout carries only results.
+//!
 //! Exit codes (sysexits): 0 done, 64 usage, 65 the password refused by policy, 70 internal, 73 the store exists,
 //! 74 I/O, 78 the store or key store is missing or damaged.
 #![forbid(unsafe_code)]
 
 mod api;
+mod log_sink;
 mod store;
 
 use std::io::{BufRead, Write};
@@ -652,12 +655,15 @@ pub(crate) fn prepare_serving(
     let source: Arc<dyn NodeCertSource> = leaf.clone();
     let cfg = console_server_config(ServerIdentity::Node(source), clients)
         .map_err(|_| tls_err("the tls.console configuration was refused"))?;
-    let console = api::Console::new(store, policy, now_ms, public, issuer).ok_or_else(|| {
-        Failure(
-            EX_SOFTWARE,
-            "the CSPRNG or the login verifier failed".into(),
-        )
-    })?;
+    let packages = api::packages::Packages::open(state_dir, &store)
+        .map_err(|e| Failure(EX_CONFIG, format!("console package cache: {e}")))?;
+    let console =
+        api::Console::new(store, policy, now_ms, public, issuer, packages).ok_or_else(|| {
+            Failure(
+                EX_SOFTWARE,
+                "the CSPRNG or the login verifier failed".into(),
+            )
+        })?;
     Ok((Arc::new(console), Arc::new(cfg), leaf))
 }
 
@@ -702,11 +708,28 @@ pub(crate) fn pin_role(state_dir: &Path) -> Result<&'static str, Failure> {
 }
 
 fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+    log_sink::install();
     let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
     ))
     .map_err(|_| Failure(EX_SOFTWARE, "the runtime could not be built".into()))?;
+    // console.pdk.local (SEAM-12 0x0051, WP-D1-01 T7): a pdk console refuses to start without it
+    if console.role() == ROLE_PDK {
+        let local = api::local::bind(state_dir)
+            .map_err(|e| Failure(EX_IOERR, format!("console.pdk.local not bound: {e}")))?;
+        let (c, handle) = (Arc::clone(&console), rt.handle().clone());
+        std::thread::Builder::new()
+            .name("console.pdk.local".into())
+            .spawn(move || api::local::serve(&local, &c, &handle))
+            .map_err(|_| {
+                Failure(
+                    EX_SOFTWARE,
+                    "the local listener thread could not start".into(),
+                )
+            })?;
+        tracing::info!(f.socket = api::local::SOCKET, "console.pdk.local serving");
+    }
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
@@ -745,6 +768,8 @@ fn main() -> ExitCode {
             admin,
             role,
         } => {
+            // here rather than in `init`, which the tests call
+            log_sink::install();
             let mut line = String::new();
             match std::io::stdin().lock().read_line(&mut line) {
                 Ok(_) => {

@@ -41,4 +41,47 @@ anything. It writes `nv-stx-core_<version>_<arm64|amd64>.deb` (the `nv_stx_build
 members, a `control.tar` holding only `control`, root-owned sorted ustar) and `package-core.json`. It builds no core
 `.nvx` until SEAM-19 OD-DEP-34 is decided, and it never signs.
 
-Created by WP-M0-02; `core/` added by WP-D0-02.
+## kms/: the KMS release's unit, account and directories (SEAM-19 §3.2, §3.4, §3.5, §3.9; WP-D3-14 task 0)
+
+The content the KMS release (`artifact_kind` `kms-service`) carries for the helper to install, digest-checked, only
+where the KMS role is assigned and selected features need keys: a deployment without key-using features has no
+`nv-stx-kms` unit at all (INV-DEP-40). No `.nvx` is assembled here.
+
+| File | Installed as | SEAM-19 |
+|---|---|---|
+| `systemd/nv-stx-kms.service` | `/usr/local/lib/systemd/system/` | §3.5 role unit: `nvstx-kms`, `nvstx-kms.slice`, no capability, no core dumps; budgets from the rendered `50-nv-stx-preset.conf` drop-in |
+| `sysusers.d/nv-stx-kms.conf` | the release's sysusers fragment | §3.4: the `nvstx-kms` account |
+| `tmpfiles.d/nv-stx-kms.conf` | the release's tmpfiles fragment | §3.9: `/var/lib/nv-stx/kms`, `/var/lib/nv-stx/keys/kms`, and `/run/nv-stx/supervisor/kms` (`nvstx-kms:nvstx-agent 0750`, §3.7) |
+
+The `dev-combined-kms` profile adds, by its own drop-in and fragments, the development state path
+`/var/lib/nv-stx/dev/kms`, the `nvstx-kmsclient` group and the `kms.local` socket directory `/run/nv-stx/kms`; the
+base release declares none of them.
+
+**State today.** The unit installs and runs hardened, but it does not reach READY yet:
+- Its `ExecStart` keeps the §3.5/§3.10 role contract, `serve --config /var/lib/nv-stx/services/kms/current.json`.
+- On main today `nv-stx-kms` is still a placeholder that exits 0 without READY=1. systemd counts that as a failed
+  start (`Result=protocol`), and `StartLimitIntervalSec=300`/`StartLimitBurst=10` stop the unit after 10 starts in
+  300 s, so it never loops every 5 s for good.
+- Once `nv-stx-kms serve` lands, an unknown `--config` exits 64 and `RestartPreventExitStatus` stops at once. That is
+  an explicit failure.
+- Serve must also gain a sealed start: it binds, sends READY=1 and takes the officer shares over the member-local unseal
+  path. Readiness, unsealed or not, is reported over the supervisor channel.
+- No unseal secret is ever kept beside the store, so the unit never passes shares itself (SEAM-22).
+
+## storage/: the worker slots' records and polkit rule (SEAM-19 §3.4, §3.5, §3.8; OD-DEP-06)
+
+What the storage release carries so that nv-stx-storage, which holds no capability, can run plugin and preview workers
+as `nvstx-worker@<uid>.service` (SEAM-16 §12.2, qualified on fsp01 by kit `wp-m0-15-tierp2`). The slot range is
+1,024 uids, [1000000, 1001023], for a §3.8 pool of at most 8 workers.
+
+| File | Installed as | SEAM-19 |
+|---|---|---|
+| `libexec/nv-stx-worker-slots-userdb` | `/usr/lib/nv-stx/storage/libexec/`, root:root 0755 | §3.4: the root generator of each slot's static userdb records (`nvstx-w-<uid>.user`/`.group` and the `<uid>.user`/`.group` symlinks in `/run/userdb`; uid = gid, home `/`, shell nologin, no membership). systemd 255 needs them to resolve `User=<uid>` (217/USER otherwise) |
+| `systemd/nv-stx-worker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: the root oneshot that runs the generator at boot (multi-user, before `nv-stx-storage`; 3.6 s on the BF3), no capability, `/run/userdb` its only writable path. Nothing else writes a record: not storage, not a launcher, and releasing a slot removes nothing |
+| `polkit-1/rules.d/50-nv-stx-worker.rules` | `/usr/share/polkit-1/rules.d/` | §3.5: `nvstx-storage` may start, stop and kill an in-range `nvstx-worker@<uid>.service`, and nothing else |
+
+The two range checks are independent: the polkit regex and storage's `nv_stx_config::worker_slots::SlotUid::parse`.
+`crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds both to the numeric range, and
+`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it.
+
+Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `storage/` added for OD-DEP-06.

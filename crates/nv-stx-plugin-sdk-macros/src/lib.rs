@@ -7,8 +7,9 @@
 //! `nv_stx_plugin_sdk::__private::dispatch`, whose parameter type is `fn(&MetadataContext) -> Decision`, so a
 //! handler with any other signature fails to compile.
 //!
-//! Only catalogued hooks are accepted, and of those only the synchronous metadata gates the M0 runtime serves and the
-//! `object.committed` observer (`fn(&CommittedEvent) -> Result<(), Reason>`, WP-D1-07 task 5). Any
+//! Only catalogued hooks are accepted, and of those only the synchronous metadata gates the M0 runtime serves, the
+//! `object.committed` observer (`fn(&CommittedEvent) -> Result<(), Reason>`, WP-D1-07 task 5) and the
+//! `object.pre-publish` candidate gate (`fn(&CandidateContext) -> Result<PrePublish, Reason>`, WP-D2-02 slice 1). Any
 //! other name is a compile error that says which case applies.
 #![forbid(unsafe_code)]
 
@@ -19,9 +20,10 @@ use proc_macro::{Delimiter, TokenStream, TokenTree};
 #[allow(dead_code)]
 const SEAM_VERSION: &str = "1.0";
 
-/// The synchronous metadata gates the worker runtime serves, with their SEAM-16 §3.9 codes.
-const SUPPORTED: [(&str, u16); 7] = [
+/// The hooks the worker runtime serves, with their SEAM-16 §3.9 codes.
+const SUPPORTED: [(&str, u16); 8] = [
     ("put.admit", 0x0001),
+    ("object.pre-publish", 0x0006),
     ("object.committed", 0x0008),
     ("get.admit", 0x0009),
     ("get.prepare", 0x000A),
@@ -33,6 +35,10 @@ const SUPPORTED: [(&str, u16); 7] = [
 /// The supported hooks whose handler is an observer (`fn(&CommittedEvent) -> Result<(), Reason>`); every other
 /// supported hook is a metadata gate (`fn(&MetadataContext) -> Decision`).
 const OBSERVERS: [&str; 1] = ["object.committed"];
+
+/// The supported hooks whose handler is a candidate gate (`fn(&CandidateContext) -> Result<PrePublish, Reason>`,
+/// WP-D2-02 slice 1).
+const CANDIDATE_GATES: [&str; 1] = ["object.pre-publish"];
 
 /// Every catalogued hook name (SEAM-16 §3.9), for a precise diagnostic.
 const CATALOGUED: [&str; 27] = [
@@ -84,8 +90,8 @@ fn validate(name: &str) -> Result<u16, String> {
     if CATALOGUED.contains(&name) {
         Err(format!(
             "#[hook(\"{name}\")]: catalogued, but this SDK runtime serves only the synchronous metadata gates \
-             (put.admit, get.admit, get.prepare, mutation.admit, head.admit, list.admit) and the observer \
-             object.committed"
+             (put.admit, get.admit, get.prepare, mutation.admit, head.admit, list.admit), the candidate gate \
+             object.pre-publish and the observer object.committed"
         ))
     } else {
         Err(format!("#[hook(\"{name}\")]: not a SEAM-16 §3.9 hook name"))
@@ -125,6 +131,16 @@ fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
              pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
              hook: {name:?}, code: {code:#06x}, \
              handler: ::nv_stx_plugin_sdk::__private::Handler::Event(adapter) }}; }}"
+        )
+    } else if CANDIDATE_GATES.contains(&name.as_str()) {
+        format!(
+            "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
+             fn adapter(input: &::nv_stx_plugin_sdk::__private::CandidateInput) \
+                 -> ::nv_stx_plugin_sdk::__private::WireResult {{ \
+                 ::nv_stx_plugin_sdk::__private::dispatch_candidate(input, super::{fn_name}) }} \
+             pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
+             hook: {name:?}, code: {code:#06x}, \
+             handler: ::nv_stx_plugin_sdk::__private::Handler::Candidate(adapter) }}; }}"
         )
     } else {
         format!(
@@ -201,8 +217,8 @@ mod tests {
                 "{name} {code:#06x}"
             );
         }
-        for name in OBSERVERS {
-            assert!(SUPPORTED.iter().any(|(n, _)| *n == name), "{name}");
+        for name in OBSERVERS.iter().chain(CANDIDATE_GATES.iter()) {
+            assert!(SUPPORTED.iter().any(|(n, _)| n == name), "{name}");
         }
     }
 
@@ -217,6 +233,7 @@ mod tests {
         assert_eq!(validate("put.admit"), Ok(0x0001));
         assert_eq!(validate("list.admit"), Ok(0x0019));
         assert_eq!(validate("object.committed"), Ok(0x0008));
+        assert_eq!(validate("object.pre-publish"), Ok(0x0006));
         assert!(validate("get.completed").is_err_and(|e| e.contains("catalogued")));
         assert!(validate("put.inspect").is_err_and(|e| e.contains("catalogued")));
         assert!(validate("put.amdit").is_err_and(|e| e.contains("not a SEAM-16")));

@@ -18,7 +18,7 @@ use nv_stx_package::dsse::{b64_decode, b64_encode};
 use nv_stx_package::trust::{PolicyClass, TrustPolicy};
 use serde::{Deserialize, Serialize};
 
-use super::{AuditRecord, ConsoleStore, PAYLOAD_V1, REC_TRUST_POLICY, Rec, TxnError};
+use super::{AuditRecord, ConsoleStore, PAYLOAD_V1, REC_AUDIT, REC_TRUST_POLICY, Rec, TxnError};
 
 /// The console's stored trust policy.
 #[derive(Clone, Debug)]
@@ -158,10 +158,13 @@ impl ConsoleStore {
         if s.broken {
             return Err(TxnError::Store(StoreError::Unavailable));
         }
+        // interim, as `change_admin`: con.trust.changed (0x000B0011) has no registered C1 kind yet, so this one record
+        // stays the v1 interim record (read as legacy); it moves onto the C1 path when SEAM-18 registers the kind
+        let (audit_type, audit_payload) = (
+            REC_AUDIT,
+            serde_json::to_vec(&audit).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
+        );
         let audit = Rec::Audit(audit);
-        let (audit_type, audit_payload) = audit
-            .encode()
-            .ok_or(TxnError::Store(StoreError::Unavailable))?;
         let trust_payload = next
             .encode()
             .ok_or(TxnError::Store(StoreError::Unavailable))?;

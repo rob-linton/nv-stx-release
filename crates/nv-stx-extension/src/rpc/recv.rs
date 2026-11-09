@@ -93,11 +93,22 @@ pub struct WorkerErrorView<'a> {
     pub detail: &'a str,
 }
 
+/// A `PrePublish`, read in place: how many `MetadataProposal` entries it carries. Each entry's `name` and `value`
+/// are checked as UTF-8, as prost does; the entries themselves are read by the broker's dispatch of
+/// `object.pre-publish` (WP-D2-03), which this slice does not add.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrePublishView {
+    /// Proposed entries on the wire, duplicates included.
+    pub entries: usize,
+}
+
 /// The `HookResult.result` oneof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultView<'a> {
     /// Tag 1.
     Decision(DecisionView<'a>),
+    /// Tag 3, an `object.pre-publish` proposal (WP-D2-02 slice 1).
+    PrePublish(PrePublishView),
     /// Tag 5, an observer's `Ack` (it has no fields; unknown ones inside it are skipped, as prost does).
     Ack,
     /// Tag 15.
@@ -221,7 +232,7 @@ pub fn read_session_error(body: &[u8]) -> R<SessionErrorView<'_>> {
     Ok(v)
 }
 
-/// One `HookResult` field: the oneof `result` (tags 1, 5 and 15).
+/// One `HookResult` field: the oneof `result` (tags 1, 3, 5 and 15).
 fn hook_result_field<'a>(
     hr: &mut HookResultView<'a>,
     c: &mut Cur<'a>,
@@ -248,6 +259,26 @@ fn hook_result_field<'a>(
                 _ => c.skip(wt, tag, ctx),
             })?;
             hr.result = Some(ResultView::Decision(d));
+        }
+        3 => {
+            // prost: a second PrePublish merges into the first (its repeated entries append); any other value is
+            // replaced once this one reads
+            let mut p = match hr.result {
+                Some(ResultView::PrePublish(p)) => p,
+                _ => PrePublishView::default(),
+            };
+            c.message(wt, ctx, |c, tag, wt, ctx| match tag {
+                1 => {
+                    c.message(wt, ctx, |c, tag, wt, ctx| match tag {
+                        1 | 2 => c.string(wt).map(|_| ()),
+                        _ => c.skip(wt, tag, ctx),
+                    })?;
+                    p.entries += 1;
+                    Ok(())
+                }
+                _ => c.skip(wt, tag, ctx),
+            })?;
+            hr.result = Some(ResultView::PrePublish(p));
         }
         5 => {
             c.message(wt, ctx, |c, tag, wt, ctx| c.skip(wt, tag, ctx))?;

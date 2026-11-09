@@ -21,10 +21,8 @@ use std::time::Duration;
 
 use nv_stx_errors::{ErrorCode, net as net_codes};
 use nv_stx_net::bind::{BindPlan, plan_bind};
-use nv_stx_net::plane::{IfName, InterfaceClass, NetProfile, NetworkPlane, NodeNetworkConfig};
-use nv_stx_net::registry::{
-    EnableCondition, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
-};
+use nv_stx_net::plane::{IfName, InterfaceClass, NetProfile, NodeNetworkConfig};
+use nv_stx_net::registry::ListenerSpec;
 use nv_stx_net::tls::bed_file::{BedFile, BedFileError, BedFileResolver};
 use nv_stx_net::tls::{CertResolver, ServerIdentity, TlsPolicyId, server_config};
 use nv_stx_types::generation::ConfigGeneration;
@@ -36,7 +34,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 use crate::admission;
-use crate::config::{LB_S3, LB_S3_DEFAULT_PORT, LbConfig, LbConfigError, field};
+use crate::config::{LB_S3, LbConfig, LbConfigError, field};
 
 pub(crate) mod gate;
 pub(crate) mod held;
@@ -59,24 +57,10 @@ const NODE_NETWORK_SCHEMA: u16 = 1;
 const K_CHAIN: &str = "identity.files.s3_cert_chain";
 const K_KEY: &str = "identity.files.s3_key";
 
-/// SEAM-12 §3.3 row 0x0010 `lb.s3` (L260), restated until the generated `LISTENERS` table exists (WP-D0-16 P4a-2).
-/// The tests hold it to the seam document's row.
-pub(crate) fn lb_s3_spec() -> ListenerSpec {
-    ListenerSpec {
-        id: LB_S3,
-        name: LB_S3_NAME,
-        service: ServiceKind::Lb,
-        plane: NetworkPlane::Frontend,
-        transport: ListenerTransport::TcpTls {
-            alpn: &["http/1.1"],
-        },
-        default_port: Some(LB_S3_DEFAULT_PORT),
-        default_socket: None,
-        socket_mode: None,
-        tls_policy: Some("tls.s3"),
-        preauth: PreAuthClass::S3,
-        enabled_when: EnableCondition::ProviderInstalled("cp-021"),
-    }
+/// SEAM-12 §3.3 row 0x0010 `lb.s3`, read from nv-stx-net's generated `LISTENERS` table (WP-D0-16 P4a-2); `None`
+/// only if the registry lost the row. The tests hold it to the seam document's row.
+pub(crate) fn lb_s3_spec() -> Option<&'static ListenerSpec> {
+    nv_stx_net::registry::listener(LB_S3)
 }
 
 /// The class of the `lb.s3` interface for §3.4 step 4. Interim, by name, until the SEAM-26 inventory supplies it (plan
@@ -197,7 +181,11 @@ pub(crate) fn plan(cfg: &LbConfig, node: NodeId) -> Result<(SocketAddr, IfName),
     };
     let class = interface_class(&cfg.frontend.interface);
     // SEAM-12 INV-NET-01: the plan is nv-stx-net's; a wildcard or absent address, or a forbidden plane, is refused here
-    match plan_bind(&lb_s3_spec(), &node_cfg, class, 0) {
+    let spec = lb_s3_spec().ok_or(field(
+        "net.listeners.lb_s3",
+        "lb.s3 is not in the SEAM-12 listener registry",
+    ))?;
+    match plan_bind(spec, &node_cfg, class, 0) {
         Ok(BindPlan::Inet { addr, interface }) => Ok((addr, interface)),
         Ok(BindPlan::Unix { .. } | BindPlan::Skip) => {
             Err(field("net.listeners.lb_s3", "lb.s3 has no TCP bind plan"))

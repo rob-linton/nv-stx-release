@@ -27,10 +27,12 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod context;
 pub mod decision;
+pub mod prepublish;
 
-pub use context::{CommittedEvent, MetadataContext};
+pub use context::{CandidateContext, CommittedEvent, MetadataContext};
 pub use nv_stx_plugin_sdk_macros::hook;
 pub use nv_stx_plugin_sdk_rt::HookEntry;
+pub use prepublish::PrePublish;
 
 use decision::{Decision, Reason};
 
@@ -40,6 +42,10 @@ pub type HookFn = fn(&MetadataContext) -> Decision;
 /// The signature of an `object.committed` observer: `Ok(())` acknowledges the event; `Err` is a typed author error
 /// with a bounded reason. Neither changes the acknowledged PUT (SEAM-16 INV-EXT-24).
 pub type EventFn = fn(&CommittedEvent) -> Result<(), Reason>;
+
+/// The signature of an `object.pre-publish` gate: `Ok` is its answer (publish with a proposal, deny or
+/// indeterminate); `Err` is a typed author error with a bounded reason, which the broker never reads as success.
+pub type CandidateFn = fn(&CandidateContext) -> Result<PrePublish, Reason>;
 
 /// Runs a worker with the given hooks; `plugin!` calls it from `main`.
 pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
@@ -60,11 +66,25 @@ macro_rules! plugin {
 /// Used by the code `#[hook]` generates; not part of the author API.
 #[doc(hidden)]
 pub mod __private {
-    use crate::{CommittedEvent, EventFn, HookFn, MetadataContext};
+    use crate::{CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, MetadataContext};
     pub use nv_stx_plugin_sdk_rt::Handler;
+    pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
     pub use nv_stx_plugin_sdk_rt::proto::{
-        CommittedInput, Decision as WireDecision, MetadataInput, WorkerError,
+        CandidateInput, CommittedInput, Decision as WireDecision, MetadataInput, WorkerError,
     };
+
+    /// Runs the typed `object.pre-publish` gate `f` on a candidate input: `Ok` becomes its checked wire answer (a
+    /// proposal outside the SDK bounds becomes a typed error), `Err` a typed author error carrying the reason. The
+    /// parameter type pins the handler signature, as for [`dispatch`].
+    pub fn dispatch_candidate(input: &CandidateInput, f: CandidateFn) -> WireResult {
+        match f(&CandidateContext::from_input(input)) {
+            Ok(answer) => answer.to_wire(),
+            Err(r) => WireResult::Error(WorkerError {
+                code: String::new(),
+                detail: r.as_str().to_owned(),
+            }),
+        }
+    }
 
     /// Runs the typed handler `f` of `hook` on a wire input and returns the wire decision. The parameter type
     /// pins the handler signature: a `#[hook]` function with another signature does not compile.
@@ -86,5 +106,5 @@ pub mod __private {
 pub mod prelude {
     pub use crate::decision::{Decision, Reason};
     pub use crate::hook;
-    pub use crate::{CommittedEvent, HookEntry, MetadataContext};
+    pub use crate::{CandidateContext, CommittedEvent, HookEntry, MetadataContext, PrePublish};
 }
