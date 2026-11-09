@@ -4384,3 +4384,85 @@ fn search_without_a_reachable_broker_is_503() {
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
     assert_eq!(status, 503, "{body}");
 }
+
+/// S0.7 WP-M0-07 task 7, the API's limit schema: every served row that takes a body publishes its bound as
+/// `x-nv-stx-max-body-bytes`, and the agent enforces exactly that number. DENY: a request declaring one byte more is
+/// 413, for the admin's full session with every header the row needs. ALLOW: a body of exactly the bound is never 413
+/// (whatever the handler then says about its content). A row with no body publishes no bound.
+#[test]
+fn every_served_body_row_enforces_the_bound_it_publishes() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let d = tmp("body-bounds");
+    let (_poll_rt, h, _journal) = served_host(&d.0);
+    claim(&h, "admin");
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let mut bodies = 0;
+    for r in nv_stx_mgmt_api::ROUTES {
+        let (method, path) = (r.method.as_str(), r.path_template);
+        let op = &doc["paths"][path][method.to_lowercase()];
+        let bound = match r.body {
+            nv_stx_mgmt_api::route::BodyKind::Json { max_bytes }
+            | nv_stx_mgmt_api::route::BodyKind::Chunk { max_bytes } => max_bytes,
+            nv_stx_mgmt_api::route::BodyKind::None => {
+                assert!(
+                    op.get("x-nv-stx-max-body-bytes").is_none(),
+                    "{method} {path}: {op}"
+                );
+                continue;
+            }
+        };
+        // the LocalOnly row is not in the network document and not served on this listener
+        if r.class != nv_stx_mgmt_api::route::RouteClass::Builtin {
+            continue;
+        }
+        assert_eq!(
+            op["x-nv-stx-max-body-bytes"],
+            serde_json::json!(bound),
+            "{method} {path}"
+        );
+        bodies += 1;
+        // a chunk answers only on an upload session this caller owns, one larger than both bodies sent
+        let upload = if path.contains("{upload_id}") {
+            let body = br#"{"artifact_kind":"plugin","release":{"package_id":"p","release_id":"r","version":"1.0.0"},"expected_digest":"sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","total_size":4194304}"#;
+            let mut req = format!(
+                "POST /v1/system/plugin-packages/uploads HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
+                 idempotency-key: ik_bodybounds{bodies:014}\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            let (s, _, b) = ask(&h, &req);
+            assert_eq!(s, 201, "{b}");
+            json(&b)["upload_id"].as_str().unwrap().to_owned()
+        } else {
+            String::new()
+        };
+        let target = path
+            .replace("{upload_id}", &upload)
+            .replace("{offset}", "0")
+            .split('/')
+            .map(|s| if s.starts_with('{') { "x" } else { s })
+            .collect::<Vec<_>>()
+            .join("/");
+        let head = |len: u32| {
+            format!(
+                "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
+                 idempotency-key: ik_bodybounds00000000000001\r\nif-match: \"1\"\r\n\
+                 {}: {}\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n",
+                nv_stx_mgmt_api::package::CHUNK_SHA256_HEADER,
+                "0".repeat(64)
+            )
+            .into_bytes()
+        };
+        let (status, _, body) = ask(&h, &head(bound + 1));
+        assert_eq!(status, 413, "{method} {path} above its bound: {body}");
+        let mut at = head(bound);
+        at.extend(std::iter::repeat_n(b' ', bound as usize));
+        let (status, _, body) = ask(&h, &at);
+        assert_ne!(status, 413, "{method} {path} at its bound: {body}");
+    }
+    assert!(bodies >= 6, "the test proves nothing: {bodies} body rows");
+}

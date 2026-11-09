@@ -6855,6 +6855,7 @@ async fn s34_publish(
             etag: b"\"s34\"".to_vec(),
             last_modified_ns: S34_TIME_NS,
             storage_class: 0,
+            tso_ordered: false,
         });
         t.put(
             &ObjectVersionKey {

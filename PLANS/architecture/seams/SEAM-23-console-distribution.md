@@ -1600,7 +1600,7 @@ failure reason (ADMIN §3 L103).
 | `observed` | `DeviceObserved` | latest HELLO and fetched documents |
 | `desired` | `DeviceDesiredState` | revisioned |
 | `effective` | per desired item: rollout state, observed generation, reason, operation IDs | |
-| `groups`, `labels` | `DeviceGroupId` set; map ≤ 32 entries | scheduling and selection only |
+| `groups`, `labels` | `DeviceGroupId` set; map ≤ 32 entries | scheduling and selection only. A device may name only a live group: a PATCH naming any other is refused as a malformed `groups` field with nothing written. Deleting a group that a device names is 409 `CON_TARGET_INELIGIBLE` (#1416) |
 | `revision` | u64 (ETag) | |
 | `registered_at`, `approved_by` | | audit links |
 
@@ -2193,7 +2193,7 @@ mutations require `Idempotency-Key`; updates require `If-Match` [ARCH] conventio
 | `…/{device_id}/credentials/revoke` | POST | `console:devices.admin` | [ARCH] (ADMIN §1.3 L64) |
 | `…/{device_id}/transfer` | POST | `console:devices.admin` | [PROPOSED] (§3.7.2) |
 | `…/{device_id}/channel` | POST (h2 duplex) | card, mTLS | [ARCH] (ADMIN §1.3 L65) |
-| `S/device-groups` | CRUD | `console:devices.admin` | [PROPOSED] (DIST §4 L113 "groups") |
+| `S/device-groups` | CRUD: POST `{name}`; GET list (live groups by name); GET, PATCH `{name}` (rename), DELETE `/{gp}`; rename and delete take `If-Match: "r<revision>"` (428 missing, 412 stale) (#1416) | create, rename and delete `console:devices.admin`; list and get `console:devices.read` | [PROPOSED] (DIST §4 L113 "groups") |
 | `S/package-sources` | CRUD | `console:sources.admin` | [PROPOSED] (OD-CON-09) |
 | `/v1/plugin-catalog` and release detail/config-schema | GET | `console:packages.read` | [ARCH] reuse (ADMIN §5.2 L198; PCFG §3 L68) |
 | `S/plugin-packages` | POST (import by reference); GET | `console:packages.import` | [ARCH] (ADMIN §5.2 L198) |
@@ -2275,7 +2275,7 @@ pub enum CommitGuard { None, DeviceLease(DeviceSessionLease), Revision { key: St
 | `budget_counter` | (kind, key, window) | §3.4.6 counters shared by replicas |
 | `registered_device` | `node_id` | §3.15.1 (including tombstones and floors) |
 | `device_lease` | `node_id` | §3.14.5 |
-| `device_group` | `gp` | name, members, revision |
+| `device_group` | `gp` | Family `0xC011`, JSON, upserted by `gp`, with a tombstone on delete (#1416). The record is `{id (gp), name, revision, created_unix_ms, deleted}`, and the view renders `created_at`. `members` is derived at read time from the registered devices' `groups` (§3.15.1) and is never stored. A name is `^[a-z0-9][a-z0-9._-]{0,62}$` and unique among live groups (409 `CON_LOGIN_TAKEN`), with at most 256 live groups (`ERR_LIMIT_EXCEEDED`). Each write is one batch with its `con.device_group.changed` audit record |
 | `package_source` | `po` | §3.16.1 (credential as reference only) |
 | `cache_entry` | artifact digest | §3.16.4 (bytes in the cache directory, not the store) |
 | `trust_policy` | singleton | console precheck policy (SEAM-19 shape) |
