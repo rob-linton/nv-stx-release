@@ -32,8 +32,8 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_object_io::pipeline::reclaim::{
-    LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER, apply_sweep,
-    consume_handoffs, plan_sweep, trim_outbox,
+    LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER, TRIM_BATCH,
+    apply_sweep, consume_handoffs, plan_sweep, trim_outbox,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
@@ -373,7 +373,7 @@ impl Reclaimer {
                                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                             held.get_or_insert((p, c));
                         }
-                        if t.trimmed < MAX_OUTBOX_READ as usize {
+                        if t.trimmed < TRIM_BATCH as usize {
                             break;
                         }
                     }

@@ -33,10 +33,10 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut, MetadataAuthority,
-    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectTagsKey,
-    ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, RecordOwnerKey,
-    TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
+    MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey,
+    RecordOwnerKey, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
@@ -1373,6 +1373,10 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
 /// The outbox retention window (SEAM-03 §3.12): an event is kept at least this long after its `time_ns`.
 pub const OUTBOX_RETENTION_NS: i64 = 24 * 3_600 * 1_000_000_000;
 
+/// The most events one [`trim_outbox`] deletes: with its standalone marker, the write set stays within
+/// `MAX_MUTATIONS` (CP-019 refuses a 257th mutation with `MD_BOUND_EXCEEDED`).
+pub const TRIM_BATCH: u32 = MAX_MUTATIONS as u32 - 1;
+
 /// The marker key of a retention trim's commit (no object is published).
 const TRIM_MARKER_KEY: &[u8] = b"outbox-trim";
 
@@ -1390,7 +1394,7 @@ pub struct Trimmed {
 /// by every consumer in `mandatory` (its `acked_order` is at or past the event) and its `time_ns` is at least
 /// [`OUTBOX_RETENTION_NS`] before `now_ns`. It stops at the first event that fails either test, so retained events
 /// stay gap-free and a trimmed prefix is all an optional consumer can meet (`MD_FEED_GAP`). A mandatory consumer with
-/// no cursor row holds the trim at order 0. At most `MAX_OUTBOX_READ` events per call, in one transaction committed
+/// no cursor row holds the trim at order 0. At most [`TRIM_BATCH`] events per call, in one transaction committed
 /// under a standalone marker naming `marker_bucket`. The cursors are read at the transaction's snapshot; a cursor
 /// only moves forward, so a stale read only trims less. `now_ns` is the caller's commit clock, never a wall clock.
 ///
@@ -1423,7 +1427,7 @@ pub async fn trim_outbox<M: MetadataAuthority>(
             cursors.push((*id, acked));
         }
         let acked_by_all = cursors.iter().map(|(_, a)| *a).min().unwrap_or(0);
-        let front = txn.outbox_from(partition, 1, MAX_OUTBOX_READ).await?;
+        let front = txn.outbox_from(partition, 1, TRIM_BATCH).await?;
         let mut done = Trimmed::default();
         for (k, ev) in &front {
             if ev.time_ns > cutoff {

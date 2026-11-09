@@ -218,3 +218,32 @@ fn an_optional_consumer_behind_a_trim_resets_to_the_first_retained_event() {
     assert_eq!(rows.len(), 2);
     let _ = block_on(t.rollback());
 }
+
+/// Review HIGH-1: one trim transaction deletes at most `TRIM_BATCH` (255) events, so its write set with the marker
+/// stays within CP-019's `MAX_MUTATIONS` (256); the reclaimer's pass takes the rest in further transactions.
+#[test]
+fn one_trim_transaction_stays_within_the_mutation_bound_and_the_pass_takes_the_rest() {
+    let (mem, r) = (Mem::default(), Reclaimer::new(Duration::from_secs(1)));
+    for o in 1..=600 {
+        event(&mem, o, OLD);
+    }
+    cursor(&mem, SEALER, 600);
+    cursor(&mem, RECLAIM_CONSUMER, 600);
+    let c = ctx();
+    let t = block_on(trim_outbox(
+        &mem,
+        &scope(&c),
+        P,
+        &MANDATORY_CONSUMERS,
+        crate::exec::audit_sealer::run_tests::bucket(),
+        NOW,
+        mint,
+    ))
+    .unwrap();
+    assert_eq!(t.trimmed, TRIM_BATCH as usize);
+    assert!(TRIM_BATCH < u32::from(nv_stx_metadata::authority::MAX_MUTATIONS));
+    let _ = mem.counts();
+    assert_eq!(trim(&mem, &r, NOW), 600 - TRIM_BATCH as usize);
+    assert!(retained(&mem).is_empty());
+    assert_eq!(mem.counts().1, 2, "two more transactions (255 + 90)");
+}
