@@ -3542,6 +3542,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
