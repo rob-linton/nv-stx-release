@@ -158,6 +158,8 @@ pub(crate) trait Channel {
     fn violation(&self, why: &'static str) -> SessionFault;
     /// A new even (worker) stream for a `HOST_CALL`, above every one used before (§3.12.2).
     fn open_host_stream(&self) -> u64;
+    /// The session's `max_control_body`: the largest body either side reads.
+    fn max_body(&self) -> u32;
 }
 
 struct Wire<T: Transport> {
@@ -233,6 +235,10 @@ impl<T: Transport> Channel for Wire<T> {
         let s = self.last_host_stream.get().saturating_add(2);
         self.last_host_stream.set(s);
         s
+    }
+
+    fn max_body(&self) -> u32 {
+        self.max_body.get()
     }
 }
 
@@ -345,6 +351,7 @@ impl<T: Transport + 'static> WorkerSession<T> {
             context.invocation_id,
             h.stream_id,
             Arc::clone(&self.settings),
+            context.correlation,
         );
         let (outcome, end) = host::with_link(link, || match (entry.map(|e| e.handler), &input) {
             (Some(Handler::Gate(f)), proto::hook_input::Input::Metadata(m)) => f(m),
@@ -418,5 +425,7 @@ with_extensions!(
     proto::Cancel,
     proto::Ping,
     proto::GoAway,
-    proto::HostResult
+    proto::HostResult,
+    proto::StateGetValue,
+    proto::StateCasValue
 );

@@ -151,8 +151,11 @@ pub(crate) fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
 }
 
 /// `[capabilities]`: the short form `request = [...]` (version "1", reason "") and long-form tables
-/// `[capabilities."<name>"]` with exactly `version` and `reason`; a name in both forms, or twice, is refused.
-fn capabilities(table: &BTreeMap<String, toml::Value>) -> Result<Vec<CapabilityRequest>, Failure> {
+/// `[capabilities."<name>"]` with exactly `version` and `reason`; a name in both forms, or twice, is refused. `dev`
+/// reads the request through it too (WP-D2-02 slice 5), so a run grants only what `pack` would write.
+pub(crate) fn capabilities(
+    table: &BTreeMap<String, toml::Value>,
+) -> Result<Vec<CapabilityRequest>, Failure> {
     let mut out: BTreeMap<String, CapabilityRequest> = BTreeMap::new();
     let mut add = |c: CapabilityRequest| -> Result<(), Failure> {
         if out.contains_key(&c.name) {

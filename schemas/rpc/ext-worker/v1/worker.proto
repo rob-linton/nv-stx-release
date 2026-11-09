@@ -3,8 +3,9 @@
 //
 // nvwk/1 session and invocation bodies (SEAM-16 §3.12.2-§3.12.3). The 24-byte frame header carries the type; each
 // body below is the protobuf payload of one frame type. WP-M0-15 slice 2 covers the session frames and metadata
-// invocations. WP-D2-02 slice 3 adds HOST_CALL, HOST_RESULT and the `log` arguments, and slice 4 the binding's
-// settings in HELLO_ACK; INVOKE_EVENT, DATA and CREDIT bodies arrive with the dispatcher (WP-D1-07).
+// invocations. WP-D2-02 slice 3 adds HOST_CALL, HOST_RESULT and the `log` arguments, slice 4 the binding's
+// settings in HELLO_ACK, and slice 5 the state methods' bodies and InvocationContext.correlation; INVOKE_EVENT, DATA and
+// CREDIT bodies arrive with the dispatcher (WP-D1-07).
 //
 // Every frame body carries `extensions` (field 100, INV-EXT-75): an entry the receiver does not know is ignored
 // unless it is critical, and an unknown critical entry is a protocol violation.
@@ -74,6 +75,11 @@ message InvocationContext {
   uint64 binding_set_generation = 3;  // SEAM-02 BindingSetGeneration (OD-EXT-18)
   uint32 deadline_ms = 4;
   // 5: `trace` (SEAM-18 §3.13 TraceContext v1) arrives with the dispatcher (WP-D1-07)
+  // WP-D2-02 slice 5: empty, or exactly 16 bytes: the SEAM-20 ReconcileRef ID bytes of the operation being gated (the
+  // ID's 16 big-endian bytes, never all zero). A reconcile key, never a deduplication key (an upload's parts share it),
+  // and binding-scoped by use: the worker's state is its own binding's (family 0x85). The broker refuses to send any
+  // other length; a worker reads any other length as no correlation.
+  bytes correlation = 6;
 }
 
 // Read-only request metadata for metadata gates (no body handle, INV-EXT-32).
@@ -162,14 +168,16 @@ message SessionError {
 message HostCall {
   bytes invocation_id = 1;  // equals the in-flight Invoke's InvocationContext.invocation_id
   uint32 method = 2;        // u16 range, SEAM-16 §3.12.4
-  bytes args = 3;           // the method's argument message, encoded (LogRecord for 0x000B)
+  bytes args = 3;           // the method's argument message, encoded (LogRecord for 0x000B, StateGetArgs for 0x0006,
+                            // StateCasArgs for 0x0007)
   map<string, Extension> extensions = 100;
 }
 
 // 0x19 HOST_RESULT, broker -> worker, terminal on the call's stream.
 message HostResult {
   string status = 1;  // "" = OK; otherwise an EXT_* code name (as SessionError.status)
-  bytes value = 2;    // the method's result message, encoded; empty for log
+  bytes value = 2;    // the method's result message, encoded; empty for log (StateGetValue for 0x0006, StateCasValue
+                      // for 0x0007); empty with every error status
   map<string, Extension> extensions = 100;
 }
 
@@ -178,5 +186,46 @@ message LogRecord {
   uint32 level = 1;                // 1 error, 2 warn, 3 info, 4 debug; anything else is refused
   string message = 2;              // at most 1024 bytes, no Unicode Cc character (refused, not stripped)
   map<string, string> fields = 3;  // at most 16 entries; key [a-z][a-z0-9_]{0,31}; value at most 256 bytes, no Cc
+  map<string, Extension> extensions = 100;
+}
+
+// Binding-private state (WP-D2-02 slice 5; SEAM-16 §3.12.4 0x0006/0x0007, capability state.private). The state is the
+// calling worker's binding's (MD family 0x85, key (binding_id, binding_key)); the worker never names a binding. Bounds,
+// checked by the broker on every call: key 1..=256 bytes, value at most 64 KiB, at most 64 state calls per invocation;
+// a call over a bound, or a new key past the binding's store limits, is EXT_WORKER_RESOURCE_EXCEEDED and changes
+// nothing. The whole HOST_CALL must also fit in max_control_body, so with the 64 KiB default the largest value that
+// travels is 64 KiB less the frame's own bytes.
+
+// 0x0006 state_get's args.
+message StateGetArgs {
+  bytes key = 1;  // the binding key, 1..=256 bytes
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0006 state_get's value (HostResult.value when status is "").
+message StateGetValue {
+  bool found = 1;     // false: the key is absent, and version and value are empty
+  uint64 version = 2; // >= 1 when found
+  bytes value = 3;    // at most 64 KiB
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0007 state_compare_exchange's args. has_expected = false: create, only if the key is absent. has_expected = true:
+// replace, only if the key's current version is expected_version (version 0 names no state, so it never matches).
+message StateCasArgs {
+  bytes key = 1;              // the binding key, 1..=256 bytes
+  bool has_expected = 2;
+  uint64 expected_version = 3;
+  bytes value = 4;            // at most 64 KiB
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0007 state_compare_exchange's value. A version mismatch is a normal answer, not an error status: swapped = false
+// with the key's current version (0 when it is absent), and nothing changed. On success swapped = true with the new
+// version: 1 for a created key, the old version + 1 for a replaced one. A version that would pass u64::MAX is refused
+// (EXT_WORKER_RESOURCE_EXCEEDED), and nothing changes.
+message StateCasValue {
+  bool swapped = 1;
+  uint64 version = 2;
   map<string, Extension> extensions = 100;
 }

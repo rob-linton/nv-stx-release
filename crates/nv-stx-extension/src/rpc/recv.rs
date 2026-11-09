@@ -1,6 +1,7 @@
 //! The broker's allocation-free reader for the bodies a worker sends (SEAM-16 0.13 §3.12.1, §3.12.2; INV-EXT-76).
 //!
-//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG`, `SESSION_ERROR` and `HOST_CALL` (WP-D2-02 slice 3) bodies are read in
+//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG`, `SESSION_ERROR` and `HOST_CALL` (WP-D2-02 slice 3) bodies, and the
+//! `StateGetArgs`/`StateCasArgs` a `HOST_CALL` carries (slice 5), are read in
 //! place: every string and byte field borrows the receive buffer, and the `extensions` map is counted and evaluated
 //! without being materialized. A body
 //! with more than [`MAX_WORKER_EXTENSIONS`] `extensions` entries on the wire (duplicates counted) is refused as soon as
@@ -178,6 +179,68 @@ pub fn read_host_call(body: &[u8]) -> R<HostCallView<'_>> {
             1 => v.invocation_id = c.bytes(wt)?,
             2 => v.method = c.uint32(wt)?,
             3 => v.args = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0006 `state_get` (`StateGetArgs`), read in place from a `HOST_CALL`'s `args` (WP-D2-02
+/// slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateGetArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateGetArgs` body.
+pub fn read_state_get_args(body: &[u8]) -> R<StateGetArgsView<'_>> {
+    let mut v = StateGetArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0007 `state_compare_exchange` (`StateCasArgs`), read in place (WP-D2-02 slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateCasArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// Field 2.
+    pub has_expected: bool,
+    /// Field 3.
+    pub expected_version: u64,
+    /// Field 4, the value, borrowed.
+    pub value: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateCasArgs` body.
+pub fn read_state_cas_args(body: &[u8]) -> R<StateCasArgsView<'_>> {
+    let mut v = StateCasArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            2 => v.has_expected = c.bool(wt)?,
+            3 => v.expected_version = c.uint64(wt)?,
+            4 => v.value = c.bytes(wt)?,
             EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
             _ => c.skip(wt, tag, RECURSION_LIMIT)?,
         }

@@ -15,6 +15,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 use nv_stx_extension_api::nvwk::RPC_VERSION;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
@@ -28,6 +29,9 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
+/// One binding's in-memory state, which [`LocalDevWorker::set_state_store`] gives the worker's session (WP-D2-02
+/// slice 5); a clone shares it, so every worker of one `dev` run sees the same state.
+pub use crate::broker::state::MemoryStateStore;
 /// The binding's settings [`launch_configured`] sends, and their bound.
 pub use crate::rpc::hello::{BindingConfigOffer, ConfigRefusal, MAX_SETTINGS_JSON};
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
@@ -250,8 +254,32 @@ impl LocalDevWorker {
         self.session.set_declared_codes(codes);
     }
 
+    /// Grants the capabilities the package requests (`nv-stx-plugin.toml`'s `[capabilities]`, WP-D2-02 slice 5), as
+    /// far as local development implements them: [`DEV_PLATFORM_CAPABILITIES`]. Each invocation's allowlist is then
+    /// computed for its own hook (the hook mask applies). A name outside that set, or not a capability name, is never
+    /// granted, so a call it gates is `EXT_CAPABILITY_DENIED` as on a card. Without this call every host call is denied.
+    pub fn grant_requested(&mut self, requested: &[String]) {
+        // SEAM-16 INV-EXT-14: the grant is the intersection of what the package requests and what this platform
+        // offers; no input adds a capability
+        let granted = requested
+            .iter()
+            .filter(|n| DEV_PLATFORM_CAPABILITIES.contains(&n.as_str()))
+            .filter_map(|n| CapabilityName::new(n).ok());
+        self.session
+            .set_host_capabilities(CapabilitySet::from_names(granted));
+    }
+
+    /// Gives the worker's session `store` as its binding's state (WP-D2-02 slice 5). Pass a clone of one store to every
+    /// worker of a `dev` run, so state persists across its invocations and its replacement workers. Without a store the
+    /// state methods answer `EXT_UNSUPPORTED`.
+    pub fn set_state_store(&mut self, store: MemoryStateStore) {
+        self.session.set_state_store(Box::new(store));
+    }
+
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
-    /// failure (timeout, hook error or crash), never a pass.
+    /// failure (timeout, hook error or crash), never a pass. The invocation's correlation is 16 fresh random bytes (a
+    /// local run gates no operation with a `ReconcileRef`); if the system random source fails, the gate fails with
+    /// `EXT_DEPENDENCY_UNAVAILABLE` and nothing is sent.
     pub fn invoke(
         &mut self,
         hook: HookId,
@@ -266,6 +294,7 @@ impl LocalDevWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
+            correlation: fresh_correlation()?,
         };
         let input = proto::MetadataInput {
             user_metadata,
@@ -275,7 +304,8 @@ impl LocalDevWorker {
     }
 
     /// Delivers one `object.committed` event within `deadline`. `Ok` is the worker's `Ack`; an `Err` (a typed
-    /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24).
+    /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24). The
+    /// correlation is as for [`Self::invoke`].
     pub fn notify(
         &mut self,
         hook: HookId,
@@ -289,6 +319,7 @@ impl LocalDevWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
+            correlation: fresh_correlation()?,
         };
         self.session.notify(hook, context, input, deadline)
     }
@@ -313,6 +344,21 @@ impl LocalDevWorker {
         self.reaped = exit.is_ok();
         exit
     }
+}
+
+/// The capabilities local development implements and so can grant (WP-D2-02 slice 5): `log.emit` (0x000B, slice 3)
+/// and `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`).
+pub const DEV_PLATFORM_CAPABILITIES: [&str; 2] = ["log.emit", "state.private"];
+
+/// 16 bytes from the system random source, never all zero: a local invocation's correlation.
+fn fresh_correlation() -> Result<Vec<u8>, ExtError> {
+    let mut c = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut c).map_err(|_| ExtError::DependencyUnavailable)?;
+    // all zero names no ReconcileRef (the session refuses it); a source that returns it is not working
+    if c.iter().all(|b| *b == 0) {
+        return Err(ExtError::DependencyUnavailable);
+    }
+    Ok(c.to_vec())
 }
 
 /// How a `dev --serve` session ended, and why one failed (the provider SDK's own types).
@@ -443,12 +489,10 @@ fn serve_gate(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<
     }
     let outcome = worker
         .invoke(hook, metadata, &content_type, SERVE_INVOKE_DEADLINE)
-        .map_err(|e| {
-            if e == ExtError::HookError {
-                Served::BadRequest
-            } else {
-                worker_failed(&e)
-            }
+        .map_err(|e| match e {
+            // a typed author error, or no correlation to send (nothing was sent): the worker is not at fault
+            ExtError::HookError | ExtError::DependencyUnavailable => Served::BadRequest,
+            _ => worker_failed(&e),
         })?;
     dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
 }
@@ -481,6 +525,8 @@ fn serve_committed(
         Err(ExtError::HookError) => Ok(dev_gate::encode_committed_reply(Err(
             "the observer answered an error",
         ))),
+        // no correlation to send: nothing was sent, and the worker is not at fault
+        Err(ExtError::DependencyUnavailable) => Err(Served::BadRequest),
         Err(e) => Err(worker_failed(&e)),
     }
 }

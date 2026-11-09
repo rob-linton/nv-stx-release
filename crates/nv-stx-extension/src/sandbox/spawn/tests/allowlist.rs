@@ -111,6 +111,7 @@ pub(super) fn ctx() -> bp::InvocationContext {
         hook: 0,
         binding_set_generation: 7,
         deadline_ms: 0,
+        correlation: Vec::new(),
     }
 }
 

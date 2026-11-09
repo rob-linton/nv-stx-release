@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nv_stx_plugin_sdk_rt::config::{self as rt_config, BindingSettings};
+use nv_stx_plugin_sdk_rt::host::{self as rt_host, CORRELATION_LEN};
 use nv_stx_plugin_sdk_rt::proto;
 
-use crate::host::{self, HostError, Level};
+use crate::host::{self, BindingKey, HostError, Level};
 
 /// The binding's settings every context offers (WP-D2-02 slice 4; SEAM-16 §3.13, §3.16, INV-EXT-45). The runtime
 /// fills them from the session's `HELLO_ACK`; a context built with `::new` (a unit-test fixture) has `{}` and the
@@ -26,11 +27,44 @@ macro_rules! config_methods {
     };
 }
 
-/// The host methods every context offers (SEAM-16 §3.12.4; WP-D2-02 slice 3: `log`). They reach the host only while
-/// the runtime runs this handler; on a context built with `::new` (a unit-test fixture) they return `Err` with code
-/// `no_invocation` and send nothing.
+/// The host methods every context offers (SEAM-16 §3.12.4; WP-D2-02 slice 3: `log`; slice 5: binding state and the
+/// correlation key). They reach the host only while the runtime runs this handler; on a context built with `::new` (a
+/// unit-test fixture) they return `Err` with code `no_invocation` and send nothing.
 macro_rules! host_methods {
     () => {
+        /// This binding's version and value of `key` (method 0x0006, capability `state.private`), or `None` when the
+        /// key is absent. Versions start at 1 and grow by 1 on each successful exchange. `Err` when the binding does
+        /// not grant `state.private` (`EXT_CAPABILITY_DENIED`), past 64 state calls in this invocation
+        /// (`EXT_WORKER_RESOURCE_EXCEEDED`), when the host keeps no state for this binding (`EXT_UNSUPPORTED`), or
+        /// outside a running handler (`no_invocation`).
+        pub fn state_get(&self, key: &BindingKey) -> Result<Option<(u64, Vec<u8>)>, HostError> {
+            host::state_get(key)
+        }
+
+        /// Stores `value` (at most 64 KiB) under `key` if the key's current version is `expected`, where `None` means
+        /// "only if the key is absent" (method 0x0007, capability `state.private`), and returns the new version: 1 for
+        /// a created key, the old version + 1 otherwise. When the version does not match, nothing is stored and the
+        /// error is [`crate::host::STATE_VERSION_MISMATCH`] with [`HostError::current_version`]. The other errors are
+        /// as for `state_get`, plus `EXT_WORKER_RESOURCE_EXCEEDED` for a value over 64 KiB, a call that does not fit
+        /// one control frame (with a 256-byte key, values up to about 64 KiB less 300 bytes fit), or a new key past
+        /// the binding's state limits.
+        pub fn state_compare_exchange(
+            &self,
+            key: &BindingKey,
+            expected: Option<u64>,
+            value: &[u8],
+        ) -> Result<u64, HostError> {
+            host::state_compare_exchange(key, expected, value)
+        }
+
+        /// The key of the operation this invocation gates (WP-D2-02 slice 5): the 16 bytes of its SEAM-20
+        /// `ReconcileRef` ID, or `None` when the host sent none (and on a context built with `::new`). It is a
+        /// reconcile key, never a deduplication key: the parts of one upload share it, so state stored under it
+        /// collects what one operation's hooks saw. It is scoped to this binding: it names only this binding's state.
+        pub fn correlation_key(&self) -> Option<BindingKey> {
+            host::correlation_key(self.correlation)
+        }
+
         /// Logs `message` at `level` through the host (method 0x000B, capability `log.emit`). The message is data,
         /// never a format string, and is shown as untrusted plugin output. `Err` when the binding does not grant
         /// `log.emit` (`EXT_CAPABILITY_DENIED`), when the record is over a bound or past 32 calls in this invocation
@@ -64,6 +98,7 @@ pub struct MetadataContext {
     user_metadata: BTreeMap<String, String>,
     content_type: String,
     config: Arc<BindingSettings>,
+    correlation: Option<[u8; CORRELATION_LEN]>,
 }
 
 impl MetadataContext {
@@ -78,12 +113,14 @@ impl MetadataContext {
             user_metadata,
             content_type: content_type.to_owned(),
             config: Arc::default(),
+            correlation: None,
         }
     }
 
     pub(crate) fn from_input(hook: &str, input: &proto::MetadataInput) -> MetadataContext {
         MetadataContext {
             config: rt_config::current(),
+            correlation: rt_host::correlation(),
             ..MetadataContext::new(hook, input.user_metadata.clone(), &input.content_type)
         }
     }
@@ -117,8 +154,8 @@ impl MetadataContext {
 /// object bytes (the hook's byte access is none, INV-EXT-32).
 ///
 /// [DESIGN] interim (WP-D2-02 slice 1): SEAM-16 §3.13 sketches `CandidateContext<Settings>` by value with binding
-/// state and the candidate's validation receipts; state calls (`state_get`, §3.12.4 0x0006) and receipts arrive with
-/// the host-call runtime and WP-D2-03.
+/// state and the candidate's validation receipts; the state calls arrived in slice 5 (`state_get`,
+/// `state_compare_exchange`, `correlation_key`), and the receipts arrive with WP-D2-03.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CandidateContext {
     bucket: String,
@@ -127,6 +164,7 @@ pub struct CandidateContext {
     user_metadata: BTreeMap<String, String>,
     content_type: String,
     config: Arc<BindingSettings>,
+    correlation: Option<[u8; CORRELATION_LEN]>,
 }
 
 impl CandidateContext {
@@ -145,12 +183,14 @@ impl CandidateContext {
             user_metadata,
             content_type: content_type.to_owned(),
             config: Arc::default(),
+            correlation: None,
         }
     }
 
     pub(crate) fn from_input(input: &proto::CandidateInput) -> CandidateContext {
         CandidateContext {
             config: rt_config::current(),
+            correlation: rt_host::correlation(),
             ..CandidateContext::new(
                 &input.bucket,
                 &input.key,
@@ -209,6 +249,7 @@ pub struct CommittedEvent {
     user_metadata: BTreeMap<String, String>,
     content_type: String,
     config: Arc<BindingSettings>,
+    correlation: Option<[u8; CORRELATION_LEN]>,
 }
 
 impl CommittedEvent {
@@ -227,12 +268,14 @@ impl CommittedEvent {
             user_metadata,
             content_type: content_type.to_owned(),
             config: Arc::default(),
+            correlation: None,
         }
     }
 
     pub(crate) fn from_input(input: &proto::CommittedInput) -> CommittedEvent {
         CommittedEvent {
             config: rt_config::current(),
+            correlation: rt_host::correlation(),
             ..CommittedEvent::new(
                 &input.bucket,
                 &input.key,

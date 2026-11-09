@@ -23,6 +23,13 @@ without config, which a worker now refuses as a protocol violation.
 `invoke-result-deny-code.hex` is `invoke-result-deny.hex` with `Decision` field 3, a plugin-declared error code
 (`missing-dataset-id`, WP-D2-02 slice 6); the worker's mirror encodes the same values to the same bytes.
 
+`host-call-state-get.hex` (0x0006 `state_get`, args a `StateGetArgs` with the key `counter`), `host-call-state-cas.hex`
+(0x0007 `state_compare_exchange`, args a `StateCasArgs`: key `counter`, expected version 1, value `2`) and
+`host-result-state-cas.hex` (the OK answer to that call, value a `StateCasValue`: swapped, version 2) are the binding
+state calls of WP-D2-02 slice 5. The worker's runtime sends exactly the two `HOST_CALL` bodies for those calls
+(`nv-stx-plugin-sdk-rt` host tests). The broker's reader reads the same key, version and value from their `args` as
+prost does, and the broker answers that exchange with exactly the `HOST_RESULT` bytes (`ct_ext_21_session`).
+
 `ct_ext_21_message_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture and checks the
 annotated field values. For the bodies a worker sends, it also holds the broker's allocation-free reader
 (`nv-stx-extension::rpc::recv`, SEAM-16 0.13) to the same bytes: the reader agrees with prost on every field and on the

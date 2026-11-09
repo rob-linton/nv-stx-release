@@ -8,7 +8,11 @@
 //!
 //! The link to the session is a thread-local installed by the session around the handler call and removed after it,
 //! on every return path. A call outside a handler (a context a unit test built with `::new`) has no link and returns
-//! [`HostError::NoInvocation`]; nothing is sent.
+//! [`HostError::NoInvocation`]; nothing is sent. A call whose `HOST_CALL` would not fit the session's
+//! `max_control_body` is refused before sending ([`HostError::Refused`]), never sent to be refused by the broker.
+//!
+//! WP-D2-02 slice 5 adds the binding's private state, [`state_get`] (0x0006) and [`state_compare_exchange`] (0x0007),
+//! and the invocation's correlation ([`correlation`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,10 +23,23 @@ use prost::Message;
 use crate::config::BindingSettings;
 use crate::frame::FrameType;
 use crate::proto;
-use crate::session::{Channel, SessionFault, decode};
+use crate::session::{Channel, HasExtensions, SessionFault, decode};
 
 /// Host method 0x000B `log` (SEAM-16 §3.12.4; capability `log.emit`).
 pub const METHOD_LOG: u16 = 0x000B;
+/// Host method 0x0006 `state_get` (SEAM-16 §3.12.4; capability `state.private`).
+pub const METHOD_STATE_GET: u16 = 0x0006;
+/// Host method 0x0007 `state_compare_exchange` (SEAM-16 §3.12.4; capability `state.private`).
+pub const METHOD_STATE_CAS: u16 = 0x0007;
+/// The longest binding key (§3.12.4: key ≤ 256 B); a key is at least 1 byte.
+pub const STATE_MAX_KEY: usize = 256;
+/// The largest state value (§3.12.4: value ≤ 64 KiB). The whole `HOST_CALL` must also fit the session's
+/// `max_control_body`, so under the 64 KiB default the largest value that can be sent is a few hundred bytes smaller.
+pub const STATE_MAX_VALUE: usize = 64 * 1024;
+/// The most state calls the broker serves per invocation; it refuses the rest.
+pub const STATE_CALLS_PER_INVOCATION: u32 = 64;
+/// The length of an invocation's correlation (a SEAM-20 `ReconcileRef` ID).
+pub const CORRELATION_LEN: usize = 16;
 /// The most an encoded `LogRecord` may be (§3.12.4: record ≤ 4 KiB).
 pub const LOG_MAX_RECORD: usize = 4096;
 /// The most bytes a log message may have.
@@ -48,6 +65,9 @@ pub enum HostError {
     SessionEnded,
     /// Refused by the runtime before sending, for this bound: nothing was sent.
     Refused(&'static str),
+    /// `state_compare_exchange` stored nothing: the key's version was not the expected one. This is its current
+    /// version, `None` when the key is absent (WP-D2-02 slice 5).
+    VersionMismatch(Option<u64>),
 }
 
 /// What a host call observed that ends the invocation or the session.
@@ -70,6 +90,8 @@ pub(crate) struct Link {
     end: Option<End>,
     /// The session's binding settings (WP-D2-02 slice 4), read by the contexts through `crate::config::current`.
     settings: Arc<BindingSettings>,
+    /// The invocation's correlation as the broker sent it (WP-D2-02 slice 5), read through [`correlation`].
+    correlation: Vec<u8>,
 }
 
 impl Link {
@@ -78,6 +100,7 @@ impl Link {
         invocation_id: Vec<u8>,
         invoke_stream: u64,
         settings: Arc<BindingSettings>,
+        correlation: Vec<u8>,
     ) -> Link {
         Link {
             ch,
@@ -85,6 +108,7 @@ impl Link {
             invoke_stream,
             end: None,
             settings,
+            correlation,
         }
     }
 
@@ -97,8 +121,6 @@ impl Link {
         if self.end.is_some() {
             return Err(HostError::SessionEnded);
         }
-        // HOST_CALL opens a new even stream that no earlier frame used (§3.12.2)
-        let stream = self.ch.open_host_stream();
         let body = proto::HostCall {
             invocation_id: self.invocation_id.clone(),
             method: u32::from(method),
@@ -106,6 +128,15 @@ impl Link {
             extensions: Default::default(),
         }
         .encode_to_vec();
+        // the broker reads at most max_control_body: a larger call would be a violation that ends the session, so it is
+        // refused here, before a stream is opened, and nothing is sent
+        if body.len() > self.ch.max_body() as usize {
+            return Err(HostError::Refused(
+                "the call does not fit the session's max_control_body",
+            ));
+        }
+        // HOST_CALL opens a new even stream that no earlier frame used (§3.12.2)
+        let stream = self.ch.open_host_stream();
         if let Err(f) = self.ch.send(FrameType::HostCall, stream, &body) {
             return self.ended(End::Fault(f));
         }
@@ -188,6 +219,18 @@ pub(crate) fn settings() -> Option<Arc<BindingSettings>> {
     LINK.with(|l| l.borrow().as_ref().map(|k| Arc::clone(&k.settings)))
 }
 
+/// The correlation of the invocation this handler runs (WP-D2-02 slice 5): the 16 bytes of the SEAM-20 `ReconcileRef`
+/// ID of the operation being gated. `None` outside a running handler, when the broker sent none, or for any length
+/// other than 16 (a broker never sends one). A reconcile key, never a deduplication key: the parts of one upload share
+/// it. It is meaningful only within this binding's state.
+pub fn correlation() -> Option<[u8; CORRELATION_LEN]> {
+    LINK.with(|l| {
+        l.borrow()
+            .as_ref()
+            .and_then(|k| <[u8; CORRELATION_LEN]>::try_from(k.correlation.as_slice()).ok())
+    })
+}
+
 /// Calls host method `method` with its encoded arguments and returns its encoded result. Outside a running handler it
 /// is [`HostError::NoInvocation`] and sends nothing.
 pub fn call(method: u16, args: &[u8]) -> Result<Vec<u8>, HostError> {
@@ -195,6 +238,79 @@ pub fn call(method: u16, args: &[u8]) -> Result<Vec<u8>, HostError> {
         Some(link) => link.call(method, args),
         None => Err(HostError::NoInvocation),
     })
+}
+
+/// [`call`], with the result decoded as `M`. A result that does not decode, or carries an unknown critical extension,
+/// is a violation of the broker's: `SESSION_ERROR`, and the session ends ([`HostError::SessionEnded`]).
+fn call_decoded<M: Message + Default + HasExtensions>(
+    method: u16,
+    args: &[u8],
+) -> Result<M, HostError> {
+    LINK.with(|l| match l.borrow_mut().as_mut() {
+        Some(link) => {
+            let value = link.call(method, args)?;
+            match decode::<M>(&*link.ch, &value) {
+                Ok(m) => Ok(m),
+                Err(f) => {
+                    link.end = Some(End::Fault(f));
+                    Err(HostError::SessionEnded)
+                }
+            }
+        }
+        None => Err(HostError::NoInvocation),
+    })
+}
+
+/// Checks a binding key: 1..=[`STATE_MAX_KEY`] bytes.
+fn state_key(key: &[u8]) -> Result<(), HostError> {
+    if key.is_empty() || key.len() > STATE_MAX_KEY {
+        return Err(HostError::Refused("a binding key is 1 to 256 bytes"));
+    }
+    Ok(())
+}
+
+/// Host method 0x0006 `state_get`: this binding's version and value of `key`, or `None` when the key is absent. A key
+/// outside 1..=256 bytes is refused before sending.
+pub fn state_get(key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, HostError> {
+    state_key(key)?;
+    let args = proto::StateGetArgs {
+        key: key.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let v: proto::StateGetValue = call_decoded(METHOD_STATE_GET, &args)?;
+    Ok(v.found.then_some((v.version, v.value)))
+}
+
+/// Host method 0x0007 `state_compare_exchange`: stores `value` under `key` if the key's current version is `expected`
+/// (`None`: only if the key is absent) and returns the new version (1 for a created key). A version mismatch is
+/// [`HostError::VersionMismatch`] with the current version, and nothing was stored. A key outside 1..=256 bytes, a
+/// value over 64 KiB or a call that does not fit the session's `max_control_body` is refused before sending.
+pub fn state_compare_exchange(
+    key: &[u8],
+    expected: Option<u64>,
+    value: &[u8],
+) -> Result<u64, HostError> {
+    state_key(key)?;
+    if value.len() > STATE_MAX_VALUE {
+        return Err(HostError::Refused("a state value is at most 64 KiB"));
+    }
+    let args = proto::StateCasArgs {
+        key: key.to_vec(),
+        has_expected: expected.is_some(),
+        expected_version: expected.unwrap_or(0),
+        value: value.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let v: proto::StateCasValue = call_decoded(METHOD_STATE_CAS, &args)?;
+    if v.swapped {
+        Ok(v.version)
+    } else {
+        Err(HostError::VersionMismatch(
+            (v.version != 0).then_some(v.version),
+        ))
+    }
 }
 
 /// A field key: `[a-z][a-z0-9_]{0,31}`.
@@ -348,12 +464,18 @@ mod tests {
     }
 
     fn invoke(stream: u64) -> Step {
+        invoke_with(stream, Vec::new())
+    }
+
+    /// An `INVOKE` of `put.admit` on `stream` carrying `correlation` (WP-D2-02 slice 5).
+    fn invoke_with(stream: u64, correlation: Vec<u8>) -> Step {
         let inv = proto::Invoke {
             context: Some(proto::InvocationContext {
                 invocation_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
                 hook: 1,
                 binding_set_generation: 7,
                 deadline_ms: 50,
+                correlation,
             }),
             input: Some(proto::HookInput {
                 input: Some(proto::hook_input::Input::Metadata(
@@ -729,5 +851,252 @@ mod tests {
         let (r, sent) = run_config(with(b"{}", vec![0; 32]));
         assert_eq!(r, Ok(Exit::PeerClosed));
         assert_eq!(of_type(&sent, FrameType::InvokeResult).len(), 1);
+    }
+
+    // ---- WP-D2-02 slice 5: binding state and the correlation ----
+
+    thread_local! {
+        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn seen(s: String) {
+        SEEN.with(|v| v.borrow_mut().push(s));
+    }
+
+    fn cont() -> proto::hook_result::Result {
+        proto::hook_result::Result::Decision(proto::Decision {
+            kind: proto::decision::Kind::Continue as i32,
+            ..Default::default()
+        })
+    }
+
+    /// A `HOST_RESULT` with status "" and `value` on the stream of the worker's last `HOST_CALL`.
+    fn answer_value(value: Vec<u8>) -> Step {
+        Box::new(move |sent| {
+            let h = sent
+                .iter()
+                .rev()
+                .map(|m| decode_header(m, 1 << 20).unwrap())
+                .find(|h| h.frame_type == FrameType::HostCall)
+                .expect("a HOST_CALL to answer");
+            let r = proto::HostResult {
+                status: String::new(),
+                value: value.clone(),
+                extensions: Default::default(),
+            };
+            frame(FrameType::HostResult, h.stream_id, &r.encode_to_vec())
+        })
+    }
+
+    fn get_value(found: bool, version: u64, value: &[u8]) -> Vec<u8> {
+        proto::StateGetValue {
+            found,
+            version,
+            value: value.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn cas_value(swapped: bool, version: u64) -> Vec<u8> {
+        proto::StateCasValue {
+            swapped,
+            version,
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    /// A gate that walks the state methods and records each result.
+    fn state_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
+        seen(format!("{:?}", state_get(b"counter")));
+        seen(format!(
+            "{:?}",
+            state_compare_exchange(b"counter", None, b"1")
+        ));
+        seen(format!(
+            "{:?}",
+            state_compare_exchange(b"counter", Some(1), b"2")
+        ));
+        seen(format!(
+            "{:?}",
+            state_compare_exchange(b"other", Some(4), b"x")
+        ));
+        seen(format!("{:?}", state_get(b"counter")));
+        cont()
+    }
+
+    fn run_with(
+        gate: crate::WireHookFn,
+        steps: Vec<Step>,
+    ) -> (Result<Exit, SessionFault>, Vec<Vec<u8>>, Vec<String>) {
+        SEEN.with(|v| v.borrow_mut().clear());
+        let tx = Tx::default();
+        tx.0.script.borrow_mut().extend(steps);
+        let hooks = [HookEntry {
+            hook: "put.admit",
+            code: 1,
+            handler: Handler::Gate(gate),
+        }];
+        let r = session::run(tx.clone(), &hooks, &cfg());
+        let sent = tx.0.sent.borrow().clone();
+        (r, sent, SEEN.with(|v| v.borrow().clone()))
+    }
+
+    /// ALLOW and DENY of the state methods on the wire: each call is `HOST_CALL` 0x0006/0x0007 with the args the
+    /// `.proto` defines; `found = false` is `None`, a swap its version, `swapped = false` a `VersionMismatch` carrying
+    /// the current version (0 on the wire: `None`, the key is absent), and a found value its version and bytes.
+    #[test]
+    fn state_calls_encode_their_args_and_map_their_answers() {
+        let (r, sent, got) = run_with(
+            state_gate,
+            vec![
+                launch(),
+                hello_ack(),
+                invoke(1),
+                answer_value(get_value(false, 0, b"")),
+                answer_value(cas_value(true, 1)),
+                answer_value(cas_value(false, 3)),
+                answer_value(cas_value(false, 0)),
+                answer_value(get_value(true, 3, b"x")),
+            ],
+        );
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(
+            got,
+            [
+                "Ok(None)",
+                "Ok(1)",
+                "Err(VersionMismatch(Some(3)))",
+                "Err(VersionMismatch(None))",
+                "Ok(Some((3, [120])))",
+            ]
+        );
+        let calls: Vec<proto::HostCall> = of_type(&sent, FrameType::HostCall)
+            .iter()
+            .map(|(_, b)| proto::HostCall::decode(b.as_slice()).unwrap())
+            .collect();
+        assert_eq!(
+            calls.iter().map(|c| c.method).collect::<Vec<_>>(),
+            [6, 7, 7, 7, 6]
+        );
+        let g = proto::StateGetArgs::decode(calls[0].args.as_slice()).unwrap();
+        assert_eq!(g.key, b"counter");
+        let create = proto::StateCasArgs::decode(calls[1].args.as_slice()).unwrap();
+        assert_eq!(
+            (
+                create.key.as_slice(),
+                create.has_expected,
+                create.value.as_slice()
+            ),
+            (&b"counter"[..], false, &b"1"[..])
+        );
+        let replace = proto::StateCasArgs::decode(calls[2].args.as_slice()).unwrap();
+        assert_eq!(
+            (
+                replace.has_expected,
+                replace.expected_version,
+                replace.value.as_slice()
+            ),
+            (true, 1, &b"2"[..])
+        );
+        // the golden HOST_CALL of state_get "counter" (schemas/rpc/fixtures/ext-worker/messages.v1/host-call-state-get.hex)
+        let golden = hex_fixture(include_str!(
+            "../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-call-state-get.hex"
+        ));
+        assert_eq!(of_type(&sent, FrameType::HostCall)[0].1, golden);
+        // and the replace at version 1 is host-call-state-cas.hex
+        let golden = hex_fixture(include_str!(
+            "../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-call-state-cas.hex"
+        ));
+        assert_eq!(of_type(&sent, FrameType::HostCall)[2].1, golden);
+    }
+
+    /// A gate that tries the calls over a bound; the last fits the frame and is sent.
+    fn bounds_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
+        let key = vec![b'k'; STATE_MAX_KEY];
+        seen(format!("{:?}", state_get(b"")));
+        seen(format!("{:?}", state_get(&[b'k'; STATE_MAX_KEY + 1])));
+        seen(format!(
+            "{:?}",
+            state_compare_exchange(b"k", None, &vec![0; STATE_MAX_VALUE + 1])
+        ));
+        // within the value bound, but the HOST_CALL would be over the 64 KiB max_control_body: refused, never sent
+        seen(format!(
+            "{:?}",
+            state_compare_exchange(&key, None, &vec![0; 65_300])
+        ));
+        seen(format!(
+            "{:?}",
+            state_compare_exchange(&key, None, &vec![0; 65_000])
+        ));
+        cont()
+    }
+
+    /// DENY: a 0- or 257-byte key, a 64 KiB + 1 value and a call over `max_control_body` are refused by the runtime and
+    /// nothing is sent; paired positive: the largest call that fits is sent and answered. Outside a handler the state
+    /// methods are `NoInvocation` (the bound is checked first: a bad key is refused even there).
+    #[test]
+    fn state_bounds_are_refused_before_sending() {
+        let (r, sent, got) = run_with(
+            bounds_gate,
+            vec![
+                launch(),
+                hello_ack(),
+                invoke(1),
+                answer_value(cas_value(true, 1)),
+            ],
+        );
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(got.len(), 5);
+        for g in &got[..4] {
+            assert!(g.starts_with("Err(Refused("), "{g}");
+        }
+        assert!(got[3].contains("max_control_body"), "{}", got[3]);
+        assert_eq!(got[4], "Ok(1)");
+        let calls = of_type(&sent, FrameType::HostCall);
+        assert_eq!(calls.len(), 1, "only the call that fits is sent");
+        assert_eq!(calls[0].0.stream_id, 2, "a refused call opens no stream");
+        assert!(calls[0].1.len() <= crate::frame::DEFAULT_MAX_CONTROL_BODY as usize);
+        assert_eq!(state_get(b"k"), Err(HostError::NoInvocation));
+        assert_eq!(
+            state_compare_exchange(b"k", None, b"v"),
+            Err(HostError::NoInvocation)
+        );
+        assert!(matches!(state_get(b""), Err(HostError::Refused(_))));
+    }
+
+    /// A gate that records the invocation's correlation.
+    fn correlation_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
+        seen(format!("{:?}", correlation()));
+        cont()
+    }
+
+    /// ALLOW: 16 correlation bytes reach the handler; DENY: an empty correlation, or one of another length (which no
+    /// broker sends), is `None`, and so is the correlation outside a handler.
+    #[test]
+    fn the_correlation_reaches_the_handler_only_as_sixteen_bytes() {
+        let (r, _, got) = run_with(
+            correlation_gate,
+            vec![
+                launch(),
+                hello_ack(),
+                invoke_with(1, vec![0xAB; 16]),
+                invoke_with(3, Vec::new()),
+                invoke_with(5, vec![0xAB; 15]),
+                invoke_with(7, vec![0xAB; 17]),
+            ],
+        );
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(
+            got,
+            [
+                format!("{:?}", Some([0xABu8; 16])),
+                "None".to_owned(),
+                "None".to_owned(),
+                "None".to_owned()
+            ]
+        );
+        assert_eq!(correlation(), None);
     }
 }

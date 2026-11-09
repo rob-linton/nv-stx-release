@@ -1,7 +1,10 @@
-//! Host calls a handler makes through its context (SEAM-16 §3.12.4, §3.13; WP-D2-02 slice 3): `log` (0x000B).
+//! Host calls a handler makes through its context (SEAM-16 §3.12.4, §3.13): `log` (0x000B, WP-D2-02 slice 3), and the
+//! binding's private state, `state_get` (0x0006) and `state_compare_exchange` (0x0007), keyed by a [`BindingKey`]
+//! (slice 5).
 //!
 //! [DESIGN] interim: §3.13 sketches an `async` `Host` trait. The worker is single-threaded with one invocation in
-//! flight, so the SDK's facade is a synchronous round trip on the same wire (the design note's gap G5).
+//! flight, so the SDK's facade is a synchronous round trip on the same wire (the design note's gap G5). §3.13's state
+//! values are `Bytes`; the SDK takes no dependency, so they are `Vec<u8>` here.
 
 use std::fmt;
 
@@ -31,17 +34,50 @@ impl Level {
     }
 }
 
+/// The code of a [`HostError`] from `state_compare_exchange` that stored nothing because the key's version was not the
+/// expected one; [`HostError::current_version`] then holds the key's current version.
+pub const STATE_VERSION_MISMATCH: &str = "state_version_mismatch";
+
+/// A key of this binding's private state: 1 to 256 bytes, checked when it is made. The state is the binding's own (a
+/// key names nothing outside it), so the same key in another binding is another entry.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BindingKey(Vec<u8>);
+
+impl BindingKey {
+    /// The most bytes a key may have.
+    pub const MAX_LEN: usize = rt::STATE_MAX_KEY;
+
+    /// A key from `bytes`: `Err` (code `EXT_WORKER_RESOURCE_EXCEEDED`) when it is empty or over 256 bytes.
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Result<BindingKey, HostError> {
+        let bytes = bytes.into();
+        if bytes.is_empty() || bytes.len() > Self::MAX_LEN {
+            return Err(HostError::from_rt(rt::HostError::Refused(
+                "a binding key is 1 to 256 bytes",
+            )));
+        }
+        Ok(BindingKey(bytes))
+    }
+
+    /// The key's bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Why a host call failed.
 ///
 /// `code()` is the host's `EXT_*` answer (`EXT_CAPABILITY_DENIED` when the binding did not grant the call's capability,
-/// `EXT_WORKER_RESOURCE_EXCEEDED` for a record over a bound or past the per-invocation rate) or a local code:
+/// `EXT_WORKER_RESOURCE_EXCEEDED` for a record or state call over a bound, past the per-invocation rate or past the
+/// binding's state limits, `EXT_UNSUPPORTED` when the host keeps no state for this binding) or a local code:
 /// `no_invocation` (called outside a running handler, for example on a context built with `::new` in a unit test),
-/// `session_ended` (the invocation was cancelled or the session ended), or `EXT_WORKER_RESOURCE_EXCEEDED` with a
-/// detail naming the bound when the SDK refused the record before sending it. In every local case nothing was sent.
+/// `session_ended` (the invocation was cancelled or the session ended), [`STATE_VERSION_MISMATCH`] (a compare-exchange
+/// found another version; see [`HostError::current_version`]), or `EXT_WORKER_RESOURCE_EXCEEDED` with a detail naming
+/// the bound when the SDK refused the call before sending it. In every local case but the mismatch nothing was sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostError {
     code: String,
     detail: String,
+    current: Option<u64>,
 }
 
 impl HostError {
@@ -55,7 +91,27 @@ impl HostError {
         &self.detail
     }
 
+    /// Whether this is a compare-exchange that stored nothing because the version did not match.
+    pub fn is_version_mismatch(&self) -> bool {
+        self.code == STATE_VERSION_MISMATCH
+    }
+
+    /// For a version mismatch, the key's current version: `None` when the key is absent. `None` for every other error.
+    pub fn current_version(&self) -> Option<u64> {
+        self.current
+    }
+
     fn from_rt(e: rt::HostError) -> HostError {
+        if let rt::HostError::VersionMismatch(current) = e {
+            return HostError {
+                code: STATE_VERSION_MISMATCH.to_owned(),
+                detail: match current {
+                    Some(v) => format!("the key is at version {v}; nothing was stored"),
+                    None => "the key is absent; nothing was stored".to_owned(),
+                },
+                current,
+            };
+        }
         let (code, detail) = match e {
             rt::HostError::NoInvocation => (
                 "no_invocation".to_owned(),
@@ -70,8 +126,16 @@ impl HostError {
                 "EXT_WORKER_RESOURCE_EXCEEDED".to_owned(),
                 format!("{why}; refused by the SDK, nothing was sent"),
             ),
+            rt::HostError::VersionMismatch(_) => (
+                STATE_VERSION_MISMATCH.to_owned(),
+                "the version did not match; nothing was stored".to_owned(),
+            ),
         };
-        HostError { code, detail }
+        HostError {
+            code,
+            detail,
+            current: None,
+        }
     }
 }
 
@@ -88,6 +152,25 @@ impl std::error::Error for HostError {}
 /// characters, record ≤ 4 KiB, ≤ 32 calls per invocation.
 pub(crate) fn log(level: Level, message: &str, fields: &[(&str, &str)]) -> Result<(), HostError> {
     rt::log(level.wire(), message, fields).map_err(HostError::from_rt)
+}
+
+/// This binding's version and value of `key` (the contexts' `state_get`).
+pub(crate) fn state_get(key: &BindingKey) -> Result<Option<(u64, Vec<u8>)>, HostError> {
+    rt::state_get(key.as_bytes()).map_err(HostError::from_rt)
+}
+
+/// Stores `value` under `key` if its version is `expected` (the contexts' `state_compare_exchange`).
+pub(crate) fn state_compare_exchange(
+    key: &BindingKey,
+    expected: Option<u64>,
+    value: &[u8],
+) -> Result<u64, HostError> {
+    rt::state_compare_exchange(key.as_bytes(), expected, value).map_err(HostError::from_rt)
+}
+
+/// The running invocation's correlation as a key (the contexts' `correlation_key`).
+pub(crate) fn correlation_key(c: Option<[u8; rt::CORRELATION_LEN]>) -> Option<BindingKey> {
+    c.map(|b| BindingKey(b.to_vec()))
 }
 
 #[cfg(test)]
@@ -121,5 +204,63 @@ mod tests {
                 .as_ref()
                 .is_err_and(|e| e.detail().contains("control character"))
         );
+    }
+
+    /// WP-D2-02 slice 5. DENY: an empty or 257-byte key cannot be made; ALLOW: 1 and 256 bytes can. A fixture context's
+    /// state calls are `no_invocation` and its correlation key is `None`.
+    #[test]
+    fn binding_keys_are_bounded_and_fixture_contexts_have_no_state() {
+        for bad in [Vec::new(), vec![b'k'; 257]] {
+            let e = BindingKey::new(bad).unwrap_err();
+            assert_eq!(e.code(), "EXT_WORKER_RESOURCE_EXCEEDED");
+            assert!(e.detail().contains("1 to 256 bytes"), "{}", e.detail());
+        }
+        assert_eq!(BindingKey::new("k").map(|k| k.as_bytes().len()), Ok(1));
+        assert_eq!(
+            BindingKey::new(vec![b'k'; 256]).map(|k| k.as_bytes().len()),
+            Ok(256)
+        );
+        let key = BindingKey::new("counter").unwrap();
+        let m = MetadataContext::new("put.admit", BTreeMap::new(), "text/csv");
+        let c = CandidateContext::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        let e = CommittedEvent::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        assert_eq!(
+            m.state_get(&key).map_err(|e| e.code().to_owned()),
+            Err("no_invocation".to_owned())
+        );
+        assert_eq!(
+            c.state_compare_exchange(&key, None, b"1")
+                .map_err(|e| e.code().to_owned()),
+            Err("no_invocation".to_owned())
+        );
+        assert_eq!(
+            e.state_compare_exchange(&key, Some(1), b"1")
+                .map_err(|e| e.code().to_owned()),
+            Err("no_invocation".to_owned())
+        );
+        assert_eq!(
+            (
+                m.correlation_key(),
+                c.correlation_key(),
+                e.correlation_key()
+            ),
+            (None, None, None)
+        );
+    }
+
+    /// A version mismatch is its own code, with the current version (`None`: the key is absent); no other error has one.
+    #[test]
+    fn a_version_mismatch_carries_the_current_version() {
+        let at = HostError::from_rt(rt::HostError::VersionMismatch(Some(3)));
+        assert!(at.is_version_mismatch());
+        assert_eq!(
+            (at.code(), at.current_version()),
+            (STATE_VERSION_MISMATCH, Some(3))
+        );
+        let absent = HostError::from_rt(rt::HostError::VersionMismatch(None));
+        assert!(absent.is_version_mismatch() && absent.current_version().is_none());
+        let denied = HostError::from_rt(rt::HostError::Status("EXT_CAPABILITY_DENIED".to_owned()));
+        assert!(!denied.is_version_mismatch());
+        assert_eq!(denied.current_version(), None);
     }
 }

@@ -11,10 +11,18 @@
 //! `recv::MAX_WORKER_EXTENSIONS` entries is a protocol violation (INV-EXT-76).
 //!
 //! While an invocation waits for its result, the worker may make host calls (WP-D2-02 slice 3): `HOST_CALL` on a new
-//! even stream naming the invocation in flight, checked against the session's host policy (`set_host_policy`; the
-//! default, an empty allowlist, denies every call) by a per-session `CallGate`, and answered with `HOST_RESULT`. The
-//! third denied call in a session ends it. Only 0x000B `log` is implemented; an allowed method without an
-//! implementation answers `EXT_UNSUPPORTED`. The invocation's deadline keeps running through its host calls.
+//! even stream naming the invocation in flight, checked against the invocation's allowlist by a per-session
+//! `CallGate`, and answered with `HOST_RESULT`. The allowlist is computed per exchange for the hook being invoked
+//! from the binding generation's capabilities (`set_host_capabilities`), or is the one fixed list of
+//! `set_host_policy`; the default, an empty allowlist, denies every call. The third denied call in a session ends it.
+//! 0x000B `log` (slice 3) and 0x0006 `state_get` / 0x0007 `state_compare_exchange` (slice 5, against the binding's
+//! `StateStore` given by `set_state_store`; without one they answer `EXT_UNSUPPORTED`) are implemented; an allowed
+//! method without an implementation answers `EXT_UNSUPPORTED`, never a fake success. The invocation's deadline keeps
+//! running through its host calls. A `HOST_RESULT` that would not fit the worker's `max_control_body` answers
+//! `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
+//!
+//! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
+//! `notify` refuse any other value before anything is sent.
 //!
 //! A `DENY` may carry a plugin code (WP-D2-02 slice 6): one of the package's declared codes (`set_declared_codes`)
 //! reaches `GateOutcome::Deny` as `DenyCode::Declared`; any other code is `DenyCode::Undeclared`
@@ -29,6 +37,7 @@ use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 
+use nv_stx_extension_api::capability::CapabilitySet;
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{BoundedReason, DenyCode, GateOutcome, HookId};
 use prost::Message;
@@ -40,6 +49,7 @@ use super::hello::{Agreed, BrokerOffer, ConfigRefusal, HelloOffer, HelloRefusal,
 use super::proto;
 use super::recv::{self, ReadError};
 use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
+use crate::broker::state::{self, CasOutcome, StateStore};
 use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_creds};
 
 /// Default `max_control_body` (SEAM-16 §3.12.3 step 5).
@@ -118,17 +128,45 @@ pub struct BrokerSession<T: Transport> {
     next_stream: u64,
     closed: bool,
     peer: ExpectedPeer,
-    /// The methods the worker's host calls may use (SEAM-16 §3.12.4); empty by default: every call is denied.
-    host_policy: Allowlist,
+    /// Where each exchange's host-call allowlist comes from (SEAM-16 §3.12.4); the default is the empty allowlist: every
+    /// call is denied.
+    host_policy: HostPolicy,
     /// Counts this session's denied host calls; the third ends the session.
     gate: CallGate,
     /// The last even (worker) stream a `HOST_CALL` opened.
     last_worker_stream: u64,
     /// `log` calls in the invocation in flight.
     host_logs: u32,
+    /// `state_get` and `state_compare_exchange` calls in the invocation in flight (WP-D2-02 slice 5).
+    state_calls: u32,
+    /// The state of the binding this session serves (WP-D2-02 slice 5); `None`: the state methods answer
+    /// `EXT_UNSUPPORTED`.
+    state: Option<Box<dyn StateStore>>,
     /// The codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6); empty by default, so every code a
     /// `Deny` carries is reported undeclared.
     declared_codes: Vec<String>,
+}
+
+/// Where an exchange's host-call allowlist comes from.
+#[derive(Clone, Debug)]
+enum HostPolicy {
+    /// The same allowlist for every exchange, whatever its hook (`set_host_policy`).
+    Fixed(Allowlist),
+    /// The capabilities of the binding generation this session serves, before the hook mask
+    /// (`set_host_capabilities`); each exchange masks them for its own hook.
+    PerHook(CapabilitySet),
+}
+
+impl HostPolicy {
+    /// The allowlist of one exchange of `hook`.
+    fn for_hook(&self, hook: HookId) -> Allowlist {
+        match self {
+            HostPolicy::Fixed(a) => a.clone(),
+            // SEAM-16 INV-EXT-14: the allowlist is per (binding generation, hook): the binding generation's
+            // capabilities, intersected with this hook's mask (INV-EXT-32: a metadata hook gets no body capability)
+            HostPolicy::PerHook(caps) => Allowlist::compute(&hook.descriptor().mask(caps), false),
+        }
+    }
 }
 
 /// What a host call may know of the invocation in flight.
@@ -136,18 +174,29 @@ struct InFlight {
     hook: HookId,
     invocation_id: Vec<u8>,
     binding_set_generation: u64,
+    /// The methods this invocation's host calls may use, computed when it started.
+    allow: Allowlist,
 }
 
 /// How a host call that passed the stream and invocation checks is answered.
 enum Answer {
-    /// `HOST_RESULT` with this outcome (`Err` is its status).
-    Reply(Result<(), ExtError>),
+    /// `HOST_RESULT` with this outcome: `Ok` is its value, `Err` its status.
+    Reply(Result<Vec<u8>, ExtError>),
     /// `HOST_RESULT` with this status, then the session ends (the third denial).
     Terminate(ExtError),
 }
 
 /// Host method 0x000B `log` (SEAM-16 §3.12.4).
 const METHOD_LOG: u16 = 0x000B;
+/// Host method 0x0006 `state_get` (SEAM-16 §3.12.4).
+const METHOD_STATE_GET: u16 = 0x0006;
+/// Host method 0x0007 `state_compare_exchange` (SEAM-16 §3.12.4).
+const METHOD_STATE_CAS: u16 = 0x0007;
+/// The most bytes a state call's `args` may have, checked before they are read: a key, a value and 64 bytes for the
+/// fields' own tags, lengths and version. (Under the 64 KiB `max_control_body` the frame bound is the tighter one.)
+const STATE_MAX_ARGS: usize = state::MAX_STATE_KEY + state::MAX_STATE_VALUE + 64;
+/// The length of a correlation (a SEAM-20 `ReconcileRef` ID).
+pub const CORRELATION_LEN: usize = 16;
 /// The most an encoded `LogRecord` may be (§3.12.4: record ≤ 4 KiB).
 const LOG_MAX_RECORD: usize = 4096;
 /// The most bytes a log message may have.
@@ -195,10 +244,12 @@ impl<T: Transport> BrokerSession<T> {
             next_stream: 1,
             closed: false,
             peer: *peer,
-            host_policy: Allowlist::default(),
+            host_policy: HostPolicy::Fixed(Allowlist::default()),
             gate: CallGate::default(),
             last_worker_stream: 0,
             host_logs: 0,
+            state_calls: 0,
+            state: None,
             declared_codes: Vec::new(),
         };
         let launch = proto::Launch {
@@ -276,11 +327,30 @@ impl<T: Transport> BrokerSession<T> {
         self.closed
     }
 
-    /// Sets the methods the worker's host calls may use: the allowlist of the `(binding generation, hook)` being
-    /// invoked (`Allowlist::compute`, SEAM-16 §3.12.4). Until it is set the allowlist is empty and every host call is
-    /// answered `EXT_CAPABILITY_DENIED`. The session's denial count is not reset.
+    /// Sets one fixed allowlist that every later exchange uses, whatever hook it invokes (`Allowlist::compute`, SEAM-16
+    /// §3.12.4). The allowlist is per `(binding generation, hook)`, so a caller that invokes more than one hook must set
+    /// the right one before each exchange, or use [`Self::set_host_capabilities`], which computes it per exchange.
+    /// Until a policy is set the allowlist is empty and every host call is answered `EXT_CAPABILITY_DENIED`. Replaces
+    /// any earlier policy or capabilities; the session's denial count is not reset.
     pub fn set_host_policy(&mut self, allow: Allowlist) {
-        self.host_policy = allow;
+        self.host_policy = HostPolicy::Fixed(allow);
+    }
+
+    /// Sets the capabilities of the binding generation this session serves: SEAM-16 §3.14.2's intersection of
+    /// manifest, platform, tenant ceiling, namespace policy and binding, before the hook mask (a session serves one
+    /// binding generation, INV-EXT-29). Each later `invoke` and `notify` computes its own allowlist from them for the
+    /// hook it invokes, so a capability the hook's mask removes is never callable from that hook. Replaces any earlier
+    /// policy; the session's denial count is not reset.
+    pub fn set_host_capabilities(&mut self, caps: CapabilitySet) {
+        self.host_policy = HostPolicy::PerHook(caps);
+    }
+
+    /// Sets the state of the binding this session serves (WP-D2-02 slice 5), which `state_get` and
+    /// `state_compare_exchange` read and write. The session holds the store of exactly one binding, so a worker can reach
+    /// no other binding's keys. Without a store the state methods answer `EXT_UNSUPPORTED`, never a fake success; the
+    /// capability `state.private` is checked first either way.
+    pub fn set_state_store(&mut self, store: Box<dyn StateStore>) {
+        self.state = Some(store);
     }
 
     /// Sets the codes the worker's package declares in its manifest `errors[]` (SEAM-16 §3.4.2, checked by V12 when the
@@ -330,6 +400,15 @@ impl<T: Transport> BrokerSession<T> {
         if self.closed {
             return Err(ExtError::WorkerCrashed);
         }
+        // WP-D2-02 slice 5: the correlation is a ReconcileRef ID or nothing; any other value is the caller's bug, so the
+        // gate fails (closed), nothing is sent, and the session stays open
+        if !correlation_ok(&context.correlation) {
+            tracing::error!(
+                correlation_len = context.correlation.len(),
+                "nvwk/1: INVOKE refused before sending: the correlation is not empty or 16 non-zero bytes"
+            );
+            return Err(ExtError::HookError);
+        }
         let stream = self.next_stream;
         self.next_stream = self.next_stream.saturating_add(2);
         context.hook = u32::from(hook.code());
@@ -338,8 +417,10 @@ impl<T: Transport> BrokerSession<T> {
             hook,
             invocation_id: context.invocation_id.clone(),
             binding_set_generation: context.binding_set_generation,
+            allow: self.host_policy.for_hook(hook),
         };
         self.host_logs = 0;
+        self.state_calls = 0;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
@@ -466,10 +547,15 @@ impl<T: Transport> BrokerSession<T> {
                 Ok(c) => match u16::try_from(c.method) {
                     Err(_) => Err("HOST_CALL method outside the u16 range"),
                     // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched
-                    Ok(m) => Ok(match self.gate.check(&self.host_policy, m, None) {
-                        CallDecision::Allow => {
-                            Answer::Reply(dispatch_host(m, c.args, inv, &mut self.host_logs))
-                        }
+                    Ok(m) => Ok(match self.gate.check(&inv.allow, m, None) {
+                        CallDecision::Allow => Answer::Reply(dispatch_host(
+                            m,
+                            c.args,
+                            inv,
+                            &mut self.host_logs,
+                            &mut self.state_calls,
+                            self.state.as_deref(),
+                        )),
                         CallDecision::Deny(e) => Answer::Reply(Err(e)),
                         CallDecision::Terminate(e) => Answer::Terminate(e),
                     }),
@@ -482,8 +568,7 @@ impl<T: Transport> BrokerSession<T> {
                 Err(ExtError::WorkerCrashed)
             }
             Ok(Answer::Reply(r)) => {
-                let status = r.err().map(ExtError::code_name).unwrap_or_default();
-                if self.host_result(h.stream_id, status).is_err() {
+                if self.host_result(h.stream_id, r).is_err() {
                     self.closed = true;
                     return Err(ExtError::WorkerCrashed);
                 }
@@ -492,19 +577,36 @@ impl<T: Transport> BrokerSession<T> {
             Ok(Answer::Terminate(e)) => {
                 // §3.12.4: the third call outside the allowlist in one session terminates the worker; the gate
                 // fails closed and the worker is replaced
-                let _ = self.host_result(h.stream_id, e.code_name());
+                let _ = self.host_result(h.stream_id, Err(e));
                 self.session_error(e.code_name(), "third host call outside the allowlist");
                 Err(ExtError::WorkerCrashed)
             }
         }
     }
 
-    fn host_result(&self, stream: u64, status: &str) -> Result<(), io::ErrorKind> {
-        let r = proto::HostResult {
-            status: status.to_owned(),
-            value: Vec::new(),
+    /// Sends a call's `HOST_RESULT`: `Ok` is its value with status "", `Err` its status with no value. A body that
+    /// would not fit the worker's `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated
+    /// value (only a `state_get` value can be that large, and reading changes nothing).
+    fn host_result(
+        &self,
+        stream: u64,
+        answer: Result<Vec<u8>, ExtError>,
+    ) -> Result<(), io::ErrorKind> {
+        let (status, value) = match answer {
+            Ok(v) => (String::new(), v),
+            Err(e) => (e.code_name().to_owned(), Vec::new()),
+        };
+        let mut r = proto::HostResult {
+            status,
+            value,
             extensions: Default::default(),
         };
+        if r.encoded_len() > self.max_body as usize {
+            r = proto::HostResult {
+                status: ExtError::WorkerResourceExceeded.code_name().to_owned(),
+                ..Default::default()
+            };
+        }
         self.send(FrameType::HostResult, stream, &r.encode_to_vec())
     }
 
@@ -670,13 +772,108 @@ fn read_checked<V>(
     }
 }
 
-/// Dispatches an allowed host call. Only `log` has an implementation in this slice; any other allowed method answers
-/// `EXT_UNSUPPORTED`, never a fake success.
-fn dispatch_host(method: u16, args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError> {
+/// Whether `c` is a correlation the broker may send: empty, or a `ReconcileRef` ID (16 bytes, not all zero; SEAM-16
+/// 0.23 refuses an all-zero ID the same way for `nvpv/1`).
+fn correlation_ok(c: &[u8]) -> bool {
+    c.is_empty() || (c.len() == CORRELATION_LEN && c.iter().any(|b| *b != 0))
+}
+
+/// Dispatches an allowed host call: `log` (slice 3), `state_get` and `state_compare_exchange` (slice 5). `Ok` is the
+/// encoded result. Any other allowed method answers `EXT_UNSUPPORTED`, never a fake success.
+fn dispatch_host(
+    method: u16,
+    args: &[u8],
+    inv: &InFlight,
+    logs: &mut u32,
+    state_calls: &mut u32,
+    store: Option<&dyn StateStore>,
+) -> Result<Vec<u8>, ExtError> {
     match method {
-        METHOD_LOG => host_log(args, inv, logs),
+        METHOD_LOG => host_log(args, inv, logs).map(|()| Vec::new()),
+        METHOD_STATE_GET => host_state_get(args, state_calls, store),
+        METHOD_STATE_CAS => host_state_cas(args, state_calls, store),
         _ => Err(ExtError::Unsupported),
     }
+}
+
+/// The checks every state call passes before its args are read: a store exists (else `EXT_UNSUPPORTED`), the call is
+/// within [`state::STATE_CALLS_PER_INVOCATION`] for this invocation and its args within [`STATE_MAX_ARGS`] (else
+/// `EXT_WORKER_RESOURCE_EXCEEDED`).
+fn state_call<'s>(
+    args: &[u8],
+    calls: &mut u32,
+    store: Option<&'s dyn StateStore>,
+) -> Result<&'s dyn StateStore, ExtError> {
+    let store = store.ok_or(ExtError::Unsupported)?;
+    *calls = calls.saturating_add(1);
+    if *calls > state::STATE_CALLS_PER_INVOCATION || args.len() > STATE_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    Ok(store)
+}
+
+/// Host method 0x0006 `state_get`: the binding's version and value of a key of 1..=256 bytes. Args that do not read, an
+/// unknown critical extension or a key outside its bound are `EXT_WORKER_RESOURCE_EXCEEDED`.
+fn host_state_get(
+    args: &[u8],
+    calls: &mut u32,
+    store: Option<&dyn StateStore>,
+) -> Result<Vec<u8>, ExtError> {
+    let store = state_call(args, calls, store)?;
+    // SEAM-16 INV-EXT-76: read in place; the key stays a borrowed slice of the receive buffer
+    let a = match recv::read_state_get_args(args) {
+        Ok(a) if !a.unknown_critical && state::key_ok(a.key) => a,
+        Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-29: the session serves one binding generation, so this store is that binding's state
+    let v = match store.get(a.key)? {
+        Some((version, value)) => proto::StateGetValue {
+            found: true,
+            version,
+            value,
+            extensions: Default::default(),
+        },
+        None => proto::StateGetValue::default(),
+    };
+    Ok(v.encode_to_vec())
+}
+
+/// Host method 0x0007 `state_compare_exchange`: stores the value (at most 64 KiB) if the key's version is the expected
+/// one (`has_expected = false`: only if the key is absent). A mismatch is a normal answer (`swapped = false` with the
+/// current version, 0 when absent), and nothing changes. Args over a bound, that do not read or with an unknown critical
+/// extension, a store limit or a version overflow are `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored.
+fn host_state_cas(
+    args: &[u8],
+    calls: &mut u32,
+    store: Option<&dyn StateStore>,
+) -> Result<Vec<u8>, ExtError> {
+    let store = state_call(args, calls, store)?;
+    // SEAM-16 INV-EXT-76: read in place; key and value stay borrowed until the store copies a value it accepts
+    let a = match recv::read_state_cas_args(args) {
+        Ok(a)
+            if !a.unknown_critical
+                && state::key_ok(a.key)
+                && a.value.len() <= state::MAX_STATE_VALUE =>
+        {
+            a
+        }
+        Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
+    };
+    let expected = a.has_expected.then_some(a.expected_version);
+    // SEAM-16 INV-EXT-62: the value is untrusted plugin data; it is stored and returned as bytes and acts on nothing
+    let v = match store.compare_exchange(a.key, expected, a.value)? {
+        CasOutcome::Swapped(version) => proto::StateCasValue {
+            swapped: true,
+            version,
+            extensions: Default::default(),
+        },
+        CasOutcome::Mismatch(version) => proto::StateCasValue {
+            swapped: false,
+            version,
+            extensions: Default::default(),
+        },
+    };
+    Ok(v.encode_to_vec())
 }
 
 /// A field key: `[a-z][a-z0-9_]{0,31}`.
@@ -841,4 +1038,102 @@ fn hello_offer(h: &recv::HelloView<'_>) -> Result<HelloOffer, HelloRefusal> {
         release_digest,
         spawn_nonce,
     })
+}
+
+#[cfg(test)]
+mod state_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+    use crate::broker::state::MemoryStateStore;
+
+    fn inv() -> InFlight {
+        InFlight {
+            hook: HookId::from_name("put.admit").unwrap(),
+            invocation_id: vec![1],
+            binding_set_generation: 1,
+            allow: Allowlist::default(),
+        }
+    }
+
+    fn cas(key: &[u8], expected: Option<u64>, value: &[u8]) -> Vec<u8> {
+        proto::StateCasArgs {
+            key: key.to_vec(),
+            has_expected: expected.is_some(),
+            expected_version: expected.unwrap_or(0),
+            value: value.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn call(
+        method: u16,
+        args: &[u8],
+        calls: &mut u32,
+        store: &MemoryStateStore,
+    ) -> Result<Vec<u8>, ExtError> {
+        dispatch_host(method, args, &inv(), &mut 0, calls, Some(store))
+    }
+
+    /// DENY, the bounds a 64 KiB control frame cannot carry (so no session test can send them): args past
+    /// `STATE_MAX_ARGS` are refused before they are read, and a 64 KiB + 1 value inside args under that bound is refused
+    /// after; nothing is stored. Paired positive: a 64 KiB value with a 256-byte key is stored at version 1.
+    #[test]
+    fn args_and_values_over_the_bound_are_refused_before_the_store() {
+        let s = MemoryStateStore::new();
+        let mut n = 0;
+        let over_args = vec![0u8; STATE_MAX_ARGS + 1];
+        assert_eq!(
+            call(METHOD_STATE_GET, &over_args, &mut n, &s),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        assert_eq!(
+            call(METHOD_STATE_CAS, &over_args, &mut n, &s),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let big = cas(b"k", None, &vec![7; state::MAX_STATE_VALUE + 1]);
+        assert!(
+            big.len() <= STATE_MAX_ARGS,
+            "read, then refused on the value"
+        );
+        assert_eq!(
+            call(METHOD_STATE_CAS, &big, &mut n, &s),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        assert!(s.is_empty());
+        let key = vec![b'k'; state::MAX_STATE_KEY];
+        let max = cas(&key, None, &vec![7; state::MAX_STATE_VALUE]);
+        let v = proto::StateCasValue::decode(
+            call(METHOD_STATE_CAS, &max, &mut n, &s).unwrap().as_slice(),
+        )
+        .unwrap();
+        assert_eq!((v.swapped, v.version), (true, 1));
+    }
+
+    /// DENY: without a store both methods are `EXT_UNSUPPORTED` (never a fake success) and are not counted.
+    #[test]
+    fn no_store_is_unsupported() {
+        let mut n = 0;
+        for m in [METHOD_STATE_GET, METHOD_STATE_CAS] {
+            assert_eq!(
+                dispatch_host(m, &cas(b"k", None, b"v"), &inv(), &mut 0, &mut n, None),
+                Err(ExtError::Unsupported)
+            );
+        }
+        assert_eq!(n, 0);
+    }
+
+    /// The correlation the broker may send: empty or 16 bytes, not all zero.
+    #[test]
+    fn a_correlation_is_empty_or_sixteen_non_zero_bytes() {
+        assert!(correlation_ok(&[]));
+        assert!(correlation_ok(&[0xAB; 16]));
+        let mut one = [0u8; 16];
+        one[15] = 1;
+        assert!(correlation_ok(&one));
+        for bad in [&[1u8; 1][..], &[1; 15], &[1; 17], &[0; 16]] {
+            assert!(!correlation_ok(bad), "{} bytes", bad.len());
+        }
+    }
 }

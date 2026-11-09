@@ -18,6 +18,11 @@
 //! `GateOutcome::Deny`, an undeclared or malformed one is the `ERR_PLUGIN_CODE_UNDECLARED` marker, no code is `None`,
 //! and the SDK's and broker's copies of V12's code rule agree with the shared vectors.
 //!
+//! WP-D2-02 slice 5 adds binding state (`wp_d2_02_state_*` and the rest after it): the real SDK worker's
+//! `state_get`/`state_compare_exchange` against a `MemoryStateStore` (versions, mismatches, `state.private`, the
+//! per-invocation and per-store limits), a scripted worker's out-of-bound calls, the per-hook allowlist of
+//! `set_host_capabilities`, the golden exchange, and `InvocationContext.correlation` reaching `correlation_key()`.
+//!
 //! Not proven here: spawn and sandboxing of a real worker, and fd 3 adoption under a supervisor (`sandbox::spawn`
 //! tests prove spawn and the per-process credential check; the full worker under every control is slice 4 on the
 //! card).
@@ -30,6 +35,7 @@ use std::thread;
 use std::time::Duration;
 
 use nv_stx_extension::broker::allowlist::Allowlist;
+use nv_stx_extension::broker::state::{MEMORY_MAX_KEYS, MemoryStateStore, StateStore};
 use nv_stx_extension::gate::{self, GateDecision};
 use nv_stx_extension::rpc::hello::{
     BindingConfigOffer, BrokerOffer, ConfigRefusal, HelloRefusal, MAX_SETTINGS_JSON,
@@ -133,6 +139,7 @@ fn ctx() -> bp::InvocationContext {
         hook: 0,
         binding_set_generation: 7,
         deadline_ms: 0,
+        correlation: Vec::new(),
     }
 }
 
@@ -716,6 +723,7 @@ fn call(
             hook,
             binding_set_generation: 7,
             deadline_ms: 2_000,
+            correlation: Vec::new(),
         }),
         input: Some(wp::HookInput { input: Some(input) }),
         extensions: Default::default(),
@@ -975,6 +983,7 @@ fn inv_ext_14_host_call_log_allowed_and_denied() {
         hook: 0,
         binding_set_generation: 7,
         deadline_ms: 0,
+        correlation: Vec::new(),
     };
     let t = Duration::from_secs(2);
     tracing::subscriber::with_default(cap.clone(), || {
@@ -1055,6 +1064,14 @@ type Calls = Vec<(u64, Vec<u8>)>;
 /// A scripted worker that sends `calls` (stream, HOST_CALL body) after the INVOKE and reads each HOST_RESULT's status
 /// (`None` once the broker answers with SESSION_ERROR), then answers CONTINUE if the session is still open.
 fn host_call_peer(calls: Calls) -> (UnixDatagram, thread::JoinHandle<Vec<Option<String>>>) {
+    host_call_peer_with(calls, |body| wp::HostResult::decode(body).unwrap().status)
+}
+
+/// [`host_call_peer`], reading each HOST_RESULT body with `read_result` (WP-D2-02 slice 5: the state methods' values).
+fn host_call_peer_with<T: Send + 'static>(
+    calls: Calls,
+    read_result: fn(&[u8]) -> T,
+) -> (UnixDatagram, thread::JoinHandle<Vec<Option<T>>>) {
     let (b, w) = pair();
     let fake = thread::spawn(move || {
         let (h, body) = read(&w).unwrap();
@@ -1070,9 +1087,7 @@ fn host_call_peer(calls: Calls) -> (UnixDatagram, thread::JoinHandle<Vec<Option<
             match h.frame_type {
                 FrameType::HostResult => {
                     assert_eq!(h.stream_id, stream, "HOST_RESULT on the call's stream");
-                    statuses.push(Some(
-                        wp::HostResult::decode(body.as_slice()).unwrap().status,
-                    ));
+                    statuses.push(Some(read_result(&body)));
                 }
                 FrameType::SessionError => {
                     statuses.push(None);
@@ -1634,5 +1649,506 @@ fn wp_d2_02_the_sdk_and_broker_code_rules_agree_on_the_vectors() {
         }
     }
     drop(b);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+// ---- WP-D2-02 slice 5: binding state (0x0006 state_get, 0x0007 state_compare_exchange) and the correlation ----
+
+/// What the state gate's last call answered, as text: "absent", "<version>:<value>", "ok <version>", "mismatch
+/// <current>" or the host error's code.
+fn state_text(r: Result<String, HostError>) -> String {
+    match r {
+        Ok(s) => s,
+        Err(e) if e.is_version_mismatch() => format!("mismatch {:?}", e.current_version()),
+        Err(e) => e.code().to_owned(),
+    }
+}
+
+/// A gate driven by its metadata: `op` is `get`, `create:<value>`, `replace:<version>:<value>`, `flood` (65 gets,
+/// reporting "<index> <code>" of the first refusal) or `corr` (the correlation key in hex, or "none"); `key` is the
+/// binding key (default `counter`). It denies with the answer as the reason.
+#[hook("put.admit")]
+fn state_ops(ctx: &MetadataContext) -> Decision {
+    let key = BindingKey::new(ctx.user_metadata("key").unwrap_or("counter")).unwrap();
+    let op = ctx.user_metadata("op").unwrap_or("");
+    let text = match op.split(':').collect::<Vec<_>>().as_slice() {
+        ["get"] => state_text(ctx.state_get(&key).map(|v| match v {
+            None => "absent".to_owned(),
+            Some((version, value)) => format!("{version}:{}", String::from_utf8_lossy(&value)),
+        })),
+        ["create", value] => state_text(
+            ctx.state_compare_exchange(&key, None, value.as_bytes())
+                .map(|v| format!("ok {v}")),
+        ),
+        ["replace", version, value] => state_text(
+            ctx.state_compare_exchange(&key, Some(version.parse().unwrap()), value.as_bytes())
+                .map(|v| format!("ok {v}")),
+        ),
+        ["flood"] => {
+            let mut t = "all served".to_owned();
+            for i in 0..65 {
+                if let Err(e) = ctx.state_get(&key) {
+                    t = format!("{i} {}", e.code());
+                    break;
+                }
+            }
+            t
+        }
+        ["corr"] => ctx.correlation_key().map_or("none".to_owned(), |k| {
+            k.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+        }),
+        other => format!("unknown op {other:?}"),
+    };
+    Decision::deny(&text)
+}
+
+/// The same answers from an `object.committed` observer, which reports through its typed error (WP-D2-02 slice 5:
+/// every context has the state methods).
+#[hook("object.committed")]
+fn state_observer(ev: &CommittedEvent) -> Result<(), Reason> {
+    let key = BindingKey::new("seen").unwrap();
+    let next = match ev.state_get(&key) {
+        Ok(None) => ev.state_compare_exchange(&key, None, b"1"),
+        Ok(Some((v, _))) => ev.state_compare_exchange(&key, Some(v), b"n"),
+        Err(e) => Err(e),
+    };
+    match next {
+        Ok(_) => Ok(()),
+        Err(e) => Err(Reason::new(e.code())),
+    }
+}
+
+fn caps(names: &[&str]) -> CapabilitySet {
+    CapabilitySet::from_names(names.iter().map(|n| CapabilityName::new(n).unwrap()))
+}
+
+/// A session with the state gate and observer, `caps` as the binding generation's capabilities and `store` (if any) as
+/// the binding's state.
+fn state_session(
+    caps_held: &[&str],
+    store: Option<&MemoryStateStore>,
+) -> (
+    BrokerSession<UnixDatagram>,
+    thread::JoinHandle<Result<Exit, SessionFault>>,
+) {
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[state_ops::ENTRY, state_observer::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(caps_held));
+    if let Some(store) = store {
+        s.set_state_store(Box::new(store.clone()));
+    }
+    (s, worker)
+}
+
+/// One `put.admit` of the state gate with `pairs` as metadata; the reason it denied with.
+fn op(s: &mut BrokerSession<UnixDatagram>, pairs: &[(&str, &str)]) -> Result<String, ExtError> {
+    op_with(s, pairs, ctx())
+}
+
+fn op_with(
+    s: &mut BrokerSession<UnixDatagram>,
+    pairs: &[(&str, &str)],
+    context: bp::InvocationContext,
+) -> Result<String, ExtError> {
+    match s.invoke(
+        hook("put.admit"),
+        context,
+        md(pairs),
+        Duration::from_secs(5),
+    )? {
+        GateOutcome::Deny { reason, .. } => Ok(reason.as_str().to_owned()),
+        other => panic!("the state gate always denies: {other:?}"),
+    }
+}
+
+/// ALLOW (the plan's sequence, through the real SDK worker and broker): get on an absent key is `None`; create gives
+/// version 1; get returns (1, value); a replace at 1 gives 2. DENY: a replace at the stale version 1 and a create on
+/// the existing key are mismatches carrying the current version 2, and the stored value is unchanged (read back through
+/// the store itself, an oracle outside the wire). The observer's context reaches the same binding's state.
+#[test]
+fn wp_d2_02_state_get_and_compare_exchange_allow_and_mismatch() {
+    let store = MemoryStateStore::new();
+    let (mut s, worker) = state_session(&["state.private"], Some(&store));
+    assert_eq!(op(&mut s, &[("op", "get")]).unwrap(), "absent");
+    assert_eq!(op(&mut s, &[("op", "create:a")]).unwrap(), "ok 1");
+    assert_eq!(op(&mut s, &[("op", "get")]).unwrap(), "1:a");
+    assert_eq!(op(&mut s, &[("op", "replace:1:b")]).unwrap(), "ok 2");
+    // DENY: a stale version and "create only" on an existing key
+    assert_eq!(
+        op(&mut s, &[("op", "replace:1:stale")]).unwrap(),
+        "mismatch Some(2)"
+    );
+    assert_eq!(
+        op(&mut s, &[("op", "create:again")]).unwrap(),
+        "mismatch Some(2)"
+    );
+    assert_eq!(
+        op(&mut s, &[("op", "replace:1:x"), ("key", "never-made")]).unwrap(),
+        "mismatch None",
+        "a version for an absent key: the current version is none"
+    );
+    assert_eq!(op(&mut s, &[("op", "get")]).unwrap(), "2:b");
+    assert_eq!(store.get(b"counter"), Ok(Some((2, b"b".to_vec()))));
+    assert_eq!(store.get(b"never-made"), Ok(None));
+    // the observer's context reads and writes the same binding's state, twice
+    for _ in 0..2 {
+        assert_eq!(
+            s.notify(
+                hook("object.committed"),
+                ctx(),
+                bp::CommittedInput::default(),
+                Duration::from_secs(5)
+            ),
+            Ok(())
+        );
+    }
+    assert_eq!(store.get(b"seen"), Ok(Some((2, b"n".to_vec()))));
+    assert!(!s.is_closed());
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+/// DENY: without `state.private` (only `log.emit` granted) every state call is `EXT_CAPABILITY_DENIED`, nothing is
+/// stored, and the third denial in the session ends it (the existing `CallGate`; the gate fails closed).
+#[test]
+fn wp_d2_02_state_without_state_private_is_denied_and_the_third_denial_ends_the_session() {
+    let store = MemoryStateStore::new();
+    let (mut s, worker) = state_session(&["log.emit"], Some(&store));
+    assert_eq!(
+        op(&mut s, &[("op", "get")]).unwrap(),
+        "EXT_CAPABILITY_DENIED"
+    );
+    assert_eq!(
+        op(&mut s, &[("op", "create:a")]).unwrap(),
+        "EXT_CAPABILITY_DENIED"
+    );
+    assert!(!s.is_closed());
+    assert_eq!(
+        op(&mut s, &[("op", "create:a")]),
+        Err(ExtError::WorkerCrashed)
+    );
+    assert!(s.is_closed());
+    assert!(store.is_empty(), "a denied call stores nothing");
+    drop(s);
+    let r = worker.join().unwrap();
+    assert!(
+        matches!(r, Err(SessionFault::PeerError(_) | SessionFault::Io(_))),
+        "{r:?}"
+    );
+}
+
+/// DENY: the 65th state call in one invocation is `EXT_WORKER_RESOURCE_EXCEEDED` (64 are served); the count is per
+/// invocation, so the next invocation is served 64 again. Paired positive: the 64 before it were served.
+#[test]
+fn wp_d2_02_the_65th_state_call_in_an_invocation_is_refused() {
+    let store = MemoryStateStore::new();
+    let (mut s, worker) = state_session(&["state.private"], Some(&store));
+    for _ in 0..2 {
+        assert_eq!(
+            op(&mut s, &[("op", "flood")]).unwrap(),
+            "64 EXT_WORKER_RESOURCE_EXCEEDED"
+        );
+    }
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+/// DENY: with 1,024 keys stored, a new key is `EXT_WORKER_RESOURCE_EXCEEDED` and is not stored; paired positive: a
+/// stored key can still be replaced.
+#[test]
+fn wp_d2_02_the_1025th_key_is_refused() {
+    let store = MemoryStateStore::new();
+    for i in 0..MEMORY_MAX_KEYS {
+        store
+            .compare_exchange(format!("k{i}").as_bytes(), None, b"")
+            .unwrap();
+    }
+    let (mut s, worker) = state_session(&["state.private"], Some(&store));
+    assert_eq!(
+        op(&mut s, &[("op", "create:a")]).unwrap(),
+        "EXT_WORKER_RESOURCE_EXCEEDED"
+    );
+    assert_eq!(store.get(b"counter"), Ok(None));
+    assert_eq!(store.len(), MEMORY_MAX_KEYS);
+    assert_eq!(
+        op(&mut s, &[("op", "replace:1:v"), ("key", "k7")]).unwrap(),
+        "ok 2"
+    );
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+fn get_args(key: &[u8]) -> Vec<u8> {
+    wp::StateGetArgs {
+        key: key.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+fn cas_args(key: &[u8], expected: Option<u64>, value: &[u8]) -> Vec<u8> {
+    wp::StateCasArgs {
+        key: key.to_vec(),
+        has_expected: expected.is_some(),
+        expected_version: expected.unwrap_or(0),
+        value: value.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+/// A session whose scripted worker sends `calls` in one `put.admit`, with `caps` and `store`; the HOST_RESULT bodies,
+/// and the invocation's result.
+fn scripted_state(
+    calls: Calls,
+    caps_held: &[&str],
+    store: Option<&MemoryStateStore>,
+    hook_name: &str,
+) -> (Vec<Option<Vec<u8>>>, Result<GateOutcome, ExtError>, bool) {
+    let (b, fake) = host_call_peer_with(calls, |body| body.to_vec());
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(caps_held));
+    if let Some(store) = store {
+        s.set_state_store(Box::new(store.clone()));
+    }
+    let r = s.invoke(hook(hook_name), ctx(), md(&[]), Duration::from_secs(5));
+    let closed = s.is_closed();
+    (fake.join().unwrap(), r, closed)
+}
+
+fn status(body: &Option<Vec<u8>>) -> Option<String> {
+    body.as_ref()
+        .map(|b| wp::HostResult::decode(b.as_slice()).unwrap().status)
+}
+
+/// DENY with a scripted (hostile) worker, which the SDK's own checks do not stop: a 257-byte or empty key, a
+/// 257-byte key in an exchange, args with a critical extension and args that do not decode are each
+/// `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored. Paired positive in the same invocation: a 256-byte key with
+/// a 65,000-byte value (the largest that fits one 64 KiB control frame with it is a few hundred bytes more) is stored.
+#[test]
+fn wp_d2_02_state_calls_over_a_bound_are_refused_and_store_nothing() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let long = vec![b'k'; 257];
+    let max_key = vec![b'k'; 256];
+    let mut critical = wp::StateCasArgs {
+        key: b"counter".to_vec(),
+        value: b"v".to_vec(),
+        ..Default::default()
+    };
+    critical.extensions.insert(
+        "x".to_owned(),
+        wp::Extension {
+            critical: true,
+            value: Vec::new(),
+        },
+    );
+    let refused: Vec<(&str, u32, Vec<u8>)> = vec![
+        ("get, 257-byte key", 0x0006, get_args(&long)),
+        ("get, empty key", 0x0006, get_args(b"")),
+        (
+            "exchange, 257-byte key",
+            0x0007,
+            cas_args(&long, None, b"v"),
+        ),
+        ("exchange, empty key", 0x0007, cas_args(b"", None, b"v")),
+        ("critical extension", 0x0007, critical.encode_to_vec()),
+        ("undecodable", 0x0006, vec![0x0A, 0x7F]),
+    ];
+    let mut calls: Calls = refused
+        .iter()
+        .enumerate()
+        .map(|(i, (_, m, a))| (2 * (i as u64 + 1), host_call(&ID, *m, a.clone())))
+        .collect();
+    let n = calls.len() as u64;
+    calls.push((
+        2 * (n + 1),
+        host_call(&ID, 0x0007, cas_args(&max_key, None, &vec![7; 65_000])),
+    ));
+    let store = MemoryStateStore::new();
+    let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");
+    assert_eq!(r, Ok(GateOutcome::Continue));
+    assert!(!closed);
+    for ((case, ..), b) in refused.iter().zip(&bodies) {
+        assert_eq!(
+            status(b).as_deref(),
+            Some("EXT_WORKER_RESOURCE_EXCEEDED"),
+            "{case}"
+        );
+    }
+    let last = wp::HostResult::decode(bodies[refused.len()].as_ref().unwrap().as_slice()).unwrap();
+    assert_eq!(last.status, "");
+    let v = wp::StateCasValue::decode(last.value.as_slice()).unwrap();
+    assert_eq!((v.swapped, v.version), (true, 1));
+    assert_eq!(store.len(), 1, "only the call within its bounds stored");
+    assert_eq!(
+        store.get(&max_key).unwrap().map(|(v, b)| (v, b.len())),
+        Some((1, 65_000))
+    );
+}
+
+/// DENY: a 64 KiB + 1 value cannot travel at all: its HOST_CALL is over the session's 64 KiB `max_control_body`, a
+/// §3.12.2 violation that ends the session (the gate fails closed), and nothing is stored. (The SDK refuses such a call
+/// before sending, `nv-stx-plugin-sdk-rt` host tests; the broker's 64 KiB value bound is unit-tested in `rpc::session`.)
+#[test]
+fn wp_d2_02_a_64_kib_plus_1_value_is_refused_and_stores_nothing() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let calls: Calls = vec![(
+        2,
+        host_call(
+            &ID,
+            0x0007,
+            cas_args(b"counter", None, &vec![7; 64 * 1024 + 1]),
+        ),
+    )];
+    let store = MemoryStateStore::new();
+    let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");
+    assert_eq!(r, Err(ExtError::WorkerCrashed));
+    assert!(closed);
+    assert_eq!(bodies, [None], "answered with SESSION_ERROR");
+    assert!(store.is_empty());
+}
+
+/// DENY: with `state.private` granted but no store the state methods are `EXT_UNSUPPORTED`, never a fake success.
+/// Paired positive: the same calls with a store are answered OK.
+#[test]
+fn wp_d2_02_without_a_store_the_state_methods_are_unsupported() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let calls = || -> Calls {
+        vec![
+            (2, host_call(&ID, 0x0006, get_args(b"counter"))),
+            (4, host_call(&ID, 0x0007, cas_args(b"counter", None, b"v"))),
+        ]
+    };
+    let (bodies, r, _) = scripted_state(calls(), &["state.private"], None, "put.admit");
+    assert_eq!(r, Ok(GateOutcome::Continue));
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [
+            Some("EXT_UNSUPPORTED".to_owned()),
+            Some("EXT_UNSUPPORTED".to_owned())
+        ]
+    );
+    let store = MemoryStateStore::new();
+    let (bodies, _, _) = scripted_state(calls(), &["state.private"], Some(&store), "put.admit");
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [Some(String::new()), Some(String::new())]
+    );
+    assert_eq!(store.get(b"counter"), Ok(Some((1, b"v".to_vec()))));
+}
+
+/// INV-EXT-14/INV-EXT-32 with `set_host_capabilities` (the review's M1: the allowlist is per (binding generation,
+/// hook), computed per exchange): with `source.read` and `state.private` held, a `put.admit` (no byte access) may call
+/// state_get but not read_range (`EXT_CAPABILITY_DENIED`, masked away); a `put.inspect` (byte hook) may call read_range
+/// (allowed, then `EXT_UNSUPPORTED`: not implemented yet).
+#[test]
+fn wp_d2_02_host_capabilities_are_masked_for_each_hook() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let store = MemoryStateStore::new();
+    let held = ["source.read", "state.private"];
+    let (bodies, _, _) = scripted_state(
+        vec![
+            (2, host_call(&ID, 0x0001, Vec::new())),
+            (4, host_call(&ID, 0x0006, get_args(b"counter"))),
+        ],
+        &held,
+        Some(&store),
+        "put.admit",
+    );
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [
+            Some("EXT_CAPABILITY_DENIED".to_owned()),
+            Some(String::new())
+        ]
+    );
+    let (bodies, _, _) = scripted_state(
+        vec![(2, host_call(&ID, 0x0001, Vec::new()))],
+        &held,
+        Some(&store),
+        "put.inspect",
+    );
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [Some("EXT_UNSUPPORTED".to_owned())]
+    );
+}
+
+/// The golden pair: with `counter` at version 1, the broker answers `host-call-state-cas.hex` (sent by the scripted
+/// worker for the invocation DE AD BE EF) with exactly `host-result-state-cas.hex`, and the store holds version 2.
+#[test]
+fn wp_d2_02_the_state_exchange_answer_is_the_golden_host_result() {
+    let fixture = |name: &str| -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/rpc/fixtures/ext-worker/messages.v1")
+            .join(name);
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace())
+            .map(|t| u8::from_str_radix(t, 16).unwrap())
+            .collect()
+    };
+    let store = MemoryStateStore::new();
+    store.compare_exchange(b"counter", None, b"1").unwrap();
+    let (b, fake) = host_call_peer_with(vec![(2, fixture("host-call-state-cas.hex"))], |body| {
+        body.to_vec()
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(&["state.private"]));
+    s.set_state_store(Box::new(store.clone()));
+    let context = bp::InvocationContext {
+        invocation_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        ..ctx()
+    };
+    assert_eq!(
+        s.invoke(hook("put.admit"), context, md(&[]), Duration::from_secs(5)),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(
+        fake.join().unwrap(),
+        [Some(fixture("host-result-state-cas.hex"))]
+    );
+    assert_eq!(store.get(b"counter"), Ok(Some((2, b"2".to_vec()))));
+}
+
+/// ALLOW: a 16-byte correlation reaches the handler's `correlation_key()`; an empty one is `None`. DENY: the broker
+/// refuses to send a correlation of 15 or 17 bytes, or 16 zero bytes (`EXT_HOOK_ERROR`, nothing sent, the session
+/// stays open), and the next invocation is answered as usual.
+#[test]
+fn wp_d2_02_the_correlation_reaches_correlation_key() {
+    let (mut s, worker) = state_session(&["state.private"], None);
+    let with = |c: Vec<u8>| bp::InvocationContext {
+        correlation: c,
+        ..ctx()
+    };
+    let id: Vec<u8> = (0x10..0x20).collect();
+    assert_eq!(
+        op_with(&mut s, &[("op", "corr")], with(id)).unwrap(),
+        "101112131415161718191a1b1c1d1e1f"
+    );
+    assert_eq!(
+        op_with(&mut s, &[("op", "corr")], with(Vec::new())).unwrap(),
+        "none"
+    );
+    for bad in [vec![0x10; 15], vec![0x10; 17], vec![0; 16]] {
+        let n = bad.len();
+        assert_eq!(
+            op_with(&mut s, &[("op", "corr")], with(bad)),
+            Err(ExtError::HookError),
+            "{n} bytes"
+        );
+        assert!(!s.is_closed(), "{n} bytes: nothing was sent");
+    }
+    let mut one = vec![0u8; 16];
+    one[0] = 1;
+    assert_eq!(
+        op_with(&mut s, &[("op", "corr")], with(one)).unwrap(),
+        "01000000000000000000000000000000"
+    );
+    drop(s);
     assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
 }

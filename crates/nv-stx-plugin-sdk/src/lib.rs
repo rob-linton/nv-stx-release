@@ -31,7 +31,7 @@ pub mod host;
 pub mod prepublish;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext};
-pub use host::{HostError, Level};
+pub use host::{BindingKey, HostError, Level};
 pub use nv_stx_plugin_sdk_macros::hook;
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use prepublish::PrePublish;
@@ -110,6 +110,7 @@ pub mod prelude {
     pub use crate::decision::{Code, Decision, Reason};
     pub use crate::hook;
     pub use crate::{
-        CandidateContext, CommittedEvent, HookEntry, HostError, Level, MetadataContext, PrePublish,
+        BindingKey, CandidateContext, CommittedEvent, HookEntry, HostError, Level, MetadataContext,
+        PrePublish,
     };
 }

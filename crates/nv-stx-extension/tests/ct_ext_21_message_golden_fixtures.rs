@@ -262,6 +262,54 @@ fn ct_ext_21_message_golden_fixtures() {
                 }
                 (s, c)
             }
+            // WP-D2-02 slice 5: the state calls; the worker's mirror encodes the same values to the same bytes
+            "HostCall" if f.name.starts_with("host-call-state-") => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.invocation_id, [0xDE, 0xAD, 0xBE, 0xEF], "{}", f.name);
+                let args = match (f.name.as_str(), m.method) {
+                    ("host-call-state-get.hex", 0x0006) => {
+                        let a = proto::StateGetArgs::decode(m.args.as_slice()).unwrap();
+                        assert_eq!(a.key, b"counter");
+                        assert!(a.extensions.is_empty());
+                        wp::StateGetArgs {
+                            key: a.key,
+                            extensions: Default::default(),
+                        }
+                        .encode_to_vec()
+                    }
+                    ("host-call-state-cas.hex", 0x0007) => {
+                        let a = proto::StateCasArgs::decode(m.args.as_slice()).unwrap();
+                        assert_eq!(
+                            (
+                                a.key.as_slice(),
+                                a.has_expected,
+                                a.expected_version,
+                                a.value.as_slice()
+                            ),
+                            (&b"counter"[..], true, 1, &b"2"[..])
+                        );
+                        wp::StateCasArgs {
+                            key: a.key,
+                            has_expected: a.has_expected,
+                            expected_version: a.expected_version,
+                            value: a.value,
+                            extensions: Default::default(),
+                        }
+                        .encode_to_vec()
+                    }
+                    (n, method) => panic!("{n}: unexpected state call {method:#06x}"),
+                };
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args,
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             // WP-D2-02 slice 3: the host-call pair; the worker's mirror encodes the same values to the same bytes
             "HostCall" => {
                 let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
@@ -287,6 +335,28 @@ fn ct_ext_21_message_golden_fixtures() {
                         level: r.level,
                         message: r.message.clone(),
                         fields: r.fields.clone(),
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // WP-D2-02 slice 5: an OK answer carrying a StateCasValue
+            "HostResult" if f.name == "host-result-state-cas.hex" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.status, "", "{}: OK", f.name);
+                let v = proto::StateCasValue::decode(m.value.as_slice()).unwrap();
+                assert_eq!((v.swapped, v.version), (true, 2));
+                assert!(v.extensions.is_empty());
+                let w = wp::HostResult {
+                    status: String::new(),
+                    value: wp::StateCasValue {
+                        swapped: true,
+                        version: 2,
                         extensions: Default::default(),
                     }
                     .encode_to_vec(),
@@ -327,6 +397,7 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
     let fixtures = load();
     let mut read = 0;
     let mut refused = 0;
+    let mut state_args = 0;
     for f in &fixtures {
         match f.message.as_str() {
             "Hello" => {
@@ -425,11 +496,40 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                     "{}",
                     f.name
                 );
+                // WP-D2-02 slice 5: a state call's args read in place as prost decodes them
+                match m.method {
+                    0x0006 => {
+                        let p = proto::StateGetArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_state_get_args(v.args).unwrap();
+                        assert_eq!(r.key, p.key.as_slice(), "{}", f.name);
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        state_args += 1;
+                    }
+                    0x0007 => {
+                        let p = proto::StateCasArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_state_cas_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.key, r.has_expected, r.expected_version, r.value),
+                            (
+                                p.key.as_slice(),
+                                p.has_expected,
+                                p.expected_version,
+                                p.value.as_slice()
+                            ),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        state_args += 1;
+                    }
+                    _ => {}
+                }
                 read += 1;
             }
             _ => {}
         }
     }
+    assert_eq!(state_args, 2, "both state-call fixtures were read");
     // non-vacuous: the at-cap and over-cap fixtures exist, and every worker-sent fixture was compared
     assert!(read >= 5, "only {read} worker fixtures read");
     assert_eq!(refused, 1, "the over-cap fixture");

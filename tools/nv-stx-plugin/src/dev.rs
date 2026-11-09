@@ -7,11 +7,18 @@
 //! result is never host, integration or card evidence (SEAM-16 INV-EXT-68). Nothing is installed, bound or sent to a
 //! card. The build is the project's own `cargo build --offline --locked` for the host target (no `--target`, D35),
 //! never the release pipeline of `pack`.
+//!
+//! Host calls (WP-D2-02 slice 5): the worker is granted the capabilities its `nv-stx-plugin.toml` requests, as far as
+//! local development implements them (`log.emit`, `state.private`; `local_dev::DEV_PLATFORM_CAPABILITIES`), and each
+//! invocation's allowlist is computed for its own hook. The binding's private state is one in-memory store for the
+//! whole run: every invocation, served session and replacement worker of one `dev --serve` sees the same state, and it
+//! is gone when the run ends. Each invocation's correlation is 16 fresh random bytes.
 
 use crate::failure::Failure;
 use nv_stx_errors::{ErrorKind, registry};
 use nv_stx_extension::sandbox::local_dev::{
-    self, BindingConfigOffer, DenyCode, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
+    self, BindingConfigOffer, DenyCode, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL,
+    LaunchError, LocalDevWorker, MemoryStateStore,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -270,6 +277,15 @@ fn outcome_json(o: &GateOutcome) -> Value {
 /// is built. A project without the file, and a `--worker` run (no project), declare none: every code is then reported
 /// as `ERR_PLUGIN_CODE_UNDECLARED`.
 fn declared_codes(a: &DevArgs) -> Result<Vec<String>, Failure> {
+    from_author_manifest(a, declared_codes_of)
+}
+
+/// Reads the project's `nv-stx-plugin.toml` with `read`; a project without the file, and a `--worker` run (no
+/// project), give the empty list.
+fn from_author_manifest(
+    a: &DevArgs,
+    read: fn(&str) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, Failure> {
     if a.worker.is_some() {
         return Ok(Vec::new());
     }
@@ -279,7 +295,59 @@ fn declared_codes(a: &DevArgs) -> Result<Vec<String>, Failure> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(Failure::io(&path, &e)),
     };
-    declared_codes_of(&text).map_err(|why| Failure::invalid(format!("{}: {why}", path.display())))
+    read(&text).map_err(|why| Failure::invalid(format!("{}: {why}", path.display())))
+}
+
+/// The capabilities the project's package requests (WP-D2-02 slice 5): `nv-stx-plugin.toml`'s `[capabilities]`, read
+/// as `pack` reads them, so a request `pack` would refuse fails the run before anything is built. A project without
+/// the file, and a `--worker` run, request none, and every host call is then denied.
+fn requested_capabilities(a: &DevArgs) -> Result<Vec<String>, Failure> {
+    from_author_manifest(a, requested_capabilities_of)
+}
+
+/// The capability names an author manifest's text requests.
+pub(crate) fn requested_capabilities_of(text: &str) -> Result<Vec<String>, String> {
+    let author: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let Some(caps) = author.get("capabilities") else {
+        return Ok(Vec::new());
+    };
+    let table: BTreeMap<String, toml::Value> = caps
+        .as_table()
+        .ok_or("[capabilities] is not a table")?
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let requests = crate::check::capabilities(&table).map_err(|f| f.to_string())?;
+    Ok(requests.into_iter().map(|c| c.name).collect())
+}
+
+/// What the worker of one `dev` run serves as its binding: the settings (slice 4), the declared codes (slice 6), the
+/// requested capabilities and the binding's state (slice 5), one store shared by every worker of the run.
+#[derive(Clone)]
+struct DevBinding {
+    config: BindingConfigOffer,
+    codes: Vec<String>,
+    capabilities: Vec<String>,
+    state: MemoryStateStore,
+}
+
+impl DevBinding {
+    /// Launches `exe` (refused unless its bytes are `pinned`, when given) as this binding's worker: its settings,
+    /// codes, grant and state.
+    fn launch(
+        &self,
+        exe: &Path,
+        scratch: &Path,
+        pinned: Option<[u8; 32]>,
+    ) -> Result<LocalDevWorker, LaunchError> {
+        local_dev::launch_configured(exe, scratch, pinned, &self.config).map(|mut w| {
+            w.set_declared_codes(self.codes.clone());
+            // the allowlist is computed per invocation for its own hook (SEAM-16 §3.12.4), from this grant
+            w.grant_requested(&self.capabilities);
+            w.set_state_store(self.state.clone());
+            w
+        })
+    }
 }
 
 /// The declared codes of an author manifest's text, through V12.
@@ -340,11 +408,16 @@ fn make_scratch() -> Result<PathBuf, Failure> {
 /// Runs `dev --invoke` or `dev --serve`.
 pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
     // read and canonicalised before any build or launch, so a bad file fails fast and runs nothing
-    let config = settings(a)?;
-    let codes = declared_codes(a)?;
+    let binding = DevBinding {
+        config: settings(a)?,
+        codes: declared_codes(a)?,
+        capabilities: requested_capabilities(a)?,
+        // one binding's state for the whole run (WP-D2-02 slice 5)
+        state: MemoryStateStore::new(),
+    };
     match (&a.hook, &a.serve) {
-        (Some(h), _) => run_invoke(a, h, &config, codes),
-        (None, Some(sock)) => run_serve(a, sock, config, codes),
+        (Some(h), _) => run_invoke(a, h, &binding),
+        (None, Some(sock)) => run_serve(a, sock, binding),
         (None, None) => Err(Failure::usage(
             "dev needs --invoke <hook> or --serve <socket>",
         )),
@@ -382,15 +455,11 @@ fn hex(b: &[u8]) -> String {
 /// nv-stx-storage built with `dev-gate` (SEAM-16 §3.19.5). Once listening it prints one JSON line with the `label`, the
 /// `socket`, the worker's `release_digest` and the `provider_uid`, the values storage's `[dev_gate]` table takes. It
 /// serves until killed. Each session runs on its own thread and its own worker, which dies with the session (parent
-/// death), so storage's `put.admit` session and its `object.committed` session never wait on each other. Local
+/// death), so storage's `put.admit` session and its `object.committed` session never wait on each other. Every
+/// session's worker serves the same binding, so all of them share the run's one state store (WP-D2-02 slice 5). Local
 /// development, never isolation evidence.
 #[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
-fn run_serve(
-    a: &DevArgs,
-    sock: &Path,
-    config: BindingConfigOffer,
-    codes: Vec<String>,
-) -> Result<Value, Failure> {
+fn run_serve(a: &DevArgs, sock: &Path, binding: DevBinding) -> Result<Value, Failure> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -402,8 +471,9 @@ fn run_serve(
     let served = (|| {
         // a first launch proves the worker starts and gives the ready line its digest; each session then runs on a
         // worker of its own (below), so this one is stopped once the digest is read
-        let worker =
-            local_dev::launch_configured(&exe, &scratch, None, &config).map_err(launch_failure)?;
+        let worker = binding
+            .launch(&exe, &scratch, None)
+            .map_err(launch_failure)?;
         let digest = worker.digest();
         drop(worker);
         // bind refuses a path that exists, so an old socket or another file is never replaced, and only a socket this
@@ -434,10 +504,10 @@ fn run_serve(
             };
             // WP-D1-07 task 5 slice 2 (the XO's condition): every host session runs on its own thread and worker, so
             // a slow or wedged object.committed observer holds only its own session, never put.admit's
-            let (exe, config, codes) = (exe.clone(), config.clone(), codes.clone());
+            let (exe, binding) = (exe.clone(), binding.clone());
             let spawned = std::thread::Builder::new()
                 .name("dev-serve-session".to_owned())
-                .spawn(move || serve_session(&exe, digest, &config, &codes, stream));
+                .spawn(move || serve_session(&exe, digest, &binding, stream));
             if let Err(e) = spawned {
                 eprintln!("nv-stx-plugin dev --serve: session thread failed: {e}");
             }
@@ -456,8 +526,7 @@ fn run_serve(
 fn serve_session(
     exe: &Path,
     pinned: [u8; 32],
-    config: &BindingConfigOffer,
-    codes: &[String],
+    binding: &DevBinding,
     mut stream: std::os::unix::net::UnixStream,
 ) {
     let scratch = match make_scratch() {
@@ -467,13 +536,9 @@ fn serve_session(
             return;
         }
     };
-    // every worker of the session, a replacement included, reports the package's declared codes (WP-D2-02 slice 6)
-    let launch = || {
-        local_dev::launch_configured(exe, &scratch, Some(pinned), config).map(|mut w| {
-            w.set_declared_codes(codes.to_vec());
-            w
-        })
-    };
+    // every worker of the session, a replacement included, serves the same binding: its declared codes (WP-D2-02 slice
+    // 6), its grant and its state (slice 5), so a replaced worker finds the state its predecessor left
+    let launch = || binding.launch(exe, &scratch, Some(pinned));
     // SEAM-16 INV-EXT-29: the session's first worker is the announced release too, checked before the spawn
     match launch() {
         // WP-D1-07 task 7: a worker that crashed or timed out is replaced by a fresh one before the session's next
@@ -493,20 +558,15 @@ fn serve_session(
 
 /// Runs `dev --invoke`: the report names the hook, the outcome, the worker's exit and the label. A `Continue` or a
 /// `Deny` is a successful run (exit 0): the gate answered. A gate that times out, errors or crashes is a failure.
-fn run_invoke(
-    a: &DevArgs,
-    name: &str,
-    config: &BindingConfigOffer,
-    codes: Vec<String>,
-) -> Result<Value, Failure> {
+fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Failure> {
     let hook = HookId::from_name(name)
         .ok_or_else(|| Failure::usage(format!("{name:?} is not a catalogued hook")))?;
     let exe = worker_exe(a)?;
     let scratch = make_scratch()?;
     let run = (|| {
-        let mut worker =
-            local_dev::launch_configured(&exe, &scratch, None, config).map_err(launch_failure)?;
-        worker.set_declared_codes(codes);
+        let mut worker = binding
+            .launch(&exe, &scratch, None)
+            .map_err(launch_failure)?;
         let outcome = match &a.object {
             // an observer: its Ack is the answer (an author error, timeout or crash fails the run)
             Some((bucket, key, size)) => {
@@ -773,6 +833,34 @@ mod tests {
             "not toml [".to_owned(),
         ] {
             assert!(declared_codes_of(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// WP-D2-02 slice 5: `dev` reads `[capabilities]` as `pack` does: both forms, sorted by name; no section is no
+    /// request; a name requested twice, or a long form with an unknown key, fails the run.
+    #[test]
+    fn requested_capabilities_are_read_as_pack_reads_them() {
+        let head = "[package]\nname = \"demo\"\n";
+        assert_eq!(
+            requested_capabilities_of(&format!(
+                "{head}[capabilities]\nrequest = [\"state.private\"]\n[capabilities.\"log.emit\"]\nversion = \"1\"\nreason = \"r\"\n"
+            )),
+            Ok(vec!["log.emit".to_owned(), "state.private".to_owned()])
+        );
+        assert_eq!(
+            requested_capabilities_of(&format!("{head}[capabilities]\nrequest = []\n")),
+            Ok(Vec::new())
+        );
+        assert_eq!(requested_capabilities_of(head), Ok(Vec::new()));
+        for bad in [
+            format!("{head}[capabilities]\nrequest = [\"state.private\", \"state.private\"]\n"),
+            format!(
+                "{head}[capabilities.\"log.emit\"]\nversion = \"1\"\nreason = \"r\"\nscope = \"x\"\n"
+            ),
+            // a top-level key, before the first table header
+            format!("capabilities = 3\n{head}"),
+        ] {
+            assert!(requested_capabilities_of(&bad).is_err(), "{bad}");
         }
     }
 
