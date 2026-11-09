@@ -152,10 +152,11 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     /// BENCH ARM (A) crash replay ONLY: the live view one namespace's replay mints under (`super::bench_replay`): the
     /// namespace's current values and the context of each of `buckets` it owns (absent when not this namespace's or
     /// not `Active`), each read as a `Dispatch`'s view is, with this storage instance's admission as `admitted`
-    /// verifies it now (`None` refuses every mint).
+    /// verifies it now (`None` refuses every mint; `super::bench_replay::recovery_admission`).
     ///
     /// # Errors
-    /// `ReadFailed` when a read fails (the replay fails closed).
+    /// A failed attempt naming no record when a read fails, or when the revocation feed is not installed yet or stale
+    /// (the replay fails closed and is retried).
     #[cfg(feature = "bed-config-source")]
     pub(crate) async fn recovery_live(
         &self,
@@ -163,11 +164,11 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         admitted: &dyn super::bench_replay::AdmittedNow,
         scope: NamespaceScope,
         buckets: &[BucketId],
-    ) -> Result<super::bench_replay::RecoveryLive, ReadFailed> {
+    ) -> Result<super::bench_replay::RecoveryLive, super::bench_replay::ReplayFailure> {
         let mut live = super::bench_replay::RecoveryLive {
             local,
             // SEAM-13 INV-ID-09: re-verified for every view built, never cached
-            admission: admitted.admitted_now(),
+            admission: super::bench_replay::recovery_admission(admitted)?,
             scope,
             namespace: None,
             buckets: std::collections::HashMap::new(),
@@ -180,7 +181,13 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         {
             let facts = read_exec_facts(&self.store, &self.stand_ins, &scope, b.copied())
                 .await
-                .map_err(|e| read_failed(&e, &scope))?;
+                .map_err(|e| {
+                    read_failed(&e, &scope);
+                    nv_stx_errors::NvStxError::builder(
+                        nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE,
+                    )
+                    .build()
+                })?;
             live.namespace = live
                 .namespace
                 .or_else(|| facts.namespace.as_ref().map(live_namespace));

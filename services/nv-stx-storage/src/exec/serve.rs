@@ -699,13 +699,12 @@ impl ExecHost {
                 .collect();
             buckets.sort_unstable();
             buckets.dedup();
-            let live = self
-                .rt
-                .block_on(
-                    self.reads
-                        .recovery_live(self.service, &*self.admitted, scope, &buckets),
-                )
-                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
+            let live = self.rt.block_on(self.reads.recovery_live(
+                self.service,
+                &*self.admitted,
+                scope,
+                &buckets,
+            ))?;
             let port = MdReplay {
                 meta: self.meta.clone(),
                 publisher: super::route_put::MdBackground {

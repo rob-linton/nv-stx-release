@@ -262,10 +262,12 @@ impl core::fmt::Debug for OwnAdmission {
 
 #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
 impl OwnAdmission {
-    /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
+    /// Storage's admission if its own decision verifies now, `Err` (logged at warn with the generation and the
     /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
     /// Time is [`bed_system_clock`], the SEAM-13 §3.15a bed stand-in for trusted time.
-    pub(crate) fn admitted_now(&self) -> Option<nv_stx_types::context::AdmissionRef> {
+    pub(crate) fn admitted_now(
+        &self,
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         // SEAM-13 INV-ID-57: the SEAM-13 §3.15a bed stand-in for trusted time (a product path passes SEAM-06's)
         let (now_ms, _) = bed_system_clock();
         let keys = self.signers.member_keys();
@@ -303,9 +305,9 @@ impl OwnAdmission {
     fn logged(
         &self,
         answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
-    ) -> Option<nv_stx_types::context::AdmissionRef> {
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         match answer {
-            Ok(a) => Some(a),
+            Ok(a) => Ok(a),
             Err(why) => {
                 tracing::warn!(
                     generation = self.generation,
@@ -313,7 +315,7 @@ impl OwnAdmission {
                     clock = "system-bed",
                     "storage's own admission is not current; no recovery context is minted"
                 );
-                None
+                Err(why)
             }
         }
     }
