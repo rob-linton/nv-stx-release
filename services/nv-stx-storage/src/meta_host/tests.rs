@@ -766,12 +766,13 @@ mod bench {
         }
     }
 
-    /// DENY: a ResolveRead (a GET or HEAD) of a bucket with a background publication is not served until it finishes,
+    /// DENY: a ResolveRead (a GET or HEAD) of a key with a background publication is not served until it finishes,
     /// and a budget that runs out first is refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a method
-    /// that reads no object of the bucket (LookupCredential) is served at once meanwhile, and the ResolveRead is
-    /// served (by the adapter, whatever it answers) once the publication finished.
+    /// that reads no object of the bucket (LookupCredential) is served at once meanwhile; S6.25 (q77): so is the
+    /// ResolveRead while only another key of the bucket has one (per key, never bucket-wide); and the ResolveRead is
+    /// served (by the adapter, whatever it answers) once its key's publication finished.
     #[test]
-    fn a_resolve_read_waits_for_the_buckets_background_publication() {
+    fn a_resolve_read_waits_for_its_keys_background_publication_only() {
         let rt = runtime();
         let fx = fixture(ASSIGNED);
         let h = host(fx, store(fx), &rt);
@@ -780,6 +781,16 @@ mod bench {
         let body = resolve_absent();
         let b = meta_bucket(method::RESOLVE_READ, &body).expect("a ResolveRead names its bucket");
         assert_eq!(b, BucketId::from_bytes([0x42; 16]).unwrap());
+        // PRESERVE: another key's pending publication does not hold the GET of this one: the adapter answers at once
+        // (a bucket-wide barrier would hold it the whole budget, then refuse it MD_AUTHORITY_UNAVAILABLE)
+        let elsewhere = ack.admit(b, b"another/key").unwrap();
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => {
+                assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+            }
+            other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+        }
+        ack.finish(&elsewhere);
         let t = ack.admit(b, b"no/such/key").unwrap();
         // DENY: the budget runs out behind the barrier
         match h.serve_meta(
