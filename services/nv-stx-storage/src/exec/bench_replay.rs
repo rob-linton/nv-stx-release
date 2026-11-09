@@ -598,6 +598,8 @@ fn replay_one(
                 manifest_id: n.manifest_id,
                 etag: m.etag,
                 committed_at_ns: m.committed_at_ns,
+                // S6.23 A2: a carrier's stamp may predate A2 (lifted), so its head is pre-TSO (fail-closed)
+                tso_ordered: false,
                 placement_generation: m.placement_generation,
                 audit_event_id,
                 outbox_event_id,

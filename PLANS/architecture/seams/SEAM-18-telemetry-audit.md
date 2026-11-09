@@ -532,6 +532,19 @@ are in §3.7 "Integrity alarms".
 
 [PROPOSED] (#1156, lane nv-stx3) **SEAM-18** (`audit-event.v1.proto`, the member table): `ConBindingActivated` gains 13 `alg_credential` and 14 `alg_desired_state`, each 1-64 ASCII graphic bytes, holding the success body's `alg` names.
 
+[PROPOSED] (#1303, WP-D1-01 T6b, lane nv-stx4; on main through combined B 6685fa674; nv-stx3's rulings as owner of
+SEAM-18 and SEAM-23, 8 November 2026) **Development-session kinds** (stream `console`, A1, owner SEAM-23):
+- `con.dev_session.started` 0x000B000C, details `none`. The PDK console started a session (`POST
+  /dev/v1/sessions/{ds}/start`, SEAM-17 audit code 23 `dev.sessions.start`). The record is written in the console
+  store's batch with the pins, before the answer.
+- `con.dev_session.invalidated` 0x000B000D, actor system, SEAM-17 audit code 24 `dev.sessions.invalidate`. An
+  accepted HELLO showed a pinned card at another epoch or out of `Development` (SEAM-23 §3.20.1). It is written in one
+  batch with the session. Details `ConDevSessionInvalidated` (oneof member 720909) are:
+  - 1 `node_id` (16 bytes);
+  - 2 `pinned_epoch` (≥ 1);
+  - 3 `observed_epoch` (≥ 1);
+  - 4 `observed_mode` (the HELLO's SEAM-23 §3.10.1 key 12 code, 0-4).
+
 [PROPOSED] (#1183, lane nv-stx3) **SEAM-18:** owed, a `con.binding.renewed` audit kind (follow-up).
 
 ### 3.7 Audit admission paths and ordering
