@@ -68,7 +68,7 @@ fn doc() -> serde_json::Value {
 }
 
 fn parse(v: &serde_json::Value) -> Result<Catalog, DocumentError> {
-    Catalog::parse(&serde_json::to_vec(v).unwrap(), |_| Ok(())).map(|(c, _)| c)
+    Catalog::parse_unsigned(&serde_json::to_vec(v).unwrap(), |_| Ok(())).map(|(c, _)| c)
 }
 
 fn refused(v: &serde_json::Value) -> DocumentError {

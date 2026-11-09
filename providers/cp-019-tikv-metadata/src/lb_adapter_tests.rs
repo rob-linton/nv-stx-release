@@ -3292,7 +3292,8 @@ mod policy_state {
                 },
             }],
         });
-        let (cat, _) = Catalog::parse(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
+        let (cat, _) =
+            Catalog::parse_unsigned(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
         let with = adapter(ProductStandIns::Catalog(std::sync::Arc::new(cat)));
         let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
             &run(with.read_policy_state(&lb(), &bytes)).unwrap(),

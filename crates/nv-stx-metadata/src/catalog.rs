@@ -9,7 +9,7 @@
 //! `authority_id`, the ResolveRead holder map, the pool rows (SEAM-03 0.28) and, since P11, the lb's front endpoint
 //! directory (the optional `endpoints[].front` object below). Each row still leaves with its owner's record or API.
 //!
-//! **Two doors, one parser.** [`Catalog::parse`] reads a document under a caller's trust-domain gate; CP-019's bed
+//! **Two doors, one parser.** [`Catalog::parse_unsigned`] reads a document under a caller's trust-domain gate; CP-019's bed
 //! source uses it for the bed's unsigned file under a verified `dev-*` domain (and adds the ring members from 0600
 //! key files). [`Catalog::from_verified`] is the product door's half after the signature: the caller has verified the
 //! catalog with SEAM-13 `trust::verify_catalog` (the only verifier) under the root pin its trust bundle verified under,
@@ -456,7 +456,7 @@ impl fmt::Debug for FrontEndpoint {
 }
 
 /// The stand-ins one document states, every row checked at load (see the module note). Built only by
-/// [`Catalog::parse`] (the bed's unsigned file) or [`Catalog::from_verified`] (the product door, after the signature).
+/// [`Catalog::parse_unsigned`] (the bed's unsigned file) or [`Catalog::from_verified`] (the product door, after the signature).
 pub struct Catalog {
     /// The verified generation (product door); `None` for the bed's unsigned file.
     generation: Option<u64>,
@@ -835,7 +835,7 @@ impl Catalog {
         if floor == 0 || generation < floor {
             return Err(DocumentError::FloorRollback);
         }
-        let (mut catalog, rings) = Self::parse(document, |td| {
+        let (mut catalog, rings) = Self::parse_unsigned(document, |td| {
             // SEAM-13 INV-ID-17: a catalog of another trust domain never loads, whoever signed it
             if td == trust_domain {
                 Ok(())
@@ -865,12 +865,13 @@ impl Catalog {
 
     /// Parses `bytes` as a v1 document: the schema, then `domain` on its `trust_domain` (the caller's gate), then every
     /// row. Returns the catalog and the ring rows, which only the bed source reads. This is the bed's door (an unsigned
-    /// file); a product caller uses [`Self::from_verified`].
+    /// file); a product caller uses [`Self::from_verified`]. Both doors build a catalog from bytes no signature checked
+    /// here, so `check-layers` lets only nv-stx-metadata, CP-019 and nv-stx-lb name them (SEAM-03 OD-MD-36 C1).
     ///
     /// # Errors
     /// [`DocumentError::Shape`] for the schema, `domain`'s refusal, and [`DocumentError::Field`] for every document
     /// rule. Never a value.
-    pub fn parse(
+    pub fn parse_unsigned(
         bytes: &[u8],
         domain: impl FnOnce(&str) -> Result<(), DocumentError>,
     ) -> Result<(Self, RingRows), DocumentError> {

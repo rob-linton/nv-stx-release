@@ -1016,7 +1016,7 @@ impl BedConfigSource {
         domain: &DevTrustDomain,
         uids: UidView,
     ) -> Result<Self, BedSourceError> {
-        let (catalog, file) = Catalog::parse(bytes, |td| {
+        let (catalog, file) = Catalog::parse_unsigned(bytes, |td| {
             // a second check, never the gate: the gate is the verified domain the caller holds
             if td == domain.as_str() {
                 Ok(())
