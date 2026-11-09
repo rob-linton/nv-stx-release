@@ -2252,12 +2252,11 @@ impl TikvTxn<'_> {
                 None => tikv_client::transaction::Mutation::Delete(r.clone().into()),
             });
         }
-        if !self.lease_rows.is_empty() {
-            revoke.written = muts
-                .iter()
-                .filter(|m| crate::read_lease::lease_key(&m.key).is_some())
-                .map(|m| m.key.clone())
-                .collect();
+        // D36 pg (pp45): this process's populates in flight are refused per key, so the commit marks every key it
+        // attempts, never only the leased ones (nv-stx5's review: an entry's dependency missing here would let a stale
+        // populate in)
+        if !self.lease_rows.is_empty() || me.is_some() {
+            revoke.written = muts.iter().map(|m| m.key.clone()).collect();
             self.revoke = Some(revoke);
         }
         let mut unlocked = Vec::with_capacity(inserts.len());
@@ -2667,6 +2666,13 @@ impl GuardedTxn for TikvTxn<'_> {
             return Err(self.abort(e).await);
         }
         self.phases.apply_us = us_since(t);
+        // XO condition 3 (D36 pg): from here the commit may land whatever this future sees, so the attempted keys are
+        // marked even if it is dropped before `settle` (`PendingRevoke`'s drop)
+        let owner = self.owner;
+        let mut pending = crate::read_lease::PendingRevoke::new(
+            owner.read_leases().map(std::sync::Arc::as_ref),
+            self.revoke.take(),
+        );
         let t = Instant::now();
         let r = self.txn.commit().await;
         self.phases.log(muts, us_since(t), r.is_ok());
@@ -2681,7 +2687,7 @@ impl GuardedTxn for TikvTxn<'_> {
             );
             let _ = self.txn.rollback().await;
             // S6 B1: a definite non-commit still settles (every outcome, XO ruling (1)); the retry revokes again
-            if let Some(r) = self.revoke.take() {
+            if let Some(r) = pending.take() {
                 crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
             }
             return Err(conflict());
@@ -2705,7 +2711,7 @@ impl GuardedTxn for TikvTxn<'_> {
         // S6 B1 (q40 B; XO ruling (1)): after the commit returned and its locks are gone (never inside the open
         // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then
         // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock
-        if let Some(r) = self.revoke.take() {
+        if let Some(r) = pending.take() {
             crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
         }
         out

@@ -28,6 +28,15 @@
 //!   carried guard set and range. The GET runs its whole read path over those values, so every §3.5, R9, guard and
 //!   capability check runs as before; a key outside the entry fails the GET closed and evicts the entry, never mixing
 //!   in a value read at another timestamp (SEAM-03 INV-MD-62).
+//! - **This process's own writes (D36 pg profile, pp44/pp45):** a writer in this process never waits out its own
+//!   holders, so its commit evicts this process's entries over the keys it wrote ([`ReadLeases::evict_written`]), and a
+//!   populate in flight inserts nothing a write after its start touched. That check is per key: the write marks every
+//!   key it attempted (its whole mutation set, whatever the commit's outcome, [`PendingRevoke`]), and a populate is
+//!   refused only when a key its entry would be indexed under carries a mark newer than its start. It was one
+//!   process-wide epoch before: at about 2,100 one-sync PUT commits a second, every populate overlapped one, so no GET
+//!   entry was ever cached under PUT load (pp45: `refused_epoch` = every refusal; GET 64 KiB c32 5,004 → 874 MiB/s).
+//!   The marks are bounded ([`MARKS_MAX`]); past the bound a floor refuses every populate that began below it (the old
+//!   global rule, fail closed), and they are kept only while a populate is in flight.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -53,6 +62,8 @@ pub const LEASE_TTL: Duration = Duration::from_secs(2);
 /// How long a writer that revoked another process's lease waits after its commit returned: the TTL plus 1/8 for
 /// monotonic-clock rate differences between hosts, plus 50 ms.
 pub const WRITER_WAIT: Duration = Duration::from_millis(2_300);
+/// The local-write marks kept at most while populates are in flight; one more raises the floor (module doc).
+pub const MARKS_MAX: usize = 65_536;
 /// Holders one lease row lists at most (revoked ones included); a populate that would exceed it caches nothing.
 pub const MAX_HOLDERS: usize = 16;
 /// An entry is read again from TiKV after this age even while it is renewed (bounds the age of its timestamp).
@@ -357,7 +368,8 @@ pub(crate) fn holds(row_key: &[u8], value: Option<&[u8]>, node: [u8; 16], token:
 /// What a writer's commit owes the read leases of the keys it wrote (built in `apply`, settled after the commit).
 #[derive(Debug, Default)]
 pub(crate) struct Revoke {
-    /// The leased record keys written (this process's entries holding any of them are evicted).
+    /// Every record key the commit attempted, leased or not (nv-stx5: the marks follow the whole mutation set, never a
+    /// lease filter): this process's entries holding any of them are evicted, and populates in flight over them refused.
     pub(crate) written: Vec<Vec<u8>>,
     /// Another process may be serving one of them: wait [`WRITER_WAIT`] before `commit` returns.
     pub(crate) wait: bool,
@@ -379,6 +391,58 @@ pub(crate) async fn settle(r: Revoke, authority: Option<&TikvAuthority>, wait: D
             && let Err(e) = a.remove_waited(r.waited).await
         {
             tracing::debug!(code = %e.code(), "cp-019: waited-out lease holders not removed (a later write may wait once)");
+        }
+    }
+}
+
+/// A commit's [`Revoke`] while the commit is in flight. [`settle`] takes it on every outcome the commit returns; if the
+/// commit is dropped before that (its future cancelled while TiKV may still commit it), the drop marks and evicts the
+/// attempted keys anyway (XO condition 3: the marks follow the attempted key set, never only confirmed commits).
+#[derive(Debug)]
+pub(crate) struct PendingRevoke<'a> {
+    leases: Option<&'a ReadLeases>,
+    revoke: Option<Revoke>,
+}
+
+impl<'a> PendingRevoke<'a> {
+    pub(crate) fn new(leases: Option<&'a ReadLeases>, revoke: Option<Revoke>) -> Self {
+        Self { leases, revoke }
+    }
+
+    /// The revoke, for [`settle`] (the drop then owes nothing).
+    pub(crate) fn take(&mut self) -> Option<Revoke> {
+        self.revoke.take()
+    }
+}
+
+impl Drop for PendingRevoke<'_> {
+    fn drop(&mut self) {
+        if let (Some(l), Some(r)) = (self.leases, self.revoke.take()) {
+            l.evict_written(&r.written);
+        }
+    }
+}
+
+/// A populate in flight, begun at `start` ([`ReadLeases::populate_start`]). Its drop takes it out of the in-flight set
+/// and drops the marks no populate still in flight can need.
+#[derive(Debug)]
+struct PopulateStart<'a> {
+    leases: &'a ReadLeases,
+    start: u64,
+}
+
+impl Drop for PopulateStart<'_> {
+    fn drop(&mut self) {
+        let Ok(mut c) = self.leases.cache.lock() else {
+            return;
+        };
+        if let Some(i) = c.inflight.iter().position(|s| *s == self.start) {
+            c.inflight.swap_remove(i);
+        }
+        // a mark at or below every remaining start is older than each of them: none refuses on it (nv-stx5's step 5)
+        match c.inflight.iter().min().copied() {
+            None => c.marks.clear(),
+            Some(min) => c.marks.retain(|_, m| *m > min),
         }
     }
 }
@@ -481,8 +545,15 @@ struct Cache {
     /// row → this node's current token on it
     rows: HashMap<Vec<u8>, RowHold>,
     bytes: usize,
-    /// bumped by every local write's eviction: a populate that began before it inserts nothing
+    /// bumped by every local write's eviction; a populate's start is its value when the populate began
     epoch: u64,
+    /// key → the `epoch` of the last local write that attempted it, kept only while a populate is in flight (a
+    /// populate that began later has a start at or above every mark, so it never needs one)
+    marks: HashMap<Vec<u8>, u64>,
+    /// the starts of the populates in flight (one per [`PopulateStart`])
+    inflight: Vec<u64>,
+    /// a populate that began below this inserts nothing: the marks overflowed [`MARKS_MAX`] and were dropped
+    floor: u64,
     /// `(row, token)` holders of this node to take out of their rows
     dead: Vec<(Vec<u8>, u64)>,
 }
@@ -549,7 +620,6 @@ pub type Served = Arc<std::sync::atomic::AtomicBool>;
 struct Pending {
     entry: Vec<u8>,
     reads: Vec<LoggedRead>,
-    epoch: u64,
     served: Served,
     at: Instant,
 }
@@ -593,6 +663,14 @@ pub(crate) enum Stat {
     RefusedRow,
     RefusedHolders,
     RefusedInsert,
+    /// of `RefusedInsert`: a local write after the populate began attempted one of the entry's keys
+    RefusedWritten,
+    /// of `RefusedInsert`: the populate began below the floor (the marks overflowed)
+    RefusedFloor,
+    /// of `RefusedInsert`: the entry is over the cache budget
+    RefusedBudget,
+    /// of `RefusedInsert`: a row the entry reuses no longer holds this node's token
+    RefusedStaleRow,
     Failed,
     /// a full row's holders revoked by a compaction
     Compacted,
@@ -620,6 +698,10 @@ const STAT_NAMES: [&str; N_STATS] = [
     "refused_row",
     "refused_holders",
     "refused_insert",
+    "refused_written",
+    "refused_floor",
+    "refused_budget",
+    "refused_stale_row",
     "failed",
     "compacted",
     "compact_removed",
@@ -832,16 +914,12 @@ impl ReadLeases {
             return;
         }
         self.note(Stat::Want);
-        let Ok(epoch) = self.cache.lock().map(|c| c.epoch) else {
-            return;
-        };
         let Ok(mut q) = self.queue.lock() else {
             return;
         };
         let p = Pending {
             entry: entry_key,
             reads,
-            epoch,
             served,
             at: Instant::now(),
         };
@@ -854,13 +932,31 @@ impl ReadLeases {
         }
     }
 
-    /// A local write committed `written`: every entry holding one of them goes, and any populate in flight inserts
-    /// nothing.
+    /// A local write attempted `written` (its whole mutation set, on every outcome of its commit): every entry holding
+    /// one of them goes, and a populate in flight inserts no entry over one of them (module doc).
     pub(crate) fn evict_written(&self, written: &[Vec<u8>]) {
         let Ok(mut c) = self.cache.lock() else {
             return;
         };
-        c.epoch = c.epoch.wrapping_add(1);
+        // the mark and the removal under one lock, so no insert falls between them (nv-stx5's condition 3)
+        if c.epoch == u64::MAX {
+            // never reached in practice; fail closed: no populate begun so far inserts again
+            c.floor = u64::MAX;
+        } else {
+            c.epoch += 1;
+        }
+        if !c.inflight.is_empty() {
+            if c.marks.len().saturating_add(written.len()) > MARKS_MAX {
+                // XO condition 1: never drop marks silently; every populate that began before now is refused
+                c.floor = c.epoch;
+                c.marks.clear();
+            } else {
+                let at = c.epoch;
+                for k in written {
+                    c.marks.insert(k.clone(), at);
+                }
+            }
+        }
         let hit: HashSet<Vec<u8>> = written
             .iter()
             .filter_map(|k| c.by_key.get(k))
@@ -868,6 +964,25 @@ impl ReadLeases {
             .collect();
         for e in hit {
             c.remove(&e);
+        }
+    }
+
+    /// A populate begins: its start is the current `epoch`, and it stays in flight (its marks kept) until the returned
+    /// guard drops. Take it before the populate's transaction asks for its timestamp (`populate`).
+    fn populate_start(&self) -> PopulateStart<'_> {
+        let start = self
+            .cache
+            .lock()
+            .map(|mut c| {
+                let s = c.epoch;
+                c.inflight.push(s);
+                s
+            })
+            // a poisoned cache inserts nothing anyway (`insert`)
+            .unwrap_or(u64::MAX);
+        PopulateStart {
+            leases: self,
+            start,
         }
     }
 
@@ -890,7 +1005,8 @@ impl ReadLeases {
             .unwrap_or_default()
     }
 
-    /// Inserts a populated entry held under `held` (`(row, token)`), of which `fresh` were written by this populate.
+    /// Inserts a populated entry held under `held` (`(row, token)`), of which `fresh` were written by this populate,
+    /// which began at `start` ([`ReadLeases::populate_start`]).
     fn insert(
         &self,
         entry_key: Vec<u8>,
@@ -898,7 +1014,7 @@ impl ReadLeases {
         held: Vec<(Vec<u8>, u64)>,
         fresh: &[(Vec<u8>, u64)],
         t0: Instant,
-        epoch: u64,
+        start: u64,
     ) -> bool {
         let bytes = values
             .map
@@ -914,10 +1030,29 @@ impl ReadLeases {
             .iter()
             .filter(|p| !fresh.contains(p))
             .all(|(r, t)| c.rows.get(r).is_some_and(|h| h.token == *t));
-        if c.epoch != epoch || bytes > CACHE_BUDGET_BYTES || !reused_current {
+        // the keys checked are exactly the keys the entry is indexed under below (`values.map`), so a write to any key
+        // the entry depends on (head, version, bucket record, policy stripe, tags) refuses it (nv-stx5's condition 1)
+        let refused = if start < c.floor || c.floor == u64::MAX {
+            Some(Stat::RefusedFloor)
+        } else if values
+            .map
+            .keys()
+            .any(|k| c.marks.get(k).is_some_and(|m| *m > start))
+        {
+            Some(Stat::RefusedWritten)
+        } else if bytes > CACHE_BUDGET_BYTES {
+            Some(Stat::RefusedBudget)
+        } else if !reused_current {
+            Some(Stat::RefusedStaleRow)
+        } else {
+            None
+        };
+        if let Some(s) = refused {
             for (r, t) in fresh {
                 c.push_dead(r.clone(), *t);
             }
+            drop(c);
+            self.note(s);
             return false;
         }
         // this entry's references first (pilot review of B1c, MED 1): nothing below (a forgotten old token, the entry
@@ -1342,6 +1477,22 @@ impl TikvAuthority {
         all_rows.dedup();
         let mine = leases.tokens(&all_rows);
         let me = leases.node();
+        // The populate's start, taken under the cache lock BEFORE its transaction asks for a timestamp `ts`. Soundness
+        // (nv-stx5's review of the key-level check; XO conditions 2 and 3):
+        // - A write of THIS process to a key the entry reads, whose commit_ts ≤ ts, is visible to the batch_get at
+        //   `ts`: the value differs from what the GET read, and the entry is refused (`RefusedValues`).
+        // - One whose commit_ts > ts committed after `ts` was issued, so after this start (with async commit and 1PC
+        //   too: commit_ts comes from TiKV's max_ts, which the read at `ts` raised, so its prewrite reached TiKV after
+        //   that read). Its `evict_written` runs after its commit returned, or when its commit is dropped
+        //   (`PendingRevoke`), on every outcome, so its mark is above this start, and `insert` refuses the entry. If its
+        //   eviction runs after the insert, `by_key` evicts the entry instead.
+        // - A write of ANOTHER process or node is not covered by the marks. It rewrites the lease row of every leased
+        //   key it writes in its own commit (`TikvTxn::apply`): a fresh token this populate puts conflicts with it (the
+        //   populate's commit fails), and a token this populate only read is revoked, so the writer waits out
+        //   `WRITER_WAIT` before its commit returns and the next renewal evicts the entry. Writers that do not go
+        //   through `apply` (the layout check, the GC coordinator) write no namespace key a GET reads. The bed seed
+        //   tools write insert-if-absent rows a served GET never read as absent, so they change no cached value.
+        let started = leases.populate_start();
         let t0 = Instant::now();
         // SEAM-03 INV-MD-21: inside the broker lease's active set before the start timestamp (§3.14)
         let active = self.gc_enter()?;
@@ -1488,7 +1639,7 @@ impl TikvAuthority {
                 held,
                 &fresh,
                 t0,
-                p.epoch,
+                started.start,
             ) {
                 cached += 1;
                 leases.note(Stat::Cached);
