@@ -6,7 +6,8 @@
 //! ([`CommittedFeed::committed`]), as it does to the audit sealer. Every [`FEED_TICK`] a background thread
 //! ([`CommittedFeed::run_once`]) drains each queued partition:
 //! 1. one metadata transaction reads the consumer row [`CONSUMER`] (OutboxConsumer `0x72`), the partition's outbox
-//!    events after its `acked_order` (at most 256, SEAM-03 `outbox_after`), and for each `object.committed` event the
+//!    `object.committed` events after its `acked_order` (at most 256 read, SEAM-03 `outbox_class_after`: the broker
+//!    answers only that class and how far it read, so other classes are passed unseen), and for each event the
 //!    bucket's name (BucketRecord `0x05`) and the version's `Content-Type` and user metadata (ObjectVersion `0x11`);
 //!    it is rolled back, never held across a delivery;
 //! 2. each event is delivered in commit order through the [`Deliver`] port, outside any transaction, as one
@@ -43,7 +44,7 @@ use nv_stx_metadata::authority::{
     ObjectVersionKey, OutboxConsumerKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
-use nv_stx_metadata::records::outbox::{OutboxConsumer, event_type};
+use nv_stx_metadata::records::outbox::OutboxConsumer;
 use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
 use nv_stx_object_io::pipeline::committed_event::Committed;
@@ -53,6 +54,7 @@ use nv_stx_types::id::{
 };
 
 use super::entropy::OsEntropy;
+use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs};
 use super::spans::{self, ExecSpans};
 use nv_stx_metadata::records::job::JobState;
@@ -177,6 +179,8 @@ pub(crate) struct CommittedFeed {
     spaces: Mutex<HashMap<NsKey, Space>>,
     /// The storage span spool, shared with the exec host: one `ext.hook` root line per delivery (WP-D1-07 task 6).
     spans: Arc<ExecSpans>,
+    /// WP-D1-07 task 3, interim: the buckets bound to the observer; `None` binds every bucket.
+    only: Option<Arc<GateBuckets>>,
     /// (WP-D2-04 task 2) The job coordinator each delivery runs under; `None` when its holder token could not be drawn,
     /// and then nothing is delivered (every event is retried).
     jobs: Option<Jobs>,
@@ -196,9 +200,18 @@ impl CommittedFeed {
             deliver,
             spaces: Mutex::new(HashMap::new()),
             spans,
+            only: None,
             jobs: Jobs::new(super::jobs::bed_now_ms),
             pending: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
+    /// provider call, no span and no job (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is
+    /// gone (its name is then unknown). `None` delivers every bucket's events.
+    pub(crate) fn with_buckets(mut self, only: Option<Arc<GateBuckets>>) -> Self {
+        self.only = only;
+        self
     }
 
     /// This feed with `jobs` as its job coordinator (a test's clock and holder).
@@ -269,6 +282,9 @@ impl CommittedFeed {
         order: u64,
         ev: &CommittedEvent,
     ) -> Settled {
+        if self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
+            return Settled::Delivered;
+        }
         let Some(jobs) = self.jobs.as_ref() else {
             tracing::warn!("object.committed feed: no job coordinator; not delivered");
             return Settled::Retry;
@@ -748,33 +764,34 @@ impl CommittedFeed {
         let Page {
             acked,
             events,
+            through,
             times,
             full,
         } = page?;
-        if events.is_empty() {
+        if through == acked {
             return Ok(Drained::Done);
         }
-        // step 2: deliver in commit order, stopping at the first event not delivered
-        let mut last = acked;
+        // step 2: deliver in commit order, stopping at the first event not delivered; the orders are gap-free
+        // (INV-MD-31), so stopping at `order` consumes everything before it, other classes included
+        let mut last = through;
         let mut stopped = None;
         for (i, (order, ev)) in events.iter().enumerate() {
-            if let Some(ev) = ev {
-                match self
-                    .deliver_job(md, scope, bucket, ns, partition, *order, ev)
-                    .await
-                {
-                    Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
-                    Settled::Recorded => {
-                        run.recorded = run.recorded.saturating_add(1);
-                        self.note_recorded(ns);
-                    }
-                    Settled::Retry => {
-                        stopped = Some(i);
-                        break;
-                    }
+            let Some(ev) = ev else { continue };
+            match self
+                .deliver_job(md, scope, bucket, ns, partition, *order, ev)
+                .await
+            {
+                Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
+                Settled::Recorded => {
+                    run.recorded = run.recorded.saturating_add(1);
+                    self.note_recorded(ns);
+                }
+                Settled::Retry => {
+                    stopped = Some(i);
+                    last = order.saturating_sub(1);
+                    break;
                 }
             }
-            last = *order;
         }
         // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads); only
         // once that commits are the settled events' jobs forgotten
@@ -887,11 +904,13 @@ enum Drained {
     Stopped,
 }
 
-/// One page read in step 1: the cursor, each event's commit order with its delivery (`None`: consumed unseen), and
-/// whether the page was full.
+/// One page read in step 1: the cursor, each `object.committed` event's commit order with its delivery (`None`: its
+/// payload does not decode, consumed unseen), the last order the read covered (other classes up to it are consumed
+/// unseen), and whether the page was full.
 struct Page {
     acked: u64,
     events: Vec<(u64, Option<CommittedEvent>)>,
+    through: u64,
     /// (Slice 6) Each event's `time_ns`, by the index of `events`: when its publication committed.
     times: Vec<i64>,
     full: bool,
@@ -906,18 +925,21 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    let rows = t.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
-    let full = rows.len() >= MAX_OUTBOX_READ as usize;
-    let wanted = event_type(EventClass::ObjectCommitted);
+    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed
+    let rows = t
+        .outbox_class_after(
+            partition,
+            acked,
+            MAX_OUTBOX_READ,
+            EventClass::ObjectCommitted,
+        )
+        .await?;
+    let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
-    let mut events = Vec::with_capacity(rows.len());
-    let mut times = Vec::with_capacity(rows.len());
-    for (k, ev) in rows {
+    let mut events = Vec::with_capacity(rows.events.len());
+    let mut times = Vec::with_capacity(rows.events.len());
+    for (k, ev) in rows.events {
         times.push(ev.time_ns);
-        if ev.r#type != wanted {
-            events.push((k.commit_order, None));
-            continue;
-        }
         let Some(c) = Committed::decode(&ev.data) else {
             tracing::warn!(
                 partition,
@@ -971,6 +993,7 @@ async fn read_page<T: GuardedTxn + Send>(
     Ok(Page {
         acked,
         events,
+        through,
         times,
         full,
     })
