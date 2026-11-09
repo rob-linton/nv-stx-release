@@ -1982,6 +1982,11 @@ fn an_admitted_put_carries_its_target_metadata() {
             value: b"blue sky".to_vec(),
         },
     ];
+    // S4.6: PutTarget 7, the tag set
+    t.tags = vec![px::Tag {
+        key: b"env".to_vec(),
+        value: b"prod".to_vec(),
+    }];
     let a = admitted(fx.admit(&env, at));
     let AdmittedTarget::Put { metadata, .. } = &a.target else {
         panic!("a PUT target, got {:?}", a.target)
@@ -1994,6 +1999,7 @@ fn an_admitted_put_carries_its_target_metadata() {
             (b"color".to_vec(), b"blue sky".to_vec()),
         ]
     );
+    assert_eq!(metadata.tags, vec![(b"env".to_vec(), b"prod".to_vec())]);
 }
 
 /// PRESERVE (CT-RPC-53 (b)): the gen-A PUT-stage token with `PutTarget.generation` A and a declared length inside the

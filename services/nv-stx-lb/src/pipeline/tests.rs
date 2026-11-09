@@ -808,6 +808,21 @@ fn ct_s3_50_get_object_tagging_a_non_owner_is_denied_and_the_owner_gets_an_empty
         authz::action_of(S3OperationId::GetObjectTagging),
         Some("s3:GetObjectTagging")
     );
+    // S4.6 ALLOW: a tagged version's set (LbReadPlan field 16) is the owner's TagSet, in stored order, text escaped
+    let (a, _) = one(
+        "p-tagging-owner-tagged",
+        world().serving_plan_with_metadata(),
+        tagging("/own/k", OWNER_KEY, SECRET),
+    );
+    assert_eq!(a.response.status, 200);
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    assert!(
+        body.ends_with(
+            "<TagSet><Tag><Key>env</Key><Value>prod</Value></Tag><Tag><Key>note</Key><Value>a&lt;b</Value></Tag>\
+             </TagSet></Tagging>"
+        ),
+        "{body}"
+    );
 }
 
 /// Pilot multipart (row L): each step is authorized on the object, Create, UploadPart and Complete as `s3:PutObject`
@@ -2974,7 +2989,12 @@ fn a_head_answers_the_versions_stored_content_type_and_user_metadata() {
     let framed = render::frame(&a.response, a.head_only, !a.keep_alive);
     let text = String::from_utf8(framed).unwrap();
     let head = text.split("\r\n\r\n").next().unwrap();
-    for line in ["x-amz-meta-camera: x100v", "x-amz-meta-color: blue sky"] {
+    for line in [
+        "x-amz-meta-camera: x100v",
+        "x-amz-meta-color: blue sky",
+        // S4.6: the plan's field 16 holds two tags
+        "x-amz-tagging-count: 2",
+    ] {
         assert_eq!(head.matches(line).count(), 1, "{line} once in {head:?}");
     }
     let own = signed("HEAD", "/own/k", &[]);
@@ -2987,7 +3007,12 @@ fn a_head_answers_the_versions_stored_content_type_and_user_metadata() {
     assert!(a.response.meta_headers.is_empty());
     assert_eq!(a.response.header("content-type"), None);
     let framed = render::frame(&a.response, a.head_only, !a.keep_alive);
-    assert!(!String::from_utf8(framed).unwrap().contains("x-amz-meta"));
+    let framed = String::from_utf8(framed).unwrap();
+    assert!(!framed.contains("x-amz-meta"));
+    assert!(
+        !framed.contains("x-amz-tagging-count"),
+        "an untagged version"
+    );
 }
 
 /// A HEAD served from the double's plan: 200, head-only, the golden version's length and the stored ETag.
