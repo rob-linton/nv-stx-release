@@ -33,4 +33,6 @@ crate = [
   # (SEAM-01 0.18) the test-only counting allocator, a single-purpose crate; T layer, dev-dependency only, never in
   # a release graph:
   { name = "nv-stx-alloc-count",   policy = "restricted", modules = ["counting"],       owner-seam = "SEAM-01", qualification = "CT-WS-56" },
+  # the product QualifiedNow input: one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened, XO ruling on q89 A, 10 Nov 2026)
+  { name = "nv-stx-runtime",       policy = "restricted", modules = ["kernel_clock"],   owner-seam = "SEAM-19", qualification = "CT-DEP-*" },
 ]

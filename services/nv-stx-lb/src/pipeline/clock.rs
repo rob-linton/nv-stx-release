@@ -12,9 +12,19 @@
 //!   `upper`, and never extend anything. It never decides a lease, retention, Object Lock, a writer lock or a
 //!   publication guard. A host clock error moves credential expiry on the bed by at most that error, which is why host
 //!   clock sync is a hard dependency of the exception, enforced by the P5-3d-5 bed launcher (SEAM-06 §3.15.6).
+//! - [`SyncedClock`]: the product `QualifiedNow` producer, OD-LK-25 widened to product builds (XO ruling on q89
+//!   option A, 10 November 2026), for the same two head-time uses only. It reads the kernel clock through
+//!   `adjtimex(2)` (`nv_stx_runtime::kernel_clock`) on every request. A clock the kernel calls unsynchronised
+//!   (`TIME_ERROR` or `STA_UNSYNC`) or whose maximum error is over [`SYNC_MAX_ERROR_US`] gives no time, so the request
+//!   is 503 `AUZ_TIME_UNTRUSTED`. Otherwise the interval is the kernel's: `[now - maxerror, now + maxerror]`. The source
+//!   is not authenticated (SEAM-06 Step 7): a host clock rolled back can make an expired credential look valid until
+//!   it is noticed. That is the ruling's accepted risk, and the reason the producer never decides retention, a lease,
+//!   Object Lock or a writer lock, which stay fail-closed.
+//! - [`HeadClock`]: the one the pipeline holds, either producer.
 
 use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow, TimeEvidenceId, UnixMillis};
+use nv_stx_runtime::kernel_clock::{self, KernelClockReading};
 use nv_stx_types::generation::TimePolicyGeneration;
 use nv_stx_types::id::NodeId;
 
@@ -26,6 +36,13 @@ pub(crate) const BED_CLOCK_SOURCE: &str = "system-bed";
 pub(crate) const BED_HALF_WIDTH_MS: i64 = 1_000;
 /// The open decision the bed producer embodies (its log lines name it).
 pub(crate) const OD_LK_25: &str = "OD-LK-25";
+/// SEAM-06 OD-LK-25 (widened): the largest kernel maximum error the product producer accepts, 5 s. It is well inside
+/// SigV4's 15 min skew window. A credential is refused at most this much early, never late. systemd-timesyncd resets
+/// `maxerror` at each poll and the kernel grows it by 500 ppm (about 1 s over a 2,048 s poll); chrony keeps it at the
+/// root distance.
+pub(crate) const SYNC_MAX_ERROR_US: i64 = 5_000_000;
+/// The clock source the product producer names in its log line.
+pub(crate) const SYNC_CLOCK_SOURCE: &str = "kernel-synced";
 
 /// SEAM-06 `MonotonicClock` on `CLOCK_BOOTTIME` (`time.rs`: "specified as CLOCK_BOOTTIME"), which keeps counting
 /// across a suspend, so a grant cached before one is never served as fresh after it.
@@ -109,5 +126,89 @@ impl BedClock {
             self.node,
         )
         .ok()
+    }
+}
+
+/// The product `QualifiedNow` producer (module documentation): the kernel clock while the kernel calls it synchronised
+/// within [`SYNC_MAX_ERROR_US`].
+#[derive(Clone, Copy)]
+pub(crate) struct SyncedClock {
+    node: NodeId,
+    read: fn() -> std::io::Result<KernelClockReading>,
+}
+
+impl core::fmt::Debug for SyncedClock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncedClock")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SyncedClock {
+    /// The producer for the lb of `node`, on the kernel clock. It refuses nothing at start: the clock may synchronise
+    /// later, and every request reads it afresh.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "the product front end takes it (P3a #1759 + P8 follow-up, nv-stx7); a bed build keeps BedClock"
+    )]
+    pub(crate) fn new(node: NodeId) -> SyncedClock {
+        SyncedClock::with_source(node, kernel_clock::read)
+    }
+
+    /// The producer over another reader (tests feed it readings).
+    pub(crate) fn with_source(
+        node: NodeId,
+        read: fn() -> std::io::Result<KernelClockReading>,
+    ) -> SyncedClock {
+        tracing::info!(
+            od = OD_LK_25,
+            clock = SYNC_CLOCK_SOURCE,
+            max_error_us = SYNC_MAX_ERROR_US,
+            "QualifiedNow producer: the kernel clock while synchronised, for the SigV4 skew check and head-time credential validity only (refuse-only)"
+        );
+        SyncedClock { node, read }
+    }
+
+    /// `[now - maxerror, now + maxerror]` from one kernel reading; `None` when the read fails, the kernel calls the
+    /// clock unsynchronised, or the maximum error is negative or over [`SYNC_MAX_ERROR_US`].
+    pub(crate) fn now(&self) -> Option<QualifiedNow> {
+        // SEAM-06 OD-LK-25 (widened, q89 A): unauthenticated time, gated on the kernel's own sync state and bound
+        let r = (self.read)().ok()?;
+        if !r.synchronised() || !(0..=SYNC_MAX_ERROR_US).contains(&r.max_error_us) {
+            return None;
+        }
+        let ms = i64::try_from(r.realtime_ns.div_euclid(1_000_000)).ok()?;
+        // the bound in whole milliseconds, rounded up: the interval never claims more precision than the kernel's
+        let err_ms = (r.max_error_us + 999) / 1_000;
+        // generation 1 and evidence 1, as the bed producer: the policy and evidence records arrive with SEAM-26
+        QualifiedNow::new(
+            UnixMillis::from_millis(ms.checked_sub(err_ms)?),
+            UnixMillis::from_millis(ms.checked_add(err_ms + 1)?),
+            TimePolicyGeneration::new(1)?,
+            TimeEvidenceId::new(1)?,
+            self.node,
+        )
+        .ok()
+    }
+}
+
+/// The pipeline's `QualifiedNow` producer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HeadClock {
+    /// The bed's (a `dev-<id>` trust domain in a `bed-file-identity` build).
+    Bed(BedClock),
+    /// The product's.
+    Synced(SyncedClock),
+}
+
+impl HeadClock {
+    /// The request's qualified time, or `None` (the request is 503 `AUZ_TIME_UNTRUSTED`).
+    pub(crate) fn now(&self) -> Option<QualifiedNow> {
+        match self {
+            HeadClock::Bed(c) => c.now(),
+            HeadClock::Synced(c) => c.now(),
+        }
     }
 }

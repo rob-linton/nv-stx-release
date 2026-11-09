@@ -83,7 +83,7 @@ pub(crate) mod double;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clock::{BedClock, BoottimeClock};
+pub(crate) use clock::{BedClock, BoottimeClock, HeadClock, SyncedClock};
 pub(crate) use endpoint::EndpointDirectory;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`
@@ -212,7 +212,7 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The bed's endpoint view (D5).
     pub(crate) endpoints: EndpointDirectory,
     /// The qualified-time producer (D6); `None`: no producer, every request 503.
-    pub(crate) clock: Option<BedClock>,
+    pub(crate) clock: Option<HeadClock>,
     /// The C2 META client on the storage session.
     pub(crate) meta: MetaClient,
     /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
@@ -799,7 +799,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
-        let Some(now) = self.clock.as_ref().and_then(BedClock::now) else {
+        let Some(now) = self.clock.as_ref().and_then(HeadClock::now) else {
             return fail(S3Error::code(auz::AUZ_TIME_UNTRUSTED), Stage::Time);
         };
         if let Err(e) = self.adapter.precheck_time(&p, &now) {
