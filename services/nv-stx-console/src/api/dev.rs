@@ -58,8 +58,8 @@
 //! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
 //!   in one batch.
 //! - Planned rows ([`planned`]; nv-stx3's ruling of 10 November 2026, INV-MGT-34): the SEAM-17 §3.18.5 routes this
-//!   console lists but does not serve yet (`reset`, `reseed`, `deployments`, `runs`, the explanations, `debug-sessions`,
-//!   `faults`, `checkpoints`, bundle `restore` and `export`) answer `ERR_FEATURE_PLANNED` (501 `unsupported_feature`),
+//!   console lists but does not serve yet (`reset`, `reseed`, `deployments`, `runs`, the explanations, `faults`,
+//!   `checkpoints`, bundle `restore` and `export`; the `debug-sessions` family is retired, not planned) answer `ERR_FEATURE_PLANNED` (501 `unsupported_feature`),
 //!   after the router's session, action and owner checks: no session is the 401, another creator's or an unknown
 //!   session the concealed 404, and an unknown path stays the concealed 404.
 //!
@@ -210,8 +210,9 @@ fn pdk(console: &Console) -> bool {
 
 /// The SEAM-17 §3.18.5 `D/…` rows this console lists but does not serve yet, as (method, path); `*` is one non-empty
 /// segment. None of them is a served route. Trace, log and event queries have no route shape yet, so none is listed.
-/// A debug session has no `attach`: q78 removed the live debugger (nv-stx3's ruling 5), so `…/attach` is an unknown
-/// path, the concealed 404, never a planned row.
+/// The whole `debug-sessions` family is retired (q78 removed the live debugger; nv-stx3's ruling with docs PR #1637):
+/// without the debugger a debug session holds nothing, and profiles and dumps have their own operations. Every
+/// `…/debug-sessions…` path is therefore an unknown path, the concealed 404, never a planned row.
 const PLANNED: &[(&str, &str)] = &[
     ("POST", "/dev/v1/sessions/*/reset"),
     ("POST", "/dev/v1/sessions/*/reseed"),
@@ -224,10 +225,6 @@ const PLANNED: &[(&str, &str)] = &[
     ("POST", "/dev/v1/sessions/*/runs/*/cancel"),
     ("GET", "/dev/v1/sessions/*/requests/*/explanation"),
     ("GET", "/dev/v1/sessions/*/jobs/*/explanation"),
-    ("POST", "/dev/v1/sessions/*/debug-sessions"),
-    ("GET", "/dev/v1/sessions/*/debug-sessions"),
-    ("GET", "/dev/v1/sessions/*/debug-sessions/*"),
-    ("POST", "/dev/v1/sessions/*/debug-sessions/*/stop"),
     ("POST", "/dev/v1/sessions/*/faults"),
     ("GET", "/dev/v1/sessions/*/faults"),
     ("GET", "/dev/v1/sessions/*/faults/*"),
