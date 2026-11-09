@@ -58,9 +58,10 @@ pub(crate) const MARKER: &str = "ceiling-not-crash-safe";
 pub(crate) const READ_BARRIER: Duration = Duration::from_secs(5);
 /// The most background publications in flight in this process; past it a PUT takes the normal path.
 pub(crate) const MAX_PENDING: usize = 256;
-/// Residual (a) (option (A) promotion, XO ruling): the most storage's wall clock may be behind the TSO's physical time
-/// while one-sync is on ([`BenchAck::observe_skew`]), and the margin the start's commit-clock seed adds to the TSO
-/// (`route_put::tso_seed_ns`).
+/// Residual (a) (option (A) promotion, XO ruling): the margin the start's commit-clock seed adds to the TSO
+/// (`route_put::tso_seed_ns`). S6.22 slice A: with option (A) configured every commit time is a TSO's
+/// (`route_put::ordered_at_ns`), so the margin covers only heads a run with option (A) off stamped from a wall clock
+/// ahead of PD's; the skew guard it once bounded is retired (no node clock orders anything).
 pub(crate) const TSO_SKEW_MARGIN: Duration = Duration::from_secs(2);
 
 /// The start's bench gate: `Ok(None)` when the config does not ask for the ceiling; `Ok(Some(_))`, with one WARN line,
@@ -120,10 +121,6 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
-    /// Residual (a): the skew guard turned one-sync off ([`BenchAck::observe_skew`]); no PUT takes an early place.
-    skewed: std::sync::atomic::AtomicBool,
-    /// Residual (a): how many times it did.
-    skew_suspensions: AtomicU64,
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
@@ -208,13 +205,12 @@ impl BenchAck {
     }
 
     /// Takes the next place in `(bucket, key)`'s order and counts it against the bucket's barrier; `None` at
-    /// [`MAX_PENDING`], while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]), and while the skew guard
-    /// holds one-sync off (residual (a), [`Self::early_open`]).
+    /// [`MAX_PENDING`], while a DeleteBucket of the bucket is in flight (E1, [`DeleteFence`]), and under an automatic
+    /// two-sync fallback (S6.19). No clock turns it off (S6.22 slice A: order and `Last-Modified` come from the TSO).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
         let mut s = self.lock();
         if s.total >= MAX_PENDING
             || s.deleting.contains_key(&bucket)
-            || !self.early_open()
             || self.process_two_sync.load(Ordering::Acquire)
             || s.two_sync_buckets.contains(&bucket)
         {
@@ -323,63 +319,8 @@ impl BenchAck {
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
-            skew_suspensions = self.skew_suspensions.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
-    }
-
-    /// Residual (a) (option (A) promotion, XO ruling), the skew guard: one comparison of storage's wall clock with a
-    /// fresh TSO's physical time (at start, and on every MVCC lease renewal, `exec::serve::spawn_gc`). Behind it by more
-    /// than [`TSO_SKEW_MARGIN`], one-sync is off for this process ([`Self::early_open`]: every eligible PUT takes the
-    /// normal path, whose order does not depend on the clock); back within the margin, it is on again. One WARN with the
-    /// skew and one count per suspension ([`Self::skew_suspensions`], in the counts line); one INFO per resumption.
-    pub(crate) fn observe_skew(&self, wall_ms: u64, tso_physical_ms: u64) {
-        let behind = i128::from(tso_physical_ms) - i128::from(wall_ms);
-        let margin = i128::try_from(TSO_SKEW_MARGIN.as_millis()).unwrap_or(i128::MAX);
-        let skew_ms = i64::try_from(behind).unwrap_or(i64::MAX);
-        if behind > margin {
-            self.suspend(Some(skew_ms));
-        } else if self.skewed.swap(false, Ordering::AcqRel) {
-            tracing::info!(
-                skew_ms,
-                margin_ms = TSO_SKEW_MARGIN.as_millis(),
-                "OPTION (A): storage's wall clock is back within the margin of the TSO; one-sync is on again"
-            );
-        }
-    }
-
-    /// Residual (a): no TSO could be read, so the skew is unknown: one-sync is off until a later comparison (fail
-    /// closed).
-    pub(crate) fn tso_unavailable(&self) {
-        self.suspend(None);
-    }
-
-    fn suspend(&self, skew_ms: Option<i64>) {
-        if self.skewed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let n = self
-            .skew_suspensions
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        tracing::warn!(
-            skew_ms,
-            margin_ms = TSO_SKEW_MARGIN.as_millis(),
-            suspensions = n,
-            "OPTION (A): storage's wall clock is behind the TSO by more than the margin (or no TSO was read); \
-             one-sync is off for this process: eligible PUTs take the normal path"
-        );
-        self.log_counts();
-    }
-
-    /// Residual (a): whether PUTs may take an early place (the skew guard has not turned one-sync off).
-    pub(crate) fn early_open(&self) -> bool {
-        !self.skewed.load(Ordering::Acquire)
-    }
-
-    /// Residual (a): the times the skew guard turned one-sync off.
-    pub(crate) fn skew_suspensions(&self) -> u64 {
-        self.skew_suspensions.load(Ordering::Relaxed)
     }
 
     /// Option (A): whether the start passed [`object_meta_gate`] with the key set.
