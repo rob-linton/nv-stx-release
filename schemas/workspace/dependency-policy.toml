@@ -362,7 +362,8 @@ num-bigint    = ["nv-stx-cp-023-admin"]
 # SEAM-16 OD-EXT-36 (a): systemd socket activation is adopted in one place, the provider SDK's `activation` module,
 # behind its own safe checks (LISTEN_PID, one fd named by LISTEN_FDNAMES, a listening AF_UNIX SOCK_STREAM)
 listenfd      = ["nv-stx-provider-sdk"]
-rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
+# P3a: nv-stx-storage's dev edge, for the acceptor's product-identity tests (a cluster PKI signing the §3.4 bundle)
+rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios", "nv-stx-storage"] }
 # The bed's stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber, in bed builds
 # only (lb `bed-file-identity`, storage `bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it
 # transitively, under cfg(loom), as a dev-dependency of nv-stx-nvidia.
