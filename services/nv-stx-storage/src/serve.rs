@@ -564,6 +564,7 @@ async fn start_and_serve(
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
             .with_cluster(ident.cluster())
+            .with_writer_lock_acquire(cfg.writer_lock_acquire)
             .with_content_type_index(cfg.content_type_index);
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]

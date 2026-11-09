@@ -452,9 +452,24 @@ pub(crate) struct ExecHost {
     /// S4.6: the cluster of this storage's admitted bed identity, the cluster a writer-lock token is sealed for and
     /// checked against ([`ExecHost::with_cluster`]); `None` refuses every writer-lock Dispatch.
     cluster: Option<nv_stx_types::id::ClusterId>,
+    /// S4.6 (XO ruling, 9 November 2026): a writer-lock acquire is served ([`ExecHost::with_writer_lock_acquire`]);
+    /// false (the default) refuses every acquire until slice 3. Heartbeat and release are served either way.
+    writer_lock_acquire: bool,
 }
 
 impl ExecHost {
+    /// S4.6: serve writer-lock acquires (`namespace_profiles.writer_lock_acquire`); off by default until slice 3.
+    pub(crate) fn with_writer_lock_acquire(mut self, enabled: bool) -> Self {
+        if enabled {
+            tracing::warn!(
+                key = crate::config::WRITER_LOCK_ACQUIRE_KEY,
+                "exec: writer-lock acquire is enabled (PILOT switch; a held lock refuses its key's writes until slice 3)"
+            );
+        }
+        self.writer_lock_acquire = enabled;
+        self
+    }
+
     /// S4.6: the cluster writer-lock tokens are bound to (SEAM-06 §3.8 step 2, the header's `cluster`).
     pub(crate) fn with_cluster(mut self, cluster: Option<nv_stx_types::id::ClusterId>) -> Self {
         self.cluster = cluster;
@@ -531,6 +546,7 @@ impl ExecHost {
             bench_watch,
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cluster: None,
+            writer_lock_acquire: false,
         }
     }
 
@@ -1536,6 +1552,14 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
     failure(status, &NvStxError::builder(c).build())
 }
 
+/// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
+/// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
+/// is read or verified; heartbeat and release always pass, so a lock taken while it was on can be released.
+fn writer_lock_switch(op: u32, acquire_enabled: bool) -> Option<proto::ResponseEnvelope> {
+    (op == px::WRITER_LOCK_OP_ACQUIRE && !acquire_enabled)
+        .then(|| code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED))
+}
+
 /// `NX` and 18 RFC 4648 base32 characters from the OS CSPRNG (the bed seed tool's form; `s3cred::is_record_access_key_id`
 /// is the shape CP-019 checks).
 fn mint_access_key_id(rng: &SystemRandom) -> Option<String> {
@@ -2327,8 +2351,15 @@ impl SessionExec {
         received_at: Instant,
     ) -> proto::ResponseEnvelope {
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
-        use nv_stx_locks::token::{LockTokenHeader, applies_to, check_bytes, open, seal};
+        use nv_stx_locks::token::{LockTokenHeader, seal};
         use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, writer_lock};
+        if let Some(refused) = writer_lock_switch(t.op, self.host.writer_lock_acquire) {
+            tracing::info!(
+                key = crate::config::WRITER_LOCK_ACQUIRE_KEY,
+                "exec: a writer-lock acquire refused: acquire is not enabled on this storage"
+            );
+            return refused;
+        }
         let Some(bucket) = <[u8; 16]>::try_from(t.bucket.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok())
@@ -2373,24 +2404,17 @@ impl SessionExec {
         let presented = if t.lock_token.is_empty() {
             None
         } else {
-            let Ok(checked) = check_bytes(&t.lock_token, cluster, &scope) else {
-                return invalid();
-            };
-            let Some(key) = super::writer_lock::lock_token_key(
-                ring,
-                checked.header().sealing_key_id.get(),
+            // the SEAM-14 owner's condition (c): opening takes the admission, so the fingerprint was compared first
+            let Some(payload) = super::writer_lock::open_presented(
+                &admitted,
+                &t.lock_token,
+                cluster,
                 &scope,
-                false,
+                &identity,
+                ring,
             ) else {
                 return invalid();
             };
-            let Ok(payload) = open(&checked, &key) else {
-                return invalid();
-            };
-            // SEAM-06 INV-LK-01: the token names exactly this lock's identity (§3.8 step 6)
-            if !applies_to(&checked, &payload, &identity) {
-                return invalid();
-            }
             Some(payload)
         };
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
@@ -3575,6 +3599,27 @@ mod tests {
     use crate::exec::route_put::StreamClosed;
     use nv_stx_types::id::TenantId;
     use std::cell::Cell;
+
+    /// S4.6 (XO ruling, 9 November 2026). DENY: with the switch off (the default) an acquire is refused
+    /// METHOD_UNSUPPORTED `ERR_UNSUPPORTED`, before any read. ALLOW: with it on, an acquire passes the switch; heartbeat
+    /// and release pass it either way, so a lock taken while it was on can always be released.
+    #[test]
+    fn s46_writer_lock_acquire_is_refused_unless_the_switch_is_on() {
+        let refused =
+            writer_lock_switch(px::WRITER_LOCK_OP_ACQUIRE, false).expect("refused while off");
+        assert_eq!(refused.status, RpcStatus::MethodUnsupported.to_wire());
+        assert_eq!(
+            refused.error.as_ref().map(|e| e.code),
+            Some(err::ERR_UNSUPPORTED.get())
+        );
+        assert!(refused.body.is_none());
+        assert!(writer_lock_switch(px::WRITER_LOCK_OP_ACQUIRE, true).is_none());
+        for op in [px::WRITER_LOCK_OP_HEARTBEAT, px::WRITER_LOCK_OP_RELEASE] {
+            for on in [false, true] {
+                assert!(writer_lock_switch(op, on).is_none(), "op {op} switch {on}");
+            }
+        }
+    }
 
     /// B2: the whole-object GET digest is OFF by default; a namespace the profile lists turns it back ON, and the
     /// listing of one namespace never turns it on for another.

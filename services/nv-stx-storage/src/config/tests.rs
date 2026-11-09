@@ -818,6 +818,30 @@ fn s42d_the_bed_build_takes_the_content_type_index_switch() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
+/// S4.6 (XO ruling, 9 November 2026): `namespace_profiles.writer_lock_acquire` is off when absent (every acquire refused
+/// until slice 3) and on only when set true. DENY: a value that is not a boolean is refused (exit 78), never read as on.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s46_writer_lock_acquire_is_off_unless_set() {
+    assert!(
+        !parse_t(&file(values("wl-absent"), ROLE))
+            .expect("valid")
+            .writer_lock_acquire,
+        "absent: off"
+    );
+    for on in [true, false] {
+        let mut v = values("wl");
+        v["namespace_profiles"] = json!({ "writer_lock_acquire": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").writer_lock_acquire,
+            on
+        );
+    }
+    let mut v = values("wl-bad");
+    v["namespace_profiles"] = json!({"writer_lock_acquire": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
+}
+
 /// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
 /// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
 /// refused (exit 78), never clamped.

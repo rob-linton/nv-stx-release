@@ -308,6 +308,29 @@ pub(crate) fn lock_token_key(
     Some(out)
 }
 
+/// SEAM-06 §3.8 steps 2-6 for the lock token a heartbeat or release presents: plaintext checks against `cluster` and the
+/// envelope's `scope`, the namespace's lock-token key from `ring`, the AEAD open and the identity. `None` for any
+/// failure (the caller answers the one `LK_TOKEN_INVALID`, INV-LK-17).
+///
+/// The SEAM-14 owner's condition (c): it takes the [`LockAdmitted`] by reference, and a `LockAdmitted` exists only after
+/// `verify_writer_lock` matched the capability's fingerprint with `lock_token_fp` over these same bytes, so no code path
+/// can touch the ring for a token the capability does not name.
+pub(crate) fn open_presented(
+    _admitted: &LockAdmitted,
+    raw: &[u8],
+    cluster: nv_stx_types::id::ClusterId,
+    scope: &NamespaceScope,
+    identity: &nv_stx_locks::LockIdentity,
+    ring: &dyn TokenRootRing,
+) -> Option<nv_stx_locks::LockTokenPayload> {
+    use nv_stx_locks::token::{applies_to, check_bytes, open};
+    let checked = check_bytes(raw, cluster, scope).ok()?;
+    let key = lock_token_key(ring, checked.header().sealing_key_id.get(), scope, false)?;
+    let payload = open(&checked, &key).ok()?;
+    // SEAM-06 INV-LK-01: the token names exactly this lock's identity (§3.8 step 6)
+    applies_to(&checked, &payload, identity).then_some(payload)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
