@@ -820,7 +820,8 @@ fn the_trust_update_verb() {
         Ok(Command::TrustUpdate {
             file: PathBuf::from("/p.json"),
             if_match: 7,
-            key: Some(key.to_owned())
+            key: Some(key.to_owned()),
+            retry: false,
         })
     );
     // WP-D1-14: the key is optional (generated at run time), so USAGE brackets it
@@ -907,6 +908,7 @@ fn the_trust_update_verb() {
         file: file.clone(),
         if_match: 7,
         key: Some(key.to_owned()),
+        retry: false,
     };
     r.output = Output::Json;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -943,6 +945,7 @@ fn the_trust_update_verb() {
         file: d.join("absent.json"),
         if_match: 7,
         key: Some(key.to_owned()),
+        retry: false,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     assert_eq!(run(&r, &mut out, &mut err), 2);
@@ -1030,7 +1033,8 @@ fn trust_update_parses_without_a_key_and_still_refuses_a_bad_one() {
         Ok(Command::TrustUpdate {
             file: PathBuf::from("/p.json"),
             if_match: 7,
-            key: None
+            key: None,
+            retry: false,
         })
     );
     let long = "k".repeat(129);
@@ -1057,52 +1061,55 @@ fn trust_update_parses_without_a_key_and_still_refuses_a_bad_one() {
     assert!(parse(&["trust", "update", "--file", "/p.json"]).is_err());
 }
 
-/// Serves one `trust update`: reads the head and its `Content-Length` body, hands the request bytes over, then answers
-/// `(status, body)`, or with `None` drops the connection without a byte of answer.
+/// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
+/// hands the request bytes over, then answers `(status, body)`, or with `None` drops the connection without a byte of
+/// answer.
 fn serve_trust(
     cfg: Arc<ServerConfig>,
-    answer: Option<(u16, String)>,
+    answers: Vec<Option<(u16, String)>>,
 ) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let Ok((tcp, _)) = l.accept() else { return };
-        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
-        let mut req = Vec::new();
-        let mut b = [0u8; 1];
-        while tls.read(&mut b).unwrap_or(0) != 0 {
-            req.push(b[0]);
-            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(req.get(..at).unwrap()).to_ascii_lowercase();
-                let len: usize = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length: "))
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                if req.len() >= at.saturating_add(4).saturating_add(len) {
-                    break;
+        for answer in answers {
+            let Ok((tcp, _)) = l.accept() else { return };
+            let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&cfg)).unwrap(), tcp);
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while tls.read(&mut b).unwrap_or(0) != 0 {
+                req.push(b[0]);
+                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(req.get(..at).unwrap()).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if req.len() >= at.saturating_add(4).saturating_add(len) {
+                        break;
+                    }
                 }
             }
+            let _ = tx.send(req);
+            let Some((status, body)) = answer else {
+                // the request was read in full; the answer is lost
+                drop(tls);
+                continue;
+            };
+            let kind = if status < 300 {
+                "application/json"
+            } else {
+                "application/problem+json"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(resp.as_bytes());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
         }
-        let _ = tx.send(req);
-        let Some((status, body)) = answer else {
-            // the request was read in full; the answer is lost
-            drop(tls);
-            return;
-        };
-        let kind = if status < 300 {
-            "application/json"
-        } else {
-            "application/problem+json"
-        };
-        let resp = format!(
-            "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = tls.write_all(resp.as_bytes());
-        tls.conn.send_close_notify();
-        let _ = tls.flush();
     });
     (port, rx)
 }
@@ -1114,34 +1121,99 @@ fn run_trust(
     answer: Option<(u16, String)>,
     tag: &str,
 ) -> (u8, Vec<u8>, String, Option<String>) {
+    let t = run_trust_seq(key, false, vec![answer], tag);
+    let sent = t.requests.first().and_then(|q| idempotency_key_of(q));
+    (t.code, t.out, t.err, sent)
+}
+
+/// What a [`run_trust_seq`] run did.
+struct TrustRun {
+    /// The exit.
+    code: u8,
+    /// stdout.
+    out: Vec<u8>,
+    /// stderr.
+    err: String,
+    /// Every request the double received, in order (head and body bytes).
+    requests: Vec<Vec<u8>>,
+    /// The pauses the run asked for before its retries ([`record_sleep`]), in order.
+    sleeps: Vec<Duration>,
+}
+
+/// The `Idempotency-Key` header value of the request bytes `req`.
+fn idempotency_key_of(req: &[u8]) -> Option<String> {
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8(req.get(..at)?.to_vec()).ok()?;
+    head.lines()
+        .find_map(|l| l.strip_prefix("Idempotency-Key: "))
+        .map(str::to_owned)
+}
+
+/// The body bytes of the request bytes `req`, after its head.
+fn body_of(req: &[u8]) -> &[u8] {
+    let at = req
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a request head");
+    req.get(at.saturating_add(4)..).unwrap_or_default()
+}
+
+thread_local! {
+    /// The pauses a retrying run on this thread asked for; `None` outside [`run_trust_seq`], so a run sleeps.
+    static SLEEPS: std::cell::RefCell<Option<Vec<Duration>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The test side of `retry_sleep`: inside [`run_trust_seq`] the pause is recorded and skipped (`true`).
+pub(crate) fn record_sleep(d: Duration) -> bool {
+    SLEEPS.with(|s| match s.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(d);
+            true
+        }
+        None => false,
+    })
+}
+
+/// One `trust update --if-match 7` run with `key` and `retry` against [`serve_trust`] serving `answers` (one
+/// connection each). Its pauses are recorded, never slept.
+fn run_trust_seq(
+    key: Option<&str>,
+    retry: bool,
+    answers: Vec<Option<(u16, String)>>,
+    tag: &str,
+) -> TrustRun {
     let d = tmp(tag);
     std::fs::create_dir_all(&d).unwrap();
     let (cfg, ca) = card(&d);
     let file = d.join("policy.json");
     std::fs::write(&file, br#"{"generation":8}"#).unwrap();
-    let (port, rx) = serve_trust(cfg, answer);
+    let (port, rx) = serve_trust(cfg, answers);
     let mut r = remote(port, ca);
     r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
     r.command = Command::TrustUpdate {
         file,
         if_match: 7,
         key: key.map(str::to_owned),
+        retry,
     };
     r.output = Output::Json;
     let (mut out, mut err) = (Vec::new(), Vec::new());
+    SLEEPS.with(|s| *s.borrow_mut() = Some(Vec::new()));
     let code = run(&r, &mut out, &mut err);
-    let sent = rx
-        .recv_timeout(Duration::from_secs(5))
-        .ok()
-        .and_then(|req| {
-            let at = req.windows(4).position(|w| w == b"\r\n\r\n")?;
-            let head = String::from_utf8(req.get(..at)?.to_vec()).ok()?;
-            head.lines()
-                .find_map(|l| l.strip_prefix("Idempotency-Key: "))
-                .map(str::to_owned)
-        });
+    let sleeps = SLEEPS.with(|s| s.borrow_mut().take()).unwrap_or_default();
+    // every request was handed over before its answer, so all of them are queued once the run returned
+    let mut requests = Vec::new();
+    while let Ok(q) = rx.recv_timeout(Duration::from_millis(500)) {
+        requests.push(q);
+    }
     let _ = std::fs::remove_dir_all(d);
-    (code, out, String::from_utf8(err).unwrap(), sent)
+    TrustRun {
+        code,
+        out,
+        err: String::from_utf8(err).unwrap(),
+        requests,
+        sleeps,
+    }
 }
 
 const TRUST_OK: &str = r#"{"source":"journal","generation":"8"}"#;
@@ -1217,6 +1289,465 @@ fn trust_update_lost_answer_exits_12_with_the_key_line() {
     assert_eq!(code, 12, "{err}");
     assert_eq!(sent.as_deref(), Some(key));
     assert_eq!(key_lines(&err), [replay_line(key, 7).as_str()], "{err}");
+}
+
+/// A problem document of `status`, `code`, `detail_code`, `class`, `effect` and an optional `after_ms` (a `reconcile`
+/// member when the effect is `unknown`, as SEAM-20 §3.21 requires).
+fn problem_doc(
+    status: u16,
+    code: &str,
+    detail_code: &str,
+    class: &str,
+    effect: &str,
+    after_ms: Option<u64>,
+) -> String {
+    let after = after_ms.map_or_else(String::new, |ms| format!(",\"after_ms\":{ms}"));
+    let reconcile = if effect == "unknown" {
+        ",\"reconcile\":{\"kind\":\"idempotency\",\"id\":\"ik_x\"}"
+    } else {
+        ""
+    };
+    format!(
+        "{{\"type\":\"urn:nv-stx:problem:{code}\",\"title\":\"T\",\"status\":{status},\"code\":\"{code}\",\
+\"detail_code\":\"{detail_code}\",\"detail\":\"d\",\"request_id\":\"rq_00000000000000000000000000\",\
+\"retry\":{{\"class\":\"{class}\"{after}}},\"effect\":\"{effect}\"{reconcile}}}"
+    )
+}
+
+/// A 503 `overloaded` problem with `retry.class` `backoff` and an optional `after_ms`.
+fn busy(after_ms: Option<u64>) -> String {
+    problem_doc(
+        503,
+        "overloaded",
+        "ADM_RATE_LIMITED",
+        "backoff",
+        "none",
+        after_ms,
+    )
+}
+
+/// The stderr attempt lines of `err`.
+fn attempt_lines(err: &str) -> Vec<&str> {
+    err.lines().filter(|l| l.starts_with("attempt ")).collect()
+}
+
+/// Parse (WP-D1-14). ALLOW: `--retry` is a bare flag accepted with `trust update` wherever the global flags go
+/// (before, between and after the words, beside a supplied key). DENY: a repeated `--retry`, and `--retry` with
+/// `operations show`, `trust show` or `health show`, are usage errors (exit 2 in main, before any connection).
+#[test]
+fn trust_update_retry_parses_anywhere_and_belongs_to_trust_update_only() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let upd = ["--file", "/p.json", "--if-match", "7"];
+    let want = |key: Option<&str>| {
+        Ok(Command::TrustUpdate {
+            file: PathBuf::from("/p.json"),
+            if_match: 7,
+            key: key.map(str::to_owned),
+            retry: true,
+        })
+    };
+    for argv in [
+        [&["--retry"][..], &g, &["trust", "update"], &upd].concat(),
+        [&g[..], &["--retry", "trust", "update"], &upd].concat(),
+        [&g[..], &["trust", "--retry", "update"], &upd].concat(),
+        [&g[..], &["trust", "update"], &upd, &["--retry"]].concat(),
+        [
+            &g[..],
+            &[
+                "trust",
+                "update",
+                "--file",
+                "/p.json",
+                "--retry",
+                "--if-match",
+                "7",
+            ],
+        ]
+        .concat(),
+    ] {
+        assert_eq!(parse_argv(&argv).map(|r| r.command), want(None), "{argv:?}");
+    }
+    let key = "supplied-key-00000001";
+    let argv = [
+        &g[..],
+        &["trust", "update"],
+        &upd,
+        &["--idempotency-key", key, "--retry"],
+    ]
+    .concat();
+    assert_eq!(parse_argv(&argv).map(|r| r.command), want(Some(key)));
+    // without the flag nothing changes: retry stays false
+    let plain = parse_argv(&[&g[..], &["trust", "update"], &upd].concat()).unwrap();
+    assert!(matches!(
+        plain.command,
+        Command::TrustUpdate { retry: false, .. }
+    ));
+
+    let twice = [&g[..], &["--retry", "trust", "update"], &upd, &["--retry"]].concat();
+    assert_eq!(
+        parse_argv(&twice).unwrap_err(),
+        "--retry given twice",
+        "{twice:?}"
+    );
+    for words in [
+        &["operations", "show", "op_00000000000000000000000001"][..],
+        &["trust", "show"],
+        &["health", "show"],
+    ] {
+        let e = parse_argv(&[&g[..], &["--retry"], words].concat()).unwrap_err();
+        assert_eq!(e, "--retry belongs to `trust update` only", "{words:?}");
+    }
+    assert!(USAGE.contains("[--idempotency-key <key>] [--retry]"));
+}
+
+/// The decision table (SEAM-20 §3.11 rule order, WP-D1-14). ALLOW: a transport failure (sent or not), `backoff`,
+/// `reconcile`, `effect` `unknown`, and a 429/503 without a problem are retried, the problem's `after_ms` carried.
+/// DENY: a 2xx (readable or not), `effect` `committed` or `partial` (even with class `backoff`), the classes `no`,
+/// `after_change`, `refresh`, `reselect` and `client_restart`, and any other answer without a problem are final.
+#[test]
+fn the_retry_decision_table() {
+    let lost = |sent| {
+        Err(Failure {
+            msg: "x".to_owned(),
+            sent,
+        })
+    };
+    let answer = |status: u16, body: &str| Ok((status, body.as_bytes().to_vec()));
+    let why = |o: &Result<(u16, Vec<u8>), Failure>| idem::retry_reason(o).map(|a| a.why);
+    assert_eq!(why(&lost(true)).as_deref(), Some("no response"));
+    assert_eq!(why(&lost(false)).as_deref(), Some("no verified connection"));
+    assert_eq!(why(&answer(200, TRUST_OK)), None);
+    assert_eq!(why(&answer(204, "")), None);
+    assert_eq!(why(&answer(200, "not json")), None);
+    assert_eq!(
+        idem::retry_reason(&answer(503, &busy(Some(50)))),
+        Some(idem::Again {
+            why: "HTTP 503 ADM_RATE_LIMITED".to_owned(),
+            hint_ms: Some(50)
+        })
+    );
+    let p = |class: &str, effect: &str| {
+        problem_doc(500, "internal", "ERR_INTERNAL", class, effect, None)
+    };
+    for (class, effect, retried) in [
+        ("backoff", "none", true),
+        ("reconcile", "none", true),
+        ("no", "unknown", true),
+        ("reconcile", "unknown", true),
+        ("backoff", "committed", false),
+        ("reconcile", "committed", false),
+        ("backoff", "partial", false),
+        ("no", "none", false),
+        ("after_change", "none", false),
+        ("refresh", "none", false),
+        ("reselect", "none", false),
+        ("client_restart", "none", false),
+    ] {
+        assert_eq!(
+            why(&answer(500, &p(class, effect))).is_some(),
+            retried,
+            "{class} {effect}"
+        );
+    }
+    assert_eq!(why(&answer(429, "slow down")).as_deref(), Some("HTTP 429"));
+    assert_eq!(why(&answer(503, "")).as_deref(), Some("HTTP 503"));
+    for status in [400, 404, 409, 500, 502, 504] {
+        assert_eq!(why(&answer(status, "no problem here")), None, "{status}");
+    }
+}
+
+/// The `cli.mutation` pause (SEAM-20 §3.12): ceilings 200 ms, 400 ms, 800 ms ... capped at 5 s; full jitter is a draw
+/// uniform in [0, c] whole milliseconds; the server hint raises it; the result is capped at 30 s; a failed random
+/// source waits the ceiling.
+#[test]
+fn the_cli_mutation_backoff_and_hint() {
+    let p = idem::CLI_MUTATION;
+    assert_eq!(p.max_attempts, 3);
+    let ms = Duration::from_millis;
+    assert_eq!(
+        [1, 2, 3, 5, 6, 40].map(|a| p.ceiling(a)),
+        [ms(200), ms(400), ms(800), ms(3200), ms(5000), ms(5000)]
+    );
+    // known answers: the draw modulo c + 1
+    assert_eq!(p.delay(1, 0), ms(0));
+    assert_eq!(p.delay(1, 200), ms(200));
+    assert_eq!(p.delay(1, 201), ms(0));
+    assert_eq!(p.delay(2, 400), ms(400));
+    assert_eq!(p.delay(1, u64::MAX), ms(u64::MAX % 201));
+    let draws: Vec<Duration> = (0..2000)
+        .map(|_| idem::retry_delay(&p, 1, None, idem::draw()))
+        .collect();
+    assert!(
+        draws.iter().all(|d| *d <= ms(200)),
+        "attempt 2 within 200 ms"
+    );
+    assert!(
+        draws.iter().any(|d| *d != draws[0]),
+        "the OS source varies the pause"
+    );
+    assert!((0..2000).all(|_| idem::retry_delay(&p, 2, None, idem::draw()) <= ms(400)));
+    assert_eq!(idem::retry_delay(&p, 1, None, None), ms(200));
+    assert_eq!(idem::retry_delay(&p, 1, Some(1500), Some(0)), ms(1500));
+    assert_eq!(idem::retry_delay(&p, 1, Some(50), Some(10)), ms(50));
+    assert_eq!(idem::retry_delay(&p, 1, Some(50), Some(150)), ms(150));
+    assert_eq!(
+        idem::retry_delay(&p, 1, Some(600_000), Some(0)),
+        Duration::from_secs(30)
+    );
+}
+
+/// ALLOW (WP-D1-14, SEAM-20 §3.10 lost response): the first answer is lost, the second is a 200. The run exits 0 after
+/// 2 attempts; both requests are byte-identical (the same `Idempotency-Key` and the same body); stdout is the 200 body;
+/// stderr has one attempt line naming the key and no key line.
+#[test]
+fn trust_update_retry_replays_a_lost_answer_with_the_same_key_and_body() {
+    let t = run_trust_seq(
+        None,
+        true,
+        vec![None, Some((200, TRUST_OK.to_owned()))],
+        "retrylost",
+    );
+    assert_eq!(t.code, 0, "{}", t.err);
+    assert_eq!(t.requests.len(), 2, "{}", t.err);
+    let k = idempotency_key_of(&t.requests[0]).expect("a key");
+    assert!(generated_shape(&k), "{k}");
+    assert_eq!(
+        idempotency_key_of(&t.requests[1]).as_deref(),
+        Some(k.as_str())
+    );
+    assert_eq!(body_of(&t.requests[0]), br#"{"generation":8}"#);
+    assert_eq!(body_of(&t.requests[0]), body_of(&t.requests[1]));
+    assert_eq!(t.requests[0], t.requests[1]);
+    assert_eq!(t.out, TRUST_OK.as_bytes());
+    let lines = attempt_lines(&t.err);
+    assert_eq!(lines.len(), 1, "{}", t.err);
+    assert!(lines[0].starts_with("attempt 2/3 in "), "{}", lines[0]);
+    assert!(
+        lines[0].ends_with(&format!(" ms (no response), idempotency key {k}")),
+        "{}",
+        lines[0]
+    );
+    assert!(key_lines(&t.err).is_empty(), "{}", t.err);
+    assert_eq!(t.sleeps.len(), 1);
+    assert!(t.sleeps[0] <= Duration::from_millis(200), "{:?}", t.sleeps);
+}
+
+/// DENY: three 503 `backoff` problems. The run makes exactly 3 attempts (two attempt lines), then exits as that problem
+/// does (11, overloaded); the key line names the key, ends with " after 3 attempts", and the body is on stdout. The
+/// full-jitter pauses stay within 200 ms before attempt 2 and 400 ms before attempt 3.
+#[test]
+fn trust_update_retry_gives_up_after_3_backoff_attempts() {
+    let key = "supplied-key-00000003";
+    let t = run_trust_seq(
+        Some(key),
+        true,
+        vec![
+            Some((503, busy(None))),
+            Some((503, busy(None))),
+            Some((503, busy(None))),
+            Some((200, TRUST_OK.to_owned())),
+        ],
+        "retry503",
+    );
+    assert_eq!(t.code, 11, "{}", t.err);
+    assert_eq!(t.code, problem_exit(busy(None).as_bytes()));
+    assert_eq!(t.requests.len(), 3, "never a 4th attempt: {}", t.err);
+    assert!(
+        t.requests
+            .iter()
+            .all(|q| idempotency_key_of(q).as_deref() == Some(key))
+    );
+    let lines = attempt_lines(&t.err);
+    assert_eq!(lines.len(), 2, "{}", t.err);
+    assert!(lines[0].starts_with("attempt 2/3 in "), "{}", lines[0]);
+    assert!(lines[1].starts_with("attempt 3/3 in "), "{}", lines[1]);
+    assert!(
+        lines[1].ends_with(&format!(
+            " ms (HTTP 503 ADM_RATE_LIMITED), idempotency key {key}"
+        )),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(
+        key_lines(&t.err),
+        [format!("{} after 3 attempts", replay_line(key, 7)).as_str()],
+        "{}",
+        t.err
+    );
+    assert_eq!(t.out, busy(None).as_bytes());
+    assert_eq!(t.sleeps.len(), 2);
+    assert!(t.sleeps[0] <= Duration::from_millis(200), "{:?}", t.sleeps);
+    assert!(t.sleeps[1] <= Duration::from_millis(400), "{:?}", t.sleeps);
+}
+
+/// DENY: a 409 whose class is `no` or `after_change` is final: one attempt only, exit 6, the key line exactly as
+/// without `--retry` (no " after 3 attempts"), and no attempt line.
+#[test]
+fn trust_update_retry_never_replays_a_409() {
+    for class in ["no", "after_change"] {
+        let p = problem_doc(
+            409,
+            "idempotency_conflict",
+            "ERR_IDEMPOTENCY_KEY_REUSED",
+            class,
+            "none",
+            None,
+        );
+        let t = run_trust_seq(
+            None,
+            true,
+            vec![Some((409, p.clone())), Some((200, TRUST_OK.to_owned()))],
+            "retry409",
+        );
+        assert_eq!(t.code, 6, "{class}: {}", t.err);
+        assert_eq!(t.requests.len(), 1, "{class}: {}", t.err);
+        let k = idempotency_key_of(&t.requests[0]).unwrap();
+        assert_eq!(
+            key_lines(&t.err),
+            [replay_line(&k, 7).as_str()],
+            "{}",
+            t.err
+        );
+        assert!(attempt_lines(&t.err).is_empty(), "{}", t.err);
+        assert!(t.sleeps.is_empty());
+        assert_eq!(t.out, p.as_bytes());
+    }
+}
+
+/// DENY: a problem whose effect is `committed` or `partial` is never re-executed, even with class `backoff`: one
+/// attempt, exiting by that problem (6 for a committed `state_conflict`, 15 for partial).
+#[test]
+fn trust_update_retry_never_replays_a_committed_or_partial_effect() {
+    for (effect, exit) in [("committed", 6), ("partial", 15)] {
+        let p = problem_doc(
+            503,
+            "state_conflict",
+            "MGT_STATE_CONFLICT",
+            "backoff",
+            effect,
+            None,
+        );
+        let t = run_trust_seq(
+            None,
+            true,
+            vec![Some((503, p.clone())), Some((200, TRUST_OK.to_owned()))],
+            "retryeff",
+        );
+        assert_eq!(t.code, exit, "{effect}: {}", t.err);
+        assert_eq!(t.requests.len(), 1, "{effect}: {}", t.err);
+        assert!(attempt_lines(&t.err).is_empty(), "{}", t.err);
+        assert!(t.sleeps.is_empty());
+    }
+}
+
+/// ALLOW: a 503 hint is honoured. With `retry.after_ms` 50 the recorded pause is at least 50 ms; with 1500 (above
+/// every jitter ceiling of the profile's first retry) it is exactly 1500 ms, and the attempt line says so.
+#[test]
+fn trust_update_retry_waits_at_least_the_servers_after_ms() {
+    for (hint, tag) in [(50u64, "retryhint50"), (1500, "retryhint1500")] {
+        let t = run_trust_seq(
+            None,
+            true,
+            vec![
+                Some((503, busy(Some(hint)))),
+                Some((200, TRUST_OK.to_owned())),
+            ],
+            tag,
+        );
+        assert_eq!(t.code, 0, "{}", t.err);
+        assert_eq!(t.requests.len(), 2);
+        assert_eq!(t.sleeps.len(), 1);
+        assert!(t.sleeps[0] >= Duration::from_millis(hint), "{:?}", t.sleeps);
+        if hint == 1500 {
+            assert_eq!(t.sleeps[0], Duration::from_millis(1500));
+            assert!(
+                attempt_lines(&t.err)[0]
+                    .starts_with("attempt 2/3 in 1500 ms (HTTP 503 ADM_RATE_LIMITED)"),
+                "{}",
+                t.err
+            );
+        }
+    }
+}
+
+/// DENY: without `--retry`, a lost answer is one attempt only and exit 12, exactly #1489's run (the double had a 200
+/// ready for a second connection that never came); no attempt line.
+#[test]
+fn trust_update_without_retry_makes_one_attempt() {
+    let t = run_trust_seq(
+        None,
+        false,
+        vec![None, Some((200, TRUST_OK.to_owned()))],
+        "noretry",
+    );
+    assert_eq!(t.code, 12, "{}", t.err);
+    assert_eq!(t.requests.len(), 1, "{}", t.err);
+    assert!(t.out.is_empty());
+    let k = idempotency_key_of(&t.requests[0]).unwrap();
+    assert_eq!(
+        key_lines(&t.err),
+        [replay_line(&k, 7).as_str()],
+        "{}",
+        t.err
+    );
+    assert!(attempt_lines(&t.err).is_empty(), "{}", t.err);
+    assert!(t.sleeps.is_empty());
+}
+
+/// DENY: three lost answers under `--retry` end as the last attempt does: exit 12 (`outcome_unknown`, never 0 or 13),
+/// "no response", and the key line with " after 3 attempts".
+#[test]
+fn trust_update_retry_three_lost_answers_exit_12() {
+    let t = run_trust_seq(None, true, vec![None, None, None], "retrylost3");
+    assert_eq!(t.code, 12, "{}", t.err);
+    assert_eq!(t.requests.len(), 3, "{}", t.err);
+    let k = idempotency_key_of(&t.requests[0]).unwrap();
+    assert!(t.requests.iter().all(|q| q == &t.requests[0]));
+    assert_eq!(attempt_lines(&t.err).len(), 2, "{}", t.err);
+    assert_eq!(
+        key_lines(&t.err),
+        [format!("{} after 3 attempts", replay_line(&k, 7)).as_str()],
+        "{}",
+        t.err
+    );
+    assert!(t.out.is_empty());
+}
+
+/// SEAM-20 INV-ERR-14 (XO HIGH on #1493): attempt 1 is read in full and its answer lost, so it may have been applied;
+/// the double then closes its listener, so attempts 2 and 3 fail before any verified handshake (nothing of theirs is
+/// sent). The run exits 12 (outcome unknown), never 13 ("nothing done"), and says why.
+#[test]
+fn trust_update_retry_lost_then_unsent_attempts_exit_12() {
+    let t = run_trust_seq(None, true, vec![None], "retrylostunsent");
+    assert_eq!(
+        t.requests.len(),
+        1,
+        "only attempt 1 reached the node: {}",
+        t.err
+    );
+    assert_eq!(attempt_lines(&t.err).len(), 2, "{}", t.err);
+    assert_eq!(t.code, 12, "{}", t.err);
+    assert!(t.err.contains("may have been applied"), "{}", t.err);
+    assert_eq!(key_lines(&t.err).len(), 1, "{}", t.err);
+    assert!(t.out.is_empty());
+}
+
+/// SEAM-20 INV-ERR-14: a lost answer, then two retryable 503 refusals: the refusals do not settle the first attempt,
+/// so the run exits 12 rather than the 503's 11. A definitive refusal after a lost answer keeps its own exit (the
+/// node answered that key), as `trust_update_retry_never_replays_a_409` shows for a first attempt.
+#[test]
+fn trust_update_retry_lost_then_backoff_refusals_exit_12() {
+    let t = run_trust_seq(
+        None,
+        true,
+        vec![None, Some((503, busy(None))), Some((503, busy(None)))],
+        "retrylost503",
+    );
+    assert_eq!(t.requests.len(), 3, "{}", t.err);
+    assert_eq!(t.code, 12, "{}", t.err);
+    assert!(t.err.contains("may have been applied"), "{}", t.err);
+    // without the earlier loss the same refusals exit by the problem (11), as before
+    assert_eq!(problem_exit(busy(None).as_bytes()), 11);
 }
 
 /// `node ownership list [--node <node_id>]` parses, `--node` belongs to it only, and the table renders the view v1.

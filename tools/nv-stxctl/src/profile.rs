@@ -377,6 +377,12 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         let slot = match a {
             "--profile" => &mut profile_flag,
             "--authority" => &mut authority_flag,
+            // WP-D1-14: `trust update`'s `--retry` is one token; the word after it is never its value
+            "--retry" => {
+                rest.push(a);
+                opts.push((a, None));
+                continue;
+            }
             _ => {
                 rest.push(a);
                 // WP-D1-14: `--wait[=<seconds>]` is one token and takes no separate value
