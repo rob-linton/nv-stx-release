@@ -824,6 +824,20 @@ then does not commit, nothing is published, and no success or `AuditRef` is retu
 `SlowDown`/503 mapping (CT-IO-61). A committed publication's `AuditRef` is the T1 outbox position of its E11 row,
 returned in SEAM-08 `AuditEvidence.persisted` (CT-IO-62).
 
+[PROPOSED] (#1760, as built; `crates/nv-stx-object-io/src/pipeline/publication.rs` `null_version_of`,
+`superseded_null`, `build_over`) **E1's `null_version` follows the bucket's versioning.** A PUT's W6 transaction sets
+SEAM-03 `ObjectHead.null_version` by the BucketRecord `versioning` it read under the fence in the same transaction,
+with no second read:
+- **Unversioned:** the new generation.
+- **Enabled:** the old head's `null_version`, carried unchanged (empty when there is no head or it has none), so a new
+  version never becomes the null version.
+- **Suspended:** the new generation. The previous null version, when the old head names one (16 bytes) and it is not
+  the new generation, gets one `Superseded` `gc.handoff` event in the same emit (the single handoff event ID: at most
+  one candidate per publication). The old current version, when it is another generation, stays readable.
+- An absent bucket record or a `versioning` value this build does not know keeps the earlier behaviour (the new
+  generation) and hands nothing over. An Unversioned overwrite still hands over the replaced current generation.
+  Multipart Complete, which serves Unversioned buckets only, keeps the Unversioned rule.
+
 [PROPOSED] (0.5; XO ruling X7 (a), 4 November 2026) **The E2 expected-absent precondition.** It refuses with its own
 code, so it works as a commit-time guard, evaluated inside the transaction like G1..G13; it is stated with E2 and not
 numbered G14, so the G1..G13 set its neighbours cite stays unchanged. Its rules:
