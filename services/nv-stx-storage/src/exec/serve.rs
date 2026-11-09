@@ -1160,7 +1160,7 @@ fn scan_replay(
             }
             let record = e
                 .stop
-                .filter(|_| !super::bench_ack::transient(&e.error))
+                .filter(|s| super::bench_replay::intrinsic_scan_stop(s.code))
                 .map(|s| (s.segment_id, s.offset));
             super::bench_replay::ReplayFailure {
                 error: e.error,

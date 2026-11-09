@@ -215,6 +215,8 @@ struct Md {
     settle_fails: Cell<bool>,
     /// Per-object head reads still to fail (a TiKV or PD blip at start).
     head_fails: Cell<u32>,
+    /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
+    publish_fails: Cell<u32>,
 }
 
 impl ReplayPort for Md {
@@ -277,6 +279,10 @@ impl ReplayPort for Md {
     }
 
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        if self.publish_fails.get() > 0 {
+            self.publish_fails.set(self.publish_fails.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
         // the marker is written expected absent: an existing one refuses the publication
         if !self.markers.borrow_mut().insert(*job.commit_id.as_bytes()) {
             return Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build());
@@ -1337,9 +1343,23 @@ fn run_quarantining(
     metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
     quarantine: &BTreeSet<super::bench_replay::RecordAt>,
 ) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    run_quarantining_ids(md, metas, quarantine, &Cell::new(0))
+}
+
+/// [`run_quarantining`] whose ID draws fail with `ERR_INTERNAL` (an RNG failure) while `rng_fails` is above 0.
+fn run_quarantining_ids(
+    md: &Md,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &BTreeSet<super::bench_replay::RecordAt>,
+    rng_fails: &Cell<u32>,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
     let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
     let mut n = 0u8;
     let mut ids = || -> Result<EventIds, NvStxError> {
+        if rng_fails.get() > 0 {
+            rng_fails.set(rng_fails.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
         n += 1;
         Ok((
             tid::<AuditEventKind>(n),
@@ -1448,4 +1468,37 @@ fn a_segment_the_replay_holds_is_never_reclaimed() {
     reclaim.hold([held]);
     assert!(reclaim.is_held(&held));
     assert!(!reclaim.is_held(&[0x34; 16]));
+}
+
+/// XO HIGH (M1 on 35393c40c): a fault of the node, not of the record (an RNG failure drawing the replay's event IDs,
+/// then one inside the publication), hits the first record on six attempts in a row. Only record-intrinsic refusals
+/// count toward the quarantine, so nothing is quarantined: writes stay at 503 and the replay retries with the backoff,
+/// and once the fault clears every answered PUT publishes.
+#[test]
+fn a_node_fault_on_a_record_never_quarantines_it_and_writes_wait_for_it() {
+    use super::bench_ack::{replay_until_done, replay_write_gate};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    md.publish_fails.set(3);
+    let rng_fails = Cell::new(3);
+    let metas = vec![meta(BUCKET, b"a", 1, 100), meta(BUCKET, b"b", 2, 101)];
+    let mut seen: Vec<usize> = Vec::new();
+    let n = replay_until_done(
+        |q| {
+            seen.push(q.len());
+            assert!(replay_write_gate(Some(&put), false).is_err(), "writes wait");
+            let r = run_quarantining_ids(&md, metas.clone(), q, &rng_fails);
+            if let Err(f) = &r {
+                assert_eq!(f.error.code(), nv_stx_errors::err::ERR_INTERNAL);
+                assert_eq!(f.record, None, "a node fault names no record");
+            }
+            r
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(seen, vec![0; 7], "six failed attempts, nothing quarantined");
+    assert_eq!((n.quarantined, n.published), (0, 2));
+    assert!(replay_write_gate(Some(&put), true).is_ok());
 }

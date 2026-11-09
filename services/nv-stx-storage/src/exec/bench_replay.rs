@@ -267,11 +267,24 @@ pub(crate) fn replay_namespace(
         .map_err(|f| f.error)
 }
 
+/// Whether a scan stop's `code` refuses the record's own bytes (the record-intrinsic allow-list): a field rule the
+/// reader cannot accept, a record or header of another owner, an unlocatable length. A scan failure with any other code
+/// (an I/O error) names no record.
+pub(crate) fn intrinsic_scan_stop(code: nv_stx_errors::ErrorCode) -> bool {
+    use nv_stx_errors::pf;
+    code == pf::PF_FORMAT_UNSUPPORTED
+        || code == pf::PF_OWNERSHIP_MISMATCH
+        || code == pf::PF_LENGTH_OVERFLOW
+}
+
 /// Where a record sits on its pool: its segment and offset (a [`DurabilityReceipt`] locator's, or a scan stop's).
 pub(crate) type RecordAt = ([u8; 16], u64);
 
-/// A failed start replay; `record` names the one record it failed on when that failure is permanent (retrying cannot
-/// fix it: not [`super::bench_ack::transient`]) and belongs to that record alone, else `None`.
+/// A failed start replay; `record` names the one record it failed on only when the failure is intrinsic to that record
+/// (an allow-list, XO HIGH on 35393c40c): the scan or the codec refused its own bytes ([`intrinsic_scan_stop`]), its
+/// OBJECT_META does not decode or validate, or its publication found its generation already committed for its key
+/// (`IO_GENERATION_EXISTS`). Every other failure (the metadata store, a guard of the namespace, an ID draw, a deadline)
+/// names no record: it keeps the backoff and never quarantines anything.
 #[derive(Debug)]
 pub(crate) struct ReplayFailure {
     pub(crate) error: NvStxError,
@@ -362,21 +375,16 @@ pub(crate) fn replay_namespace_quarantining(
         // out: the object's whole step is taken again (R3: idempotent), never skipped; every other error fails closed
         let mut attempt = 0u32;
         loop {
-            // an ID draw failure is the process's own, never the record's
-            let mut ids_failed = false;
-            let mut tracked = || {
-                ids().inspect_err(|_| {
-                    ids_failed = true;
-                })
-            };
+            let intrinsic = std::cell::Cell::new(false);
             match replay_one(
                 port,
                 live,
                 m.clone(),
                 receipt.clone(),
                 deadline,
-                &mut tracked,
+                ids,
                 &mut out,
+                &intrinsic,
             ) {
                 Ok(()) => break,
                 Err(e) if is_conflict(&e) && wait(attempt) => {
@@ -389,10 +397,9 @@ pub(crate) fn replay_namespace_quarantining(
                     );
                 }
                 Err(e) => {
-                    let permanent = !ids_failed && !super::bench_ack::transient(&e);
                     return Err(ReplayFailure {
                         error: e,
-                        record: permanent.then_some(at),
+                        record: intrinsic.get().then_some(at),
                     });
                 }
             }
@@ -463,6 +470,11 @@ fn classify(
 }
 
 /// One meta's replay step: its context, the head, the marker and (when absent) the publication; counted in `out`.
+/// `intrinsic` is set when a failure is the record's own (the quarantine allow-list).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the step's inputs, one each, and the allow-list flag"
+)]
 fn replay_one(
     port: &dyn ReplayPort,
     live: &RecoveryLive,
@@ -471,8 +483,15 @@ fn replay_one(
     deadline: &dyn Fn() -> Deadline,
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
     out: &mut Replayed,
+    intrinsic: &std::cell::Cell<bool>,
 ) -> Result<(), NvStxError> {
-    let n = named(&m)?;
+    // XO HIGH (M1 on 35393c40c): only a refusal of this record's own content, or a generation conflict proven for its
+    // key, marks the failure the record's; every other failure (the store, a guard, an ID draw) is never its own
+    let own = |e: NvStxError| {
+        intrinsic.set(true);
+        e
+    };
+    let n = named(&m).map_err(own)?;
     // SEAM-02 INV-DM-09: the context is the kernel's, from the live view; a bucket the namespace does not own
     // is refused there (concealed) and the meta is never published
     let ctx = match mint_recovery_context(
@@ -510,10 +529,11 @@ fn replay_one(
                     namespace = %live.scope.namespace,
                     "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
                 );
-                return Err(integrity());
+                return Err(own(integrity()));
             }
             let (ready, verdict) =
-                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)?;
+                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)
+                    .map_err(own)?;
             let (audit_event_id, outbox_event_id, handoff_event_id) = ids()?;
             let job = Job {
                 ctx,
@@ -557,7 +577,15 @@ fn replay_one(
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
-                    port.publish(&job).map_err(|e| step_failed("publish", e))?;
+                    port.publish(&job).map_err(|e| {
+                        let e = step_failed("publish", e);
+                        // the generation already names a committed version of this key: proven for this record
+                        if e.code() == io::IO_GENERATION_EXISTS {
+                            own(e)
+                        } else {
+                            e
+                        }
+                    })?;
                     out.published = out.published.saturating_add(1);
                 }
             }

@@ -770,10 +770,12 @@ pub(crate) const POISON_ATTEMPTS: u32 = 3;
 ///
 /// The retry is split (XO follow-up to review M3: one poison record must never hold a node's writes for ever). Each
 /// attempt runs with the set of records quarantined so far. A failure that names one record (`ReplayFailure::record`:
-/// permanent, that record's own) on [`POISON_ATTEMPTS`] consecutive attempts quarantines that record: the next attempt,
+/// intrinsic to that record, an allow-list, XO HIGH on 35393c40c) on [`POISON_ATTEMPTS`] consecutive attempts
+/// quarantines that record: the next attempt,
 /// run at once, reports it and never publishes it, its bytes stay on the pool, its segment stays off the replay floor
-/// (so every later start reports it again), and the replay goes on. Any other failure (transient, or not a record's
-/// own) keeps the backoff and resets the count, so a transient fault never quarantines a record.
+/// (so every later start reports it again), and the replay goes on. Any other failure (transient, or a fault of the
+/// node, the namespace or the store, such as an RNG failure or a guard refusal) keeps the backoff and resets the count,
+/// so it never quarantines a record: writes stay at 503 until it clears.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn replay_until_done<T>(
     mut attempt: impl FnMut(
