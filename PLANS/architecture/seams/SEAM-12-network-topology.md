@@ -315,8 +315,8 @@ Notes:
 - [PROPOSED] lb, storage and kms expose no management HTTP listener of their own; their management surfaces are
   the agent's router (SEAM-17 OD-MGT-14 default), `svc.supervisor`, and for nv-stx-lb the restricted HAProxy
   readiness endpoint, which the architecture requires to be separate from public S3 [ARCH] (MVP §12 L858).
-- [ARCH] There is no debugger listener: live core stepping uses on-demand GDB/LLDB over authenticated SSH with
-  private IPC/stdio (ADMIN §9.5 L342; PDE L117; DIST L61; CPD L27; MKT L547). `/dev/v1` is multiplexed over the
+- [ARCH] There is no debugger listener (ADMIN §9.5 L342; DIST L61), and nv-stx has no live debugger (operator
+  ruling q78, 9 November 2026; PDE L117). `/dev/v1` is multiplexed over the
   existing registered-device channel and adds no card listener (ADMIN §9.5 L338; PDE L78; DIST L55; PCFG L197).
 - [ARCH] Recovery uses authenticated local transport or explicitly configured recovery HTTPS access (ADMIN §9.4
   L320). [PROPOSED] Remote recovery HTTPS is the `/v1/recovery` route family on `agent.mgmt`, disabled unless
@@ -1848,7 +1848,6 @@ Failure behaviour:
 | Client GPU workloads never receive infrastructure credentials, TLS keys or another namespace's data in the embedded-BF4 profile | [ARCH] (MVP §19 L1394) |
 | S3 clients, external HSM/KMS, non-NVIDIA HAProxy hosts and console browsers are never reported as NVIDIA-attested | [ARCH] (MVP §3 L280) |
 | Development transport stays authenticated and isolated from production; there is no insecure-TLS or anonymous-debug option | [ARCH] (MVP §20 L1536; DIST L55) |
-| Native debugger transport never exposes a public port (GDB server has no built-in authentication) | [ARCH] (DIST L61; PDE L117) |
 | RShim is an explicitly selected recovery path, never seized; one owner per steering domain and recovery channel | [ARCH] (NVI L85, L142) |
 | Installing an NVIDIA adapter does not enable its external service or authorize network changes | [ARCH] (CPD L173) |
 | Tenants get filtered scoped status only; a single fleet/network/storage owner per resource; no vendor-command proxy | [ARCH] (COV L143; ADMIN §9.7 L362-L366) |
