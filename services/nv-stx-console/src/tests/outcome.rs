@@ -24,7 +24,8 @@ use super::{PASSWORD, ask, client, code, login};
 use crate::api::admins::ADMINISTRATORS_PATH;
 use crate::api::audit;
 use crate::api::groups::DEVICE_GROUPS_PATH;
-use crate::store::tests::{c1_view, scratch};
+use crate::store::set_boot_id_for_test;
+use crate::store::tests::{BOOT_A, BOOT_B, c1_view, scratch};
 use crate::store::{C1Record, ConsoleRole, ConsoleStore, Enrollment, JOURNAL_FILE, Rec};
 use crate::{TLS_CERT_FILE, init, prepare};
 
@@ -75,6 +76,7 @@ fn check(st: u16, body: &str) -> String {
 fn an_unknown_store_outcome_answers_a_problem_with_the_recorded_request_id() {
     for route in ["group", "password", "logout"] {
         let d = scratch("outcome");
+        set_boot_id_for_test(&d, BOOT_A);
         init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -129,7 +131,9 @@ fn an_unknown_store_outcome_answers_a_problem_with_the_recorded_request_id() {
             "logout" => "mgt.session.revoked",
             _ => "mgt.credential.rotated",
         };
-        // the reconcile id is the one the batch recorded: its C1 record, durable after all, holds it
+        // the reconcile id is the one the batch recorded: its C1 record, durable after all, holds it (read after a
+        // reboot: a same-boot reopen is refused by the poison marker)
+        set_boot_id_for_test(&d, BOOT_B);
         assert_eq!(recorded(&d, kind), rq, "{route}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -182,6 +186,7 @@ fn patch(path: &str, auth: &str, body: &serde_json::Value) -> String {
 fn an_unknown_role_change_outcome_reconciles_by_the_recorded_request_id() {
     const B_PASSWORD: &str = "a different long passphrase";
     let d = scratch("outcome-role");
+    set_boot_id_for_test(&d, BOOT_A);
     init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -262,7 +267,9 @@ fn an_unknown_role_change_outcome_reconciles_by_the_recorded_request_id() {
         server.abort();
         (b_id, rq, first)
     });
-    // after a restart the batch's record, durable after all, holds the reconcile id, beside the role it set
+    // after a restart the batch's record, durable after all, holds the reconcile id, beside the role it set (a restart
+    // in the next boot: a same-boot reopen is refused by the poison marker)
+    set_boot_id_for_test(&d, BOOT_B);
     let s = ConsoleStore::open(&d).unwrap();
     let after = role_changes(&s);
     assert_eq!(after.len(), 3, "{after:?}");

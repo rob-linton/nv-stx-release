@@ -3,9 +3,11 @@
 //!
 //! - RECONCILE: an administrator role change whose `fdatasync` fails answers 500 `ERR_OUTCOME_UNKNOWN` with
 //!   `reconcile.id`; before the restart the lookup of that ID is 503 `AUZ_DEPENDENCY_UNAVAILABLE` (the outcome is still
-//!   unknown, so `found: false` would be a guess); after it the lookup answers 200 `found: true` with exactly one
-//!   `con.admin.role_changed` record, at the record's own C1 index and event time. A request ID never used answers 200
-//!   `found: false`, never a 404.
+//!   unknown, so `found: false` would be a guess). A restart in the same boot is refused by the store's poison marker
+//!   (the page cache could replay a batch the disk lacks): the console stays up, a sign-in is 503 and the lookup never
+//!   answers. After a reboot (another boot ID) the lookup answers 200 `found: true` with exactly one
+//!   `con.admin.role_changed` record, at the record's own C1 index and event time, and the marker is gone. A request
+//!   ID never used answers 200 `found: false`, never a 404.
 //! - ALLOW: a `console.read-only` administrator gets the same 200.
 //! - DENY: an administrator under `must_change` (a restricted session) and one with an unknown role code (no preset)
 //!   get 403 `AUZ_DENIED`, with no record data in the body.
@@ -27,7 +29,8 @@ use super::{PASSWORD, ask, client, code, login};
 use crate::api::Console;
 use crate::api::admins::ADMINISTRATORS_PATH;
 use crate::store::ConsoleRole;
-use crate::store::tests::{c1_view, scratch};
+use crate::store::set_boot_id_for_test;
+use crate::store::tests::{BOOT_A, BOOT_B, c1_view, scratch};
 use crate::{TLS_CERT_FILE, init, prepare};
 
 const AUDIT: &str = "/v1/system/audit";
@@ -115,6 +118,7 @@ fn keys(v: &serde_json::Value) -> BTreeSet<&str> {
 #[allow(clippy::too_many_lines)]
 fn an_unknown_role_change_reconciles_through_the_request_id_lookup() {
     let d = scratch("audit-lookup");
+    set_boot_id_for_test(&d, BOOT_A);
     init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -123,7 +127,7 @@ fn an_unknown_role_change_reconciles_through_the_request_id_lookup() {
     let started = now_ms();
 
     // the role change whose fdatasync fails
-    let (a_id, b_id, rq) = rt.block_on(async {
+    let phase1 = rt.block_on(async {
         let (addr, held, server, c) = serve(&d).await;
         let ask = |req: String| ask(&c, addr, req);
         let (a_token, a_id) = sign_in(&c, addr, "root-admin", PASSWORD).await;
@@ -176,12 +180,40 @@ fn an_unknown_role_change_reconciles_through_the_request_id_lookup() {
         assert!(!body.contains("records"), "{body}");
         server.abort();
         let _ = server.await;
-        (a_id, b_id, rq)
+        (a_token, a_id, b_id, rq)
     });
+    let (old_token, a_id, b_id, rq) = phase1;
 
-    // restart: reopen the store and the console, sign in again
+    // POISON (a): a restart in the same boot, whose page cache may hold the batch the disk lacks, serves nothing from
+    // the store: the console stays up, a sign-in is 503 (never a session), the lookup never answers `found: true`
+    assert!(d.join(crate::store::POISON_FILE).exists());
     rt.block_on(async {
         let (addr, held, server, c) = serve(&d).await;
+        assert!(held.store().refused());
+        assert!(held.store().read_settled(|e| e.c1.len()).is_err());
+        let (st, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (503, "AUZ_DEPENDENCY_UNAVAILABLE"),
+            "{body}"
+        );
+        assert!(!body.contains("access_token"), "{body}");
+        let (st, body) = ask(&c, addr, get(&by_request(&rq), Some(&old_token)))
+            .await
+            .unwrap();
+        assert_ne!(st, 200, "{body}");
+        assert!(!body.contains("found"), "{body}");
+        server.abort();
+        let _ = server.await;
+    });
+    assert!(d.join(crate::store::POISON_FILE).exists());
+
+    // restart in the next boot: the store replays from the disk and removes the marker; sign in again
+    set_boot_id_for_test(&d, BOOT_B);
+    rt.block_on(async {
+        let (addr, held, server, c) = serve(&d).await;
+        assert!(!held.store().refused());
+        assert!(!d.join(crate::store::POISON_FILE).exists());
         let ask = |req: String| ask(&c, addr, req);
         let c1_len = || held.store().read(|e| e.c1.len()).unwrap();
         let (a_token, _) = sign_in(&c, addr, "root-admin", PASSWORD).await;

@@ -269,19 +269,168 @@ struct State {
     trust: Option<trust::StoredTrust>,
     /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
     broken: bool,
+    /// Opened under a same-boot [`POISON_FILE`] marker (or one that could not be judged): nothing was replayed, and every
+    /// read and write answers [`StoreError::Unavailable`] ([`ConsoleStore::live`]).
+    refused: bool,
+    /// The store directory (where [`POISON_FILE`] is written).
+    dir: PathBuf,
     /// Test fault hook: a batch's bytes are written, then its `fdatasync` fails (an outcome-unknown batch).
     #[cfg(test)]
     fail_sync: bool,
 }
 
-/// Writes one batch's bytes and makes them durable (`fdatasync`). An error leaves the batch possibly durable.
+/// Writes one batch's bytes and makes them durable (`fdatasync`). An error leaves the batch possibly durable: it
+/// poisons the store for this boot ([`poison`]) before it returns, and the store never retries the sync.
 fn write_batch(s: &mut State, bytes: &[u8]) -> io::Result<()> {
+    let r = write_and_sync(s, bytes);
+    if r.is_err() {
+        poison(&s.dir);
+    }
+    r
+}
+
+fn write_and_sync(s: &mut State, bytes: &[u8]) -> io::Result<()> {
     s.file.write_all(bytes)?;
     #[cfg(test)]
     if s.fail_sync {
         return Err(io::Error::other("injected fdatasync failure"));
     }
     s.file.sync_data()
+}
+
+/// The boot-scoped poison marker in the store directory, holding the `boot_id` of the boot whose journal write or
+/// `fdatasync` failed. After such a failure the page cache may hold frames the disk does not, so a restart in the same
+/// boot would replay records a later power loss drops (and the request ID lookup would answer `found: true` for one):
+/// a same-boot open is refused instead, and only a reboot (a different `boot_id`) replays from the disk again.
+pub(crate) const POISON_FILE: &str = "POISONED";
+
+/// The kernel's ID of the running boot.
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+/// Test override of [`boot_id`], per store directory: the console's writes run on tokio worker threads, so a
+/// thread-local would not reach them, and per-directory entries keep concurrent tests apart.
+#[cfg(test)]
+static BOOT_ID_FOR_TEST: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Makes [`boot_id`] answer `boot_id` for the store in `dir` (tests: a same-boot restart or a reboot).
+#[cfg(test)]
+pub(crate) fn set_boot_id_for_test(dir: &Path, boot_id: &str) {
+    let mut m = BOOT_ID_FOR_TEST.lock().unwrap();
+    m.retain(|(d, _)| d != dir);
+    m.push((dir.to_path_buf(), boot_id.to_owned()));
+}
+
+/// The running boot's ID (trimmed), as the store in `dir` sees it.
+#[cfg_attr(
+    not(test),
+    allow(unused_variables, reason = "`dir` keys the test override only")
+)]
+fn boot_id(dir: &Path) -> io::Result<String> {
+    #[cfg(test)]
+    if let Some((_, b)) = BOOT_ID_FOR_TEST
+        .lock()
+        .map_err(|_| io::Error::other("boot id override lock"))?
+        .iter()
+        .find(|(d, _)| d == dir)
+    {
+        return Ok(b.clone());
+    }
+    std::fs::read_to_string(BOOT_ID_PATH).map(|s| s.trim().to_owned())
+}
+
+/// Whether `id` is a boot ID as the kernel writes it: 36 characters, lowercase hex with `-` at 8, 13, 18 and 23.
+fn well_formed_boot_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
+
+/// Writes [`POISON_FILE`] in `dir` with the running boot's ID: mode 0600, never through a symlink (an existing marker
+/// is unlinked, then created with `O_CREAT | O_EXCL`, which never follows one). Not synced: it only has to survive a
+/// same-boot restart. A failure is logged and the store stays broken; it never panics.
+fn poison(dir: &Path) {
+    let path = dir.join(POISON_FILE);
+    let written = boot_id(dir).and_then(|b| {
+        if !well_formed_boot_id(&b) {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(format!("{b}\n").as_bytes())
+    });
+    if let Err(e) = written {
+        tracing::error!(
+            f.errno_class = ?e.kind(),
+            "console store: a journal write failed and the boot-scoped poison marker could not be written; the store \
+             stays broken, but a restart in this boot would replay what the page cache holds"
+        );
+    }
+}
+
+/// What the store directory's [`POISON_FILE`] says about this open.
+#[derive(Debug, PartialEq, Eq)]
+enum Poison {
+    /// No marker: open as usual.
+    Clear,
+    /// Refuse the open: the marker names this boot, or it or the running boot's ID cannot be read or parsed (fail
+    /// closed).
+    Refuse(&'static str),
+    /// The marker names another boot: the disk is all a replay can see, so replay, then remove the marker.
+    Rebooted { marker: String, current: String },
+}
+
+fn poison_state(dir: &Path) -> Poison {
+    let path = dir.join(POISON_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Poison::Clear,
+        Err(_) => return Poison::Refuse("the poison marker cannot be read"),
+        Ok(m) if !m.file_type().is_file() => {
+            return Poison::Refuse("the poison marker is not a regular file");
+        }
+        Ok(_) => {}
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Poison::Refuse("the poison marker cannot be read");
+    };
+    let marker = text.trim();
+    if !well_formed_boot_id(marker) {
+        return Poison::Refuse("the poison marker is not a boot ID");
+    }
+    let current = match boot_id(dir) {
+        Ok(c) if well_formed_boot_id(&c) => c,
+        _ => return Poison::Refuse("the running boot's ID cannot be read"),
+    };
+    if marker == current {
+        Poison::Refuse("a journal write failed earlier in this boot")
+    } else {
+        Poison::Rebooted {
+            marker: marker.to_owned(),
+            current,
+        }
+    }
+}
+
+/// The identity record of `bytes`' first frame (a refused open reads only that: the console's ID and realm).
+fn first_identity(bytes: &[u8]) -> Result<Identity, ConsoleStoreError> {
+    match frame::decode(bytes) {
+        Decoded::Ok(f, _) if f.seq == 1 && f.record_type == REC_IDENTITY => {
+            decode_identity(&f.payload).ok_or(ConsoleStoreError::Damaged("identity record"))
+        }
+        _ => Err(ConsoleStoreError::Damaged("no identity record")),
+    }
 }
 
 /// The journal-backed console store.
@@ -528,13 +677,18 @@ impl ConsoleStore {
                 enrollment: Enrollment::default(),
                 trust: None,
                 broken: false,
+                refused: false,
+                dir: dir.to_path_buf(),
                 #[cfg(test)]
                 fail_sync: false,
             }),
         }))
     }
 
-    /// Opens the journal in `dir` and replays it.
+    /// Opens the journal in `dir` and replays it, unless a [`POISON_FILE`] marker of this boot (or one that cannot be
+    /// judged) is there: then only the identity is read, nothing is replayed, and the store answers every read and
+    /// write [`StoreError::Unavailable`] while the process stays up. A marker of another boot is removed after the
+    /// replay.
     ///
     /// # Errors
     /// I/O errors, and [`ConsoleStoreError::Damaged`] for anything but a clean sequence of known v1 frames that starts
@@ -542,6 +696,30 @@ impl ConsoleStore {
     pub(crate) fn open(dir: &Path) -> Result<Arc<Self>, ConsoleStoreError> {
         let path = journal_path(dir);
         let bytes = std::fs::read(&path)?;
+        let poison = poison_state(dir);
+        if let Poison::Refuse(reason) = poison {
+            tracing::error!(
+                f.reason = reason,
+                "console store refused at open: a journal write may not be durable and this boot's page cache could \
+                 replay it; every read and write answers unavailable until a reboot"
+            );
+            return Ok(Arc::new(Self {
+                identity: first_identity(&bytes)?,
+                state: Mutex::new(State {
+                    file: OpenOptions::new().append(true).open(&path)?,
+                    // never written: the store is broken and refused
+                    next_seq: 0,
+                    admins: Vec::new(),
+                    enrollment: Enrollment::default(),
+                    trust: None,
+                    broken: true,
+                    refused: true,
+                    dir: dir.to_path_buf(),
+                    #[cfg(test)]
+                    fail_sync: false,
+                }),
+            }));
+        }
         let mut at = 0usize;
         let mut expect_seq = 1u64;
         let mut identity = None;
@@ -633,6 +811,23 @@ impl ConsoleStore {
             return Err(ConsoleStoreError::Damaged("C1 audit chain"));
         }
         let file = OpenOptions::new().append(true).open(&path)?;
+        // a marker of an earlier boot: the replay above read what the disk holds, so the marker has done its work
+        if let Poison::Rebooted { marker, current } = poison {
+            match std::fs::remove_file(dir.join(POISON_FILE)) {
+                Ok(()) => tracing::warn!(
+                    f.marker_boot_id = %marker,
+                    f.boot_id = %current,
+                    "console store recovered after a reboot: a journal write had failed in an earlier boot; replayed \
+                     from the disk and removed the poison marker"
+                ),
+                Err(e) => tracing::error!(
+                    f.errno_class = ?e.kind(),
+                    f.marker_boot_id = %marker,
+                    f.boot_id = %current,
+                    "console store replayed after a reboot but could not remove the poison marker"
+                ),
+            }
+        }
         Ok(Arc::new(Self {
             identity,
             state: Mutex::new(State {
@@ -642,18 +837,42 @@ impl ConsoleStore {
                 enrollment,
                 trust,
                 broken: false,
+                refused: false,
+                dir: dir.to_path_buf(),
                 #[cfg(test)]
                 fail_sync: false,
             }),
         }))
     }
 
+    /// The state under the lock, unless the open was refused ([`POISON_FILE`]).
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the lock is poisoned or the open was refused.
+    fn live(&self) -> Result<std::sync::MutexGuard<'_, State>, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        if s.refused {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(s)
+    }
+
+    /// Whether the open was refused by a same-boot (or unjudgeable) [`POISON_FILE`] marker (a poisoned lock counts as
+    /// refused). Startup asks it so a refused store keeps the process up without deciding anything from its (unread)
+    /// state.
+    pub(crate) fn refused(&self) -> bool {
+        match self.state.lock() {
+            Ok(s) => s.refused,
+            Err(_) => true,
+        }
+    }
+
     /// Reads the enrollment state.
     ///
     /// # Errors
-    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned or the open was refused.
     pub(crate) fn read<R>(&self, f: impl FnOnce(&Enrollment) -> R) -> Result<R, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(f(&s.enrollment))
     }
 
@@ -667,7 +886,7 @@ impl ConsoleStore {
         &self,
         f: impl FnOnce(&Enrollment) -> R,
     ) -> Result<R, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         if s.broken {
             return Err(StoreError::Unavailable);
         }
@@ -685,10 +904,7 @@ impl ConsoleStore {
         &self,
         f: impl FnOnce(&Enrollment) -> Result<(Vec<Rec>, R), E>,
     ) -> Result<R, TxnError<E>> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut s = self.live().map_err(TxnError::Store)?;
         let (recs, answer) = f(&s.enrollment).map_err(TxnError::Refused)?;
         if recs.is_empty() {
             return Ok(answer);
@@ -791,7 +1007,7 @@ impl ConsoleStore {
         &self,
         principal: PrincipalId,
     ) -> Result<Option<(LoginName, CredentialGeneration)>, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
@@ -813,10 +1029,7 @@ impl ConsoleStore {
         verifier: PhcString,
         audit: impl FnOnce(&Enrollment, CredentialId) -> Result<Vec<Rec>, nv_stx_errors::ErrorCode>,
     ) -> Result<(), TxnError<nv_stx_errors::ErrorCode>> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut s = self.live().map_err(TxnError::Store)?;
         let current = s
             .admins
             .iter()
@@ -853,10 +1066,7 @@ impl ConsoleStore {
         &self,
         f: impl FnOnce(&[Admin], &Enrollment) -> Result<Option<(Admin, Vec<Rec>)>, E>,
     ) -> Result<Option<Admin>, TxnError<E>> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut s = self.live().map_err(TxnError::Store)?;
         let Some((admin, recs)) = f(&s.admins, &s.enrollment).map_err(TxnError::Refused)? else {
             return Ok(None);
         };
@@ -884,7 +1094,7 @@ impl ConsoleStore {
         &self,
         principal: PrincipalId,
     ) -> Result<Option<ConsoleRole>, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
@@ -923,7 +1133,7 @@ impl ConsoleStore {
         &self,
         principal: PrincipalId,
     ) -> Result<Option<bool>, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
@@ -976,7 +1186,7 @@ impl LocalCredentialStore for Accounts {
         if realm != self.0.identity.realm {
             return Ok(None);
         }
-        let s = self.0.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.0.live()?;
         Ok(s.admins
             .iter()
             .find(|a| a.login == *login)
@@ -997,7 +1207,7 @@ impl LocalCredentialStore for Accounts {
         generation: CredentialGeneration,
         rehash: Option<PhcString>,
     ) -> Result<Recorded, StoreError> {
-        let mut s = self.0.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let mut s = self.0.live()?;
         let Some(current) = s
             .admins
             .iter()
@@ -1024,6 +1234,7 @@ impl LocalCredentialStore for Accounts {
             // later frame is appended after a possibly partial one
             if append(&mut s.file, seq, REC_ADMIN, payload).is_err() {
                 s.broken = true;
+                poison(&s.dir);
                 return Err(StoreError::OutcomeUnknown);
             }
             s.next_seq = seq.saturating_add(1);

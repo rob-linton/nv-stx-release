@@ -10,7 +10,6 @@
 //! - [`freshness`] is the one rule for "is this trust fresh" (SEAM-23 §3.17: `trust_synced_at` + `trust.max_age_s`,
 //!   and the policy's own `freshness.expires_at_s`).
 
-use std::io::Write;
 
 use nv_stx_auth::local::StoreError;
 use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START, Frame};
@@ -133,9 +132,10 @@ impl ConsoleStore {
     /// The stored trust policy, if any.
     ///
     /// # Errors
-    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned or the open was refused (a refused store replayed
+    /// nothing, so "no policy" would be a guess).
     pub(crate) fn trust(&self) -> Result<Option<StoredTrust>, StoreError> {
-        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let s = self.live()?;
         Ok(s.trust.clone())
     }
 
@@ -150,10 +150,7 @@ impl ConsoleStore {
         &self,
         f: impl FnOnce(Option<&StoredTrust>) -> Result<(StoredTrust, AuditRecord), E>,
     ) -> Result<StoredTrust, TxnError<E>> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let mut s = self.live().map_err(TxnError::Store)?;
         let (next, audit) = f(s.trust.as_ref()).map_err(TxnError::Refused)?;
         if s.broken {
             return Err(TxnError::Store(StoreError::Unavailable));
@@ -187,12 +184,9 @@ impl ConsoleStore {
             .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
             bytes.extend_from_slice(&frame);
         }
-        // a failed write may or may not be durable: the next open's replay decides, and nothing more is appended
-        if s.file
-            .write_all(&bytes)
-            .and_then(|()| s.file.sync_data())
-            .is_err()
-        {
+        // a failed write may or may not be durable: the next open's replay decides, and nothing more is appended;
+        // write_batch poisons the store for this boot, so a same-boot restart never replays the page cache
+        if super::write_batch(&mut s, &bytes).is_err() {
             s.broken = true;
             return Err(TxnError::Store(StoreError::OutcomeUnknown));
         }
