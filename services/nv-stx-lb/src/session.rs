@@ -33,7 +33,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
 use nv_stx_errors::{ErrorCode, NvStxError, auz, err, id as id_codes, registry};
 use nv_stx_identity::cert::{self, KeyUsage, TrustAnchor};
-use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+use nv_stx_identity::decision::{DecisionKind, VerifiedDecision, VerifyContext, verify_decision};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
@@ -60,7 +60,7 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::admission::{self, BedIdentity, PEER_AUDIENCE, SERVICE_KEY_NAME};
+use crate::admission::{self, Identity, PEER_AUDIENCE, SERVICE_KEY_NAME};
 use crate::config::{LbConfig, LbConfigError, Topology, UidView, field, process_uids};
 
 /// The start budget (plan §0, M6): connecting and the whole handshake together. A constant, not a SEAM-19 tunable (no
@@ -75,8 +75,6 @@ const TICK: Duration = Duration::from_millis(250);
 const MAX_STREAMS: u32 = 1_024;
 /// Control-event credits granted per stream (as storage grants; no stream carries events before P5-3d).
 const INITIAL_EVENT_CREDITS: u32 = 16;
-/// SEAM-13 §3.15a: until a `TrustBundle` exists, both sides of a bed session send and sign with generation 1.
-const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// SEAM-11 OD-TOP-02: the lb's per-process instance generation in the bed.
 const BED_INSTANCE_GENERATION: u64 = 1;
 /// The largest trust-bundle file read.
@@ -954,12 +952,11 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
     })
 }
 
-/// The bed's system clock as Unix milliseconds and webpki time (SEAM-13 §3.15a "Bed-only exception, time at
-/// HELLO_ACK"; this module exists only in a `bed-file-identity` build).
-fn bed_clock() -> Result<(u64, UnixTime), SessionError> {
+/// The identity's clock as Unix milliseconds and webpki time: in a bed build the system clock (SEAM-13 §3.15a "Bed-only
+/// exception, time at HELLO_ACK"), for a product identity SEAM-06 trusted time (P8).
+fn identity_clock(me: &Identity) -> Result<(u64, UnixTime), SessionError> {
     // SEAM-13 INV-ID-56: the system clock stands in for SEAM-06 TrustedTime only in a bed build, named in the log
-    let ms = admission::system_now_ms().map_err(|_| SessionError::Local("system clock"))?;
-    Ok((ms, UnixTime::since_unix_epoch(Duration::from_millis(ms))))
+    (me.clock)().ok_or(SessionError::Local("clock"))
 }
 
 /// Storage, as verified at HELLO_ACK.
@@ -1009,25 +1006,18 @@ fn registered(code: IdCode) -> ErrorCode {
         .unwrap_or(err::ERR_INTERNAL)
 }
 
-/// SEAM-13 §3.15 checks 1 and 5 (with §3.15a's bed context) on storage's HELLO_ACK, first failure wins.
-fn verify_storage(
-    ack: &ValidHelloAck,
-    me: &BedIdentity,
+/// SEAM-13 §3.15 checks 1 and 5's decision half on storage's credentials, on `me`'s peer trust (the bed's signers file
+/// or the product bundle's admission members): the chain to `anchors` (serverAuth), and the decision under the peer
+/// trust at `now_ms`, bound to that leaf. Gives the leaf's DER SPKI and the verified decision; first failure wins.
+fn verify_storage_credentials(
+    me: &Identity,
     anchors: &[TrustAnchor<'_>],
+    service_cert_chain: &[Vec<u8>],
+    admission_result: &[u8],
     now: (u64, UnixTime),
-) -> Result<VerifiedStorage, IdRefusal> {
-    let h = &ack.hello;
-    // SEAM-13 INV-ID-56: until a TrustBundle exists both sides of a bed session run on generation 1 (§3.15a); the
-    // chain below is judged against that bundle only, so another generation is refused, never taken from the message
-    if h.trust_bundle_generation.get() != BED_TRUST_BUNDLE_GENERATION {
-        return Err((
-            "storage's trust_bundle_generation is not the bed's 1",
-            registered(IdCode::CertChainInvalid),
-        ));
-    }
+) -> Result<(Vec<u8>, VerifiedDecision), IdRefusal> {
     // SEAM-08 INV-RPC-18: a local session authenticates the peer's service identity
-    let chain: Vec<CertificateDer<'_>> = h
-        .service_cert_chain
+    let chain: Vec<CertificateDer<'_>> = service_cert_chain
         .iter()
         .map(|c| CertificateDer::from(c.as_slice()))
         .collect();
@@ -1045,24 +1035,59 @@ fn verify_storage(
         "storage's leaf certificate does not parse",
         registered(IdCode::CertChainInvalid),
     ))?;
-    let members = me.signers.member_keys();
-    // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a)
+    let members = me.peers.member_keys();
+    // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a); a product feed is not enabled yet (P3a)
     let never = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {
-        trust_domain: me.signers.trust_domain(),
-        cluster_id: *me.signers.cluster_id(),
+        trust_domain: &me.peers.trust_domain,
+        cluster_id: me.peers.cluster_id,
         audience: PEER_AUDIENCE,
         expected_kind: DecisionKind::Service,
         now_ms: now.0,
         member_keys: &members,
-        require_production: false,
+        // SEAM-13 INV-ID-17: outside a dev-* domain a development decision is refused (the bed's is always dev-*)
+        require_production: me.peers.require_production,
         is_revoked: &never,
         // SEAM-13 INV-ID-08: storage's decision must bind the key of the leaf it presented
         presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
     };
-    let v = verify_decision(&h.admission_result, &ctx)
+    let v = verify_decision(admission_result, &ctx)
         .map_err(|e| (crate::admission::decision_rule(e), registered(e.code())))?;
     drop(members);
+    // SEAM-08 INV-RPC-18: the peer's admitted role (decision key 31) is Storage
+    if !v
+        .decision
+        .service
+        .as_ref()
+        .is_some_and(|s| s.role == u64::from(ServiceRole::Storage.code()))
+    {
+        return Err((
+            "storage's decision does not admit the storage role",
+            id_codes::ID_ROLE_MISMATCH,
+        ));
+    }
+    Ok((spki, v))
+}
+
+/// SEAM-13 §3.15 checks 1 and 5 (with §3.15a's bed context) on storage's HELLO_ACK, first failure wins.
+fn verify_storage(
+    ack: &ValidHelloAck,
+    me: &Identity,
+    anchors: &[TrustAnchor<'_>],
+    now: (u64, UnixTime),
+) -> Result<VerifiedStorage, IdRefusal> {
+    let h = &ack.hello;
+    // SEAM-13 INV-ID-56: both sides of a session run on one bundle generation (the bed's 1, or the product bundle's);
+    // the chain below is judged against that bundle only, so another generation is refused, never taken from the
+    // message
+    if h.trust_bundle_generation.get() != me.bundle_generation {
+        return Err((
+            "storage's trust_bundle_generation is not the lb's",
+            registered(IdCode::CertChainInvalid),
+        ));
+    }
+    let (spki, v) =
+        verify_storage_credentials(me, anchors, &h.service_cert_chain, &h.admission_result, now)?;
     let svc = v.decision.service.as_ref().ok_or((
         "storage's decision is not a service decision",
         registered(IdCode::AdmissionMissing),
@@ -1730,7 +1755,7 @@ fn own_cred() -> Result<(u32, u32, u32), SessionError> {
 /// # Errors
 /// The first [`SessionError`].
 pub(crate) async fn establish(
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     p: &StartParams,
 ) -> Result<Ready, SessionError> {
@@ -1742,7 +1767,7 @@ pub(crate) async fn establish(
 /// # Errors
 /// The first [`SessionError`].
 pub(crate) async fn establish_as(
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     p: &StartParams,
     kind: SessionKind,
@@ -1911,7 +1936,7 @@ async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, Sessio
 
 /// The lb's HELLO body.
 fn build_hello(
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     ours: &LocalHello,
     nonce: [u8; hello::NONCE_LEN],
@@ -1960,7 +1985,7 @@ fn build_hello(
         nonce: nonce.to_vec(),
         // SEAM-08 INV-RPC-18: the initiator's proof travels in HELLO_FINISH, never in HELLO (0.9, §3.6 rule 15)
         channel_binding_proof: Vec::new(),
-        trust_bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+        trust_bundle_generation: me.bundle_generation,
         service_cert_chain: me
             .service_cert_chain
             .iter()
@@ -1975,7 +2000,7 @@ fn build_hello(
 /// HELLO → HELLO_ACK → HELLO_FINISH (module documentation, steps 3-5).
 async fn handshake(
     conn: &mut Conn,
-    me: &BedIdentity,
+    me: &Identity,
     inputs: &Inputs,
     cred: PeerCred,
     peer_pid: u32,
@@ -2027,7 +2052,7 @@ async fn handshake(
         Ok(a) => a,
         Err(e) => return Err(conn.refuse_hello(e).await),
     };
-    let now = bed_clock()?;
+    let now = identity_clock(me)?;
     let storage = match verify_storage(&ack, me, &inputs.anchors, now) {
         Ok(s) => s,
         Err(r) => return Err(conn.refuse_identity(r).await),
@@ -2066,7 +2091,7 @@ async fn handshake(
         &storage.spki,
         &storage_fields,
         SignerSide::Acceptor,
-        BED_TRUST_BUNDLE_GENERATION,
+        me.bundle_generation,
         &ack.hello.channel_binding_proof,
     )
     .is_err()
@@ -2084,7 +2109,7 @@ async fn handshake(
         storage_node_id = %hex(&storage.endpoint.node_id),
         not_after_ms = storage.not_after_ms,
         now_ms = now.0,
-        clock = CLOCK_SOURCE,
+        clock = me.clock_label,
         "storage's identity verified at HELLO_ACK (chain, decision, proof)"
     );
     let negotiated = match hello::negotiate_hello(&ours, &ack.hello) {
@@ -2118,11 +2143,11 @@ async fn handshake(
         ..storage_fields
     };
     let proof = peer_binding::sign_proof(
-        &me.service_key,
+        &*me.service_key,
         SERVICE_KEY_NAME,
         &own_fields,
         SignerSide::Initiator,
-        BED_TRUST_BUNDLE_GENERATION,
+        me.bundle_generation,
     )
     .map_err(|_| SessionError::Local("the lb's own proof"))?;
     let finish = conn
@@ -2213,3 +2238,7 @@ pub(crate) mod streams;
 // The META client's tests (`meta/tests.rs`) run on this module's harness and acceptor.
 #[cfg(test)]
 pub(crate) mod tests;
+
+// P3a: storage's credentials checked on a product identity (the signed bundle), at an injected clock
+#[cfg(test)]
+mod product_tests;

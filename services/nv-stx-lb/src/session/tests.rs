@@ -95,7 +95,7 @@ fn golden(name: &str) -> (Vec<u8>, Vec<u64>) {
 /// the lb's trust bundle holding storage's issuer, and the session inputs on a scratch socket path.
 pub(crate) struct Case {
     pub(crate) bed: Bed,
-    pub(crate) me: BedIdentity,
+    pub(crate) me: Identity,
     pub(crate) inputs: Inputs,
     pub(crate) now_ms: u64,
 }

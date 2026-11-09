@@ -68,6 +68,7 @@ use zeroize::{Zeroize, Zeroizing};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 
 use crate::config::{FeedConfig, IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
+use crate::own_admission::{self, FeedChecked, verify_with_feed};
 use nv_stx_identity::revocation::client::{self, FeedClient, FeedClientConfig, FeedMember};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
@@ -78,7 +79,7 @@ const KEY_NAME: &str = "storage-service";
 /// SEAM-13 §3.15a: until a `TrustBundle` exists both sides send and sign with trust-bundle generation 1.
 const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The audience a service decision on the nvrpc/1 plane lists (SEAM-13 §3.15a).
-const PEER_AUDIENCE: &str = "peers";
+const PEER_AUDIENCE: &str = own_admission::PEER_AUDIENCE;
 /// How long a blocked wait sleeps before it re-checks the stop flag and the session timer.
 const POLL_SLICE_MS: i64 = 200;
 /// One blocking send slice (`SO_SNDTIMEO`): a send to a full socket wakes this often to check its idle bound.
@@ -218,7 +219,8 @@ pub(crate) struct BedIdentity {
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
     /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`BedIdentity::start_feed`]).
-    feed: Option<BedFeed>,
+    /// Shared with [`OwnAdmission`], which reads storage's own admission against it.
+    feed: Option<Arc<BedFeed>>,
 }
 
 /// The running feed client and its rule 3 bound.
@@ -231,6 +233,110 @@ struct BedFeed {
 /// bed-only system clock). A production consumer passes `QualifiedNow.upper`.
 fn bed_feed_clock() -> u64 {
     bed_system_clock().0
+}
+
+/// Storage's own admission "now" (SEAM-13 §3.10 rule 2 at the current bed clock), the bed wrapper over
+/// [`own_admission::admitted_at`]: the signed `admission_result` loaded at start, re-verified on EVERY call (never a
+/// cached answer), so a crash replay's recovery context (`exec::bench_replay`) is minted only while this instance is
+/// admitted. Built by [`BedIdentity::own_admission`] after the feed started.
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+pub(crate) struct OwnAdmission {
+    admission_result: Vec<u8>,
+    signers: AdmissionSigners,
+    /// SHA-256 of storage's own leaf SPKI: the key the decision binds (key 33).
+    presented_spki_sha256: Option<[u8; 32]>,
+    /// The generation verified at load, for the refusal log only (never the answer).
+    generation: u64,
+    feed: Option<Arc<BedFeed>>,
+}
+
+impl core::fmt::Debug for OwnAdmission {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-13 INV-ID-14: never the decision bytes
+        f.debug_struct("OwnAdmission")
+            .field("generation", &self.generation)
+            .field("feed", &self.feed.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+impl OwnAdmission {
+    /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
+    /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
+    /// Time is [`bed_system_clock`], the SEAM-13 §3.15a bed stand-in for trusted time.
+    pub(crate) fn admitted_now(&self) -> Option<nv_stx_types::context::AdmissionRef> {
+        // SEAM-13 INV-ID-57: the SEAM-13 §3.15a bed stand-in for trusted time (a product path passes SEAM-06's)
+        let (now_ms, _) = bed_system_clock();
+        let keys = self.signers.member_keys();
+        let inputs = own_admission::OwnInputs {
+            trust_domain: self.signers.trust_domain(),
+            cluster_id: *self.signers.cluster_id(),
+            member_keys: &keys,
+            presented_spki_sha256: self.presented_spki_sha256,
+        };
+        let answer = match &self.feed {
+            // SEAM-13 INV-ID-56: no feed configured, expiry only
+            None => own_admission::admitted_at(
+                &self.admission_result,
+                &inputs,
+                now_ms,
+                own_admission::Revocation::NotConfigured,
+            ),
+            // SEAM-13 INV-ID-10: the configured feed's view, on the same clock reading (fail closed when stale)
+            Some(f) => f.client.with_view(|view| {
+                own_admission::admitted_at(
+                    &self.admission_result,
+                    &inputs,
+                    now_ms,
+                    own_admission::Revocation::Feed {
+                        view,
+                        max_staleness_ms: f.max_staleness_ms,
+                    },
+                )
+            }),
+        };
+        self.logged(answer)
+    }
+
+    /// `answer`, a refusal logged at warn (the generation and the reason, never the decision bytes).
+    fn logged(
+        &self,
+        answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
+    ) -> Option<nv_stx_types::context::AdmissionRef> {
+        match answer {
+            Ok(a) => Some(a),
+            Err(why) => {
+                tracing::warn!(
+                    generation = self.generation,
+                    reason = why.reason(),
+                    clock = "system-bed",
+                    "storage's own admission is not current; no recovery context is minted"
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl OwnAdmission {
+    /// A probe over a unit test's decision and signers, with no feed (the feed's paths are tested on
+    /// [`own_admission::admitted_at`] directly).
+    pub(crate) fn unit_probe(
+        admission_result: Vec<u8>,
+        signers: AdmissionSigners,
+        presented_spki_sha256: [u8; 32],
+        generation: u64,
+    ) -> Self {
+        Self {
+            admission_result,
+            signers,
+            presented_spki_sha256: Some(presented_spki_sha256),
+            generation,
+            feed: None,
+        }
+    }
 }
 
 impl core::fmt::Debug for BedIdentity {
@@ -435,11 +541,27 @@ impl BedIdentity {
             clock = "system-bed",
             "storage revocation feed client started"
         );
-        self.feed = Some(BedFeed {
+        self.feed = Some(Arc::new(BedFeed {
             client,
             max_staleness_ms: cfg.max_staleness_ms,
-        });
+        }));
         Ok(())
+    }
+
+    /// Storage's own admission probe ([`OwnAdmission`]) over the decision loaded here and, when it runs, the feed;
+    /// build it after [`Self::start_feed`].
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn own_admission(&self) -> OwnAdmission {
+        OwnAdmission {
+            admission_result: self.admission_result.clone(),
+            signers: self.signers.clone(),
+            presented_spki_sha256: self
+                .chain
+                .first()
+                .and_then(|leaf| peer_binding::leaf_spki_sha256(leaf)),
+            generation: self.admission_generation,
+            feed: self.feed.clone(),
+        }
     }
 
     /// D9-4: storage as the exec worker: its service (issuer and admission, from its verified decision) and the
@@ -1017,14 +1139,15 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
         // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and only
         // while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a session
         // already Ready is never re-checked here, so it continues)
-        Some(f) => f.client.with_view(|view| {
-            if view.is_fresh(now_ms, f.max_staleness_ms) {
-                view.verify_decision(&vh.admission_result, &ctx)
-                    .map_err(|e| e.code())
-            } else {
-                Err(IdCode::RevocationFeedStale)
-            }
-        }),
+        Some(f) => f
+            .client
+            .with_view(|view| {
+                verify_with_feed(view, f.max_staleness_ms, now_ms, &vh.admission_result, &ctx)
+            })
+            .map_err(|e| match e {
+                FeedChecked::Stale => IdCode::RevocationFeedStale,
+                FeedChecked::Refused(e) => e.code(),
+            }),
     }
     .map_err(id_refusal)?;
     let svc = v
