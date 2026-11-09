@@ -650,8 +650,8 @@ pub(crate) fn replay_write_gate(
 pub(crate) enum MetaRead {
     /// `ResolveRead` (GET, HEAD): one key.
     Key(KeyRef),
-    /// `ListObjects`: the keys under `prefix` after `start_after` (a continuation token only moves the page further
-    /// on, so these are a superset of what the page can show).
+    /// `ListObjects`: the keys under `prefix` after `start_after`, which is empty when the request carries a
+    /// continuation token (the token, not `start_after`, decides where its page starts).
     Listing {
         bucket: BucketId,
         prefix: Vec<u8>,
@@ -722,7 +722,13 @@ pub(crate) fn meta_read(method: u16, body: &[u8]) -> Option<MetaRead> {
             .map(|r| MetaRead::Listing {
                 bucket: r.bucket,
                 prefix: r.prefix,
-                start_after: r.start_after,
+                // a continuation token wins over start-after (SEAM-07 §3.13; CP-019 `lb_adapter_list`), and the
+                // client chooses both: with one, the page may resume anywhere under the prefix (S6.25 review HIGH-1)
+                start_after: if r.continuation.is_some() {
+                    Vec::new()
+                } else {
+                    r.start_after
+                },
             }),
         m::LIST_UPLOADS => wire::decode_list_uploads(body)
             .ok()
