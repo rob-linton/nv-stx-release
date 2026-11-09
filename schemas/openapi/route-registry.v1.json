@@ -736,7 +736,7 @@
       "openapi": {
         "summary": "The node's core upgrades (SEAM-17 §3.15). Reserved until M1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
         "success": { "status": 200, "description": "Upgrades" },
-        "problems": [401, 501, 503]
+        "problems": [401, 403, 501, 503]
       }
     },
     {
