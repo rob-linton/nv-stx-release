@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::cache_evict::CacheEviction;
 use super::groups::{self, DeviceGroup};
 use super::sources::{self, PackageSource};
 use super::{
-    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT, REC_DEV_BUILD,
-    REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP,
+    REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT,
+    REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP,
     REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE,
     REC_REGISTERED_DEVICE,
 };
@@ -554,6 +555,11 @@ pub(crate) enum Rec {
     /// One card's rollout in a job (`0xC00F`).
     Rollout(DeviceRollout),
     C1(C1Record),
+    CacheEvicted(CacheEviction),
+    /// Interim, written ONLY for a `con.*` kind SEAM-18 has not registered on the C1 path yet (as `change_admin`
+    /// writes its record): the legacy v1 `0xC00C` record, read back as [`Rec::Audit`]. It moves onto the C1 path, and
+    /// this variant goes, when the kind is registered.
+    InterimAudit(AuditRecord),
     /// A package source (`0xC012`, [`sources`]).
     Source(PackageSource),
 }
@@ -628,6 +634,16 @@ impl Rec {
             Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
             Self::Job(x) => Some((REC_DEPLOYMENT_JOB, serde_json::to_vec(x).ok()?)),
             Self::Rollout(x) => Some((REC_DEVICE_ROLLOUT, serde_json::to_vec(x).ok()?)),
+            Self::CacheEvicted(x) => Some((REC_CACHE_EVICTED, x.encode()?)),
+            // never a way around C1: a kind SEAM-18 has registered refuses to encode, so its batch writes nothing
+            Self::InterimAudit(x)
+                if nv_stx_telemetry::audit::kinds::KINDS
+                    .iter()
+                    .any(|k| k.name == x.kind) =>
+            {
+                None
+            }
+            Self::InterimAudit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
             // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
             Self::Audit(_) | Self::C1(_) => None,
             Self::Source(x) => Some((REC_PACKAGE_SOURCE, serde_json::to_vec(x).ok()?)),
@@ -661,6 +677,7 @@ impl Rec {
             REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
             REC_DEPLOYMENT_JOB => serde_json::from_slice(payload).ok().map(Self::Job),
             REC_DEVICE_ROLLOUT => serde_json::from_slice(payload).ok().map(Self::Rollout),
+            REC_CACHE_EVICTED => CacheEviction::decode(payload).map(Self::CacheEvicted),
             REC_PACKAGE_SOURCE => serde_json::from_slice(payload).ok().map(Self::Source),
             _ => None,
         }
@@ -938,7 +955,7 @@ impl Enrollment {
                     self.grants.push(x);
                 }
             }
-            Rec::Audit(x) => self.audit.push(x),
+            Rec::Audit(x) | Rec::InterimAudit(x) => self.audit.push(x),
             Rec::Group(x) => groups::apply(&mut self.device_groups, x),
             Rec::Cache(x) => {
                 if let Some(slot) = self.cache.iter_mut().find(|y| y.artifact == x.artifact) {
@@ -978,6 +995,7 @@ impl Enrollment {
                 }
                 self.c1.push(x);
             }
+            Rec::CacheEvicted(x) => x.apply(&mut self.cache),
             Rec::Source(x) => sources::apply(&mut self.package_sources, x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
