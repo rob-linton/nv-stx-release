@@ -198,7 +198,14 @@ fn the_unit_runs_the_generator_as_root_with_no_capability() {
     assert!(has("RuntimeDirectory=userdb"));
     assert!(has("RuntimeDirectoryMode=0755"));
     assert!(has("IPAccounting=yes"));
-    assert!(has("WantedBy=sysinit.target"));
+    // off the sysinit path (3.6 s on the BF3, window od06-r1), but before storage
+    assert!(has("WantedBy=multi-user.target"));
+    assert!(has("Before=nv-stx-storage.service"));
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("DefaultDependencies=") || l.contains("sysinit.target"))
+    );
     // root: no User=, Group= or DynamicUser=; the storage account never runs it
     assert!(
         !lines.iter().any(|l| l.starts_with("User=")

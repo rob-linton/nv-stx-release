@@ -3,12 +3,12 @@
 # /run/userdb, so systemd can resolve nvstx-worker@<uid>.service's User=/Group= (217/USER otherwise; kit
 # wp-m0-15-tierp2, windows r2 and r3). It is the only writer of /run/userdb: nv-stx-storage and the launcher never
 # write a record, and releasing a slot removes nothing. Installed and enabled with the storage release.
+# It takes about 3.6 s on the BF3 (window od06-r1), so it runs in multi-user, off the sysinit path: nothing resolves a
+# worker uid before nv-stx-storage starts, and storage is ordered after it.
 [Unit]
 Description=nv-stx worker slot NSS records (/run/userdb)
-DefaultDependencies=no
 After=local-fs.target systemd-tmpfiles-setup.service
-Before=sysinit.target nv-stx-storage.service shutdown.target
-Conflicts=shutdown.target
+Before=nv-stx-storage.service
 
 [Service]
 Type=oneshot
@@ -39,4 +39,4 @@ UMask=0022
 IPAccounting=yes
 
 [Install]
-WantedBy=sysinit.target
+WantedBy=multi-user.target
