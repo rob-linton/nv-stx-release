@@ -63,7 +63,7 @@
 //!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
-mod idem;
+pub(crate) mod idem;
 pub(crate) mod upload;
 
 use std::io::{self, Read, Write};
