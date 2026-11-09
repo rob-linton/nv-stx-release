@@ -4141,6 +4141,7 @@ mod put_admit_gate {
         let key = ObjectKey::from_wire_bytes(KEY).unwrap();
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
+            versioning: None,
             ctx: &ctx,
             bucket: tid(BUCKET),
             key: &key,
