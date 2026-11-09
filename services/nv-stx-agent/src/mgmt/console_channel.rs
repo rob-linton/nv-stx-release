@@ -453,6 +453,11 @@ pub(crate) struct ChannelTarget {
     pub(crate) mode: ModeCode,
     /// HELLO key 13: the node's development epoch, read with `mode` (1 = never entered).
     pub(crate) development_epoch: NonZeroU64,
+    /// HELLO key 15: the running core's measured artifact digest, all zero while it is unknown (WP-D1-03 T6a), read
+    /// from the packages store before every attempt.
+    pub(crate) loaded_core: [u8; 32],
+    /// HELLO key 16: the journal's `core_generation` (+1 per completed core upgrade), read with `loaded_core`.
+    pub(crate) core_generation: u64,
 }
 
 /// The HELLO mode code of a SEAM-19 §3.21 node mode (the same codes, SEAM-23 §3.10.1 key 12).
@@ -471,6 +476,23 @@ pub(crate) const fn mode_code(m: nv_stx_config::devmode::NodeMode) -> ModeCode {
 fn with_mode(mut t: ChannelTarget, devmode: Option<&crate::devmode::DevMode>) -> ChannelTarget {
     if let Some(d) = devmode {
         (t.mode, t.development_epoch) = mode_now(d);
+    }
+    t
+}
+
+/// `t` with the core's facts from `packages` (unchanged without a store; a `core_generation` that cannot be read keeps
+/// the last one, logged).
+fn with_core(mut t: ChannelTarget, packages: Option<&PackageHost>) -> ChannelTarget {
+    if let Some(p) = packages {
+        let (loaded, generation) = p.core_facts();
+        t.loaded_core = loaded;
+        match generation {
+            Some(g) => t.core_generation = g,
+            None => tracing::warn!(
+                core_generation = t.core_generation,
+                "nvcc/1 HELLO: the journal's core_generation cannot be read; the last one is reported"
+            ),
+        }
     }
     t
 }
@@ -575,8 +597,9 @@ pub(crate) fn check_ack(ack: &HelloAck, t: &ChannelTarget) -> Result<(), ErrorCo
     Ok(())
 }
 
-/// The card's HELLO (§3.10.1). Keys 12-13 are the node's mode and epoch (WP-D1-01 T6a); keys 14-20 report what C1b
-/// knows: no loaded-core digest or capabilities digest yet (the slices that report them fill them).
+/// The card's HELLO (§3.10.1). Keys 12-13 are the node's mode and epoch (WP-D1-01 T6a); keys 15-16 the core's
+/// facts (WP-D1-03 T6a); the others report what C1b knows: no capabilities digest yet, and no pending operations (key
+/// 21 needs each operation's `idempotency_key`, which the core-upgrade record does not keep).
 pub(crate) fn hello(t: &ChannelTarget) -> Hello {
     Hello {
         proto_minor: PROTO_MINOR,
@@ -595,8 +618,9 @@ pub(crate) fn hello(t: &ChannelTarget) -> Hello {
             boot_id: process_instance(),
             start_counter: 1,
         },
-        loaded_core: ArtifactDigest::from_cbe([0; 32]),
-        core_generation: 0,
+        // keys 15-16 (WP-D1-03 T6a): what the packages store measured (zero while the loaded core is unknown)
+        loaded_core: ArtifactDigest::from_cbe(t.loaded_core),
+        core_generation: t.core_generation,
         journal_high_seq: t.journal_high_seq,
         capabilities_digest: [0; 32],
         inventory_revision: 0,
@@ -633,8 +657,9 @@ pub(crate) async fn run(
         if let Some(fresh) = renewal.store.current(t.binding_id) {
             t = fresh;
         }
-        // T6a: every HELLO reports the mode and epoch as they are at this attempt
+        // T6a: every HELLO reports the mode and epoch as they are at this attempt, and (WP-D1-03 T6a) the core's facts
         t = with_mode(t, devmode.as_deref());
+        t = with_core(t, packages.as_deref());
         let close = attempt(
             &t,
             &keys,
@@ -1296,6 +1321,8 @@ mod tests {
             console_role: ConsoleRole::Pdk,
             mode: ModeCode::Production,
             development_epoch: NonZeroU64::MIN,
+            loaded_core: [0; 32],
+            core_generation: 0,
         }
     }
 
@@ -1516,7 +1543,14 @@ mod tests {
     #[test]
     fn hello_offers_channel_core_and_carries_the_binding() {
         let mut t = target();
+        // WP-D1-03 T6a: keys 15-16 are the target's core facts (with_core fills them before every attempt)
+        t.loaded_core = [5; 32];
+        t.core_generation = 2;
         let h = hello(&t);
+        assert_eq!(
+            (h.loaded_core, h.core_generation),
+            (ArtifactDigest::from_cbe([5; 32]), 2)
+        );
         assert_eq!(h.features_supported, SUPPORTED);
         assert!(SUPPORTED.contains(feature::CHANNEL_DEV));
         assert_eq!(

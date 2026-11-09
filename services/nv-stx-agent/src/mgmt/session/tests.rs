@@ -872,9 +872,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
-    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 30, "the routes this host serves: {ops:?}");
+    // 33 = WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
+    // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
+    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 33, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -931,6 +932,39 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 body.len()
             );
             ask(&h, req.as_bytes())
+        } else if path.contains("{upgrade_id}") {
+            // WP-D1-03 T6a: a planned core upgrade in the journal, so the view answers 200 (an unknown ID is the
+            // concealed 404) and the start reaches its own checks (here: no Idempotency-Key, 400)
+            use nv_stx_config::upgrade_record as urec;
+            let id: nv_stx_types::id::OperationId =
+                "op_01h00000000000000000000035".parse().unwrap();
+            let r = urec::CoreUpgradeRecord {
+                upgrade_id: id,
+                to_digest: [9; 32],
+                from_digest: [0; 32],
+                expected_core_generation: 0,
+                expected_config_generation: 0,
+                expected_development_epoch: std::num::NonZeroU64::MIN,
+                state: urec::StateCode::Planned,
+                dep_code: None,
+                drain: urec::Drain::NotRequired,
+                checks: std::array::from_fn(|_| urec::PlanCheckRecord {
+                    result: urec::CheckResult::Pass,
+                    detail: None,
+                }),
+                loaded_digest_after_restart: None,
+            };
+            journal
+                .lock()
+                .unwrap()
+                .append_batch(&[(
+                    urec::RECORD_TYPE,
+                    urec::PAYLOAD_VERSION,
+                    urec::encode(&r).unwrap(),
+                )])
+                .unwrap();
+            let target = path.replace("{upgrade_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{binding_id}") {
             // a pending binding in the journal, so the item view answers 200 (an unknown ID is the concealed 404)
             use nv_stx_console_proto::binding::{self, ConsolePin, PendingTarget, TrustRef};
@@ -2434,7 +2468,8 @@ fn capabilities_reports_the_compiled_features() {
             .map(|f| f.state)
     };
     assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
-    assert_eq!(state("API-B28"), Some(FeatureState::Planned));
+    // WP-D1-03 T6a: the plan, view and start rows are served (the list stays Reserved)
+    assert_eq!(state("API-B28"), Some(FeatureState::ImplementedUnqualified));
     // S6-R7: API-B01's node view row is served
     assert_eq!(state("API-B01"), Some(FeatureState::ImplementedUnqualified));
     assert_eq!(state("API-B02"), None, "no registry row, not reported");
