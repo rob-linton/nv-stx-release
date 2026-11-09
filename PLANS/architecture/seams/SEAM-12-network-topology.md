@@ -298,11 +298,24 @@ Notes:
   ownership and modes. Default names follow the SEAM-19 §3.9 layout, which lists `agent/recovery.sock`,
   `cp020/telemetry.sock`, `cp020/collector.sock`, `providers/<cp>/nvpv.sock` and `provider-mgmt/<cp>/mgmt.sock`
   (OD-NET-21 (2); SEAM-16 OD-EXT-27); the `storage.broker.local` path is added there with OD-NET-23.
+- [PROPOSED] `storage.broker.local` (0x0026) as built (#1390, S4.2 slice c, lane nv-stx5;
+  `services/nv-stx-storage/src/broker.rs`): bound only by a `bed-config-source` build with a META host, at
+  `<runtime_dir>/mdbroker/broker.sock` (socket 0660, directory `mdbroker/` 0750, created only when absent, never under
+  `storage/`), through `bind_unix`. The bed binds with the process's own effective gid, because the bed has no
+  `nvstx-mdadmin` group (the product group is owed with the product listener). The peer role comes from the sealed
+  `SO_PEERCRED` (INV-NET-39): the bed admits a peer of the process's own uid as `ServiceRole::Agent`, and closes any
+  other peer before reading a byte (the product `nvstx-agent` uid rule is owed). At most 8 connections, one thread
+  each (one more is closed at accept); each read and write is bounded by 2 s and each call by 1 s
+  (`ERR_DEADLINE_EXCEEDED`). Framing is SEAM-03 §3.11's broker protocol v1.
+- [PROPOSED] Deviation R-06 (#1319, XO ruling of 1 November 2026): the PDK console, run as a user-level program by
+  `tools/pdk-console/pdk-console.sh`, listens on port 8443 (`NVSTX_CONSOLE_PORT`), not `console.api`'s 443, because
+  a user-level program cannot bind below 1024.
 - [PROPOSED] SEAM-17's logical listener `mgmt-local` is realised as two sockets here, with the route placement
   SEAM-17 §3.1 and §3.10.4 fix: `agent.mgmt.local` (0x0002) serves node routes to authenticated local users and the
   `RouteClass::LocalOnly` routes (node claim, claim-info, development status, audit external evidence, recovery
   policy) to a uid-0 peer mapped to `node-root`; `agent.admin.local` (0x0006) serves only development enable and
-  disable to uid 0. `core enable` is not a route: `sudo nv-stxctl core enable` enables and starts the agent's
+  disable, `POST /local/v1/core/update` (#1473) and `POST /local/v1/trust/reprovision` (#1249) to uid 0 (SEAM-17
+  §3.1). `core enable` is not a route: `sudo nv-stxctl core enable` enables and starts the agent's
   systemd units before any agent socket exists (SEAM-19 §3.16). SEAM-17's `mgmt-node` is `agent.mgmt` (0x0001) and
   its `mgmt-cluster` is `agent.mgmt.cluster` (0x0007).
 - [ARCH] Native product providers run outside the built-in host supervisor's failure boundary and CP-023 extends the
