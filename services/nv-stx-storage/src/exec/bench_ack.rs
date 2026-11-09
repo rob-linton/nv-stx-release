@@ -700,6 +700,27 @@ pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const POISON_ATTEMPTS: u32 = 3;
 
+/// Option (A), S6.22 slice A (review MED-1): seeds the commit clock past every existing head from the start's TSO `ts`
+/// (its physical time + the margin) and answers it, the lock sweeps' bound too. No TSO is a failed start attempt
+/// naming no record ([`replay_until_done`] retries it, writes stay at 503): with the skew guard retired, a start never
+/// serves a write with an unseeded clock, which could stamp an acked overwrite below an existing head.
+///
+/// # Errors
+/// The timestamp read's error, naming no record.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn seed_commit_clock(
+    ts: Result<u64, NvStxError>,
+) -> Result<u64, super::bench_replay::ReplayFailure> {
+    let ts = ts.inspect_err(|e| {
+        tracing::warn!(
+            code = %e.code(),
+            "BENCH REPLAY: no TSO at start; the commit clock is not seeded, nothing is served yet (retried)"
+        );
+    })?;
+    super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_seed_ns(ts));
+    Ok(ts)
+}
+
 /// Option (A), S6.22 (XO, review M3 raised to HIGH): runs the start's crash replay until one attempt succeeds and
 /// answers its value; never gives up. Each failure logs one ERROR with its code and attempt, then waits
 /// `pause(attempt)`.

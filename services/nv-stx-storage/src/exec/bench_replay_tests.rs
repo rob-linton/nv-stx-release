@@ -1554,3 +1554,44 @@ fn published_then_crash_before_the_floor_advance_restarts_with_no_quarantine_and
     assert!(floor_may_advance(&third));
     assert_eq!(md.published.borrow().len(), 2, "never published twice");
 }
+
+/// Slice A review MED-1: with the skew guard retired, a start whose TSO read fails is a failed attempt naming no
+/// record, retried with writes at 503, never served with an unseeded commit clock. DENY: the first attempt has no TSO,
+/// so nothing is replayed and no write passes. ALLOW: the second reads one, seeds the clock past it (+ the margin) and
+/// the replay runs.
+#[test]
+fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
+    use super::bench_ack::{replay_until_done, replay_write_gate, seed_commit_clock};
+    use super::route_put::{COMMIT_CLOCK, tso_seed_ns};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    let ts: u64 = (1_794_182_400_000 << 18) + 7;
+    let mut reads = 0u32;
+    let mut replays = 0u32;
+    let n = replay_until_done(
+        |q| {
+            reads += 1;
+            assert!(replay_write_gate(Some(&put), false).is_err(), "writes wait");
+            let read = if reads == 1 {
+                Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+            } else {
+                Ok(ts)
+            };
+            let seeded = seed_commit_clock(read).inspect_err(|f| {
+                assert_eq!(f.record, None, "no TSO names no record");
+            })?;
+            assert_eq!(seeded, ts);
+            assert!(
+                COMMIT_CLOCK.latest() >= tso_seed_ns(ts),
+                "seeded before the replay"
+            );
+            replays += 1;
+            run_quarantining(&md, vec![meta(BUCKET, b"k", 1, 100)], q)
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!((reads, replays), (2, 1));
+    assert_eq!(n.published, 1);
+}

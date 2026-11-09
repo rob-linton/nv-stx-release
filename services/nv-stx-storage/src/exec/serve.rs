@@ -824,27 +824,23 @@ impl DataSink for ExecHost {
                 |quarantine| {
                     std::thread::scope(|s| {
                         s.spawn(|| {
-                    // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
-                    // see locks of transactions begun before this start (a crashed process's); the replay settles
-                    // them first (#94 lockwait run), the sweep thread below reports what is left
-                    let upto = self
-                        .rt
-                        .block_on(self.meta.authority().bed_timestamp())
-                        .map_err(|e| {
-                            tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
+                            // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
+                            // see locks of transactions begun before this start (a crashed process's); the replay settles
+                            // them first (#94 lockwait run), the sweep thread below reports what is left
+                            // residual (a): the commit clock is seeded past every existing head (the TSO + the margin)
+                            // before any write is served (`replay_write_gate`); S6.22 slice A retired the skew guard, so
+                            // a start with no TSO is a failed attempt, retried: never served unseeded (slice A review MED-1)
+                            let upto = Some(super::bench_ack::seed_commit_clock(
+                                self.rt.block_on(self.meta.authority().bed_timestamp()),
+                            )?);
+                            let scopes =
+                                self.bench_replay(pool.store(), &allocations, upto, quarantine)?;
+                            Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
                         })
-                        .ok();
-                    // residual (a): the commit clock is seeded past every existing head (the TSO + the margin)
-                    // before any write is served (`replay_write_gate`); S6.22 slice A retired the skew guard: with
-                    // option (A) configured every later commit time is a TSO's (`route_put::ordered_at_ns`)
-                    if let Some(ts) = upto {
-                        super::route_put::COMMIT_CLOCK.observe(super::route_put::tso_seed_ns(ts));
-                    }
-                    let scopes = self.bench_replay(pool.store(), &allocations, upto, quarantine)?;
-                    Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
-                })
-                .join()
-                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build().into()))
+                        .join()
+                        .unwrap_or_else(|_| {
+                            Err(NvStxError::builder(err::ERR_INTERNAL).build().into())
+                        })
                     })
                 },
                 super::bench_ack::start_replay_pause,
