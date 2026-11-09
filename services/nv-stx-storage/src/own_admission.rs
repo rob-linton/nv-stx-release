@@ -58,6 +58,13 @@ pub(crate) enum Revocation<'a> {
     /// No feed is configured: the check is expiry and signature only (see [`admitted_at`]).
     NotConfigured,
     /// Whether `(admission_id, generation)` is revoked at the caller's current feed generation.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "P3's product path passes its feed generation's check; the bed passes its feed view"
+        )
+    )]
     ById(&'a dyn Fn(&[u8; 16], u64) -> bool),
     /// A configured feed's view and its §3.16 rule 3 bound ([`verify_with_feed`]).
     Feed {
