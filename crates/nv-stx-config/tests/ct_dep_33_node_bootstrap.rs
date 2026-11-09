@@ -179,6 +179,12 @@ fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
         "hosted = [\"CP-023\"]",
         "hosted = [23]",
         "hosted = \"cp-023\"",
+        // WP-D3-21 slice 3: cp-020 is on the closed list only under its exact name, once
+        "hosted = [\"cp-020\", \"cp-020\"]",
+        "hosted = [\"cp-020\", \"cp-023\", \"cp-020\"]",
+        "hosted = [\"CP-020\"]",
+        "hosted = [\"cp-20\"]",
+        "hosted = [\"cp-020 \"]",
     ] {
         assert_eq!(
             invalid(&with("providers", bad)),
@@ -192,6 +198,65 @@ fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
     );
     let e = err(&with("providers", "hosted = [\"cp-099\"]"));
     assert!(!e.to_string().contains("cp-099"), "{e}");
+}
+
+/// WP-D3-21 slice 3: `cp-020` joins the closed list (the agent supervises its management session; nv-stx-lb stays its
+/// data host). ALLOW: alone, and with `cp-023` in either order, kept in file order. The DENY halves for cp-020 are
+/// in `ct_dep_33_providers_hosted_is_a_closed_strict_list`.
+#[test]
+fn ct_dep_33_providers_hosted_accepts_cp020_in_file_order() {
+    use nv_stx_config::layering::{ConfigValue, KeyPath};
+    for (text, want) in [
+        ("hosted = [\"cp-020\"]", &["cp-020"][..]),
+        ("hosted = [\"cp-023\", \"cp-020\"]", &["cp-023", "cp-020"]),
+        ("hosted = [\"cp-020\", \"cp-023\"]", &["cp-020", "cp-023"]),
+    ] {
+        let b = NodeBootstrap::parse(&with("providers", text)).unwrap();
+        assert_eq!(b.providers.hosted, want, "{text}");
+        assert!(b.providers.hosts("cp-020"), "{text}");
+        assert_eq!(
+            b.providers.hosts("cp-023"),
+            want.contains(&"cp-023"),
+            "{text}"
+        );
+        assert_eq!(
+            b.layer_values()
+                .get(&KeyPath::new("providers.hosted").unwrap()),
+            Some(&ConfigValue::StringList(
+                want.iter().map(|s| (*s).to_owned()).collect()
+            )),
+            "{text}"
+        );
+    }
+}
+
+/// The closed list has two sources that must agree: the parser's `HOSTABLE_PROVIDERS` and the JSON schema's
+/// `providers.hosted` item enum, read from the file (same members, same order, no repeat).
+#[test]
+fn ct_dep_33_the_schema_enum_is_the_hostable_list() {
+    use nv_stx_config::bootstrap::HOSTABLE_PROVIDERS;
+    let text = std::fs::read_to_string(format!(
+        "{}/schemas/config/node-bootstrap.v1.schema.json",
+        root()
+    ))
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let hosted = &v["properties"]["providers"]["properties"]["hosted"];
+    assert_eq!(hosted["uniqueItems"], true);
+    let schema: Vec<&str> = hosted["items"]["enum"]
+        .as_array()
+        .expect("harness: providers.hosted.items.enum is not an array (NO DATA)")
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(schema, HOSTABLE_PROVIDERS);
+    assert_eq!(schema, ["cp-023", "cp-020"]);
+    // every schema member parses, alone
+    for name in schema {
+        let b =
+            NodeBootstrap::parse(&with("providers", &format!("hosted = [\"{name}\"]"))).unwrap();
+        assert!(b.providers.hosts(name));
+    }
 }
 
 #[test]

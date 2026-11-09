@@ -1,6 +1,7 @@
 //! The admitted release of a hosted provider (interim, S1.18 slice 2a, R-D of the SEAM-19 and SEAM-16 owners): the one
-//! implementation, shared by `nv-stx-helper`'s `UnitControl` and the agent's CP-023 supervisor (`mgmt::providers`,
-//! which includes this file by path, as it does `accounts.rs`).
+//! implementation, shared by `nv-stx-helper`'s `UnitControl` and the agent's provider supervisors (`mgmt::providers`,
+//! which includes this file by path, as it does `accounts.rs`): CP-023 and, keyed by its own
+//! `("cp-020", "nv-stx-cp-020-rack-telemetry")`, CP-020's management session (WP-D3-21 slice 3).
 //!
 //! The admitted release digest `<d>` is the final component of the target of `installations/<instance>/active`. The
 //! rule is `nv_stx_config::bootstrap::INTERIM_CP023_ACTIVE`'s:

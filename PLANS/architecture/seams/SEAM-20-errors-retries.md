@@ -638,6 +638,8 @@ SEAM-12 §6 and `net.v1.toml`):
 | `EXT_PACKAGE_UNTRUSTED` | Retired before first use (31 Oct 2026): SEAM-16 §3.6 V5 failures are SEAM-19 `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED`, `DEP_PROVENANCE_INVALID`, `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED`, `DEP_ROLLBACK_REFUSED` or `DEP_DEV_ONLY_ARTIFACT` (SEAM-19 §3.15 steps 10-14); the name is never registered or reused | — | — |
 | `EXT_ARTIFACT_INCOMPATIBLE` | Retired before first use (31 Oct 2026): SEAM-16 §3.6 V6 failures are SEAM-19 `DEP_TARGET_MISMATCH` (step 5) and V7 failures `DEP_ABI_INCOMPATIBLE` (step 6); ABI failures at activation stay `EXT_ABI_INCOMPATIBLE`; the name is never registered or reused | — | — |
 | `EXT_HOOK_DENIED` | `gate_rejected` | `no` | (MVP §20 L1511) |
+| `EXT_BINDING_SUSPENDED`, `EXT_BINDING_REVOKED` | `state_conflict` | `after_change` | Gate or delivery for a suspended or revoked binding; SEAM-16 §6.1; `ext.v1.toml` ordinals 9-10, effect `none` (#1655 d39f07bc1) [PROPOSED] |
+| `EXT_CAPABILITY_DENIED` | `permission_denied` | `no` | Host call or provider answer outside the effective capability set; SEAM-16 §6.1; `ext.v1.toml` ordinal 11, effect `none` (#1655 d39f07bc1) [PROPOSED] |
 | `EXT_HOOK_INDETERMINATE`, `EXT_HOOK_ERROR`, `EXT_HOOK_TIMEOUT` | `gate_indeterminate` | `after_change` | Never fail open (MKT §6 L226) |
 | `EXT_JOB_DEAD_LETTER` | `state_conflict` | `after_change` | Dead-letter inspection (MKT §10 L503) |
 | `EXT_SINK_INDETERMINATE` | `outcome_unknown` | `reconcile` | (MKT §10 L499) |
