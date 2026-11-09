@@ -1,5 +1,19 @@
 //! `nv-stx-cp-020-rack-telemetry`: CP-020 provider (process); implements SEAM-18.
 //!
-//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
-//! Bodies arrive with the work packages that own this crate.
+//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements
+//! the seams in `seams-consumed`). WP-D3-21 slice 1 makes the process `nv-stx-provider@cp-020`, a socket-activated
+//! `nvpv/1` provider of the family `nv-stx.telemetry.v1` ([`provider`]), over the pure core of the reliable 1 Hz
+//! baseline ([`baseline`]): checkpoint-only intake and interval close, one replay ring per scope, and a cursor that
+//! resumes or resets (SEAM-18 §3.21). `main` adopts the socket units' two listeners through
+//! `nv_stx_provider_sdk::activation::listeners` (SEAM-16 OD-EXT-36 (a)) and serves them: `nvpv` for the hosting
+//! data service (nv-stx-lb), and since slice 3 `mgmt` (`provider-mgmt/cp-020/mgmt.sock`) for nv-stx-agent's
+//! management session, which nv-stx-agent supervises when node.toml's interim `[providers]` names `cp-020`.
+//!
+//! Not in these slices: the SSE listener, snapshot JSON, MD lease, assignment and planner wiring, NVTB and the 30 Hz
+//! channel, management routes (every management dispatch is `ERR_FEATURE_PLANNED`), and nv-stx-lb hosting.
 #![forbid(unsafe_code)]
+
+pub mod baseline;
+pub mod provider;
+
+pub use provider::serve_listener;

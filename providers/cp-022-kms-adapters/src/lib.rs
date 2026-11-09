@@ -1,5 +1,8 @@
-//! `nv-stx-cp-022-kms-adapters`: CP-022 provider (static); implements SEAM-22.
+//! `nv-stx-cp-022-kms-adapters`: CP-022 KMS custody adapters (static into nv-stx-kms only); implements SEAM-22 §3.17.
 //!
-//! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
-//! Bodies arrive with the work packages that own this crate.
+//! Depends on `nv-stx-kms-core` only through its `custody` module (SEAM-01 `[kms-providers]`, CT-WS-37).
+//!
+//! * [`software`]: `local-software` custody on `aws-lc-rs` (WP-D3-14 task 4, first slice).
 #![forbid(unsafe_code)]
+
+pub mod software;

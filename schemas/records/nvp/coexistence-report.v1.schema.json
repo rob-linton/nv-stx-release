@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/records/nvp/coexistence-report.v1.schema.json",
+  "title": "nv-stx coexistence report v1 (SEAM-26 §3.10)",
+  "x-nv-stx-seam": "SEAM-26",
+  "x-nv-stx-seam-version": "1.0",
+  "description": "The card's platform footprint accounting: baseline, core increment, adapters, activated vendor services and data roles, each kept separate (INV-NVP-08), their per-dimension sums and the fit verdict (INV-NVP-09). Shape only; the rules are crates/nv-stx-platform/src/baseline.rs assess: a null dimension is not measured (never 0); Unfit when the measured parts exceed capacity; else Inconclusive when a part or the capacity is unknown; else Fits. Golden pair: fixtures/coexistence-report/v1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "input", "measured_sum", "aggregate", "verdict"],
+  "properties": {
+    "schema": {"const": "nv-stx.platform.coexistence-report/1"},
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "baseline", "core_incremental", "adapters", "activated_vendor_services", "data_roles", "capacity"],
+      "properties": {
+        "node": {"type": "string", "minLength": 1, "maxLength": 64},
+        "baseline": {"$ref": "#/$defs/part"},
+        "core_incremental": {"$ref": "#/$defs/part"},
+        "adapters": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/named_part"}},
+        "activated_vendor_services": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/named_part"}},
+        "data_roles": {"$ref": "#/$defs/part"},
+        "capacity": {"$ref": "#/$defs/vector"}
+      }
+    },
+    "measured_sum": {"$ref": "#/$defs/vector"},
+    "aggregate": {"$ref": "#/$defs/vector"},
+    "verdict": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["verdict"], "properties": {"verdict": {"const": "fits"}}},
+        {"type": "object", "additionalProperties": false, "required": ["verdict", "reasons"],
+         "properties": {"verdict": {"enum": ["unfit", "inconclusive"]}, "reasons": {"type": "array", "minItems": 1, "items": {"type": "string"}}}}
+      ]
+    }
+  },
+  "$defs": {
+    "dim": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
+    "vector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["memory_bytes", "cpu_millicores", "hugepages_2m", "pinned_bytes", "nic_queues", "accelerator_slots"],
+      "properties": {
+        "memory_bytes": {"$ref": "#/$defs/dim"},
+        "cpu_millicores": {"$ref": "#/$defs/dim"},
+        "hugepages_2m": {"$ref": "#/$defs/dim"},
+        "pinned_bytes": {"$ref": "#/$defs/dim"},
+        "nic_queues": {"$ref": "#/$defs/dim"},
+        "accelerator_slots": {"$ref": "#/$defs/dim"}
+      }
+    },
+    "part": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["footprint", "source"],
+      "properties": {"footprint": {"$ref": "#/$defs/vector"}, "source": {"type": "string", "minLength": 1, "maxLength": 256}}
+    },
+    "named_part": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "footprint", "source"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "footprint": {"$ref": "#/$defs/vector"},
+        "source": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    }
+  }
+}

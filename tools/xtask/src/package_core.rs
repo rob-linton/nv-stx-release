@@ -207,14 +207,16 @@ pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
     f
 }
 
+/// The unit types the core package ships. `.socket` carries the `nv-stx-provider@.socket` template (SEAM-19 §3.9).
+const UNIT_SUFFIXES: [&str; 4] = [".service", ".path", ".slice", ".socket"];
+
 fn is_unit(name: &str) -> bool {
-    [".service", ".path", ".slice"]
-        .iter()
-        .any(|s| name.ends_with(s))
+    UNIT_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
 /// The package entries: the binaries, their records and SBOMs, and `packaging/core/` laid out per SEAM-19 §3.9.
-/// A unit file other than `.service`, `.path` or `.slice` (a timer, for one) is refused (SEAM-19 INV-DEP-49).
+/// A unit file other than `.service`, `.path`, `.slice` or `.socket` (a timer, for one) is refused (SEAM-19
+/// INV-DEP-49).
 pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
     let mut e = Vec::new();
     for ((bin, _), o) in CORE_BINARIES.iter().zip(d) {
@@ -317,7 +319,7 @@ pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
     for n in names {
         if !is_unit(&n) {
             bail!(
-                "{}/{n}: the core package ships only .service, .path and .slice units (SEAM-19 §3.5, INV-DEP-49)",
+                "{}/{n}: the core package ships only .service, .path, .slice and .socket units (SEAM-19 §3.5, INV-DEP-49)",
                 units.display()
             );
         }
@@ -831,6 +833,43 @@ pub(crate) mod tests {
         std::fs::write(dir.join("systemd/nv-stx-gc.timer"), b"[Timer]\n").unwrap();
         let e = layout(&dir, &three()).unwrap_err().to_string();
         assert!(e.contains("INV-DEP-49"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_socket_unit_is_shipped_and_other_types_are_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-package-core-socket-{}", std::process::id()));
+        scratch_tree(&dir);
+        std::fs::write(
+            dir.join("systemd/nv-stx-provider@.socket"),
+            b"[Socket]\nIPAccounting=yes\n",
+        )
+        .unwrap();
+        let entries = layout(&dir, &three()).unwrap();
+        assert!(
+            entries.iter().any(|e| matches!(e, Entry::File { path, .. }
+                if path == "/usr/lib/systemd/system/nv-stx-provider@.socket")),
+            "the socket template is not laid out"
+        );
+        // DENY: each type outside the list, one at a time
+        for bad in [
+            "nv-stx-x.mount",
+            "nv-stx-x.automount",
+            "nv-stx-x.target",
+            "nv-stx-x.socket.bak",
+        ] {
+            scratch_tree(&dir);
+            std::fs::write(dir.join("systemd").join(bad), b"[Unit]\n").unwrap();
+            let e = layout(&dir, &three()).unwrap_err().to_string();
+            assert!(e.contains("INV-DEP-49"), "{bad}: {e}");
+        }
+        // the shipped tree carries the provider socket template
+        assert!(
+            packaging()
+                .join("systemd/nv-stx-provider@.socket")
+                .is_file()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

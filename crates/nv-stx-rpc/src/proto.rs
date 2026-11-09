@@ -156,6 +156,10 @@ pub struct Hello {
     /// Ephemeral public key, Unix-domain sessions only.
     #[prost(bytes = "vec", tag = "21")]
     pub cap_key_share: Vec<u8>,
+    /// (D36 (c), feature bit 20) The most windows a single-shot PutObject may post before `Accepted`: a Storage
+    /// acceptor's HELLO only, at most [`crate::hello::MAX_EARLY_WINDOWS`]; 0 = none.
+    #[prost(uint32, tag = "22")]
+    pub max_early_windows: u32,
 }
 
 /// `HELLO_ACK` (0x02). `Debug` is written by hand: `permit_key` is a secret (SEAM-08 0.6 §3.6 rule 14).

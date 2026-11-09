@@ -21,8 +21,9 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_rpc::exec::{
-    BUCKET_OPERATION_CREATE, BUCKET_OPERATION_DELETE, BUCKET_OPERATION_DELETE_POLICY,
-    BUCKET_OPERATION_PUT_POLICY,
+    BUCKET_OPERATION_CREATE, BUCKET_OPERATION_CREATE_GRANT, BUCKET_OPERATION_DELETE,
+    BUCKET_OPERATION_DELETE_POLICY, BUCKET_OPERATION_PUT_POLICY, BUCKET_OPERATION_PUT_VERSIONING,
+    BUCKET_OPERATION_REVOKE_GRANT,
 };
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -207,6 +208,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             name: name.to_vec(),
             bucket: Vec::new(),
             document: Vec::new(),
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         Ok(self.adapter.render_success(
@@ -242,28 +245,61 @@ impl<C: MonotonicClock> Pipeline<C> {
         d: Delete<'_, '_>,
         write: BucketWrite,
     ) -> Result<S3Response, S3Error> {
+        // a create's grant argument and a revoke's (WP-D2-05 task 2 PR-2); empty for every other write
+        let (mut release_digest, mut grant_id) = (Vec::new(), Vec::new());
+        // `None`: a CreateDestinationGrant, rendered from the grant storage minted
         let (operation, wire_op, target_op, document, outcome) = match write {
             BucketWrite::Delete => (
                 cap_op::DELETE_BUCKET,
                 BUCKET_OPERATION_DELETE,
                 px::BUCKET_OP_DELETE,
                 Vec::new(),
-                SuccessOutcome::DeleteBucket,
+                Some(SuccessOutcome::DeleteBucket),
             ),
             BucketWrite::PutPolicy(doc) => (
                 cap_op::PUT_BUCKET_POLICY,
                 BUCKET_OPERATION_PUT_POLICY,
                 px::BUCKET_OP_PUT_POLICY,
                 doc,
-                SuccessOutcome::PutBucketPolicy,
+                Some(SuccessOutcome::PutBucketPolicy),
             ),
             BucketWrite::DeletePolicy => (
                 cap_op::DELETE_BUCKET_POLICY,
                 BUCKET_OPERATION_DELETE_POLICY,
                 px::BUCKET_OP_DELETE_POLICY,
                 Vec::new(),
-                SuccessOutcome::DeleteBucketPolicy,
+                Some(SuccessOutcome::DeleteBucketPolicy),
             ),
+            // S4.6 slice 1: the one-byte state; storage's version-lifecycle provider decides it
+            BucketWrite::PutVersioning(status) => (
+                cap_op::PUT_BUCKET_VERSIONING,
+                BUCKET_OPERATION_PUT_VERSIONING,
+                px::BUCKET_OP_PUT_VERSIONING,
+                vec![status.wire()],
+                Some(SuccessOutcome::PutBucketVersioning),
+            ),
+            // WP-D2-05 task 2 PR-2: the release digest CP-021 read; storage mints the grant ID
+            BucketWrite::CreateGrant(digest) => {
+                release_digest = digest.to_vec();
+                (
+                    cap_op::CREATE_DESTINATION_GRANT,
+                    BUCKET_OPERATION_CREATE_GRANT,
+                    px::BUCKET_OP_CREATE_GRANT,
+                    Vec::new(),
+                    None,
+                )
+            }
+            // WP-D2-05 task 2 PR-2: the grant CP-021 parsed; storage revokes it only if it is this bucket's
+            BucketWrite::RevokeGrant(grant) => {
+                grant_id = grant.as_bytes().to_vec();
+                (
+                    cap_op::REVOKE_DESTINATION_GRANT,
+                    BUCKET_OPERATION_REVOKE_GRANT,
+                    px::BUCKET_OP_REVOKE_GRANT,
+                    Vec::new(),
+                    Some(SuccessOutcome::RevokeDestinationGrant),
+                )
+            }
         };
         let peer = exec.peer();
         let scope = *d.authority.scope();
@@ -319,9 +355,31 @@ impl<C: MonotonicClock> Pipeline<C> {
             name: Vec::new(),
             bucket: bucket.bucket.as_bytes().to_vec(),
             document,
+            release_digest,
+            grant_id,
         };
-        exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
-        Ok(self.adapter.render_success(outcome, &d.header.request_id))
+        let done = exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
+        // WP-D2-05 task 2 PR-2: storage's minted grant is present exactly for a create (SEAM-08 BucketDone.grant_id)
+        let rendered = match outcome {
+            Some(outcome) if done.grant_id.is_empty() => {
+                Some(self.adapter.render_success(outcome, &d.header.request_id))
+            }
+            Some(_) => None,
+            None => <[u8; 16]>::try_from(done.grant_id.as_slice())
+                .ok()
+                .and_then(|b| nv_stx_types::id::DestinationGrantId::from_bytes(b).ok())
+                .map(|g| {
+                    let text = g.to_text();
+                    self.adapter.render_success(
+                        SuccessOutcome::CreateDestinationGrant { grant_id: &text },
+                        &d.header.request_id,
+                    )
+                }),
+        };
+        rendered.ok_or_else(|| {
+            tracing::error!("a bucket Completed whose grant ID does not match the write sent");
+            S3Error::code(err::ERR_INTERNAL)
+        })
     }
 }
 
@@ -365,6 +423,30 @@ impl<C: MonotonicClock> Pipeline<C> {
             Err(S3Error::code(err::ERR_FEATURE_NOT_INSTALLED))
         }
     }
+
+    /// S4.6 slice 1: PutBucketVersioning's `VersioningConfiguration`, read through CP-021's validator under the
+    /// re-fetched grant `key` (`put_bucket_versioning_args` bounded it at 1 KiB), its named digest checked over the
+    /// whole body first (SEAM-07 INV-S3-20), then parsed by CP-021.
+    ///
+    /// # Errors
+    /// The body's [`S3Error`]; `400 BadDigest` for a body that does not match its named digest; CP-021's
+    /// `parse_versioning` refusals.
+    pub(super) async fn versioning_body<R: AsyncBufRead + Unpin>(
+        &self,
+        p: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        header: &MetaHeader,
+        key: &dyn nv_stx_s3::sigv4::SigningKeyProvider,
+        body: &mut R,
+    ) -> Result<nv_stx_cp_021_s3::bucket::VersioningStatus, S3Error> {
+        let args = nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(p)?;
+        let validator = self.adapter.body_validator(p, ev, key)?;
+        let document = read_body(p, header, validator, body).await?;
+        if let Some(digest) = &args.digest {
+            nv_stx_cp_021_s3::delete::check_digest(digest, &document)?;
+        }
+        nv_stx_cp_021_s3::bucket::parse_versioning(&document)
+    }
 }
 
 /// Which write [`Pipeline::bucket_write`] sends.
@@ -375,6 +457,12 @@ pub(super) enum BucketWrite {
     PutPolicy(Vec<u8>),
     /// DeleteBucketPolicy: the bucket's document becomes the owner-only one.
     DeletePolicy,
+    /// PutBucketVersioning (S4.6 slice 1) with the `Status` CP-021's parser accepted.
+    PutVersioning(nv_stx_cp_021_s3::bucket::VersioningStatus),
+    /// CreateDestinationGrant (WP-D2-05 task 2 PR-2) of the release digest CP-021's head check read.
+    CreateGrant([u8; 32]),
+    /// RevokeDestinationGrant (WP-D2-05 task 2 PR-2) of the grant CP-021's head check parsed.
+    RevokeGrant(nv_stx_types::id::DestinationGrantId),
 }
 
 /// What one DeleteBucket carries past its bucket decision and `from_s3`.

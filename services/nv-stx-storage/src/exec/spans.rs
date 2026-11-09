@@ -76,8 +76,10 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Part(_)) => "upload_part",
         Some(Kind::Upload(_)) => "upload",
         Some(Kind::Complete(_)) => "complete",
+        Some(Kind::Metadata(_)) => "tagging",
         Some(Kind::Bucket(_)) => "bucket",
         Some(Kind::Principal(_)) => "principal",
+        Some(Kind::WriterLock(_)) => "writer_lock",
         None => "unknown",
     }
 }
