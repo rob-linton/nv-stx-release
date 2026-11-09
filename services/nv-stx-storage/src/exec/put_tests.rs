@@ -486,6 +486,20 @@ impl Publish for Pub {
         }
     }
 
+    // a scripted W1 marks the bucket limited, so the gated reserve runs (and answers the script)
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        let _ = (ctx, bucket);
+        Ok(match self.w1 {
+            None => None,
+            Some(W1::Decide(q)) => Some(q.ceiling),
+            Some(W1::Refuse(_) | W1::Ambiguous) => Some(u64::MAX),
+        })
+    }
+
     async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
         self.released
             .borrow_mut()

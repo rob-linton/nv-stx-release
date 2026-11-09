@@ -50,7 +50,7 @@ use nv_stx_rpc::proto::exec::stream_event::Event;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
-use nv_stx_types::id::{CommitId, IdEntropy};
+use nv_stx_types::id::{BucketId, CommitId, IdEntropy};
 
 use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
@@ -279,6 +279,19 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         out
     }
 
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = quota::admitted_local(self.0, ctx, bucket)
+            .await
+            .map(|q| q.map(|q| q.ceiling));
+        t.end("cp019.quota_ceiling", out.is_ok());
+        out
+    }
+
     async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
         let t = super::spans::Timer::start();
         let out = quota::release(self.0, req).await;
@@ -386,6 +399,14 @@ impl Publish for MdBackground {
         req: &ReserveRequest<'_>,
     ) -> Result<Option<QuotaCommit>, NvStxError> {
         self.port().quota_reserve(req).await
+    }
+
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        self.port().quota_ceiling(ctx, bucket).await
     }
 
     async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
@@ -587,6 +608,13 @@ fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
 ) -> Result<(), PutRefused> {
     #[cfg(feature = "bed-config-source")]
     if let Some(b) = bench {
+        // SEAM-21 R1/R6 (#1743-stack pilot review HIGH 1): the bucket gate is taken only for a LIMITED bucket. An
+        // unlimited bucket's PUTs never queue behind each other: a read-only probe without the gate, and no reserve
+        // (it would answer `None`). A limit set after the probe does not count this PUT, as for one set between W1
+        // and E8 (R2). A probe that fails takes the gated reserve below, which fails closed.
+        if !rt.block_on(put.quota_limited(publisher)) {
+            return Ok(());
+        }
         let gate = b.ack.quota_gate(put.read_scope().1);
         let mut pending = gate
             .lock()

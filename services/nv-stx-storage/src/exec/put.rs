@@ -121,6 +121,17 @@ pub(crate) trait Publish {
         let _ = req;
         Ok(None)
     }
+    /// SEAM-21 slice 2 R1/R6 (`nv_stx_object_io::pipeline::quota::admitted_local`): the bucket's finite
+    /// `logical_total_bytes` ceiling, `None` when it is not limited; a read-only probe that takes no gate. A port without
+    /// a metadata store limits nothing.
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        let _ = (ctx, bucket);
+        Ok(None)
+    }
     /// SEAM-21 slice 2 R5 (`nv_stx_object_io::pipeline::quota::release`): returns a refused or aborted PUT's
     /// reservation. A port without a metadata store holds none.
     async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
@@ -676,6 +687,18 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// QuotaExceeded) when the PUT's growth does not fit; an ID-mint failure; the store's failure class. An ambiguous
     /// W1 commit is answered `MD_AUTHORITY_UNAVAILABLE` (the PUT is definitely not published) and its reservation,
     /// if it landed, is released with the others ([`Self::release_quota`]).
+    /// SEAM-21 R1/R6: whether this PUT's bucket has a finite `logical_total_bytes` ceiling (a multipart part never
+    /// reserves). A failed probe answers `true`, so the caller takes the gated reserve, which fails closed.
+    pub(crate) async fn quota_limited<Pb: Publish>(&self, publisher: &Pb) -> bool {
+        if self.part.is_some() {
+            return false;
+        }
+        !matches!(
+            publisher.quota_ceiling(&self.ctx, self.req.bucket).await,
+            Ok(None)
+        )
+    }
+
     pub(crate) async fn reserve_quota<Pb: Publish>(
         &mut self,
         publisher: &Pb,
