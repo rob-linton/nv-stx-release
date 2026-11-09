@@ -88,7 +88,8 @@ fn ct_err_01_registered_overrides_equal_the_seam20_table() {
 }
 
 /// ADM is a partial domain: ordinals 6 and 8 (the two approved `http = 429` codes), and since SEAM-21 slice 1 (bucket
-/// limits) 14, 15 and 19, are registered until SEAM-21's own fragment adds the rest. Each registered code's ordinal is
+/// limits) 14, 15 and 19, and since slice 2 (quota enforcement) 1 and 12, are registered until SEAM-21's own fragment
+/// adds the rest. Each registered code's ordinal is
 /// its row position in the SEAM-21 §6.1 table, read from the seam document (not from the fragment), so no ordinal can
 /// take another row's place.
 #[test]
@@ -100,8 +101,10 @@ fn ct_err_01_adm_registers_its_codes_at_their_table_positions() {
     assert_eq!(
         adm,
         vec![
+            (1, "ADM_QUOTA_EXCEEDED"),
             (6, "ADM_RATE_LIMITED"),
             (8, "ADM_PREAUTH_BUDGET"),
+            (12, "ADM_RESERVATION_FENCED"),
             (14, "ADM_DIMENSION_UNSUPPORTED"),
             (15, "ADM_DIMENSION_UNKNOWN"),
             (19, "ADM_LIMIT_ENCODING_INVALID"),
@@ -123,6 +126,20 @@ fn ct_err_01_adm_registers_its_codes_at_their_table_positions() {
             .unwrap_or_else(|| panic!("{name} is not a SEAM-21 §6.1 row"));
         assert_eq!(usize::from(ordinal), pos + 1, "{name}: ordinal vs §6.1 row");
     }
+}
+
+/// SEAM-21 slice 2: a quota refusal renders S3 `403 QuotaExceeded` (SEAM-21 §6.1 row 1's S3 column, the kind default,
+/// no per-code override) and never a retryable 503; a fenced reservation stays non-retryable (row 12).
+#[test]
+fn adm_quota_exceeded_renders_403_quota_exceeded() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    let q = NvStxError::builder(lookup_name("ADM_QUOTA_EXCEEDED").unwrap().code()).build();
+    assert_eq!(q.kind(), ErrorKind::QuotaExceeded);
+    let m = to_s3(&q, S3Resource::Object);
+    assert_eq!((m.code, m.http), ("QuotaExceeded", 403));
+    let f = lookup_name("ADM_RESERVATION_FENCED").unwrap();
+    assert_eq!(f.kind(), ErrorKind::Fenced);
+    assert_eq!(f.retry_allowed(), &[nv_stx_errors::RetryClass::No]);
 }
 
 /// The RPC `ErrorStatus` carries code and kind, never a status, and the CLI exit is the kind's: the override reaches

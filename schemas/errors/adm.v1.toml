@@ -88,3 +88,35 @@ message        = "The limit is not a valid tri-state value."
 status         = "active"
 since          = "1.0"
 source         = "[ARCH] (ADMIN §6 L210); SEAM-21 §6.1 row 19 (malformed tri-state or sentinel value; INV-ADM-16); SEAM-20 §3.6 ADM row"
+
+# SEAM-21 slice 2 (logical_total_bytes enforced per bucket: W1 reservation, E8 conversion): the two codes the quota path
+# raises, at their §6.1 table positions. Kinds and retries are SEAM-20 §3.6's ADM rows. No `s3` field: the S3 rendering
+# is the kind's default (SEAM-20 §3.20): `quota_exceeded` is 403 QuotaExceeded, the §6.1 S3 column (the
+# `TooManyBuckets` rendering for `bucket_count` waits for that dimension's enforcement). IO_QUOTA (SEAM-05 §6 row 17)
+# stays held: a growth found at commit raises ADM_QUOTA_EXCEEDED, whose kind, retry and S3 rendering are row 17's.
+
+[[code]]
+name           = "ADM_QUOTA_EXCEEDED"
+ordinal        = 1
+kind           = "quota_exceeded"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "adm.quota_exceeded"
+message        = "The request would exceed a configured quota."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (MVP §6 L458); SEAM-21 §6.1 row 1 (a ceiling or grant cannot admit the amount; OD-ADM-01); SEAM-20 §3.6 ADM row"
+
+[[code]]
+name           = "ADM_RESERVATION_FENCED"
+ordinal        = 12
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "adm.reservation_fenced"
+message        = "The quota reservation was released before the commit."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-21 §6.1 row 12 (holder fenced or reservation released before commit; abandon); SEAM-20 §3.6 ADM row"
