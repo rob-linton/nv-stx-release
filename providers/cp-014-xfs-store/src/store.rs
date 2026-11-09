@@ -1026,7 +1026,7 @@ impl XfsStore {
         &self,
         scope: &StoreScope,
     ) -> Result<Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>, PfError> {
-        self.scan_object_meta(scope, false)
+        self.scan_object_meta(scope, false, &std::collections::BTreeSet::new())
             .map(|s| s.metas)
             .map_err(|e| e.error)
     }
@@ -1064,7 +1064,30 @@ impl XfsStore {
         &self,
         scope: &StoreScope,
     ) -> Result<ObjectMetaScan, ReplayScanError> {
-        self.scan_object_meta(scope, true)
+        self.scan_object_meta(scope, true, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::scan_object_meta_bounded`], except that a stop the caller names in `quarantine` (a
+    /// [`ReplayScanError::stop`]'s `(segment_id, offset)` its replay refused on consecutive attempts) does not stop the
+    /// scan: it is reported in [`ObjectMetaScan::quarantined`] and the scan goes on.
+    /// - A record of the trusted chain this reader cannot accept (or a segment header, at offset 0): it and everything
+    ///   after it in its segment are quarantined, since its span is not trusted (as after a resync); the carriers
+    ///   before it are listed. The region's `len` is 0: from `offset` to the segment's end.
+    /// - A carrier whose OBJECT_META or IDs do not decode: only its span is quarantined, and the scan goes on in its
+    ///   segment.
+    ///
+    /// Nothing is cut or rewritten, and the segment stays out of `scanned` (off the floor), so every start reports it
+    /// again: never a silent absence (SEAM-04 §3.19 step 3).
+    ///
+    /// # Errors
+    /// As [`Self::scan_object_meta_bounded`], for every stop not named in `quarantine`.
+    #[cfg(feature = "object-meta")]
+    pub fn scan_object_meta_bounded_quarantining(
+        &self,
+        scope: &StoreScope,
+        quarantine: &std::collections::BTreeSet<([u8; 16], u64)>,
+    ) -> Result<ObjectMetaScan, ReplayScanError> {
+        self.scan_object_meta(scope, true, quarantine)
     }
 
     #[cfg(feature = "object-meta")]
@@ -1072,6 +1095,7 @@ impl XfsStore {
         &self,
         scope: &StoreScope,
         use_floor: bool,
+        quarantine: &std::collections::BTreeSet<([u8; 16], u64)>,
     ) -> Result<ObjectMetaScan, ReplayScanError> {
         use crate::lane::{ReplayEnd, scan_segment_for_replay};
         use crate::replay_floor::{FloorState, read_floor};
@@ -1105,6 +1129,8 @@ impl XfsStore {
             }
             let scan = scan_segment_for_replay(self.root.as_fd(), &alloc, &id, self.reg.as_ref())
                 .map_err(plain)?;
+            // a stop the caller quarantined: reported, never settled, never cut (SEAM-04 §3.19 step 3)
+            let mut held = false;
             match scan.end {
                 ReplayEnd::Clean => {}
                 // SEAM-04 INV-PF-13: an incomplete write is absent, never listed and never a failed start
@@ -1118,6 +1144,15 @@ impl XfsStore {
                     offset,
                     code,
                 }),
+                ReplayEnd::Unsupported { offset, .. } if quarantine.contains(&(id, offset)) => {
+                    out.quarantined.push(ScanRegion {
+                        segment_id: id,
+                        offset,
+                        len: 0,
+                        record_id: None,
+                    });
+                    held = true;
+                }
                 ReplayEnd::Unsupported { offset, code } => {
                     return Err(ReplayScanError {
                         error: NvStxError::builder(code).build(),
@@ -1130,8 +1165,11 @@ impl XfsStore {
                 }
             }
             let Some(header) = scan.header else {
-                // a torn header block: created, never durable, so it holds nothing to replay (settled)
-                out.scanned.push(id);
+                // a torn header block: created, never durable, so it holds nothing to replay (settled); a quarantined
+                // header holds unknown records, so it is never settled
+                if !held {
+                    out.scanned.push(id);
+                }
                 continue;
             };
             // SEAM-04 INV-PF-09: a segment of another tenant or namespace is never read for this scope (nor settled)
@@ -1150,14 +1188,31 @@ impl XfsStore {
                     }),
                 };
                 let c = r.carrier;
+                let (Ok(record_id), Ok(security_domain), Ok(staging_lease_id), Ok(meta)) = (
+                    RecordId::from_bytes(r.record_id),
+                    SecurityDomainId::from_bytes(header.security_domain_id),
+                    StagingLeaseId::from_bytes(r.staging_lease_id),
+                    ObjectMetaV1::decode(&r.object_meta),
+                ) else {
+                    if quarantine.contains(&(id, r.locator.offset)) {
+                        out.quarantined.push(ScanRegion {
+                            segment_id: id,
+                            offset: r.locator.offset,
+                            len: u64::from(r.locator.span_len),
+                            record_id: Some(r.record_id),
+                        });
+                        held = true;
+                        continue;
+                    }
+                    return Err(malformed());
+                };
                 // SEAM-04 INV-PF-11: the record verified complete; these are the values its receipt carried
                 let receipt = DurabilityReceipt {
                     receipt_version: RECEIPT_VERSION,
-                    record_id: RecordId::from_bytes(r.record_id).map_err(|_| malformed())?,
+                    record_id,
                     tenant: scope.tenant,
                     namespace: scope.namespace,
-                    security_domain: SecurityDomainId::from_bytes(header.security_domain_id)
-                        .map_err(|_| malformed())?,
+                    security_domain,
                     node: self.cfg.node,
                     locator: r.locator,
                     allocation_generation: scope.allocation_generation,
@@ -1170,12 +1225,10 @@ impl XfsStore {
                     qualification: self.cfg.qualification,
                     sync_seq: 0,
                     writer_epoch: header.writer_epoch,
-                    staging_lease_id: StagingLeaseId::from_bytes(r.staging_lease_id)
-                        .map_err(|_| malformed())?,
+                    staging_lease_id,
                     provider_digest: self.cfg.provider_digest,
                     scope_capability: scope.capability,
                 };
-                let meta = ObjectMetaV1::decode(&r.object_meta).map_err(|_| malformed())?;
                 out.metas.push((meta, receipt));
             }
             let region = |r: &crate::lane::ReplayRegion| ScanRegion {
@@ -1186,7 +1239,8 @@ impl XfsStore {
             };
             // never silent: a segment with damage, quarantined records or an unverified tail is reported, and stays
             // unsettled (never on the floor) so every start reports it again until an operator acts or it is reclaimed
-            let unsettled = !scan.damaged.is_empty()
+            let unsettled = held
+                || !scan.damaged.is_empty()
                 || !scan.quarantined.is_empty()
                 || matches!(scan.end, ReplayEnd::TailUnverified { .. });
             out.damaged.extend(scan.damaged.iter().map(region));

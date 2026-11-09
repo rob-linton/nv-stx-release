@@ -755,6 +755,10 @@ pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
     )
 }
 
+/// Option (A): how many consecutive start-replay attempts one record must fail permanently before it is quarantined.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const POISON_ATTEMPTS: u32 = 3;
+
 /// Option (A), S6.22 (XO, review M3 raised to HIGH): runs the start's crash replay until one attempt succeeds and
 /// answers its value; never gives up. Each failure logs one ERROR with its code and attempt, then waits
 /// `pause(attempt)`.
@@ -762,30 +766,61 @@ pub(crate) fn start_replay_pause(attempt: u32) -> Duration {
 /// Until it returns, the data path is not served: every write is refused with the retryable
 /// `MD_AUTHORITY_UNAVAILABLE` (`replay_write_gate`, a 503 as during a quorum loss), and META reads refuse too. A storage
 /// that reported READY therefore never sits with a replay given up: a TiKV or PD blip at start only delays the data
-/// path. A failure retrying cannot fix (a record the replay cannot accept) logs its ERROR at every attempt, never
-/// silently.
+/// path.
+///
+/// The retry is split (XO follow-up to review M3: one poison record must never hold a node's writes for ever). Each
+/// attempt runs with the set of records quarantined so far. A failure that names one record (`ReplayFailure::record`:
+/// permanent, that record's own) on [`POISON_ATTEMPTS`] consecutive attempts quarantines that record: the next attempt,
+/// run at once, reports it and never publishes it, its bytes stay on the pool, its segment stays off the replay floor
+/// (so every later start reports it again), and the replay goes on. Any other failure (transient, or not a record's
+/// own) keeps the backoff and resets the count, so a transient fault never quarantines a record.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn replay_until_done<T>(
-    mut attempt: impl FnMut() -> Result<T, NvStxError>,
+    mut attempt: impl FnMut(
+        &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+    ) -> Result<T, super::bench_replay::ReplayFailure>,
     pause: impl Fn(u32) -> Duration,
 ) -> T {
+    let mut quarantine = std::collections::BTreeSet::new();
+    let mut streak: Option<(super::bench_replay::RecordAt, u32)> = None;
     let mut n = 0u32;
     loop {
-        match attempt() {
+        match attempt(&quarantine) {
             Ok(v) => {
                 if n > 0 {
                     tracing::info!(
                         failed_attempts = n,
+                        quarantined = quarantine.len(),
                         "BENCH REPLAY: the crash replay finished after a retry; the data path is served now"
                     );
                 }
                 return v;
             }
-            Err(e) => {
+            Err(f) => {
                 n = n.saturating_add(1);
+                streak = match (f.record, streak) {
+                    (Some(at), Some((prev, k))) if prev == at => Some((at, k.saturating_add(1))),
+                    (Some(at), _) => Some((at, 1)),
+                    (None, _) => None,
+                };
+                if let Some((at, k)) = streak
+                    && k >= POISON_ATTEMPTS
+                {
+                    quarantine.insert(at);
+                    streak = None;
+                    tracing::error!(
+                        code = %f.error.code(),
+                        segment = %at.0.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                        offset = at.1,
+                        attempts = k,
+                        "BENCH REPLAY: a record refused permanently on consecutive start attempts is quarantined: \
+                         never published, its bytes kept, its segment off the replay floor; the replay goes on"
+                    );
+                    continue;
+                }
                 let wait = pause(n);
                 tracing::error!(
-                    code = %e.code(),
+                    code = %f.error.code(),
                     attempt = n,
                     retry_in_ms = wait.as_millis(),
                     "BENCH REPLAY: the crash replay failed; no write or META read is served until it succeeds \

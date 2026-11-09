@@ -762,6 +762,62 @@ fn break_reserved(pool: &Pool, r: &DurabilityReceipt, reseal: bool) {
     f.write_all(&p).unwrap();
 }
 
+/// XO follow-up to the promotion's review M3: a stop the caller quarantined (refused on consecutive start attempts)
+/// no longer stops the scan. ALLOW: the carriers before it are listed and it is reported in `quarantined` (len 0: to
+/// the segment's end, whose records are not trusted past it); the segment stays off the floor and nothing is cut.
+/// DENY: a quarantine entry naming another offset changes nothing, and the stop still stops the scan.
+#[test]
+fn a_quarantined_stop_is_reported_and_the_scan_goes_on() {
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let w: Vec<(DurabilityReceipt, ObjectMetaV1)> = {
+        let st = store(&pool, 0x91, TARGET);
+        let v = (0..3)
+            .map(|n| {
+                let (r, m) = put(&st, n, 6000, true);
+                (r, m.unwrap())
+            })
+            .collect();
+        st.quiesce_zero_ahead();
+        v
+    };
+    let seg = w[1].0.locator.segment_id;
+    let path = seg_file(&pool, &seg);
+    break_reserved(&pool, &w[1].0, true);
+    let broken = std::fs::read(&path).unwrap();
+    // DENY: another offset of the same segment quarantines nothing
+    let other = std::collections::BTreeSet::from([(seg, w[0].0.locator.offset)]);
+    let e = store(&pool, 0x92, TARGET)
+        .scan_object_meta_bounded_quarantining(&sc, &other)
+        .unwrap_err();
+    assert_eq!(
+        e.stop.map(|s| (s.segment_id, s.offset)),
+        Some((seg, w[1].0.locator.offset))
+    );
+    // ALLOW: the stop's own (segment, offset) quarantines it and the scan answers
+    let q = std::collections::BTreeSet::from([(seg, w[1].0.locator.offset)]);
+    let scan = store(&pool, 0x93, TARGET)
+        .scan_object_meta_bounded_quarantining(&sc, &q)
+        .unwrap();
+    assert_eq!(
+        scan.metas
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect::<Vec<_>>(),
+        vec![w[0].1.clone()],
+        "only the carriers before the quarantined record"
+    );
+    assert_eq!(
+        scan.quarantined
+            .iter()
+            .map(|q| (q.segment_id, q.offset, q.len, q.record_id))
+            .collect::<Vec<_>>(),
+        vec![(seg, w[1].0.locator.offset, 0, None)]
+    );
+    assert!(!scan.scanned.contains(&seg), "never settled");
+    assert_eq!(std::fs::read(&path).unwrap(), broken, "nothing cut");
+}
+
 #[test]
 fn an_unsupported_record_stops_the_scan_with_its_report_and_a_torn_one_does_not() {
     let pool = pool();

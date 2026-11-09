@@ -1310,7 +1310,7 @@ fn a_failed_start_replay_is_retried_and_writes_open_only_after_it_publishes_ever
     md.head_fails.set(1);
     let mut attempts = 0u32;
     let n = replay_until_done(
-        || {
+        |_| {
             attempts += 1;
             let e = replay_write_gate(Some(&put), false).expect_err("no write while replaying");
             assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -1318,6 +1318,7 @@ fn a_failed_start_replay_is_retried_and_writes_open_only_after_it_publishes_ever
                 &md,
                 vec![meta(BUCKET, b"a", 1, 100), meta(BUCKET, b"b", 2, 101)],
             )
+            .map_err(Into::into)
         },
         |_| Duration::from_micros(50),
     );
@@ -1329,4 +1330,109 @@ fn a_failed_start_replay_is_retried_and_writes_open_only_after_it_publishes_ever
     assert_eq!(start_replay_pause(1), Duration::from_secs(1));
     assert_eq!(start_replay_pause(3), Duration::from_secs(4));
     assert_eq!(start_replay_pause(40), Duration::from_secs(30));
+}
+
+fn run_quarantining(
+    md: &Md,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &BTreeSet<super::bench_replay::RecordAt>,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    super::bench_replay::replay_namespace_quarantining(
+        md,
+        &live(),
+        metas,
+        &dl,
+        &mut ids,
+        &mut |_| false,
+        quarantine,
+    )
+}
+
+/// XO follow-up to the promotion's review M3: one record the replay can never accept (its principal does not decode,
+/// `IO_INTEGRITY_FAILURE`, retry class `after_change`) fails three start attempts in a row, is then quarantined, and
+/// the fourth attempt publishes every other answered PUT and ends: writes open. Its segment stays off the replay floor
+/// (so every later start reports it again), and nothing of it is published.
+#[test]
+fn a_poison_record_is_quarantined_after_three_attempts_and_everything_else_publishes() {
+    use super::bench_ack::{POISON_ATTEMPTS, replay_until_done, replay_write_gate};
+    use super::bench_replay::floor_may_advance;
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    let (mut poison, poison_receipt) = meta(BUCKET, b"b", 2, 101);
+    poison.principal = vec![0xFF; 8];
+    let poison_at = (
+        poison_receipt.locator.segment_id,
+        poison_receipt.locator.offset,
+    );
+    let metas = vec![
+        meta(BUCKET, b"a", 1, 100),
+        (poison, poison_receipt),
+        meta(BUCKET, b"c", 3, 102),
+    ];
+    let mut attempts = 0u32;
+    let mut seen: Vec<usize> = Vec::new();
+    let n = replay_until_done(
+        |q| {
+            attempts += 1;
+            seen.push(q.len());
+            assert!(replay_write_gate(Some(&put), false).is_err());
+            let r = run_quarantining(&md, metas.clone(), q);
+            if let Err(f) = &r {
+                assert_eq!(f.error.code(), io::IO_INTEGRITY_FAILURE);
+                assert_eq!(f.record, Some(poison_at), "the failure names its record");
+            }
+            r
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(attempts, POISON_ATTEMPTS + 1);
+    assert_eq!(
+        seen,
+        vec![0, 0, 0, 1],
+        "quarantined after three refusals in a row"
+    );
+    assert_eq!((n.quarantined, n.published, n.current), (1, 1, 1));
+    let keys: Vec<Vec<u8>> = md.published.borrow().iter().map(|p| p.0.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![b"a".to_vec(), b"c".to_vec()],
+        "the poison is never published"
+    );
+    assert!(!floor_may_advance(&n), "its segment stays off the floor");
+    assert!(replay_write_gate(Some(&put), true).is_ok(), "writes open");
+}
+
+/// The other half: a record whose step fails only transiently (a metadata blip on its head read, five attempts in a
+/// row) is retried with the backoff and never quarantined; it publishes once the store answers.
+#[test]
+fn a_transient_fault_on_a_record_never_quarantines_it() {
+    use super::bench_ack::replay_until_done;
+    let md = Md::default();
+    md.head_fails.set(5);
+    let mut seen: Vec<usize> = Vec::new();
+    let n = replay_until_done(
+        |q| {
+            seen.push(q.len());
+            let r = run_quarantining(&md, vec![meta(BUCKET, b"k", 1, 100)], q);
+            if let Err(f) = &r {
+                assert_eq!(f.record, None, "a transient failure names no record");
+            }
+            r
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(seen, vec![0; 6], "retried five times, nothing quarantined");
+    assert_eq!((n.quarantined, n.published), (0, 1));
 }

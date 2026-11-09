@@ -585,15 +585,18 @@ impl ExecHost {
     /// Answers the namespaces of the pool (the lock sweep's scopes).
     ///
     /// # Errors
-    /// A scan, read or replay failure (the caller retries it; the data path is not served until one attempt succeeds).
+    /// A scan, read or replay failure (the caller retries it; the data path is not served until one attempt succeeds),
+    /// naming the record when it is that record's own and permanent. A record in `quarantine` is reported, never
+    /// published, and does not stop the replay.
     #[cfg(feature = "bed-config-source")]
     fn bench_replay(
         &self,
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
         upto: Option<u64>,
-    ) -> Result<Vec<NamespaceScope>, NvStxError> {
-        use super::bench_replay::{MdReplay, deadline, replay_namespace};
+        quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+    ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
+        use super::bench_replay::{MdReplay, deadline, replay_namespace_quarantining};
         use nv_stx_kernel::ids::{self, Storage};
         use nv_stx_types::id::{
             AuditEventKind, BucketId, IdEntropy, NamespaceId, OutboxEventKind, TenantId,
@@ -614,7 +617,7 @@ impl ExecHost {
             }
             let read = replay_read_scope(a, cap)?;
             let scan_started = std::time::Instant::now();
-            let scan = scan_replay(store, &read, &scope)?;
+            let scan = scan_replay(store, &read, &scope, quarantine)?;
             let scan_ms = scan_started.elapsed().as_millis();
             // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
             // wall clock says after the restart (seeded before anything is served); E5: the floor's bound stands in
@@ -673,7 +676,7 @@ impl ExecHost {
             let found = metas.len();
             let replay_started = std::time::Instant::now();
             let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
-            let n = replay_namespace(
+            let n = replay_namespace_quarantining(
                 &port,
                 &live,
                 metas,
@@ -686,6 +689,7 @@ impl ExecHost {
                     ))
                 },
                 &mut wait,
+                quarantine,
             )?;
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
             // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
@@ -695,9 +699,11 @@ impl ExecHost {
                 tracing::warn!(
                     namespace = %scope.namespace,
                     refused = n.refused,
+                    quarantined = n.quarantined,
                     segments = scanned.len(),
                     "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, or a bucket not \
-                     Active); their segments stay off the replay floor and every start replays them again"
+                     Active) or quarantined; their segments stay off the replay floor and every start replays them \
+                     again"
                 );
             }
             tracing::warn!(
@@ -715,6 +721,7 @@ impl ExecHost {
                 settled = n.settled,
                 refused = n.refused,
                 withdrawn = n.withdrawn,
+                replay_quarantined = n.quarantined,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
         }
@@ -809,7 +816,7 @@ impl DataSink for ExecHost {
             // both run on their own thread: this one is inside the runtime, where `block_on` panics. A failed attempt is
             // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
             let (scopes, upto) = super::bench_ack::replay_until_done(
-                || {
+                |quarantine| {
                     std::thread::scope(|s| {
                         s.spawn(|| {
                     // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
@@ -837,11 +844,11 @@ impl DataSink for ExecHost {
                             None => b.tso_unavailable(),
                         }
                     }
-                    let scopes = self.bench_replay(pool.store(), &allocations, upto)?;
-                    Ok::<_, NvStxError>((scopes, upto))
+                    let scopes = self.bench_replay(pool.store(), &allocations, upto, quarantine)?;
+                    Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
                 })
                 .join()
-                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
+                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build().into()))
                     })
                 },
                 super::bench_ack::start_replay_pause,
@@ -1113,27 +1120,40 @@ fn segment_hex(id: &[u8; 16]) -> String {
 ///
 /// # Errors
 /// The scan's: a record CP-014 cannot accept although its framing verified is logged with its segment and offset (the
-/// SEAM-04 §3.19 step 3 report) and stops the start; a torn tail never does.
+/// SEAM-04 §3.19 step 3 report) and stops this attempt, naming the record (once it stopped [`POISON_ATTEMPTS`] attempts
+/// in a row it is in `quarantine` and stops none); a torn tail never does.
+///
+/// [`POISON_ATTEMPTS`]: super::bench_ack::POISON_ATTEMPTS
 #[cfg(feature = "bed-config-source")]
 fn scan_replay(
     store: &nv_stx_cp_014_xfs_store::store::XfsStore,
     read: &StoreScope,
     scope: &NamespaceScope,
-) -> Result<nv_stx_cp_014_xfs_store::store::ObjectMetaScan, NvStxError> {
+    quarantine: &std::collections::BTreeSet<super::bench_replay::RecordAt>,
+) -> Result<nv_stx_cp_014_xfs_store::store::ObjectMetaScan, super::bench_replay::ReplayFailure> {
     use nv_stx_cp_014_xfs_store::replay_floor::FloorState;
-    let scan = store.scan_object_meta_bounded(read).map_err(|e| {
-        if let Some(s) = e.stop {
-            tracing::error!(
-                namespace = %scope.namespace,
-                segment = %segment_hex(&s.segment_id),
-                offset = s.offset,
-                code = %s.code,
-                "BENCH REPLAY: a record whose framing verified cannot be accepted; the start stops with this report \
-                 and the segment is left as it is (SEAM-04 recovery: never cut, never rewritten)"
-            );
-        }
-        e.error
-    })?;
+    let scan = store
+        .scan_object_meta_bounded_quarantining(read, quarantine)
+        .map_err(|e| {
+            if let Some(s) = e.stop {
+                tracing::error!(
+                    namespace = %scope.namespace,
+                    segment = %segment_hex(&s.segment_id),
+                    offset = s.offset,
+                    code = %s.code,
+                    "BENCH REPLAY: a record whose framing verified cannot be accepted; this attempt stops with this \
+                     report and the segment is left as it is (SEAM-04 recovery: never cut, never rewritten)"
+                );
+            }
+            let record = e
+                .stop
+                .filter(|_| !super::bench_ack::transient(&e.error))
+                .map(|s| (s.segment_id, s.offset));
+            super::bench_replay::ReplayFailure {
+                error: e.error,
+                record,
+            }
+        })?;
     match &scan.floor {
         FloorState::Loaded(f) => tracing::info!(
             namespace = %scope.namespace,
@@ -1202,7 +1222,8 @@ fn scan_replay(
             segment = %segment_hex(&q.segment_id),
             offset = q.offset,
             len = q.len,
-            "BENCH REPLAY: quarantined: reached by resync, not provable; never published (an acknowledged PUT here is \
+            "BENCH REPLAY: quarantined: reached by resync (not provable), or refused permanently on consecutive start \
+             attempts (len 0: to the segment's end); never published, bytes kept (an acknowledged PUT here is \
              reported, not replayed)"
         );
     }

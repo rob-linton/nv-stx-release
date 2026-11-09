@@ -21,7 +21,7 @@
 //! single node): `super::route_put::COMMIT_CLOCK`, monotonic within a process and seeded at start from the newest
 //! `committed_at_ns` the scan found and the floor's bound for the segments it skipped (E3, E5), never raw wall time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{Deadline, NvStxError, err, io, md};
@@ -200,6 +200,9 @@ pub(crate) struct Replayed {
     pub(crate) refused: u64,
     /// Answered PUTs whose marker was already `Abandoned`: lost, and reported.
     pub(crate) withdrawn: u64,
+    /// Answered PUTs whose record was refused permanently on consecutive start attempts: never published, bytes kept,
+    /// reported (XO follow-up to review M3).
+    pub(crate) quarantined: u64,
 }
 
 /// S6.20 E5 (XO, review M2 raised to HIGH): whether the segments a start's replay read may join the replay floor.
@@ -209,7 +212,12 @@ pub(crate) struct Replayed {
 /// reads them again and publishes it once its stand-in or bucket is live: it is never settled behind the client's
 /// back. A meta refused for good (another namespace's bucket) only costs that namespace's scan at each start.
 pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
-    n.refused == 0
+    n.refused == 0 && n.quarantined == 0
+}
+
+/// A 16-byte ID in lower-case hex, for the log.
+fn hex16(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
@@ -250,11 +258,55 @@ fn named(m: &ObjectMetaV1) -> Result<Named, NvStxError> {
 pub(crate) fn replay_namespace(
     port: &dyn ReplayPort,
     live: &RecoveryLive,
-    mut metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
     deadline: &dyn Fn() -> Deadline,
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
     wait: &mut dyn FnMut(u32) -> bool,
 ) -> Result<Replayed, NvStxError> {
+    replay_namespace_quarantining(port, live, metas, deadline, ids, wait, &BTreeSet::new())
+        .map_err(|f| f.error)
+}
+
+/// Where a record sits on its pool: its segment and offset (a [`DurabilityReceipt`] locator's, or a scan stop's).
+pub(crate) type RecordAt = ([u8; 16], u64);
+
+/// A failed start replay; `record` names the one record it failed on when that failure is permanent (retrying cannot
+/// fix it: not [`super::bench_ack::transient`]) and belongs to that record alone, else `None`.
+#[derive(Debug)]
+pub(crate) struct ReplayFailure {
+    pub(crate) error: NvStxError,
+    pub(crate) record: Option<RecordAt>,
+}
+
+impl From<NvStxError> for ReplayFailure {
+    fn from(error: NvStxError) -> Self {
+        Self {
+            error,
+            record: None,
+        }
+    }
+}
+
+fn record_at(receipt: &DurabilityReceipt) -> RecordAt {
+    (receipt.locator.segment_id, receipt.locator.offset)
+}
+
+/// [`replay_namespace`], except that a meta whose carrier is in `quarantine` (refused permanently on consecutive start
+/// attempts, [`super::bench_ack::replay_until_done`]) is never replayed: it is counted in [`Replayed::quarantined`]
+/// and logged at ERROR, its bytes stay on the pool, and the replay goes on with the next meta.
+///
+/// # Errors
+/// As [`replay_namespace`]; [`ReplayFailure::record`] names the meta's carrier when the failure is its own and
+/// permanent.
+pub(crate) fn replay_namespace_quarantining(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    mut metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    deadline: &dyn Fn() -> Deadline,
+    ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+    wait: &mut dyn FnMut(u32) -> bool,
+    quarantine: &BTreeSet<RecordAt>,
+) -> Result<Replayed, ReplayFailure> {
     // R2: per key in answer order, so the newest answered write ends current whatever the scan order
     metas.sort_by(|(a, _), (b, _)| {
         (a.bucket, &a.key, a.committed_at_ns).cmp(&(b.bucket, &b.key, b.committed_at_ns))
@@ -290,17 +342,40 @@ pub(crate) fn replay_namespace(
             continue;
         }
         slow = slow.saturating_add(1);
+        let at = record_at(&receipt);
+        if quarantine.contains(&at) {
+            // XO follow-up to review M3: refused permanently on consecutive start attempts; never published, bytes kept
+            tracing::error!(
+                namespace = %live.scope.namespace,
+                segment = %hex16(&at.0),
+                offset = at.1,
+                bucket = %hex16(&m.bucket),
+                generation = %hex16(&m.generation),
+                commit_id = %hex16(&m.commit_id),
+                "BENCH REPLAY: quarantined: an answered PUT's record was refused permanently on consecutive start \
+                 attempts; never published, its bytes kept, the replay goes on (reported at every start)"
+            );
+            out.quarantined = out.quarantined.saturating_add(1);
+            continue;
+        }
         // a conflict (the lock of a publication the crash cut short, #1503 crash test of 8 November 2026) is waited
         // out: the object's whole step is taken again (R3: idempotent), never skipped; every other error fails closed
         let mut attempt = 0u32;
         loop {
+            // an ID draw failure is the process's own, never the record's
+            let mut ids_failed = false;
+            let mut tracked = || {
+                ids().inspect_err(|_| {
+                    ids_failed = true;
+                })
+            };
             match replay_one(
                 port,
                 live,
                 m.clone(),
                 receipt.clone(),
                 deadline,
-                ids,
+                &mut tracked,
                 &mut out,
             ) {
                 Ok(()) => break,
@@ -313,7 +388,13 @@ pub(crate) fn replay_namespace(
                         "BENCH REPLAY: a conflict (a crashed publication's lock); the object is taken again"
                     );
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let permanent = !ids_failed && !super::bench_ack::transient(&e);
+                    return Err(ReplayFailure {
+                        error: e,
+                        record: permanent.then_some(at),
+                    });
+                }
             }
         }
     }
