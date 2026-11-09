@@ -2748,12 +2748,24 @@ mod tests {
         // A drive that already reports reliability degraded at the baseline is not run on.
         let fx = Fx::new("cw-baseline", ASIC_BELOW_CUT);
         let mut env = fx.env();
-        env.nvme_loop = cw_series(&fx, "smart-cw-base", 0b100, None);
         // The kernel-log reader records its PID: an early abort must still end it (no `journalctl -f` left behind).
+        // It publishes the PID by rename, so the file is whole or absent, and the smart-log stand-in gives the
+        // baseline only once the file exists: the abort always comes after the reader is known to run. Under load the
+        // abort could otherwise kill the reader before `echo` wrote the file, and `/proc/` of an empty PID always
+        // exists (backstop-20261109T010005Z).
         let pid_file = fx.dir.join("klog.pid");
+        let p = pid_file.display();
         env.journalctl = fx.script(
             "klog-pid",
-            &format!("echo $$ > '{}'; exec sleep 600", pid_file.display()),
+            &format!("echo $$ > '{p}.tmp' && mv '{p}.tmp' '{p}'; exec sleep 600"),
+        );
+        let smart = cw_series(&fx, "smart-cw-base", 0b100, None);
+        env.nvme_loop = fx.script(
+            "smart-after-klog",
+            &format!(
+                "while [ ! -e '{p}' ]; do sleep 0.01; done; exec '{}' '{}'",
+                smart[0], smart[1]
+            ),
         );
         let mut d = fx.def(&["sleep", "20"], 30);
         d.on_throttle = OnThrottle::Label;
@@ -2766,9 +2778,14 @@ mod tests {
             },
             "DENY at the baseline: {r:?}"
         );
-        let pid = fs::read_to_string(&pid_file).expect("the reader started");
+        let raw = fs::read_to_string(&pid_file)
+            .expect("the reader published its PID before the baseline");
+        let pid: u32 = raw
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("the reader's PID file holds {raw:?}: {e}"));
         assert!(
-            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            !Path::new(&format!("/proc/{pid}")).exists(),
             "kernel-log reader {pid} outlived the guard"
         );
         // PRESERVE: in label mode an ordinary throttle signal (a kernel temp_warn) still only labels the run.
