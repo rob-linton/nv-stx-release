@@ -267,6 +267,9 @@ impl core::fmt::Debug for CapKeyShare {
     }
 }
 
+// SEAM-18 INV-TEL-07: the ephemeral private share is key material
+impl nv_stx_telemetry::scope::NeverEmit for CapKeyShare {}
+
 impl SessionCapKey {
     /// The key the session code derived after HELLO_ACK.
     pub fn new(key_id: u32, key: [u8; 32]) -> Self {
@@ -357,6 +360,9 @@ impl core::fmt::Debug for SessionCapKey {
             .finish_non_exhaustive()
     }
 }
+
+// SEAM-18 INV-TEL-07: the session capability key is key material
+impl nv_stx_telemetry::scope::NeverEmit for SessionCapKey {}
 
 /// The holder a token is for (SEAM-14 §3.15, 0.12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
