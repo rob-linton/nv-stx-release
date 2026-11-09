@@ -65,6 +65,7 @@ const DEVICES_APPROVE: &str = "console:devices.approve";
 const DEVICES_ADMIN: &str = "console:devices.admin";
 const DEV_SESSION: &str = "dev.session";
 const ADMINISTRATORS_ADMIN: &str = "console:administrators.admin";
+const TRUST_ADMIN: &str = "console:trust.admin";
 const PACKAGES_IMPORT: &str = "console:packages.import";
 const PACKAGES_ADMIN: &str = "console:packages.admin";
 const JOBS_RUN: &str = "console:jobs.run";
@@ -137,6 +138,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("GET", "/v1/system/device-groups/*", DEVICES_READ, true),
     row("*", "/v1/system/device-groups", DEVICES_ADMIN, false),
     row("*", "/v1/system/device-groups/*", DEVICES_ADMIN, false),
+    // WP-D3-29 task 4 (D329t-R1): S/trust, GET and PUT, never a read
+    row("*", "/v1/system/trust", TRUST_ADMIN, false),
     // WP-D3-29 task 2: the package sources; no row is a read, so console.read-only holds none
     row("*", "/v1/system/package-sources", SOURCES_ADMIN, false),
     row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
@@ -180,6 +183,13 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         false,
     ),
     row("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+    // WP-D3-29 (§3.16.4): evicting one entry is `console:packages.admin`, never a read
+    row(
+        "DELETE",
+        "/v1/system/package-cache/*",
+        PACKAGES_ADMIN,
+        false,
+    ),
     // WP-D1-02 slice 1 (§3.22): a job's create, list and detail are `console:jobs.run`; its per-card states are
     // `console:jobs.read`, a read
     row("GET", "/v1/system/deployment-jobs", JOBS_RUN, false),
@@ -422,6 +432,8 @@ mod tests {
         ("GET", "/dev/v1/sessions", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x", DEV_SESSION, false),
+        ("GET", "/v1/system/trust", TRUST_ADMIN, false),
+        ("PUT", "/v1/system/trust", TRUST_ADMIN, false),
         ("GET", "/dev/v1/sessions/ds_x/os-actions", DEV_SESSION, true),
         (
             "POST",
@@ -520,6 +532,12 @@ mod tests {
             "/v1/system/deployment-jobs/dj_x/devices",
             JOBS_READ,
             true,
+        ),
+        (
+            "DELETE",
+            "/v1/system/package-cache/sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            PACKAGES_ADMIN,
+            false,
         ),
     ];
 
