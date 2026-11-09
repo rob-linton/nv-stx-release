@@ -1,0 +1,27 @@
+#!/bin/sh
+# SEAM-19 §3.4 (OD-DEP-06): the static NSS records of the 1,024 worker slots [1000000, 1001023]. Installed by the
+# storage release at /usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb, root:root 0755, and run only by the
+# root oneshot nv-stx-worker-slots.service at boot, with no argument (the argument is the tests' output directory).
+#
+# For each slot it writes the userdb drop-ins nss-systemd reads in-process (kit wp-m0-15-tierp2, window r3):
+# nvstx-w-<uid>.user and .group, 0644, and the numeric symlinks <uid>.user and <uid>.group. uid = gid; home /; shell
+# nologin; no group membership and no other field. Nothing else writes /run/userdb: not nv-stx-storage, not a
+# launcher, and releasing a slot removes nothing. The range must equal nv_stx_config::worker_slots and the polkit
+# rule 50-nv-stx-worker.rules (the test worker_slot_records checks all three).
+set -eu
+umask 022
+dir=${1:-/run/userdb}
+first=1000000
+last=1001023
+
+install -d -m 0755 "$dir"
+n=$first
+while [ "$n" -le "$last" ]; do
+    name="nvstx-w-$n"
+    printf '{"userName":"%s","uid":%s,"gid":%s,"realName":"nv-stx worker slot %s","homeDirectory":"/","shell":"/usr/sbin/nologin"}\n' \
+        "$name" "$n" "$n" "$n" > "$dir/$name.user"
+    printf '{"groupName":"%s","gid":%s}\n' "$name" "$n" > "$dir/$name.group"
+    ln -sfn "$name.user" "$dir/$n.user"
+    ln -sfn "$name.group" "$dir/$n.group"
+    n=$((n + 1))
+done
