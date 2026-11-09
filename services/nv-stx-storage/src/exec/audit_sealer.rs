@@ -562,7 +562,7 @@ impl AuditSealer {
                         Ok(Sealed::Batch(n, last_order)) => {
                             run.batches = run.batches.saturating_add(1);
                             run.events = run.events.saturating_add(n);
-                            // SEAM-18 INV-TEL-02 (E3b-3): the reserve's acks are this committed cursor, nothing else
+                            // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this committed cursor, nothing else
                             self.reserve.sealed(ns, p, last_order);
                             hint = None;
                             self.set_skip(ns, p, None);
