@@ -362,8 +362,33 @@ requested by SEAM-18 0.10 §13).
   | 2 | `local.node.claim` | `POST /local/v1/node/claim` (§3.10.5) |
   | 3 | `local.node.claim_info` | `POST /local/v1/node/claim-info` (§3.10.5) |
   | 4 | `package.upload` | `POST /v1/system/plugin-packages/uploads` and its session routes (chunks, `complete`, `DELETE` of a session; §3.14.2): the `action` of the J1 `ext.package.verified` / `ext.package.rejected` / `ext.package.upload_aborted` records (SEAM-18 kinds 0x00080001-0x00080003, SEAM-16) |
+  | 5 | `local.development.enable` | `POST /local/v1/development/enable` (agent.admin.local; in code since #1027) |
+  | 6 | `local.development.disable` | `POST /local/v1/development/disable` (agent.admin.local) |
+  | 7 | retired, never assigned | none |
   | 8 | `auth.sessions.create` | `POST /v1/auth/sessions` |
   | 9 | `auth.sessions.delete_current` | `DELETE /v1/auth/sessions/current` |
+  | 10 | `system.console_bindings.create` | `POST /v1/system/console-bindings` (#1103) |
+  | 11 | `system.trust.update` | `PUT /v1/system/trust` (#1230) |
+  | 12 | `local.trust.reprovision` | `POST /local/v1/trust/reprovision` (agent.admin.local; #1249) |
+  | 13 | `system.console_bindings.revoke` | console (C1, nv-stx4) |
+  | 14 | `system.console_bindings.delete` | console |
+  | 15 | `console.enrollment_grants.create` | console |
+  | 16 | `console.enrollment_grants.revoke` | console |
+  | 17 | `console.enrollment_grants.redeem` | console (consumed and mismatch) |
+  | 18 | `system.console_bindings.update_delegation` | console |
+  | 19 | `auth.sessions.expire` | none: a session's expiry (sweep or first refused use) |
+  | 20 | `me.login_credentials.change` | `POST /v1/me/login-credentials` |
+  | 21 | `system.registered_devices.desired_state.update` | `PUT /v1/system/registered-devices/{device_id}/desired-state` |
+  | 22 | `core.enable` | none: the offline `nv-stxctl core enable` (SEAM-19), no API route |
+  | 23 | `dev.sessions.start` | `POST /dev/v1/sessions/{ds}/start` (PDK console; `con.dev_session.started`; #1303 via combined B 6685fa674) |
+  | 24 | `dev.sessions.invalidate` | none: the PDK console's epoch fence on a card's HELLO (`con.dev_session.invalidated`, system actor; #1303) |
+
+  [PROPOSED] (SEAM-17 owner ruling, lane nv-stx3, 8 November 2026; the full register) Codes 13-21 are assigned to
+  in-flight PRs; whoever merges second renumbers and updates this row. Codes are append-only and never reused.
+  Finding: main's `core_audit.rs` writes `ACTION_CORE_ENABLE = 1` for `dep.core.enabled`, which collides with 1
+  `unrouted`; core.enable takes 22, and the one-line code change (with a test that pins the action) is owed by lane
+  nv-stx3. Records already journalled keep their bytes, and a reader tells them apart by kind (`dep.core.enabled`
+  against `mgt.local_only.refused`).
 
   Later rows take the next free code in the order they are added (§13). The other `LocalOnly` routes (`GET
   /local/v1/development`, `POST /local/v1/audit/external-evidence`, `POST /local/v1/recovery/policy`) get theirs
@@ -1297,6 +1322,13 @@ agent unit's service state, read over its existing operator session, and on a co
 }
 ```
 
+[PROPOSED] (#1387, lane nv-stx3) API-B04's member of `features` follows the hosted CP-023 provider (role
+`product_admin`; `host_facts` from the supervisor's `ProviderState`). When CP-023 is not hosted the member is
+`unavailable` with `feature_not_installed`. When it is hosted but down, the member is `unavailable` with
+`provider_unavailable`, `missing` names `product_admin`, and it is never reported as served or not installed. When
+it is running, the member has the row's own state, `planned` (API-B04 has no rows yet), with no `code` and no
+`missing`.
+
 [PROPOSED] When a single-card development profile is active, `profile.single_node_development` lists the
 limitations from MVP §3 L232 as stable codes: `no_node_failure_tolerance`, `no_independent_successor`,
 `single_publisher`, `no_production_durability`, `direct_ingress_without_haproxy`; and, on fsp01,
@@ -1622,7 +1654,7 @@ pub struct UploadSession {
 
 | Step | Request | Rule [PROPOSED unless tagged] |
 |---|---|---|
-| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time |
+| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code |
 | Chunk | `PUT .../uploads/{upload_id}/chunks/{offset}`; headers `Content-Length`, `nv-stx-chunk-sha256: <hex>` | `offset + len ≤ total_size`; `len ≤ max_chunk_bytes`; digest checked before the range is recorded; identical overlapping bytes → 200 (idempotent); different bytes → 409 kind `state_conflict` (`MGT_UPLOAD_RANGE_CONFLICT`); at most 4 concurrent chunk writes per session |
 | Inspect | `GET .../uploads/{upload_id}` | Returns `received` ranges so a client resumes by digest and offset [ARCH] (MVP §15 L1033) |
 | Complete | `POST .../uploads/{upload_id}/complete` + `Idempotency-Key` | 202 + operation; requires full coverage; verifies whole-artifact digest, then layout/extraction safety, target/ABI, signatures/provenance under the current mode policy [ARCH] (DIST §4 L117-L121); result is a `StagedArtifact` record, nothing is installed |
@@ -2523,9 +2555,9 @@ any TCP listener returns `not_found` for them. Every request carries a `DevBindi
 
 ```rust
 pub struct DevBinding {
-    pub node_id: NodeId, pub binding_generation: u64, pub principal: PrincipalRef,
+    pub node_id: NodeId, pub binding_generation: NonZeroU64, pub principal: PrincipalId, // SEAM-02 0x000F (T6 ruling)
     pub dev_session_id: DevSessionId,         // SEAM-02 0x001D "ds_..."; PDK session ID (D)
-    pub development_epoch: DevelopmentEpoch,  // must equal the current epoch, else kind fenced (DEP_MODE_EPOCH_STALE)
+    pub development_epoch: DevelopmentEpoch,  // must equal the current epoch, else kind fenced (CON_MODE_EPOCH_STALE, SEAM-23 §3.12 check 8)
     pub grant_id: Option<DebugGrantId>,       // SEAM-02 0x001E "db_..."; required for process-affecting operations
     pub ttl_ms: u32,                          // 1 000-900 000 (≤ 15 min); relative: the card computes a monotonic
                                               // deadline at receipt (SEAM-23 §3.11.1 key 12, INV-CON-42; SEAM-14
@@ -2554,6 +2586,21 @@ pub struct DebugGrant {
 | `dev.workspace.reset` / `reseed` | Replace the disposable workspace; preserves identity, binding, revocation floors [ARCH] (PDE §2 L37) | session |
 | `dev.bundles.capture` | Card-side contribution to a reproduction bundle | session |
 
+[PROPOSED] As built (#1313 T6c and #1316 T6d, WP-D1-01, lane nv-stx4; on main through combined B 6685fa674; nv-stx3's
+rulings of 8 November 2026; `services/nv-stx-agent/src/mgmt/console/dev.rs`, `nv-stx-console-proto` `envelope.rs`):
+- **One table.** The card's `DEV_OPS` is the one list of the `dev.*` operations it serves.
+  - The SEAM-23 §3.12 checks dispatch only a listed op, in group `dev`.
+  - `dev.capabilities.get` answers exactly the table's names.
+  - The reads `dev.capabilities.get` and `dev.state.snapshot` need no grant and are not audited.
+- **`dev.capabilities.get`** answers dCBOR `{1: [* tstr] ops, 2: [* uint] debug, 3: [* tstr] faults}`. Each list is
+  strictly ascending, and every op starts with `dev.`.
+- **`dev.state.snapshot`** answers `{1 binding_generation ≥ 1, 2 credential_generation ≥ 1, 3 delegation_revision,
+  4 key_epoch, 5 mode (SEAM-19 code 0-4), 6 development_epoch ≥ 1, 7 journal_high_seq, ? 8 loaded_core (32-byte
+  SHA-256)}`: the binding as the journal holds it at the request, plus the mode and epoch that check 8 just read.
+  - The decoder refuses a zero generation or epoch, a mode outside 0-4 and a digest that is not 32 bytes.
+  - `DevBinding.grant_id` is an untyped `Option<Id128>` in code, because its kind `DebugGrantId` is retired (q78). The
+    sketch above keeps the old type until SEAM-02 rules.
+
 Live core stepping is not a channel operation: it uses on-demand GDB (the same `debug-tool` `gdbserver`, SEAM-19
 §3.22) over authenticated SSH and private IPC, with no resident nv-stx debug relay, second listener or public
 debugger port [ARCH] (ADMIN §9.5 L340-L342; DIST §2.1 L61; PDE §4 L87); debugger choice [PROPOSED] (operator
@@ -2580,6 +2627,27 @@ adapter use the same operations (ADMIN §9.5 L338; MVP §20 L1532-L1534; CPD §6
 | Debug sessions | `D/debug-sessions` create/list/detail/attach/stop | `dev.grants.*`, `dev.processes.*`, `dev.profiles.*`, `dev.dumps.*` |
 | Failure control | `D/faults` create/list/detail/remove | `dev.faults.*` |
 | Reproduction/export | `D/checkpoints`, `D/bundles` create/list/detail/restore/export | `dev.bundles.capture`, `dev.workspace.*` |
+| Core bootstrap records [PROPOSED] (#1227, lane nv-stx4) | `POST D/core-bootstraps`, `GET D/core-bootstraps`, `GET D/core-bootstraps/{seq}` | None: PDK console only, for a live dev session with its `core_bootstraps` operation (SEAM-23 §3.19 "Bootstrap record", family 0xC00A) |
+
+[PROPOSED] As built (#1303 T6b, #1313 T6c, #1316 T6d, WP-D1-01, lane nv-stx4; on main through combined B 6685fa674;
+`services/nv-stx-console/src/api/dev.rs`). Only a `pdk` console serves these; any other role answers the concealed 404.
+- **`POST D/start`** answers 200 with the session view. Its per-card admission, the epoch pins and the
+  `con.dev_session.started` record (audit code 23) are SEAM-23 §3.20.1's.
+- **`GET D/cards/{node_id}/capabilities`** and **`GET D/cards/{node_id}/state`** check, in order:
+  1. The caller owns the live session, it is `active`, and it pins the card. Otherwise the answer is the concealed 404.
+  2. The card has a live channel. Otherwise the answer is `CON_CHANNEL_DISCONNECTED`.
+
+  The console then sends `dev.capabilities.get` or `dev.state.snapshot` with key 14: the card, its binding generation,
+  the caller, the session, the pinned epoch, no grant and `ttl_ms` 5 000. The outcomes are:
+  - a card refusal passes through with the card's code;
+  - no answer within the TTL is `CON_REQUEST_EXPIRED`.
+
+  These are reads, so there is no C1 record.
+- **JSON.**
+  - `/capabilities` is `{ops, debug, faults}`.
+  - `/state` is `{binding_generation, credential_generation, delegation_revision, key_epoch, mode, development_epoch,
+    journal_high_seq, loaded_core}`. Every u64 is a decimal string, `mode` is the SEAM-19 `NodeMode` name, and
+    `loaded_core` is `sha256:<hex>` or `null` (the card does not report its loaded core yet).
 
 Session pin [ARCH] fields (PDE §4 L76; DIST §2.1 L55); shape [PROPOSED]:
 
@@ -3108,6 +3176,8 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 [PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.24.1:** the verbs `operations list` and `operations show <op_id>`.
 
 [PROPOSED] (#1222, lane nv-stx3) **SEAM-17 §3.24.1:** the verb `trust show` (S6-R21).
+
+[PROPOSED] (#1492 ebd125aed, lane nv-stx) **SEAM-17 §3.24.1:** the verb `me show` (`GET /v1/me`, operation `me.get`; S0.7 WP-M0-07 task 7). The table is the caller's own row of the role matrix, as key/value rows `PRINCIPAL`, `LOGIN`, `AUDIENCE`, `ROLES`, `RESTRICTED`, `SESSION` and `EXPIRES` (`tools/nv-stxctl/src/remote.rs` `me_table`). `CLI_CALLS` carries `me show` → `me.get`.
 
 #### 3.24.2 Command groups
 
@@ -4130,5 +4200,9 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | 1.0 | 7 November 2026 | §3.10.5 `claim-info`: `spki_sha256` is the lowercase hex SHA-256 of the MK certificate's SubjectPublicKeyInfo, a host without it answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing, and the 200 carries `cache-control: no-store`; §3.10.4 a non-root claim-info refusal is `mgt.local_only.refused` with action 3 in that route's own fold; §3.24 the CLI verb `sudo nv-stxctl node claim-info [--socket <path>]`, as #1038 built it (lane nv-stx4, S1.5/S1.11); [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | §3.18.2: disable answer, step names, stale-epoch 409 on upload complete, `STATUS=` text (#1056); open item on `DevelopmentModeView` `trust_domain`/`root_fingerprint` (#1060); clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1103, #1122, #1126, #1153, #1156, #1171, #1192, #1193, #1201, #1206, #1210, #1217 and #1222 (route registry and OpenAPI, capabilities and readiness, node show, health, roles and services, operations, trust show, console-binding routes): §3.2, §3.7, §3.8, §3.11, §3.12, §3.13.1, §3.14.2, §3.17.2, §3.17.3, §3.24, §3.24.1, §3.25, §3.26. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 8 November 2026 | §3.2 the `audit_code` table holds the full register, 1-22 (SEAM-17 owner ruling, lane nv-stx3: 7 retired and never assigned, 13-21 assigned to in-flight PRs, 22 `core.enable`, whose code fix from 1 is owed); §3.18.5 the `core-bootstraps` routes of #1227 (lane nv-stx4; PDK console only). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | #1260 (S1.6 S6j, lane nv-stx3): §3.12's Node row records `GET /v1/system/nodes/{node_id}/resource-ownership` (`system.nodes.resource_ownership.get`) as served, with the authority of `/roles` and 503 when no registry is attached; body SEAM-26 §3.26 view v1; CLI `node ownership list`; CT-MGT-35 counts 25. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Lane nv-stx3's pilot row of merged #1310 (S1.6 S6m): §3.12 Evidence row, `GET /v1/system/audit` (`system.audit.list`) served on agent.mgmt, node.admin, not channel-delegable in v1, query v1 `page_size` 1..=500 (default 100) and `cursor`, 422 `MGT_FIELD_INVALID` for any other parameter, the identical 400 `MGT_INVALID_CURSOR` for every bad cursor; CT-MGT-35 counts 28; CLI `system audit list`. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Lane nv-stx3's row, as SEAM-17 owner: §3.23 `GET /v1/system/metrics`, operation `system.metrics.get`, node authority, `Builtin`, `node.admin`, the SEAM-18 §3.29 text exposition format at system scope only, not channel-delegable in v1. The namespace-scoped `/metrics` stays planned with the cluster endpoint, and the registry row lands with the code. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | All via combined B 6685fa674, lane nv-stx4, except `me show`. §3.2 audit codes 23 `dev.sessions.start` and 24 `dev.sessions.invalidate` (#1303 T6b). §3.18.4: `DevBinding.principal` is `PrincipalId`, `binding_generation` is non-zero, and a stale epoch is `CON_MODE_EPOCH_STALE` (nv-stx3's T6 ruling of 8 November 2026). §3.18.4 also gains the as-built `DEV_OPS` table and the `dev.capabilities.get` / `dev.state.snapshot` bodies (#1313 T6c, #1316 T6d). §3.18.5: `D/start` and `D/cards/{node_id}/capabilities` and `/state` as built. §3.24.1: the verb `me show` (`me.get`; #1492 ebd125aed). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

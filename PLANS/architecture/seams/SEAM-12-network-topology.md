@@ -340,6 +340,19 @@ Notes:
   recovery routes (ADMIN §1.1 L40); a plugin does not need its own HTTP server or listener (PCFG L13).
 - [PROPOSED] Multiple instances of one service on one card (development: two `nv-stx-lb` processes for
   multipart-across-members tests, SEAM-07 §9) use explicit `ListenerOverride` ports; there is no automatic offset.
+- [PROPOSED] `console.pdk.local` (0x0051) as built (#1276, WP-D1-01 T7, lane nv-stx4; on main through combined B
+  6685fa674; `services/nv-stx-console/src/api/local.rs`):
+  - **Binder.** Only a `role = pdk` console binds it, and that console refuses to start when it cannot.
+  - **Socket.** `<state_dir>/run/pdk.sock` under the console's own state directory (not the card's `/run/nv-stx/`),
+    an `AF_UNIX` stream at mode 0600. It is bound through `bind_unix` (§3.4 u1-u8) from a `ListenerSpec` the console
+    builds itself (`ProfileSelected("pdk")`). The row is not yet in `net-listeners.v1.toml` or §3.3.1.
+  - **Directory.** The console creates `run/` 0700 and refuses to start unless `run/` is a directory of its own uid
+    with no group or other bits.
+  - **Peer.** A connection is served only when its sealed `SO_PEERCRED` uid (INV-NET-39) is the console's own;
+    another uid is closed with nothing served. The peer check is in addition to the console session, never instead
+    of it: the socket serves `console.api`'s routes under the same bearer rules, so a same-uid connection without a
+    valid bearer gets 401.
+  - **Not built.** The stdio form of the row.
 
 ```rust
 // crates/nv-stx-net/src/registry.rs
@@ -2255,4 +2268,5 @@ Any change to this seam updates, in the same change set (router skill `nv-stx-se
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 11 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
 | 1.0 | 8 November 2026 | §3.6 records the operator's q44 ruling R-C of 7 November 2026 20:07: kTLS for nv-stx-lb's client connections (`tls.s3`), the session keys to the kernel, the private key staying in the lb (key custody unchanged), and a recorded userspace-TLS fallback where kTLS is unavailable; not on main yet (main's `lb.s3` is userspace rustls; the kTLS path is #1184, open); clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1122, #1170 and #1171: §3.5 (the card's pre-auth create on console.api, the console_url origin note, an egress row for the card's channel dial) and §3.6 (console_server_config with an optional client verifier, ALPN on 0x0050). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | §3.3 Notes: `console.pdk.local` (0x0051) as built (#1276 WP-D1-01 T7, lane nv-stx4, on main through combined B 6685fa674). Only a pdk-role console binds it, at `<state_dir>/run/pdk.sock`, mode 0600, through `bind_unix`, with an own-uid 0700 `run/`. The peer uid must equal the console's, in addition to the session bearer. The spec is built by the console and is not yet in the registry TOML or §3.3.1. The stdio form is not built. Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

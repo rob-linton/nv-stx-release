@@ -22,9 +22,15 @@
 //!   consumption state (SEAM-23 §3.4.5, content SEAM-13 §3.6 rule 7), with the SHA-256 of its signed bytes; the signed
 //!   bytes themselves are never stored, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
+//! - `0xC010` `trust_policy` (singleton upsert; WP-D3-29 task 4): the console's `S/trust` package trust policy, the
+//!   accepted PUT body's exact bytes, re-parsed at every open ([`trust`]), JSON.
 //! - `0xC00D` `package_cache` (upsert by artifact digest; WP-D1-14 slice 7, both roles): a cached `.nvx` artifact
 //!   (SEAM-23 §3.16.4) and its target-independent precheck (§3.16.3), JSON. The bytes are `packages/cache/<hex>.nvx`,
 //!   made durable and renamed into place before this record commits; a file with no record is removed at start.
+//! - `0xC00E` `deployment_job` (upsert by `dj`; WP-D1-02 slice 1): a deployment job's frozen spec (one digest, one
+//!   card, the action), its state and how it was created (SEAM-23 §3.18.1), JSON.
+//! - `0xC00F` `device_rollout` (upsert by (`dj`, `node_id`); WP-D1-02 slice 1): one card's §3.18.2 rollout state in a
+//!   job, its wait reason or error code and the card's upload session, JSON.
 //! - `0xC00C` `audit` (append): the console's C1 audit stream (SEAM-18 §3.7; WP-D1-01 C1a, nv-stx3's rulings of 8
 //!   November 2026), each record written in the same batch as the change it records, before the answer. Payload v2:
 //!   `index u64 ‖ prev [32] ‖ event`, one canonical SEAM-18 `AuditEvent` on stream C1, the index assigned at write
@@ -32,6 +38,10 @@
 //!   SHA-256 of the previous payload; a broken chain fails the open). Payload v1 is the legacy interim JSON of WP-D1-01
 //!   task 4 (a development bed only): read explicitly as legacy, never written again, never a C1 event. Every other
 //!   family is payload v1. No secret, grant bytes or credential.
+//! - `0xC014` `cache_evicted` (append; WP-D3-29): removes the `0xC00D` entry of one artifact digest
+//!   ([`cache_evict`]), JSON. A later `0xC00D` for the digest adds the entry again.
+//! - `0xC012` `package_source` (upsert by `po`, tombstone on delete; WP-D3-29 task 2): a package source, JSON
+//!   ([`sources`]).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -57,14 +67,18 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+mod cache_evict;
 mod enrollment;
 pub(crate) mod groups;
+pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
+pub(crate) mod sources;
+pub(crate) mod trust;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
-    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DesiredInstallation, DesiredNodeConfig,
-    DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
-    DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, OsAction, OsActionKind,
-    PendingDelegation, Rec, ReceiptState, RegisteredDevice, TxnError,
+    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
+    DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevSession,
+    DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant, GrantState,
+    OsAction, OsActionKind, PendingDelegation, Rec, ReceiptState, RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -96,16 +110,29 @@ pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
+/// The console's package trust policy (`S/trust`, singleton upsert; JSON payload, WP-D3-29 task 4).
+pub(crate) const REC_TRUST_POLICY: u16 = 0xC010;
 /// A package-cache entry (SEAM-23 §3.16.4; JSON payload, WP-D1-14 slice 7), upserted by artifact digest.
 pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
+/// A deployment job (SEAM-23 §3.18.1 `deployment_job`, upsert by `dj`; JSON payload, WP-D1-02 slice 1).
+pub(crate) const REC_DEPLOYMENT_JOB: u16 = 0xC00E;
+/// One card's rollout in a job (SEAM-23 §3.18.2 `device_rollout`, upsert by (`dj`, `node_id`); JSON payload).
+pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
+/// A package-cache eviction (SEAM-23 §3.16.4; JSON payload, WP-D3-29): removes the `0xC00D` entry of its digest.
+pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
+/// A package source (SEAM-23 §3.16.1, upsert by `po`; JSON payload, WP-D3-29 task 2).
+pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
 /// The only payload version slice 1 writes or reads.
 use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
-/// The role byte of a PDK console (SEAM-23 console role).
+/// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
+pub(crate) const ROLE_PRODUCTION: u8 = 0;
+/// The role byte of a PDK console (SEAM-23 `console_role` code 1).
 pub(crate) const ROLE_PDK: u8 = 1;
 
 /// The `console_role` wire name of role byte `role` (SEAM-23: `production` | `pdk`). Only [`ROLE_PDK`] is `pdk`: any
 /// other byte reads as `production`, the role that never serves `/dev/v1`, so an unknown role is never presented as a
-/// development console. [`decode_identity`] admits only a PDK console today.
+/// development console. [`decode_identity`] admits only [`ROLE_PRODUCTION`] and [`ROLE_PDK`], so a stored identity
+/// only ever reaches this with a known byte.
 pub(crate) fn role_name(role: u8) -> &'static str {
     if role == ROLE_PDK {
         "pdk"
@@ -228,6 +255,8 @@ struct State {
     next_seq: u64,
     admins: Vec<Admin>,
     enrollment: Enrollment,
+    /// The `0xC010` trust policy ([`trust`]).
+    trust: Option<trust::StoredTrust>,
     /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
     broken: bool,
 }
@@ -308,7 +337,8 @@ fn decode_identity(p: &[u8]) -> Option<Identity> {
     let role = c.u8()?;
     let console_id = ConsoleId::from_bytes(c.id()?).ok()?;
     let realm = RealmId::from_bytes(c.id()?).ok()?;
-    (c.0.is_empty() && role == ROLE_PDK).then_some(Identity {
+    // D329a-R2: production or pdk; any other byte fails the open (unknown is refused, never read as production)
+    (c.0.is_empty() && matches!(role, ROLE_PRODUCTION | ROLE_PDK)).then_some(Identity {
         role,
         console_id,
         realm,
@@ -413,6 +443,7 @@ impl ConsoleStore {
                 next_seq: 3,
                 admins: vec![admin],
                 enrollment: Enrollment::default(),
+                trust: None,
                 broken: false,
             }),
         }))
@@ -431,6 +462,7 @@ impl ConsoleStore {
         let mut identity = None;
         let mut admins = Vec::new();
         let mut enrollment = Enrollment::default();
+        let mut trust = None;
         // the frames of the batch being read: applied only once its BATCH_END frame is read
         let mut batch: Vec<Frame> = Vec::new();
         while at < bytes.len() {
@@ -481,12 +513,22 @@ impl ConsoleStore {
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
                             | REC_DEVICE_GROUP
-                            | REC_PACKAGE_CACHE,
+                            | REC_PACKAGE_CACHE
+                            | REC_DEPLOYMENT_JOB
+                            | REC_DEVICE_ROLLOUT
+                            | REC_CACHE_EVICTED
+                            | REC_PACKAGE_SOURCE,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, f.payload_version, &f.payload)
                                 .ok_or(ConsoleStoreError::Damaged("enrollment record"))?,
                         ),
+                        (REC_TRUST_POLICY, true) => {
+                            trust = Some(
+                                trust::StoredTrust::decode(&f.payload)
+                                    .ok_or(ConsoleStoreError::Damaged("trust policy record"))?,
+                            );
+                        }
                         // a second identity, a record before the identity, or a type this build does not know (all
                         // critical)
                         _ => return Err(ConsoleStoreError::Damaged("unexpected record type")),
@@ -512,6 +554,7 @@ impl ConsoleStore {
                 next_seq: expect_seq,
                 admins,
                 enrollment,
+                trust,
                 broken: false,
             }),
         }))
@@ -615,6 +658,13 @@ impl ConsoleStore {
         s.file.write_all(&bytes).unwrap();
         s.file.sync_data().unwrap();
         s.next_seq += 1;
+    }
+
+    /// Swaps the journal's handle for a read-only one on `journal`, so the next batch's write fails as a disk would:
+    /// how a test fails a batch (the store is then broken until it is reopened).
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&self, journal: &std::path::Path) {
+        self.state.lock().unwrap().file = File::open(journal).unwrap();
     }
 
     pub(crate) const fn console_id_bytes(&self) -> [u8; 16] {

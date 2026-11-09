@@ -879,6 +879,68 @@
           "failure": { "$ref": "#/components/schemas/UploadFailure" },
           "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "description": "The upload_complete operation (S1.6 S6-R16), once the session has been completed: GET /v1/operations/{operation_id}" }
         }
+      },
+      "UpgradePlanRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/upgrades (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradePlanRequest`. Every member is required. expected_config_generation is the generation GET /v1/system/config reports, and \"0\" means no config applied yet, which matches only a node that has applied none (XO ruling on SEAM-17, 9 November 2026); a missing member is refused, never read as 0",
+        "required": ["artifact_kind", "staged_artifact_digest", "expected_core_generation", "expected_config_generation", "expected_development_epoch", "drain"],
+        "properties": {
+          "artifact_kind": { "type": "string", "enum": ["core"] },
+          "staged_artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "expected_core_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "expected_config_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "expected_development_epoch": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "drain": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode"],
+                "properties": { "mode": { "type": "string", "enum": ["not_required"] } }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode", "deadline_s"],
+                "properties": {
+                  "mode": { "type": "string", "enum": ["required"] },
+                  "deadline_s": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "UpgradeView": {
+        "type": "object",
+        "description": "A core upgrade (SEAM-17 §3.15): nv-stx-mgmt-api `upgrade::UpgradeView`, ResourceMeta flattened in (kind core_upgrade, lifecycle_state = state), the projection of the latest SEAM-19 0x8041 CoreUpgrade record. failure is present exactly in failed_before_boundary, failed_after_boundary and activation_uncertain (an outcome_unknown problem with effect unknown, reconciled by the operation)",
+        "required": ["id", "kind", "parents", "authority_scope", "authority_id", "revision", "lifecycle_state", "created_at", "updated_at", "links", "permitted_actions", "upgrade_id", "request", "state", "unsafe_boundary_passed", "checks", "from_digest", "to_digest", "signature_status", "provenance_status"],
+        "properties": {
+          "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
+          "request": { "$ref": "#/components/schemas/UpgradePlanRequest" },
+          "state": { "type": "string", "enum": ["planned", "started", "draining", "installing", "restarting", "committing", "completed", "cancelled", "failed_before_boundary", "activation_uncertain", "failed_after_boundary", "reverted_uncommitted"] },
+          "unsafe_boundary_passed": { "type": "boolean" },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "result"],
+              "properties": {
+                "name": { "type": "string" },
+                "result": { "type": "string", "enum": ["pass", "fail"] },
+                "detail": { "type": "string", "maxLength": 1024 }
+              }
+            }
+          },
+          "from_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "to_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "loaded_digest_after_restart": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "failure": { "$ref": "#/components/schemas/Problem" },
+          "signature_status": { "type": "string" },
+          "provenance_status": { "type": "string" }
+        }
       }
     },
     "responses": {

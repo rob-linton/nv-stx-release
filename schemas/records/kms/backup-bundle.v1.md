@@ -102,6 +102,14 @@ section = wrapped_bk[40] ‖ nonce[12] ‖ ciphertext ‖ tag[16]
 SEAM-22's providers, infrastructure-scope policies and `AdmissionFloor` have no source in the feasibility tool and
 have no field in layout 1; the product adds them as layout 2.
 
+**(decision)** Sources in the product export (`nv-stx-kms backup export`, `nv-stx-kms-core::backup::export`; one
+encoder, `backup::layout`, shared with the feasibility tool): `authority_id`, `epoch`, `recovery_generation`, the
+officers, `threshold` and `share_count` from the unseal manifest, which the store's `AuthorityRecord` must match;
+`sek_generation` from the `AuthorityRecord`; the AuSK `key_id` and public key from its SEK-sealed `AuskRecord`
+(family `0x01`); members: count 0, since the store has no member family (`0x02`) yet; `revocation_seq` the highest
+`RevocationRecord` sequence (family `0x30`). The header's `snapshot_term`/`snapshot_index` are the store's last
+applied stamp (`Meta/store.applied`), `(0, 0)` before the first entry.
+
 ### 4.2 Namespace plaintext, layout 1 **(decision: contents and order)**
 
 | Field | Bytes |
@@ -112,6 +120,13 @@ have no field in layout 1; the product adds them as layout 2.
 
 The tool holds key-version states only (its `lease` decides and releases no key), so layout 1 has no wrapped
 material, trust keys, namespace escrow (ARR-wrapped NSK) or rewrap campaigns; the product adds them as layout 2.
+
+**(decision)** Sources in the product export: one section per `NamespaceKeyDomainRecord` (family `0x10`, so
+`(tenant_id, namespace_id)` ascending); `security_domain_id` the domain's one security domain, all zero when it has
+none (a namespace-wide purpose, SEAM-15 §3.3, names none, so a restore re-derives each lineage's domain from its
+purpose and this field); one lineage per `KeyLineageRecord` of the namespace (`key_id` ascending) with its purpose and
+`(version, KeyVersionState code)` for versions `1..next_version`. A domain with more than one security domain, or a
+lineage outside the domain's one, cannot be carried and the export is refused (`reason=layout`) until layout 2.
 
 ## 5 Excluded
 

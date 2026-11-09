@@ -61,6 +61,7 @@ use crate::store::{Accounts, ConsoleStore};
 pub(crate) mod actions;
 pub(crate) mod admins;
 pub(crate) mod audit;
+pub(crate) mod cache_evict;
 pub(crate) mod channel;
 pub(crate) mod desired;
 pub(crate) mod dev;
@@ -68,8 +69,13 @@ pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod groups;
 pub(crate) mod issuer;
+pub(crate) mod jobs;
 pub(crate) mod local;
 pub(crate) mod packages;
+pub(crate) mod role;
+pub(crate) mod rollout;
+pub(crate) mod sources;
+pub(crate) mod trust;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -82,7 +88,7 @@ pub(crate) const MAX_CONNECTIONS: usize = 128;
 /// How often lapsed console sessions are expired and recorded.
 pub(crate) const EXPIRY_SWEEP: Duration = Duration::from_secs(60);
 
-/// Aborts its task when dropped (the server's own tasks end with it).
+/// Aborts its task when dropped (the server's own tasks, the expiry sweep and the deployment executor, end with it).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -141,6 +147,8 @@ pub(crate) struct Console {
     pub(crate) skew_ms: std::sync::atomic::AtomicU64,
     /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
     pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
+    /// The state directory, beneath which [`sources`] checks credential files (WP-D3-29 task 2).
+    state_dir: std::path::PathBuf,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -171,6 +179,12 @@ impl Console {
         &self.store
     }
 
+    /// The cached bytes' path of `artifact`, for tests that seed the package cache beside the running API.
+    #[cfg(test)]
+    pub(crate) fn cache_file(&self, artifact: &str) -> Option<std::path::PathBuf> {
+        self.packages.cache_file(artifact)
+    }
+
     /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
     /// throttle key cannot be made.
     pub(crate) fn new(
@@ -180,6 +194,7 @@ impl Console {
         name: PublicName,
         issuer: issuer::Issuer,
         packages: packages::Packages,
+        state_dir: std::path::PathBuf,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -212,6 +227,7 @@ impl Console {
             #[cfg(test)]
             skew_ms: std::sync::atomic::AtomicU64::new(0),
             refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
+            state_dir,
         })
     }
 
@@ -494,6 +510,10 @@ pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
 /// What a request is answered with.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
+    /// JSON with an `ETag` (the quoted entity tag), the `S/trust` revision ([`trust`]).
+    Tagged(u16, String, Vec<u8>),
+    /// A problem document already rendered (one with `field_errors`, [`trust`]).
+    ProblemBody(u16, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -526,6 +546,9 @@ impl Head {
 /// Serves `listener` until the task is dropped.
 pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console: Arc<Console>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // WP-D1-02: the deployment executor runs beside the listener and ends with it
+    let executor = tokio::spawn(rollout::run(Arc::clone(&console)));
+    let _stop = AbortOnDrop(executor);
     // the expiry sweep (SEAM-18 mgt.session.expired): a lapsed session is recorded within a minute even if never used
     let sweeper = Arc::clone(&console);
     let sweep = tokio::spawn(async move {
@@ -739,13 +762,18 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // WP-D1-01 T3: the one action gate. The route's SEAM-23 §11 action against the administrator's role as stored
     // now (a role change applies to the next request); refused with AUZ_DENIED before any handler runs
-    let need = actions::required(&head.method, &head.target);
+    let need = role::required(console, &head.method, &head.target);
     if need != actions::Required::OwnAccount {
         match console.store.admin_role(session.principal_id) {
             Ok(Some(role)) if actions::holds(role, need) => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // D329a-R3: a production console serves no /dev/v1 route; each answers the unknown path's concealed 404
+    // SEAM-23 INV-CON-30 OD-CON-25: production consoles never serve /dev/v1, its only unsigned-artifact ingress
+    if role::conceals_dev(console, &head.target) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     // WP-D1-04: every D/… route answers only its session's creator; anyone else, and an unknown session, is the
     // concealed 404 before any handler runs (nothing read, nothing written)
@@ -756,6 +784,14 @@ async fn route<S: AsyncRead + Unpin>(
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
     }
+    // WP-D3-29: one cache entry's eviction (its own module: it admits the session itself)
+    if let Some(rest) = head
+        .target
+        .strip_prefix(packages::PACKAGE_CACHE_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        return cache_evict::route(&head, rest, &session, console).await;
+    }
     // WP-D1-14 slice 7: the package uploads and cache
     if head
         .target
@@ -765,6 +801,19 @@ async fn route<S: AsyncRead + Unpin>(
         return packages::route(&head, body, session.principal_id.to_text(), console)
             .await
             .unwrap_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    // WP-D1-02 slice 1: the deployment jobs (SEAM-23 §3.18, §3.22)
+    if let Some(p) = jobs::path(&head.target) {
+        return match (head.method.as_str(), p) {
+            ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
+                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Err(code) => Answer::Problem(code, None),
+            },
+            ("GET", jobs::JobPath::Collection) => jobs::list(console),
+            ("GET", jobs::JobPath::Item(dj)) => jobs::get(console, dj),
+            ("GET", jobs::JobPath::Devices(dj)) => jobs::devices(console, dj),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        };
     }
     let device = head
         .target
@@ -957,6 +1006,32 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
+        ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
+        ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
+        ("GET", t) if sources::item(t).is_some() => {
+            sources::get(sources::item(t).unwrap_or_default(), console)
+        }
+        ("PATCH", t) if sources::item(t).is_some() => {
+            sources::update(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("DELETE", t) if sources::item(t).is_some() => {
+            sources::delete(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
         // the §3.4.5 unattended enrollment grants (console:devices.approve)
         ("POST", grants::ENROLLMENT_GRANTS_PATH) => grants::create(&body, &session, console).await,
         ("GET", grants::ENROLLMENT_GRANTS_PATH) => grants::list(&session, console),
@@ -968,6 +1043,9 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
+        // WP-D3-29 task 4: S/trust (console:trust.admin)
+        ("GET", trust::TRUST_PATH) => trust::get(console),
+        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
@@ -1355,6 +1433,15 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
 fn render(a: Answer) -> Option<Vec<u8>> {
     match a {
         Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
+        Answer::Tagged(status, tag, body) => Some(response(
+            status,
+            "application/json",
+            &format!("etag: {tag}\r\n"),
+            &body,
+        )),
+        Answer::ProblemBody(status, body) => {
+            Some(response(status, "application/problem+json", "", &body))
+        }
         Answer::Problem(code, status) => {
             problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
         }

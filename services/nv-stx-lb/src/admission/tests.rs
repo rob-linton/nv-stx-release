@@ -102,8 +102,8 @@ fn a_valid_bed_loads_and_derives_its_admission_ref() {
         id.admission_result, b.decision_bytes,
         "sent verbatim as HELLO admission_result"
     );
-    assert_eq!(id.signers.trust_domain(), TD);
-    assert_eq!(id.signers.cluster_id(), &CLUSTER);
+    assert_eq!(id.peers.trust_domain, TD);
+    assert_eq!(id.peers.cluster_id, CLUSTER);
     assert_eq!(id.service_cert_chain.len(), 2, "leaf and issuer");
     // the key store is the leaf's key: a proof it signs verifies under the leaf's SPKI
     let spki =
