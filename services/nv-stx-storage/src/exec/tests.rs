@@ -4189,6 +4189,105 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
+    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
+    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
+    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
+    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
+    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
+    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cp007 = root.join("plugins/cp-007-validator");
+        assert!(
+            cp007.join("Cargo.toml").is_file(),
+            "harness: {} is missing (NO DATA)",
+            cp007.display()
+        );
+        let target_dir = root.join("target/s3-8-cp007");
+        // the plugin's directory is the working directory, so rustup honours the plugins workspace's toolchain file
+        let built = std::process::Command::new("cargo")
+            .args(["build", "--offline", "--locked", "--manifest-path"])
+            .arg(cp007.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&cp007)
+            .output()
+            .unwrap_or_else(|e| panic!("harness: cargo did not start (NO DATA): {e}"));
+        assert!(
+            built.status.success(),
+            "harness: CP-007 did not build (NO DATA): {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let exe = target_dir.join("debug/nv-stx-cp-007-validator");
+        let bytes = std::fs::read(&exe).unwrap();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
+        );
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let gate = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe: exe.clone(),
+            scratch: scratch.clone(),
+            release_digest: digest,
+        })
+        .unwrap();
+        let with = |md: &[(&str, &str)]| px::PutTarget {
+            user_metadata: md
+                .iter()
+                .map(|(name, value)| px::UserMetadataEntry {
+                    name: name.as_bytes().to_vec(),
+                    value: value.as_bytes().to_vec(),
+                })
+                .collect(),
+            ..target(false)
+        };
+        let code = |r: Result<(), (RpcStatus, nv_stx_errors::ErrorCode)>| r.map_err(|(_, c)| c);
+        let ctx = put_ctx();
+        let put = |md: &[(&str, &str)]| code(run(&*gate, &ctx, &with(md)));
+        // ALLOW
+        assert_eq!(
+            put(&[("dataset-id", "ds-7"), ("classification", "internal")]),
+            Ok(())
+        );
+        assert_eq!(
+            put(&[
+                ("dataset-id", "ds-7"),
+                ("classification", "public"),
+                ("record-count", "42"),
+            ]),
+            Ok(())
+        );
+        // DENY: each kind of mismatch is CP-007's veto
+        for md in [
+            &[("classification", "public")][..],
+            &[("dataset-id", "ds-7")][..],
+            &[("dataset-id", ""), ("classification", "public")][..],
+            &[("dataset-id", "ds-7"), ("classification", "secret")][..],
+            &[
+                ("dataset-id", "ds-7"),
+                ("classification", "public"),
+                ("record-count", "-1"),
+            ][..],
+        ] {
+            assert_eq!(put(md), Err(nv_stx_errors::ext::EXT_HOOK_DENIED), "{md:?}");
+        }
+        // ALLOW after a veto: the worker still serves
+        assert_eq!(
+            put(&[("dataset-id", "ds-8"), ("classification", "restricted")]),
+            Ok(())
+        );
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
     /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
     /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
     /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
