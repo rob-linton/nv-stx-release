@@ -831,6 +831,7 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
     );
     for on in [true, false] {
         let mut v = values("wl");
+        v[OBJECT_META_ONE_SYNC_KEY] = json!(false);
         v["namespace_profiles"] = json!({ "writer_lock_acquire": on });
         assert_eq!(
             parse_t(&file(v, ROLE)).expect("valid").writer_lock_acquire,
@@ -840,6 +841,38 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
     let mut v = values("wl-bad");
     v["namespace_profiles"] = json!({"writer_lock_acquire": "yes"});
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
+}
+
+/// S6.25 hard gate (XO ruling, 9 November 2026): writer-lock acquire with one-sync on could lose an acknowledged write
+/// (only the publication checks the lock), so the start is refused. DENY: acquire on with one-sync on, explicitly or
+/// by its q76 default, is refused naming both keys and S6.25. PRESERVE: acquire on with one-sync off starts, and the
+/// default config (acquire off, one-sync on) starts as before. S6.25 slice 1 removes this test with the gate.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s625_writer_lock_acquire_with_one_sync_on_refuses_the_start() {
+    for explicit in [true, false] {
+        let mut v = values("wl-1sync");
+        if explicit {
+            v[OBJECT_META_ONE_SYNC_KEY] = json!(true);
+        }
+        v["namespace_profiles"] = json!({ "writer_lock_acquire": true });
+        let e = parse_t(&file(v, ROLE)).expect_err("both on: the start is refused");
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+        let text = e.to_string();
+        assert!(
+            text.contains(WRITER_LOCK_ACQUIRE_KEY)
+                && text.contains(OBJECT_META_ONE_SYNC_KEY)
+                && text.contains("S6.25"),
+            "{text}"
+        );
+    }
+    let mut v = values("wl-2sync");
+    v[OBJECT_META_ONE_SYNC_KEY] = json!(false);
+    v["namespace_profiles"] = json!({ "writer_lock_acquire": true });
+    let c = parse_t(&file(v, ROLE)).expect("locks on, one-sync off: starts");
+    assert!(c.writer_lock_acquire && !c.object_meta_one_sync);
+    let d = parse_t(&file(values("wl-default"), ROLE)).expect("the default config starts");
+    assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
 }
 
 /// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
