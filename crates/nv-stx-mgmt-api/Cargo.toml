@@ -18,6 +18,10 @@ serde_json = { workspace = true }
 # SEAM-18 §3.2 (CT-TEL-03): `auth::Secret` implements nv_stx_telemetry::scope::NeverEmit (the allowlisted L1 edge)
 nv-stx-telemetry = { workspace = true }
 
+[dev-dependencies]
+# tests/ct_mgt_pcfg_schema_files.rs runs schemas/config/pcfg/exact-number.v1.schema.json's own pattern (layer T use)
+regex = { workspace = true }
+
 [features]
 client = []
 dev = []
