@@ -105,6 +105,9 @@ impl core::fmt::Debug for SealedSecret {
     }
 }
 
+// SEAM-18 INV-TEL-07: the sealed S3 secret (nonce, ciphertext, tag) has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for SealedSecret {}
+
 /// An S3 credential record, stored in its namespace's policy domain (SEAM-14 §3.8).
 #[derive(Debug, Clone)]
 pub struct S3CredentialRecord {
@@ -168,6 +171,9 @@ impl core::fmt::Debug for DerivedSigningKey {
             .finish_non_exhaustive()
     }
 }
+
+// SEAM-18 INV-TEL-07: kSigning is key material; the grant has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for DerivedSigningKey {}
 
 /// Runs in nv-stx-storage beside the CP-019 broker and serves C2 `LookupCredential` (SEAM-03 §3.16).
 pub trait CredentialAuthority: Send + Sync {

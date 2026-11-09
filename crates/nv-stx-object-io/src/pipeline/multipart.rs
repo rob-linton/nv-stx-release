@@ -1056,6 +1056,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             len: a.total,
             etag: &a.etag,
             committed_at_ns: req.committed_at_ns,
+            // S6.23 A2: a Complete's head is pre-TSO (fail-closed): the key's next one-sync PUT takes two-sync once
+            tso_ordered: false,
             placement_generation: req.placement_generation,
             // R19: no whole-object digest of the assembled bytes exists (each record keeps its own CRC)
             payload_sha256: Vec::new(),
@@ -1077,6 +1079,11 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         txn.put_if_revision(&set.version_key, &set.version, None)?;
         txn.put_if_revision(&set.order_key, &set.order, None)?;
         txn.put_if_revision(&set.release_key, &set.release, None)?;
+        // S4.6: an upload stores no tags yet (CreateMultipartUpload refuses x-amz-tagging), so this is None; written
+        // here so a later upload tag set commits with its version as a PUT's does
+        if let Some((k, v)) = &set.tags {
+            txn.put_if_revision(k, v, None)?;
+        }
         let page = set.page.as_ref().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         txn.put_if_revision(&set.page_key, page, None)?;
         // SEAM-05 INV-IO-04: every page of the manifest is written in the one commit (at most 21 pages); a fresh

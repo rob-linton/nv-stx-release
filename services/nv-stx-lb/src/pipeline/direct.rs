@@ -21,12 +21,14 @@ pub(crate) fn reply(written: u64) -> String {
 
 /// An [`AsyncWrite`] whose bytes go into the client's region through a [`DirectClientWriter`], at a running offset
 /// from 0. Each `poll_write` writes the whole buffer or fails; a write that would leave the region fails with
-/// [`io::ErrorKind::InvalidInput`] and never reaches the provider.
+/// [`io::ErrorKind::InvalidInput`] and never reaches the provider. R4: each write is the child class `rdma.write` of
+/// the request (`crate::bed_spans`), from its submit to the provider until its future is ready, so a GET's line counts
+/// its RDMA writes and sums their time (the provider's bounce copy, post and reap all fall inside).
 pub(crate) struct DirectSink {
     writer: Arc<dyn DirectClientWriter>,
     region: Descriptor,
     offset: u64,
-    in_flight: Option<(WriteFuture, usize)>,
+    in_flight: Option<(WriteFuture, usize, crate::bed_spans::Timer)>,
 }
 
 impl DirectSink {
@@ -64,17 +66,20 @@ impl AsyncWrite for DirectSink {
                     "the body does not fit the client's RDMA region",
                 )));
             }
+            let timer = crate::bed_spans::Timer::start();
             let fut = this.writer.write(&this.region, this.offset, buf.to_vec());
-            this.in_flight = Some((fut, buf.len()));
+            this.in_flight = Some((fut, buf.len(), timer));
         }
-        let Some((fut, len)) = this.in_flight.as_mut() else {
+        let Some((fut, _, _)) = this.in_flight.as_mut() else {
             return Poll::Ready(Ok(0));
         };
         match fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(r) => {
-                let len = *len;
-                this.in_flight = None;
+                let Some((_, len, timer)) = this.in_flight.take() else {
+                    return Poll::Ready(Ok(0));
+                };
+                timer.end("rdma.write", r.is_ok());
                 match r {
                     Ok(()) => {
                         this.offset += len as u64;

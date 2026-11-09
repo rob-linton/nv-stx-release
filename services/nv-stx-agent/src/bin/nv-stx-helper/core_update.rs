@@ -76,8 +76,10 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(90);
 const HELPER_REFUSED: &str = "DEP_HELPER_REFUSED";
 const INSTALL_INCOMPLETE: &str = "DEP_INSTALL_INCOMPLETE";
 const ACTIVATION_UNCERTAIN: &str = "DEP_ACTIVATION_UNCERTAIN";
+/// A request naming a retired verb (`launch_debugger`, operator ruling q78): unsupported, never the shape refusal.
+const UNSUPPORTED: &str = "ERR_UNSUPPORTED";
 
-/// Why a run stopped: a `DEP_*` code, whether a restart can clear it, and a detail for the log.
+/// Why a run stopped: a `DEP_*` code (`ERR_UNSUPPORTED` for a retired verb), whether a restart can clear it, and a detail for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub(crate) code: &'static str,
@@ -183,8 +185,14 @@ pub(crate) fn core_update(p: &mut dyn Ports) -> Result<Done, Refusal> {
 }
 
 fn handle(p: &mut dyn Ports, name: &str, raw: &[u8]) -> Result<(), Refusal> {
-    let req = CoreUpdateRequest::parse(raw)
-        .map_err(|e| Refusal::refused(HELPER_REFUSED, e.to_string()))?;
+    let req = CoreUpdateRequest::parse(raw).map_err(|e| {
+        let code = if e.is_retired_verb() {
+            UNSUPPORTED
+        } else {
+            HELPER_REFUSED
+        };
+        Refusal::refused(code, e.to_string())
+    })?;
     if req.file_name() != name {
         return Err(Refusal::refused(
             HELPER_REFUSED,

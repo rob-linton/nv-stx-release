@@ -10,7 +10,7 @@
 //! | Key | Field | Rule |
 //! |---|---|---|
 //! | 1 | `artifact` | bstr, 32 bytes: the SEAM-19 `artifact_digest` |
-//! | 2 | `kind` | tstr, one of the ten SEAM-02 §3.7c `ArtifactKind` text forms |
+//! | 2 | `kind` | tstr, one of the nine SEAM-02 §3.7c `ArtifactKind` text forms |
 //! | 3 | `name` | tstr matching `^[a-z0-9-]{1,64}$` |
 //! | 4 | `version` | tstr, 5..=128 chars |
 //! | 5 | `mode` | uint, a [`Mode`] code: 1 production, 2 development |
