@@ -702,7 +702,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             return false;
         }
         let key = self.read_scope();
-        // SEAM-21 R2: only "unlimited" is served from the cache; a limited bucket's decision is the reserve's own
+        // SEAM-21 INV-ADM-01: (R2) only "unlimited" is served from the cache; a limited bucket's decision is the reserve's own
         // transaction, which re-reads the authoritative ceiling
         if ceilings.fresh_unlimited(key, now) {
             return false;

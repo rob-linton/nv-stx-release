@@ -2778,7 +2778,7 @@ impl SessionExec {
             .block_on(put_bucket_limits(self.host.meta.authority(), &req))
         {
             Ok(w) => {
-                // SEAM-21 R2: this process's next PUT into the bucket probes its ceiling again; other storage
+                // SEAM-21 INV-ADM-01: (R2) this process's next PUT into the bucket probes its ceiling again; other storage
                 // processes catch up within `QUOTA_CEILING_TTL`
                 if let (Some(tenant), Some(namespace)) =
                     (md_scope.tenant_id(), md_scope.namespace_id())

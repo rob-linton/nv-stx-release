@@ -617,7 +617,7 @@ pub(crate) fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
     now: Instant,
     #[cfg(feature = "bed-config-source")] bench: Option<&super::bench_ack::BenchPut>,
 ) -> Result<(), PutRefused> {
-    // SEAM-21 R1/R6 (#1743-stack pilot review HIGH 1): the reserve (and, under a bench start, the bucket gate) only for
+    // SEAM-21 INV-ADM-01: (R1/R6, #1743-stack pilot review HIGH 1) the reserve (and, under a bench start, the bucket gate) only for
     // a LIMITED bucket. An unlimited bucket's PUTs never queue behind each other and make no reserve (it would answer
     // `None`). SEAM-21 R2: a limit set after the probe, or less than `QUOTA_CEILING_TTL` before this PUT on another
     // process, does not count this PUT, as for one set between W1 and E8. A probe that fails takes the reserve below,

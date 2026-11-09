@@ -120,7 +120,7 @@ pub(crate) mod spans;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
-// SEAM-21 slice 2 W1: the process's cache of buckets last read as unlimited (the PUT arm skips W1 while it is fresh)
+// SEAM-21 INV-ADM-01: (slice 2 W1) the process's cache of buckets last read as unlimited (the PUT arm skips W1 while it is fresh)
 pub(crate) mod quota_cache;
 // WP-D0-13 task 6 (basic CP-017): the bed's reclaimer, fed by the PUT and DELETE arms after their commits
 #[cfg(feature = "bed-config-source")]
