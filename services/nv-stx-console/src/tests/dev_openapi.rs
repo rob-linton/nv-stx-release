@@ -234,8 +234,8 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert!(op["responses"][st.to_string()].is_object(), "{what}: {st} undocumented: {out}");
             }
         }
-        // 29 planned: debug-session `attach` was dropped (q78; SEAM-17 owner ruling, 10 November 2026)
-        assert_eq!((served, held), (22, 29));
+        // 25 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026)
+        assert_eq!((served, held), (22, 25));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);

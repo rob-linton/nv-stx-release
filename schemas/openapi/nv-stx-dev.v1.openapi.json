@@ -66,13 +66,6 @@
         "description": "A job's ID; its form is frozen with the slice that serves it",
         "schema": {"type": "string"}
       },
-      "debug_session_id": {
-        "name": "debug_session_id",
-        "in": "path",
-        "required": true,
-        "description": "A debug session's ID; its form is frozen with the slice that serves it",
-        "schema": {"type": "string"}
-      },
       "fault_id": {
         "name": "fault_id",
         "in": "path",
@@ -955,71 +948,6 @@
       "get": {
         "operationId": "dev.sessions.events.query",
         "summary": "A bounded event query (SEAM-17 §3.18.5 event queries); the path name is provisional",
-        "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        },
-        "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
-      }
-    },
-    "/dev/v1/sessions/{session_id}/debug-sessions": {
-      "parameters": [{"$ref": "#/components/parameters/session_id"}],
-      "post": {
-        "operationId": "dev.sessions.debug_sessions.create",
-        "summary": "Create a debug session (SEAM-17 §3.18.5 D/debug-sessions create)",
-        "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        },
-        "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
-      },
-      "get": {
-        "operationId": "dev.sessions.debug_sessions.list",
-        "summary": "The session's debug sessions (SEAM-17 §3.18.5 D/debug-sessions list)",
-        "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        },
-        "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
-      }
-    },
-    "/dev/v1/sessions/{session_id}/debug-sessions/{debug_session_id}": {
-      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/debug_session_id"}],
-      "get": {
-        "operationId": "dev.sessions.debug_sessions.get",
-        "summary": "One debug session (SEAM-17 §3.18.5 D/debug-sessions detail)",
-        "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        },
-        "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
-      }
-    },
-    "/dev/v1/sessions/{session_id}/debug-sessions/{debug_session_id}/stop": {
-      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/debug_session_id"}],
-      "post": {
-        "operationId": "dev.sessions.debug_sessions.stop",
-        "summary": "Stop a debug session (SEAM-17 §3.18.5 D/debug-sessions stop)",
         "responses": {
           "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
           "401": {"$ref": "#/components/responses/Problem"},
