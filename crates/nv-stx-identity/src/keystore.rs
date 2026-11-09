@@ -280,7 +280,7 @@ impl FileKeyStore {
     }
 }
 
-fn spki(pair: &EcdsaKeyPair) -> Result<Vec<u8>, KeyStoreError> {
+pub(crate) fn spki(pair: &EcdsaKeyPair) -> Result<Vec<u8>, KeyStoreError> {
     let der = pair
         .public_key()
         .as_der()

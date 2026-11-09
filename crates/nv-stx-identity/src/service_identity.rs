@@ -76,7 +76,11 @@ impl core::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-fn refused(input: &'static str, reason: impl core::fmt::Display, code: IdCode) -> LoadError {
+pub(crate) fn refused(
+    input: &'static str,
+    reason: impl core::fmt::Display,
+    code: IdCode,
+) -> LoadError {
     LoadError {
         input,
         reason: reason.to_string(),
@@ -154,7 +158,11 @@ impl ServiceIdentity {
 }
 
 /// Reads `path` as a regular file (never through a symlink) of at most `cap` bytes.
-fn read_regular(path: &Path, cap: u64, input: &'static str) -> Result<Vec<u8>, LoadError> {
+pub(crate) fn read_regular(
+    path: &Path,
+    cap: u64,
+    input: &'static str,
+) -> Result<Vec<u8>, LoadError> {
     let m = fs::symlink_metadata(path).map_err(|e| refused(input, e, IdCode::CertChainInvalid))?;
     if !m.file_type().is_file() {
         return Err(refused(

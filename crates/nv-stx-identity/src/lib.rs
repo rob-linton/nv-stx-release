@@ -18,6 +18,8 @@ pub mod decision;
 pub mod evidence;
 pub mod floors;
 pub mod keystore;
+// P5 of the product data path (XO, 10 November 2026): storage's CP-019 meta-plane credential, checked against P2's bundle
+pub mod meta_identity;
 pub mod names;
 pub mod node;
 pub mod peer_binding;
