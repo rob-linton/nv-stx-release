@@ -1,0 +1,649 @@
+//! BENCH ARM (A) ONLY (cargo feature `bench-object-meta`; `PLANS/architecture/proposals/small-put-parity-replay.md`):
+//! the crash replay. An answered 1-sync PUT is durable in its data record (its OBJECT_META rides the record's own
+//! `fdatasync`) before its TiKV publication runs in the background (`super::bench_ack`); a crash between the two leaves
+//! an acknowledged object with no metadata rows. At start, before the exec data path serves anything
+//! (`ExecHost::hosted`), every namespace allocation's metas are scanned (CP-014 `scan_object_meta_blocking`) and each
+//! one is settled by the §3 rule:
+//! - the current head is the meta's own generation: already published, skipped;
+//! - the current head is at least as new (`committed_at_ns`): a later write won, skipped (never resurrected, R2);
+//! - otherwise its marker is read, read only (a reconcile would withdraw an absent one and lose the PUT): `Committed`
+//!   (published, then deleted since) is settled; `Abandoned` (withdrawn by an older build's background arm: the commit
+//!   can never land) is a loss, logged as an error and counted, never a boot loop; absent, the meta is published with
+//!   its own generation and `CommitId` by the same publication the background thread runs
+//!   ([`super::bench_ack::publish_settled`]), under a kernel recovery context
+//!   (`nv_stx_kernel::authority::mint_recovery_context`, R5).
+//!
+//! A meta of another namespace's bucket is refused (the kernel's concealed `ScopeMismatch`), logged and never
+//! published. Any other failure fails the start of the data path closed (R4): no Dispatch is served. Limits (§6): the
+//! 2-sync form is not replayed (an unpublished one fails closed), the whole pool is rescanned every start, and the
+//! comparison assumes one writer clock (this single node).
+
+use std::collections::HashMap;
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_errors::{Deadline, NvStxError, err, io, md};
+use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::put::PutReady;
+use nv_stx_object_io::pipeline::reconcile::MarkerState;
+use nv_stx_types::Cbe;
+use nv_stx_types::context::{AdmissionRef, BucketContext, RequestContext};
+use nv_stx_types::generation::EndpointGeneration;
+use nv_stx_types::id::{
+    AuditEventId, BucketId, CommitId, EndpointId, InternalGenerationId, ManifestId, OutboxEventId,
+    RequestId,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::PrincipalContext;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceInstanceRef;
+
+use super::bench_ack::Job;
+
+/// The live view a namespace's replay mints under: this storage instance's own admission, the namespace's current
+/// values and the context of each bucket its metas name that the namespace owns (read once, before the replay).
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryLive {
+    pub(crate) local: LocalService,
+    pub(crate) scope: NamespaceScope,
+    pub(crate) namespace: Option<LiveNamespace>,
+    pub(crate) buckets: HashMap<BucketId, BucketContext>,
+}
+
+impl LiveAuthority for RecoveryLive {
+    fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        (*service == self.local.issuer).then_some(self.local.admission)
+    }
+    fn namespace(&self, scope: &NamespaceScope) -> Option<LiveNamespace> {
+        (*scope == self.scope).then_some(self.namespace).flatten()
+    }
+    fn endpoint(&self, _: &NamespaceScope, _: EndpointId) -> Option<EndpointGeneration> {
+        // a recovery context names no endpoint
+        None
+    }
+    fn bucket(&self, scope: &NamespaceScope, bucket: BucketId) -> Option<BucketContext> {
+        if *scope != self.scope {
+            return None;
+        }
+        self.buckets.get(&bucket).cloned()
+    }
+}
+
+/// The current head of one key: its version's generation and commit time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub(crate) generation: [u8; 16],
+    pub(crate) committed_at_ns: Option<i64>,
+}
+
+/// What replay does with one meta (§3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// The head is this meta's version.
+    Current,
+    /// A later write of the key won (or the head's age is unknown: never overwritten).
+    Superseded,
+    /// No head, or an older one: publish the meta.
+    Publish,
+}
+
+/// The §3 rule for a meta of `generation`, answered at `committed_at_ns`, against the key's current `head`.
+pub(crate) fn decide(generation: [u8; 16], committed_at_ns: i64, head: Option<Head>) -> Decision {
+    match head {
+        None => Decision::Publish,
+        Some(h) if h.generation == generation => Decision::Current,
+        Some(Head {
+            committed_at_ns: Some(at),
+            ..
+        }) if at < committed_at_ns => Decision::Publish,
+        Some(_) => Decision::Superseded,
+    }
+}
+
+/// What a namespace's replay needs from the metadata store.
+pub(crate) trait ReplayPort {
+    /// The current head of (`bucket`, `key`) under `ctx`; `None` when there is none.
+    ///
+    /// # Errors
+    /// A failed read (never "no head").
+    fn head(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError>;
+    /// Publishes `job` until its own commit settles, never withdrawing it ([`super::bench_ack::publish_settled`]).
+    ///
+    /// # Errors
+    /// The publication's while its marker stays absent (the next start replays it again).
+    fn publish(&self, job: &Job) -> Result<(), NvStxError>;
+    /// `job`'s marker, read only (an absent marker is never withdrawn).
+    ///
+    /// # Errors
+    /// The marker read's.
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError>;
+    /// The current generation of each (`bucket`, `key`) head of `scope`, all read at ONE snapshot timestamp (`None`:
+    /// no head). A port without a batched read answers an error, and every meta then takes the per-object step.
+    ///
+    /// # Errors
+    /// A failed read: the whole call (never "no head").
+    fn current_generations(
+        &self,
+        _scope: &NamespaceScope,
+        _keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+    /// Settles `scope`'s leftover locks of transactions begun before this start (a crashed process's) BEFORE anything
+    /// is classified ([`settle_until_clear`]): the reader resolution only, never a rollback of an unexpired lock. A port
+    /// without one answers an error, and the replay goes on as before (the per-object step waits out what it meets).
+    ///
+    /// # Errors
+    /// A failed sweep.
+    fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+}
+
+/// What [`settle_until_clear`] did: its sweeps, the locks the first one found and the locks the last one left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub(crate) passes: u32,
+    pub(crate) before: usize,
+    pub(crate) left: usize,
+}
+
+/// The pause between two lock sweeps of [`settle_until_clear`].
+pub(crate) const LOCK_SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+/// The most sweeps [`settle_until_clear`] runs: 120 x 250 ms = 30 s, past TiKV's longest lock TTL (20 s, the client's
+/// `MAX_TTL`), so every lock of a crashed transaction has expired, and been rolled back, before the last one.
+pub(crate) const LOCK_SETTLE_PASSES: u32 = 120;
+
+/// Sweeps until no lock is left (`sweep` answers the locks it found and the locks it left) or [`LOCK_SETTLE_PASSES`]
+/// sweeps ran, pausing [`LOCK_SETTLE_PAUSE`] between two (#94 lockwait run, 9 November 2026: a publication meeting a
+/// crashed transaction's expired pessimistic locks waited TiKV's 1 s lock wait once per key, 9 s per publication).
+///
+/// # Errors
+/// The first failed sweep's.
+pub(crate) fn settle_until_clear(
+    sweep: &mut dyn FnMut() -> Result<(usize, usize), NvStxError>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<Settled, NvStxError> {
+    let mut out = Settled::default();
+    loop {
+        let (before, left) = sweep()?;
+        if out.passes == 0 {
+            out.before = before;
+        }
+        out.passes = out.passes.saturating_add(1);
+        out.left = left;
+        if left == 0 || out.passes >= LOCK_SETTLE_PASSES {
+            return Ok(out);
+        }
+        sleep(LOCK_SETTLE_PAUSE);
+    }
+}
+
+/// One namespace's replay counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Replayed {
+    pub(crate) published: u64,
+    /// Every meta whose head is its own version (`fast` of them classified by the batched read alone).
+    pub(crate) current: u64,
+    pub(crate) fast: u64,
+    pub(crate) superseded: u64,
+    pub(crate) settled: u64,
+    pub(crate) refused: u64,
+    /// Answered PUTs whose marker was already `Abandoned`: lost, and reported.
+    pub(crate) withdrawn: u64,
+}
+
+/// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
+pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
+
+fn integrity() -> NvStxError {
+    NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()
+}
+
+/// The decoded identities of one meta.
+struct Named {
+    bucket: BucketId,
+    key: ObjectKey,
+    generation: InternalGenerationId,
+    commit_id: CommitId,
+    manifest_id: ManifestId,
+    principal: PrincipalContext,
+}
+
+fn named(m: &ObjectMetaV1) -> Result<Named, NvStxError> {
+    let bad = |_| integrity();
+    Ok(Named {
+        bucket: BucketId::from_bytes(m.bucket).map_err(bad)?,
+        key: ObjectKey::from_wire_bytes(&m.key).map_err(bad)?,
+        generation: InternalGenerationId::from_bytes(m.generation).map_err(bad)?,
+        commit_id: CommitId::from_bytes(m.commit_id).map_err(bad)?,
+        manifest_id: ManifestId::from_bytes(m.manifest_id).map_err(bad)?,
+        principal: PrincipalContext::from_cbe_slice(&m.principal).map_err(bad)?,
+    })
+}
+
+/// Replays one namespace's `metas` (each with its carrier's rebuilt receipt) under `live`, oldest answer first per key.
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for a meta that does not decode, or an unpublished 2-sync meta (not replayed); the
+/// metadata store's errors; a refused publication whose marker does not say it committed; a conflict that `wait` stops
+/// waiting out.
+pub(crate) fn replay_namespace(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    mut metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    deadline: &dyn Fn() -> Deadline,
+    ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+    wait: &mut dyn FnMut(u32) -> bool,
+) -> Result<Replayed, NvStxError> {
+    // R2: per key in answer order, so the newest answered write ends current whatever the scan order
+    metas.sort_by(|(a, _), (b, _)| {
+        (a.bucket, &a.key, a.committed_at_ns).cmp(&(b.bucket, &b.key, b.committed_at_ns))
+    });
+    let mut out = Replayed::default();
+    // the crashed process's locks are settled first (XO, 9 November 2026, after the #94 lockwait run): a read or a
+    // publication that meets one afterwards still waits it out or takes the per-object step (fail closed unchanged)
+    let settle_started = std::time::Instant::now();
+    match port.settle_locks(&live.scope) {
+        Ok(s) => tracing::warn!(
+            namespace = %live.scope.namespace,
+            passes = s.passes,
+            before = s.before,
+            left = s.left,
+            settle_ms = settle_started.elapsed().as_millis(),
+            "BENCH REPLAY: locks settled before the classification"
+        ),
+        Err(e) => tracing::warn!(
+            namespace = %live.scope.namespace,
+            code = %e.code(),
+            "BENCH REPLAY: no lock settle before the classification"
+        ),
+    }
+    let classify_started = std::time::Instant::now();
+    let fast = classify(port, live, &metas);
+    let classify_ms = classify_started.elapsed().as_millis();
+    let slow_started = std::time::Instant::now();
+    let mut slow = 0u64;
+    for ((m, receipt), current) in metas.into_iter().zip(fast) {
+        if current {
+            out.current = out.current.saturating_add(1);
+            out.fast = out.fast.saturating_add(1);
+            continue;
+        }
+        slow = slow.saturating_add(1);
+        // a conflict (the lock of a publication the crash cut short, #1503 crash test of 8 November 2026) is waited
+        // out: the object's whole step is taken again (R3: idempotent), never skipped; every other error fails closed
+        let mut attempt = 0u32;
+        loop {
+            match replay_one(
+                port,
+                live,
+                m.clone(),
+                receipt.clone(),
+                deadline,
+                ids,
+                &mut out,
+            ) {
+                Ok(()) => break,
+                Err(e) if is_conflict(&e) && wait(attempt) => {
+                    attempt = attempt.saturating_add(1);
+                    tracing::warn!(
+                        namespace = %live.scope.namespace,
+                        attempt,
+                        code = %e.code(),
+                        "BENCH REPLAY: a conflict (a crashed publication's lock); the object is taken again"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    tracing::warn!(
+        namespace = %live.scope.namespace,
+        classify_ms,
+        fast = out.fast,
+        slow,
+        slow_ms = slow_started.elapsed().as_millis(),
+        "BENCH REPLAY: replay timings"
+    );
+    Ok(out)
+}
+
+/// The most metas one batched head read classifies (one snapshot timestamp each).
+pub(crate) const FAST_CHUNK: usize = 4096;
+
+/// The fast classification (XO, 9 November 2026): `true` for a meta whose head, read in one batch at one snapshot
+/// timestamp, is exactly its own generation, of a bucket the namespace owns under a live namespace view; such a meta is
+/// Current and needs no context, marker or publication. Anything else (a read error, an answer of the wrong length,
+/// no head, another generation, a meta that does not decode, a bucket the namespace does not own) is `false`: the meta
+/// takes the per-object step ([`replay_one`]), which decides it in full. Never Current on a doubt.
+fn classify(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    metas: &[(ObjectMetaV1, DurabilityReceipt)],
+) -> Vec<bool> {
+    let mut out = vec![false; metas.len()];
+    if live.namespace.is_none() {
+        return out;
+    }
+    for (c, chunk) in metas.chunks(FAST_CHUNK).enumerate() {
+        let mut at = Vec::with_capacity(chunk.len());
+        let mut keys = Vec::with_capacity(chunk.len());
+        for (i, (m, _)) in chunk.iter().enumerate() {
+            let Ok(n) = named(m) else { continue };
+            if !live.buckets.contains_key(&n.bucket) {
+                continue;
+            }
+            at.push(c * FAST_CHUNK + i);
+            keys.push((n.bucket, n.key));
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        match port.current_generations(&live.scope, &keys) {
+            Ok(gens) if gens.len() == keys.len() => {
+                for (i, g) in at.into_iter().zip(gens) {
+                    out[i] = g == Some(metas[i].0.generation);
+                }
+            }
+            Ok(gens) => tracing::warn!(
+                namespace = %live.scope.namespace,
+                asked = keys.len(),
+                answered = gens.len(),
+                "BENCH REPLAY: a batched head read answered the wrong count; its metas take the per-object step"
+            ),
+            Err(e) => tracing::warn!(
+                namespace = %live.scope.namespace,
+                code = %e.code(),
+                "BENCH REPLAY: a batched head read failed; its metas take the per-object step"
+            ),
+        }
+    }
+    out
+}
+
+/// One meta's replay step: its context, the head, the marker and (when absent) the publication; counted in `out`.
+fn replay_one(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    m: ObjectMetaV1,
+    receipt: DurabilityReceipt,
+    deadline: &dyn Fn() -> Deadline,
+    ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+    out: &mut Replayed,
+) -> Result<(), NvStxError> {
+    let n = named(&m)?;
+    // SEAM-02 INV-DM-09: the context is the kernel's, from the live view; a bucket the namespace does not own
+    // is refused there (concealed) and the meta is never published
+    let ctx = match mint_recovery_context(
+        live,
+        &live.local,
+        live.scope,
+        n.bucket,
+        n.key.clone(),
+        n.principal,
+        RequestId::from_bytes(m.commit_id).map_err(|_| integrity())?,
+        deadline(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(
+                namespace = %live.scope.namespace,
+                error = ?e,
+                "BENCH REPLAY: a meta's context was refused (another namespace's bucket, or no live view); never published"
+            );
+            out.refused = out.refused.saturating_add(1);
+            return Ok(());
+        }
+    };
+    match decide(
+        m.generation,
+        m.committed_at_ns,
+        port.head(&ctx, n.bucket, &n.key)
+            .map_err(|e| step_failed("head", e))?,
+    ) {
+        Decision::Current => out.current = out.current.saturating_add(1),
+        Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
+        Decision::Publish => {
+            if !m.carrier_is_object {
+                tracing::error!(
+                    namespace = %live.scope.namespace,
+                    "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
+                );
+                return Err(integrity());
+            }
+            let (ready, verdict) =
+                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)?;
+            let (audit_event_id, outbox_event_id, handoff_event_id) = ids()?;
+            let job = Job {
+                ctx,
+                put: PutRequest {
+                    bucket: n.bucket,
+                    key: n.key,
+                    len: m.logical_length,
+                    conditional: PutCondition::None,
+                    generation: n.generation,
+                    metadata: PutMetadata {
+                        content_type: m.content_type,
+                        user_metadata: m.user_metadata,
+                        // a tagged PUT is never answered early (`PutExec::early_eligible`), so no OBJECT_META names
+                        // a tag set
+                        tags: Vec::new(),
+                    },
+                },
+                verdict,
+                ready,
+                commit_id: n.commit_id,
+                manifest_id: n.manifest_id,
+                etag: m.etag,
+                committed_at_ns: m.committed_at_ns,
+                placement_generation: m.placement_generation,
+                audit_event_id,
+                outbox_event_id,
+                handoff_event_id,
+            };
+            // R3: the marker under this CommitId, read only, before any write
+            match port.marker(&job).map_err(|e| step_failed("marker", e))? {
+                // published, then removed since (a DELETE waited for it): settled, never published twice
+                MarkerState::Committed => out.settled = out.settled.saturating_add(1),
+                MarkerState::Abandoned => {
+                    tracing::error!(
+                        namespace = %live.scope.namespace,
+                        bucket = ?n.bucket,
+                        generation = ?n.generation,
+                        "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
+                    );
+                    out.withdrawn = out.withdrawn.saturating_add(1);
+                }
+                // a failure here leaves the marker absent: the start fails closed and the next one retries
+                MarkerState::Absent => {
+                    port.publish(&job).map_err(|e| step_failed("publish", e))?;
+                    out.published = out.published.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The conflict classes a replay step waits out: the metadata store's (`MD_CONFLICT`) and the publication's own after
+/// its bounded retries (`IO_PUBLISH_CONFLICT`).
+pub(crate) fn is_conflict(e: &NvStxError) -> bool {
+    e.code() == md::MD_CONFLICT || e.code() == io::IO_PUBLISH_CONFLICT
+}
+
+/// How long a start waits out conflicts before it fails closed: the crash test saw a crashed publication's lock clear
+/// between 56 s and 2 min after the kill (#1503, 8 November 2026); a failed start is retried by the next one.
+pub(crate) const CONFLICT_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The replay's wait after its `attempt`-th conflict (from 0): sleeps 200 ms doubling to 1 s (a crashed publication's
+/// lock clears at its TTL; a longer step only overshoots it), and answers `false` (fail closed) once `CONFLICT_BUDGET`
+/// has passed since `started`.
+pub(crate) fn conflict_wait(started: std::time::Instant) -> impl FnMut(u32) -> bool {
+    move |attempt| {
+        if started.elapsed() >= CONFLICT_BUDGET {
+            return false;
+        }
+        let ms = 200u64.saturating_mul(1u64 << attempt.min(3)).min(1_000);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        true
+    }
+}
+
+/// The replay step an error left (instrumentation for the #1503 crash test's MD_CONFLICT, 8 November 2026).
+fn step_failed(step: &'static str, e: NvStxError) -> NvStxError {
+    tracing::warn!(step, code = %e.code(), "BENCH REPLAY: a replay step failed");
+    e
+}
+
+/// The deadline of one replayed publication (a PUT's own bound).
+pub(crate) fn deadline() -> Deadline {
+    Deadline::after(
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
+/// through the background arm's own port (`MdBackground`), each run to its end on `rt`.
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct MdReplay {
+    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) publisher: super::route_put::MdBackground,
+    pub(crate) rt: tokio::runtime::Handle,
+    /// The lock sweeps' bound, taken before anything is served (`None`: no settle).
+    pub(crate) upto: Option<u64>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl ReplayPort for MdReplay {
+    fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
+        let Some(upto) = self.upto else {
+            return Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build());
+        };
+        settle_until_clear(
+            &mut || {
+                self.rt
+                    .block_on(self.meta.authority().bed_sweep_locks(scope, Some(upto)))
+                    .map(|s| (s.before.len(), s.left.len()))
+            },
+            &mut std::thread::sleep,
+        )
+    }
+
+    fn head(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError> {
+        use nv_stx_metadata::authority::{
+            MetadataAuthority, MetadataScope, ObjectSelector, ScopePurpose,
+        };
+        let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+        let sel = ObjectSelector {
+            bucket,
+            key: key.clone(),
+            version: nv_stx_types::version::PublicVersionSelector::Current,
+        };
+        match self
+            .rt
+            .block_on(self.meta.authority().resolve(&scope, &sel))
+        {
+            Ok(v) => Ok(Some(Head {
+                generation: v.generation,
+                committed_at_ns: v.committed_at_ns,
+            })),
+            Err(e) if e.code() == err::ERR_CONCEALED_NOT_FOUND => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        super::bench_ack::publish_settled(&self.publisher, &self.rt, job)
+    }
+
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
+        use super::bench_ack::BgPublish;
+        self.publisher
+            .marker_on(&self.rt, &job.ctx, &job.put, job.commit_id)
+    }
+
+    fn current_generations(
+        &self,
+        scope: &NamespaceScope,
+        keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
+        self.rt
+            .block_on(self.meta.authority().bed_head_generations(scope, keys))
+    }
+}
+
+/// How long after the first lock sweep the second one runs: past TiKV's longest lock TTL (20 s, the client's
+/// `MAX_TTL`), so a crashed transaction's lock has expired by then and the reader resolution may roll it back.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const SWEEP_SETTLE: std::time::Duration = std::time::Duration::from_secs(21);
+
+/// BED ONLY (XO, 9 November 2026): one lock sweep of `scope` up to `upto` (CP-019 `bed_sweep_locks`, the reader
+/// resolution: never a rollback of an unexpired lock), logged as a summary and, for the locks it left, per-lock lines
+/// (at most 32), never key bytes. A failed sweep is logged; it never stops the data path (a reader resolves what it
+/// meets itself).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn lock_sweep(
+    meta: &crate::meta_host::SharedAuthority,
+    rt: &tokio::runtime::Handle,
+    scope: &NamespaceScope,
+    upto: u64,
+    phase: &'static str,
+) {
+    let started = std::time::Instant::now();
+    match rt.block_on(meta.authority().bed_sweep_locks(scope, Some(upto))) {
+        Ok(s) => {
+            for l in s.left.iter().take(32) {
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    census.phase = phase,
+                    lock.kind = l.kind,
+                    lock.domain = l.domain,
+                    lock.family = l.family,
+                    lock.primary_family = l.primary_family,
+                    lock.in_range = l.in_range,
+                    lock.ttl_ms = l.ttl_ms,
+                    lock.async_commit = l.async_commit,
+                    lock.version = l.version,
+                    lock.min_commit_ts = l.min_commit_ts,
+                    lock.for_update_ts = l.for_update_ts,
+                    lock.secondaries = l.secondaries,
+                    "BENCH REPLAY: a lock the sweep left (live, unexpired)"
+                );
+            }
+            let kind = |v: &[nv_stx_cp_019_tikv_metadata::authority::CensusLock], k: i32| {
+                v.iter().filter(|l| l.kind == k).count()
+            };
+            tracing::warn!(
+                namespace = %scope.namespace,
+                census.phase = phase,
+                census.upto = s.upto,
+                census.before = s.before.len(),
+                census.before_pessimistic = kind(&s.before, 5),
+                census.before_put = kind(&s.before, 0),
+                census.left = s.left.len(),
+                census.left_pessimistic = kind(&s.left, 5),
+                sweep_ms = started.elapsed().as_millis(),
+                "BENCH REPLAY: lock sweep"
+            );
+        }
+        Err(e) => tracing::warn!(
+            namespace = %scope.namespace,
+            census.phase = phase,
+            code = %e.code(),
+            "BENCH REPLAY: lock sweep failed"
+        ),
+    }
+}

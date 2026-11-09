@@ -2776,6 +2776,12 @@ pub(crate) async fn run(
         "s31_crashed_publication_locks",
         s31_crashed_publication_locks(auth, raw, bucket).await,
     ));
+    // S32: the bench (A) crash replay's bed-only reads, on fresh scopes (it waits out a lock TTL)
+    #[cfg(feature = "bed-config-source")]
+    out.push((
+        "s32_bed_replay_reads",
+        s32_bed_replay_reads(auth, raw, bucket, &g1).await,
+    ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
         "s30_metadata_layout_refusals",
@@ -3408,6 +3414,191 @@ async fn s31_crashed_publication_locks(
     Ok(())
 }
 
+/// S32 (the bench (A) crash replay, XO 9 November 2026), bed-only reads on real TiKV:
+/// - (A) `bed_head_generations`: one batched read at one timestamp answers a published head's own generation and
+///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
+/// - (B) `bed_sweep_locks`: a dead transaction's pessimistic lock (no heartbeat, dropped) and a live one's (heartbeat
+///   on) are both left by a sweep while unexpired (never a rollback of an unexpired lock); after the dead lock's TTL
+///   the sweep removes it and leaves only the live one; after the live transaction rolls back, none is left.
+#[cfg(feature = "bed-config-source")]
+async fn s32_bed_replay_reads(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    bucket: BucketId,
+    g: &InternalGenerationId,
+) -> Result<(), String> {
+    use nv_stx_types::scope::NamespaceScope;
+    use tikv_client::TimestampExt;
+    let ns = |s: &MetadataScope| -> Result<NamespaceScope, String> {
+        Ok(NamespaceScope {
+            tenant: s.tenant_id().ok_or("tenant")?,
+            namespace: s.namespace_id().ok_or("namespace")?,
+        })
+    };
+    let (a, b) = (scope(1, 2)?, scope(1, 3)?);
+    step_ok(
+        publish(auth, &a, bucket, "s32", g, &run_bytes(0xD2)?, None).await,
+        "publish",
+    )?;
+    let keys = vec![(bucket, key("s32")?), (bucket, key("s32-none")?)];
+    let got = auth
+        .bed_head_generations(&ns(&a)?, &keys)
+        .await
+        .map_err(|e| format!("A heads: {:?}", e.code()))?;
+    if got != vec![Some(*g.as_bytes()), None] {
+        return Err(format!("A heads {got:?}"));
+    }
+    let other = auth
+        .bed_head_generations(&ns(&b)?, &keys[..1])
+        .await
+        .map_err(|e| format!("B heads: {:?}", e.code()))?;
+    if other != vec![None] {
+        return Err(format!("B reads A's head: {other:?}"));
+    }
+    // a head a live transaction locks (as a crashed publication's prewrite does until its TTL) is answered `None`, never
+    // read and never waited for, and the batch still answers every other head (#1552 crash series, 8 November 2026)
+    step_ok(
+        publish(auth, &a, bucket, "s32-b", g, &run_bytes(0xD3)?, None).await,
+        "publish s32-b",
+    )?;
+    {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let held = ObjectHeadKey {
+            bucket,
+            key: key("s32")?,
+        }
+        .encode_in(&ns(&a)?)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+        let mut holder = raw
+            .begin_pessimistic()
+            .await
+            .map_err(|e| format!("holder begin: {e}"))?;
+        if let Err(e) = holder.lock_keys(vec![held]).await {
+            return Err(format!("holder lock: {e}"));
+        }
+        let started = Instant::now();
+        let got = auth
+            .bed_head_generations(&ns(&a)?, &[(bucket, key("s32")?), (bucket, key("s32-b")?)])
+            .await;
+        let took = started.elapsed();
+        let _ = holder.rollback().await;
+        let got = got.map_err(|e| format!("locked batch failed: {:?}", e.code()))?;
+        if got != vec![None, Some(*g.as_bytes())] {
+            return Err(format!("locked batch answered {got:?}"));
+        }
+        if took > Duration::from_millis(1_000) {
+            return Err(format!(
+                "locked batch waited {took:?} (it must never wait for the lock)"
+            ));
+        }
+    }
+
+    // (B) on a namespace of its own, so no other scenario's lock is counted
+    let sweep_ns = NamespaceScope {
+        tenant: ids(TenantId::from_bytes([0x32; 16]), "tenant")?,
+        namespace: ids(NamespaceId::from_bytes([0x33; 16]), "namespace")?,
+    };
+    let base = nv_stx_metadata::key::ScopeHeader::namespace(
+        sweep_ns.tenant.as_bytes(),
+        sweep_ns.namespace.as_bytes(),
+    )
+    .map_err(|_| "scope header".to_owned())?
+    .as_bytes()
+    .to_vec();
+    let at = |tail: &[u8]| {
+        let mut k = base.clone();
+        k.extend_from_slice(tail);
+        k
+    };
+    let mut dead = raw
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(tikv_client::transaction::HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await
+        .map_err(|e| format!("dead begin: {e}"))?;
+    dead.lock_keys(vec![at(b"s32-dead")])
+        .await
+        .map_err(|e| format!("dead lock: {e}"))?;
+    // the crash: the transaction is gone, its lock stays until its TTL (20 s) runs out
+    drop(dead);
+    // (C) a crashed publication's pessimistic locks on four keys (#94 lockwait run, 9 November 2026: a publication
+    // meeting them waited TiKV's 1 s lock wait once per key)
+    let publication: Vec<Vec<u8>> = (0u8..4).map(|i| at(&[b's', b'3', b'2', b'p', i])).collect();
+    let mut dead_pub = raw
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(tikv_client::transaction::HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await
+        .map_err(|e| format!("dead publication begin: {e}"))?;
+    dead_pub
+        .lock_keys(publication.clone())
+        .await
+        .map_err(|e| format!("dead publication lock: {e}"))?;
+    drop(dead_pub);
+    let mut live = raw
+        .begin_pessimistic()
+        .await
+        .map_err(|e| format!("live begin: {e}"))?;
+    live.lock_keys(vec![at(b"s32-live")])
+        .await
+        .map_err(|e| format!("live lock: {e}"))?;
+    let live_ts = live.start_timestamp().version();
+    let sweep = |upto| async move {
+        auth.bed_sweep_locks(&sweep_ns, upto)
+            .await
+            .map_err(|e| format!("sweep: {:?}", e.code()))
+    };
+    let first = sweep(None).await?;
+    if first.before.len() != 6 || first.left.len() != 6 {
+        let _ = live.rollback().await;
+        return Err(format!(
+            "unexpired: before {} left {} (an unexpired lock was rolled back, or a lock is missing)",
+            first.before.len(),
+            first.left.len()
+        ));
+    }
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    let second = sweep(Some(first.upto)).await?;
+    let left: Vec<u64> = second.left.iter().map(|l| l.version).collect();
+    if left != vec![live_ts] {
+        let _ = live.rollback().await;
+        return Err(format!(
+            "after the TTL: left {left:?}, want only the live transaction's {live_ts}"
+        ));
+    }
+    // (C) the swept keys take a new publication's pessimistic locks at once: no TiKV lock wait (1 s per key unswept)
+    let mut next = raw
+        .begin_pessimistic()
+        .await
+        .map_err(|e| format!("publication begin: {e}"))?;
+    let asked = std::time::Instant::now();
+    let locked = next.lock_keys(publication).await;
+    let took = asked.elapsed();
+    let _ = next.rollback().await;
+    if let Err(e) = locked {
+        let _ = live.rollback().await;
+        return Err(format!("publication lock after the sweep: {e}"));
+    }
+    if took >= Duration::from_millis(800) {
+        let _ = live.rollback().await;
+        return Err(format!(
+            "publication lock after the sweep took {took:?}: a swept lock was still waited out"
+        ));
+    }
+    live.rollback()
+        .await
+        .map_err(|e| format!("live rollback: {e}"))?;
+    let third = sweep(Some(first.upto)).await?;
+    if !third.left.is_empty() {
+        return Err(format!("after the rollback: {} left", third.left.len()));
+    }
+    Ok(())
+}
+
 /// S0 (D37 key layout K-1, ALLOW): the first check on an empty store records the served layout (`RecordedNow`); the
 /// next finds it (`Recorded`).
 async fn s0_metadata_layout(auth: &TikvAuthority) -> Result<(), String> {
@@ -3820,6 +4011,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s23_fenced_read_with_locks",
             "s27_async_commit",
             "s24_mvcc_safe_point",
+            "s32_bed_replay_reads",
         ]
     }
 }

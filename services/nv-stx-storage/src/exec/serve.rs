@@ -437,6 +437,10 @@ pub(crate) struct ExecHost {
     /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
     /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
     index: Option<Arc<IndexFeed>>,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
+    /// ([`ExecHost::with_bench`]); `None` in every other start.
+    #[cfg(feature = "bench-ack-before-publish")]
+    bench: Option<Arc<super::bench_ack::BenchAck>>,
 }
 
 impl ExecHost {
@@ -499,6 +503,8 @@ impl ExecHost {
             gate_package: None,
             committed: None,
             index: None,
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: None,
         }
     }
 
@@ -544,6 +550,122 @@ impl ExecHost {
         self.gate = gate;
         self.gate_package = Some(package);
         self
+    }
+
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `bench` is the start's `bench_ack::gate` outcome; `Some` answers eligible PUTs
+    /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
+        self.bench = bench;
+        self
+    }
+
+    /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
+    /// another, on the calling thread (it blocks on the runtime).
+    ///
+    /// Answers the namespaces of the pool (the lock sweep's scopes).
+    ///
+    /// # Errors
+    /// A scan, read or replay failure (the data path is then never served).
+    #[cfg(feature = "bench-object-meta")]
+    fn bench_replay(
+        &self,
+        store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+        allocations: &[Allocation],
+        upto: Option<u64>,
+    ) -> Result<Vec<NamespaceScope>, NvStxError> {
+        use super::bench_replay::{MdReplay, deadline, replay_namespace};
+        use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+        use nv_stx_kernel::ids::{self, Storage};
+        use nv_stx_types::id::{
+            AuditEventKind, BucketId, IdEntropy, NamespaceId, OutboxEventKind, ScopedCapabilityId,
+            TenantId,
+        };
+        let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
+        let mut entropy = super::entropy::OsEntropy::new();
+        // the scan's READ scope and the publication's CP-017 handoff name one capability of this replay
+        let mut cap = [0u8; 16];
+        entropy.fill(&mut cap).map_err(internal)?;
+        let mut scopes: Vec<NamespaceScope> = Vec::new();
+        for a in allocations {
+            let scope = NamespaceScope {
+                tenant: TenantId::from_bytes(a.tenant).map_err(internal)?,
+                namespace: NamespaceId::from_bytes(a.namespace).map_err(internal)?,
+            };
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+            let read = StoreScope {
+                capability: ScopedCapabilityId::from_bytes(cap).map_err(internal)?,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                allocation: AllocationId::from_bytes(a.id).map_err(internal)?,
+                allocation_generation: a.generation,
+                ops: StoreOps::READ,
+                writer_epoch: None,
+            };
+            let scan_started = std::time::Instant::now();
+            let metas = store.scan_object_meta_blocking(&read)?;
+            let scan_ms = scan_started.elapsed().as_millis();
+            if metas.is_empty() {
+                continue;
+            }
+            let mut buckets: Vec<BucketId> = metas
+                .iter()
+                .filter_map(|(m, _)| BucketId::from_bytes(m.bucket).ok())
+                .collect();
+            buckets.sort_unstable();
+            buckets.dedup();
+            let live = self
+                .rt
+                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
+            let port = MdReplay {
+                meta: self.meta.clone(),
+                publisher: super::route_put::MdBackground {
+                    meta: self.meta.clone(),
+                    reclaim: Arc::clone(&self.reclaim),
+                    cap,
+                    sealer: Arc::clone(&self.sealer),
+                    feed: self.committed.clone(),
+                    index: self.index.clone(),
+                },
+                rt: self.rt.clone(),
+                upto,
+            };
+            let found = metas.len();
+            let replay_started = std::time::Instant::now();
+            let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
+            let n = replay_namespace(
+                &port,
+                &live,
+                metas,
+                &deadline,
+                &mut || {
+                    Ok((
+                        ids::mint::<Storage, AuditEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                    ))
+                },
+                &mut wait,
+            )?;
+            tracing::warn!(
+                namespace = %scope.namespace,
+                found,
+                scan_ms,
+                replay_ms = replay_started.elapsed().as_millis(),
+                published = n.published,
+                current = n.current,
+                fast = n.fast,
+                superseded = n.superseded,
+                settled = n.settled,
+                refused = n.refused,
+                withdrawn = n.withdrawn,
+                "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+            );
+        }
+        Ok(scopes)
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -625,6 +747,65 @@ impl DataSink for ExecHost {
             }
             _ => (None, Vec::new()),
         };
+        // BENCH ARM (A) ONLY: the crash replay of answered PUTs whose publication never committed, before the data
+        // path serves anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed)
+        #[cfg(feature = "bench-object-meta")]
+        if self.bench.as_ref().is_some_and(|b| b.object_meta()) {
+            // both run on their own thread: this one is inside the runtime, where `block_on` panics
+            let replayed = std::thread::scope(|s| {
+                s.spawn(|| {
+                    // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
+                    // see locks of transactions begun before this start (a crashed process's); the replay settles
+                    // them first (#94 lockwait run), the sweep thread below reports what is left
+                    let upto = self
+                        .rt
+                        .block_on(self.meta.authority().bed_timestamp())
+                        .map_err(|e| {
+                            tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
+                        })
+                        .ok();
+                    let scopes = self.bench_replay(pool.store(), &allocations, upto)?;
+                    Ok::<_, NvStxError>((scopes, upto))
+                })
+                .join()
+                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
+            });
+            let (scopes, upto) = match replayed {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(
+                        code = %e.code(),
+                        "BENCH REPLAY: the crash replay failed; no Dispatch or META read is served (fail closed)"
+                    );
+                    return;
+                }
+            };
+            // R4: only now do META reads (LIST, ResolveRead) stop refusing
+            if let Some(b) = self.bench.as_ref() {
+                b.mark_replayed();
+            }
+            // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
+            // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
+            // what is left (live, unexpired locks only, never rolled back)
+            if let Some(upto) = upto {
+                let (meta, rt) = (self.meta.clone(), self.rt.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("bench-lock-sweep".into())
+                    .spawn(move || {
+                        use super::bench_replay::{SWEEP_SETTLE, lock_sweep};
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "start");
+                        }
+                        std::thread::sleep(SWEEP_SETTLE);
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "settled");
+                        }
+                    });
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "BENCH REPLAY: no lock sweep (thread)");
+                }
+            }
+        }
         tracing::info!(
             allocations = allocations.len(),
             "exec: data path ready (pilot)"
@@ -1532,6 +1713,25 @@ impl SessionExec {
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
+            // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: self
+                .host
+                .bench
+                .as_ref()
+                .map(|ack| super::bench_ack::BenchPut {
+                    ack: Arc::clone(ack),
+                    publisher: Arc::new(super::route_put::MdBackground {
+                        meta: self.host.meta.clone(),
+                        reclaim: Arc::clone(&self.host.reclaim),
+                        cap,
+                        sealer: Arc::clone(&self.host.sealer),
+                        feed: self.host.committed.clone(),
+                        index: self.host.index.clone(),
+                    }),
+                    live: Some(Arc::clone(&self.host.reclaim)),
+                    rt: self.host.rt.clone(),
+                }),
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -2371,6 +2571,20 @@ impl SessionExec {
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
+        // BENCH CEILING ONLY: a GET, DELETE or Complete waits for the bucket's background publications before its view
+        // (and the snapshot it reads at) is taken; refused as unavailable (retryable) when they do not end in time
+        #[cfg(feature = "bench-ack-before-publish")]
+        if let Some(ack) = self.host.bench.as_deref()
+            && !super::bench_ack::read_barrier(ack, target, bucket)
+        {
+            tracing::warn!(
+                "BENCH CEILING: a read waited out the read barrier; refused as unavailable"
+            );
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        }
         let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
         // S6 B1: this GET's own success flag; its read log carries it to the lease keeper

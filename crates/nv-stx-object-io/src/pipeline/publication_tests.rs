@@ -1471,6 +1471,41 @@ fn ct_io_03_g3_holds() {
     assert_eq!(counts(&md).2, 2);
 }
 
+/// BENCH ARM (A): the head-age guard on the locked head. Every case here is committed at the same time `T`
+/// (`Case::req`): over no head it holds; over a current version committed at `T`, an older answer (`T`) and an equal one
+/// are refused as G3 and write nothing, so the newer version stays current; a later answer (`T + 1`) replaces it.
+#[cfg(feature = "bench-object-meta")]
+#[test]
+fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with(PutCondition::HeadOlderThan(T)),
+    )
+    .unwrap();
+    let commits = counts(&md).1;
+    for older in [T - 1, T] {
+        let e = run(
+            &md,
+            &ctx,
+            &Case::new(0x12, 0x62, &[10]).with(PutCondition::HeadOlderThan(older)),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), io::IO_PRECONDITION_FAILED, "answered at {older}");
+    }
+    assert_eq!(counts(&md).1, commits, "a refused guard commits nothing");
+    let out = run(
+        &md,
+        &ctx,
+        &Case::new(0x13, 0x63, &[10]).with(PutCondition::HeadOlderThan(T + 1)),
+    )
+    .unwrap();
+    assert_eq!(out.version_seq, 2);
+}
+
 /// P6 PRESERVE (unit half of CT-IO-55): an `If-None-Match: *` PUT whose first commit conflicts on a non-head guard key
 /// is retried with every guard re-evaluated and commits once; the wait follows `io.publish_conflict`.
 #[test]
