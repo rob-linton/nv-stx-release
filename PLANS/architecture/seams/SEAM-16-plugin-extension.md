@@ -2296,6 +2296,16 @@ the independent encoder `tools/fixture-ref/nvpv_ref.py` (CT-EXT-89). Until a fam
   (a data-service-hosted handler's `nvpv` and `mgmt`, OD-EXT-27) is refused today; adopting a named one of several is
   a later SDK function. Tests: CT-EXT-99. [PROPOSED] (1.0; XO ruling (i) of 8 November 2026; #1364)
 
+  The CP-023 provider's `main` (#1387) runs in a fixed order:
+  1. It adopts the `nvpv` listener first. A refusal exits 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr.
+  2. It reads its environment (`ProviderConfig::from_env`). A bad value exits 78, naming the variable and never the
+     value.
+  3. It serves `nvpv/1` on the listener.
+
+  Exit 69 here means that activation was refused (`EXT_PROVIDER_UNAVAILABLE`), not SEAM-19 §3.5's "platform
+  unsupported". The provider takes only that status's never-restarted class from SEAM-19 INV-DEP-30
+  (`nv_stx_runtime::exit::UNAVAILABLE`, in `NEVER_RESTARTED`).
+
 A provider process reaches other services only with its own admitted service identity through their
 existing APIs (for example the CP-019 broker endpoint of SEAM-03); it never receives TiKV credentials,
 root keys or the management host's credentials [ARCH] (MVP §6 L387; CPD §1 L53).
@@ -3899,4 +3909,5 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 1.0 | 8 November 2026 | OD-EXT-36 closed (a) (XO ruling (i), 8 November 2026): §3.19.5 "Socket activation" states `nv-stx-provider-sdk::activation::listener` over `listenfd` 1.0.2, with `LISTEN_PID`, exactly one fd named by `LISTEN_FDNAMES` and a listening `AF_UNIX` `SOCK_STREAM` socket checked in safe code, close-on-exec, called first in `main`, and two-socket units refused for now (#1364); CT-EXT-99 added. §3.19.5 "Fail closed" adds that an all-zero expected release digest is refused before any connection as `EXT_PROVIDER_MISSING` (INV-EXT-42; #1360). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | 1.0 clarifications (pilot, row from #1586; written by nv-stx8 as the SEAM-07 routing owner): §3.19.2 family `nv-stx.version-lifecycle.v1` (`VersionLifecycleProvider` in `nv-stx-extension-api::version_lifecycle`), static in nv-stx-storage, at most one per node, none installed in any build until the SEAM-05 coupling lands (operator directive of 3 November 2026); clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | §3.19.5 admission: the `nvpv/1` provider account comes from the `HELLO`'s `SCM_CREDENTIALS`, never `SO_PEERCRED`, which names systemd for a socket-unit provider (the XO's ruling (a) of 8 November 2026 on nv-stx3's finding; code #1388). `connect` = `dial` (`SO_PASSCRED` before `connect`, opaque `Dialled`) + `handshake_dialled`. Credentials are read only on a `Dialled` stream and only after a data byte is peeked without ancillary data: at end of file the kernel hands over a pid-0 credentials message (INV-EXT-85). One `HELLO` deadline covers the peek. Exactly one credentials message, nothing else, a non-zero pid and the expected uid pass. The uid proves the account for a provider without `CAP_SETUID`. `peer_pid()` is diagnostic only. Owed to SEAM-19 §3.5: provider units grant neither `CAP_SETUID` nor `CAP_SYS_ADMIN` and restrict user namespaces. CT-EXT-87 (d) gains the deny and allow cases. Lane nv-stx6. |
+| 1.0 | 10 November 2026 | Merged #1655 (d39f07bc1, WP-D2-04 task 2 slice 5, lane nv-stx6). §3.18.3 "As built" covers four rules. The development-gate feed keys a delivery with binding zeros and generation 0, resolved through SEAM-03 `0x86` JobIdempotencyIndex, which is never removed. Exhausted availability dead-letters are replayed automatically: 60 s × 2^replays, capped at 64×, at most 24 times, by cursor rewind. The dead-letter keeps a state-8 `0x83` entry. Refusals dead-letter at once and are never replayed automatically. §6.1: `EXT_BINDING_SUSPENDED` (9) and `EXT_BINDING_REVOKED` (10) are `state_conflict`/`after_change`, and `EXT_CAPABILITY_DENIED` (11) is `permission_denied`/`no`, as registered in `ext.v1.toml`. At `put.admit` they now refuse with their own code (S3 kind defaults `400 InvalidRequest` / `403 AccessDenied`; before, `503` as `EXT_PROVIDER_UNAVAILABLE`). `EXT_HOOK_ERROR`/`EXT_HOOK_INDETERMINATE` are untouched (#1592). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->
