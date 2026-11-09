@@ -51,11 +51,16 @@
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
 //!   [`load_token`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
+//! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2): the node verbs' rules, run by
+//!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
+//!   the access token to the token file (0600, atomic), and `DELETE /v1/auth/sessions/current` ends the session, after
+//!   which the token file is removed whatever the answer. A password is never an argument.
 //! - Output and exit codes are the node grammar's (SEAM-20 §3.26): 0 for a 2xx, a problem by its kind and effect, 13
 //!   when no verified connection was made, 2 for usage.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 
 use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::{Effect, ErrorKind};
@@ -65,6 +70,7 @@ use nv_stx_mgmt_api::health::get_request;
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_types::id::{DeviceAuthorizationId, EnrollmentGrantId};
 
+use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
@@ -156,6 +162,16 @@ pub(crate) enum ConsoleCommand {
     GrantsList,
     /// `console grants show <eg_id>`: `GET /v1/system/enrollment-grants/{eg}`.
     GrantsShow(String),
+    /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2): `POST /v1/auth/sessions`; the access
+    /// token goes to the token file.
+    Login {
+        /// The console administrator's login name.
+        username: String,
+        /// The 0600 file holding the password; `None` prompts on a terminal with echo off (WP-D1-14 (15)).
+        password_file: Option<PathBuf>,
+    },
+    /// `logout` (WP-D1-14 task 2): `DELETE /v1/auth/sessions/current`, then the token file is removed.
+    Logout,
 }
 
 impl ConsoleCommand {
@@ -274,6 +290,8 @@ pub(crate) fn parse_argv_with(
     let mut if_match = None;
     // `devices set`'s repeated flags and switches, in argv order
     let mut set_flags = Vec::new();
+    // WP-D1-14 task 2: `login`'s own options
+    let (mut username, mut password_file) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -290,6 +308,19 @@ pub(crate) fn parse_argv_with(
             continue;
         }
         let slot = match a {
+            "--username" => &mut username,
+            "--password-file" => &mut password_file,
+            // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
+            "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
+            _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
+                return Err(login::PASSWORD_ARGUMENT.to_owned());
+            }
+            _ if a.starts_with("--") && a.contains('=') => {
+                return Err(format!(
+                    "{}=…: an option and its value are two arguments (the value is not shown)",
+                    a.split('=').next().unwrap_or("--")
+                ));
+            }
             "--endpoint" => &mut endpoint,
             "--pin" => &mut pin,
             "--token-file" => &mut token_file,
@@ -323,6 +354,23 @@ pub(crate) fn parse_argv_with(
         }
     }
     let command = match words.as_slice() {
+        // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
+        ["login" | "logout"] if argv.iter().any(|a| login::looks_secret(a)) => {
+            return Err("an argument looks like a token: a secret is never an argument".to_owned());
+        }
+        ["login"] => {
+            let Some(u) = username else {
+                return Err(format!(
+                    "login needs --username <name> (and --password-file <path>, or a terminal to prompt on); {}",
+                    login::PASSWORD_ARGUMENT
+                ));
+            };
+            ConsoleCommand::Login {
+                username: login::username(u)?,
+                password_file: password_file.map(PathBuf::from),
+            }
+        }
+        ["logout"] => ConsoleCommand::Logout,
         ["console", "devices", "list"] => ConsoleCommand::DevicesList,
         ["console", "devices", "set", id] => ConsoleCommand::DevicesSet(devices_set::parse(
             id,
@@ -394,12 +442,18 @@ pub(crate) fn parse_argv_with(
                  <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
-                 <text>]` and `console grants list|show <eg_id>`; node verbs need node authority"
+                 <text>]`, `console grants list|show <eg_id>`, `login --username <name> [--password-file <path>]` \
+                 and `logout`; node verbs need node authority"
                     .to_owned(),
             );
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if (username.is_some() || password_file.is_some())
+        && !matches!(command, ConsoleCommand::Login { .. })
+    {
+        return Err("--username and --password-file belong to `login` only".to_owned());
+    }
     if if_match.is_some() {
         return Err(
             "--if-match belongs to `console groups rename|delete` and `console devices set` only"
@@ -615,6 +669,52 @@ fn default_actions(requested: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The console's `host:port` as the `Host` header and the messages name it.
+fn host_port(c: &ConsoleRemote) -> String {
+    if c.host.contains(':') {
+        format!("[{}]:{}", c.host, c.port)
+    } else {
+        format!("{}:{}", c.host, c.port)
+    }
+}
+
+/// The console's pinned connection for `login` and `logout` ([`login::Wire`]).
+struct ConsoleWire<'a>(&'a ConsoleRemote);
+
+impl Wire for ConsoleWire<'_> {
+    fn host_header(&self) -> String {
+        host_port(self.0)
+    }
+    fn token_file(&self) -> Option<&Path> {
+        self.0.token_file.as_deref()
+    }
+    fn output(&self) -> Output {
+        self.0.output
+    }
+    fn peer(&self) -> &'static str {
+        "console"
+    }
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+        send(self.0, parts)
+    }
+    fn identity(&self, err: &mut dyn Write) {
+        let _ = writeln!(
+            err,
+            "console {} (verified: console-tls-v1, anchor {})",
+            host_port(self.0),
+            pin_text(&self.0.anchor)
+        );
+    }
+    fn failure(&self, f: &Failure, err: &mut dyn Write) {
+        let what = if f.sent {
+            "no response"
+        } else {
+            "no verified connection"
+        };
+        let _ = writeln!(err, "nv-stxctl: {}: {what}: {}", host_port(self.0), f.msg);
+    }
+}
+
 /// Runs `c`, the token file's owner checked by `owned`.
 pub(crate) fn run(
     c: &ConsoleRemote,
@@ -622,6 +722,27 @@ pub(crate) fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
+    // WP-D1-14 task 2: login writes the token file and logout removes it, so neither reads it as a bearer here
+    match &c.command {
+        ConsoleCommand::Login {
+            username,
+            password_file,
+        } => {
+            // WP-D1-14 (15): without --password-file the password is typed on stdin, which must be a terminal
+            let stdin = std::io::stdin();
+            return login::run_login(
+                &ConsoleWire(c),
+                username,
+                password_file.as_deref(),
+                stdin.as_fd(),
+                owned,
+                out,
+                err,
+            );
+        }
+        ConsoleCommand::Logout => return login::run_logout(&ConsoleWire(c), owned, out, err),
+        _ => {}
+    }
     let token = match c
         .token_file
         .as_deref()
@@ -716,6 +837,8 @@ pub(crate) fn run(
         ConsoleCommand::DevicesSet(s) => {
             return devices_set::run(c, s, &host, token.as_deref(), out, err);
         }
+        // run above, before the token was read
+        ConsoleCommand::Login { .. } | ConsoleCommand::Logout => return EXIT_INTERNAL,
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");

@@ -70,7 +70,7 @@
 pub(crate) mod idem;
 pub(crate) mod upload;
 
-mod login;
+pub(crate) mod login;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -147,8 +147,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
-     login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password)\n          \
-     logout\n          \
+     login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
+     logout   (node or console authority)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
@@ -1607,9 +1607,9 @@ pub(crate) fn run_paced(
         } => {
             // WP-D1-14 (15): without --password-file the password is typed on stdin, which must be a terminal
             let stdin = io::stdin();
+            let w = login::NodeWire { r, pin };
             return login::run_login(
-                r,
-                pin,
+                &w,
                 username,
                 password_file.as_deref(),
                 stdin.as_fd(),
@@ -1618,7 +1618,7 @@ pub(crate) fn run_paced(
                 err,
             );
         }
-        Command::Logout => return login::run_logout(r, pin, owned, out, err),
+        Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}
     }
     let token = match r

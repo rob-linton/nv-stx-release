@@ -3,7 +3,9 @@
 //!
 //! `nv-stxctl [--profile <name>] [--endpoint ... --ca-file ...] [--token-file <path>] login --username <name>
 //! [--password-file <path>]` and `nv-stxctl [...] logout`, at node authority on the same verified connection the other
-//! remote verbs use ([`super::exchange`]).
+//! remote verbs use ([`super::exchange`]), and at console authority (`--authority console --endpoint … --pin
+//! sha256:…`) on the console's pinned `console-tls-v1` connection ([`crate::console`]). Both authorities speak the same
+//! two routes, so everything below holds for each; only the connection differs ([`Wire`]).
 //!
 //! - **The token file** is the profile's `$XDG_STATE_HOME/nv-stxctl/<name>.token` ([`crate::profile::token_path`]),
 //!   or the path `--token-file` names; with neither, `login` and `logout` are usage errors before any connection.
@@ -46,11 +48,76 @@ use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginResponse, MECHANISM_LOCAL
 use serde::Serialize;
 
 use super::{
-    EXIT_INTERNAL, EXIT_USAGE, Output, OwnerCheck, Remote, USER_AGENT, exchange, host_header,
-    load_token, print_body, print_identity, problem_exit, report_failure, transport_exit,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, Remote, USER_AGENT, exchange,
+    host_header, load_token, print_identity, problem_exit, report_failure, transport_exit,
 };
 
 mod prompt;
+
+/// The verified connection `login` and `logout` use: a node's `agent.mgmt` pinned by its `MK` ([`NodeWire`]), or a
+/// console pinned by its TLS anchor (`crate::console`).
+pub(crate) trait Wire {
+    /// The `Host` header value.
+    fn host_header(&self) -> String;
+    /// The token file `login` writes and `logout` removes.
+    fn token_file(&self) -> Option<&Path>;
+    /// `--output`.
+    fn output(&self) -> Output;
+    /// What the server is called in messages: `node` or `console`.
+    fn peer(&self) -> &'static str;
+    /// One request on a new verified connection.
+    ///
+    /// # Errors
+    /// The [`Failure`] of a connection that was refused or lost.
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure>;
+    /// The verified identity line on stderr, once an answer arrived.
+    fn identity(&self, err: &mut dyn Write);
+    /// The stderr line for a request that got no answer.
+    fn failure(&self, f: &Failure, err: &mut dyn Write);
+}
+
+/// A node's `agent.mgmt`, pinned by `pin`.
+pub(crate) struct NodeWire<'a> {
+    /// The invocation.
+    pub(crate) r: &'a Remote,
+    /// The node's `MK` pin.
+    pub(crate) pin: MgmtPin,
+}
+
+impl Wire for NodeWire<'_> {
+    fn host_header(&self) -> String {
+        host_header(self.r)
+    }
+    fn token_file(&self) -> Option<&Path> {
+        self.r.token_file.as_deref()
+    }
+    fn output(&self) -> Output {
+        self.r.output
+    }
+    fn peer(&self) -> &'static str {
+        "node"
+    }
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+        exchange(self.r, self.pin, parts)
+    }
+    fn identity(&self, mut err: &mut dyn Write) {
+        print_identity(self.r, self.pin, &mut err);
+    }
+    fn failure(&self, f: &Failure, mut err: &mut dyn Write) {
+        report_failure(self.r, f, &mut err);
+    }
+}
+
+/// A problem body on stdout, as every remote verb prints one (a newline after it for `table`).
+fn print_body(w: &impl Wire, body: &[u8], out: &mut impl Write) {
+    if body.is_empty() {
+        return;
+    }
+    let _ = out.write_all(body);
+    if w.output() == Output::Table {
+        let _ = writeln!(out);
+    }
+}
 
 /// `O_NOFOLLOW` from the Linux UAPI: `asm-generic/fcntl.h` defines 0o400000, and arm64 overrides it to 0o100000. std
 /// has no such constant and nv-stxctl's rustix edge is the prompt's termios only, so the value is per architecture;
@@ -373,8 +440,8 @@ fn session_text(resp: &LoginResponse, output: Output) -> String {
 }
 
 /// The token file `login` and `logout` act on.
-fn token_destination<'a>(r: &'a Remote, verb: &str, err: &mut impl Write) -> Option<&'a Path> {
-    let d = r.token_file.as_deref();
+fn token_destination<'a>(w: &'a impl Wire, verb: &str, err: &mut impl Write) -> Option<&'a Path> {
+    let d = w.token_file();
     if d.is_none() {
         let _ = writeln!(
             err,
@@ -389,8 +456,7 @@ fn token_destination<'a>(r: &'a Remote, verb: &str, err: &mut impl Write) -> Opt
 /// that is not a terminal is refused ([`prompt::prompt_password`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_login(
-    r: &Remote,
-    pin: MgmtPin,
+    w: &impl Wire,
     username: &str,
     password_file: Option<&Path>,
     terminal: BorrowedFd<'_>,
@@ -398,7 +464,7 @@ pub(crate) fn run_login(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
-    let Some(dest) = token_destination(r, "login", err) else {
+    let Some(dest) = token_destination(w, "login", err) else {
         return EXIT_USAGE;
     };
     // per SEAM-17 §3.24.1, the file wins when given; otherwise only a terminal with echo off, never a pipe
@@ -434,7 +500,7 @@ pub(crate) fn run_login(
     if encoded.is_err() {
         return EXIT_INTERNAL;
     }
-    let host = host_header(r);
+    let host = w.host_header();
     let head = match login_head(&host, body.0.len()) {
         Ok(h) => h,
         Err(e) => {
@@ -442,10 +508,10 @@ pub(crate) fn run_login(
             return EXIT_USAGE;
         }
     };
-    let (status, answer) = match exchange(r, pin, &[head.as_bytes(), body.0.as_slice()]) {
+    let (status, answer) = match w.send(&[head.as_bytes(), body.0.as_slice()]) {
         Ok((status, answer)) => (status, Wiped(answer)),
         Err(f) => {
-            report_failure(r, &f, err);
+            w.failure(&f, err);
             if f.sent {
                 let _ = writeln!(
                     err,
@@ -457,10 +523,10 @@ pub(crate) fn run_login(
     };
     drop(body);
     drop(password);
-    print_identity(r, pin, err);
+    w.identity(err);
     if !(200..300).contains(&status) {
         // a refusal writes nothing, and an existing token file stays as it was
-        print_body(r, &answer.0, out);
+        print_body(w, &answer.0, out);
         let _ = writeln!(err, "HTTP {status}");
         return problem_exit(&answer.0);
     }
@@ -493,7 +559,7 @@ pub(crate) fn run_login(
         let ended = logout_head(&host, access)
             .ok()
             .map(|h| Wiped(h.into_bytes()))
-            .and_then(|h| exchange(r, pin, &[h.0.as_slice()]).ok())
+            .and_then(|h| w.send(&[h.0.as_slice()]).ok())
             .is_some_and(|(s, _)| (200..300).contains(&s) || s == 401);
         let _ = writeln!(
             err,
@@ -506,7 +572,7 @@ pub(crate) fn run_login(
         );
         return EXIT_INTERNAL;
     }
-    let _ = out.write_all(session_text(&resp, r.output).as_bytes());
+    let _ = out.write_all(session_text(&resp, w.output()).as_bytes());
     let _ = writeln!(err, "logged in; token written to {}", dest.display());
     0
 }
@@ -545,13 +611,12 @@ fn refused_token_removed(dest: &Path, err: &mut impl Write) {
 /// `logout`: `DELETE /v1/auth/sessions/current` with the file's bearer, then the token file is removed whatever the
 /// answer; a session that may still be live is never reported as ended.
 pub(crate) fn run_logout(
-    r: &Remote,
-    pin: MgmtPin,
+    w: &impl Wire,
     owned: &OwnerCheck,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
-    let Some(dest) = token_destination(r, "logout", err) else {
+    let Some(dest) = token_destination(w, "logout", err) else {
         return EXIT_USAGE;
     };
     let token = match load_token(dest, owned) {
@@ -562,7 +627,7 @@ pub(crate) fn run_logout(
             return EXIT_USAGE;
         }
     };
-    let host = host_header(r);
+    let host = w.host_header();
     let head = match std::str::from_utf8(&token.0)
         .map_err(|_| "the token file is not text".to_owned())
         .and_then(|t| logout_head(&host, t))
@@ -575,15 +640,16 @@ pub(crate) fn run_logout(
             return EXIT_USAGE;
         }
     };
-    let answer = exchange(r, pin, &[head.0.as_slice()]);
+    let answer = w.send(&[head.0.as_slice()]);
     drop(head);
     drop(token);
     // per the XO's amendment: the local token goes whatever the answer
     let removed = remove_token(dest);
     let shown = dest.display();
+    let peer = w.peer();
     let code = match answer {
         Ok((status, body)) => {
-            print_identity(r, pin, err);
+            w.identity(err);
             if (200..300).contains(&status) {
                 if removed.is_ok() {
                     let _ = writeln!(err, "logged out; session ended; {shown} removed");
@@ -598,22 +664,25 @@ pub(crate) fn run_logout(
                 }
                 0
             } else {
-                print_body(r, &body, out);
+                print_body(w, &body, out);
                 let _ = writeln!(err, "HTTP {status}");
                 let _ = writeln!(
                     err,
-                    "nv-stxctl: the node did not end the session: it may still be live until it expires; {shown} {}",
+                    "nv-stxctl: the {peer} did not end the session: it may still be live until it expires; {shown} {}",
                     if removed.is_ok() { "removed" } else { "kept" }
                 );
                 problem_exit(&body)
             }
         }
         Err(f) => {
-            report_failure(r, &f, err);
+            w.failure(&f, err);
             let what = if f.sent {
                 "the logout's outcome is unknown: the session may still be live until it expires"
+                    .to_owned()
             } else {
-                "the logout never reached the node: the session may still be live until it expires"
+                format!(
+                    "the logout never reached the {peer}: the session may still be live until it expires"
+                )
             };
             let _ = writeln!(
                 err,

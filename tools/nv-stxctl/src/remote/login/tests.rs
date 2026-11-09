@@ -654,8 +654,7 @@ fn login_on(d: &Path, terminal: BorrowedFd<'_>) -> (u8, String, String) {
     let pin = crate::remote::load_pin(&r).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run_login(
-        &r,
-        pin,
+        &NodeWire { r: &r, pin },
         username,
         password_file.as_deref(),
         terminal,
