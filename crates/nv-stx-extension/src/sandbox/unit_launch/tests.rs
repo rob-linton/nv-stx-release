@@ -308,15 +308,29 @@ fn deny_spawn_refuses_the_in_unit_plan() {
 /// this test's uid in this test's cgroup; `end` kills and reaps it.
 struct FakeUnits {
     socket: PathBuf,
+    /// Connect an impostor to the socket before the launcher starts (it is accepted first).
+    impostor_first: bool,
+    impostor: std::sync::Mutex<Option<OwnedFd>>,
     child: std::sync::Mutex<Option<std::process::Child>>,
     starts: std::sync::atomic::AtomicU32,
     ends: std::sync::atomic::AtomicU32,
 }
 
 impl FakeUnits {
+    /// The launcher's pid, once started.
+    fn launcher_pid(&self) -> Option<i32> {
+        self.child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| i32::try_from(c.id()).unwrap())
+    }
+
     fn new(socket: &Path) -> Arc<FakeUnits> {
         Arc::new(FakeUnits {
             socket: socket.to_path_buf(),
+            impostor_first: false,
+            impostor: std::sync::Mutex::new(None),
             child: std::sync::Mutex::new(None),
             starts: Default::default(),
             ends: Default::default(),
@@ -345,6 +359,9 @@ impl UnitControl for FakeUnits {
     fn start(&self, _uid: u32) -> io::Result<()> {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.impostor_first {
+            *self.impostor.lock().unwrap() = Some(connect(&self.socket)?);
+        }
         let child = Command::new(std::env::current_exe()?)
             .args([
                 "sandbox::unit_launch::tests::launcher_child",
@@ -478,13 +495,8 @@ fn deny_a_peer_outside_the_unit_or_slot_gets_no_executable() {
             unit,
             socket: socket.clone(),
         };
-        match start_in_unit(
-            units.clone(),
-            &target,
-            &exe,
-            digest,
-            Duration::from_secs(15),
-        ) {
+        // a refused peer is dropped and accept goes on, so the start ends only at the deadline
+        match start_in_unit(units.clone(), &target, &exe, digest, Duration::from_secs(3)) {
             Err(UnitStartError::Peer(p)) => assert_eq!(p, want, "{tag}"),
             Err(e) => panic!("{tag}: expected a peer refusal, got {e:?}"),
             Ok(_) => panic!("{tag}: expected a peer refusal, got a worker"),
@@ -523,5 +535,60 @@ fn deny_a_digest_mismatch_starts_no_unit() {
     ));
     assert_eq!(units.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(!socket.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MED-2 of the review, SEAM-19 §3.4: a peer with another uid that connects first is refused and closed, accept goes
+/// on, and the real launcher that connects next is served. The impostor is this test process itself, presented to the
+/// real check under another uid (a test cannot connect as another uid); the launcher's own connection is checked
+/// as it is.
+#[test]
+fn allow_a_wrong_uid_peer_first_does_not_block_the_launcher() {
+    let dir = scratch("impostor");
+    let socket = dir.join("w.sock");
+    let mut fake = FakeUnits::new(&socket);
+    Arc::get_mut(&mut fake).unwrap().impostor_first = true;
+    let units = fake;
+    let (exe, digest) = worker_exe();
+    let target = UnitTarget {
+        uid: me(),
+        unit: own_unit(),
+        socket: socket.clone(),
+    };
+    let seen = {
+        let units = units.clone();
+        move |pid: i32, uid: u32| {
+            if units.launcher_pid() == Some(pid) {
+                uid
+            } else {
+                uid.wrapping_add(1)
+            }
+        }
+    };
+    let control: Arc<dyn UnitControl> = units.clone();
+    let mut w = start_checked(
+        control,
+        &target,
+        &exe,
+        digest,
+        Duration::from_secs(15),
+        &seen,
+    )
+    .expect("the launcher is served after the impostor");
+    assert_eq!(w.refused_peers(), 1, "the impostor was refused and dropped");
+    assert_eq!(
+        w.invoke(
+            HookId::from_name("put.admit").unwrap(),
+            [("dataset-id".to_owned(), "ds-1".to_owned())].into(),
+            "text/csv",
+            Duration::from_secs(2),
+        ),
+        Ok(GateOutcome::Continue)
+    );
+    // the impostor got nothing: its connection was closed with no message
+    let imp = units.impostor.lock().unwrap().take().unwrap();
+    let mut buf = [0u8; 64];
+    assert_eq!(rustix::io::read(&imp, &mut buf).unwrap(), 0);
+    w.end();
     let _ = std::fs::remove_dir_all(&dir);
 }

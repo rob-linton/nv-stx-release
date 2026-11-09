@@ -23,7 +23,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -278,9 +278,15 @@ pub struct UnitWorker {
     digest: [u8; 32],
     next_invocation: u64,
     ended: bool,
+    refused_peers: u32,
 }
 
 impl UnitWorker {
+    /// How many peers were refused and closed before the launcher was accepted (SEAM-19 §3.4: logged and dropped).
+    pub fn refused_peers(&self) -> u32 {
+        self.refused_peers
+    }
+
     /// The SHA-256 of the executed bytes.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
@@ -352,18 +358,34 @@ impl Drop for StartGuard<'_> {
 ///    (SEAM-16 INV-EXT-29);
 /// 2. the broker socket is bound at `target.socket`, mode 0666 (storage has no `CAP_CHOWN`; the boundary is the
 ///    peer check, R-21), and the unit is started;
-/// 3. the one accepted connection must come from `target.uid` in `target.unit`'s cgroup (R-23), otherwise it is
-///    closed and the unit ended; the socket is removed as soon as it is accepted, so no second peer can connect;
+/// 3. connections are accepted until one comes from `target.uid` in `target.unit`'s cgroup (R-23) or
+///    `accept_deadline` passes: a refused peer gets nothing, is closed and does not use up the start (SEAM-19 §3.4),
+///    so a local process that connects first can neither take the slot nor block the launcher; the socket is removed
+///    as soon as the launcher is accepted;
 /// 4. the material (the executable fd) is sent, then `LAUNCH`, and `HELLO` must carry the same pid and the slot uid.
 ///
 /// # Errors
-/// Every failure ends the unit if it was started and removes the socket.
+/// Every failure ends the unit if it was started and removes the socket. With no accepted launcher by the deadline,
+/// the last refusal is the error if a peer was refused, otherwise the accept timeout.
 pub fn start_in_unit(
     control: Arc<dyn UnitControl>,
     target: &UnitTarget,
     exe: &Path,
     pinned: [u8; 32],
     accept_deadline: Duration,
+) -> Result<UnitWorker, UnitStartError> {
+    start_checked(control, target, exe, pinned, accept_deadline, &|_, uid| uid)
+}
+
+/// [`start_in_unit`] with the uid the peer check sees for `(pid, uid)`: the identity in production. A test cannot
+/// connect as another uid, so it presents an impostor's connection to the real check under a different uid.
+pub(crate) fn start_checked(
+    control: Arc<dyn UnitControl>,
+    target: &UnitTarget,
+    exe: &Path,
+    pinned: [u8; 32],
+    accept_deadline: Duration,
+    seen_uid: &dyn Fn(i32, u32) -> u32,
 ) -> Result<UnitWorker, UnitStartError> {
     let mut file = File::open(exe).map_err(|e| UnitStartError::Executable(e.kind()))?;
     let mut bytes = Vec::new();
@@ -401,34 +423,63 @@ pub fn start_in_unit(
     .map_err(|e| sock(e.into()))?;
     std::fs::set_permissions(&target.socket, std::fs::Permissions::from_mode(0o666))
         .map_err(sock)?;
-    rustix::net::listen(&listener, 1).map_err(|e| sock(e.into()))?;
-    // accept honours the receive timeout: a launcher that never connects is a bounded failure
-    rustix::net::sockopt::set_socket_timeout(
-        &listener,
-        rustix::net::sockopt::Timeout::Recv,
-        Some(accept_deadline),
-    )
-    .map_err(|e| sock(e.into()))?;
+    // a small backlog: a refused peer is accepted and closed at once, so it holds no place for long
+    rustix::net::listen(&listener, 4).map_err(|e| sock(e.into()))?;
     control
         .start(target.uid)
         .map_err(|e| UnitStartError::Start(e.kind()))?;
     guard.started = true;
-    let conn = rustix::net::accept_with(&listener, SocketFlags::CLOEXEC)
-        .map_err(|e| UnitStartError::Accept(io::Error::from(e).kind()))?;
+    let deadline = Instant::now() + accept_deadline;
+    let mut refused: Option<PeerRefusal> = None;
+    let mut refused_peers = 0u32;
+    let (conn, pid) = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timed_out = |refused: Option<PeerRefusal>| match refused {
+            Some(r) => UnitStartError::Peer(r),
+            None => UnitStartError::Accept(io::ErrorKind::TimedOut),
+        };
+        if remaining.is_zero() {
+            return Err(timed_out(refused));
+        }
+        // accept honours the receive timeout: a launcher that never connects is a bounded failure
+        rustix::net::sockopt::set_socket_timeout(
+            &listener,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(remaining),
+        )
+        .map_err(|e| sock(e.into()))?;
+        let conn = match rustix::net::accept_with(&listener, SocketFlags::CLOEXEC) {
+            Ok(c) => c,
+            Err(rustix::io::Errno::INTR) => continue,
+            // the receive timeout ran out
+            Err(rustix::io::Errno::AGAIN) => return Err(timed_out(refused)),
+            Err(e) => return Err(UnitStartError::Accept(io::Error::from(e).kind())),
+        };
+        let Ok(cred) = rustix::net::sockopt::socket_peercred(&conn) else {
+            refused_peers += 1;
+            refused = Some(PeerRefusal::Cgroup);
+            continue;
+        };
+        let pid = cred.pid.as_raw_nonzero().get();
+        let uid = seen_uid(pid, cred.uid.as_raw());
+        // SEAM-16 INV-EXT-59: only the unit's own launcher, as the slot uid, gets the executable; any other peer is
+        // closed (dropped here) and accept goes on
+        if uid != target.uid {
+            refused_peers += 1;
+            refused = Some(PeerRefusal::Uid(uid));
+            continue;
+        }
+        let in_unit = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .is_ok_and(|t| cgroup_in_unit(&t, &target.unit));
+        if !in_unit {
+            refused_peers += 1;
+            refused = Some(PeerRefusal::Cgroup);
+            continue;
+        }
+        break (conn, pid);
+    };
     drop(listener);
     let _ = std::fs::remove_file(&target.socket);
-    let cred = rustix::net::sockopt::socket_peercred(&conn)
-        .map_err(|e| UnitStartError::Accept(io::Error::from(e).kind()))?;
-    let (pid, uid) = (cred.pid.as_raw_nonzero().get(), cred.uid.as_raw());
-    // SEAM-16 INV-EXT-59: only the unit's own launcher, as the slot uid, gets the executable
-    if uid != target.uid {
-        return Err(UnitStartError::Peer(PeerRefusal::Uid(uid)));
-    }
-    let in_unit = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|t| cgroup_in_unit(&t, &target.unit));
-    if !in_unit {
-        return Err(UnitStartError::Peer(PeerRefusal::Cgroup));
-    }
     send_material(conn.as_fd(), file.as_fd()).map_err(|e| UnitStartError::Material(e.kind()))?;
     let mut nonce = [0u8; 32];
     aws_lc_rs::rand::fill(&mut nonce).map_err(|_| UnitStartError::Entropy)?;
@@ -458,6 +509,7 @@ pub fn start_in_unit(
         digest,
         next_invocation: 1,
         ended: false,
+        refused_peers,
     })
 }
 

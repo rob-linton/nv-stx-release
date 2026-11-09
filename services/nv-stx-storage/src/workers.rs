@@ -212,6 +212,10 @@ impl nv_stx_extension::supervisor::WorkerLauncher for SystemdLauncher {
             ACCEPT_DEADLINE,
         ) {
             Ok(w) => {
+                if w.refused_peers() > 0 {
+                    // SEAM-19 §3.4: a peer that was not the unit's launcher was refused and dropped
+                    tracing::warn!(unit = %self.target.unit, refused = w.refused_peers(), "worker unit: refused peers on the broker socket");
+                }
                 tracing::info!(unit = %self.target.unit, pid = w.pid(), "worker unit: started and serving");
                 Ok(Box::new(w))
             }
