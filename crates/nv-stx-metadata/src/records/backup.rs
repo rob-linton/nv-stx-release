@@ -11,8 +11,8 @@
 //! the namespace lives. CP-019's commit check enforces that, and also enforces that every `0x0B` put raises it in the
 //! same transaction ([`crate::authority::upsert_key_dependency`] is the one typed writer).
 //!
-//! Pilot status (the ObjectTags `0x0320` pattern): `0x0322`/`0x0323` are this pilot's allocations in MD's `0x03xx`
-//! range. The §3.6.11 table rows, a `backup.v1.proto`, the generated `key-layout.v1.toml` `schemas` entries and
+//! Pilot status (the ObjectTags `0x0320` pattern): `0x0325`/`0x0326` are this pilot's allocations in MD's `0x03xx`
+//! range (`0x0322`/`0x0323` went to the writer-lock index and job idempotency entries, `0x0324` to an open PR). The §3.6.11 table rows, a `backup.v1.proto`, the generated `key-layout.v1.toml` `schemas` entries and
 //! reference-laid golden fixtures are owed with the seam text (the daily docs PR); until then this file is the only
 //! definition of the bytes.
 
@@ -20,9 +20,9 @@ use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
 
 /// `schema_id` of [`BackupCoverage`] (pilot allocation, see the module note).
-pub const BACKUP_COVERAGE_SCHEMA_ID: u16 = 0x0322;
+pub const BACKUP_COVERAGE_SCHEMA_ID: u16 = 0x0325;
 /// `schema_id` of [`BackupKeyDependency`] (pilot allocation, see the module note).
-pub const BACKUP_KEY_DEPENDENCY_SCHEMA_ID: u16 = 0x0323;
+pub const BACKUP_KEY_DEPENDENCY_SCHEMA_ID: u16 = 0x0326;
 /// `schema_version` of both bodies.
 pub const BACKUP_SCHEMA_VERSION: u16 = 1;
 /// SEAM-24 §3.5: a namespace has at most 4 backup policies, each with its own repository.
@@ -30,7 +30,7 @@ pub const MAX_REPOSITORIES: usize = 4;
 /// The bound on `provider` (a SEAM-15 provider reference, opaque here).
 pub const MAX_PROVIDER_LEN: usize = 64;
 
-/// BackupCoverage v1 (pilot `0x0322`).
+/// BackupCoverage v1 (pilot `0x0325`).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct BackupCoverage {
     /// The first accepted checkpoint's sequence number; absent until a checkpoint is accepted, never 0.
@@ -88,7 +88,7 @@ pub struct RepositoryDependency {
     pub state: i32,
 }
 
-/// BackupKeyDependency v1 (pilot `0x0323`): which retained checkpoints need one key version.
+/// BackupKeyDependency v1 (pilot `0x0326`): which retained checkpoints need one key version.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct BackupKeyDependency {
     /// The 16-byte security domain of the key.
