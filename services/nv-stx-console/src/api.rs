@@ -68,8 +68,12 @@ pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod groups;
 pub(crate) mod issuer;
+pub(crate) mod jobs;
 pub(crate) mod local;
 pub(crate) mod packages;
+pub(crate) mod role;
+pub(crate) mod rollout;
+pub(crate) mod sources;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -82,7 +86,7 @@ pub(crate) const MAX_CONNECTIONS: usize = 128;
 /// How often lapsed console sessions are expired and recorded.
 pub(crate) const EXPIRY_SWEEP: Duration = Duration::from_secs(60);
 
-/// Aborts its task when dropped (the server's own tasks end with it).
+/// Aborts its task when dropped (the server's own tasks, the expiry sweep and the deployment executor, end with it).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -141,6 +145,8 @@ pub(crate) struct Console {
     pub(crate) skew_ms: std::sync::atomic::AtomicU64,
     /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
     pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
+    /// The state directory, beneath which [`sources`] checks credential files (WP-D3-29 task 2).
+    state_dir: std::path::PathBuf,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -171,6 +177,12 @@ impl Console {
         &self.store
     }
 
+    /// The cached bytes' path of `artifact`, for tests that seed the package cache beside the running API.
+    #[cfg(test)]
+    pub(crate) fn cache_file(&self, artifact: &str) -> Option<std::path::PathBuf> {
+        self.packages.cache_file(artifact)
+    }
+
     /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
     /// throttle key cannot be made.
     pub(crate) fn new(
@@ -180,6 +192,7 @@ impl Console {
         name: PublicName,
         issuer: issuer::Issuer,
         packages: packages::Packages,
+        state_dir: std::path::PathBuf,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -212,6 +225,7 @@ impl Console {
             #[cfg(test)]
             skew_ms: std::sync::atomic::AtomicU64::new(0),
             refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
+            state_dir,
         })
     }
 
@@ -526,6 +540,9 @@ impl Head {
 /// Serves `listener` until the task is dropped.
 pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console: Arc<Console>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // WP-D1-02: the deployment executor runs beside the listener and ends with it
+    let executor = tokio::spawn(rollout::run(Arc::clone(&console)));
+    let _stop = AbortOnDrop(executor);
     // the expiry sweep (SEAM-18 mgt.session.expired): a lapsed session is recorded within a minute even if never used
     let sweeper = Arc::clone(&console);
     let sweep = tokio::spawn(async move {
@@ -739,13 +756,18 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // WP-D1-01 T3: the one action gate. The route's SEAM-23 §11 action against the administrator's role as stored
     // now (a role change applies to the next request); refused with AUZ_DENIED before any handler runs
-    let need = actions::required(&head.method, &head.target);
+    let need = role::required(console, &head.method, &head.target);
     if need != actions::Required::OwnAccount {
         match console.store.admin_role(session.principal_id) {
             Ok(Some(role)) if actions::holds(role, need) => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // D329a-R3: a production console serves no /dev/v1 route; each answers the unknown path's concealed 404
+    // SEAM-23 INV-CON-30 OD-CON-25: production consoles never serve /dev/v1, its only unsigned-artifact ingress
+    if role::conceals_dev(console, &head.target) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     // WP-D1-04: every D/… route answers only its session's creator; anyone else, and an unknown session, is the
     // concealed 404 before any handler runs (nothing read, nothing written)
@@ -765,6 +787,19 @@ async fn route<S: AsyncRead + Unpin>(
         return packages::route(&head, body, session.principal_id.to_text(), console)
             .await
             .unwrap_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    // WP-D1-02 slice 1: the deployment jobs (SEAM-23 §3.18, §3.22)
+    if let Some(p) = jobs::path(&head.target) {
+        return match (head.method.as_str(), p) {
+            ("POST", jobs::JobPath::Collection) => match packages::one_key(&head) {
+                Ok(key) => jobs::create(console, session.principal_id.to_text(), key, body).await,
+                Err(code) => Answer::Problem(code, None),
+            },
+            ("GET", jobs::JobPath::Collection) => jobs::list(console),
+            ("GET", jobs::JobPath::Item(dj)) => jobs::get(console, dj),
+            ("GET", jobs::JobPath::Devices(dj)) => jobs::devices(console, dj),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        };
     }
     let device = head
         .target
@@ -950,6 +985,32 @@ async fn route<S: AsyncRead + Unpin>(
         ("PUT", _) if device_desired.is_some() => {
             desired::put(
                 device_desired.unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
+        ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
+        ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
+        ("GET", t) if sources::item(t).is_some() => {
+            sources::get(sources::item(t).unwrap_or_default(), console)
+        }
+        ("PATCH", t) if sources::item(t).is_some() => {
+            sources::update(
+                sources::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("DELETE", t) if sources::item(t).is_some() => {
+            sources::delete(
+                sources::item(t).unwrap_or_default(),
                 if_match,
                 &body,
                 &session,

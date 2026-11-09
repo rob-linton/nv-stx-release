@@ -67,6 +67,9 @@ const DEV_SESSION: &str = "dev.session";
 const ADMINISTRATORS_ADMIN: &str = "console:administrators.admin";
 const PACKAGES_IMPORT: &str = "console:packages.import";
 const PACKAGES_ADMIN: &str = "console:packages.admin";
+const JOBS_RUN: &str = "console:jobs.run";
+const JOBS_READ: &str = "console:jobs.read";
+const SOURCES_ADMIN: &str = "console:sources.admin";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -134,6 +137,9 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("GET", "/v1/system/device-groups/*", DEVICES_READ, true),
     row("*", "/v1/system/device-groups", DEVICES_ADMIN, false),
     row("*", "/v1/system/device-groups/*", DEVICES_ADMIN, false),
+    // WP-D3-29 task 2: the package sources; no row is a read, so console.read-only holds none
+    row("*", "/v1/system/package-sources", SOURCES_ADMIN, false),
+    row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -174,6 +180,17 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         false,
     ),
     row("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+    // WP-D1-02 slice 1 (§3.22): a job's create, list and detail are `console:jobs.run`; its per-card states are
+    // `console:jobs.read`, a read
+    row("GET", "/v1/system/deployment-jobs", JOBS_RUN, false),
+    row("POST", "/v1/system/deployment-jobs", JOBS_RUN, false),
+    row("GET", "/v1/system/deployment-jobs/*", JOBS_RUN, false),
+    row(
+        "GET",
+        "/v1/system/deployment-jobs/*/devices",
+        JOBS_READ,
+        true,
+    ),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
     row("GET", "/dev/v1/sessions", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions", DEV_SESSION, false),
@@ -361,6 +378,26 @@ mod tests {
             DEVICES_ADMIN,
             false,
         ),
+        ("GET", "/v1/system/package-sources", SOURCES_ADMIN, false),
+        ("POST", "/v1/system/package-sources", SOURCES_ADMIN, false),
+        (
+            "GET",
+            "/v1/system/package-sources/po_x",
+            SOURCES_ADMIN,
+            false,
+        ),
+        (
+            "PATCH",
+            "/v1/system/package-sources/po_x",
+            SOURCES_ADMIN,
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/system/package-sources/po_x",
+            SOURCES_ADMIN,
+            false,
+        ),
         (
             "POST",
             "/v1/system/console-administrators",
@@ -457,6 +494,15 @@ mod tests {
             false,
         ),
         ("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+        ("GET", "/v1/system/deployment-jobs", JOBS_RUN, false),
+        ("POST", "/v1/system/deployment-jobs", JOBS_RUN, false),
+        ("GET", "/v1/system/deployment-jobs/dj_x", JOBS_RUN, false),
+        (
+            "GET",
+            "/v1/system/deployment-jobs/dj_x/devices",
+            JOBS_READ,
+            true,
+        ),
     ];
 
     #[test]

@@ -64,6 +64,9 @@ pub fn forbidden_feature(name: &str) -> bool {
             "bed-test-pki",
             // since SEAM-01 0.58: the agent's sealed probe-root injection (SEAM-19 §3.27), command-line only
             "bed-probe-root",
+            // operator ruling q74 (c), 9 November 2026: nv-stx-verifier's host development verifier (`serve`, which
+            // loads a card's development root off the card), a command-line development tool, never in an artifact
+            "dev-host-verifier",
             // storage's bench ceiling (XO GO 8 November 2026): acknowledges a PUT before its publication, not
             // crash-safe; a bench build is a plain `cargo build`, never an artifact
             "bench-ack-before-publish",
@@ -157,6 +160,7 @@ mod tests {
             "dev-mode",
             "bed-test-pki",
             "bed-probe-root",
+            "dev-host-verifier",
             "bench-ack-before-publish",
             "dev-failpoints",
             "insecure-tls",
@@ -172,6 +176,7 @@ mod tests {
             "my-test-doubles",
             "bed-test-pki-extra",
             "bed-probe-root-extra",
+            "dev-host-verifier-extra",
             "bench-ack-before-publish-extra",
             "dev-failpoints-extra",
         ] {
