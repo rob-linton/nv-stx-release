@@ -1782,6 +1782,23 @@ IdempotencyKey = SHA-256( "nvstx-ext-idem-v1" || namespace_id[16] || binding_id[
 `action` is the author-declared output action name (≤ 128 bytes). The job record and every derived output
 carry the key; a second staged output with the same key resolves to the first [PROPOSED].
 
+As built (#1655 d39f07bc1, WP-D2-04 task 2 slice 5, lane nv-stx6) [PROPOSED]:
+- **Key.** nv-stx-storage's `exec::jobs::idempotency_key` encodes the key above.
+  - On the development-gate `object.committed` feed, which has no PluginBinding record yet, `binding_id` is 16 zero bytes and `binding_generation` is 0.
+  - `source_generation_id` is the event's version generation, `processing_revision` is 0 and `action` is the hook name.
+  - The key never holds an outbox event ID or commit order, so a one-sync crash replay that re-drives the same version under a new event resolves to the first job.
+- **Index.** `Jobs::enqueue` reads SEAM-03 JobIdempotencyIndex `0x86`.
+  - A held key resolves to its job, whatever its state, and nothing is written.
+  - Otherwise the Job `0x82`, its `0x83` entry and the `0x86` entry are written expected-absent in one transaction. Of two racing enqueues, one commit fails and its retry resolves to the other's job.
+  - The entry is never removed, so after a restart a succeeded or refused event resolves to its ended job and is never delivered again.
+- **Automatic dead-letter replay (§3.18.1).**
+  - A dead-letter job keeps its JobQueueIndex `0x83` entry under state 8, which claiming never reads. Job field 17 `exhausted` marks spent attempts, never a refusal.
+  - A job is replayed automatically when it was dead-lettered with spent attempts and its `outcome` is an availability code (`EXT_PROVIDER_UNAVAILABLE`, `EXT_PROVIDER_MISSING`, `EXT_HOOK_TIMEOUT`, `EXT_WORKER_CRASHED`).
+  - The replay comes 60 s × 2^`replays` after its `next_due_ms`, with the factor capped at 64 (about an hour), at most 24 times (Job field 18 `replays`). After that it stays dead-letter; an authorised replay has no route yet.
+  - To replay, the feed moves the partition's cursor back to just before the earliest replayed event, then requeues each job (`queued`, attempts 0, `replays` + 1). Settled events in between resolve by their key, with no second delivery.
+  - A refusal (`EXT_HOOK_DENIED` as a provider status, `EXT_BINDING_SUSPENDED`, `EXT_BINDING_REVOKED`, `EXT_CAPABILITY_DENIED`) dead-letters at once, not exhausted, and is never replayed automatically.
+  - This automatic, system-started `dead_letter → queued` step is in addition to the authorised replay of the state diagram.
+
 #### 3.18.4 Outbox delivery to plugin and provider consumers
 
 [ARCH] Dispatch is built on the existing transactional outbox with a CloudEvents-compatible envelope,
@@ -2265,6 +2282,16 @@ the independent encoder `tools/fixture-ref/nvpv_ref.py` (CT-EXT-89). Until a fam
   in `main`, before any other thread starts; a second call finds no activation. Limit: a unit that passes two sockets
   (a data-service-hosted handler's `nvpv` and `mgmt`, OD-EXT-27) is refused today; adopting a named one of several is
   a later SDK function. Tests: CT-EXT-99. [PROPOSED] (1.0; XO ruling (i) of 8 November 2026; #1364)
+
+  The CP-023 provider's `main` (#1387) runs in a fixed order:
+  1. It adopts the `nvpv` listener first. A refusal exits 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr.
+  2. It reads its environment (`ProviderConfig::from_env`). A bad value exits 78, naming the variable and never the
+     value.
+  3. It serves `nvpv/1` on the listener.
+
+  Exit 69 here means that activation was refused (`EXT_PROVIDER_UNAVAILABLE`), not SEAM-19 §3.5's "platform
+  unsupported". The provider takes only that status's never-restarted class from SEAM-19 INV-DEP-30
+  (`nv_stx_runtime::exit::UNAVAILABLE`, in `NEVER_RESTARTED`).
 
 A provider process reaches other services only with its own admitted service identity through their
 existing APIs (for example the CP-019 broker endpoint of SEAM-03); it never receives TiKV credentials,
@@ -3257,7 +3284,7 @@ uses the closed SEAM-20 §3.3 `ErrorKind` vocabulary, whose public `code` is the
 L42)); kinds and retry classes are [PROPOSED] and final at the M0 freeze with SEAM-20. A Retry class value in `code`
 style is the code's default SEAM-20 §3.10 `RetryClass` (the fragment's `retry`), and a class name in parentheses is
 also allowed at raise sites (`retry_allowed`); other parenthetical text only says what clears the condition. The rows
-still in prose (`EXT_BINDING_SUSPENDED`/`EXT_BINDING_REVOKED`, `EXT_HOOK_TIMEOUT`/`EXT_HOOK_ERROR`/
+still in prose (`EXT_HOOK_TIMEOUT`/`EXT_HOOK_ERROR`/
 `EXT_HOOK_INDETERMINATE`, `EXT_WORKER_CRASHED`/`EXT_WORKER_RESOURCE_EXCEEDED`, `EXT_LEASE_FENCED`,
 `EXT_OUTPUT_REJECTED`) take a class at the M0 freeze. Where SEAM-20 §3.6 lists a row for a code, that row's kind and
 retry win and this table follows it (SEAM-20 §3.4 registry rules).
@@ -3273,9 +3300,9 @@ retry win and this table follows it (SEAM-20 §3.4 registry rules).
 | `EXT_ABI_INCOMPATIBLE` | Runtime/family ABI unsupported at activation (provider family major/minor, §3.19.1); verification-time ABI failures are SEAM-19 `DEP_ABI_INCOMPATIBLE` | `after_change` (retry only after a compatible provider or host release is installed; never an on-card rebuild, MKT §5 L182) | `runtime_abi_incompatible` | - |
 | `EXT_UNSUPPORTED` | Reserved or unsupported feature/method | `no` | `unsupported_feature` | `501` |
 | `EXT_BINDING_INVALID` | Bundle/DAG/ceiling/config validation failed at bind | `no` | `validation_failed` | - |
-| `EXT_BINDING_SUSPENDED` / `EXT_BINDING_REVOKED` | Gate required by a suspended/revoked binding | not retryable until changed | `state_conflict` | per SEAM-20 §3.20 (`state_conflict` → `400 InvalidRequest`); another status needs a per-code `s3` override approved by SEAM-20 in `ext.v1.toml` |
+| `EXT_BINDING_SUSPENDED` / `EXT_BINDING_REVOKED` | Gate or delivery required by a suspended/revoked binding. Registered as `ext.v1.toml` ordinals 9 and 10 (#1655 d39f07bc1). When a provider answers either status, the code is kept: `put.admit` refuses the PUT with it (S3: the kind default, `400 InvalidRequest`; before #1655, `503` as `EXT_PROVIDER_UNAVAILABLE`), and an `object.committed` delivery is dead-lettered at once and never replayed automatically (§3.18.3) | `after_change` (retry only after the binding changes) | `state_conflict` | per SEAM-20 §3.20 (`state_conflict` → `400 InvalidRequest`); another status needs a per-code `s3` override approved by SEAM-20 in `ext.v1.toml` |
 | `EXT_GENERATION_STALE` | Pinned binding/pipeline/provider/config generation no longer current | `refresh` | `stale_generation` | internal retry, then `503` |
-| `EXT_CAPABILITY_DENIED` | Host call outside the allowlist or effective capability set | `no` | `permission_denied` | - (worker-side) |
+| `EXT_CAPABILITY_DENIED` | Host call outside the allowlist or effective capability set; also a provider's refusal status. Registered as `ext.v1.toml` ordinal 11 (#1655 d39f07bc1): at `put.admit` it refuses the PUT (before #1655, `503` as `EXT_PROVIDER_UNAVAILABLE`), and an `object.committed` delivery is dead-lettered at once and never replayed automatically | `no` | `permission_denied` | worker-side: -; through `put.admit`, the kind default `403 AccessDenied` |
 | `EXT_HANDLE_INVALID` | Unknown, foreign, expired or revoked handle | `no` | `invalid_argument` | - |
 | `EXT_HOOK_DENIED` | A gate returned Deny | `no` | `gate_rejected` | `403 AccessDenied` (SEAM-07 decides exact code) |
 | `EXT_HOOK_TIMEOUT` / `EXT_HOOK_ERROR` / `EXT_HOOK_INDETERMINATE` | Gate failed per its failure policy | per policy | `gate_indeterminate` | `403 AccessDenied` + product extension (SEAM-20 §3.20; SEAM-07 §3.23), or a committed `Pending` acknowledgement under `store-then-quarantine` |
@@ -3863,4 +3890,10 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 1.0 | 7 November 2026 | §12 adds OD-EXT-39: what dropping an in-flight `DirectClientWriter::write` future means while the RDMA_WRITE is posted; the recommended default is (a), drop is a fence (lane nv-stx4, RDMA R1/R2); clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | §3.21 "Local development launch" (WP-D1-07 slice 1): `SpawnPlan::local_dev`, labelled "local development, never isolation evidence", is the production policy's plan with only the implemented controls and no namespace flag; `sandbox::local_dev::launch` starts one host-built worker under it with a checked `HELLO`, for `nv-stx-plugin dev --invoke` only, never evidence (INV-EXT-68); both are compiled only under the feature `local-launch`, which check-layers allows to nv-stx-plugin alone [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1126: §3.1 (src/nvwk.rs in the nv-stx-extension-api layout) and §3.4.2 (the single source of the nvwk version for the abi row). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 8 November 2026 | §3.8 points PluginBinding at its v1 bytes (SEAM-03 §3.6.11 R22, `plugin-binding.v1.proto`) and states which fields v1 carries and how the resolver reads a v1 binding: no selectors, no output, platform-default limits, `future-events-only`. It gives codes to the §3.7.3 binding states, to the binding `StateReason` values (`ParentRevoked`, `ProfileUnavailable`, `RuntimeUnavailable`, `FeedGap`, `Restored`) and to the §3.9.1 modes. A scope's `BindingSetGeneration` (OD-EXT-18) is its SEAM-03 R23 head row: each binding change advances it in the same transaction, and a scope with bindings but no head row fails closed (INV-EXT-18). v1 has bucket scope only, and a PUT is guarded by OD-EXT-35's `BindingSetPin` in `0x03`, never by the head key (XO rulings of 8 November 2026). WP-D1-07 task 3; lane nv-stx6. |
+| 1.0 | 8 November 2026 | WP-M0-07 task 8 Gate A confirmation: §12 OD-EXT-08, the mirror of SEAM-19 OD-DEP-07/-08, closes at (a) with its owner's rows (SEAM-19 1.0-14). Clarified in place at 1.0. No section, ID, code or default changed |
+| 1.0 | 8 November 2026 | OD-EXT-36 closed (a) (XO ruling (i), 8 November 2026): §3.19.5 "Socket activation" states `nv-stx-provider-sdk::activation::listener` over `listenfd` 1.0.2, with `LISTEN_PID`, exactly one fd named by `LISTEN_FDNAMES` and a listening `AF_UNIX` `SOCK_STREAM` socket checked in safe code, close-on-exec, called first in `main`, and two-socket units refused for now (#1364); CT-EXT-99 added. §3.19.5 "Fail closed" adds that an all-zero expected release digest is refused before any connection as `EXT_PROVIDER_MISSING` (INV-EXT-42; #1360). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | 1.0 clarifications (pilot, row from #1586; written by nv-stx8 as the SEAM-07 routing owner): §3.19.2 family `nv-stx.version-lifecycle.v1` (`VersionLifecycleProvider` in `nv-stx-extension-api::version_lifecycle`), static in nv-stx-storage, at most one per node, none installed in any build until the SEAM-05 coupling lands (operator directive of 3 November 2026); clarified in place at 1.0 |
+| 1.0 | 8 November 2026 | §3.19.5 admission: the `nvpv/1` provider account comes from the `HELLO`'s `SCM_CREDENTIALS`, never `SO_PEERCRED`, which names systemd for a socket-unit provider (the XO's ruling (a) of 8 November 2026 on nv-stx3's finding; code #1388). `connect` = `dial` (`SO_PASSCRED` before `connect`, opaque `Dialled`) + `handshake_dialled`. Credentials are read only on a `Dialled` stream and only after a data byte is peeked without ancillary data: at end of file the kernel hands over a pid-0 credentials message (INV-EXT-85). One `HELLO` deadline covers the peek. Exactly one credentials message, nothing else, a non-zero pid and the expected uid pass. The uid proves the account for a provider without `CAP_SETUID`. `peer_pid()` is diagnostic only. Owed to SEAM-19 §3.5: provider units grant neither `CAP_SETUID` nor `CAP_SYS_ADMIN` and restrict user namespaces. CT-EXT-87 (d) gains the deny and allow cases. Lane nv-stx6. |
+| 1.0 | 10 November 2026 | Merged #1655 (d39f07bc1, WP-D2-04 task 2 slice 5, lane nv-stx6). §3.18.3 "As built" covers four rules. The development-gate feed keys a delivery with binding zeros and generation 0, resolved through SEAM-03 `0x86` JobIdempotencyIndex, which is never removed. Exhausted availability dead-letters are replayed automatically: 60 s × 2^replays, capped at 64×, at most 24 times, by cursor rewind. The dead-letter keeps a state-8 `0x83` entry. Refusals dead-letter at once and are never replayed automatically. §6.1: `EXT_BINDING_SUSPENDED` (9) and `EXT_BINDING_REVOKED` (10) are `state_conflict`/`after_change`, and `EXT_CAPABILITY_DENIED` (11) is `permission_denied`/`no`, as registered in `ext.v1.toml`. At `put.admit` they now refuse with their own code (S3 kind defaults `400 InvalidRequest` / `403 AccessDenied`; before, `503` as `EXT_PROVIDER_UNAVAILABLE`). `EXT_HOOK_ERROR`/`EXT_HOOK_INDETERMINATE` are untouched (#1592). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->
