@@ -583,6 +583,16 @@ impl RevocationView {
         }
     }
 
+    /// The trust domain whose feed this view holds.
+    pub fn trust_domain(&self) -> &str {
+        &self.trust_domain
+    }
+
+    /// The cluster whose feed this view holds.
+    pub fn cluster_id(&self) -> [u8; 16] {
+        self.cluster_id
+    }
+
     /// The generation held, or `None` before the first snapshot.
     pub fn generation(&self) -> Option<u64> {
         self.generation

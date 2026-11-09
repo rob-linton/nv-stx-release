@@ -81,7 +81,10 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
-use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
+use super::console::delegation::{
+    ConsoleOp, SessionAuth, answered, receipt_accepted, refusal, update_delegation,
+};
+use super::console::desired::accept_receipt;
 use super::console::dev;
 use super::console::dispatch;
 use super::console::renew::RenewStore;
@@ -101,10 +104,13 @@ const HEARTBEAT_MS: (u64, u64) = (10, 600_000);
 /// How long a closing session's last frame may take to leave.
 const FLUSH: Duration = Duration::from_secs(1);
 /// The features the card offers: `channel.core`, and `channel.dev` (WP-D1-01 T6a), which a session may use only when the
-/// console enables it in HELLO_ACK key 12 (nv-stx3's ruling, 8 November 2026).
-const SUPPORTED: FeatureSet = FeatureSet::EMPTY
+/// console enables it in HELLO_ACK key 12 (nv-stx3's ruling, 8 November 2026), and `channel.desired-state-receipt`
+/// (WP-D1-01 T5, SEAM-23 §3.15.3), negotiated the same way: `con.desired_state.put` is served only on a session whose
+/// HELLO_ACK enabled it.
+pub(crate) const SUPPORTED: FeatureSet = FeatureSet::EMPTY
     .with(feature::CHANNEL_CORE)
-    .with(feature::CHANNEL_DEV);
+    .with(feature::CHANNEL_DEV)
+    .with(feature::CHANNEL_DESIRED_STATE_RECEIPT);
 
 /// The reconnect backoff (R-C7); tests inject short ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,6 +437,8 @@ pub(crate) struct ChannelTarget {
     pub(crate) delegated_actions: Vec<ActionGroup>,
     /// Key 21 (§3.12 check 3).
     pub(crate) revoked_credential_floor: Option<u64>,
+    /// Key 19's revision: the last accepted desired-state receipt, reported as HELLO key 24 (§3.15.3).
+    pub(crate) desired_state_revision_seen: Option<u64>,
     /// Key 8.
     pub(crate) key_epoch: u64,
     /// Key 9: `[leaf, CA]` DER.
@@ -445,6 +453,11 @@ pub(crate) struct ChannelTarget {
     pub(crate) mode: ModeCode,
     /// HELLO key 13: the node's development epoch, read with `mode` (1 = never entered).
     pub(crate) development_epoch: NonZeroU64,
+    /// HELLO key 15: the running core's measured artifact digest, all zero while it is unknown (WP-D1-03 T6a), read
+    /// from the packages store before every attempt.
+    pub(crate) loaded_core: [u8; 32],
+    /// HELLO key 16: the journal's `core_generation` (+1 per completed core upgrade), read with `loaded_core`.
+    pub(crate) core_generation: u64,
 }
 
 /// The HELLO mode code of a SEAM-19 §3.21 node mode (the same codes, SEAM-23 §3.10.1 key 12).
@@ -463,6 +476,23 @@ pub(crate) const fn mode_code(m: nv_stx_config::devmode::NodeMode) -> ModeCode {
 fn with_mode(mut t: ChannelTarget, devmode: Option<&crate::devmode::DevMode>) -> ChannelTarget {
     if let Some(d) = devmode {
         (t.mode, t.development_epoch) = mode_now(d);
+    }
+    t
+}
+
+/// `t` with the core's facts from `packages` (unchanged without a store; a `core_generation` that cannot be read keeps
+/// the last one, logged).
+fn with_core(mut t: ChannelTarget, packages: Option<&PackageHost>) -> ChannelTarget {
+    if let Some(p) = packages {
+        let (loaded, generation) = p.core_facts();
+        t.loaded_core = loaded;
+        match generation {
+            Some(g) => t.core_generation = g,
+            None => tracing::warn!(
+                core_generation = t.core_generation,
+                "nvcc/1 HELLO: the journal's core_generation cannot be read; the last one is reported"
+            ),
+        }
     }
     t
 }
@@ -567,9 +597,10 @@ pub(crate) fn check_ack(ack: &HelloAck, t: &ChannelTarget) -> Result<(), ErrorCo
     Ok(())
 }
 
-/// The card's HELLO (§3.10.1). Keys 12-13 are the node's mode and epoch (WP-D1-01 T6a); keys 14-20 report what C1b
-/// knows: no loaded-core digest or capabilities digest yet (the slices that report them fill them).
-fn hello(t: &ChannelTarget) -> Hello {
+/// The card's HELLO (§3.10.1). Keys 12-13 are the node's mode and epoch (WP-D1-01 T6a); keys 15-16 the core's
+/// facts (WP-D1-03 T6a); the others report what C1b knows: no capabilities digest yet, and no pending operations (key
+/// 21 needs each operation's `idempotency_key`, which the core-upgrade record does not keep).
+pub(crate) fn hello(t: &ChannelTarget) -> Hello {
     Hello {
         proto_minor: PROTO_MINOR,
         features_required: FeatureSet::EMPTY,
@@ -587,8 +618,9 @@ fn hello(t: &ChannelTarget) -> Hello {
             boot_id: process_instance(),
             start_counter: 1,
         },
-        loaded_core: ArtifactDigest::from_cbe([0; 32]),
-        core_generation: 0,
+        // keys 15-16 (WP-D1-03 T6a): what the packages store measured (zero while the loaded core is unknown)
+        loaded_core: ArtifactDigest::from_cbe(t.loaded_core),
+        core_generation: t.core_generation,
         journal_high_seq: t.journal_high_seq,
         capabilities_digest: [0; 32],
         inventory_revision: 0,
@@ -600,7 +632,8 @@ fn hello(t: &ChannelTarget) -> Hello {
         pending_operations: Vec::new(),
         resume: None,
         limits_offer: ChannelLimits::DEFAULT,
-        desired_state_revision_seen: None,
+        // §3.15.3: the revision of the last receipt this binding accepted (0x8021 key 19)
+        desired_state_revision_seen: t.desired_state_revision_seen,
         critical_keys: Vec::new(),
     }
 }
@@ -624,8 +657,9 @@ pub(crate) async fn run(
         if let Some(fresh) = renewal.store.current(t.binding_id) {
             t = fresh;
         }
-        // T6a: every HELLO reports the mode and epoch as they are at this attempt
+        // T6a: every HELLO reports the mode and epoch as they are at this attempt, and (WP-D1-03 T6a) the core's facts
         t = with_mode(t, devmode.as_deref());
+        t = with_core(t, packages.as_deref());
         let close = attempt(
             &t,
             &keys,
@@ -1032,7 +1066,11 @@ impl Session {
         // C3 (R-C3-9): the session's target follows an applied delegation update, so a renewal REQUEST carries the
         // new key 13; the §3.12 view of console requests
         let mut tt = t.clone();
-        let mut auth = SessionAuth::new(t, ack.enabled().contains(feature::CHANNEL_DEV));
+        let mut auth = SessionAuth::new(t, ack.enabled().contains(feature::CHANNEL_DEV))
+            .with_receipts(
+                ack.enabled()
+                    .contains(feature::CHANNEL_DESIRED_STATE_RECEIPT),
+            );
         let max_body = ack.limits.max_frame_body;
         let period = Duration::from_millis(hb);
         let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
@@ -1181,6 +1219,13 @@ impl Session {
                                         };
                                         dev::answer(op, &req, received, Instant::now(), &ctx)
                                     }
+                                    // T5 (§3.15.3): verified and journalled, executes nothing; an ordinary RESPONSE
+                                    Ok(ConsoleOp::DesiredStatePut(put)) => {
+                                        match accept_receipt(&renewal.store, tt.binding_id, &put) {
+                                            Ok(_) => receipt_accepted(req.request_id),
+                                            Err(code) => refusal(req.request_id, code),
+                                        }
+                                    }
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate
                                     Ok(ConsoleOp::Http(call)) => {
@@ -1269,12 +1314,15 @@ mod tests {
             delegation_revision: 1,
             delegated_actions: vec![ActionGroup::Observe],
             revoked_credential_floor: None,
+            desired_state_revision_seen: None,
             key_epoch: 3,
             chain: Vec::new(),
             journal_high_seq: 9,
             console_role: ConsoleRole::Pdk,
             mode: ModeCode::Production,
             development_epoch: NonZeroU64::MIN,
+            loaded_core: [0; 32],
+            core_generation: 0,
         }
     }
 
@@ -1495,7 +1543,14 @@ mod tests {
     #[test]
     fn hello_offers_channel_core_and_carries_the_binding() {
         let mut t = target();
+        // WP-D1-03 T6a: keys 15-16 are the target's core facts (with_core fills them before every attempt)
+        t.loaded_core = [5; 32];
+        t.core_generation = 2;
         let h = hello(&t);
+        assert_eq!(
+            (h.loaded_core, h.core_generation),
+            (ArtifactDigest::from_cbe([5; 32]), 2)
+        );
         assert_eq!(h.features_supported, SUPPORTED);
         assert!(SUPPORTED.contains(feature::CHANNEL_DEV));
         assert_eq!(

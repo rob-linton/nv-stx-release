@@ -70,12 +70,18 @@ impl DevGate {
     }
 }
 
-/// The gate failure a provider's status is: a served worker's missed deadline or crash keeps its registered cause;
-/// every other status (a refused relaunch included) is unavailable. Never a pass.
+/// The gate failure a provider's status is: a served worker's missed deadline or crash keeps its registered cause, and
+/// (WP-D2-04 slice 5) a refusal keeps its own: a denial, a suspended or revoked binding, a call outside the capability
+/// set. Every other status (a refused relaunch, an unregistered name) is unavailable. Never a pass.
 fn status_error(status: Option<nv_stx_errors::ErrorCode>) -> ExtError {
+    use nv_stx_errors::ext;
     match status {
-        Some(c) if c == nv_stx_errors::ext::EXT_HOOK_TIMEOUT => ExtError::HookTimeout,
-        Some(c) if c == nv_stx_errors::ext::EXT_WORKER_CRASHED => ExtError::WorkerCrashed,
+        Some(c) if c == ext::EXT_HOOK_TIMEOUT => ExtError::HookTimeout,
+        Some(c) if c == ext::EXT_WORKER_CRASHED => ExtError::WorkerCrashed,
+        Some(c) if c == ext::EXT_HOOK_DENIED => ExtError::HookDenied,
+        Some(c) if c == ext::EXT_BINDING_SUSPENDED => ExtError::BindingSuspended,
+        Some(c) if c == ext::EXT_BINDING_REVOKED => ExtError::BindingRevoked,
+        Some(c) if c == ext::EXT_CAPABILITY_DENIED => ExtError::CapabilityDenied,
         _ => ExtError::ProviderUnavailable,
     }
 }

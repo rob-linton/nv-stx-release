@@ -65,6 +65,10 @@ const DEVICES_APPROVE: &str = "console:devices.approve";
 const DEVICES_ADMIN: &str = "console:devices.admin";
 const DEV_SESSION: &str = "dev.session";
 const ADMINISTRATORS_ADMIN: &str = "console:administrators.admin";
+const PACKAGES_IMPORT: &str = "console:packages.import";
+const PACKAGES_ADMIN: &str = "console:packages.admin";
+const JOBS_RUN: &str = "console:jobs.run";
+const JOBS_READ: &str = "console:jobs.read";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -144,6 +148,44 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         "/v1/system/console-administrators/*",
         ADMINISTRATORS_ADMIN,
         false,
+    ),
+    // WP-D1-14 slice 7 (§3.22): uploads are `console:packages.import`, the cache `console:packages.admin`; none is a
+    // read (a session view names the uploader's artifact)
+    row(
+        "POST",
+        "/v1/system/plugin-packages/uploads",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row(
+        "*",
+        "/v1/system/plugin-packages/uploads/*",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row(
+        "PUT",
+        "/v1/system/plugin-packages/uploads/*/chunks/*",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row(
+        "POST",
+        "/v1/system/plugin-packages/uploads/*/complete",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+    // WP-D1-02 slice 1 (§3.22): a job's create, list and detail are `console:jobs.run`; its per-card states are
+    // `console:jobs.read`, a read
+    row("GET", "/v1/system/deployment-jobs", JOBS_RUN, false),
+    row("POST", "/v1/system/deployment-jobs", JOBS_RUN, false),
+    row("GET", "/v1/system/deployment-jobs/*", JOBS_RUN, false),
+    row(
+        "GET",
+        "/v1/system/deployment-jobs/*/devices",
+        JOBS_READ,
+        true,
     ),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
     row("GET", "/dev/v1/sessions", DEV_SESSION, true),
@@ -414,6 +456,46 @@ mod tests {
             "/dev/v1/sessions/ds_x/core-bootstraps/1",
             DEV_SESSION,
             false,
+        ),
+        (
+            "POST",
+            "/v1/system/plugin-packages/uploads",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "GET",
+            "/v1/system/plugin-packages/uploads/pu_x",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/system/plugin-packages/uploads/pu_x",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "PUT",
+            "/v1/system/plugin-packages/uploads/pu_x/chunks/0",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/plugin-packages/uploads/pu_x/complete",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        ("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+        ("GET", "/v1/system/deployment-jobs", JOBS_RUN, false),
+        ("POST", "/v1/system/deployment-jobs", JOBS_RUN, false),
+        ("GET", "/v1/system/deployment-jobs/dj_x", JOBS_RUN, false),
+        (
+            "GET",
+            "/v1/system/deployment-jobs/dj_x/devices",
+            JOBS_READ,
+            true,
         ),
     ];
 
