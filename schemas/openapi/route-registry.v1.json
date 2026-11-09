@@ -416,6 +416,7 @@
       "authorities": ["node"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:system.metrics.get" },
+      "roles": ["node.admin"],
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",

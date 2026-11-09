@@ -2510,7 +2510,15 @@ fn run_seq_waiting(
     answers: Vec<(u16, String)>,
     tag: &str,
 ) -> (u8, Vec<u8>, Vec<String>, String) {
-    run_seq_full(command, output, wait, pace, answers, "application/json", tag)
+    run_seq_full(
+        command,
+        output,
+        wait,
+        pace,
+        answers,
+        "application/json",
+        tag,
+    )
 }
 
 /// `--wait`'s limit, the pacing and the 2xx content type together.
