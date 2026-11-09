@@ -389,7 +389,6 @@ fn append(file: &mut File, seq: u64, record_type: u16, payload: Vec<u8>) -> io::
     file.sync_data()
 }
 
-/// Upserts `a` into `admins` (by principal).
 /// Commits one administrator batch under the held lock: `updated`'s `0xC002` record, then `recs`, which must all be C1
 /// records continuing the chain (else nothing is written). One durable batch (`fdatasync` before return); a failed
 /// write or `fdatasync` breaks the store until the next open's replay decides, and reports the batch to
@@ -450,6 +449,7 @@ fn commit_admin<E>(s: &mut State, updated: Admin, recs: Vec<Rec>) -> Result<(), 
     Ok(())
 }
 
+/// Upserts `a` into `admins` (by principal).
 fn apply_admin(admins: &mut Vec<Admin>, a: Admin) {
     if let Some(slot) = admins.iter_mut().find(|x| x.principal_id == a.principal_id) {
         *slot = a;
@@ -610,6 +610,23 @@ impl ConsoleStore {
     /// [`StoreError::Unavailable`] if the store's lock is poisoned.
     pub(crate) fn read<R>(&self, f: impl FnOnce(&Enrollment) -> R) -> Result<R, StoreError> {
         let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        Ok(f(&s.enrollment))
+    }
+
+    /// Reads the enrollment state only while every batch's outcome is known: after a batch whose write or
+    /// `fdatasync` failed, the state may lack a record that is durable after all (the next open's replay decides), so
+    /// an answer about a record's absence would be a guess.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned or a batch's outcome is unknown.
+    pub(crate) fn read_settled<R>(
+        &self,
+        f: impl FnOnce(&Enrollment) -> R,
+    ) -> Result<R, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        if s.broken {
+            return Err(StoreError::Unavailable);
+        }
         Ok(f(&s.enrollment))
     }
 

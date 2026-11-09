@@ -69,6 +69,7 @@ const PACKAGES_IMPORT: &str = "console:packages.import";
 const PACKAGES_ADMIN: &str = "console:packages.admin";
 const JOBS_RUN: &str = "console:jobs.run";
 const JOBS_READ: &str = "console:jobs.read";
+const AUDIT_READ: &str = "console:audit.read";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -187,6 +188,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         JOBS_READ,
         true,
     ),
+    // §11 `S/audit` (`console:audit.read`), its `request_id` lookup only: a read (IDs, kind names and times, no details)
+    row("GET", "/v1/system/audit", AUDIT_READ, true),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
     row("GET", "/dev/v1/sessions", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions", DEV_SESSION, false),
@@ -479,6 +482,8 @@ mod tests {
             JOBS_READ,
             true,
         ),
+        ("GET", "/v1/system/audit?request_id=rq_x", AUDIT_READ, true),
+        ("GET", "/v1/system/audit", AUDIT_READ, true),
     ];
 
     #[test]
@@ -501,6 +506,7 @@ mod tests {
             ("GET", "/v1/system/unknown"),
             ("POST", "/v1/system/registered-devices"),
             ("PUT", "/dev/v1/sessions"),
+            ("POST", "/v1/system/audit"),
             ("GET", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
         ] {
             let need = required(method, target);

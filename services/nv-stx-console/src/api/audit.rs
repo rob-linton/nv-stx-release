@@ -26,18 +26,91 @@ use std::collections::HashMap;
 
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_telemetry::audit::kinds::{
-    MGT_CREDENTIAL_ROTATED, MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
-    MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED, TEL_AUDIT_REFUSAL_CEILING_REACHED,
+    KindName, MGT_CREDENTIAL_ROTATED, MGT_SESSION_CREATED, MGT_SESSION_EXPIRED,
+    MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED,
+    TEL_AUDIT_REFUSAL_CEILING_REACHED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
     audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
-use nv_stx_telemetry::audit::{SCHEMA_VERSION, encode};
+use nv_stx_telemetry::audit::{SCHEMA_VERSION, decode, encode};
 use nv_stx_types::id::{AuditEventId, RequestId};
+use serde::Serialize;
 
-use super::entropy;
+use super::enroll::json;
+use super::{Answer, Console, entropy};
 use crate::store::{C1Record, Enrollment, Rec};
+
+/// `GET /v1/system/audit?request_id=rq_…` (SEAM-23 §11 `S/audit`, `console:audit.read`, a read): the `request_id`
+/// subset of the C1 stream, so a client holding `reconcile: {kind: request, id}` (SEAM-20 owner ruling, 8 November
+/// 2026) can learn whether that request's C1 record exists.
+pub(crate) const AUDIT_PATH: &str = "/v1/system/audit";
+
+/// One C1 record of the looked-up request: its kind's registry name (`unknown(<code>)` for a code this build does not
+/// know, SEAM-18 §3.5), its event time and its C1 index. Nothing else: never `details`, an actor, a target or bytes.
+#[derive(Debug, Serialize)]
+struct LookupRecord {
+    kind: String,
+    time_ms: u64,
+    index: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Lookup {
+    request_id: String,
+    found: bool,
+    records: Vec<LookupRecord>,
+}
+
+/// The lookup's answer for `query` (the target's text after `?`, empty when it has none). `query` must be exactly one
+/// `request_id=<canonical RequestId text>`; a missing, repeated or non-canonical one, or any other parameter, is
+/// `ERR_MALFORMED_MESSAGE` (400). 200 with every C1 record whose SEAM-18 field 12 `request_id` is that ID, in chain
+/// order; none is `found: false`, never a 404. A failed store read, or one while a batch's outcome is still unknown
+/// ([`crate::store::ConsoleStore::read_settled`]), is `AUZ_DEPENDENCY_UNAVAILABLE` (503). Writes no
+/// audit record (a read: SEAM-17 `audit_code: null`, like `system.audit.list`).
+pub(crate) fn lookup(query: &str, console: &Console) -> Answer {
+    let mut params = query.split('&');
+    let rq = match (params.next().and_then(|p| p.split_once('=')), params.next()) {
+        (Some(("request_id", v)), None) => match RequestId::parse_text(v) {
+            Ok(rq) => rq,
+            Err(_) => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+        },
+        _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+    };
+    // read_settled: while a batch's outcome is unknown (until the next open's replay) its record may be durable yet
+    // absent here, so a `found: false` would be a guess; that is the dependency's 503 instead
+    let found = console.store.read_settled(|e| {
+        let mut out = Vec::new();
+        for r in &e.c1 {
+            // every stored C1 record decoded when it was read in (C1Record::from_payload); one that no longer does
+            // is an internal fault, never a silent `found: false`
+            let d = decode(&r.event).map_err(|_| err::ERR_INTERNAL)?;
+            let ev = d.event();
+            if ev.request_id.as_slice() == rq.as_bytes() {
+                out.push(LookupRecord {
+                    kind: KindName(ev.kind_code).to_string(),
+                    time_ms: u64::try_from(ev.occurred_unix_ns / 1_000_000)
+                        .map_err(|_| err::ERR_INTERNAL)?,
+                    index: r.index,
+                });
+            }
+        }
+        Ok::<_, ErrorCode>(out)
+    });
+    match found {
+        Ok(Ok(records)) => json(
+            200,
+            &Lookup {
+                request_id: rq.to_text(),
+                found: !records.is_empty(),
+                records,
+            },
+        ),
+        Ok(Err(code)) => Answer::Problem(code, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
 
 /// The request a console HTTP exchange answers (SEAM-20 owner ruling, 8 November 2026): its `RequestId`, minted once
 /// when the request is read, is the problem document's `request_id` and the `request_id` (SEAM-18 field 12) of every
