@@ -73,6 +73,7 @@ pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         revision: 0,
         revoked_credential_floor: 0,
         pending_delegation: None,
+        desired: None,
     }
 }
 
@@ -1069,11 +1070,12 @@ fn a_run_record_is_family_0xc017_and_round_trips() {
         submitted_unix_ms: 1,
         finished_unix_ms: Some(2),
     };
-    let (ty, payload) = Rec::Run(r.clone()).encode().unwrap();
+    let (ty, version, payload) = Rec::Run(r.clone()).encode().unwrap();
     assert_eq!(ty, 0xC017);
-    assert_eq!(Rec::decode(0xC017, &payload), Some(Rec::Run(r)));
-    assert_eq!(Rec::decode(0xC016, &payload), None);
-    assert_eq!(Rec::decode(0xC018, &payload), None);
+    assert_eq!(version, 1);
+    assert_eq!(Rec::decode(0xC017, version, &payload), Some(Rec::Run(r)));
+    assert_eq!(Rec::decode(0xC016, version, &payload), None);
+    assert_eq!(Rec::decode(0xC018, version, &payload), None);
     let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(v["outcome"], "HarnessFailure");
 }

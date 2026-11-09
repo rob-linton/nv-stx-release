@@ -308,10 +308,10 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
 fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), String> {
     let digest = measure(&cfg.executable)?;
     let uid = provider_uid(&cfg.uid)?;
-    let stream = UnixStream::connect(&cfg.socket)
-        .map_err(|e| format!("{}: connect failed: {}", cfg.socket.display(), e.kind()))?;
+    // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
+    let stream = HostSession::dial(&cfg.socket).map_err(|e| format!("{e:?}"))?;
     let watch = stream
-        .try_clone()
+        .try_clone_stream()
         .map_err(|e| format!("socket clone failed: {}", e.kind()))?;
     // SEAM-16 INV-EXT-42: the session is admitted only for the measured release, the expected family and account
     let expect = ProviderExpectation {
@@ -322,12 +322,13 @@ fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), S
         }],
         peer_uid: Some(uid),
     };
-    let session = HostSession::handshake(stream, &expect, Timeouts::default()).map_err(|e| {
-        format!(
-            "handshake refused ({e:?}); admitted digest {}",
-            hex(&digest)
-        )
-    })?;
+    let session =
+        HostSession::handshake_dialled(stream, &expect, Timeouts::default()).map_err(|e| {
+            format!(
+                "handshake refused ({e:?}); admitted digest {}",
+                hex(&digest)
+            )
+        })?;
     // the handshake's deadline left a receive timeout on the socket; the liveness read waits without one
     watch
         .set_read_timeout(None)

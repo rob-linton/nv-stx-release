@@ -1297,3 +1297,176 @@ fn lane_fanout_at_the_default_four_lanes_turns_over_all_four_and_wraps() {
         assert_eq!(&read_all(&st, &sc, r), p);
     }
 }
+
+/// Zero-ahead's load gate through the store (the store enters its write load around each lane write and its sync):
+/// 1 MiB records written one at a time zero ahead only once `SINGLE_FLIGHT_STREAK` writes in a row ran alone (c1
+/// keeps its sync gain); the ones before leave the segment ending at their record (bytes written once). The oracle
+/// is the filesystem: the segment file's length against the last record's span end. Every record reads back.
+#[test]
+fn a_larger_records_lane_zeros_ahead_only_once_the_stores_writes_run_one_at_a_time() {
+    use nv_stx_cp_014_xfs_store::zero_ahead::SINGLE_FLIGHT_STREAK;
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let d = OWNER.security_domain_id;
+    let ps: Vec<Vec<u8>> = (0..SINGLE_FLIGHT_STREAK)
+        .map(|i| pattern(110 + u64::from(i), 1 << 20))
+        .collect();
+    let mut rs = Vec::new();
+    for (i, (p, id)) in ps.iter().zip(800u64..).enumerate() {
+        let r = block_on(st.write_records(&sc, batch(&[record(id, d, p, &tlvs)])))
+            .unwrap()
+            .remove(0);
+        st.quiesce_zero_ahead();
+        let end = r.locator.offset + u64::from(r.locator.span_len);
+        if i + 1 < SINGLE_FLIGHT_STREAK as usize {
+            assert_eq!(pool_bytes(&pool), end, "write {i}: no zeros yet");
+        } else {
+            assert!(
+                pool_bytes(&pool) > end,
+                "write {i}: single-flight, zeros ahead"
+            );
+        }
+        rs.push(r);
+    }
+    assert_eq!(segments(&pool), 1);
+    for (r, p) in rs.iter().zip(&ps) {
+        assert_eq!(&read_all(&st, &sc, r), p);
+    }
+}
+
+/// The critical OBJECT_META TLV (type 0x0008), `value` as given.
+fn object_meta_tlv(value: Vec<u8>) -> Tlv {
+    Tlv {
+        typ: 0x0008,
+        flags: nv_stx_format::record::TLV_CRITICAL | nv_stx_format::record::TLV_IN_AAD,
+        value,
+    }
+}
+
+/// Option (A), DENY half: a build without `object-meta` refuses a record carrying the OBJECT_META TLV before any byte
+/// is written, as an unknown critical TLV (INV-PF-04), so no writer or reader outside the data path takes one.
+#[cfg(not(feature = "object-meta"))]
+#[test]
+fn without_the_bench_feature_an_object_meta_record_is_refused_before_any_write() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context(), object_meta_tlv(vec![1; 200])];
+    let recs = [record(0, OWNER.security_domain_id, &[], &tlvs)];
+    let e = block_on(st.write_records(&sc, batch(&recs))).unwrap_err();
+    assert_eq!(code(&e), pf::PF_FORMAT_UNSUPPORTED);
+    // the lane's segment may exist (created before the batch is encoded), but no record reached it
+    let scanned = st.scan_blocking(&sc).unwrap();
+    assert!(
+        scanned.iter().all(|s| s.records.is_empty()),
+        "no record was written: {scanned:?}"
+    );
+    // PRESERVE pair: the same record without the TLV is written
+    let plain = [profile_context()];
+    let ok = [record(1, OWNER.security_domain_id, &[], &plain)];
+    assert_eq!(
+        block_on(st.write_records(&sc, batch(&ok))).unwrap().len(),
+        1
+    );
+}
+
+/// BENCH ARM (option (A)): the blocks alone list the committed object. A data record, then its OBJECT_META record
+/// (empty payload, the commit mark), both durable; a fresh store over the same pool (as after a crash) scans the
+/// allocation and returns exactly that object's metadata, naming the data record by its ID and locator. The paired
+/// negative: a data record with no OBJECT_META record (a PUT whose verdict never passed) lists nothing.
+#[cfg(feature = "object-meta")]
+#[test]
+fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
+    use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};
+    let pool = pool_with(AllocationState::Active);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let data = pattern(3, 65_536);
+    {
+        let st = store(&pool);
+        let first = block_on(st.write_records(
+            &sc,
+            batch(&[record(0, OWNER.security_domain_id, &data, &tlvs)]),
+        ))
+        .unwrap();
+        assert!(st.scan_object_meta_blocking(&sc).unwrap().is_empty());
+        let meta = ObjectMetaV1 {
+            bucket: [0x11; 16],
+            generation: [0x12; 16],
+            commit_id: [0x13; 16],
+            manifest_id: [0x14; 16],
+            policy_generation: 3,
+            placement_generation: 1,
+            committed_at_ns: 1_794_000_000_000_000_000,
+            logical_length: 65_536,
+            sha256: [0x15; 32],
+            etag: b"\"etag\"".to_vec(),
+            key: b"obj-1".to_vec(),
+            content_type: b"text/plain".to_vec(),
+            principal: vec![0x16; 59],
+            user_metadata: vec![(b"k".to_vec(), b"v".to_vec())],
+            records: vec![MetaRecordRef {
+                record_id: *first[0].record_id.as_bytes(),
+                locator: first[0].locator,
+            }],
+            carrier_is_object: false,
+        };
+        let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
+        let commit = block_on(st.write_records(
+            &sc,
+            batch(&[record(1, OWNER.security_domain_id, &[], &mtlvs)]),
+        ))
+        .unwrap();
+        // in this one-lane store the commit record shares the data's segment (storage's small-record fan-out may not)
+        assert_eq!(commit[0].locator.segment_id, first[0].locator.segment_id);
+        // a second data record with no commit record: never listed
+        block_on(st.write_records(
+            &sc,
+            batch(&[record(2, OWNER.security_domain_id, &data, &tlvs)]),
+        ))
+        .unwrap();
+        // the 1-sync form: one data record carrying its own OBJECT_META (the carrier is the object)
+        let one = ObjectMetaV1 {
+            key: b"obj-2".to_vec(),
+            generation: [0x22; 16],
+            records: Vec::new(),
+            carrier_is_object: true,
+            ..meta.clone()
+        };
+        let otlvs = [profile_context(), object_meta_tlv(one.encode().unwrap())];
+        let carried = block_on(st.write_records(
+            &sc,
+            batch(&[record(3, OWNER.security_domain_id, &data, &otlvs)]),
+        ))
+        .unwrap();
+        drop(st);
+        let reopened = store(&pool);
+        let found = reopened.scan_object_meta_blocking(&sc).unwrap();
+        // each meta comes with its carrier's receipt, rebuilt from the blocks: the write's own receipt in every field
+        // but the lane's sync counter (replay's 1-sync publication input)
+        let rebuilt = |r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+            nv_stx_encoded_store::receipt::DurabilityReceipt {
+                sync_seq: 0,
+                ..r.clone()
+            }
+        };
+        assert_eq!(
+            found,
+            vec![
+                (meta.clone(), rebuilt(&commit[0])),
+                (one, rebuilt(&carried[0]))
+            ]
+        );
+        // DENY: the 1-sync carrier's trailer broken (an incomplete write, never answered): its mark is not listed
+        drop(reopened);
+        let r = &carried[0];
+        let in_payload = u64::from(r.locator.span_len)
+            - nv_stx_format::record::TRAILER_LEN as u64
+            - prefix_len_on_disk(&pool, r);
+        flip_payload(&pool, r, in_payload);
+        let after = store(&pool).scan_object_meta_blocking(&sc).unwrap();
+        assert_eq!(after, vec![(meta, rebuilt(&commit[0]))]);
+    }
+}

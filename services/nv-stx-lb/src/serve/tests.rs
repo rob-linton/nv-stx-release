@@ -1703,7 +1703,10 @@ fn the_lb_s3_spec_matches_the_seam_12_rows() {
     )
     .expect("harness: SEAM-12");
     let r = row(&doc, "0x0010");
-    let s = lb_s3_spec();
+    let s = lb_s3_spec().expect("the generated registry has lb.s3");
+    assert_eq!(s.id, LB_S3);
+    assert_eq!(s.name, LB_S3_NAME);
+    assert_eq!(s.default_port, Some(crate::config::LB_S3_DEFAULT_PORT));
     assert_eq!(r[1], format!("`{}`", s.name));
     assert_eq!(r[3], "Frontend");
     assert_eq!(s.plane, NetworkPlane::Frontend);

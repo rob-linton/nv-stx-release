@@ -120,6 +120,118 @@ pub struct PolicyArgs {
 /// `S3_POLICY_MALFORMED` for one over the bound, refused from its declared length before a byte is read (SEAM-07
 /// INV-S3-11).
 pub fn put_bucket_policy_args(req: &ParsedRequest<'_>) -> Result<PolicyArgs, S3Error> {
+    let (body_len, digest) = config_body_head(req, POLICY_BODY_MAX, codes::S3_POLICY_MALFORMED)?;
+    Ok(PolicyArgs { body_len, digest })
+}
+
+/// The largest `VersioningConfiguration` CP-021 reads, in bytes (S4.6 slice 1).
+pub const VERSIONING_BODY_MAX: u64 = 1_024;
+
+/// The `Status` a PutBucketVersioning asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersioningStatus {
+    /// `Enabled`.
+    Enabled,
+    /// `Suspended`.
+    Suspended,
+}
+
+impl VersioningStatus {
+    /// The state's byte in the SEAM-08 `BucketTarget` document (`nv_stx_rpc::exec::VERSIONING_ENABLED` / `_SUSPENDED`,
+    /// the SEAM-03 `Versioning` enum values).
+    #[must_use]
+    pub fn wire(self) -> u8 {
+        match self {
+            Self::Enabled => 2,
+            Self::Suspended => 3,
+        }
+    }
+}
+
+/// PutBucketVersioning's head checks (S4.6 slice 1), before any lookup: PutBucketPolicy's, with a body of
+/// 1..=[`VERSIONING_BODY_MAX`] bytes, and no `x-amz-mfa` (MFA delete is not served: refused, never ignored).
+///
+/// # Errors
+/// As [`put_bucket_policy_args`], with `S3_XML_MALFORMED` for a body over the bound; `S3_HEADER_UNSUPPORTED` for
+/// `x-amz-mfa`.
+pub fn put_bucket_versioning_args(req: &ParsedRequest<'_>) -> Result<PolicyArgs, S3Error> {
+    // SEAM-07 INV-S3-22: MFA delete is not served; its header is refused, never ignored
+    if req
+        .headers()
+        .iter()
+        .any(|&(n, _)| n.eq_ignore_ascii_case(b"x-amz-mfa"))
+    {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    let (body_len, digest) = config_body_head(req, VERSIONING_BODY_MAX, codes::S3_XML_MALFORMED)?;
+    Ok(PolicyArgs { body_len, digest })
+}
+
+/// A PutBucketVersioning body: exactly one `VersioningConfiguration` root (optionally after the XML declaration, with
+/// at most the S3 namespace attribute) holding one `Status` of `Enabled` or `Suspended`, and at most one `MfaDelete`
+/// of `Disabled`. No DTD, comment or CDATA section is accepted (SEAM-07 INV-S3-08).
+///
+/// # Errors
+/// `S3_MISSING_BODY` for an empty body; `S3_XML_MALFORMED` for anything else outside that form, including no
+/// `Status` (nothing to change is refused, never a silent success); `S3_HEADER_UNSUPPORTED` for `MfaDelete` `Enabled`.
+pub fn parse_versioning(body: &[u8]) -> Result<VersioningStatus, S3Error> {
+    let malformed = || fail(codes::S3_XML_MALFORMED);
+    if body.is_empty() {
+        return Err(fail(codes::S3_MISSING_BODY));
+    }
+    if u64::try_from(body.len()).map_or(true, |n| n > VERSIONING_BODY_MAX) {
+        return Err(malformed());
+    }
+    let mut c = crate::complete::Cursor::new(body);
+    c.prolog()?;
+    c.open("VersioningConfiguration", true)?;
+    let mut status = None;
+    let mut mfa = false;
+    loop {
+        c.ws();
+        if c.at(b"</") {
+            c.close("VersioningConfiguration")?;
+            break;
+        }
+        let name = c.open_any()?;
+        c.attributes(false)?;
+        match name.as_slice() {
+            b"Status" if status.is_none() => {
+                status = Some(match c.text(9)?.as_slice() {
+                    b"Enabled" => VersioningStatus::Enabled,
+                    b"Suspended" => VersioningStatus::Suspended,
+                    _ => return Err(malformed()),
+                });
+                c.close("Status")?;
+            }
+            b"MfaDelete" if !mfa => {
+                mfa = true;
+                match c.text(8)?.as_slice() {
+                    b"Disabled" => {}
+                    // SEAM-07 INV-S3-22: MFA delete is not served; refused, never stored as if it were
+                    b"Enabled" => return Err(fail(codes::S3_HEADER_UNSUPPORTED)),
+                    _ => return Err(malformed()),
+                }
+                c.close("MfaDelete")?;
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    c.ws();
+    if !c.at_end() {
+        return Err(malformed());
+    }
+    status.ok_or_else(malformed)
+}
+
+/// A bucket-configuration write's shared head checks: a valid bucket name; no header this version cannot honour; a
+/// plain body of 1..=`max` bytes (`over` past it, from the declared length); at most one body digest, and an
+/// `x-amz-sdk-checksum-algorithm` only naming the checksum header sent.
+fn config_body_head(
+    req: &ParsedRequest<'_>,
+    max: u64,
+    over: nv_stx_errors::ErrorCode,
+) -> Result<(u64, Option<BodyDigest>), S3Error> {
     if !req.bucket().is_some_and(bucket_name) {
         return Err(fail(nv_stx_errors::dm::DM_INVALID_NAME));
     }
@@ -135,7 +247,7 @@ pub fn put_bucket_policy_args(req: &ParsedRequest<'_>) -> Result<PolicyArgs, S3E
     }
     let body_len = match req.framing() {
         Framing::None | Framing::Length(0) => return Err(fail(codes::S3_MISSING_BODY)),
-        Framing::Length(n) if n > POLICY_BODY_MAX => return Err(fail(codes::S3_POLICY_MALFORMED)),
+        Framing::Length(n) if n > max => return Err(fail(over)),
         Framing::Length(n) => n,
         _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
     };
@@ -151,7 +263,7 @@ pub fn put_bucket_policy_args(req: &ParsedRequest<'_>) -> Result<PolicyArgs, S3E
             return Err(fail(codes::S3_HEADER_UNSUPPORTED));
         }
     }
-    Ok(PolicyArgs { body_len, digest })
+    Ok((body_len, digest))
 }
 
 /// A CreateBucket header this version cannot honour, other than the lock flag: the any-operation refusals, the

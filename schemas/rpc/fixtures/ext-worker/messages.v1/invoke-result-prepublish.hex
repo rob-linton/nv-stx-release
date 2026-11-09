@@ -1,0 +1,12 @@
+# INVOKE_RESULT body: an object.pre-publish gate publishes, proposing two custom metadata entries in order,
+# schema-version=3 and dataset=ds-42 (WP-D2-02 slice 1; HookResult field 3 prepublish, PrePublish)
+# message: InvokeResult
+# expect: ok
+0A 29                    # field 1 outcome (HookResult), length 41
+1A 27                    #   field 3 prepublish (PrePublish), length 39
+0A 13                    #     field 1 metadata (MetadataProposal), length 19
+0A 0E 73 63 68 65 6D 61 2D 76 65 72 73 69 6F 6E  # field 1 name "schema-version" (14 bytes)
+12 01 33                 #       field 2 value "3"
+0A 10                    #     field 1 metadata (MetadataProposal), length 16
+0A 07 64 61 74 61 73 65 74  #     field 1 name "dataset" (7 bytes)
+12 05 64 73 2D 34 32     #       field 2 value "ds-42"

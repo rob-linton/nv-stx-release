@@ -364,6 +364,26 @@ fn a_malformed_misnamed_or_untrusted_request_is_refused_and_removed() {
     assert_refused_untouched(&f, &r, "DEP_HELPER_REFUSED", false);
 }
 
+/// Operator ruling q78 DENY: an older peer's `helper-request.v1` naming the retired `launch_debugger` verb is refused
+/// with its own `ERR_UNSUPPORTED` (never the generic `DEP_HELPER_REFUSED` shape refusal), exit 78, before anything is
+/// read or run, and the request is removed. The ALLOW half is `a_matching_core_installs_and_the_agent_restarts`.
+#[test]
+fn a_retired_launch_debugger_request_is_unsupported() {
+    let deb = core_deb("v1");
+    let m = manifest(&deb, "v1");
+    let pin = artifact_digest(&m);
+    let old_peer = serde_json::to_vec(&json!({
+        "schema": REQUEST_SCHEMA, "request_id": OP, "node_id": ND, "journal_seq": 7,
+        "expected_development_epoch": 1,
+        "action": {"verb": "launch_debugger", "target_pid": 4242}
+    }))
+    .unwrap();
+    let mut f = Fake::with(&deb, &m, &pin);
+    f.queue = Some((request_name(), Ok(old_peer)));
+    let r = core_update(&mut f).unwrap_err();
+    assert_refused_untouched(&f, &r, "ERR_UNSUPPORTED", false);
+}
+
 /// Fail closed after the boundary: dpkg's failure is `failed`, never `installed`, and the agent is not restarted;
 /// dpkg's 2 (lock or database) is transient.
 #[test]

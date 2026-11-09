@@ -65,7 +65,7 @@ fn name(s: &str) -> Result<String, String> {
     })
 }
 
-fn revision(s: Option<&str>) -> Result<u64, String> {
+pub(super) fn revision(s: Option<&str>) -> Result<u64, String> {
     let s = s.ok_or("rename and delete need --if-match <revision>")?;
     let digits = s.strip_prefix('r').unwrap_or(s);
     digits
@@ -104,7 +104,7 @@ pub(crate) fn parse(words: &[&str], if_match: Option<&str>) -> Result<GroupsComm
 
 /// The request head: [`get_request`]'s (its host and token checks and header order) with `method`, an `If-Match` for
 /// `revision` and the JSON body headers for `len`.
-fn head(
+pub(super) fn head(
     method: &str,
     path: &str,
     host: &str,
