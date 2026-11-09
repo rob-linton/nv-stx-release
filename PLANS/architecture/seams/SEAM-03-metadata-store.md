@@ -948,6 +948,7 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x05` | ProtectedTimestampLease, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0317` | 1 | `ProtectedTimestampLease` |
 | `0x82` | Job (WP-D2-04 task 2 slice 1, #1632; `job.v1.proto`; semantics SEAM-16 §3.18.1) | `0x031E` | 1 | `Job` |
 | `0x83` | JobQueueIndex entry (#1632; `job.v1.proto`; key `state:u8, due_ns:u64, job_id:id128`) | `0x031F` | 1 | `JobQueueEntry` |
+| `0x44` | DestinationGrant (WP-D2-05 task 2 PR-1, #1669; pilot allocation; `destination-grant.v1.proto`; semantics SEAM-14 §3.16) | `0x0321` | 1 | `DestinationGrant` |
 
 [PROPOSED] (#1632, WP-D2-04 task 2 slice 1, lane nv-stx6) The Job body (`0x031E` v1, package `nvstx.md.v1`, Rust
 `nv-stx-metadata::records::job`) holds `job_id` (1, a SEAM-02 `JobId`, 16 bytes, never all-zero, equal to the key's
@@ -962,6 +963,18 @@ header, never in the body (INV-MD-05). The other SEAM-16 `JobRecord` fields are 
 lands; field numbers are never reused. (#1642, slice 4) Job field 15 `outcome` (string, `[A-Z0-9_]{0,64}`,
 append-only): the registered error code of the last failed attempt or of the refusal that ended the job
 (dead-letter); empty when none.
+
+[PROPOSED] (#1669, WP-D2-05 task 2 PR-1, pilot `schema_id` `0x0321`) The DestinationGrant `0x44` body (`0x0321` v1,
+Rust `nv-stx-metadata::records::destination_grant`) is SEAM-14 §3.16's `destination-grant.v1`: `grant_id` (1, a
+SEAM-02 `DestinationGrantId` 0x00D8, 16 bytes, never all-zero, equal to the key's `grant_id`: `self_key`, INV-MD-38),
+`bucket` (2, a bucket of this namespace), `release_digest` (3, 32 bytes, never all-zero), `binding_id` (4, 16 bytes or
+empty until PluginBinding) and `binding_generation` (5, 0 exactly when `binding_id` is empty), `actions` (6, 1..=8
+SEAM-14 ActionIds, no duplicates, including `nvstx:derived.create`), field 7 reserved (`folder_prefix`, a later slice),
+`granted_by` (8), `created_ms` (9, ≥ 1), `expires_at_ms` (10, 0 = no expiry, else > `created_ms`), `generation` (11,
+≥ 1, + 1 on every rewrite), `state` (12, 1 active, 2 revoked, nothing else) and `revoked_ms` (13, 0 exactly when
+active). Decode rules R1, R2 and R4; every refusal is `MD_VALUE_MALFORMED`. Ownership is in the §3.5 header, so another
+tenant's grant is never read under this scope. A revoke rewrites the row (`state` 2, `generation` + 1); the row is
+never deleted while a job may name it.
 
 [PROPOSED] (S1.14 task 3, #993; XO rulings of 7 November 2026) The principal mirror row is PolicyStripe `0x05` with
 `scope_kind` `0x03` (Principal), `scope_id` = the principal and stripe 0 (`authority::PrincipalMirrorKey`; OD-MD-24
@@ -1829,6 +1842,13 @@ Backed-up mutations [PROPOSED] (SEAM-24 OD-BAK-07 (a)): every transaction that m
 Mandatory consumers [PROPOSED]: active backup policies (CP-005), `audit-sealer` (SEAM-18 §3.8 R1 sealing; registered at namespace creation) and metering (`cp023.metering`, SEAM-25 §3.10). Audit export is not an outbox consumer: CP-006 reads the sealed R1 batches (`0x90`) through AuditExportCursor `0x93` (SEAM-18 §3.8).
 
 Retention [PROPOSED]: an event is trimmed when every mandatory consumer whose class filter includes it has acknowledged it and the replay window (default 24 h) has passed. A lagging optional consumer beyond the window receives `MD_FEED_GAP` and must perform an explicit reset or rebuild [ARCH] (FPC §4.1 L64). When the namespace outbox byte budget is full, new mutations get `MD_OUTBOX_BACKPRESSURE` (mapped by SEAM-21/SEAM-20 to a retryable overload response); mandatory events are never dropped [ARCH] (MVP §6 L405; ADMIN §7 L239). Headroom for capacity-reducing work follows SEAM-25 OD-BIL-08 (recommended: 10% of the namespace outbox byte budget is reserved for deletes, aborts and management events, so capacity can still be reduced when the rest is full) [PROPOSED].
+
+Outbox byte budget default [PROPOSED] (lane nv-stx5 lead, co-signed by lane nv-stx, 9 November 2026): the default
+namespace outbox byte budget is 2 GiB, with the OD-BIL-08 10 % headroom. The T1 event tier (65,536 events; ≤ 768 MiB
+audit-only, ≤ 1 GiB all-class overcount at 16 KiB) trips first (0.9 × 2 GiB ≥ 1 GiB). It is a per-namespace ceiling,
+not a reservation; a node-wide cap is owed to SEAM-21. Owed code slice (lane nv-stx5): CP-019's commit-time byte check
+raising `MD_OUTBOX_BACKPRESSURE`. A backpressured background publication stays Absent (Pending), backs off, and is
+never withdrawn or quarantined.
 
 ### 3.13 Quota and usage records (bytes only; semantics SEAM-21)
 
