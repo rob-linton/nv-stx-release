@@ -547,6 +547,11 @@ SEAM-18 and SEAM-23, 8 November 2026) **Development-session kinds** (stream `con
 
 [PROPOSED] (#1183, lane nv-stx3) **SEAM-18:** owed, a `con.binding.renewed` audit kind (follow-up).
 
+[PROPOSED] (#1416, lane nv-stx3) **SEAM-18:** `con.device_group.changed`, kind `0x000B0012`, action 29, is the audit
+record of every SEAM-23 device-group write. It is interim: the console store writes it through its `0xC00C` audit
+family, in the same batch as the write, until the console's C1 path exists. The code is reserved for that move, and
+`audit-kinds.v1.toml` has no row for it yet.
+
 ### 3.7 Audit admission paths and ordering
 
 **Requirement classes** [PROPOSED; derived from [ARCH] MVP §12 L852-L854, MVP §16 L1195, ADMIN §3 L100]:
