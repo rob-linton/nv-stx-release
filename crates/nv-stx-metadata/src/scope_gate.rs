@@ -1,0 +1,307 @@
+//! S6.25 (F) D3 (SEAM-14 ruling of 9 November 2026; SEAM-03 INV-MD-02): the family gate of the two outbox-grant
+//! purposes, [`ScopePurpose::OutboxScan`] and [`ScopePurpose::FeedDelivery`]. Every `GuardedTxn` implementor (CP-019's
+//! `TikvTxn` and the in-memory doubles) builds one [`ScopeGate`] at `begin` and asks it before every typed get, range
+//! read, put and delete, with the record's family and the encoded key. For every other purpose the gate admits
+//! everything, so their behaviour is unchanged; under the two grant purposes it admits exactly the ruled set and
+//! answers everything else `MD_SCOPE_VIOLATION`, before the store is asked.
+//!
+//! The ruled set, all in the grant's own namespace (the scope builds every key under it, so another namespace's rows
+//! cannot be named: they answer as absent, INV-MD-02):
+//! - `OutboxScan` (read-only): get and range-read OutboxEvent `0x70`; get OutboxConsumer `0x72`. No write of any
+//!   family, the cursor included.
+//! - `FeedDelivery` (one page, built after that page's revalidation): get and range-read `0x70`; get and
+//!   compare-and-set `0x72` of the scope's OWN consumer ID only, forward only from the value this transaction read; get
+//!   and put Job `0x82` and JobIdempotencyIndex `0x86`; get, range-read, put and delete JobQueueIndex `0x83` (a job's
+//!   queue row moves with its state). Any outbox write or delete (`0x70`, `0x71`) and every other family is refused.
+//!   The transaction's own PublicationMarker (`0x16`), written by `commit`, is admitted ([`ScopeGate::marker`]); a
+//!   typed put of `0x16` is not.
+//!
+//! Locking ahead, guards, fenced reads, `resolve` and read snapshots are refused under both purposes: neither feed uses
+//! them, and none names a family the gate could check.
+
+use nv_stx_errors::{NvStxError, md};
+
+use crate::authority::{
+    FAMILY_JOB, FAMILY_JOB_QUEUE_INDEX, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, MdError,
+    MetadataScope, OutboxConsumerKey, Record, RecordKey, ScopePurpose, Versioned,
+};
+use crate::key::{DomainClass, ScopeHeader};
+use crate::records::outbox::OutboxConsumer;
+
+/// JobIdempotencyIndex `0x86` (SEAM-03 §3.4.4, WP-D2-04): named by the ruling's admit-set. Its record type arrives with
+/// the job-idempotency change; until then no row of it exists and the gate admits it by code.
+pub const FAMILY_JOB_IDEMPOTENCY: u8 = 0x86;
+
+/// What a typed operation does to a family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyOp {
+    /// A point read (`get`, `get_for_update`, `get_many`).
+    Get,
+    /// A range read (`outbox_after`, `heads_after`, `index_definitions_after`, `job_queue_after`, `last_audit_batch`).
+    Scan,
+    /// A write (`put`, `put_if_revision`, `emit`).
+    Put,
+    /// A delete.
+    Delete,
+}
+
+/// Whether `purpose` restricts families at all: only the two outbox-grant purposes do.
+pub fn restricts(purpose: ScopePurpose) -> bool {
+    matches!(
+        purpose,
+        ScopePurpose::OutboxScan | ScopePurpose::FeedDelivery
+    )
+}
+
+/// The purpose-level family table: whether `op` on (`domain`, `family`) is admitted under `purpose` before the cursor
+/// rules ([`ScopeGate::put`]). Every purpose that does not [`restricts`] admits everything (unchanged behaviour).
+pub fn family_admitted(
+    purpose: ScopePurpose,
+    domain: DomainClass,
+    family: u8,
+    op: FamilyOp,
+) -> bool {
+    use FamilyOp::{Delete, Get, Put, Scan};
+    if !restricts(purpose) {
+        return true;
+    }
+    // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
+    if domain != DomainClass::Namespace {
+        return false;
+    }
+    match purpose {
+        // SEAM-14 (S6.25 (F) ruling 3): outbox partition reads and cursor reads; no write at all
+        ScopePurpose::OutboxScan => matches!(
+            (family, op),
+            (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
+        ),
+        // SEAM-14 (S6.25 (F) D2 = R1, condition 2): the scan's reads, the job rows, the own cursor
+        ScopePurpose::FeedDelivery => matches!(
+            (family, op),
+            (FAMILY_OUTBOX_EVENT, Get | Scan)
+                | (FAMILY_OUTBOX_CONSUMER, Get | Put)
+                | (FAMILY_JOB, Get | Put)
+                | (FAMILY_JOB_QUEUE_INDEX, Get | Scan | Put | Delete)
+                | (FAMILY_JOB_IDEMPOTENCY, Get | Put)
+        ),
+        _ => true,
+    }
+}
+
+fn violation() -> MdError {
+    NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
+}
+
+/// One transaction's gate (module doc). Built at `begin` from the transaction's scope.
+#[derive(Debug)]
+pub struct ScopeGate {
+    purpose: ScopePurpose,
+    /// The scope's own namespace key header (`key_format, 0x30, tenant, namespace`): under a grant purpose every key
+    /// must be `header ‖ R::FAMILY ‖ …`, whatever its `RecordKey` impl claims.
+    header: Vec<u8>,
+    /// `FeedDelivery`: the encoded key bytes of the scope's own consumer's cursor rows, up to the partition (2 bytes).
+    own_cursor: Option<Vec<u8>>,
+    /// `FeedDelivery`: each own cursor row this transaction read, with its `acked_order` and revision (`None`: absent).
+    cursors: Vec<(Vec<u8>, Option<(u64, u64)>)>,
+}
+
+impl ScopeGate {
+    /// The gate of a transaction under `scope`.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a `FeedDelivery` scope without a consumer (no product constructor builds one); the
+    /// key codec's errors.
+    pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
+        let own_cursor = match scope.purpose() {
+            ScopePurpose::FeedDelivery => {
+                let consumer = scope.delivery_consumer().ok_or_else(violation)?;
+                let mut k = OutboxConsumerKey {
+                    consumer_id: consumer.to_owned(),
+                    partition: 0,
+                }
+                .encode(scope)?;
+                // the partition is the key's last two bytes (u16): what is left names the consumer
+                k.truncate(k.len().saturating_sub(2));
+                Some(k)
+            }
+            _ => None,
+        };
+        let (t, n) = (scope.tenant_id(), scope.namespace_id());
+        let header = match (t, n) {
+            (Some(t), Some(n)) => ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?
+                .as_bytes()
+                .to_vec(),
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            purpose: scope.purpose(),
+            header,
+            own_cursor,
+            cursors: Vec::new(),
+        })
+    }
+
+    /// Under a grant purpose: `key` is a key of this scope's own namespace and of family `family` (INV-MD-02), so a
+    /// forged key of another namespace or family is refused before the store sees it.
+    fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if !self.restricted() {
+            return Ok(());
+        }
+        // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
+        match key.strip_prefix(self.header.as_slice()) {
+            Some([f, ..]) if !self.header.is_empty() && *f == family => Ok(()),
+            _ => Err(violation()),
+        }
+    }
+
+    /// Whether this gate restricts anything (module doc).
+    pub fn restricted(&self) -> bool {
+        restricts(self.purpose)
+    }
+
+    /// Whether `key` is a cursor row of this scope's own consumer.
+    fn own_cursor(&self, key: &[u8]) -> bool {
+        self.own_cursor.as_ref().is_some_and(|p| {
+            key.len() == p.len().saturating_add(2) && key.starts_with(p.as_slice())
+        })
+    }
+
+    fn admit(&self, domain: DomainClass, family: u8, op: FamilyOp) -> Result<(), MdError> {
+        if family_admitted(self.purpose, domain, family, op) {
+            Ok(())
+        } else {
+            Err(violation())
+        }
+    }
+
+    /// Before a point read of `R` at `key` (`get`, `get_for_update`, each key of `get_many`).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set (module doc), or another consumer's cursor under `FeedDelivery`.
+    // SEAM-03 INV-MD-02: a grant scope reads only the ruled families
+    pub fn get<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
+        self.own_key(R::FAMILY, key)?;
+        if self.purpose == ScopePurpose::FeedDelivery
+            && R::FAMILY == FAMILY_OUTBOX_CONSUMER
+            && !self.own_cursor(key)
+        {
+            return Err(violation());
+        }
+        Ok(())
+    }
+
+    /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
+    /// the base its compare-and-set must move forward from.
+    pub fn read<R: Record>(&mut self, key: &[u8], got: Option<&Versioned<R>>) {
+        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+            return;
+        }
+        let seen = got.and_then(|v| cursor_of(&v.record).map(|c| (c.acked_order, v.revision)));
+        self.cursors.retain(|(k, _)| k.as_slice() != key);
+        self.cursors.push((key.to_vec(), seen));
+    }
+
+    /// Before a range read of namespace-domain `family`.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set.
+    pub fn scan(&self, family: u8) -> Result<(), MdError> {
+        self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
+    }
+
+    /// Before a write of `v` (`R`) at `key`. `expected` is the compare-and-set revision of `put_if_revision`
+    /// (`Some(None)`: expected absent) and `None` for a plain `put`.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set; under `FeedDelivery`, a cursor write that is not this scope's own
+    /// consumer's, not a compare-and-set at the revision this transaction read, or not forward of the value it read.
+    // SEAM-03 INV-MD-02; SEAM-14 (S6.25 (F) condition 2): the cursor moves forward only, by compare-and-set
+    pub fn put<R: Record>(
+        &self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
+        self.own_key(R::FAMILY, key)?;
+        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+            return Ok(());
+        }
+        if !self.own_cursor(key) {
+            return Err(violation());
+        }
+        let Some(expected) = expected else {
+            return Err(violation());
+        };
+        let Some((_, seen)) = self.cursors.iter().find(|(k, _)| k.as_slice() == key) else {
+            return Err(violation());
+        };
+        let (base, revision) = match seen {
+            Some((acked, rev)) => (*acked, Some(*rev)),
+            None => (0, None),
+        };
+        let next = cursor_of(v).map(|c| c.acked_order);
+        if revision != expected || next.is_none_or(|n| n <= base) {
+            return Err(violation());
+        }
+        Ok(())
+    }
+
+    /// Before a delete of `R` at `key`.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` outside the purpose's set.
+    pub fn delete<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
+        self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
+        self.own_key(R::FAMILY, key)
+    }
+
+    /// Before an operation that names no family the gate can check (`lock_ahead`, `guard`, a fenced read).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` under either grant purpose.
+    pub fn unchecked(&self) -> Result<(), MdError> {
+        if self.restricted() {
+            return Err(violation());
+        }
+        Ok(())
+    }
+
+    /// Before `commit` writes the transaction's PublicationMarker (`0x16`, SEAM-20 INV-ERR-13).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` under `OutboxScan`, which writes nothing.
+    pub fn marker(&self) -> Result<(), MdError> {
+        if self.purpose == ScopePurpose::OutboxScan {
+            return Err(violation());
+        }
+        Ok(())
+    }
+}
+
+/// Refuses a scope-level call no gate can follow (`resolve`, `read_snapshot`, every CP-019 path outside
+/// `GuardedTxn`) under either grant purpose.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` under `OutboxScan` or `FeedDelivery`.
+pub fn refuse_grant_scope(scope: &MetadataScope) -> Result<(), MdError> {
+    if restricts(scope.purpose()) {
+        return Err(violation());
+    }
+    Ok(())
+}
+
+/// The cursor body of a `0x72` record, through its own codec (`None` for any other record or a body that fails it).
+fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
+    if R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <OutboxConsumer as Record>::decode_body(&body, <OutboxConsumer as Record>::SCHEMA_VERSION).ok()
+}
+
+// the hand-written allow-list over every family code (ruling D3), and the cursor rules
+#[cfg(test)]
+mod tests;
