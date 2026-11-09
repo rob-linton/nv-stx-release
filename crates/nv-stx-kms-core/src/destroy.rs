@@ -6,8 +6,8 @@
 //! [`DestroyFacts`] from replicated state and the entry's `QualifiedNow`, so every member decides the same way. The
 //! guards run in table order and the first one that fails is returned.
 //!
-//! Not in this slice: the `DestroyIntent` bytes (`state::records` still refuses the `0x01` tag), the store writes,
-//! the `KmsAdmin` route and the provider call.
+//! The `DestroyIntent` bytes are `state::records::DestroyIntent`, the store writes `Store::destroy_step` and the
+//! `KmsAdmin` handler `admin::handle_destroy` (slice 2). Not yet: the provider call (`ProviderOperation::Destroy`).
 
 use std::collections::BTreeSet;
 
@@ -201,6 +201,28 @@ pub fn evaluate(phase: DestroyPhase, f: &DestroyFacts) -> Result<(), DestroyRefu
     approvals(f)?;
     if f.retention_strict {
         // SEAM-22 INV-KMS-19: the strict retention profile cannot be replaced by a key-delete shortcut (MVP §7 L554).
+        return Err(DestroyRefusal::RetentionStrict);
+    }
+    cooling(phase, f)?;
+    reason(f.reason)
+}
+
+/// Evaluates every guard of [`evaluate`] except guard 5, in the same order. It never authorises a destruction: the
+/// `KmsAdmin` handler uses it only after [`evaluate`] refused with guard 5 alone at [`DestroyPhase::Request`], to decide
+/// whether a request may wait for approvals (SEAM-22 §3.19: approvers approve the exact request, then it executes and
+/// [`evaluate`] runs again in full).
+///
+/// # Errors
+/// The first failing guard other than guard 5.
+pub fn evaluate_except_approvals(
+    phase: DestroyPhase,
+    f: &DestroyFacts,
+) -> Result<(), DestroyRefusal> {
+    version_state(phase, f.state)?;
+    clearance(f)?;
+    backups(f)?;
+    leases(f)?;
+    if f.retention_strict {
         return Err(DestroyRefusal::RetentionStrict);
     }
     cooling(phase, f)?;

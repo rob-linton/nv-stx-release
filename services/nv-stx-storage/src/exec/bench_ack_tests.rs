@@ -11,7 +11,7 @@ use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
     BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, policy_drain,
-    read_barrier, single_node_fallback, versioned_buckets,
+    read_barrier, single_node_fallback, versioned_buckets, writer_lock_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -59,6 +59,23 @@ fn option_a_on_a_multi_node_bed_falls_back_to_two_sync() {
     ack.two_sync_process("test: 2 storage nodes");
     assert!(ack.admit(bucket(1), b"k").is_none());
     assert!(ack.admit(bucket(2), b"other").is_none());
+}
+
+/// S6.25 interim (XO ruling, 9 November 2026). DENY: writer-lock acquire on with one-sync on sends every PUT of the
+/// process to two-sync (no early place for any bucket or key), so no acknowledged write can meet a lock; the start is
+/// never refused. ALLOW: acquire off (the default) keeps one-sync's early place; with one-sync off nothing applies.
+#[test]
+fn s625_writer_lock_acquire_on_falls_back_to_two_sync() {
+    assert!(writer_lock_fallback(true, true));
+    assert!(!writer_lock_fallback(true, false));
+    assert!(!writer_lock_fallback(false, true));
+    assert!(!writer_lock_fallback(false, false));
+    let ack = object_meta_gate(None, true).expect("on");
+    ack.two_sync_process("test: writer-lock acquire on");
+    assert!(ack.admit(bucket(1), b"k").is_none());
+    assert!(ack.admit(bucket(2), b"other").is_none());
+    let default = object_meta_gate(None, true).expect("on");
+    assert!(default.admit(bucket(1), b"k").is_some());
 }
 
 /// ALLOW: the switch on with one storage node (or none named) needs no fallback, and `object_meta_gate` then sets the
