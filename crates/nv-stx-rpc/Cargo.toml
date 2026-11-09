@@ -17,6 +17,9 @@ zeroize = { workspace = true }
 nv-stx-errors = { workspace = true }
 nv-stx-types = { workspace = true }
 prost = { workspace = true }
+# SEAM-18 §3.2 INV-TEL-07 (CT-TEL-03): PermitKey is NeverEmit; the SEAM-01-listed L1 same-layer edge. The marker
+# trait only: the trace context still crosses as bytes, decoded by nv-stx-telemetry in the service (SEAM-08 §3.1)
+nv-stx-telemetry = { workspace = true }
 
 [lints]
 workspace = true
