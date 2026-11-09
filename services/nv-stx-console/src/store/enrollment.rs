@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use super::groups::{self, DeviceGroup};
 use super::{
-    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
-    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
-    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_REGISTERED_DEVICE,
+    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT, REC_DEV_BUILD,
+    REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP,
+    REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_OS_ACTION, REC_PACKAGE_CACHE,
+    REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -471,6 +472,10 @@ pub(crate) enum Rec {
     /// A device group (`0xC011`, [`groups`]).
     Group(DeviceGroup),
     Cache(CacheEntry),
+    /// A deployment job (`0xC00E`).
+    Job(DeploymentJob),
+    /// One card's rollout in a job (`0xC00F`).
+    Rollout(DeviceRollout),
 }
 
 impl Rec {
@@ -488,6 +493,8 @@ impl Rec {
             Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
             Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
             Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
+            Self::Job(x) => Some((REC_DEPLOYMENT_JOB, serde_json::to_vec(x).ok()?)),
+            Self::Rollout(x) => Some((REC_DEVICE_ROLLOUT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -509,6 +516,8 @@ impl Rec {
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
             REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
+            REC_DEPLOYMENT_JOB => serde_json::from_slice(payload).ok().map(Self::Job),
+            REC_DEVICE_ROLLOUT => serde_json::from_slice(payload).ok().map(Self::Rollout),
             _ => None,
         }
     }
@@ -566,6 +575,65 @@ pub(crate) struct CacheEntry {
     pub(crate) last_used_at_unix_ms: u64,
 }
 
+/// A deployment job (SEAM-23 §3.18.1; `0xC00E`; WP-D1-02 slice 1): one frozen artifact digest, one card and the
+/// action, created by one administrator under one `Idempotency-Key`. The per-card state is its [`DeviceRollout`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeploymentJob {
+    /// `dj_…`.
+    pub(crate) id: String,
+    /// `sha256:<hex>`, the frozen `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// SEAM-19 `artifact_kind` of the cache entry at create (empty when the digest was not cached).
+    pub(crate) artifact_kind: String,
+    /// `stage` (the only action this slice runs).
+    pub(crate) action: String,
+    /// The frozen targets, `nd_…` (exactly one in this slice).
+    pub(crate) targets: Vec<String>,
+    /// The desired generation written for each target (§3.18.1; 1 until desired-state receipts exist).
+    pub(crate) desired_generation: u64,
+    /// §3.18.4: `created` | `running` | `completed` | `failed`.
+    pub(crate) state: String,
+    /// Bumped on every write.
+    pub(crate) revision: u64,
+    /// The creating administrator, `pr_…` (re-checked before every action, §3.18.1).
+    pub(crate) created_by: String,
+    /// Unix milliseconds.
+    pub(crate) created_unix_ms: u64,
+    /// The create's `Idempotency-Key` and the SHA-256 of its body (lowercase hex): a replay by the same
+    /// administrator with the same body answers this job; another body is `ERR_IDEMPOTENCY_KEY_REUSED`.
+    pub(crate) idempotency_key: String,
+    pub(crate) request_sha256: String,
+}
+
+/// One card's rollout in a job (SEAM-23 §3.18.2; `0xC00F`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceRollout {
+    /// `dj_…`.
+    pub(crate) job: String,
+    /// `nd_…`.
+    pub(crate) node_id: String,
+    /// The §3.18.2 `RolloutState` name (`desired`, `waiting`, `downloading`, `verifying`, `staged`, `failed`, …).
+    pub(crate) state: String,
+    /// The `WaitReason` name, only in `waiting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wait_reason: Option<String>,
+    /// The registered code of a failure (in `failed`), or `ERR_OUTCOME_UNKNOWN` beside a `waiting` whose last call's
+    /// outcome is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error_code: Option<String>,
+    /// The card's upload session, `pu_…` (canonical text only), once the card reserved one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload_id: Option<String>,
+    /// From 1; a later retry (owed) adds 1 and derives new keys.
+    pub(crate) attempt: u16,
+    /// Bytes the card acknowledged in this attempt's session.
+    pub(crate) verified_bytes: u64,
+    /// Unix milliseconds.
+    pub(crate) updated_unix_ms: u64,
+}
+
 /// The enrollment and session state the journal replays to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Enrollment {
@@ -582,6 +650,10 @@ pub(crate) struct Enrollment {
     /// The device groups, tombstones included ([`groups`]).
     pub(crate) device_groups: Vec<DeviceGroup>,
     pub(crate) cache: Vec<CacheEntry>,
+    /// The deployment jobs, in creation order.
+    pub(crate) jobs: Vec<DeploymentJob>,
+    /// Every job's per-card rollouts.
+    pub(crate) rollouts: Vec<DeviceRollout>,
 }
 
 impl Enrollment {
@@ -667,6 +739,24 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.cache.push(x);
+                }
+            }
+            Rec::Job(x) => {
+                if let Some(slot) = self.jobs.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.jobs.push(x);
+                }
+            }
+            Rec::Rollout(x) => {
+                if let Some(slot) = self
+                    .rollouts
+                    .iter_mut()
+                    .find(|y| y.job == x.job && y.node_id == x.node_id)
+                {
+                    *slot = x;
+                } else {
+                    self.rollouts.push(x);
                 }
             }
             // insert only: a record, once written, is never replaced

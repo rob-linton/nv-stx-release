@@ -27,6 +27,10 @@
 //! - `0xC00D` `package_cache` (upsert by artifact digest; WP-D1-14 slice 7, both roles): a cached `.nvx` artifact
 //!   (SEAM-23 §3.16.4) and its target-independent precheck (§3.16.3), JSON. The bytes are `packages/cache/<hex>.nvx`,
 //!   made durable and renamed into place before this record commits; a file with no record is removed at start.
+//! - `0xC00E` `deployment_job` (upsert by `dj`; WP-D1-02 slice 1): a deployment job's frozen spec (one digest, one
+//!   card, the action), its state and how it was created (SEAM-23 §3.18.1), JSON.
+//! - `0xC00F` `device_rollout` (upsert by (`dj`, `node_id`); WP-D1-02 slice 1): one card's §3.18.2 rollout state in a
+//!   job, its wait reason or error code and the card's upload session, JSON.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -56,9 +60,10 @@ mod enrollment;
 pub(crate) mod groups;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
-    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DevArtifact, DevBuild, DevBundle,
-    DevSession, DevSessionState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
-    OsAction, OsActionKind, PendingDelegation, Rec, RegisteredDevice, TxnError,
+    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DevArtifact, DevBuild,
+    DevBundle, DevSession, DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment,
+    EnrollmentGrant, GrantState, OsAction, OsActionKind, PendingDelegation, Rec, RegisteredDevice,
+    TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -92,6 +97,10 @@ pub(crate) const REC_AUDIT: u16 = 0xC00C;
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
 /// A package-cache entry (SEAM-23 §3.16.4; JSON payload, WP-D1-14 slice 7), upserted by artifact digest.
 pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
+/// A deployment job (SEAM-23 §3.18.1 `deployment_job`, upsert by `dj`; JSON payload, WP-D1-02 slice 1).
+pub(crate) const REC_DEPLOYMENT_JOB: u16 = 0xC00E;
+/// One card's rollout in a job (SEAM-23 §3.18.2 `device_rollout`, upsert by (`dj`, `node_id`); JSON payload).
+pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -474,7 +483,9 @@ impl ConsoleStore {
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
                             | REC_DEVICE_GROUP
-                            | REC_PACKAGE_CACHE,
+                            | REC_PACKAGE_CACHE
+                            | REC_DEPLOYMENT_JOB
+                            | REC_DEVICE_ROLLOUT,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)
