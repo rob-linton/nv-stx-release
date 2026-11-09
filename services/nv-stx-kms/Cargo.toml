@@ -38,9 +38,10 @@ tracing = { workspace = true }
 # (serde, deny_unknown_fields) and the pre-parse share/secret scan of the raw JSON (serde_json)
 serde = { workspace = true }
 serde_json = { workspace = true }
-# the supervisor socket (SEAM-19 §3.7): AF_UNIX SOCK_SEQPACKET bind/listen/accept/recv/send and SO_PEERCRED through
-# rustix's safe `net` wrappers (std has no SEQPACKET; nv-stx-net's bind_unix refuses UnixSeqpacket rows)
-rustix = { workspace = true, features = ["net"] }
+# WP-D3-14 task 6 slice 3b: the SCC message set on the supervisor socket (`scc::{decode_packet, encode_packet,
+# check_hello}`, `Hello`/`HelloAck`/`KmsAdmin`/`KmsAdminResult`, SEAM-17 §3.21.1); an L7 -> L1 edge in layers.toml
+# `[artifacts]` (SEAM-01 §3.6)
+nv-stx-mgmt-api = { workspace = true }
 
 [dev-dependencies]
 # tests/client_e2e.rs: the real lease client (SEAM-15) against the real `serve` binary; a test edge only, so the
@@ -56,6 +57,10 @@ rustix = { workspace = true, features = ["process", "param", "net"] }
 # and rewrite serve's feed file with it; a test edge only, so no nv-stx-kms artifact links the verifier's signing half
 # (kms-core keeps default features, SEAM-22 0.13; SEAM-13 INV-ID-32)
 nv-stx-identity = { workspace = true, features = ["verifier"] }
+# slice 3b tests only: they mint and sign the SEAM-14 §3.20.1 `KmsAdminAssertion` a storage leaf would send (the
+# payload from nv-stx-auth, the COSE_Sign1 from nv-stx-dcbor); the product binary only verifies, through kms-core
+nv-stx-auth = { workspace = true }
+nv-stx-dcbor = { workspace = true }
 
 [lints]
 workspace = true

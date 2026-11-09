@@ -474,7 +474,6 @@ pub fn handle_destroy(
         Err(AdminRefusal::NonceUnavailable) => return Err(AdminRefusal::NonceUnavailable),
         Err(r) => return Err(refuse(store, r)),
     };
-    let (ctx, op) = (&ctx, &op);
     match outcome {
         DestroyOutcome::Destroyed {
             commitment,

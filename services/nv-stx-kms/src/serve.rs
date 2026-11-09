@@ -6,8 +6,15 @@
 //! nv-stx-kms serve --state-dir D --ausk-public P [--share-fd F ...] --separation dpu|host
 //!                  --cert-chain F --key-file F --client-ca F
 //!                  --client-uid U [--client-uid U ...] [--client-group G] [--socket S]
-//!                  [--agent-uid U [--agent-group G] [--supervisor-socket S]]
+//!                  [--agent-uid U [--agent-group G] [--supervisor-socket S]
+//!                   [--svc-ca F] [--trust-domain T] [--cluster-id HEX] [--node-id HEX] [--feed-file F]
+//!                   [--verifier-members F]]
 //! ```
+//!
+//! - **Supervisor channel** (with `--agent-uid`): the launch's `NVSTX_INSTANCE_TOKEN` (64 lowercase hex digits, not
+//!   all zero) is read once at start; missing, malformed or all zero refuses the start (exit 78, one stderr line naming
+//!   the kind, never the value). `KmsAdmin` over the channel ([`crate::admin`]) needs the signer-check inputs (the last
+//!   six flags, or `values.admin`); without them it is refused and the start is not.
 //!
 //! - **`--config`** (the unit's form, SEAM-19 §3.5/§3.10) is exclusive with every other option: the role's effective
 //!   config ([`crate::config`]) holds the same non-secret settings and never a share. A `--config` start is always
@@ -90,11 +97,14 @@ use rustls::pki_types::pem::PemObject;
 use rustls::{RootCertStore, ServerConfig};
 use zeroize::Zeroizing;
 
+use nv_stx_config::instance_token::{INSTANCE_TOKEN_ENV, InstanceToken};
+
+use crate::admin::{AdminArgs, AdminState, Signer, load_signer};
 use crate::ceremony::{self, Ceremony, Unsealer};
 use crate::refusal_line;
 use crate::session::{self, Authority, CUSTODY_DEV, Ended};
 use crate::supervisor::{
-    self, AGENT_GROUP_DEFAULT, SUPERVISOR_DEFAULT, SupervisorListener, bind_supervisor,
+    self, AGENT_GROUP_DEFAULT, SUPERVISOR_DEFAULT, SccLaunch, SupervisorListener, bind_supervisor,
 };
 
 /// Who a startup refusal line names ([`refusal_line`]).
@@ -182,6 +192,8 @@ pub(crate) struct ServeArgs {
     pub(crate) agent_uid: Option<u32>,
     /// The supervisor socket's group (SEAM-19 §3.7 `nvstx-agent`).
     pub(crate) agent_group: String,
+    /// The `KmsAdmin` signer-check inputs ([`crate::admin`]), each optional; only with `agent_uid`.
+    pub(crate) admin: AdminArgs,
 }
 
 /// What `serve`'s command line asks for.
@@ -232,7 +244,13 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
         opts.push((name, value));
     }
-    const KNOWN: [&str; 13] = [
+    const KNOWN: [&str; 19] = [
+        "svc-ca",
+        "trust-domain",
+        "cluster-id",
+        "node-id",
+        "feed-file",
+        "verifier-members",
         "state-dir",
         "ausk-public",
         "share-fd",
@@ -293,6 +311,21 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
     {
         return Err("--agent-group and --supervisor-socket need --agent-uid".to_owned());
     }
+    let admin = AdminArgs {
+        svc_ca: one("svc-ca")?.map(PathBuf::from),
+        trust_domain: one("trust-domain")?.map(str::to_owned),
+        cluster_id: one("cluster-id")?.map(str::to_owned),
+        node_id: one("node-id")?.map(str::to_owned),
+        feed_file: one("feed-file")?.map(PathBuf::from),
+        verifier_members: one("verifier-members")?.map(PathBuf::from),
+    };
+    // the KmsAdmin inputs serve only the supervisor channel: never silently ignored without it
+    if agent_uid.is_none() && admin != AdminArgs::default() {
+        return Err(
+            "--svc-ca, --trust-domain, --cluster-id, --node-id, --feed-file and --verifier-members need --agent-uid"
+                .to_owned(),
+        );
+    }
     // SEAM-22 INV-KMS-13: without shares at start the member starts sealed, and only the agent's supervisor socket
     // can bring the ceremony's shares (SEAM-22 §3.14), never an argument
     if share_fds.is_empty() && agent_uid.is_none() {
@@ -339,6 +372,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         agent_group: one("agent-group")?
             .unwrap_or(AGENT_GROUP_DEFAULT)
             .to_owned(),
+        admin,
     })
 }
 
@@ -663,6 +697,12 @@ pub(crate) struct Service {
     pub(crate) agent_uid: Option<u32>,
     /// Where `READY=1` and `STATUS=` go.
     pub(crate) notifier: Notifier,
+    /// What `HelloAck` says on the supervisor channel ([`crate::supervisor`]); `None` without a supervisor socket.
+    pub(crate) scc: Option<SccLaunch>,
+    /// The `KmsAdmin` signer-check inputs ([`crate::admin`]).
+    pub(crate) signer: Signer,
+    /// The `KmsAdmin` path's feed view and replay cache, one request at a time ([`crate::admin`]).
+    pub(crate) admin: Mutex<AdminState>,
 }
 
 impl std::fmt::Debug for Service {
@@ -700,6 +740,9 @@ impl Service {
             ceremony: Mutex::new(Ceremony::unsealed(k)),
             agent_uid: None,
             notifier: Notifier::NotSupervised,
+            scc: None,
+            signer: Signer::Missing(Vec::new()),
+            admin: Mutex::new(AdminState::default()),
         }
     }
 
@@ -720,6 +763,9 @@ impl Service {
             ceremony: Mutex::new(ceremony),
             agent_uid: Some(agent_uid),
             notifier: Notifier::NotSupervised,
+            scc: None,
+            signer: Signer::Missing(Vec::new()),
+            admin: Mutex::new(AdminState::default()),
         }
     }
 }
@@ -844,11 +890,13 @@ fn etc_group_gid(name: &str) -> Result<u32, String> {
 
 /// Loads every input and binds the sockets; `Err` is a refusal (exit 78). With shares the store is unsealed and opened
 /// before anything listens; without, the pre-unseal checks run ([`check_sealed`]) and the member starts sealed.
+/// `token` is the launch's `NVSTX_INSTANCE_TOKEN` (read once by [`serve_main`]); a supervisor socket needs it.
 pub(crate) fn start(
     args: &ServeArgs,
     ids: ProcessIds,
     gid_of: GidOf<'_>,
     notifier: Notifier,
+    token: Option<InstanceToken>,
 ) -> Result<Started, String> {
     // SEAM-19 INV-DEP-35: the development KMS state never lives on the shared data disk
     if args.state_dir.starts_with(FORBIDDEN_STATE_ROOT) {
@@ -856,6 +904,22 @@ pub(crate) fn start(
             "--state-dir under {FORBIDDEN_STATE_ROOT} is refused"
         ));
     }
+    // SEAM-19 §3.7: the supervisor channel answers Hello with this launch's token (and the interim artifact digest)
+    let scc = match (args.agent_uid, token) {
+        (Some(_), Some(t)) => Some(SccLaunch::new(t)?),
+        (Some(_), None) => {
+            return Err(format!(
+                "{INSTANCE_TOKEN_ENV} is required with a supervisor socket"
+            ));
+        }
+        (None, _) => None,
+    };
+    // WP-D3-14 task 6 slice 3b: absent signer-check inputs refuse every KmsAdmin, never the start; malformed ones do
+    let signer = if args.agent_uid.is_some() {
+        load_signer(&args.admin)?
+    } else {
+        Signer::Missing(Vec::new())
+    };
     let ausk_public = read_input(&args.ausk_public, AUSK_PUBLIC_MAX, false)?.to_vec();
     // the store must verify (and, with shares, unseal and open) before anything listens
     let facts = check_sealed(&args.state_dir, &ausk_public)?;
@@ -909,7 +973,12 @@ pub(crate) fn start(
         }
         None => None,
     };
-    let svc = Arc::new(Service { notifier, ..svc });
+    let svc = Arc::new(Service {
+        notifier,
+        scc,
+        signer,
+        ..svc
+    });
     match svc.authority.get() {
         Some(authority) => {
             let applied = authority.applied.lock().map_or(0, |a| *a);
@@ -959,6 +1028,23 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             refusal_line(WHO, "usage", &e);
             return ExitCode::from(exit::USAGE);
         }
+    };
+    // SEAM-19 §3.7: the per-launch token, read once; missing, malformed or all zero refuses the start (exit 78). The
+    // refusal names the kind only, never a byte of the value
+    let token = match args.agent_uid {
+        None => None,
+        Some(_) => match InstanceToken::from_env(std::env::var_os(INSTANCE_TOKEN_ENV).as_deref()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::error!(rule = "DEP_CONFIG_INVALID", reason = %e, "nv-stx-kms serve: the instance token is refused");
+                refusal_line(
+                    WHO,
+                    "config",
+                    &format!("the instance token is refused: {e}"),
+                );
+                return ExitCode::from(exit::CONFIG);
+            }
+        },
     };
     let ids = match proc_ids::current() {
         Ok(ids) => ids,
@@ -1011,7 +1097,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             svc,
             listener,
             supervisor,
-        } = match start(&args, ids, &etc_group_gid, notifier.clone()) {
+        } = match start(&args, ids, &etc_group_gid, notifier.clone(), token) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(reason = %e, "nv-stx-kms serve refused to start");
