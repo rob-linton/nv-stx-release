@@ -423,6 +423,46 @@ impl GuardedTxn for MemTxn<'_> {
             .collect();
         async move { Ok(rows) }
     }
+    fn job_queue_after(
+        &mut self,
+        state: u8,
+        after: Option<nv_stx_metadata::authority::JobQueueIndexKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<
+            Vec<(
+                nv_stx_metadata::authority::JobQueueIndexKey,
+                nv_stx_metadata::records::job::JobQueueEntry,
+            )>,
+            MdError,
+        >,
+    > + Send {
+        // the committed rows of the one state's range, in key order (WP-D2-04 task 2, slice 2)
+        let page = nv_stx_metadata::authority::job_queue_range(&self.scope, state, after.as_ref())
+            .map(|r| {
+                self.mem
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .range(r.start..r.end)
+                    .take(usize::try_from(limit).unwrap())
+                    .map(|(k, (_, b))| {
+                        (
+                            nv_stx_metadata::authority::JobQueueIndexKey::decode_under(
+                                &self.scope,
+                                k,
+                            )
+                            .unwrap(),
+                            <nv_stx_metadata::records::job::JobQueueEntry as Record>::decode_body(
+                                b, 1,
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .collect()
+            });
+        async move { page }
+    }
     fn last_audit_batch(
         &mut self,
         stream_kind: u8,
