@@ -248,6 +248,7 @@ fn head(g: &InternalGenerationId, seq: u64, revision: u64, commit: &[u8; 16]) ->
             etag: vec![],
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: revision,
         last_commit_id: commit.to_vec(),
