@@ -4267,8 +4267,8 @@ fn bootstrap_pair_violations(
             }
         }
     }
-    if pkg == KERNEL {
-        v.extend(kernel_pair_violations(rel, &code, layers));
+    if pkg == KERNEL || pkg == BOOTSTRAP_MINT_GRANTEE {
+        v.extend(pair_kind_violations(pkg, rel, &code, layers));
     }
     if test || is_dev_target(rel) || BOOTSTRAP_CALLERS.contains(&(pkg, rel)) {
         return v;
@@ -4288,8 +4288,12 @@ fn bootstrap_pair_violations(
     v
 }
 
-/// (9b-2, #1769 review M1) The kernel half of [`bootstrap_pair_violations`] outside the funnel, over scanned `code`.
-fn kernel_pair_violations(rel: &str, code: &str, layers: &Layers) -> Vec<String> {
+/// (9b-2, #1769 review M1) In the kernel outside the funnel and in nv-stx-storage, whose marker admits the pair under
+/// `bootstrap-mint`, over scanned `code`: a turbofish naming the pair on any callee (a generic helper such as
+/// `mint_bytes::<TenantKind>()` included). Then, in the kernel, an `ids::mint` without a concrete registry kind
+/// marker; in storage, an `ids::mint::<Storage, _>` (an inferred kind) and a function generic over an `IssuedBy`
+/// kind that returns a `TypedId` (its kind could be inferred as the pair at a call without a turbofish).
+fn pair_kind_violations(pkg: &str, rel: &str, code: &str, layers: &Layers) -> Vec<String> {
     let mut v = Vec::new();
     let names_pair = |args: &[String]| {
         args.iter().any(|a| {
@@ -4303,11 +4307,36 @@ fn kernel_pair_violations(rel: &str, code: &str, layers: &Layers) -> Vec<String>
         for m in re.find_iter(code) {
             if turbofish_at(code, m.start()).is_some_and(|a| names_pair(&a)) {
                 v.push(format!(
-                    "{KERNEL} {rel} names a {} turbofish outside {BOOTSTRAP_FUNNEL} (P9 9b-2, #1769 M1)",
+                    "{pkg} {rel} names a {} turbofish outside {KERNEL} {BOOTSTRAP_FUNNEL} (P9 9b-2, #1769 M1)",
                     BOOTSTRAP_KINDS.join(" or ")
                 ));
             }
         }
+    }
+    if pkg != KERNEL {
+        if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
+            for m in re.find_iter(code) {
+                let inferred = turbofish_at(code, m.end()).is_some_and(|a| match a.as_slice() {
+                    [_, k] => last_segment(k) == Some("_"),
+                    _ => false,
+                });
+                if inferred {
+                    v.push(format!(
+                        "{pkg} {rel} calls ids::mint with an inferred kind (`_` can be inferred as the first \
+                         tenant's pair; P9 9b-2, #1769 M1)"
+                    ));
+                }
+            }
+        }
+        if let Ok(re) = Regex::new(r"\bfn\s+\w+\s*<[^{]*\bIssuedBy\b[^{]*->[^{]*\bTypedId\b") {
+            for _ in re.find_iter(code) {
+                v.push(format!(
+                    "{pkg} {rel} has a function generic over an IssuedBy kind that returns a TypedId (its kind can \
+                     be inferred as the first tenant's pair; return the bytes, P9 9b-2, #1769 M1)"
+                ));
+            }
+        }
+        return v;
     }
     if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
         for m in re.find_iter(code) {
@@ -4321,7 +4350,7 @@ fn kernel_pair_violations(rel: &str, code: &str, layers: &Layers) -> Vec<String>
             });
             if !concrete {
                 v.push(format!(
-                    "{KERNEL} {rel} calls ids::mint without a concrete kind marker outside {BOOTSTRAP_FUNNEL} (an \
+                    "{pkg} {rel} calls ids::mint without a concrete kind marker outside {BOOTSTRAP_FUNNEL} (an \
                      inferred or generic kind can draw the first tenant's pair; P9 9b-2, #1769 M1)"
                 ));
             }
@@ -7267,8 +7296,12 @@ mod tests {
         ] {
             assert_eq!(
                 bootstrap_pair_violations(pkg, rel, src, test, &l).len(),
-                // the kernel also refuses the pair's turbofish itself (#1769 M1)
-                if pkg == KERNEL { 2 } else { 1 },
+                // the kernel and storage also refuse the pair's turbofish itself (#1769 M1)
+                if pkg == KERNEL || pkg == BOOTSTRAP_MINT_GRANTEE {
+                    2
+                } else {
+                    1
+                },
                 "{pkg} {rel}"
             );
         }
@@ -7331,6 +7364,34 @@ mod tests {
         }
         let other = "fn f(e: &mut E) { let _ = ids::mint::<Storage, CommitKind>(e); }";
         assert!(bootstrap_pair_violations(KERNEL, "src/authority.rs", other, false, &l).is_empty());
+        // #1769 M1 in storage (pilot review HIGH-1 on 9b-2): the pair through a generic helper's turbofish, an inferred
+        // kind, and a generic helper returning a TypedId are refused, in product and test code alike
+        for src in [
+            "fn f() { let _ = mint_bytes::<TenantKind>(); }",
+            "fn f() { let _ = fresh::<nv_stx_types::id::NamespaceKind>(); }",
+            "fn f(e: &mut E) { let _: TenantId = ids::mint::<Storage, _>(e).unwrap(); }",
+            "fn mint_id<K: ids::IssuedBy<Storage>>() -> Result<TypedId<K>, E> { ids::mint::<Storage, K>(&mut O) }",
+        ] {
+            for (rel, test) in [("src/exec/serve.rs", false), ("tests/t.rs", true)] {
+                assert_eq!(
+                    bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, rel, src, test, &l).len(),
+                    1,
+                    "{rel} {src}"
+                );
+            }
+        }
+        // PRESERVE: storage's byte helpers, generic over the kind, and their concrete calls
+        let helper = "fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], E> { ids::mint::<Storage, K>(&mut O).map(|i| *i.as_bytes()) }\nfn g() { let _ = mint_bytes::<CommitKind>(); }";
+        assert!(
+            bootstrap_pair_violations(
+                BOOTSTRAP_MINT_GRANTEE,
+                "src/exec/jobs.rs",
+                helper,
+                false,
+                &l
+            )
+            .is_empty()
+        );
     }
 
     /// CT-WS-23 (SEAM-01 0.39): the call-site table and `[mint.dev-only]` name the same sealed features, so a new seal
