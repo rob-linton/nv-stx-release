@@ -17,8 +17,12 @@ mod signing;
 // WP-D0-16 P5-3a: the lb's SEAM-19 §3.10 effective configuration (`nv-stx.lb-config.v1`)
 mod config;
 
-// WP-D0-16 P5-3c-1: the bed admission files, checked at load (SEAM-13 §3.15a); bed builds only (INV-ID-56)
-#[cfg(feature = "bed-file-identity")]
+// WP-D0-16 P5-3c-1: the bed admission files, checked at load (SEAM-13 §3.15a; their decoder bed builds only,
+// INV-ID-56); P3a of the product data path: the product identity (`identity.store`) in every build
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(dead_code, reason = "a product start runs no session until P8")
+)]
 mod admission;
 // WP-D0-11 PR-3: the bed's nvstx.log.v1 log and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
@@ -27,7 +31,8 @@ mod bed_log;
 #[cfg(feature = "bed-file-identity")]
 mod bed_spans;
 
-// WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6); bed builds only (XO D-R3)
+// WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6); bed builds only (XO D-R3). P3a: it runs on
+// `admission::Identity`, bed or product; a product build links none of its dependencies until P8 (OD-LK-25)
 #[cfg(feature = "bed-file-identity")]
 mod session;
 
@@ -640,7 +645,7 @@ async fn stopped(signals: &mut nv_stx_runtime::service::ShutdownSignals) {
 fn loaded(
     cfg: &config::LbConfig,
     uids: config::UidView,
-) -> Result<admission::BedIdentity, config::LbConfigError> {
+) -> Result<admission::Identity, config::LbConfigError> {
     tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
     let now_ms = admission::system_now_ms()?;
     let id = admission::load(&cfg.identity, uids, now_ms)?;
@@ -743,10 +748,10 @@ impl FrontInputs {
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
 fn front_end_inputs(
     cfg: &config::LbConfig,
-    id: &admission::BedIdentity,
+    id: &admission::Identity,
     start: &Start,
 ) -> Result<FrontInputs, config::LbConfigError> {
-    let trust_domain = id.signers.trust_domain();
+    let trust_domain = id.peers.trust_domain.as_str();
     #[cfg(test)]
     let trust_domain = start.trust_domain.unwrap_or(trust_domain);
     #[cfg(not(test))]
@@ -782,13 +787,12 @@ fn front_end_inputs(
     }
     // SEAM-14 INV-AUZ-13: an S3 principal acts under the cluster the lb was admitted to (the admission signers', whose
     // decoder already refuses an all-zero id), never a node's
-    let cluster =
-        nv_stx_types::id::ClusterId::from_bytes(*id.signers.cluster_id()).map_err(|_| {
-            config::field(
-                "identity.files",
-                "the admission signers name an all-zero cluster",
-            )
-        })?;
+    let cluster = nv_stx_types::id::ClusterId::from_bytes(id.peers.cluster_id).map_err(|_| {
+        config::field(
+            "identity.files",
+            "the admission signers name an all-zero cluster",
+        )
+    })?;
     // interim (P5-3d-2): the adapter is named by the role release's digest until the lb's build record is readable at
     // run time; one CP-021 instance per process
     let adapter = nv_stx_cp_021_s3::adapter::Cp021Adapter::new(
