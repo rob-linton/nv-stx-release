@@ -594,11 +594,9 @@ impl ExecHost {
         upto: Option<u64>,
     ) -> Result<Vec<NamespaceScope>, NvStxError> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace};
-        use nv_stx_encoded_store::store::{StoreOps, StoreScope};
         use nv_stx_kernel::ids::{self, Storage};
         use nv_stx_types::id::{
-            AuditEventKind, BucketId, IdEntropy, NamespaceId, OutboxEventKind, ScopedCapabilityId,
-            TenantId,
+            AuditEventKind, BucketId, IdEntropy, NamespaceId, OutboxEventKind, TenantId,
         };
         let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
         let mut entropy = super::entropy::OsEntropy::new();
@@ -614,24 +612,23 @@ impl ExecHost {
             if !scopes.contains(&scope) {
                 scopes.push(scope);
             }
-            let read = StoreScope {
-                capability: ScopedCapabilityId::from_bytes(cap).map_err(internal)?,
-                tenant: scope.tenant,
-                namespace: scope.namespace,
-                allocation: AllocationId::from_bytes(a.id).map_err(internal)?,
-                allocation_generation: a.generation,
-                ops: StoreOps::READ,
-                writer_epoch: None,
-            };
+            let read = replay_read_scope(a, cap)?;
             let scan_started = std::time::Instant::now();
-            let metas = store.scan_object_meta_blocking(&read)?;
+            let scan = scan_replay(store, &read, &scope)?;
             let scan_ms = scan_started.elapsed().as_millis();
             // E3: every commit time this process issues is past every one the pool's OBJECT_META carries, whatever the
-            // wall clock says after the restart (seeded before anything is served)
-            if let Some(newest) = metas.iter().map(|(m, _)| m.committed_at_ns).max() {
+            // wall clock says after the restart (seeded before anything is served); E5: the floor's bound stands in
+            // for the segments it lets the scan skip
+            if let Some(f) = scan.floor.loaded() {
+                super::route_put::COMMIT_CLOCK.observe(f.max_committed_at_ns);
+            }
+            if let Some(newest) = scan.metas.iter().map(|(m, _)| m.committed_at_ns).max() {
                 super::route_put::COMMIT_CLOCK.observe(newest);
             }
+            let scanned = scan.scanned;
+            let metas = scan.metas;
             if metas.is_empty() {
+                settle_floor(store, &read, &scanned, "start");
                 continue;
             }
             let mut buckets: Vec<BucketId> = metas
@@ -674,6 +671,9 @@ impl ExecHost {
                 },
                 &mut wait,
             )?;
+            // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
+            // skips them
+            settle_floor(store, &read, &scanned, "start");
             tracing::warn!(
                 namespace = %scope.namespace,
                 found,
@@ -860,6 +860,9 @@ impl DataSink for ExecHost {
             allocations.clone(),
             self.rt.clone(),
         );
+        // option (A), E5: the replay floor follows the segments this process closes (only after the replay succeeded)
+        #[cfg(feature = "bed-config-source")]
+        spawn_replay_floor(pool.clone(), allocations.clone(), self.bench.clone());
         let _ = self.data.set(DataPath {
             engine,
             pool,
@@ -1042,6 +1045,204 @@ fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
         });
     if spawned.is_err() {
         tracing::error!("exec: the content_type index thread did not start; no entry is written");
+    }
+}
+
+/// Option (A), S6.20 E5: how often the replay-floor thread looks for segments this process closed.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const FLOOR_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Option (A), S6.20 E5: how long one pass waits for the publications answered before it to settle (longer than one
+/// publication's settle budget); past it the pass lists nothing and the next one tries again.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const FLOOR_SETTLE_BOUND: std::time::Duration =
+    super::bench_ack::SETTLE_BUDGET.saturating_add(std::time::Duration::from_secs(5));
+
+/// The READ scope of the crash replay's scan of allocation `a` (and of its replay floor), under capability `cap`.
+///
+/// # Errors
+/// `ERR_INTERNAL` for an allocation row whose IDs do not decode.
+#[cfg(feature = "bed-config-source")]
+fn replay_read_scope(a: &Allocation, cap: [u8; 16]) -> Result<StoreScope, NvStxError> {
+    use nv_stx_types::id::{NamespaceId, ScopedCapabilityId, TenantId};
+    let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
+    Ok(StoreScope {
+        capability: ScopedCapabilityId::from_bytes(cap).map_err(internal)?,
+        tenant: TenantId::from_bytes(a.tenant).map_err(internal)?,
+        namespace: NamespaceId::from_bytes(a.namespace).map_err(internal)?,
+        allocation: AllocationId::from_bytes(a.id).map_err(internal)?,
+        allocation_generation: a.generation,
+        ops: StoreOps::READ,
+        writer_epoch: None,
+    })
+}
+
+/// A segment ID as the §3.4 path form's hex (for the replay's reports).
+#[cfg(feature = "bed-config-source")]
+fn segment_hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Option (A), S6.20 E5: the start's crash-replay scan of one allocation, bounded by its replay floor, with the
+/// floor's state, each torn tail and any stop on the log.
+///
+/// # Errors
+/// The scan's: a record CP-014 cannot accept although its framing verified is logged with its segment and offset (the
+/// SEAM-04 §3.19 step 3 report) and stops the start; a torn tail never does.
+#[cfg(feature = "bed-config-source")]
+fn scan_replay(
+    store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+    read: &StoreScope,
+    scope: &NamespaceScope,
+) -> Result<nv_stx_cp_014_xfs_store::store::ObjectMetaScan, NvStxError> {
+    use nv_stx_cp_014_xfs_store::replay_floor::FloorState;
+    let scan = store.scan_object_meta_bounded(read).map_err(|e| {
+        if let Some(s) = e.stop {
+            tracing::error!(
+                namespace = %scope.namespace,
+                segment = %segment_hex(&s.segment_id),
+                offset = s.offset,
+                code = %s.code,
+                "BENCH REPLAY: a record whose framing verified cannot be accepted; the start stops with this report \
+                 and the segment is left as it is (SEAM-04 recovery: never cut, never rewritten)"
+            );
+        }
+        e.error
+    })?;
+    match &scan.floor {
+        FloorState::Loaded(f) => tracing::info!(
+            namespace = %scope.namespace,
+            floor_seq = f.floor_seq,
+            skipped = scan.skipped,
+            scanned = scan.scanned.len(),
+            "BENCH REPLAY: the replay floor bounds the scan (settled segments are not read again)"
+        ),
+        FloorState::Absent => tracing::info!(
+            namespace = %scope.namespace,
+            scanned = scan.scanned.len(),
+            "BENCH REPLAY: no replay floor; every segment is scanned"
+        ),
+        FloorState::Invalid { code } => tracing::warn!(
+            namespace = %scope.namespace,
+            code = %code,
+            scanned = scan.scanned.len(),
+            "BENCH REPLAY: the replay floor is unusable; every segment is scanned (fail-safe, never a skip)"
+        ),
+        FloorState::OtherGeneration {
+            allocation_generation,
+        } => tracing::warn!(
+            namespace = %scope.namespace,
+            floor_generation = allocation_generation,
+            allocation_generation = read.allocation_generation,
+            scanned = scan.scanned.len(),
+            "BENCH REPLAY: the replay floor is of another allocation generation; every segment is scanned (fail-safe)"
+        ),
+    }
+    for t in &scan.torn {
+        tracing::warn!(
+            namespace = %scope.namespace,
+            segment = %segment_hex(&t.segment_id),
+            offset = t.offset,
+            code = %t.code,
+            "BENCH REPLAY: a torn tail (an incomplete write, never answered) is treated as absent; the start goes on"
+        );
+    }
+    Ok(scan)
+}
+
+/// Option (A), S6.20 E5: adds `settled` to the allocation's replay floor, with the commit clock's latest time as its
+/// bound; whether it held. A failure only logs: the next start scans more, never less.
+#[cfg(feature = "bed-config-source")]
+fn settle_floor(
+    store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+    read: &StoreScope,
+    settled: &[[u8; 16]],
+    phase: &'static str,
+) -> bool {
+    match store.advance_replay_floor(read, settled, super::route_put::COMMIT_CLOCK.latest()) {
+        Ok(wrote) => {
+            if wrote {
+                tracing::info!(
+                    phase,
+                    settled = settled.len(),
+                    "OPTION (A): the replay floor advanced"
+                );
+            }
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                phase,
+                code = %e.code(),
+                settled = settled.len(),
+                "OPTION (A): the replay floor did not advance; the next start scans more (fail-safe)"
+            );
+            false
+        }
+    }
+}
+
+/// Option (A), S6.20 E5: the replay floor's thread, one pass every [`FLOOR_TICK`] for the life of the process. A pass
+/// takes the segments CP-014 closed since the last one (`XfsStore::take_retired`: no lane appends to them again), then
+/// waits until every background publication holding a ticket taken before that is settled
+/// ([`super::bench_ack::BenchAck::settled_before`]): each OBJECT_META carrier in a closed segment was written after its
+/// PUT took a ticket, and before the close, so after the wait every carrier in them is settled. Only then are they added
+/// to their allocation's floor. A wait that runs out, or a write that fails, keeps them for the next pass; a process
+/// that stops first leaves them to the next start's scan. With no bench state no PUT carries an OBJECT_META, so
+/// nothing is waited for.
+#[cfg(feature = "bed-config-source")]
+fn spawn_replay_floor(
+    pool: Arc<OpenPool>,
+    allocations: Vec<Allocation>,
+    bench: Option<Arc<super::bench_ack::BenchAck>>,
+) {
+    let mut cap = [0u8; 16];
+    if nv_stx_types::id::IdEntropy::fill(&mut super::entropy::OsEntropy::new(), &mut cap).is_err() {
+        tracing::warn!(
+            "OPTION (A): no replay-floor thread (entropy); every start scans the segments closed since"
+        );
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-replay-floor".into())
+        .spawn(move || {
+            let mut pending: Vec<([u8; 16], [u8; 16])> = Vec::new();
+            loop {
+                std::thread::sleep(FLOOR_TICK);
+                pending.extend(pool.store().take_retired());
+                if pending.is_empty() {
+                    continue;
+                }
+                // the epoch is read after the take: every carrier in a segment taken holds a lower ticket
+                if let Some(b) = bench.as_ref()
+                    && !b.settled_before(b.floor_epoch(), FLOOR_SETTLE_BOUND)
+                {
+                    continue;
+                }
+                let mut kept = Vec::new();
+                for a in &allocations {
+                    let segs: Vec<[u8; 16]> = pending
+                        .iter()
+                        .filter(|(alloc, _)| *alloc == a.id)
+                        .map(|(_, s)| *s)
+                        .collect();
+                    if segs.is_empty() {
+                        continue;
+                    }
+                    let held = replay_read_scope(a, cap)
+                        .is_ok_and(|read| settle_floor(pool.store(), &read, &segs, "serving"));
+                    if !held {
+                        kept.extend(segs.iter().map(|s| (a.id, *s)));
+                    }
+                }
+                // a segment of no served allocation has no floor to join
+                pending = kept;
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!(
+            "OPTION (A): the replay-floor thread did not start; every start scans the segments closed since"
+        );
     }
 }
 

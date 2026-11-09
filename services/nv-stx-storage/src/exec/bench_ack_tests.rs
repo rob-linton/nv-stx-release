@@ -485,3 +485,47 @@ fn a_wall_clock_behind_the_tso_past_the_margin_turns_one_sync_off_until_it_is_ba
     assert!(!ack.early_open());
     assert_eq!(ack.skew_suspensions(), 2);
 }
+
+/// Option (A), S6.20 E5: the replay floor's settle barrier. DENY: a publication whose ticket was taken before the
+/// floor's epoch (its record may sit in a segment the floor would list) holds the barrier, whatever its bucket, until it
+/// finishes; a bound that runs out answers `false` (the pass lists nothing). PRESERVE: a ticket taken after the epoch
+/// (its record is written after the segments the pass took) never holds it, and with nothing earlier pending it passes
+/// at once.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
+    let ack = BenchAck::default();
+    // PRESERVE: nothing pending
+    assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+    let early = ack.admit(bucket(1), b"k").unwrap();
+    let early_other = ack.admit(bucket(2), b"j").unwrap();
+    let epoch = ack.floor_epoch();
+    let later = ack.admit(bucket(1), b"k2").unwrap();
+    // DENY: the earlier tickets hold it (both buckets)
+    assert!(!ack.settled_before(epoch, Duration::from_millis(20)));
+    ack.finish(&early);
+    assert!(
+        !ack.settled_before(epoch, Duration::from_millis(20)),
+        "another bucket's earlier publication still holds it"
+    );
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let ok = ack.settled_before(epoch, READ_BARRIER);
+            done.store(true, Ordering::SeqCst);
+            ok
+        });
+        std::thread::sleep(STILL);
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the floor went ahead of a publication"
+        );
+        ack.finish(&early_other);
+        assert!(waiter.join().unwrap(), "the floor went on once it settled");
+    });
+    // PRESERVE: the later ticket (still pending) never holds this epoch, only a later one
+    assert!(ack.settled_before(epoch, Duration::ZERO));
+    assert!(!ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+    ack.finish(&later);
+    assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+}

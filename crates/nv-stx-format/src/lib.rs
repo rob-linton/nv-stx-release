@@ -22,6 +22,9 @@ pub mod manifest;
 #[cfg(feature = "object-meta")]
 pub mod object_meta;
 pub mod record;
+/// Option (A)'s replay floor (cargo feature `object-meta`): the settled segments the start's crash-replay scan skips.
+#[cfg(feature = "object-meta")]
+pub mod replay_floor;
 pub mod segment;
 
 pub use error::FormatError;

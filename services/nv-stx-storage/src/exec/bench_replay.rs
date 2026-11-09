@@ -2,7 +2,7 @@
 //! the crash replay. An answered 1-sync PUT is durable in its data record (its OBJECT_META rides the record's own
 //! `fdatasync`) before its TiKV publication runs in the background (`super::bench_ack`); a crash between the two leaves
 //! an acknowledged object with no metadata rows. At start, before the exec data path serves anything
-//! (`ExecHost::hosted`), every namespace allocation's metas are scanned (CP-014 `scan_object_meta_blocking`) and each
+//! (`ExecHost::hosted`), every namespace allocation's metas are scanned (CP-014 `scan_object_meta_bounded`) and each
 //! one is settled by the §3 rule:
 //! - the current head is the meta's own generation: already published, skipped;
 //! - the current head is at least as new (`committed_at_ns`): a later write won, skipped (never resurrected, R2);
@@ -15,9 +15,11 @@
 //!
 //! A meta of another namespace's bucket is refused (the kernel's concealed `ScopeMismatch`), logged and never
 //! published. Any other failure fails the start of the data path closed (R4): no Dispatch is served. Limits (§6): the
-//! removed bench 2-sync form is not replayed (an unpublished one, left by a bench build, fails closed), the whole pool is rescanned every start, and the
-//! comparison assumes one writer clock (this single node): `super::route_put::COMMIT_CLOCK`, monotonic within a process
-//! and seeded at start from the newest `committed_at_ns` the scan found (E3), never raw wall time.
+//! removed bench 2-sync form is not replayed (an unpublished one, left by a bench build, fails closed); the scan reads
+//! only the segments the allocation's replay floor does not list as settled (S6.20 E5: a missing or unusable floor
+//! reads every one), and a torn tail is absent, never a failed start; and the comparison assumes one writer clock (this
+//! single node): `super::route_put::COMMIT_CLOCK`, monotonic within a process and seeded at start from the newest
+//! `committed_at_ns` the scan found and the floor's bound for the segments it skipped (E3, E5), never raw wall time.
 
 use std::collections::HashMap;
 

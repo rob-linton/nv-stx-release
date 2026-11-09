@@ -444,6 +444,26 @@ impl BenchAck {
             .is_none_or(|first| *first >= epoch)
     }
 
+    /// Option (A), S6.20 E5: the replay floor's epoch. Every PUT whose record carries an OBJECT_META takes its ticket
+    /// ([`Self::admit`]) before that record is written, so a record already in a segment when this is read holds a
+    /// lower ticket.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn floor_epoch(&self) -> u64 {
+        self.epoch()
+    }
+
+    /// Option (A), S6.20 E5: blocks until every background publication holding a ticket below `epoch` (of any bucket)
+    /// has finished, at most `bound`; whether it did. Finished means settled (committed, superseded, or given up as
+    /// the named loss): a process whose answered PUT did not settle stops before this can see it.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn settled_before(&self, epoch: u64, bound: Duration) -> bool {
+        self.wait_until(bound, |s| {
+            s.buckets
+                .values()
+                .all(|q| q.first().is_none_or(|first| *first >= epoch))
+        })
+    }
+
     /// The read barrier: blocks until every background publication of `bucket` answered before this call has
     /// finished, at most `bound`; `false` when the bound ran out first. E4: publications answered after the call are not
     /// waited for, so steady ingest cannot starve it.

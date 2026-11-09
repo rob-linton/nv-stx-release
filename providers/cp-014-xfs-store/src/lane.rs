@@ -41,6 +41,8 @@ use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
+#[cfg(feature = "object-meta")]
+use nv_stx_format::record::verify_payload;
 use nv_stx_format::record::{
     DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
     decode_record_prefix_into, encode_record_prefix_into, encode_trailer, n_blocks, span_len,
@@ -65,20 +67,20 @@ pub const MAX_PREFIX_LEN: usize = 24_584;
 /// Zero padding source between a payload and its trailer; padding is below the record alignment (≤ 64 KiB, §3.22).
 static ZEROS: [u8; 65_536] = [0; 65_536];
 
-fn resolve() -> ResolveFlags {
+pub(crate) fn resolve() -> ResolveFlags {
     ResolveFlags::BENEATH
         | ResolveFlags::NO_XDEV
         | ResolveFlags::NO_SYMLINKS
         | ResolveFlags::NO_MAGICLINKS
 }
 
-fn err(code: nv_stx_errors::ErrorCode, e: Errno) -> NvStxError {
+pub(crate) fn err(code: nv_stx_errors::ErrorCode, e: Errno) -> NvStxError {
     NvStxError::builder(code).source(e).build()
 }
 
 /// A failed `openat2` beneath the pool root. A missing allocation directory, a symlink or a mount crossing is an
 /// isolation alarm (`PF_OWNERSHIP_MISMATCH`), never followed or created; any other failure is `PF_IO`.
-fn open_err(e: Errno) -> NvStxError {
+pub(crate) fn open_err(e: Errno) -> NvStxError {
     match e {
         Errno::NOENT | Errno::LOOP | Errno::XDEV | Errno::NOTDIR => {
             err(pf::PF_OWNERSHIP_MISMATCH, e)
@@ -87,7 +89,7 @@ fn open_err(e: Errno) -> NvStxError {
     }
 }
 
-fn hex(id: &[u8; 16]) -> String {
+pub(crate) fn hex(id: &[u8; 16]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -156,7 +158,7 @@ fn ensure_dir(parent: &OwnedFd, name: &str) -> Result<(OwnedFd, bool), NvStxErro
     Ok((open_dir(parent.as_fd(), name)?, created))
 }
 
-fn write_all_at(fd: BorrowedFd<'_>, mut buf: &[u8], mut off: u64) -> Result<(), Errno> {
+pub(crate) fn write_all_at(fd: BorrowedFd<'_>, mut buf: &[u8], mut off: u64) -> Result<(), Errno> {
     while !buf.is_empty() {
         let n = rustix::io::pwrite(fd, buf, off)?;
         if n == 0 {
@@ -210,7 +212,11 @@ fn write_parts_at(fd: BorrowedFd<'_>, parts: &[&[u8]; 4], mut off: u64) -> Resul
     Ok(())
 }
 
-fn read_exact_at(fd: BorrowedFd<'_>, mut buf: &mut [u8], mut off: u64) -> Result<(), NvStxError> {
+pub(crate) fn read_exact_at(
+    fd: BorrowedFd<'_>,
+    mut buf: &mut [u8],
+    mut off: u64,
+) -> Result<(), NvStxError> {
     while !buf.is_empty() {
         let n = pread(fd, &mut *buf, off).map_err(|e| err(pf::PF_IO, e))?;
         if n == 0 {
@@ -847,22 +853,10 @@ pub fn reclaim_segment(
 }
 
 /// (WP-D0-13 task 6) One record a segment scan found: its identity from the decoded prefix.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "object-meta"), derive(Copy))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScannedSpan {
     pub record_id: [u8; 16],
     pub staging_lease_id: [u8; 16],
-    /// Option (A):the record's OBJECT_META TLV value, if it carries one (its commit mark).
-    #[cfg(feature = "object-meta")]
-    pub object_meta: Option<Vec<u8>>,
-    /// Option (A):the record's locator, from the segment header and the decoded prefix (what replay's manifest
-    /// names for a 1-sync carrier).
-    #[cfg(feature = "object-meta")]
-    pub locator: RecordLocatorV1,
-    /// Option (A):what a receipt of an OBJECT_META carrier repeats from its verified prefix and trailer; `Some`
-    /// exactly when `object_meta` is.
-    #[cfg(feature = "object-meta")]
-    pub carrier: Option<CarrierFacts>,
 }
 
 /// Option (A):the facts of a record carrying an OBJECT_META that its receipt repeats, read back from its
@@ -874,6 +868,57 @@ pub struct CarrierFacts {
     pub stored_length: u64,
     pub payload_crc32c: u32,
     pub representation: nv_stx_encoded_store::store::Representation,
+}
+
+/// Option (A) (S6.20 E5): one complete record carrying an OBJECT_META that [`scan_segment_for_replay`] found.
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayCarrier {
+    pub record_id: [u8; 16],
+    pub staging_lease_id: [u8; 16],
+    /// The record's OBJECT_META TLV value (its commit mark).
+    pub object_meta: Vec<u8>,
+    /// The record's locator, from the segment header and the decoded prefix (what replay's manifest names for a
+    /// 1-sync carrier).
+    pub locator: RecordLocatorV1,
+    /// What its receipt repeats from its verified prefix and trailer.
+    pub carrier: CarrierFacts,
+}
+
+/// Option (A) (S6.20 E5): where [`scan_segment_for_replay`] stopped.
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayEnd {
+    /// The end of the log: EOF on a record boundary, or only zeros from the first undecodable prefix to EOF.
+    Clean,
+    /// Evidence of an incomplete write at `offset` (a length, CRC or trailer failure, `code`): that record and every
+    /// byte after it are absent (SEAM-04 §3.19 step 3). Never acknowledged: a segment's acknowledged records are a
+    /// contiguous prefix (one writer per lane, each receipt after an `fdatasync` covering everything before it).
+    Torn {
+        offset: u64,
+        code: nv_stx_errors::ErrorCode,
+    },
+    /// A record at `offset` that this reader cannot accept although its framing verified (`code`): a newer writer's
+    /// or a corrupt one. SEAM-04 §3.19 step 3: the scan stops, the segment is reported and left as it is, never cut.
+    Unsupported {
+        offset: u64,
+        code: nv_stx_errors::ErrorCode,
+    },
+}
+
+/// Option (A) (S6.20 E5): what [`scan_segment_for_replay`] read of one segment.
+#[cfg(feature = "object-meta")]
+#[derive(Clone, Debug)]
+pub struct ReplaySegmentScan {
+    /// `None` when the header block itself is torn (the segment was created but its header never became durable, so
+    /// it holds no acknowledged record) or [`ReplayEnd::Unsupported`] at offset 0 (a CRC-valid header that does not
+    /// decode or names another segment or allocation).
+    pub header: Option<SegmentHeaderV1>,
+    /// The complete OBJECT_META carriers before the stop, in file order.
+    pub carriers: Vec<ReplayCarrier>,
+    /// The complete records read (carriers or not).
+    pub records: usize,
+    pub end: ReplayEnd,
 }
 
 /// (WP-D0-13 task 6) What [`scan_segment`] read of one segment.
@@ -978,57 +1023,9 @@ pub fn scan_segment(
             clean = false;
             break;
         };
-        #[cfg(feature = "object-meta")]
-        let Some(span_u32) = span.and_then(|s| u32::try_from(s).ok()) else {
-            clean = false;
-            break;
-        };
-        #[cfg(feature = "object-meta")]
-        let (object_meta, carrier) = match h
-            .tlvs
-            .iter()
-            .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META)
-        {
-            None => (None, None),
-            Some(t) => {
-                // SEAM-04 INV-PF-13: a mark counts only on a complete record; an answered PUT's whole span was
-                // synced before its answer, so its trailer verifies. One that does not was never answered: no mark
-                let mut tr = [0u8; TRAILER_LEN];
-                let trailer_off = end
-                    .checked_sub(u64::try_from(TRAILER_LEN).map_err(|_| overflow())?)
-                    .ok_or_else(overflow)?;
-                read_exact_at(seg.as_fd(), &mut tr, trailer_off)?;
-                match verify_trailer(h, d.prefix_crc, &tr) {
-                    Ok(v) => (
-                        Some(t.value.clone()),
-                        Some(CarrierFacts {
-                            logical_length: h.logical_length,
-                            stored_length: h.stored_length,
-                            payload_crc32c: v.payload_crc,
-                            representation: nv_stx_encoded_store::store::Representation::of(h),
-                        }),
-                    ),
-                    Err(_) => (None, None),
-                }
-            }
-        };
         records.push(ScannedSpan {
             record_id: h.record_id,
             staging_lease_id: h.staging_lease_id,
-            #[cfg(feature = "object-meta")]
-            object_meta,
-            #[cfg(feature = "object-meta")]
-            carrier,
-            #[cfg(feature = "object-meta")]
-            locator: RecordLocatorV1 {
-                span_len: span_u32,
-                offset: off,
-                segment_generation: header.segment_generation,
-                pool_id: header.pool_id,
-                allocation_id: header.allocation_id,
-                segment_id: header.segment_id,
-                prefix_crc: d.prefix_crc,
-            },
         });
         off = end;
     }
@@ -1036,6 +1033,216 @@ pub fn scan_segment(
         header,
         records,
         clean,
+    })
+}
+
+/// Option (A) (S6.20 E5): whether a codec error is evidence of an incomplete write (SEAM-04 §3.8: only a CRC, length
+/// or trailer failure), which recovery treats as absent; anything else is a record this reader cannot accept.
+#[cfg(feature = "object-meta")]
+fn is_torn(code: nv_stx_errors::ErrorCode) -> bool {
+    code == pf::PF_TORN_RECORD || code == pf::PF_CHECKSUM_MISMATCH
+}
+
+/// Option (A) (S6.20 E5): reads segment `segment_id` of `allocation` the way SEAM-04 §3.19 step 3 recovery reads an
+/// unsealed segment, and lists its complete OBJECT_META carriers: from the first record offset it decodes each prefix
+/// (CRC first), checks the record's owner against the header, locates its span inside the file, verifies its trailer
+/// and, for a carrier, its whole payload against the block table and `payload_crc32c` (unsynced writes can reach the
+/// medium out of order, so a valid prefix and trailer do not prove the bytes between them). It stops at the first
+/// incomplete record ([`ReplayEnd::Torn`]: it and everything after it are absent, never reported, and the start goes
+/// on) or the first record it cannot accept ([`ReplayEnd::Unsupported`]: the caller stops with a report; nothing is
+/// cut or rewritten here). A non-carrier record's payload is not read: replay publishes only carriers, and a carrier
+/// after a record whose payload never reached the medium was never answered (a lane's answers are a synced prefix).
+/// Read-only: no truncation and no seal (the S8 recovery owns those).
+///
+/// # Errors
+/// `PF_OWNERSHIP_MISMATCH` for a missing or symlinked segment; `PF_IO`.
+#[cfg(feature = "object-meta")]
+pub fn scan_segment_for_replay(
+    pool_root: BorrowedFd<'_>,
+    allocation: &[u8; 16],
+    segment_id: &[u8; 16],
+    reg: &dyn ReprRegistry,
+) -> Result<ReplaySegmentScan, NvStxError> {
+    let seg = openat2(
+        pool_root,
+        segment_path(allocation, segment_id).as_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        resolve(),
+    )
+    .map_err(open_err)?;
+    let len = u64::try_from(fstat(&seg).map_err(|e| err(pf::PF_IO, e))?.st_size)
+        .map_err(|_| overflow())?;
+    let stop = |end: ReplayEnd| ReplaySegmentScan {
+        header: None,
+        carriers: Vec::new(),
+        records: 0,
+        end,
+    };
+    // SEAM-04 INV-PF-13: a header block shorter than 4 KiB never became durable (Lane::create syncs it before any
+    // record), so the segment holds no acknowledged record: absent
+    if len < u64::try_from(SEGMENT_HEADER_LEN).map_err(|_| overflow())? {
+        return Ok(stop(ReplayEnd::Torn {
+            offset: 0,
+            code: pf::PF_TORN_RECORD,
+        }));
+    }
+    let mut image = vec![0u8; SEGMENT_HEADER_LEN];
+    read_exact_at(seg.as_fd(), &mut image, 0)?;
+    let header = match decode_segment_header(&image, DecodeOptions::default()) {
+        Ok(h) => h,
+        Err(e) => {
+            let code = e.error_code();
+            return Ok(stop(if is_torn(code) {
+                ReplayEnd::Torn { offset: 0, code }
+            } else {
+                ReplayEnd::Unsupported { offset: 0, code }
+            }));
+        }
+    };
+    // SEAM-04 INV-PF-09: the file is the segment its path names, of the allocation the caller was granted; a CRC-valid
+    // header naming another is reported, never read for data (§3.19 step 4)
+    if header.segment_id != *segment_id || header.allocation_id != *allocation {
+        return Ok(stop(ReplayEnd::Unsupported {
+            offset: 0,
+            code: pf::PF_OWNERSHIP_MISMATCH,
+        }));
+    }
+    let max_prefix = u64::try_from(MAX_PREFIX_LEN).map_err(|_| overflow())?;
+    let trailer_len = u64::try_from(TRAILER_LEN).map_err(|_| overflow())?;
+    let mut off = first_record_offset(header.record_alignment);
+    let mut carriers = Vec::new();
+    let mut records = 0usize;
+    let mut buf = Vec::new();
+    let mut payload = Vec::new();
+    let mut scratch: Option<DecodedPrefix> = None;
+    let mut end = ReplayEnd::Clean;
+    let torn_at = |offset: u64, e: &FormatError| {
+        let code = e.error_code();
+        if is_torn(code) {
+            ReplayEnd::Torn { offset, code }
+        } else {
+            ReplayEnd::Unsupported { offset, code }
+        }
+    };
+    while off < len {
+        let n = usize::try_from(len.saturating_sub(off).min(max_prefix)).map_err(|_| overflow())?;
+        buf.clear();
+        buf.resize(n, 0);
+        read_exact_at(seg.as_fd(), &mut buf, off)?;
+        let d = match decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch) {
+            Ok(d) => d,
+            Err(e) => {
+                // a pure zero-ahead tail is the end of the log; any other undecodable prefix is classed by its error
+                if !zero_to_eof(seg.as_fd(), off, len)? {
+                    end = torn_at(off, &e);
+                }
+                break;
+            }
+        };
+        let h = &d.header;
+        // SEAM-04 INV-PF-09: a CRC-valid record of another owner or generation is never read for data: reported
+        if h.tenant != header.tenant_id
+            || h.namespace != header.namespace_id
+            || h.security_domain != header.security_domain_id
+            || h.allocation_id != header.allocation_id
+            || h.segment_generation != header.segment_generation
+        {
+            end = ReplayEnd::Unsupported {
+                offset: off,
+                code: pf::PF_OWNERSHIP_MISMATCH,
+            };
+            break;
+        }
+        let span = match u64::try_from(d.prefix_len)
+            .map_err(|_| overflow())
+            .and_then(|p| span_len(p, h.stored_length, header.record_alignment).map_err(Into::into))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                end = ReplayEnd::Unsupported {
+                    offset: off,
+                    code: e.code(),
+                };
+                break;
+            }
+        };
+        // SEAM-04 INV-PF-13: a span the file's end cuts is length evidence of an incomplete write
+        let Some(rec_end) = off.checked_add(span).filter(|e| *e <= len) else {
+            end = ReplayEnd::Torn {
+                offset: off,
+                code: pf::PF_TORN_RECORD,
+            };
+            break;
+        };
+        let Ok(span_u32) = u32::try_from(span) else {
+            end = ReplayEnd::Unsupported {
+                offset: off,
+                code: pf::PF_LENGTH_OVERFLOW,
+            };
+            break;
+        };
+        let mut tr = [0u8; TRAILER_LEN];
+        read_exact_at(
+            seg.as_fd(),
+            &mut tr,
+            rec_end.checked_sub(trailer_len).ok_or_else(overflow)?,
+        )?;
+        // SEAM-04 INV-PF-13: a record is complete only when its trailer verifies and repeats its header
+        let trailer = match verify_trailer(h, d.prefix_crc, &tr) {
+            Ok(t) => t,
+            Err(e) => {
+                end = torn_at(off, &e);
+                break;
+            }
+        };
+        if let Some(t) = h
+            .tlvs
+            .iter()
+            .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META)
+        {
+            // SEAM-04 INV-PF-13: a mark counts only on a record verified whole, payload included (§3.19 step 3's full
+            // verification); an answered PUT's whole span was synced before its answer, so it always verifies
+            let stored = usize::try_from(h.stored_length).map_err(|_| overflow())?;
+            payload.clear();
+            payload.resize(stored, 0);
+            let at = off
+                .checked_add(u64::try_from(d.prefix_len).map_err(|_| overflow())?)
+                .ok_or_else(overflow)?;
+            read_exact_at(seg.as_fd(), &mut payload, at)?;
+            if let Err(e) = verify_payload(d, &trailer, &payload) {
+                end = torn_at(off, &e);
+                break;
+            }
+            carriers.push(ReplayCarrier {
+                record_id: h.record_id,
+                staging_lease_id: h.staging_lease_id,
+                object_meta: t.value.clone(),
+                locator: RecordLocatorV1 {
+                    span_len: span_u32,
+                    offset: off,
+                    segment_generation: header.segment_generation,
+                    pool_id: header.pool_id,
+                    allocation_id: header.allocation_id,
+                    segment_id: header.segment_id,
+                    prefix_crc: d.prefix_crc,
+                },
+                carrier: CarrierFacts {
+                    logical_length: h.logical_length,
+                    stored_length: h.stored_length,
+                    payload_crc32c: trailer.payload_crc,
+                    representation: nv_stx_encoded_store::store::Representation::of(h),
+                },
+            });
+        }
+        records = records.saturating_add(1);
+        off = rec_end;
+    }
+    Ok(ReplaySegmentScan {
+        header: Some(header),
+        carriers,
+        records,
+        end,
     })
 }
 
@@ -1499,15 +1706,21 @@ mod tests {
                 vec![ScannedSpan {
                     record_id: id(0x7B),
                     staging_lease_id: id(0x79),
-                    #[cfg(feature = "object-meta")]
-                    object_meta: None,
-                    // the scan's locator is the one the append receipted
-                    #[cfg(feature = "object-meta")]
-                    locator: receipted,
-                    #[cfg(feature = "object-meta")]
-                    carrier: None,
                 }]
             );
+            // option (A), E5: the replay scan reads the same record complete, ends clean, and lists no carrier (it
+            // carries no OBJECT_META); its locator is the one the append receipted
+            #[cfg(feature = "object-meta")]
+            {
+                let r = scan_segment_for_replay(root.as_fd(), &alloc, &id(0x6F), &Raw).unwrap();
+                assert_eq!(r.end, ReplayEnd::Clean);
+                assert_eq!(r.records, 1);
+                assert!(r.carriers.is_empty());
+                assert_eq!(
+                    receipted.offset,
+                    first_record_offset(other.header().record_alignment)
+                );
+            }
         }
         // DENY: swap in a read-only descriptor of the same segment; the pwritev fails (EBADF)
         let ro = openat2(

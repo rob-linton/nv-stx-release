@@ -981,6 +981,13 @@ impl CommitClock {
     pub(crate) fn observe(&self, at: i64) {
         self.last.fetch_max(at, std::sync::atomic::Ordering::AcqRel);
     }
+
+    /// Option (A), S6.20 E5: the latest time this clock issued or observed (`i64::MIN` before any): at least the commit
+    /// time of every OBJECT_META this process wrote or its start's scan read, the replay floor's bound for the
+    /// segments it lists.
+    pub(crate) fn latest(&self) -> i64 {
+        self.last.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]
