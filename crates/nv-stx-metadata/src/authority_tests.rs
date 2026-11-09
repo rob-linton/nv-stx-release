@@ -2037,6 +2037,7 @@ fn t11_scan_answers_only_the_scope_and_the_lead() {
             etag: vec![],
             last_modified_ns: 1,
             storage_class: 0,
+            tso_ordered: false,
         }),
         head_revision: 1,
         last_commit_id: vec![0x62; 16],
