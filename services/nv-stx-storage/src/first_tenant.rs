@@ -57,7 +57,7 @@ pub(crate) fn check_statement(
 ) -> Result<Checked, BootstrapError> {
     match verify_bootstrap(bytes, bundle, now_ms) {
         Ok(v) => Ok(Checked::Current(v)),
-        // SEAM-13: an expired statement is never acted on; its digest only may match a recorded latch
+        // an expired statement is never acted on (XO ruling, 10 November 2026): its digest may only match a latch
         Err(BootstrapError::Expired) => {
             Ok(Checked::Expired(verify_bootstrap_digest(bytes, bundle)?))
         }
