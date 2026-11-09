@@ -1320,6 +1320,80 @@ fn a_destination_grant_is_never_revoked_through_another_bucket_or_scope() {
     );
 }
 
+/// S6.25 (F) ruling 2 (`principal()` is `Option`), DENY: a grant scope (OutboxScan or FeedDelivery, which names no
+/// principal) never creates a bucket or a destination grant: `create_bucket` refuses it at the purpose check, and the
+/// two stages themselves, reached past that check, refuse a principal-less scope fail-closed (`MD_SCOPE_VIOLATION`),
+/// nothing written. ALLOW on the same store: the principal's scope creates both, owned and granted by that principal.
+#[test]
+fn s625f_a_grant_scope_never_creates_a_bucket_or_grant_and_a_principal_scope_still_does() {
+    let mem = Mem::default();
+    let grant_scope = |purpose| {
+        MetadataScope::for_grant_test(
+            TenantId::from_bytes([1; 16]).unwrap(),
+            NamespaceId::from_bytes([A; 16]).unwrap(),
+            purpose,
+            Some("dev-gate/object.committed"),
+            Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )
+    };
+    let staged = |s: &MetadataScope, grant: bool| {
+        block_on(async {
+            let mut t = mem
+                .begin(s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let r = if grant {
+                stage_create_grant(&mut t, &new_grant(s, 0x30, 0xD8, 0x61)).await
+            } else {
+                stage_create(&mut t, &create(s, 0x31, b"other", 0x51)).await
+            };
+            let _ = t.rollback().await;
+            r.map(|_| ())
+        })
+    };
+    for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
+        let g = grant_scope(purpose);
+        assert_eq!(
+            code(block_on(create_bucket(
+                &mem,
+                &create(&g, 0x30, b"photos", 0x50)
+            ))),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?} create_bucket"
+        );
+        assert_eq!(
+            code(staged(&g, false)),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?} stage_create"
+        );
+    }
+    assert!(mem.snapshot().is_empty(), "nothing written");
+    // ALLOW: the principal's scope creates the bucket
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let before = mem.snapshot();
+    // DENY: with the bucket present, a grant scope's destination-grant stage still refuses (no grantor)
+    for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
+        assert_eq!(
+            code(staged(&grant_scope(purpose), true)),
+            md::MD_SCOPE_VIOLATION,
+            "{purpose:?} stage_create_grant"
+        );
+    }
+    assert_eq!(mem.snapshot(), before, "nothing written");
+    // ALLOW: the principal's scope creates the grant, granted by that principal
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, 0x30, 0xD8, 0x60),
+    ))
+    .unwrap();
+    assert_eq!(
+        grant_of(&mem, &cg, 0xD8).unwrap().granted_by,
+        vec![OWNER; 16]
+    );
+}
+
 // CreatePrincipal's unit half reuses this in-memory authority (S1.14 task 3). `#[cfg(test)]` on the declaration
 // itself, so SEAM-01's check-layers (INV-WS-40) sees the file as dev-only code
 #[cfg(test)]

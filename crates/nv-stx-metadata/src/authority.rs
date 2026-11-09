@@ -527,10 +527,12 @@ impl MetadataScope {
         )
     }
 
-    /// (S6.25 (F)) This crate's own tests: a grant-purpose scope with no grant (this crate cannot reach the kernel's
-    /// seal); the kernel's and nv-stx-storage's tests build the real ones from a minted grant.
-    #[cfg(test)]
-    pub(crate) fn for_grant_test(
+    /// (S6.25 (F)) This crate's and CP-019's tests: a grant-purpose scope with no grant and no principal (neither crate
+    /// can reach the kernel's seal); the kernel's and nv-stx-storage's tests build the real ones from a minted grant.
+    /// Never a product path and never evidence of authority.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_grant_test(
         tenant: TenantId,
         namespace: NamespaceId,
         purpose: ScopePurpose,
