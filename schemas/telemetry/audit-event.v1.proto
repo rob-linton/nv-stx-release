@@ -549,10 +549,11 @@ enum ExternalStore {
   EXTERNAL_STORE_CONSOLE = 3;
 }
 
-// Each stream kind fixes its partition and position (SEAM-18 §3.5): T1 a 2-byte BE partition equal to
-// outbox.partition, with outbox; T2 a 2-byte BE partition, with head; S1 spool, J1 journal, K1/V1/C1 external with
-// store kms/verifier/console, each with an empty partition. Only canonical bytes decode: no unknown field, no default
-// written out, fields in number order (so SEAM-05 and SEAM-08 can store and compare them).
+// Each stream kind fixes its partition and position (SEAM-18 §3.5): T1 a 2-byte BE partition, with outbox (the
+// partition equal to outbox.partition) or carried (S6.20 E3b-1: no commit order yet); T2 a 2-byte BE partition, with
+// head; S1 spool, J1 journal, K1/V1/C1 external with store kms/verifier/console, each with an empty partition. Only
+// canonical bytes decode: no unknown field, no default written out, fields in number order (so SEAM-05 and SEAM-08
+// can store and compare them).
 message AuditRef {
   AuditStreamRef stream = 1;                    // required
   bytes event_id = 2;                           // 16 B, not all zero; required
@@ -562,6 +563,7 @@ message AuditRef {
     SpoolPosition spool = 5;
     JournalPosition journal = 6;
     ExternalPosition external = 7;
+    CarriedPosition carried = 8;                // T1 only
   }
 }
 
@@ -588,4 +590,10 @@ message JournalPosition {
 message ExternalPosition {
   ExternalStore store = 1;                      // required
   uint64 index = 2;
+}
+
+// S6.20 E3b-1: a T1 event durably admitted by the fdatasync of commit `commit_id`'s carrier record, before its outbox
+// commit order is assigned; a reader resolves it through SEAM-03 PublicationMarker(commit_id).
+message CarriedPosition {
+  bytes commit_id = 1;                          // 16 B SEAM-02 CommitId, not all zero; required
 }

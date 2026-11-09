@@ -1068,8 +1068,8 @@ pub struct AuditRef {
     /// 16 bytes, not all zero; required.
     #[prost(bytes = "vec", tag = "2")]
     pub event_id: Vec<u8>,
-    /// Exactly one position.
-    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7")]
+    /// Exactly one position. Every member's tag is listed here: prost silently drops a member whose tag is missing.
+    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7, 8")]
     pub position: Option<audit_ref::Position>,
 }
 
@@ -1093,6 +1093,9 @@ pub mod audit_ref {
         /// K1, V1 or C1.
         #[prost(message, tag = "7")]
         External(super::ExternalPosition),
+        /// T1, carried by a commit's carrier record before its outbox commit order is assigned (S6.20 E3b-1).
+        #[prost(message, tag = "8")]
+        Carried(super::CarriedPosition),
     }
 }
 
@@ -1149,4 +1152,13 @@ pub struct ExternalPosition {
     /// The store's log index.
     #[prost(uint64, tag = "2")]
     pub index: u64,
+}
+
+/// `CarriedPosition` (S6.20 E3b-1): the T1 event was durably admitted by the fdatasync of commit `commit_id`'s
+/// carrier record; a reader resolves it to its outbox position through SEAM-03 `PublicationMarker(commit_id)`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CarriedPosition {
+    /// 16 bytes, a SEAM-02 `CommitId`, not all zero; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
 }
