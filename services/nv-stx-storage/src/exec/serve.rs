@@ -580,6 +580,7 @@ impl ExecHost {
         let grants = BedGrantLive {
             reads: ExecReads::new(self.meta.clone(), self.source.clone()),
             local: self.service,
+            admitted: self.admitted.clone(),
         };
         let feed = Arc::new(
             CommittedFeed::new(deliver, self.spans.clone())
@@ -1053,9 +1054,12 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
 
 /// S6.25 (F): the committed feed's live view for its idle namespaces' grants: this storage instance's own admission
 /// and the namespace's current values, read as a `Dispatch`'s view is (`ExecReads::recovery_live`, no bucket).
+/// `admitted` is the host's own admitted-now probe (SEAM-13 INV-ID-09): a view built while it answers `None` refuses
+/// every grant.
 struct BedGrantLive {
     reads: ExecReads<SharedAuthority, SharedBedSource>,
     local: LocalService,
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
 }
 
 impl super::outbox_scan::GrantLive for BedGrantLive {
@@ -1066,7 +1070,7 @@ impl super::outbox_scan::GrantLive for BedGrantLive {
     fn live(&self, scope: NamespaceScope) -> super::outbox_scan::LiveFuture<'_> {
         Box::pin(async move {
             self.reads
-                .recovery_live(self.local, scope, &[])
+                .recovery_live(self.local, &*self.admitted, scope, &[])
                 .await
                 .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
