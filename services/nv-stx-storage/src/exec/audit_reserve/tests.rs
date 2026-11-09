@@ -237,3 +237,25 @@ fn e3b3_a_place_of_a_bucket_the_reserve_never_saw_counts_at_once() {
         Verdict::Below(ReserveTier::Warn)
     );
 }
+
+/// S6.20 E3b-3 (SEAM-03 co-owner): the exec Complete arm's reserve step after its commit (`serve::complete_committed`)
+/// moves the namespace's reading by the Complete's upper bound at once, with no sealer pass: 1 (its gc.handoff) when no
+/// `object.committed` ID was minted, 2 when one was. Limit: the Complete's commit itself (`complete_upload`, concrete
+/// over TiKV in the arm) is not driven here; no in-memory Complete harness exists.
+#[test]
+fn e3b3_a_complete_counts_its_upper_bound_before_any_seal() {
+    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap();
+    for (minted, expected) in [(false, 1u64), (true, 2)] {
+        let sealer = AuditSealer::new([1; 16], None, None);
+        sealer.reserve().preload(0);
+        sealer.reserve().note(&ctx(), bucket());
+        let ns = ns_key(&ctx());
+        let before = sealer.reserve().unsealed(ns).expect("harness: known");
+        crate::exec::serve::complete_committed(&sealer, &ctx(), bucket(), &key, minted);
+        assert_eq!(
+            sealer.reserve().unsealed(ns),
+            Some(before + expected),
+            "a Complete (object.committed minted: {minted}) did not count its events at once"
+        );
+    }
+}

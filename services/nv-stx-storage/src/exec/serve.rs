@@ -2838,70 +2838,18 @@ impl SessionExec {
             handoff_event_id,
             now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
         };
-        let meta = self.host.meta.authority();
-        let fp = self.host.failpoints.at(&key);
-        let done = self.host.rt.block_on(async {
-            // WP-D0-13 task 6: the version's root, read before the DELETE, so that a DELETE whose answer is lost and is
-            // reconciled as committed still hands it to CP-017 (a generation's version row never changes)
-            let root_before = match MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo) {
-                Ok(scope) => version_root(meta, &scope, bucket, &key, generation)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
-                        None
-                    }),
-                Err(_) => None,
-            };
-            let deleted = match fp {
-                Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
-                Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, &req)
-                    .await
-                    .and_then(|_| Err(failpoint::ambiguous(p, commit_id))),
-                None => delete_current(meta, &req).await,
-            };
-            match deleted {
-                // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
-                Err(e) if e.effect() == Effect::Unknown => {
-                    let target = CommitTarget {
-                        bucket,
-                        key: &key,
-                        generation,
-                    };
-                    match reconcile_commit(meta, &a.ctx, commit_id, &target).await {
-                        // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
-                        Ok(Resolution::Committed { .. }) => {
-                            tracing::info!("exec: DELETE reconciled committed");
-                            Ok((generation, root_before))
-                        }
-                        // the store failed it before it applied; definite and retryable, never a 500
-                        Ok(Resolution::Withdrawn) => {
-                            tracing::info!("exec: DELETE reconciled withdrawn");
-                            Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
-                        }
-                        Ok(Resolution::Abandoned) => {
-                            Err(NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build())
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                done => done.map(|o| (o.generation, o.manifest_root)),
-            }
-        });
+        let cap = *a.capability.header().capability_id.as_bytes();
+        let done = delete_commit(
+            self.host.meta.authority(),
+            &self.host.rt,
+            self.host.failpoints.at(&key),
+            &self.host.reclaim,
+            &self.host.sealer,
+            cap,
+            &req,
+        );
         match done {
             Ok((deleted, _root)) => {
-                tracing::info!("exec: DELETE committed (pilot)");
-                // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
-                // namespace is noted so CP-017's consumer reads it
-                let cap = *a.capability.header().capability_id.as_bytes();
-                self.host.reclaim.note(&a.ctx, cap);
-                // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox event (its gc.handoff, in the object's
-                // partition) counts in the namespace's T1 reserve now, not at the next reload (one at most: a DELETE
-                // without a root wrote none and is overcounted, the safe direction)
-                self.host.sealer.committed(
-                    &a.ctx,
-                    bucket,
-                    nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
-                );
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
@@ -3156,14 +3104,13 @@ impl SessionExec {
                 if done.is_ok() {
                     let cap = *a.capability.header().capability_id.as_bytes();
                     self.host.reclaim.note(&a.ctx, cap);
-                    // S6.20 E3b-3 (nv-stx5, no undercount): the Complete's outbox events count in the namespace's T1
-                    // reserve now, in the object's partition: at most a superseded version's gc.handoff plus, with a
-                    // consumer, its object.committed, so the upper bound is counted (an overcount is the safe direction)
-                    let partition =
-                        nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key);
-                    for _ in 0..1 + usize::from(req.committed_event_id.is_some()) {
-                        self.host.sealer.committed(&a.ctx, bucket, partition);
-                    }
+                    complete_committed(
+                        &self.host.sealer,
+                        &a.ctx,
+                        bucket,
+                        &key,
+                        req.committed_event_id.is_some(),
+                    );
                 }
                 // WP-D1-07 task 5: the event's partition is queued for delivery, as after a PUT (a failure that names a
                 // reconcile may have committed: its namespace is queued)
@@ -3191,6 +3138,113 @@ impl SessionExec {
             }
             None => code(RpcStatus::Internal, err::ERR_INTERNAL),
         }
+    }
+}
+
+/// The exec DELETE arm's commit of `req` and its post-commit steps (`SessionExec::delete`), generic over the metadata
+/// authority so a test runs it over the in-memory store (the arm's `SharedAuthority` is TiKV, S6.20 E3b-3; extracted
+/// with no behaviour change). Answers the removed generation and the version's root, as the arm reads them.
+///
+/// # Errors
+/// The DELETE's own refusal; an undetermined commit is settled by its `CommitId` first (`MD_QUORUM_UNAVAILABLE` when
+/// it was withdrawn, `IO_CANDIDATE_ABANDONED` when abandoned).
+pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    fp: Option<W6>,
+    reclaim: &Reclaimer,
+    sealer: &AuditSealer,
+    cap: [u8; 16],
+    req: &DeleteRequest<'_>,
+) -> Result<
+    (
+        InternalGenerationId,
+        Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    ),
+    NvStxError,
+> {
+    let (ctx, bucket, key, generation, commit_id) =
+        (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
+    let done = rt.block_on(async {
+        // WP-D0-13 task 6: the version's root, read before the DELETE, so that a DELETE whose answer is lost and is
+        // reconciled as committed still hands it to CP-017 (a generation's version row never changes)
+        let root_before = match MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo) {
+            Ok(scope) => version_root(meta, &scope, bucket, key, generation)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
+                    None
+                }),
+            Err(_) => None,
+        };
+        let deleted = match fp {
+            Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
+            Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
+                .await
+                .and_then(|_| Err(failpoint::ambiguous(p, commit_id))),
+            None => delete_current(meta, req).await,
+        };
+        match deleted {
+            // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
+            Err(e) if e.effect() == Effect::Unknown => {
+                let target = CommitTarget {
+                    bucket,
+                    key,
+                    generation,
+                };
+                match reconcile_commit(meta, ctx, commit_id, &target).await {
+                    // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
+                    Ok(Resolution::Committed { .. }) => {
+                        tracing::info!("exec: DELETE reconciled committed");
+                        Ok((generation, root_before))
+                    }
+                    // the store failed it before it applied; definite and retryable, never a 500
+                    Ok(Resolution::Withdrawn) => {
+                        tracing::info!("exec: DELETE reconciled withdrawn");
+                        Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
+                    }
+                    Ok(Resolution::Abandoned) => {
+                        Err(NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            done => done.map(|o| (o.generation, o.manifest_root)),
+        }
+    });
+    if done.is_ok() {
+        tracing::info!("exec: DELETE committed (pilot)");
+        // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
+        // namespace is noted so CP-017's consumer reads it
+        reclaim.note(ctx, cap);
+        // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox event (its gc.handoff, in the object's
+        // partition) counts in the namespace's T1 reserve now, not at the next reload (one at most: a DELETE
+        // without a root wrote none and is overcounted, the safe direction)
+        sealer.committed(
+            ctx,
+            bucket,
+            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key),
+        );
+    }
+    done
+}
+
+/// The exec Complete arm's T1 reserve step after its commit (`SessionExec::complete`, the arm itself is concrete over
+/// TiKV; S6.20 E3b-3, extracted with no behaviour change). `minted`: an `object.committed` event ID was minted for it.
+pub(crate) fn complete_committed(
+    sealer: &AuditSealer,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    key: &ObjectKey,
+    minted: bool,
+) {
+    // S6.20 E3b-3 (nv-stx5, no undercount): the Complete's outbox events count in the namespace's T1
+    // reserve now, in the object's partition: at most a superseded version's gc.handoff plus, with a
+    // consumer, its object.committed, so the upper bound is counted (an overcount is the safe direction)
+    let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
+    // a Complete can commit a gc.handoff and an object.committed; counting both overcounts at worst, which only makes the sealer wake sooner (SEAM-03 owner, 9 Nov)
+    for _ in 0..1 + usize::from(minted) {
+        sealer.committed(ctx, bucket, partition);
     }
 }
 
