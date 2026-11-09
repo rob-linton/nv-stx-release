@@ -729,8 +729,10 @@ impl<P: Publish + Send + Sync> BgPublish for P {
     }
 }
 
-/// Option (A): how long [`publish_settled`] keeps publishing (a TiKV leader election or a PD blip is a few seconds)
-/// before it gives the PUT to the next start's replay.
+/// Option (A): how long [`publish_settled`] retries before a failure that retrying cannot fix is given up (a TiKV
+/// leader election or a PD blip is a few seconds). A transient failure (a lost quorum, an ambiguous commit) is never
+/// given up: past this budget it is retried without end, with one WARN (S6.22, XO ruling of 9 November 2026 under q79
+/// and q82: storage never exits on a long quorum loss; no new write is acked meanwhile, and it resumes by itself).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const SETTLE_BUDGET: Duration = Duration::from_secs(20);
 
@@ -744,23 +746,51 @@ pub(crate) fn settle_pause(attempt: u32) -> Duration {
     )
 }
 
+/// Whether `e` is a failure retrying can fix (a lost quorum, an unavailable authority, an ambiguous commit): it is
+/// retried without end by [`publish_settled`].
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn transient(e: &NvStxError) -> bool {
+    use nv_stx_errors::RetryClass;
+    matches!(
+        e.retry(),
+        RetryClass::Backoff | RetryClass::Reconcile | RetryClass::Reselect
+    )
+}
+
 /// Option (A): publishes `job` until its own commit is settled, never withdrawing it, and only over an older
 /// head (the head-age guard, `PutCondition::HeadOlderThan(committed_at_ns)`: a newer current version means this answer
 /// was superseded, which is `Ok`). An answered PUT's durable
 /// OBJECT_META is its authority, so a failed or ambiguous commit is not abandoned (as [`publish_job`]'s reconcile
 /// would, by CAS on an absent marker): the marker is read only, a `Committed` one settles it, an absent one is
-/// published again (the marker is written expected absent, so at most one commit lands), for [`SETTLE_BUDGET`], with
-/// a growing pause between ([`settle_pause`]); a failed marker read is retried the same way.
+/// published again (the marker is written expected absent, so at most one commit lands), with a growing pause between
+/// ([`settle_pause`]); a failed marker read is retried the same way. A [`transient`] failure is retried without end
+/// (one WARN once [`SETTLE_BUDGET`] has passed, one INFO when it then settles), so a long quorum loss stalls the
+/// publication and the process stays up; any other failure ends it once the budget has passed.
 ///
 /// # Errors
-/// The last publication or marker-read error once [`SETTLE_BUDGET`] has passed while the marker stays absent (the
-/// next start's replay publishes it); `IO_INTEGRITY_FAILURE` for an `Abandoned` marker (withdrawn elsewhere: the
-/// commit can never land) or an outcome that is not this job's.
+/// The last publication or marker-read error once [`SETTLE_BUDGET`] has passed while the marker stays absent and that
+/// error is not [`transient`] (the next start's replay publishes it); `IO_INTEGRITY_FAILURE` for an `Abandoned` marker
+/// (withdrawn elsewhere: the commit can never land) or an outcome that is not this job's.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn publish_settled(
     publisher: &dyn BgPublish,
     rt: &tokio::runtime::Handle,
     job: &Job,
+) -> Result<(), NvStxError> {
+    publish_settled_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)
+}
+
+/// [`publish_settled`] with its budget and pause given (tests shorten both).
+///
+/// # Errors
+/// As [`publish_settled`].
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn publish_settled_with(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    budget: Duration,
+    pause: impl Fn(u32) -> Duration,
 ) -> Result<(), NvStxError> {
     use nv_stx_object_io::pipeline::engine::PutCondition;
     use nv_stx_object_io::pipeline::reconcile::MarkerState;
@@ -772,15 +802,26 @@ pub(crate) fn publish_settled(
     };
     let started = Instant::now();
     let mut attempt = 0u32;
+    let mut stalled = false;
     let mut last: NvStxError;
+    let settled = |stalled: bool, attempt: u32| {
+        if stalled {
+            tracing::info!(
+                attempt,
+                waited_ms = started.elapsed().as_millis(),
+                "OPTION (A): a stalled publication of an answered PUT settled; the metadata store is back"
+            );
+        }
+    };
     loop {
         if attempt > 0 {
-            std::thread::sleep(settle_pause(attempt));
+            std::thread::sleep(pause(attempt));
         }
         attempt = attempt.saturating_add(1);
         let req = publish_request(job, &guarded);
         match publisher.publish_on(rt, &req) {
             Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
+                settled(stalled, attempt);
                 return Ok(());
             }
             Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
@@ -789,21 +830,40 @@ pub(crate) fn publish_settled(
                 tracing::debug!(
                     "OPTION (A): a late publication found a newer version current; superseded"
                 );
+                settled(stalled, attempt);
                 return Ok(());
             }
             Err(e) => last = e,
         }
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
         match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
-            Ok(MarkerState::Committed) => return Ok(()),
+            Ok(MarkerState::Committed) => {
+                settled(stalled, attempt);
+                return Ok(());
+            }
             Ok(MarkerState::Abandoned) => {
                 return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
             }
             Ok(MarkerState::Absent) => {}
             Err(e) => last = e,
         }
-        if started.elapsed() >= SETTLE_BUDGET {
-            return Err(last);
+        if started.elapsed() >= budget {
+            if !transient(&last) {
+                return Err(last);
+            }
+            // S6.22 (XO, q79/q82): a lost quorum is waited out, never turned into an exit; new writes are refused
+            // retryable meanwhile (no TSO, no view, and a full window sends PUTs to the two-sync path, which needs
+            // TiKV), reads are served where they can be, and this publication lands when the store is back
+            if !stalled {
+                stalled = true;
+                tracing::warn!(
+                    code = %last.code(),
+                    attempt,
+                    budget_ms = budget.as_millis(),
+                    "OPTION (A): an answered PUT's publication is stalled on a transient metadata failure; retrying \
+                     until it settles (no exit, no new acks while the store is unavailable)"
+                );
+            }
         }
     }
 }
@@ -966,9 +1026,10 @@ impl BenchPut {
                             pending.ack.log_counts();
                         }
                     }
-                    // option (A), review H1: an answered PUT whose publication did not settle in SETTLE_BUDGET is
-                    // never let go (its read barrier and lease released, its records then orphans): the process
-                    // stops as a crash does, and the next start's replay publishes it before anything is served
+                    // option (A), review H1: an answered PUT whose publication failed in a way retrying cannot fix
+                    // is never let go (its read barrier and lease released, its records then orphans): the process
+                    // stops as a crash does, and the next start's replay publishes it before anything is served. A
+                    // transient failure (a lost quorum) never gets here: publish_settled waits it out (S6.22, q79)
                     #[cfg(feature = "bed-config-source")]
                     Err(e)
                         if pending.ack.object_meta() && e.code() != io::IO_INTEGRITY_FAILURE =>
@@ -977,8 +1038,8 @@ impl BenchPut {
                             bucket = ?job.put.bucket,
                             generation = ?job.put.generation,
                             code = %e.code(),
-                            "OPTION (A): an answered PUT's publication did not settle; the process stops so the \
-                             start's replay publishes it (fail closed)"
+                            "OPTION (A): an answered PUT's publication failed in a way retrying cannot fix; the \
+                             process stops so the start's replay publishes it (fail closed)"
                         );
                         std::process::abort();
                     }

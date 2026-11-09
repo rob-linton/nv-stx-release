@@ -783,6 +783,8 @@ struct Guarded {
     /// Transient failures still to answer: each publication fails (and takes one), and the marker read fails while
     /// any is left (a TiKV leader election).
     flaky: std::sync::atomic::AtomicU32,
+    /// Every publication fails with a failure retrying cannot fix (`IO_GENERATION_EXISTS`, retry class `no`).
+    fatal: std::sync::atomic::AtomicBool,
 }
 
 impl super::put::Publish for Guarded {
@@ -792,6 +794,9 @@ impl super::put::Publish for Guarded {
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
         use std::sync::atomic::Ordering;
+        if self.fatal.load(Ordering::SeqCst) {
+            return Err(NvStxError::builder(io::IO_GENERATION_EXISTS).build());
+        }
         if self
             .flaky
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -838,6 +843,71 @@ impl super::put::Publish for Guarded {
         }
         Ok(MarkerState::Absent)
     }
+}
+
+/// Review H1 (promotion): an answered PUT's publication outlasts a few seconds of a metadata store that fails every
+/// publication and marker read (past the old three tries) and then commits; it is never given up early.
+#[test]
+fn an_answered_puts_publication_outlasts_a_short_metadata_outage() {
+    use super::bench_ack::publish_settled;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    let md = Guarded::default();
+    md.flaky.store(5, std::sync::atomic::Ordering::SeqCst);
+    publish_settled(&md, rt.handle(), &job).unwrap();
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1);
+}
+
+/// S6.22 (XO ruling under q79/q82): a metadata outage far longer than the settle budget never ends an answered PUT's
+/// publication (the process would have exited before): it is retried until the store is back, then commits exactly
+/// once. DENY (the old exit): with a 5 ms budget and 400 failed rounds, `publish_settled_with` still answers `Ok` with
+/// one commit. PRESERVE: a failure that retrying cannot fix still ends it once the budget has passed (the caller then
+/// stops the process for the replay, as before), and the classifier tells the two apart.
+#[test]
+fn a_long_quorum_loss_stalls_the_publication_and_never_ends_it() {
+    use super::bench_ack::{publish_settled_with, transient};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    let md = Guarded::default();
+    md.flaky.store(400, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    publish_settled_with(&md, rt.handle(), &job, Duration::from_millis(5), |_| {
+        Duration::from_micros(50)
+    })
+    .expect("a transient outage is waited out, never given up");
+    assert!(
+        started.elapsed() > Duration::from_millis(5),
+        "outlasted the budget"
+    );
+    assert_eq!(
+        md.flaky.load(Ordering::SeqCst),
+        0,
+        "every failure was retried"
+    );
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "exactly once");
+    // PRESERVE: a failure retrying cannot fix ends the publication after the budget
+    let md = Guarded::default();
+    md.fatal.store(true, Ordering::SeqCst);
+    let e = publish_settled_with(&md, rt.handle(), &job, Duration::from_millis(5), |_| {
+        Duration::from_micros(50)
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_GENERATION_EXISTS);
+    assert!(md.commits.lock().unwrap().is_empty());
+    assert!(transient(
+        &NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()
+    ));
+    assert!(!transient(
+        &NvStxError::builder(io::IO_GENERATION_EXISTS).build()
+    ));
 }
 
 /// #94 lockwait run (XO, 9 November 2026): the crashed process's locks are settled once, before anything is read or
@@ -905,22 +975,6 @@ fn the_settle_loop_is_bounded_and_a_failed_sweep_ends_it() {
     .unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
     assert_eq!(calls, 2);
-}
-
-/// Review H1 (promotion): an answered PUT's publication outlasts a few seconds of a metadata store that fails every
-/// publication and marker read (past the old three tries) and then commits; it is never given up early.
-#[test]
-fn an_answered_puts_publication_outlasts_a_short_metadata_outage() {
-    use super::bench_ack::publish_settled;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let job = job_of(meta(BUCKET, b"k", 1, 100));
-    let md = Guarded::default();
-    md.flaky.store(5, std::sync::atomic::Ordering::SeqCst);
-    publish_settled(&md, rt.handle(), &job).unwrap();
-    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
-    assert_eq!(md.commits.lock().unwrap().len(), 1);
 }
 
 /// [`run`] under the live view `live` (a bucket a DeleteBucket removed is absent from it).
