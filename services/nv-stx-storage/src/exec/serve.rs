@@ -400,6 +400,8 @@ pub(crate) struct ExecHost {
     executions: Arc<Executions>,
     rt: Handle,
     service: LocalService,
+    /// SEAM-13: storage's own admission, re-verified each time a crash replay builds its recovery view.
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
     device_context_digest: [u8; 16],
     pool_root: Option<PathBuf>,
     /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
@@ -482,11 +484,13 @@ impl ExecHost {
         Arc::clone(&self.replayed)
     }
 
-    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest.
+    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest;
+    /// `admitted` answers whether `service`'s admission verifies now (the crash replay mints only while it does).
     pub(crate) fn new(
         meta: SharedAuthority,
         source: SharedBedSource,
         service: LocalService,
+        admitted: Arc<dyn super::bench_replay::AdmittedNow>,
         device_context_digest: [u8; 16],
         rt: Handle,
         seal_key: Option<SealSigner>,
@@ -524,6 +528,7 @@ impl ExecHost {
             executions: Arc::new(Executions::new()),
             rt,
             service,
+            admitted,
             device_context_digest,
             pool_root,
             pool_ref,
@@ -575,6 +580,7 @@ impl ExecHost {
         let grants = BedGrantLive {
             reads: ExecReads::new(self.meta.clone(), self.source.clone()),
             local: self.service,
+            admitted: self.admitted.clone(),
         };
         let feed = Arc::new(
             CommittedFeed::new(deliver, self.spans.clone())
@@ -703,7 +709,10 @@ impl ExecHost {
             buckets.dedup();
             let live = self
                 .rt
-                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .block_on(
+                    self.reads
+                        .recovery_live(self.service, &*self.admitted, scope, &buckets),
+                )
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
             let port = MdReplay {
                 meta: self.meta.clone(),
@@ -1045,9 +1054,12 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
 
 /// S6.25 (F): the committed feed's live view for its idle namespaces' grants: this storage instance's own admission
 /// and the namespace's current values, read as a `Dispatch`'s view is (`ExecReads::recovery_live`, no bucket).
+/// `admitted` is the host's own admitted-now probe (SEAM-13 INV-ID-09): a view built while it answers `None` refuses
+/// every grant.
 struct BedGrantLive {
     reads: ExecReads<SharedAuthority, SharedBedSource>,
     local: LocalService,
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
 }
 
 impl super::outbox_scan::GrantLive for BedGrantLive {
@@ -1058,7 +1070,7 @@ impl super::outbox_scan::GrantLive for BedGrantLive {
     fn live(&self, scope: NamespaceScope) -> super::outbox_scan::LiveFuture<'_> {
         Box::pin(async move {
             self.reads
-                .recovery_live(self.local, scope, &[])
+                .recovery_live(self.local, &*self.admitted, scope, &[])
                 .await
                 .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())

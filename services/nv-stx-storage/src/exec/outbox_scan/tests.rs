@@ -102,6 +102,7 @@ fn live_ns(epoch: u64) -> LiveNamespace {
 fn live(scope: NamespaceScope, namespace: Option<LiveNamespace>) -> RecoveryLive {
     RecoveryLive {
         local: local(),
+        admission: Some(local().admission),
         scope,
         namespace,
         buckets: HashMap::new(),
