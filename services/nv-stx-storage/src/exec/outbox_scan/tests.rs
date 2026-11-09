@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use nv_stx_errors::md;
 use nv_stx_kernel::authority::LiveNamespace;
-use nv_stx_metadata::authority::{BucketRecordKey, ObjectVersionKey};
+use nv_stx_metadata::authority::{BucketRecordKey, ObjectVersionKey, RecordKey};
 use nv_stx_metadata::authority::{
     JobKey, MarkerPut, MdError, OutboxEventKey, ScopePurpose, Versioned,
 };
@@ -29,6 +29,7 @@ use nv_stx_metadata::records::publication::{
     Representation,
 };
 use nv_stx_object_io::pipeline::committed_event::Committed;
+use nv_stx_types::canon::Cbe as _;
 use nv_stx_types::context::{
     AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary, StorageFormatVersion,
 };
