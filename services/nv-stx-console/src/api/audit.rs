@@ -203,6 +203,8 @@ pub(crate) enum What {
     },
     /// A device group (its `DeviceGroupId`).
     DeviceGroup([u8; 16]),
+    /// A package source (its `PackageSourceId`; WP-D3-29 task 2).
+    PackageSource([u8; 16]),
     /// The console itself (a refused sign-in names no account).
     Console,
     /// A console administrator's password credential (its `CredentialId`).
@@ -284,6 +286,11 @@ pub(crate) fn event(
             scope: Some(system()),
             resource_kind: "console_device_group".into(),
             resource_id: gp.to_vec(),
+        },
+        What::PackageSource(po) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "package_source".into(),
+            resource_id: po.to_vec(),
         },
         What::Credential(c) => proto::AuditTarget {
             scope: Some(system()),

@@ -68,7 +68,6 @@ use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode};
 use nv_stx_console_proto::action_groups::ActionGroup;
-use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::cbor::BodyError;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_TTL_MS,
@@ -135,14 +134,6 @@ pub(crate) const fn enabled(card_supported: FeatureSet, role: u8) -> FeatureSet 
     FeatureSet::from_bits(card_supported.bits() & supported(role).bits())
 }
 
-/// The HELLO_ACK role of role byte `role`: only [`crate::store::ROLE_PDK`] is `pdk`.
-const fn ack_role(role: u8) -> ConsoleRole {
-    if role == crate::store::ROLE_PDK {
-        ConsoleRole::Pdk
-    } else {
-        ConsoleRole::Production
-    }
-}
 /// The registry states of a removed device and of one whose credential an administrator revoked (SEAM-23 §3.6.2,
 /// §3.7.3; WP-D1-01 T5c): neither keeps or opens a channel, nor renews.
 pub(crate) const REMOVED: &str = "removed";
@@ -1028,6 +1019,10 @@ async fn session(
     ) else {
         return session_error(&mut send, err::ERR_INTERNAL);
     };
+    // D329a-R5: the stored role, the one this console's redeem gave the card
+    let Some(console_role) = super::role::wire_role(console) else {
+        return session_error(&mut send, err::ERR_INTERNAL);
+    };
     let hb = console.channels.heartbeat_ms();
     let limits = ChannelLimits::DEFAULT.negotiate(&hello.limits_offer);
     let features_enabled = enabled(hello.features_supported, console.role());
@@ -1036,7 +1031,7 @@ async fn session(
         proto_minor: PROTO_MINOR,
         features_required: FeatureSet::EMPTY,
         console_id: console.store.identity().console_id,
-        console_role: ack_role(console.role()),
+        console_role,
         session_id,
         binding_generation: hello.binding_generation,
         credential_status: CredentialStatus::Ok,

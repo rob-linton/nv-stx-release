@@ -573,7 +573,7 @@ fn core_update(
             "upgrade_id": s.upgrade_id.to_text(),
             "journal_seq": s.journal_seq,
             "state": "started",
-            "request": s.request.file_name().and_then(|n| n.to_str()),
+            "request": s.request.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()),
         }))
         .map(Reply::Accepted)
         .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None)),

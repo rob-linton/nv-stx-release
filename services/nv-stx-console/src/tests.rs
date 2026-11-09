@@ -322,6 +322,8 @@ mod outcome;
 mod password;
 mod registry;
 mod restart;
+mod role;
 mod roles;
 mod signin;
 mod signout;
+mod sources;

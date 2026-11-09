@@ -31,6 +31,7 @@ use nv_stx_metadata::authority::{
     TestScopeParts, VersionRecordView, Versioned, bucket_content_ranges,
 };
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::records::destination_grant::GrantDenied;
 use nv_stx_metadata::records::publication::{EntryKind, HeadSummary, ManifestRootRef};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
 use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
@@ -120,6 +121,7 @@ impl Mem {
                 etag: vec![],
                 last_modified_ns: 1,
                 storage_class: 0,
+                tso_ordered: false,
             }),
             head_revision: 1,
             last_commit_id: vec![0x72; 16],
@@ -1126,6 +1128,196 @@ fn put_bucket_versioning_writes_nothing_the_provider_or_the_scope_refuses() {
             &counting,
         ))),
         err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+const RELEASE: [u8; 32] = [0xD1; 32];
+
+fn grant_id(g: u8) -> DestinationGrantId {
+    DestinationGrantId::from_bytes([g; 16]).unwrap()
+}
+
+fn new_grant(s: &MetadataScope, b: u8, g: u8, c: u8) -> CreateDestinationGrantRequest<'_> {
+    CreateDestinationGrantRequest {
+        scope: s,
+        bucket: bucket(b),
+        grant: grant_id(g),
+        release_digest: RELEASE,
+        created_ms: 1_000,
+        commit_id: commit(c),
+    }
+}
+
+fn revoke(s: &MetadataScope, b: u8, g: u8, c: u8) -> RevokeDestinationGrantRequest<'_> {
+    RevokeDestinationGrantRequest {
+        scope: s,
+        bucket: bucket(b),
+        grant: grant_id(g),
+        now_ms: 5_000,
+        commit_id: commit(c),
+    }
+}
+
+fn grant_of(mem: &Mem, s: &MetadataScope, g: u8) -> Option<DestinationGrant> {
+    mem.get::<DestinationGrant>(s, &DestinationGrantKey { grant: grant_id(g) })
+        .map(|v| v.record)
+}
+
+/// WP-D2-05 task 2 PR-2 ALLOW: the owner's create writes one `Active` grant of the context's bucket, granted by the
+/// scope's principal at generation 1, which decodes through CP-019's reader and covers the release's output into that
+/// bucket; its revoke stores `Revoked` at generation 2 with `revoked_ms` set, and the grant then covers nothing
+/// (`GrantDenied::Revoked`). A second revoke is `Ok(None)` and writes nothing (idempotent).
+#[test]
+fn a_destination_grant_is_created_covering_and_revoked_once() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, 0x30, 0xD8, 0x60),
+    ))
+    .unwrap();
+    let g = grant_of(&mem, &cg, 0xD8).expect("the grant row");
+    assert_eq!(g.grant_state(), Some(GrantState::Active));
+    assert_eq!(g.generation, 1);
+    assert_eq!(g.bucket, bucket(0x30).as_bytes().to_vec());
+    assert_eq!(g.granted_by, vec![OWNER; 16]);
+    assert_eq!((g.created_ms, g.expires_at_ms, g.revoked_ms), (1_000, 0, 0));
+    assert_eq!(g.covers(&[0x30; 16], &RELEASE, 2_000), Ok(()));
+    // the grant covers only its own bucket and release
+    assert_eq!(
+        g.covers(&[0x31; 16], &RELEASE, 2_000),
+        Err(GrantDenied::OtherBucket)
+    );
+    let rv = scope(A, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    assert!(
+        block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD8, 0x61)
+        ))
+        .unwrap()
+        .is_some(),
+        "the first revoke commits"
+    );
+    let r = grant_of(&mem, &rv, 0xD8).expect("the grant row");
+    assert_eq!(r.grant_state(), Some(GrantState::Revoked));
+    assert_eq!(r.generation, 2);
+    assert_eq!(r.revoked_ms, 5_000);
+    assert_eq!(
+        r.covers(&[0x30; 16], &RELEASE, 6_000),
+        Err(GrantDenied::Revoked)
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD8, 0x62)
+        ))
+        .unwrap(),
+        None,
+        "the second revoke is idempotent"
+    );
+    assert_eq!(mem.snapshot(), before, "the second revoke wrote nothing");
+}
+
+/// WP-D2-05 task 2 PR-2 DENY: a revoke naming a grant of another bucket of the namespace is concealed exactly like an
+/// absent grant (`ERR_CONCEALED_NOT_FOUND`) and leaves the row unchanged; an absent grant, and the grant under another
+/// namespace's scope, are not found; a scope of another operation is `MD_SCOPE_VIOLATION` before anything is read; a
+/// create on a bucket no longer `Active`, or another namespace's, is not found. PRESERVE: the owner's revoke on the
+/// grant's own bucket, after.
+#[test]
+fn a_destination_grant_is_never_revoked_through_another_bucket_or_scope() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    block_on(create_bucket(&mem, &create(&c, 0x31, b"other", 0x51))).unwrap();
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, 0x30, 0xD8, 0x60),
+    ))
+    .unwrap();
+    let before = mem.snapshot();
+    let rv = scope(A, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    // another bucket's grant: concealed, the row unchanged
+    assert_eq!(
+        code(block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x31, 0xD8, 0x61)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // an absent grant
+    assert_eq!(
+        code(block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD9, 0x62)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // the grant ID under another namespace's scope is another key, where no row is
+    let foreign = scope(B, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    assert_eq!(
+        code(block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&foreign, 0x30, 0xD8, 0x63)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // a scope of another operation, on either entry point
+    for s in [
+        scope(A, OWNER, None),
+        scope(A, OWNER, Some(OP_DELETE_BUCKET)),
+        scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT)),
+    ] {
+        assert_eq!(
+            code(block_on(revoke_destination_grant(
+                &mem,
+                &revoke(&s, 0x30, 0xD8, 0x64)
+            ))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    assert_eq!(
+        code(block_on(create_destination_grant(
+            &mem,
+            &new_grant(&rv, 0x30, 0xDA, 0x65)
+        ))),
+        md::MD_SCOPE_VIOLATION
+    );
+    // a create in another namespace's scope does not find the bucket
+    let foreign_create = scope(B, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    assert_eq!(
+        code(block_on(create_destination_grant(
+            &mem,
+            &new_grant(&foreign_create, 0x30, 0xDB, 0x66)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(mem.snapshot(), before, "a refused write touched the store");
+    assert_eq!(
+        grant_of(&mem, &rv, 0xD8).map(|g| g.grant_state()),
+        Some(Some(GrantState::Active))
+    );
+    // a bucket no longer Active takes no new grant
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(delete_bucket(&mem, &delete(&d, 0x31, 0x67))).unwrap();
+    assert_eq!(
+        code(block_on(create_destination_grant(
+            &mem,
+            &new_grant(&cg, 0x31, 0xDC, 0x68)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // PRESERVE: the owner's revoke on the grant's own bucket
+    assert!(
+        block_on(revoke_destination_grant(
+            &mem,
+            &revoke(&rv, 0x30, 0xD8, 0x69)
+        ))
+        .unwrap()
+        .is_some()
     );
 }
 
