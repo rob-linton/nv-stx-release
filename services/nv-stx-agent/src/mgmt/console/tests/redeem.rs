@@ -21,7 +21,7 @@ use crate::mgmt::console_contact::{RedeemExpect, check_redeemed};
 use crate::mgmt::console_double::{CreateSeen, Pki, Redeem, Tweak, mk_store};
 
 /// Waits up to 10 s for `cond`.
-fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+pub(super) fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -30,28 +30,28 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 /// A claimed card with a fast poller and a double that issues at the card's clock.
-fn fast_card(d: &Path, last: u8, tag: &str) -> (Card, String, String) {
+pub(super) fn fast_card(d: &Path, last: u8, tag: &str) -> (Card, String, String) {
     let double = Double::localhost(tag);
     double.set_issue_at(WALL_MS / 1000);
     card_timed(d, last, true, double, FAST, WALL_MS)
 }
 
 /// The register's 202 on `c`, and the journal length after it.
-fn register_ok(c: &Card, admin: &str, key: &str) -> (serde_json::Value, usize) {
+pub(super) fn register_ok(c: &Card, admin: &str, key: &str) -> (serde_json::Value, usize) {
     let (s, _, out) = post(c, admin, key, &c.body());
     assert_eq!(s, 202, "{out}");
     (json(&out), frames(c).len())
 }
 
-fn console_host(c: &Card) -> Arc<ConsoleHost> {
+pub(super) fn console_host(c: &Card) -> Arc<ConsoleHost> {
     Arc::clone(c.host.console.as_ref().unwrap())
 }
 
-fn last_binding(c: &Card) -> ConsoleBinding {
+pub(super) fn last_binding(c: &Card) -> ConsoleBinding {
     bindings(c).pop().unwrap()
 }
 
-fn get_view(c: &Card, bearer: Option<&str>, id: &str) -> (u16, String) {
+pub(super) fn get_view(c: &Card, bearer: Option<&str>, id: &str) -> (u16, String) {
     let auth = bearer.map_or_else(String::new, |b| format!("authorization: {b}\r\n"));
     let req = format!("GET /v1/system/console-bindings/{id} HTTP/1.1\r\nhost: node\r\n{auth}\r\n");
     let (s, _, body) = ask_on(&c.host, Authority::Node, req.as_bytes());
@@ -64,7 +64,7 @@ fn tail(c: &Card, from: usize) -> Vec<u16> {
 }
 
 /// Settles: a poller that stopped sends nothing more.
-fn settled(c: &Card) -> usize {
+pub(super) fn settled(c: &Card) -> usize {
     std::thread::sleep(Duration::from_millis(150));
     let n = c.double.redeems().len();
     std::thread::sleep(Duration::from_millis(150));

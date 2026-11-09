@@ -1376,3 +1376,6 @@ mod delegation;
 
 /// S1.9 C2c: the install of a renewed credential (RN-7), each DENY paired with an ALLOW.
 mod renew;
+
+/// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
+mod unbind;

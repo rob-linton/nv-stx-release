@@ -374,6 +374,51 @@ pub(crate) fn removed_record(
     to_record(|id| removed_event(id, node, occurred_unix_ns, r))
 }
 
+/// `action` of the card's local unregister: SEAM-17's MGT audit_code 14, `system.console_bindings.delete` (the
+/// registry row's `audit_code`; the console's registered-device delete carries the same code on its C1 stream).
+pub(crate) const ACTION_CONSOLE_BINDINGS_DELETE: u32 = 14;
+
+/// The `con.binding.removed` event of a local unregister (WP-D1-01 S2.1, SEAM-23 §3.7.3 and §3.25: the removal's kind is
+/// `removed`): the poller's failure event with action 14, the node-root `peer` as the actor and `request_id` as field
+/// 12, so an unknown outcome reconciles by the request. `r.cause` is the named claim's own state, `consumed` (3): no
+/// cause code means "unregistered" yet (owed to SEAM-23 §3.25 and SEAM-18's details row).
+pub(crate) fn unregistered_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: &Removed,
+    peer: crate::devmode::Peer,
+    request_id: [u8; 16],
+) -> AuditEvent {
+    let mut ev = removed_event(event_id, node, occurred_unix_ns, r);
+    ev.action = ACTION_CONSOLE_BINDINGS_DELETE;
+    // SEAM-17 OD-MGT-13: only uid 0 on agent.mgmt.local reaches the route, so the actor is node-root
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::NodeRoot(proto::NodeRootActor {
+            uid: 0,
+            gid: peer.gid,
+            pid: peer.pid,
+            ..Default::default()
+        })),
+    });
+    ev.request_id = request_id.to_vec();
+    ev
+}
+
+/// The journal record of a local unregister of `r` by `peer` for request `request_id`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn unregistered_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: &Removed,
+    peer: crate::devmode::Peer,
+    request_id: [u8; 16],
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| unregistered_event(id, node, occurred_unix_ns, r, peer, request_id))
+}
+
 /// Draws an event ID, builds the event and encodes it as a journal record.
 fn to_record(
     build: impl FnOnce([u8; 16]) -> AuditEvent,

@@ -559,6 +559,29 @@
       }
     },
     {
+      "operation": "system.console_bindings.delete",
+      "method": "DELETE",
+      "path_template": "/v1/system/console-bindings/{binding_id}",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:system.console_bindings.delete" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-P14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 14,
+      "openapi": {
+        "summary": "Unregister (SEAM-17 §3.17.2, SEAM-23 §3.7.3): node-root on agent.mgmt.local moves an active or revoked binding to removed in one batch with its J1 con.binding.removed record (action 14) and ends its channel, so a new register is accepted. Removes the management relationship only; never erases data. An unknown or malformed binding ID is the concealed 404; an already removed binding is 204 with nothing journalled; a pending or transferring binding is 409",
+        "success": { "status": 204, "description": "Removed, or already removed" },
+        "problems": [400, 403, 404, 409, 500, 503]
+      }
+    },
+    {
       "operation": "system.plugin_packages.uploads.create",
       "method": "POST",
       "path_template": "/v1/system/plugin-packages/uploads",

@@ -1,7 +1,9 @@
 //! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
 //! routes, `POST /local/v1/node/claim`, `POST /local/v1/node/claim-info` (no body: renews the claim secret and returns
 //! it once with the `MK` SPKI SHA-256, its J1 `mgt.claim.renewed` record in the renewal's batch) and (S1.8 task 2)
-//! `GET /local/v1/development`, the read-only development-mode view. All are local-only: the TLS listeners have no
+//! `GET /local/v1/development`, the read-only development-mode view, and (WP-D1-01 S2.1) the console unregister
+//! `DELETE /v1/system/console-bindings/{binding_id}` ([`super::console::ConsoleHost::unregister`]; a non-root peer gets
+//! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route). All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
 //! audit_code names the route yet; residual in the PR body). The mode changes only on `agent.admin.local`
 //! ([`super::admin`]): any method on `/local/v1/development/enable` or `/disable` here, from any peer (uid 0 or not),
@@ -1058,6 +1060,13 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     .map(|r| Done::Claimed(Box::new(r))),
                 Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
                 Input::DevelopmentStatus => development_status(&host).map(Done::View),
+                Input::Unregister(id) => host
+                    .console
+                    .as_ref()
+                    // SEAM-17 INV-MGT-34: no console store on this host is an error, never a silent success
+                    .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
+                    .and_then(|c| c.unregister(&id, peer, &rq))
+                    .map(|_| Done::NoContent),
             })
             .await
             {
@@ -1084,6 +1093,7 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
             .ok()
             .map(|b| response(200, "OK", "application/json", &b)),
         Ok(Done::View(body)) => Some(response(200, reason(200), "application/json", &body)),
+        Ok(Done::NoContent) => Some(response(204, reason(204), "application/json", &[])),
         Err(Refusal::Close) => None,
         Err(Refusal::Problem {
             code,
@@ -1132,6 +1142,9 @@ enum Input {
     ClaimInfo,
     /// `GET /local/v1/development`.
     DevelopmentStatus,
+    /// `DELETE /v1/system/console-bindings/{binding_id}`: the binding ID as the path names it (checked by the
+    /// handler, so a malformed one is the concealed 404 an unknown one gets).
+    Unregister(String),
 }
 
 /// A handler's answer.
@@ -1140,6 +1153,8 @@ enum Done {
     Renewed(ClaimInfoResponse),
     /// The development-mode view's body (200).
     View(Vec<u8>),
+    /// No body (204).
+    NoContent,
 }
 
 /// Reads and checks one request, in SEAM-17 §3.10.5's order. `route` is set once the target names an audited claim
@@ -1200,6 +1215,25 @@ async fn read_request<S: AsyncRead + Unpin>(
             return Err(malformed());
         }
         return Ok(Input::DevelopmentStatus);
+    }
+    // WP-D1-01 S2.1: the console unregister (SEAM-17 §3.17.2; registry row system.console_bindings.delete, LocalOnly):
+    // node-root on this socket only; the network listener conceals it and the console channel refuses it
+    if method == "DELETE"
+        && let Some(id) = path.strip_prefix(super::console::CONSOLE_BINDINGS_ITEM_PREFIX)
+    {
+        // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        // no body (the row's body kind is none): no framing header, and nothing after the head
+        if headers.has("transfer-encoding")
+            || headers.has("expect")
+            || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+            || buf.len() != head_end.saturating_add(4)
+        {
+            return Err(malformed());
+        }
+        return Ok(Input::Unregister(id.to_owned()));
     }
     // 2. a non-root peer on a claim route, before its body is read (SEAM-17 §3.10.4, CT-MGT-77)
     let this = match target {

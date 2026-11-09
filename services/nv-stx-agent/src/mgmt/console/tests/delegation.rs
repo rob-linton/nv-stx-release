@@ -832,3 +832,38 @@ fn a_dev_group_node_route_needs_development_mode_at_the_session_epoch() {
     assert!(!dev_route_mode_ok((ModeCode::Development, 2), 3));
     assert!(dev_route_mode_ok((ModeCode::Development, 3), 3));
 }
+
+/// WP-D1-01 S2.1 (SEAM-23 INV-CON-14, SEAM-17 INV-MGT-28). DENY: the console unregister,
+/// `DELETE /v1/system/console-bindings/{binding_id}` (a `LocalOnly` registry row, not `channel_delegable`), is refused by
+/// check 6 in every action group, even with every group delegated, and journals nothing: the binding stays active.
+/// ALLOW (the pairing): on the same session a delegable row, the upload reserve in its group `packages`, passes.
+#[test]
+fn the_console_unregister_is_never_carried_over_the_channel() {
+    let card = DelegationCard::new("deleg-unbind");
+    let mut a = card.auth();
+    a.effective = ActionGroup::ALL.to_vec();
+    let target = format!(
+        "{}/{}",
+        nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH,
+        DelegationCard::binding_id().to_text()
+    );
+    let before = card.frames();
+    for (i, g) in (10u8..).zip(ActionGroup::ALL) {
+        let r = http_req(i, HttpMethod::Delete, &target, g);
+        assert_eq!(
+            check(&mut a, &r),
+            Err(con::CON_ACTION_NOT_DELEGATED),
+            "{g:?}"
+        );
+    }
+    assert_eq!(card.frames(), before, "nothing journalled");
+    assert_eq!(card.latest().state, BindingState::Active);
+    let mut reserve = http_req(
+        30,
+        HttpMethod::Post,
+        nv_stx_mgmt_api::package::UPLOADS_PATH,
+        ActionGroup::Packages,
+    );
+    reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
+    assert!(matches!(check(&mut a, &reserve), Ok(ConsoleOp::Http(_))));
+}
