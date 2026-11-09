@@ -53,6 +53,9 @@
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage] [--idempotency-key <key>]` and
+//!   `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1; SEAM-23 §3.18, §3.23): a deployment job that
+//!   stages one cached package on one card over its channel, and its per-card rollout states ([`jobs`]).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -192,6 +195,8 @@ pub(crate) enum ConsoleCommand {
     Administrators(admins::AdministratorsCommand),
     /// `console grants create|revoke …` ([`grant_writes`]).
     Grants(grant_writes::GrantsCommand),
+    /// `console deploy …` and `console jobs …` (WP-D1-02; [`jobs`]).
+    Jobs(jobs::JobsCommand),
 }
 
 impl ConsoleCommand {
@@ -205,6 +210,7 @@ impl ConsoleCommand {
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
+                | Self::Jobs(jobs::JobsCommand::Deploy { .. })
         )
     }
 }
@@ -347,6 +353,8 @@ pub(crate) fn parse_argv_with(
     let (mut username, mut password_file, mut role_flag) = (None, None, None);
     // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
+    // WP-D1-02: `console deploy`'s own options
+    let (mut targets, mut action, mut idempotency_key) = (None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -393,6 +401,9 @@ pub(crate) fn parse_argv_with(
             "--resume" => &mut resume,
             "--if-match" => &mut if_match,
             "--role" => &mut role_flag,
+            "--targets" => &mut targets,
+            "--action" => &mut action,
+            "--idempotency-key" => &mut idempotency_key,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -526,6 +537,13 @@ pub(crate) fn parse_argv_with(
             };
             ConsoleCommand::Grants(grant_writes::parse(rest, flags)?)
         }
+        ["console", "deploy", digest] => ConsoleCommand::Jobs(jobs::parse_deploy(
+            digest,
+            targets.take(),
+            action.take(),
+            idempotency_key.take(),
+        )?),
+        ["console", "jobs", rest @ ..] => ConsoleCommand::Jobs(jobs::parse(rest)?),
         _ => {
             return Err(
                 "console authority serves `console devices list [--label <key>:<value>]... [--group gp_…]...`, \
@@ -536,12 +554,19 @@ pub(crate) fn parse_argv_with(
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
-                 administrators create|set-role …`, \
+                 administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action stage] \
+                 [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
                  `login --username <name> [--password-file <path>]` and `logout`; node verbs need node authority"
                     .to_owned(),
             );
         }
     };
+    // `console deploy` took its own: what is left was given to another verb
+    if targets.is_some() || action.is_some() || idempotency_key.is_some() {
+        return Err(
+            "--targets, --action and --idempotency-key belong to `console deploy` only".to_owned(),
+        );
+    }
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
@@ -956,6 +981,7 @@ pub(crate) fn run(
         ConsoleCommand::Grants(g) => {
             return grant_writes::run(c, g, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::Jobs(j) => return jobs::run(c, j, &host, token.as_deref(), out, err),
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -1047,6 +1073,7 @@ mod admins;
 mod devices_set;
 mod grant_writes;
 mod groups;
+pub(crate) mod jobs;
 
 /// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
 /// pair with the next argument.
