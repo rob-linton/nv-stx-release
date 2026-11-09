@@ -44,7 +44,7 @@ pub const CONTENT_TYPE: &str = "application/nvstx-secret-ring+cbor;v=1";
 /// The COSE `external_aad`: empty; the content type separates envelopes from decisions, bundles and statements.
 pub const EXTERNAL_AAD: &[u8] = b"";
 /// The largest encoded envelope.
-pub const RING_CAP: usize = 8192;
+pub const RING_CAP: usize = 4096;
 /// The most keys one ring carries.
 pub const MAX_RING_KEYS: usize = 8;
 /// The longest recipient leaf serial (RFC 5280 §4.1.2.2: at most 20 octets).
@@ -196,7 +196,7 @@ pub struct ServiceSecretRing {
     pub scope: RingScope,
     /// The ring generation, from 1.
     pub generation: u64,
-    /// 1 to [`MAX_RING_KEYS`] members, `key_id`s distinct, at most one `Active`.
+    /// 1 to [`MAX_RING_KEYS`] members, `key_id`s distinct, exactly one `Active`.
     pub keys: Vec<RingKey>,
 }
 
@@ -263,6 +263,8 @@ pub enum RingError {
     },
     /// HPKE open failed: the envelope was not sealed to this key with these bindings, or was altered.
     OpenFailed,
+    /// The ring's `Active` key is already past its `not_after_ms` at install.
+    ActiveKeyExpired,
     /// The recipient key or the floor could not be used.
     Store(KeyStoreError),
     /// The signer callback gave no signature (sealing side).
@@ -297,6 +299,7 @@ impl fmt::Display for RingError {
                 )
             }
             RingError::OpenFailed => f.write_str("ring envelope does not open"),
+            RingError::ActiveKeyExpired => f.write_str("ring Active key is past not_after_ms"),
             RingError::Store(e) => write!(f, "ring recipient store: {e}"),
             RingError::SignerFailed => f.write_str("signer gave no signature"),
             RingError::SealFailed => f.write_str("HPKE seal failed"),
@@ -361,13 +364,14 @@ fn check_keys(keys: &[RingKey]) -> Result<(), RingError> {
     if keys.is_empty() || keys.len() > MAX_RING_KEYS {
         return Err(RingError::Malformed("ring key count"));
     }
+    // An installed ring with no Active key would leave the sealer nothing to seal (nv-stx7, 9r-1)
     if keys
         .iter()
         .filter(|k| k.state == RingKeyState::Active)
         .count()
-        > 1
+        != 1
     {
-        return Err(RingError::Malformed("more than one Active key"));
+        return Err(RingError::Malformed("not exactly one Active key"));
     }
     for (i, k) in keys.iter().enumerate() {
         if keys.iter().skip(i + 1).any(|o| o.key_id == k.key_id) {
@@ -539,16 +543,19 @@ fn decode_keys(plain: &DValue) -> Result<Vec<RingKey>, RingError> {
 }
 
 /// Verifies and opens a ring envelope for `recipient`, expecting `purpose` and `scope`, against the installed
-/// generation `installed` (`None`: nothing installed yet). In order, first failure wins: size; the COSE object, content
-/// type, algorithm and header; the signature with exactly one current `admission-sign` member key; the envelope
-/// fields; purpose and scope; the recipient leaf serial; the generation against `installed`; the HPKE open; the key
-/// list. Persists nothing: [`install_ring`] is the floor-keeping entry.
+/// generation `installed` (`None`: nothing installed yet), at `now_ms` (the caller's trusted time, SEAM-06; no clock is
+/// read here). In order, first failure wins: size; the COSE object, content type, algorithm and header; the signature
+/// with exactly one current `admission-sign` member key (a retired member's key is not current); the envelope fields,
+/// the purpose among the registered ones; purpose and scope; the recipient leaf serial; the generation against
+/// `installed`; the HPKE open; the key list (exactly one `Active`, not past its `not_after_ms`). An equal generation
+/// passes every check before it is `Unchanged`. Persists nothing: [`install_ring`] is the floor-keeping entry.
 pub fn open_ring(
     bytes_in: &[u8],
     bundle: &VerifiedTrustBundle,
     recipient: &RingRecipient<'_>,
     purpose: RingPurpose,
     scope: RingScope,
+    now_ms: u64,
     installed: Option<u64>,
 ) -> Result<RingInstall, RingError> {
     if bytes_in.len() > RING_CAP {
@@ -649,11 +656,18 @@ pub fn open_ring(
         nv_stx_dcbor::decode(&pt, RING_CAP).map_err(|_| RingError::Malformed("ring plaintext"))?;
     let keys = decode_keys(&plain);
     wipe(&mut plain);
+    let keys = keys?;
+    if keys
+        .iter()
+        .any(|k| k.state == RingKeyState::Active && k.not_after_ms <= now_ms)
+    {
+        return Err(RingError::ActiveKeyExpired);
+    }
     let ring = ServiceSecretRing {
         purpose,
         scope,
         generation,
-        keys: keys?,
+        keys,
     };
     Ok(match installed {
         Some(i) if i == generation => RingInstall::Unchanged(ring),
@@ -667,20 +681,25 @@ pub fn floor_name(purpose: RingPurpose, scope: RingScope) -> String {
 }
 
 /// [`open_ring`] against the floor persisted in the recipient's key store, advancing the floor when the envelope's
-/// generation is higher (SEAM-13 §3.19 rule 5). A refusal leaves the floor unchanged.
+/// generation is higher (SEAM-13 §3.19 rule 5). A refusal leaves the floor unchanged. The floor is keyed on (purpose,
+/// scope) only, never on the recipient key, so a ring-recipient key rotation never resets it. Callers serialise
+/// installs of one (purpose, scope): the read-open-write is not locked here.
 pub fn install_ring(
     bytes_in: &[u8],
     bundle: &VerifiedTrustBundle,
     recipient: &RingRecipient<'_>,
     purpose: RingPurpose,
     scope: RingScope,
+    now_ms: u64,
 ) -> Result<RingInstall, RingError> {
     let name = floor_name(purpose, scope);
     let installed = recipient
         .store
         .read_floor(&name)
         .map_err(RingError::Store)?;
-    let out = open_ring(bytes_in, bundle, recipient, purpose, scope, installed)?;
+    let out = open_ring(
+        bytes_in, bundle, recipient, purpose, scope, now_ms, installed,
+    )?;
     if let RingInstall::Advanced(r) = &out {
         recipient
             .store

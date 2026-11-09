@@ -22,12 +22,15 @@ use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1, verify1};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore, Zeroizing};
 use nv_stx_identity::secrets::{
-    CONTENT_TYPE, RingError, RingInstall, RingKey, RingKeyState, RingPurpose, RingRecipient,
-    RingScope, ServiceSecretRing, floor_name, install_ring, seal_ring,
+    CONTENT_TYPE, RING_CAP, RingError, RingInstall, RingKey, RingKeyState, RingPurpose,
+    RingRecipient, RingScope, ServiceSecretRing, floor_name, install_ring, seal_ring,
 };
 use nv_stx_identity::trust::{
-    BundleMember, Capability, Plane, TrustBundleContent, VerifiedTrustBundle, verify_trust_bundle,
+    BundleMember, Capability, Plane, TrustBundleContent, VerifiedTrustBundle, cert_spki_sha256,
+    verify_trust_bundle,
 };
+use rustls::crypto::aws_lc_rs::hpke::DH_KEM_P256_HKDF_SHA256_AES_256 as SUITE;
+use rustls::crypto::hpke::{Hpke, HpkePublicKey};
 
 const NOW_S: u64 = 1_800_000_000;
 const NOW_MS: u64 = NOW_S * 1000;
@@ -62,6 +65,8 @@ fn signer(k: &EcdsaKeyPair) -> impl FnOnce(&[u8]) -> Option<Vec<u8>> + '_ {
 /// One cluster with one `admission-sign` member, and the recipient's role key store holding its ring-recipient key.
 struct World {
     bundle: VerifiedTrustBundle,
+    /// The same cluster one bundle later, with the admission member's key retired.
+    retired_bundle: VerifiedTrustBundle,
     adm: EcdsaKeyPair,
     keys_dir: PathBuf,
     store: FileKeyStore,
@@ -93,7 +98,7 @@ impl World {
             members: vec![BundleMember {
                 id: ADM_ID,
                 node: [0x12; 16],
-                cert: adm_cert,
+                cert: adm_cert.clone(),
                 capabilities: vec![Capability::AdmissionSign],
             }],
             feed_signers: Vec::new(),
@@ -103,11 +108,17 @@ impl World {
         };
         let bytes = root.sign_bundle(&content).unwrap();
         let bundle = verify_trust_bundle(&bytes, &root.pin().unwrap()).unwrap();
+        let mut retired = content.clone();
+        retired.generation = 4;
+        retired.retired = vec![cert_spki_sha256(&adm_cert).unwrap()];
+        let bytes = root.sign_bundle(&retired).unwrap();
+        let retired_bundle = verify_trust_bundle(&bytes, &root.pin().unwrap()).unwrap();
         let keys_dir = scratch(tag).join("keys");
         let store = FileKeyStore::create(&keys_dir).unwrap();
         let recipient_spki = store.generate(RECIPIENT_KEY).unwrap();
         Self {
             bundle,
+            retired_bundle,
             adm,
             keys_dir,
             store,
@@ -141,6 +152,7 @@ impl World {
             &self.recipient(&self.store, serial),
             S3,
             RingScope::Cluster,
+            NOW_MS,
         )
     }
 
@@ -366,6 +378,7 @@ fn deny_another_recipient_leaf_serial() {
         &w.recipient(&other, SERIAL),
         S3,
         RingScope::Cluster,
+        NOW_MS,
     )
     .expect_err("another recipient key");
     assert!(matches!(e, RingError::OpenFailed), "{e}");
@@ -382,7 +395,7 @@ fn deny_a_purpose_or_scope_mismatch() {
         (RingPurpose::Cp019TokenRoot, RingScope::Cluster),
         (S3, RingScope::Namespace([0x77; 16])),
     ] {
-        let e = install_ring(&env, &w.bundle, &rcpt, purpose, scope).expect_err("mismatch");
+        let e = install_ring(&env, &w.bundle, &rcpt, purpose, scope, NOW_MS).expect_err("mismatch");
         assert!(matches!(e, RingError::PurposeOrScopeMismatch), "{e}");
         assert_eq!(e.code(), IdCode::KeyPossessionFailed);
     }
@@ -394,6 +407,7 @@ fn deny_a_purpose_or_scope_mismatch() {
         &rcpt,
         RingPurpose::Cp019TokenRoot,
         RingScope::Cluster,
+        NOW_MS,
     )
     .expect_err("a rewritten purpose");
     assert!(matches!(e, RingError::OpenFailed), "{e}");
@@ -426,12 +440,20 @@ fn deny_a_lower_generation_also_after_a_restart() {
     // A restart: a new store handle over the same directory reads the persisted floor.
     let reopened = FileKeyStore::open(&w.keys_dir).unwrap();
     let rcpt = w.recipient(&reopened, SERIAL);
-    let e = install_ring(&old, &w.bundle, &rcpt, S3, RingScope::Cluster)
+    let e = install_ring(&old, &w.bundle, &rcpt, S3, RingScope::Cluster, NOW_MS)
         .expect_err("rollback after restart");
     assert_eq!(e.code(), IdCode::FloorRollback);
     assert_eq!(w.floor(), Some(3));
     // The installed generation reloads after the restart (members live in memory only) without moving the floor.
-    let r = install_ring(&w.envelope(3), &w.bundle, &rcpt, S3, RingScope::Cluster).unwrap();
+    let r = install_ring(
+        &w.envelope(3),
+        &w.bundle,
+        &rcpt,
+        S3,
+        RingScope::Cluster,
+        NOW_MS,
+    )
+    .unwrap();
     assert!(matches!(r, RingInstall::Unchanged(_)));
     assert_eq!(w.floor(), Some(3));
 }
@@ -466,4 +488,223 @@ fn deny_a_floor_file_that_is_not_private() {
     fs::set_permissions(w.floor_file(), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(w.floor(), Some(2));
     still_opens(&w, 3);
+}
+
+/// An envelope built here from the schema alone (`secret-ring.v1.cddl`): the binding array, HPKE base mode with rustls's
+/// suite and the envelope map, signed by the member. It is the independent check of the codec's binding bytes, and the
+/// way to put a plaintext `seal_ring` refuses to make in front of `open_ring`.
+fn seal_raw(w: &World, plaintext: &DValue, generation: u64) -> Vec<u8> {
+    let bind = |label: &str| {
+        nv_stx_dcbor::encode(&DValue::Array(vec![
+            DValue::text(label),
+            DValue::text("s3-credential-seal"),
+            DValue::Array(vec![DValue::Uint(0)]),
+            DValue::Uint(generation),
+            DValue::Bytes(SERIAL.to_vec()),
+        ]))
+        .unwrap()
+    };
+    let pk = HpkePublicKey(w.recipient_spki[26..].to_vec());
+    let (enc, ct) = SUITE
+        .seal(
+            &bind("nv-stx/secret-ring/v1/info"),
+            &bind("nv-stx/secret-ring/v1/aad"),
+            &nv_stx_dcbor::encode(plaintext).unwrap(),
+            &pk,
+        )
+        .unwrap();
+    let payload = DValue::Map(vec![
+        (DValue::Uint(1), DValue::Uint(1)),
+        (DValue::Uint(2), DValue::text("s3-credential-seal")),
+        (DValue::Uint(3), DValue::Array(vec![DValue::Uint(0)])),
+        (DValue::Uint(4), DValue::Uint(generation)),
+        (DValue::Uint(5), DValue::Bytes(SERIAL.to_vec())),
+        (DValue::Uint(6), DValue::Bytes(enc.0)),
+        (DValue::Uint(7), DValue::Bytes(ct)),
+    ]);
+    resign(&payload, &w.adm, CONTENT_TYPE, false)
+}
+
+/// A ring plaintext of `(key_id, state code, not_after_ms)` members, each secret `[key_id; 32]`.
+fn plaintext(keys: &[(u64, u64, u64)]) -> DValue {
+    DValue::Map(vec![
+        (DValue::Uint(1), DValue::Uint(1)),
+        (
+            DValue::Uint(2),
+            DValue::Array(
+                keys.iter()
+                    .map(|&(id, state, not_after)| {
+                        DValue::Array(vec![
+                            DValue::Uint(id),
+                            DValue::Uint(state),
+                            DValue::Uint(not_after),
+                            DValue::Bytes(vec![u8::try_from(id).unwrap(); 32]),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+#[test]
+fn allow_an_envelope_built_from_the_schema_alone() {
+    let w = World::new("schema");
+    let env = seal_raw(&w, &plaintext(&[(9, 1, NOW_MS + 1)]), 5);
+    let RingInstall::Advanced(r) = w.install(&env, SERIAL).unwrap() else {
+        panic!("installs")
+    };
+    assert_eq!((r.generation, r.keys.len(), r.keys[0].key_id), (5, 1, 9));
+    assert_eq!(*r.keys[0].secret, [9; 32]);
+}
+
+#[test]
+fn deny_an_unregistered_purpose() {
+    let w = World::new("purpose-typo");
+    let typo = with(&payload_of(&w.envelope(2)), 2, |_| {
+        DValue::text("s3-credential-seel")
+    });
+    let e = assert_refused(
+        w.install(&resign(&typo, &w.adm, CONTENT_TYPE, false), SERIAL),
+        IdCode::KeyPossessionFailed,
+        "an unregistered purpose",
+    );
+    assert!(matches!(e, RingError::Malformed("unknown purpose")), "{e}");
+    // No floor file of any name was created.
+    let floors = fs::read_dir(&w.keys_dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".gen")
+        })
+        .count();
+    assert_eq!(floors, 0);
+    still_opens(&w, 2);
+}
+
+#[test]
+fn deny_a_ring_without_exactly_one_live_active_key() {
+    let w = World::new("active");
+    let day = 86_400_000;
+    // The sealer refuses to make one.
+    for keys in [
+        vec![(1, RingKeyState::VerifyOnly)],
+        vec![(1, RingKeyState::Active), (2, RingKeyState::Active)],
+    ] {
+        let ring = ServiceSecretRing {
+            purpose: S3,
+            scope: RingScope::Cluster,
+            generation: 2,
+            keys: keys
+                .into_iter()
+                .map(|(key_id, state)| RingKey {
+                    key_id,
+                    state,
+                    not_after_ms: NOW_MS + day,
+                    secret: Zeroizing::new([1; 32]),
+                })
+                .collect(),
+        };
+        let e = seal_ring(&ring, &w.recipient_spki, SERIAL, signer(&w.adm))
+            .expect_err("not exactly one Active");
+        assert!(
+            matches!(e, RingError::Malformed("not exactly one Active key")),
+            "{e}"
+        );
+    }
+    // The opener refuses one made without the sealer's checks.
+    for (keys, what) in [
+        (vec![(1, 2, NOW_MS + day)], "no Active key"),
+        (
+            vec![(1, 1, NOW_MS + day), (2, 1, NOW_MS + day)],
+            "two Active keys",
+        ),
+    ] {
+        let e = assert_refused(
+            w.install(&seal_raw(&w, &plaintext(&keys), 2), SERIAL),
+            IdCode::KeyPossessionFailed,
+            what,
+        );
+        assert!(
+            matches!(e, RingError::Malformed("not exactly one Active key")),
+            "{what}: {e}"
+        );
+    }
+    // An Active key already past its end at install; a VerifyOnly key past its end is fine.
+    let e = assert_refused(
+        w.install(&seal_raw(&w, &plaintext(&[(1, 1, NOW_MS)]), 2), SERIAL),
+        IdCode::KeyPossessionFailed,
+        "an expired Active key",
+    );
+    assert!(matches!(e, RingError::ActiveKeyExpired), "{e}");
+    assert_eq!(w.floor(), None);
+    let ok = seal_raw(
+        &w,
+        &plaintext(&[(1, 1, NOW_MS + 1), (2, 2, NOW_MS - day)]),
+        2,
+    );
+    assert!(matches!(
+        w.install(&ok, SERIAL).unwrap(),
+        RingInstall::Advanced(_)
+    ));
+}
+
+#[test]
+fn deny_an_oversized_envelope() {
+    let w = World::new("size");
+    let mut big = w.envelope(2);
+    big.resize(RING_CAP + 1, 0);
+    let e = assert_refused(
+        w.install(&big, SERIAL),
+        IdCode::KeyPossessionFailed,
+        "oversized",
+    );
+    assert!(matches!(e, RingError::TooLarge), "{e}");
+    assert_eq!(w.floor(), None);
+    still_opens(&w, 2);
+}
+
+#[test]
+fn deny_an_envelope_signed_by_a_retired_member() {
+    let w = World::new("retired");
+    let env = w.envelope(2);
+    let e = install_ring(
+        &env,
+        &w.retired_bundle,
+        &w.recipient(&w.store, SERIAL),
+        S3,
+        RingScope::Cluster,
+        NOW_MS,
+    )
+    .expect_err("a retired member's envelope");
+    assert!(matches!(e, RingError::UnknownSigner), "{e}");
+    assert_eq!(e.code(), IdCode::KeyPossessionFailed);
+    assert_eq!(w.floor(), None);
+    still_opens(&w, 2);
+}
+
+#[test]
+fn the_floor_survives_a_recipient_key_rotation() {
+    let w = World::new("rotation");
+    still_opens(&w, 4);
+    // A new ring-recipient key (a new leaf): an older generation sealed to it is still a rollback.
+    let spki2 = w.store.generate("ring-recipient-2").unwrap();
+    let rcpt = RingRecipient {
+        store: &w.store,
+        key_name: "ring-recipient-2",
+        leaf_serial: OTHER_SERIAL,
+    };
+    let old = seal_ring(&ring(3), &spki2, OTHER_SERIAL, signer(&w.adm)).unwrap();
+    let e = install_ring(&old, &w.bundle, &rcpt, S3, RingScope::Cluster, NOW_MS)
+        .expect_err("rollback across a key rotation");
+    assert_eq!(e.code(), IdCode::FloorRollback);
+    let new = seal_ring(&ring(5), &spki2, OTHER_SERIAL, signer(&w.adm)).unwrap();
+    assert!(matches!(
+        install_ring(&new, &w.bundle, &rcpt, S3, RingScope::Cluster, NOW_MS).unwrap(),
+        RingInstall::Advanced(_)
+    ));
+    assert_eq!(w.floor(), Some(5));
 }
