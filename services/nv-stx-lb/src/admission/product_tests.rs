@@ -22,8 +22,8 @@ use nv_stx_identity::trust::{
 use nv_stx_types::id::{ClusterId, NodeId};
 use nv_stx_types::topology::ServiceRole;
 
-use super::{SERVICE_KEY_NAME, load_product};
-use crate::config::IdentityStore;
+use super::{SERVICE_KEY_NAME, load_endpoint, load_product};
+use crate::config::{EndpointStore, IdentityStore};
 
 pub(crate) const NOW_S: u64 = 1_800_000_000;
 pub(crate) const NOW_MS: u64 = NOW_S * 1000;
@@ -32,6 +32,8 @@ const LB_NODE: [u8; 16] = [0x3B; 16];
 const STORAGE_NODE: [u8; 16] = [0x3A; 16];
 const MEMBER_ID: [u8; 16] = [0x4D; 16];
 const TD: &str = "prod";
+/// P4b: the namespace endpoint alias `lb.s3` serves.
+const ALIAS: &str = "ns-a.s3.example.test";
 
 pub(crate) fn at_now() -> Option<(u64, UnixTime)> {
     Some((
@@ -210,6 +212,7 @@ impl World {
             service_cert_chain: self.dir.join("chain.pem"),
             key_store: store_dir,
             admission_result: self.dir.join("decision"),
+            endpoint: None,
         };
         self.write_bundle(&s, content);
         fs::write(&s.service_cert_chain, pki::cert_pem(&leaf)).unwrap();
@@ -221,6 +224,34 @@ impl World {
         );
         fs::write(&s.admission_result, self.sign(&self.member, &d)).unwrap();
         s
+    }
+
+    /// P4b: `s` with an `lb.s3` endpoint certificate for `ALIAS`, as `provision-identity endpoint` provisions it: a
+    /// fresh endpoint CA outside the cluster root, key `endpoint` in the lb's key store, a serverAuth leaf. Gives the
+    /// store and the endpoint CA's DER.
+    pub(crate) fn with_endpoint(&self, mut s: IdentityStore) -> (IdentityStore, Vec<u8>) {
+        let ca = pki::new_endpoint_ca(NOW_S - 3600, NOW_S + 86_400 * 30).unwrap();
+        let store = FileKeyStore::open(&s.key_store).unwrap();
+        let spki = store.generate("endpoint").unwrap();
+        let leaf = ca
+            .issue_endpoint_leaf(
+                pki::p256_point(&spki).unwrap(),
+                ALIAS,
+                NOW_S - 300,
+                NOW_S + 86_400,
+            )
+            .unwrap();
+        let ep = EndpointStore {
+            ca_spki_sha256: cert_spki_sha256(ca.cert_der()).unwrap(),
+            ca: self.dir.join("endpoint-ca.pem"),
+            cert_chain: self.dir.join("endpoint-chain.pem"),
+            key_name: "endpoint".to_owned(),
+            alias: ALIAS.to_owned(),
+        };
+        fs::write(&ep.ca, pki::cert_pem(ca.cert_der())).unwrap();
+        fs::write(&ep.cert_chain, pki::cert_pem(&leaf)).unwrap();
+        s.endpoint = Some(ep);
+        (s, ca.cert_der().to_vec())
     }
 
     /// Rewrites `s`'s bundle as `content`, signed by the root.
@@ -275,6 +306,109 @@ fn product_identity_loads_at_the_injected_time_only() {
     let e = load_product(&other, at_now, "test").unwrap_err();
     assert!(
         e.to_string().contains("identity.store.admission_result"),
+        "{e}"
+    );
+}
+
+/// The test client's clock: the injected [`NOW_S`].
+#[derive(Debug)]
+struct Fixed;
+
+impl rustls::time_provider::TimeProvider for Fixed {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(UnixTime::since_unix_epoch(core::time::Duration::from_secs(
+            NOW_S,
+        )))
+    }
+}
+
+/// An in-memory TLS 1.3 handshake: a client trusting `ca` dials `sni` against `server`. Ok when both sides finish.
+fn handshake(server: rustls::ServerConfig, ca: &[u8], sni: &str) -> Result<(), rustls::Error> {
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.to_vec())).unwrap();
+    let mut cfg = rustls::ClientConfig::builder_with_details(
+        std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        std::sync::Arc::new(Fixed),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut client = rustls::ClientConnection::new(
+        std::sync::Arc::new(cfg),
+        ServerName::try_from(sni.to_owned()).unwrap(),
+    )
+    .unwrap();
+    let mut srv = rustls::ServerConnection::new(std::sync::Arc::new(server)).unwrap();
+    for _ in 0..10 {
+        let mut buf = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut buf).unwrap();
+        }
+        if !buf.is_empty() {
+            srv.read_tls(&mut buf.as_slice()).unwrap();
+            srv.process_new_packets()?;
+        }
+        let mut buf = Vec::new();
+        while srv.wants_write() {
+            srv.write_tls(&mut buf).unwrap();
+        }
+        if !buf.is_empty() {
+            client.read_tls(&mut buf.as_slice()).unwrap();
+            client.process_new_packets()?;
+        }
+        if !client.is_handshaking() && !srv.is_handshaking() {
+            return Ok(());
+        }
+    }
+    Err(rustls::Error::General("handshake did not finish".into()))
+}
+
+/// The `tls.s3` configuration the lb serves for `s`'s endpoint (nv-stx-net's, unchanged).
+fn s3_config(s: &IdentityStore) -> rustls::ServerConfig {
+    let r = load_endpoint(s, at_now).unwrap().expect("an endpoint");
+    nv_stx_net::tls::server_config(
+        nv_stx_net::tls::TlsPolicyId::S3,
+        nv_stx_net::tls::ServerIdentity::Endpoints(std::sync::Arc::new(r)),
+    )
+    .unwrap()
+}
+
+/// P4b ALLOW: the lb's `[identity.store]` endpoint keys load the pinned endpoint certificate, which serves a TLS 1.3
+/// handshake for its alias through the `tls.s3` configuration; another alias gets no certificate (INV-NET-25). A store
+/// naming no endpoint loads none.
+#[test]
+fn the_configured_endpoint_certificate_serves_tls_for_its_alias() {
+    let w = World::new("ep-allow");
+    let base = w.lb_store(&w.content(), ServiceRole::Lb);
+    assert!(load_endpoint(&base, at_now).unwrap().is_none());
+    let (s, ca) = w.with_endpoint(base);
+    handshake(s3_config(&s), &ca, ALIAS).unwrap();
+    assert!(handshake(s3_config(&s), &ca, "ns-b.s3.example.test").is_err());
+}
+
+/// P4b DENY: a wrong endpoint CA pin, and a key name the key store does not hold, each refuse at load naming the
+/// `identity.store.*` key; so does a clock past the leaf.
+#[test]
+fn deny_a_wrong_endpoint_ca_pin_or_a_missing_endpoint_key() {
+    let w = World::new("ep-deny");
+    let (s, _) = w.with_endpoint(w.lb_store(&w.content(), ServiceRole::Lb));
+
+    let mut pin = s.clone();
+    pin.endpoint.as_mut().unwrap().ca_spki_sha256[0] ^= 1;
+    let e = load_endpoint(&pin, at_now).unwrap_err();
+    assert!(e.to_string().contains("identity.store.endpoint_ca"), "{e}");
+
+    let mut key = s.clone();
+    key.endpoint.as_mut().unwrap().key_name = "absent".to_owned();
+    let e = load_endpoint(&key, at_now).unwrap_err();
+    assert!(e.to_string().contains("identity.store.key_store"), "{e}");
+
+    let e = load_endpoint(&s, two_days_on).unwrap_err();
+    assert!(
+        e.to_string().contains("identity.store.endpoint_cert_chain"),
         "{e}"
     );
 }
