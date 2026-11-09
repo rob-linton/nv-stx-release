@@ -1122,6 +1122,7 @@ fn console_login_writes_the_token_the_next_verb_sends_it_and_logout_removes_it()
     let _ = std::fs::remove_dir_all(&d);
 }
 
+mod admins;
 mod groups;
 
 const EG: &str = "eg_00000000000000000000000001";

@@ -1187,6 +1187,22 @@ pub(crate) fn process_owns(meta: &std::fs::Metadata) -> bool {
 /// # Errors
 /// A message naming the file, never its content.
 pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    let shown = path.display();
+    let text = read_secret_file(path, owned)?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    // one line of visible ASCII: nothing in it can end the Authorization header
+    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!("{shown} must hold exactly one token line"));
+    }
+    Ok(token.to_owned())
+}
+
+/// The whole content of the secret file `path` (a token, a password), read by the token file's rules: a regular file,
+/// never a link, of mode 0600 or stricter, that `owned` accepts.
+///
+/// # Errors
+/// A message naming the file, never its content.
+pub(crate) fn read_secret_file(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
     let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
@@ -1215,12 +1231,7 @@ pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, Stri
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
-    let token = text.strip_suffix('\n').unwrap_or(&text);
-    // one line of visible ASCII: nothing in it can end the Authorization header
-    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err(format!("{shown} must hold exactly one token line"));
-    }
-    Ok(token.to_owned())
+    Ok(text)
 }
 
 /// The `Host` header for the endpoint.

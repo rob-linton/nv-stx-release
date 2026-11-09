@@ -40,6 +40,12 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
+//! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
+//! - `console administrators create <login> --role <role> --password-file <path>` and
+//!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
+//!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file; it is never on
+//!   argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
+//!   answer to either write is 12.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -172,6 +178,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `logout` (WP-D1-14 task 2): `DELETE /v1/auth/sessions/current`, then the token file is removed.
     Logout,
+    /// `console administrators create|set-role …` (WP-D1-14; [`admins`]).
+    Administrators(admins::AdministratorsCommand),
 }
 
 impl ConsoleCommand {
@@ -290,8 +298,9 @@ pub(crate) fn parse_argv_with(
     let mut if_match = None;
     // `devices set`'s repeated flags and switches, in argv order
     let mut set_flags = Vec::new();
-    // WP-D1-14 task 2: `login`'s own options
-    let (mut username, mut password_file) = (None, None);
+    // WP-D1-14 task 2: `login`'s own options; `--password-file` is also `administrators create`'s, and `--role` is
+    // that verb's alone. The password itself never comes from argv
+    let (mut username, mut password_file, mut role_flag) = (None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -331,6 +340,7 @@ pub(crate) fn parse_argv_with(
             "--reason" => &mut reason,
             "--resume" => &mut resume,
             "--if-match" => &mut if_match,
+            "--role" => &mut role_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -367,7 +377,7 @@ pub(crate) fn parse_argv_with(
             };
             ConsoleCommand::Login {
                 username: login::username(u)?,
-                password_file: password_file.map(PathBuf::from),
+                password_file: password_file.take().map(PathBuf::from),
             }
         }
         ["logout"] => ConsoleCommand::Logout,
@@ -398,6 +408,11 @@ pub(crate) fn parse_argv_with(
             resume: resume.map(str::to_owned),
         },
         ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
+        ["console", "administrators", rest @ ..] => ConsoleCommand::Administrators(admins::parse(
+            rest,
+            role_flag.take(),
+            password_file.take(),
+        )?),
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -442,17 +457,15 @@ pub(crate) fn parse_argv_with(
                  <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
-                 <text>]`, `console grants list|show <eg_id>`, `login --username <name> [--password-file <path>]` \
-                 and `logout`; node verbs need node authority"
+                 <text>]`, `console grants list|show <eg_id>`, `console administrators create|set-role …`, \
+                 `login --username <name> [--password-file <path>]` and `logout`; node verbs need node authority"
                     .to_owned(),
             );
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
-    if (username.is_some() || password_file.is_some())
-        && !matches!(command, ConsoleCommand::Login { .. })
-    {
-        return Err("--username and --password-file belong to `login` only".to_owned());
+    if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
+        return Err("--username belongs to `login` only".to_owned());
     }
     if if_match.is_some() {
         return Err(
@@ -463,6 +476,13 @@ pub(crate) fn parse_argv_with(
     if !set_flags.is_empty() {
         return Err(
             "--label, --no-labels, --group and --no-groups belong to `console devices set` only"
+                .to_owned(),
+        );
+    }
+    // `login` and `administrators create` took theirs: what is left was given to another verb
+    if role_flag.is_some() || password_file.is_some() {
+        return Err(
+            "--role belongs to `console administrators create` only, --password-file to it and `login`"
                 .to_owned(),
         );
     }
@@ -839,6 +859,9 @@ pub(crate) fn run(
         }
         // run above, before the token was read
         ConsoleCommand::Login { .. } | ConsoleCommand::Logout => return EXIT_INTERNAL,
+        ConsoleCommand::Administrators(a) => {
+            return admins::run(c, a, &host, token.as_deref(), owned, out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -926,6 +949,7 @@ pub(crate) fn run(
     }
 }
 
+mod admins;
 mod devices_set;
 mod groups;
 
