@@ -281,10 +281,19 @@ fn allow_a_verified_request_gives_the_context_and_op_and_reaches_the_handler() {
     );
 
     // DENY: the same bytes again are a replay, refused before any context exists
-    assert_eq!(
+    refused_as(
         verify_admin_request(&bytes, &e, &mut replay),
-        Err(AdminRefusal::Assertion(AssertionRefusal::Replay))
+        AdminRefusal::Assertion(AssertionRefusal::Replay),
+        "AUZ_REPLAY",
     );
+}
+
+/// A DENY: exactly `want` with its code, and no context.
+#[track_caller]
+fn refused_as(r: Result<(AdminContext, DestroyOp), AdminRefusal>, want: AdminRefusal, code: &str) {
+    let err = r.expect_err("refused");
+    assert_eq!(err, want);
+    assert_eq!(err.code(), Some(code), "{err:?}");
 }
 
 #[test]
@@ -382,25 +391,28 @@ fn deny_a_valid_assertion_attached_to_another_request() {
     let mut replay = ReplayCache::new(64);
 
     // the assertion for v1 on a request to destroy v3
-    assert_eq!(
+    refused_as(
         verify_admin_request(&request(signed.clone(), body(3)), &e, &mut replay),
-        Err(AdminRefusal::Assertion(AssertionRefusal::OpDigestMismatch))
+        AdminRefusal::Assertion(AssertionRefusal::OpDigestMismatch),
+        "AUZ_TOKEN_INVALID",
     );
     // the assertion for namespace A on a request scoped to another tenant's namespace
     let other_scope = request_msg(signed.clone(), body(1), scope_b())
         .encode_body()
         .unwrap()
         .to_vec();
-    assert_eq!(
+    refused_as(
         verify_admin_request(&other_scope, &e, &mut replay),
-        Err(AdminRefusal::Assertion(AssertionRefusal::ScopeMismatch))
+        AdminRefusal::Assertion(AssertionRefusal::ScopeMismatch),
+        "AUZ_NAMESPACE_MISMATCH",
     );
     // a KMS that is another authority is not the audience
     let mut elsewhere = e;
     elsewhere.authority_id = KeyAuthorityId::from_bytes(id16(0x0c)).unwrap();
-    assert_eq!(
+    refused_as(
         verify_admin_request(&request(signed.clone(), body(1)), &elsewhere, &mut replay),
-        Err(AdminRefusal::Assertion(AssertionRefusal::AudienceMismatch))
+        AdminRefusal::Assertion(AssertionRefusal::AudienceMismatch),
+        "AUZ_TOKEN_INVALID",
     );
 
     // PRESERVE: a refused binding spends no nonce, so the request it was minted for still verifies
@@ -485,8 +497,7 @@ fn deny_a_signer_that_is_not_a_storage_leaf_or_a_principal_without_the_role() {
     // a properly signed assertion whose principal holds only another role
     let mut reader = assertion(&body(1));
     reader.roles = ["namespace.reader".to_owned()].into_iter().collect();
-    assert_eq!(
-        refused(&request(sign(&pki.key, pki.chain(), &reader), body(1)), &e),
-        AdminRefusal::Assertion(AssertionRefusal::RoleMissing)
-    );
+    let err = refused(&request(sign(&pki.key, pki.chain(), &reader), body(1)), &e);
+    assert_eq!(err, AdminRefusal::Assertion(AssertionRefusal::RoleMissing));
+    assert_eq!(err.code(), Some("AUZ_DENIED"));
 }

@@ -2,12 +2,38 @@
 //! ALLOW on the same fixture with only the one field changed. The golden payload is spelled byte by byte here from the
 //! CDDL (`schemas/rpc/auz/kms-admin-assertion.v1.cddl`), never taken from the encoder; the audience text was computed
 //! by an independent Crockford base32 of the fixed `KeyAuthorityId` bytes.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 use super::*;
 
 const NOW: u64 = 1_793_491_200_000;
 const OP: u16 = 0x0225;
+
+/// The SEAM-14 code of every malformed payload (owner decision, 9 Nov 2026).
+const INVALID: &str = "AUZ_TOKEN_INVALID";
+
+/// A DENY: exactly `want`, with its SEAM-14 code.
+#[track_caller]
+fn denied<T: core::fmt::Debug>(r: Result<T, AssertionRefusal>, want: AssertionRefusal, code: &str) {
+    let e = r.expect_err("refused");
+    assert_eq!(e, want);
+    assert_eq!(e.code(), Some(code), "{e:?}");
+}
+
+/// `decode_payload`, asserting that any refusal carries [`INVALID`].
+#[track_caller]
+fn decoded(b: &[u8]) -> Result<KmsAdminAssertion, AssertionRefusal> {
+    let r = decode_payload(b);
+    if let Err(e) = &r {
+        assert_eq!(e.code(), Some(INVALID), "{e:?}");
+    }
+    r
+}
 
 fn authority_id() -> KeyAuthorityId {
     KeyAuthorityId::from_bytes([0x44; 16]).unwrap()
@@ -126,16 +152,17 @@ fn with_field(key: u64, value: DValue) -> Vec<u8> {
 
 #[test]
 fn a_malformed_payload_is_refused_whole() {
-    let malformed = |b: &[u8]| matches!(decode_payload(b), Err(AssertionRefusal::Malformed(_)));
+    // every refusal here is AUZ_TOKEN_INVALID (`decoded` asserts it)
+    let malformed = |b: &[u8]| matches!(decoded(b), Err(AssertionRefusal::Malformed(_)));
     // PRESERVE: the golden decodes
     assert!(!malformed(&golden_bytes()));
     // DENY: an unknown key
     assert_eq!(
-        decode_payload(&with_field(13, DValue::Uint(1))),
+        decoded(&with_field(13, DValue::Uint(1))),
         Err(AssertionRefusal::Malformed("unknown key"))
     );
     assert_eq!(
-        decode_payload(&with_field(0, DValue::Uint(1))),
+        decoded(&with_field(0, DValue::Uint(1))),
         Err(AssertionRefusal::Malformed("unknown key"))
     );
     // DENY: a duplicate key (spelled by hand: the encoder refuses to write one)
@@ -146,34 +173,34 @@ fn a_malformed_payload_is_refused_whole() {
     assert!(malformed(&dup));
     // DENY: a wrong type
     assert_eq!(
-        decode_payload(&with_field(K_OP, DValue::text("549"))),
+        decoded(&with_field(K_OP, DValue::text("549"))),
         Err(AssertionRefusal::Malformed("op"))
     );
     assert_eq!(
-        decode_payload(&with_field(K_OP, DValue::Uint(0x1_0000))),
+        decoded(&with_field(K_OP, DValue::Uint(0x1_0000))),
         Err(AssertionRefusal::Malformed("op"))
     );
     assert_eq!(
-        decode_payload(&with_field(K_NONCE, DValue::Bytes(vec![0x88; 15]))),
+        decoded(&with_field(K_NONCE, DValue::Bytes(vec![0x88; 15]))),
         Err(AssertionRefusal::Malformed("nonce"))
     );
     // DENY: ttl_ms outside 1..=60000, paired with the bound itself accepted (the golden's 60000)
     assert_eq!(
-        decode_payload(&with_field(K_TTL_MS, DValue::Uint(60_001))),
+        decoded(&with_field(K_TTL_MS, DValue::Uint(60_001))),
         Err(AssertionRefusal::Malformed("ttl_ms"))
     );
     assert_eq!(
-        decode_payload(&with_field(K_TTL_MS, DValue::Uint(0))),
+        decoded(&with_field(K_TTL_MS, DValue::Uint(0))),
         Err(AssertionRefusal::Malformed("ttl_ms"))
     );
     // DENY: console authority (wire value 3) and a zero ID
     let console = DValue::Array(vec![DValue::Uint(3), DValue::Bytes(vec![1; 16])]);
     assert_eq!(
-        decode_payload(&with_field(K_AUTHORITY, console)),
+        decoded(&with_field(K_AUTHORITY, console)),
         Err(AssertionRefusal::Malformed("authority"))
     );
     assert_eq!(
-        decode_payload(&with_field(K_PRINCIPAL_ID, DValue::Bytes(vec![0; 16]))),
+        decoded(&with_field(K_PRINCIPAL_ID, DValue::Bytes(vec![0; 16]))),
         Err(AssertionRefusal::Malformed("principal_id"))
     );
     // DENY: roles unsorted, duplicated, empty or outside the grammar
@@ -185,13 +212,13 @@ fn a_malformed_payload_is_refused_whole() {
     ] {
         let v = DValue::Array(roles.into_iter().map(DValue::text).collect());
         assert_eq!(
-            decode_payload(&with_field(K_ROLES, v)),
+            decoded(&with_field(K_ROLES, v)),
             Err(AssertionRefusal::Malformed("roles"))
         );
     }
     // DENY: an audience that is not kms:<canonical KeyAuthorityId>
     assert_eq!(
-        decode_payload(&with_field(
+        decoded(&with_field(
             K_AUDIENCE,
             DValue::text("kms:KA_248H248H248H248H248H248H24")
         )),
@@ -203,7 +230,7 @@ fn a_malformed_payload_is_refused_whole() {
     };
     m.retain(|(k, _)| *k != DValue::Uint(K_NONCE));
     assert_eq!(
-        decode_payload(&encode(&DValue::Map(m)).unwrap()),
+        decoded(&encode(&DValue::Map(m)).unwrap()),
         Err(AssertionRefusal::Malformed("nonce"))
     );
     // DENY: trailing bytes, truncation and a non-canonical head
@@ -217,7 +244,7 @@ fn a_malformed_payload_is_refused_whole() {
     assert!(malformed(&long_head));
     // DENY: an oversize payload, before any decode
     assert_eq!(
-        decode_payload(&vec![0xa0; PAYLOAD_CAP + 1]),
+        decoded(&vec![0xa0; PAYLOAD_CAP + 1]),
         Err(AssertionRefusal::Malformed("payload too large"))
     );
 }
@@ -226,22 +253,25 @@ fn a_malformed_payload_is_refused_whole() {
 fn the_encoder_never_writes_what_the_decoder_refuses() {
     let mut a = golden();
     a.ttl_ms = MAX_TTL_MS + 1;
-    assert_eq!(
+    denied(
         encode_payload(&a),
-        Err(AssertionRefusal::Malformed("ttl_ms"))
+        AssertionRefusal::Malformed("ttl_ms"),
+        INVALID,
     );
     let mut a = golden();
     a.roles.clear();
-    assert_eq!(
+    denied(
         encode_payload(&a),
-        Err(AssertionRefusal::Malformed("roles"))
+        AssertionRefusal::Malformed("roles"),
+        INVALID,
     );
     let mut a = golden();
     a.authority =
         AuthorityScope::Console(nv_stx_types::id::ConsoleId::from_bytes([1; 16]).unwrap());
-    assert_eq!(
+    denied(
         encode_payload(&a),
-        Err(AssertionRefusal::Malformed("authority"))
+        AssertionRefusal::Malformed("authority"),
+        INVALID,
     );
 }
 
@@ -290,33 +320,37 @@ fn each_payload_check_refuses_with_only_its_field_wrong() {
     let other = KeyAuthorityId::from_bytes([0x45; 16]).unwrap();
     let mut a = valid();
     a.audience = audience_for(&other);
-    assert_eq!(
+    denied(
         check(&a, &exp, Some(NOW)),
-        Err(AssertionRefusal::AudienceMismatch)
+        AssertionRefusal::AudienceMismatch,
+        INVALID,
     );
     // step 2: another op, and the digest of another body (replayed onto another request)
     let mut a = valid();
     a.op = 0x0222;
-    assert_eq!(
+    denied(
         check(&a, &exp, Some(NOW)),
-        Err(AssertionRefusal::OpMismatch)
+        AssertionRefusal::OpMismatch,
+        INVALID,
     );
     let other_body = Expected {
         op_body: b"another op-0x0225 body",
         ..exp
     };
-    assert_eq!(
+    denied(
         check(&valid(), &other_body, Some(NOW)),
-        Err(AssertionRefusal::OpDigestMismatch)
+        AssertionRefusal::OpDigestMismatch,
+        INVALID,
     );
     // step 3: authority, scope and approval of another request
     let node = Expected {
         authority: AuthorityScope::Node(NodeId::from_bytes([0x33; 16]).unwrap()),
         ..exp
     };
-    assert_eq!(
+    denied(
         check(&valid(), &node, Some(NOW)),
-        Err(AssertionRefusal::AuthorityMismatch)
+        AssertionRefusal::AuthorityMismatch,
+        INVALID,
     );
     let other_ns = Expected {
         scope: AssertionScope::Namespace(NamespaceScope {
@@ -325,45 +359,52 @@ fn each_payload_check_refuses_with_only_its_field_wrong() {
         }),
         ..exp
     };
-    assert_eq!(
+    denied(
         check(&valid(), &other_ns, Some(NOW)),
-        Err(AssertionRefusal::ScopeMismatch)
+        AssertionRefusal::ScopeMismatch,
+        "AUZ_NAMESPACE_MISMATCH",
     );
     let fleet = Expected {
         scope: AssertionScope::Fleet,
         ..exp
     };
-    assert_eq!(
+    denied(
         check(&valid(), &fleet, Some(NOW)),
-        Err(AssertionRefusal::ScopeMismatch)
+        AssertionRefusal::ScopeMismatch,
+        "AUZ_NAMESPACE_MISMATCH",
     );
     let approved = Expected {
         approval_id: Some(KmsApprovalId::from_bytes([0x0b; 16]).unwrap()),
         ..exp
     };
-    assert_eq!(
+    denied(
         check(&valid(), &approved, Some(NOW)),
-        Err(AssertionRefusal::ApprovalMismatch)
+        AssertionRefusal::ApprovalMismatch,
+        INVALID,
     );
     // step 4: untrusted time, not yet valid, expired at exactly issued_at + ttl
-    assert_eq!(
+    denied(
         check(&valid(), &exp, None),
-        Err(AssertionRefusal::TimeUntrusted)
+        AssertionRefusal::TimeUntrusted,
+        "AUZ_TIME_UNTRUSTED",
     );
-    assert_eq!(
+    denied(
         check(&valid(), &exp, Some(NOW - 1)),
-        Err(AssertionRefusal::NotYetValid)
+        AssertionRefusal::NotYetValid,
+        "AUZ_TOKEN_EXPIRED",
     );
-    assert_eq!(
+    denied(
         check(&valid(), &exp, Some(NOW + 60_000)),
-        Err(AssertionRefusal::Expired)
+        AssertionRefusal::Expired,
+        "AUZ_TOKEN_EXPIRED",
     );
     // step 6: a key admin's op asserted for a KMS admin only (storage and key administration stay separate)
     let mut a = valid();
     a.roles = ["system.kms-admin".to_owned()].into_iter().collect();
-    assert_eq!(
+    denied(
         check(&a, &exp, Some(NOW)),
-        Err(AssertionRefusal::RoleMissing)
+        AssertionRefusal::RoleMissing,
+        "AUZ_DENIED",
     );
 }
 
@@ -374,9 +415,10 @@ fn a_nonce_is_accepted_once_within_its_lifetime() {
     let mut cache = ReplayCache::new(16);
     assert_eq!(check_payload(&valid(), &exp, Some(NOW), &mut cache), Ok(()));
     // DENY: the same assertion again, later in its lifetime
-    assert_eq!(
+    denied(
         check_payload(&valid(), &exp, Some(NOW + 10), &mut cache),
-        Err(AssertionRefusal::Replay)
+        AssertionRefusal::Replay,
+        "AUZ_REPLAY",
     );
     // PRESERVE: another nonce
     let mut fresh = valid();
@@ -392,9 +434,10 @@ fn a_nonce_is_accepted_once_within_its_lifetime() {
         op_body: b"x",
         ..exp
     };
-    assert_eq!(
+    denied(
         check_payload(&third, &other_body, Some(NOW), &mut cache),
-        Err(AssertionRefusal::OpDigestMismatch)
+        AssertionRefusal::OpDigestMismatch,
+        INVALID,
     );
     assert_eq!(check_payload(&third, &exp, Some(NOW), &mut cache), Ok(()));
 }
@@ -408,9 +451,11 @@ fn a_full_cache_refuses_rather_than_forgetting_a_live_nonce() {
     let mut b = valid();
     b.nonce = [0x99; 16];
     // DENY: the one slot holds a live nonce
-    assert_eq!(
+    // fail closed: a refusal, never an admit
+    denied(
         check_payload(&b, &exp, Some(NOW + 1), &mut cache),
-        Err(AssertionRefusal::ReplayCacheFull)
+        AssertionRefusal::ReplayCacheFull,
+        "AUZ_DEPENDENCY_UNAVAILABLE",
     );
     // PRESERVE: once the first assertion has expired its slot is free (b is still inside its own lifetime)
     let mut late = b.clone();
@@ -423,25 +468,46 @@ fn a_full_cache_refuses_rather_than_forgetting_a_live_nonce() {
 }
 
 #[test]
-fn only_the_time_refusal_has_a_code_named_by_section_3_20_1() {
-    assert_eq!(
-        AssertionRefusal::TimeUntrusted.code(),
-        Some("AUZ_TIME_UNTRUSTED")
-    );
-    for r in [
-        AssertionRefusal::Malformed("x"),
-        AssertionRefusal::AudienceMismatch,
-        AssertionRefusal::OpMismatch,
-        AssertionRefusal::OpDigestMismatch,
-        AssertionRefusal::AuthorityMismatch,
-        AssertionRefusal::ScopeMismatch,
-        AssertionRefusal::ApprovalMismatch,
-        AssertionRefusal::NotYetValid,
-        AssertionRefusal::Expired,
-        AssertionRefusal::Replay,
-        AssertionRefusal::ReplayCacheFull,
-        AssertionRefusal::RoleMissing,
-    ] {
-        assert_eq!(r.code(), None, "{r:?}");
+fn every_refusal_has_its_code_and_every_code_is_registered() {
+    // the SEAM-14 owner's mapping of 9 Nov 2026 (plus §3.20.1's own AUZ_TIME_UNTRUSTED), spelled independently of
+    // `code()`, with the ordinals `schemas/errors/auz.v1.toml` gives them
+    let mapping = [
+        (AssertionRefusal::Malformed("x"), "AUZ_TOKEN_INVALID", 7),
+        (AssertionRefusal::AudienceMismatch, "AUZ_TOKEN_INVALID", 7),
+        (AssertionRefusal::OpMismatch, "AUZ_TOKEN_INVALID", 7),
+        (AssertionRefusal::OpDigestMismatch, "AUZ_TOKEN_INVALID", 7),
+        (AssertionRefusal::AuthorityMismatch, "AUZ_TOKEN_INVALID", 7),
+        (AssertionRefusal::ApprovalMismatch, "AUZ_TOKEN_INVALID", 7),
+        (AssertionRefusal::TimeUntrusted, "AUZ_TIME_UNTRUSTED", 10),
+        (AssertionRefusal::NotYetValid, "AUZ_TOKEN_EXPIRED", 8),
+        (AssertionRefusal::Expired, "AUZ_TOKEN_EXPIRED", 8),
+        (AssertionRefusal::Replay, "AUZ_REPLAY", 6),
+        (
+            AssertionRefusal::ReplayCacheFull,
+            "AUZ_DEPENDENCY_UNAVAILABLE",
+            23,
+        ),
+        (AssertionRefusal::RoleMissing, "AUZ_DENIED", 16),
+        (
+            AssertionRefusal::ScopeMismatch,
+            "AUZ_NAMESPACE_MISMATCH",
+            13,
+        ),
+    ];
+    let registry = include_str!("../../../../schemas/errors/auz.v1.toml");
+    for (refusal, name, ordinal) in mapping {
+        assert_eq!(refusal.code(), Some(name), "{refusal:?}");
+        let at = registry
+            .find(&format!("name           = \"{name}\""))
+            .unwrap_or_else(|| panic!("{name} not registered"));
+        let next = registry[at..]
+            .lines()
+            .find(|l| l.starts_with("ordinal"))
+            .unwrap();
+        assert_eq!(
+            next.split('=').nth(1).unwrap().trim(),
+            ordinal.to_string(),
+            "{name}"
+        );
     }
 }

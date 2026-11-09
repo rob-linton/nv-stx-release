@@ -184,7 +184,9 @@ pub fn verify_admin_request(
         .check_lifetime(&signer_env, expires)
         .map_err(AdminRefusal::Signer)?;
     // Step 4. SEAM-22 INV-KMS-22: bound to this exact request (op, op_body, authority, scope, approval), unexpired,
-    // unreplayed, and naming the op's role
+    // unreplayed, and naming the op's role. `op_digest` is checked over `op_body` exactly as received, never over a
+    // re-encoding of the decoded body: the protobuf `KeyDestructionBody` (not §3.19's "DM-CBE"; SEAM-22 owner
+    // decision, 9 Nov 2026) is decoded only in step 5, after these bytes are bound
     let expected = Expected {
         authority_id: &env.authority_id,
         op: req.op_code(),
