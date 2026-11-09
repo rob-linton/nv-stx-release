@@ -228,7 +228,12 @@ impl LimitsAnswer {
             return Err(ShapeReject::shape(OP, "terms outside 1..=26 bytes"));
         }
         for (i, (s, d, _)) in self.terms.iter().enumerate() {
-            if self.terms[..i].iter().any(|(s2, d2, _)| s2 == s && d2 == d) {
+            if self
+                .terms
+                .iter()
+                .take(i)
+                .any(|(s2, d2, _)| s2 == s && d2 == d)
+            {
                 return Err(ShapeReject::shape(OP, "a scope's dimension named twice"));
             }
         }

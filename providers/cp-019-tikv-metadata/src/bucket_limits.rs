@@ -85,7 +85,6 @@ pub struct LimitsWritten {
 /// The registered refusal of a change whose encoding or form is refused (`ADM_LIMIT_ENCODING_INVALID`, a 400). An
 /// unknown dimension name is refused here too: SEAM-21 §6.1 classifies `ADM_DIMENSION_UNKNOWN` as
 /// `dependency_unavailable` (a 503, a binary that cannot read a stored dimension), never a caller's typo.
-#[must_use]
 pub fn patch_error(e: PatchError) -> MdError {
     // the kind of encoding fault names itself; no request bytes are logged
     tracing::debug!(fault = ?e, "bucket limits change refused");
@@ -93,7 +92,6 @@ pub fn patch_error(e: PatchError) -> MdError {
 }
 
 /// The registered refusal of a well-formed change the registry does not accept.
-#[must_use]
 pub fn patch_refusal(r: PatchRefusal) -> MdError {
     match r {
         // SEAM-21 INV-ADM-17: a dimension this binary does not enforce never accepts a ceiling ([ARCH] ADMIN §6 L210)

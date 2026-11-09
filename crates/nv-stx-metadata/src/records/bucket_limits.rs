@@ -91,7 +91,7 @@ impl Body for BucketLimitsDocument {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::super::publication::{decode_body, encode_body};
     use super::*;
