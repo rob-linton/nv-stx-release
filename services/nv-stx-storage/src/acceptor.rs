@@ -2,8 +2,10 @@
 //! `PLANS/implementation/notes/D36-D9-1b-storage-acceptor-plan.md` §1-§7; the operator's directive of 3 November 2026
 //! 22:1x: the lb's READY needs one completed nvrpc/1 session to storage).
 //!
-//! Only in a `bed-file-identity` build. A production build has no service identity source yet, so it keeps D9-1a's
-//! accept-and-close (fail closed). Per connection, in order (SEAM-08 §3.6 rules 8-15 through `machine::Session`, never
+//! Built in every build (P3a of the product data path). Storage's [`Identity`] comes from the bed's `identity.files`
+//! (a `bed-file-identity` build) or from the product `identity.store` ([`Identity::load_product`]: the signed SEAM-13
+//! §3.4 trust bundle). A product start runs no acceptor until SEAM-06 trusted time exists (P8): `serve` refuses a
+//! configured store (78, OD-LK-25) and otherwise keeps D9-1a's accept-and-close (fail closed). Per connection, in order (SEAM-08 §3.6 rules 8-15 through `machine::Session`, never
 //! re-implemented; SEAM-13 0.23 §3.15a "Symmetric bed checks"):
 //!
 //! 1. `SO_PEERCRED`: the peer runs as storage's own uid, else close with no bytes ([`admit_peer`]); at most
@@ -36,13 +38,21 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
 use nv_stx_errors::{NvStxError, auz, err, id, registry};
 use nv_stx_identity::cert::{self, CertificateDer, KeyUsage, TrustAnchor, UnixTime};
-use nv_stx_identity::decision::signers::{AdmissionSigners, decode_admission_signers};
-use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_identity::decision::signers::decode_admission_signers;
+use nv_stx_identity::decision::{
+    DecisionKind, MemberKey, VerifiedDecision, VerifyContext, verify_decision,
+};
 use nv_stx_identity::evidence::IdCode;
-use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_identity::keystore::Pkcs8KeyStore;
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
+use nv_stx_identity::service_identity::{self, ServiceIdentitySource};
+use nv_stx_identity::trust::{Capability, Plane, cert_spki_sha256};
 use nv_stx_rpc::exec::{ExecError, service};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
@@ -67,8 +77,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 
-use crate::config::{FeedConfig, IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
-use nv_stx_identity::revocation::client::{self, FeedClient, FeedClientConfig, FeedMember};
+#[cfg(feature = "bed-file-identity")]
+use crate::config::{FeedConfig, IdentityFiles};
+use crate::config::{IdentityStore, KeyFileFacts, TopologyValues, check_key_facts};
+use nv_stx_identity::revocation::client::FeedClient;
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_identity::revocation::client::{self, FeedClientConfig, FeedMember};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
 /// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
@@ -76,6 +90,7 @@ pub(crate) const MAX_SESSIONS: usize = 40;
 /// The key name of storage's file-backed service key in its one-key store.
 const KEY_NAME: &str = "storage-service";
 /// SEAM-13 §3.15a: until a `TrustBundle` exists both sides send and sign with trust-bundle generation 1.
+#[cfg(feature = "bed-file-identity")]
 const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The audience a service decision on the nvrpc/1 plane lists (SEAM-13 §3.15a).
 const PEER_AUDIENCE: &str = "peers";
@@ -112,9 +127,13 @@ fn refused(what: &str, why: impl core::fmt::Display) -> IdentityRefused {
     IdentityRefused(format!("{what}: {why}"))
 }
 
+/// The clock an identity checks validity against: Unix milliseconds and webpki's time. The bed's is
+/// [`bed_system_clock`]; a product identity takes SEAM-06 trusted time from its caller (P8), never the system clock.
+pub(crate) type Clock = fn() -> (u64, UnixTime);
+
 /// The bed's system clock (SEAM-13 0.23 §3.15a "Bed-only exception, the system clock"): Unix milliseconds and
-/// webpki's time. Only in a `bed-file-identity` build (this module exists only there); a production build uses SEAM-06
-/// `TrustedTime` with no fallback.
+/// webpki's time. Only in a `bed-file-identity` build; a production build uses SEAM-06 `TrustedTime` with no fallback.
+#[cfg(feature = "bed-file-identity")]
 #[allow(
     clippy::disallowed_methods,
     reason = "SEAM-13 §3.15a: the bed-only system clock; production uses TrustedTime"
@@ -199,15 +218,45 @@ pub(crate) struct ServiceAnchors(pub(crate) Vec<Vec<u8>>);
 #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
 pub(crate) struct MetaAnchors(pub(crate) Vec<Vec<u8>>);
 
-/// Storage's verified bed identity, loaded once before READY (plan §2).
-pub(crate) struct BedIdentity {
+/// What storage trusts a peer's decision under: the trust domain and cluster, the verifier members' decision keys
+/// (uncompressed P-256 points), and whether a development decision is refused. From the bed's signers file
+/// (`identity.files`) or from the signed trust bundle (`identity.store`, P3a of the product data path).
+#[derive(Clone, Debug)]
+pub(crate) struct PeerTrust {
+    trust_domain: String,
+    cluster_id: [u8; 16],
+    members: Vec<([u8; 16], Vec<u8>)>,
+    require_production: bool,
+}
+
+impl PeerTrust {
+    fn member_keys(&self) -> Vec<MemberKey<'_>> {
+        self.members
+            .iter()
+            .map(|(id, point)| MemberKey {
+                member_id: *id,
+                public_key: point,
+            })
+            .collect()
+    }
+}
+
+/// Storage's verified identity, loaded once before READY (plan §2): from the bed's `identity.files` or, in every
+/// build, from the product `identity.store` (the signed trust bundle, P2/P3a of the product data path).
+pub(crate) struct Identity {
     chain: Vec<Vec<u8>>,
     anchors: Vec<TrustAnchor<'static>>,
     service_anchors: ServiceAnchors,
     meta_anchors: MetaAnchors,
     /// Shared with the T1 audit sealer (WP-D0-11 (e) slice 2c-2), which signs with the same `svc` leaf key.
-    keystore: Arc<Pkcs8KeyStore>,
-    signers: AdmissionSigners,
+    keystore: Arc<dyn ServiceKeyStore + Send + Sync>,
+    peers: PeerTrust,
+    /// The trust-bundle generation storage signs and sends (SEAM-08 HELLO key `trust_bundle_generation`).
+    bundle_generation: u64,
+    /// The time every validity check reads (§3.15a's bed clock, or the product's trusted time).
+    clock: Clock,
+    /// How the clock is named in logs.
+    clock_label: &'static str,
     admission_result: Vec<u8>,
     admission_id: [u8; 16],
     admission_generation: u64,
@@ -217,7 +266,7 @@ pub(crate) struct BedIdentity {
     device_admission: [u8; 16],
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     service_key_spki_sha256: [u8; 32],
-    /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`BedIdentity::start_feed`]).
+    /// S4.17 (a1): the verifier's revocation feed, when `[identity.feed]` is configured ([`Identity::start_feed`]).
     feed: Option<BedFeed>,
 }
 
@@ -229,14 +278,15 @@ struct BedFeed {
 
 /// The feed client's clock: [`bed_system_clock`], the named bed stand-in for SEAM-06 trusted time (SEAM-13 §3.15a's
 /// bed-only system clock). A production consumer passes `QualifiedNow.upper`.
+#[cfg(feature = "bed-file-identity")]
 fn bed_feed_clock() -> u64 {
     bed_system_clock().0
 }
 
-impl core::fmt::Debug for BedIdentity {
+impl core::fmt::Debug for Identity {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // SEAM-13 INV-ID-14: no key material; the admission names only
-        f.debug_struct("BedIdentity")
+        f.debug_struct("Identity")
             .field("certificates", &self.chain.len())
             .field("anchors", &self.anchors.len())
             .field("admission_generation", &self.admission_generation)
@@ -244,10 +294,11 @@ impl core::fmt::Debug for BedIdentity {
     }
 }
 
-impl BedIdentity {
+impl Identity {
     /// Loads and checks storage's own bed identity (SEAM-13 0.23 §3.15a load-time check, refusal-only): the signers
     /// file decodes; the trust bundle gives anchors; the key's SPKI is the leaf's (A4); storage's own decision verifies
     /// bound to its own leaf with role `Storage`; the `admission_ref` is derived from it, never configured.
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn load(files: &IdentityFiles) -> Result<Self, IdentityRefused> {
         let signers_bytes = read_identity_file(
             &files.admission_signers,
@@ -379,13 +430,27 @@ impl BedIdentity {
             clock = "system-bed",
             "storage admission decision verified at load (refusal-only precheck)"
         );
+        let peers = PeerTrust {
+            trust_domain: signers.trust_domain().to_owned(),
+            cluster_id: *signers.cluster_id(),
+            members: signers
+                .member_keys()
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            // SEAM-13 INV-ID-56: the bed's signers file is a dev-* trust root; its decisions are development ones
+            require_production: false,
+        };
         Ok(Self {
             chain,
             anchors,
             service_anchors,
             meta_anchors,
             keystore: Arc::new(keystore),
-            signers,
+            peers,
+            bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            clock: bed_system_clock,
+            clock_label: "system-bed",
             admission_result,
             admission_id,
             admission_generation,
@@ -396,10 +461,105 @@ impl BedIdentity {
         })
     }
 
+    /// P3a of the product data path: loads and checks storage's own product identity from `[identity.store]` at `clock`'s
+    /// time (SEAM-13 §3.4; `nv_stx_identity::service_identity::load`, refusal-only): the bundle under the pinned root,
+    /// storage's chain to its svc plane, the key store's key the leaf's (A4), its decision under the bundle's
+    /// admission-sign members for role `Storage`. Peers are then checked against the same bundle: the svc plane minus
+    /// retired CAs, the admission-sign members, and production decisions outside a `dev-*` domain. `clock` is SEAM-06
+    /// trusted time (P8); until P8 only tests call this, and a start with `[identity.store]` refuses (`serve`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn load_product(
+        store: &IdentityStore,
+        clock: Clock,
+        clock_label: &'static str,
+    ) -> Result<Self, IdentityRefused> {
+        let (now_ms, _) = clock();
+        let src = ServiceIdentitySource {
+            root_spki_sha256: store.root_spki_sha256,
+            trust_bundle: store.trust_bundle.clone(),
+            service_cert_chain: store.service_cert_chain.clone(),
+            key_store: store.key_store.clone(),
+            key_name: KEY_NAME.to_owned(),
+            admission_result: store.admission_result.clone(),
+            // a named residual: the held generation is not persisted yet (p3-plan "Config")
+            min_bundle_generation: 0,
+        };
+        // SEAM-13 INV-ID-56: the product trust root is the signed bundle under the pinned root
+        let si = service_identity::load(&src, ServiceRole::Storage, now_ms)
+            .map_err(|e| IdentityRefused(format!("identity.store.{}: {}", e.input, e.reason)))?;
+        let bundle = si.bundle();
+        let content = bundle.content();
+        // SEAM-13 INV-ID-12: a retired CA anchors no peer (plane_anchors drops it)
+        let anchors = bundle
+            .plane_anchors(Plane::Svc)
+            .map_err(|c| refused("identity.store.trust_bundle", c.as_str()))?;
+        let live = |plane: Plane| -> Vec<Vec<u8>> {
+            bundle
+                .plane(plane)
+                .iter()
+                .filter(|c| cert_spki_sha256(c).is_some_and(|d| !content.retired.contains(&d)))
+                .cloned()
+                .collect()
+        };
+        let chain = si.chain().to_vec();
+        let leaf = chain
+            .first()
+            .ok_or_else(|| refused("identity.store.service_cert_chain", "no certificate"))?;
+        // the store is reopened to share its key with the audit sealer; A4 is checked again on the reopened store
+        let keystore = FileKeyStore::open(&store.key_store)
+            .map_err(|e| refused("identity.store.key_store", e))?;
+        let key_spki = keystore
+            .public_key_spki(KEY_NAME)
+            .map_err(|e| refused("identity.store.key_store", e))?;
+        // SEAM-13 INV-ID-57: A4 on the store storage signs with
+        if peer_binding::leaf_spki(leaf).as_deref() != Some(key_spki.as_slice()) {
+            return Err(refused(
+                "identity.store.key_store",
+                "its public key is not the service certificate's",
+            ));
+        }
+        let peers = PeerTrust {
+            trust_domain: bundle.trust_domain().to_owned(),
+            cluster_id: bundle.cluster_id(),
+            members: bundle
+                .member_keys(Capability::AdmissionSign)
+                .iter()
+                .map(|k| (k.member_id, k.public_key.to_vec()))
+                .collect(),
+            // SEAM-13 INV-ID-17: a development decision only in a dev-* domain
+            require_production: !names::is_dev_trust_domain(bundle.trust_domain()),
+        };
+        tracing::info!(
+            generation = si.admission_generation(),
+            bundle_generation = bundle.generation(),
+            clock = clock_label,
+            "storage product identity verified at load (refusal-only precheck)"
+        );
+        Ok(Self {
+            anchors,
+            service_anchors: ServiceAnchors(live(Plane::Svc)),
+            meta_anchors: MetaAnchors(live(Plane::Meta)),
+            keystore: Arc::new(keystore),
+            peers,
+            bundle_generation: bundle.generation(),
+            clock,
+            clock_label,
+            admission_result: si.admission_result().to_vec(),
+            admission_id: si.admission_id(),
+            admission_generation: si.admission_generation(),
+            node_id: *si.node_id().as_bytes(),
+            device_admission: si.device_admission(),
+            service_key_spki_sha256: si.service_key_spki_sha256(),
+            feed: None,
+            chain,
+        })
+    }
+
     /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) on `verifier.api` with
     /// storage's own `svc` leaf and key, the trust bundle's anchors for the verifier's leaf, and the signers file's
     /// member keys for the feed's signature. From then on [`verify_lb`] refuses a revoked lb decision and, while the feed
     /// is stale, every new session. Time is [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
+    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
         let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
         let tls = client::svc_leaf_client_config(
@@ -407,23 +567,24 @@ impl BedIdentity {
             KEY_NAME,
             &self.chain,
             self.anchors.clone(),
-            self.signers.trust_domain(),
+            &self.peers.trust_domain,
         )
         .map_err(|e| refused("identity.feed", e))?;
+        // the bed's signers file names one key set for decisions and the feed alike (SEAM-13 §3.15a)
         let members = self
-            .signers
-            .member_keys()
+            .peers
+            .members
             .iter()
-            .map(|k| FeedMember {
-                member_id: k.member_id,
-                public_key: k.public_key.to_vec(),
+            .map(|(id, point)| FeedMember {
+                member_id: *id,
+                public_key: point.clone(),
             })
             .collect();
         let client = FeedClient::spawn(FeedClientConfig {
             verifier: cfg.verifier,
             tls,
             members,
-            trust_domain: self.signers.trust_domain().to_owned(),
+            trust_domain: self.peers.trust_domain.clone(),
             cluster_id: cfg.cluster_id,
             max_skew_ms: cfg.max_skew_ms,
             now_ms: bed_feed_clock,
@@ -470,7 +631,7 @@ impl BedIdentity {
     /// all-zero cluster id.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn cluster(&self) -> Option<nv_stx_types::id::ClusterId> {
-        nv_stx_types::id::ClusterId::from_bytes(*self.signers.cluster_id()).ok()
+        nv_stx_types::id::ClusterId::from_bytes(self.peers.cluster_id).ok()
     }
 
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer's signing key (SEAM-13 §3.19.2 `audit-seal`): storage's own `svc`
@@ -507,6 +668,88 @@ impl BedIdentity {
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn node_id(&self) -> [u8; 16] {
         self.node_id
+    }
+
+    /// A service decision (`admission_result`) under this identity's peer trust at `now_ms`, bound to the leaf whose SPKI
+    /// digest is `presented_spki_sha256`: the members' signature, trust domain, cluster, audience, validity, production
+    /// outside `dev-*`, and, with a feed, not revoked while the feed is fresh on the same reading.
+    fn verify_service_decision(
+        &self,
+        admission_result: &[u8],
+        presented_spki_sha256: Option<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<VerifiedDecision, IdCode> {
+        let keys = self.peers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let ctx = VerifyContext {
+            trust_domain: &self.peers.trust_domain,
+            cluster_id: self.peers.cluster_id,
+            audience: PEER_AUDIENCE,
+            expected_kind: DecisionKind::Service,
+            now_ms,
+            member_keys: &keys,
+            // SEAM-13 INV-ID-17: outside a dev-* domain a development decision is refused (the bed's is always dev-*)
+            require_production: self.peers.require_production,
+            // SEAM-13 INV-ID-56: no per-decision callback; with `[identity.feed]` the feed's entries apply below
+            // (S4.17 (a1))
+            is_revoked: &never,
+            presented_spki_sha256,
+        };
+        match &self.feed {
+            None => verify_decision(admission_result, &ctx).map_err(|e| e.code()),
+            // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and
+            // only while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a
+            // session already Ready is never re-checked here, so it continues)
+            Some(f) => f.client.with_view(|view| {
+                if view.is_fresh(now_ms, f.max_staleness_ms) {
+                    view.verify_decision(admission_result, &ctx)
+                        .map_err(|e| e.code())
+                } else {
+                    Err(IdCode::RevocationFeedStale)
+                }
+            }),
+        }
+    }
+
+    /// #1745 M4 (SEAM-14 ruling): storage's own admission, verified again now, for the recovery mint and grant
+    /// (`RecoveryLive::admission`, wired by P3b): its decision under the peer trust at this identity's clock, bound to its
+    /// own leaf, role `Storage`, and still the admission it loaded with. An expired, revoked (with a feed) or stale-feed
+    /// admission is `Err`, and the mint is refused.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn own_admission_now(&self) -> Result<nv_stx_types::context::AdmissionRef, IdCode> {
+        let (now_ms, _) = (self.clock)();
+        let leaf = self.chain.first().ok_or(IdCode::CertChainInvalid)?;
+        // SEAM-13 INV-ID-57: the decision bound to storage's own leaf, on the same clock as every peer check
+        let v = self.verify_service_decision(
+            &self.admission_result,
+            peer_binding::leaf_spki_sha256(leaf),
+            now_ms,
+        )?;
+        let c = &v.decision.common;
+        let storage = v
+            .decision
+            .service
+            .as_ref()
+            .is_some_and(|s| s.role == u64::from(STORAGE_ROLE));
+        if !storage
+            || c.admission_id != self.admission_id
+            || c.generation != self.admission_generation
+            || c.node_id != self.node_id
+        {
+            return Err(IdCode::AdmissionMissing);
+        }
+        Ok(nv_stx_types::context::AdmissionRef {
+            admission: nv_stx_types::id::AdmissionId::from_bytes(self.admission_id)
+                .map_err(|_| IdCode::AdmissionMissing)?,
+            generation: nv_stx_types::generation::AdmissionGeneration::new(
+                self.admission_generation,
+            )
+            .ok_or(IdCode::AdmissionMissing)?,
+            service: ServiceInstanceRef {
+                node: NodeId::from_bytes(self.node_id).map_err(|_| IdCode::AdmissionMissing)?,
+                role: ServiceRole::Storage,
+            },
+        })
     }
 
     fn admission_ref(&self) -> proto::AdmissionRef {
@@ -599,7 +842,7 @@ pub(crate) type MetaDone = Box<dyn FnOnce(Result<Zeroizing<Vec<u8>>, MetaFailure
 pub(crate) struct ProcessCtx {
     /// Q8: the META host, when this build and config have one.
     meta: Option<Arc<dyn MetaServe>>,
-    ident: BedIdentity,
+    ident: Identity,
     socket_path: Vec<u8>,
     /// This process's view of uids ([`uids`]), read once at start: `ids.euid` is the uid `SO_PEERCRED` reports to the
     /// lb, and [`admit_peer`] judges each peer against the whole view.
@@ -642,7 +885,7 @@ impl ProcessCtx {
     /// The context of the acceptor on `socket_path` (the exact bound path the lb dials), with the META host `meta` if
     /// this build and config have one.
     pub(crate) fn new(
-        ident: BedIdentity,
+        ident: Identity,
         socket_path: &Path,
         topology: TopologyValues,
         meta: Option<Arc<dyn MetaServe>>,
@@ -832,6 +1075,7 @@ fn relay_offered() -> bool {
 /// (D36 (c), feature bit 20) The most windows of one single-shot PutObject this worker holds before `Accepted`: the
 /// HELLO's `max_early_windows`. `NVSTX_STORAGE_EARLY_WINDOWS` (0 to the PUT arm's window credits); 0, unset or
 /// unparsable is off, and bit 20 is then not offered. Off by default until its A/B (nv-stx8 C7).
+#[cfg(feature = "bed-config-source")]
 pub(crate) fn early_windows_cap() -> u32 {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
@@ -843,6 +1087,12 @@ pub(crate) fn early_windows_cap() -> u32 {
         tracing::info!(early_windows = cap, "storage: early-window cap");
         cap
     })
+}
+
+/// A build without the PUT route (no `bed-config-source`) offers no early windows, so bit 20 is never offered.
+#[cfg(not(feature = "bed-config-source"))]
+pub(crate) fn early_windows_cap() -> u32 {
+    0
 }
 
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
@@ -979,11 +1229,17 @@ pub(crate) trait ExecConn: Send {
     ) -> proto::ResponseEnvelope;
 }
 
-/// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
-fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal> {
-    let (now_ms, now) = bed_system_clock();
-    let chain: Vec<CertificateDer<'_>> = vh
-        .service_cert_chain
+/// SEAM-13 §3.15a checks 1-3 on a peer's credentials, on `ident`'s clock and peer trust (the bed's signers file or the
+/// product bundle's admission members): the chain to storage's svc anchors (clientAuth), the decision under the peer
+/// trust bound to that leaf (and, with a feed, not revoked while the feed is fresh), and the decision's role `Lb`. Gives
+/// the leaf's DER SPKI and the verified decision; first failure wins.
+fn verify_lb_credentials(
+    ident: &Identity,
+    service_cert_chain: &[Vec<u8>],
+    admission_result: &[u8],
+) -> Result<(Vec<u8>, VerifiedDecision), Refusal> {
+    let (now_ms, now) = (ident.clock)();
+    let chain: Vec<CertificateDer<'_>> = service_cert_chain
         .iter()
         .map(|c| CertificateDer::from(c.as_slice()))
         .collect();
@@ -992,50 +1248,48 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
         .map_err(id_refusal)?;
     let spki = peer_binding::leaf_spki(leaf.as_ref())
         .ok_or_else(|| id_refusal(IdCode::CertChainInvalid))?;
-    let keys = ident.signers.member_keys();
-    let never = |_: &[u8; 16], _: u64| false;
-    let ctx = VerifyContext {
-        trust_domain: ident.signers.trust_domain(),
-        cluster_id: *ident.signers.cluster_id(),
-        audience: PEER_AUDIENCE,
-        expected_kind: DecisionKind::Service,
-        now_ms,
-        member_keys: &keys,
-        require_production: false,
-        // SEAM-13 INV-ID-56: no per-decision callback; with `[identity.feed]` the feed's entries apply below (S4.17 (a1))
-        is_revoked: &never,
-        presented_spki_sha256: peer_binding::leaf_spki_sha256(leaf.as_ref()),
-    };
     // SEAM-13 INV-ID-57: check 2, the lb's decision, bound to the leaf it presented (KeyHashMismatch otherwise)
-    let v = match &ident.feed {
-        None => verify_decision(&vh.admission_result, &ctx).map_err(|e| e.code()),
-        // S4.17 (a1): with a feed, the decision is also checked against its entries (ID_ADMISSION_REVOKED), and only
-        // while it is fresh on the same clock reading (§3.16 rule 3: a stale feed refuses a new session; a session
-        // already Ready is never re-checked here, so it continues)
-        Some(f) => f.client.with_view(|view| {
-            if view.is_fresh(now_ms, f.max_staleness_ms) {
-                view.verify_decision(&vh.admission_result, &ctx)
-                    .map_err(|e| e.code())
-            } else {
-                Err(IdCode::RevocationFeedStale)
-            }
-        }),
+    let v = ident
+        .verify_service_decision(
+            admission_result,
+            peer_binding::leaf_spki_sha256(leaf.as_ref()),
+            now_ms,
+        )
+        .map_err(id_refusal)?;
+    let role = v
+        .decision
+        .service
+        .as_ref()
+        .ok_or_else(|| id_refusal(IdCode::AdmissionMissing))?
+        .role;
+    // SEAM-13 INV-ID-57: check 3, the decision's role (key 31) is Lb, so a Storage key never obtains the lb's permit key
+    if role != u64::from(LB_ROLE) {
+        return Err(role_mismatch());
     }
-    .map_err(id_refusal)?;
+    Ok((spki, v))
+}
+
+/// SEAM-13 `ID_ROLE_MISMATCH`, the registered code.
+fn role_mismatch() -> Refusal {
+    // nv-stx-identity's IdCode has no ID_ROLE_MISMATCH variant yet; the registered SEAM-13 code is used directly
+    (
+        RpcStatus::Failed,
+        NvStxError::builder(id::ID_ROLE_MISMATCH).build(),
+    )
+}
+
+/// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
+fn verify_lb(vh: &ValidHello, ident: &Identity) -> Result<VerifiedLb, Refusal> {
+    // SEAM-13 INV-ID-57: check 3's HELLO half, the HELLO role is Lb
+    if vh.role != ServiceRole::Lb {
+        return Err(role_mismatch());
+    }
+    let (spki, v) = verify_lb_credentials(ident, &vh.service_cert_chain, &vh.admission_result)?;
     let svc = v
         .decision
         .service
         .as_ref()
         .ok_or_else(|| id_refusal(IdCode::AdmissionMissing))?;
-    // SEAM-13 INV-ID-57: check 3, the decision's role (key 31) is the HELLO role, and storage accepts only Lb, so a
-    // Storage key never obtains the lb's permit key
-    if vh.role != ServiceRole::Lb || svc.role != u64::from(LB_ROLE) {
-        // nv-stx-identity's IdCode has no ID_ROLE_MISMATCH variant yet; the registered SEAM-13 code is used directly
-        return Err((
-            RpcStatus::Failed,
-            NvStxError::builder(id::ID_ROLE_MISMATCH).build(),
-        ));
-    }
     let c = &v.decision.common;
     let r = &vh.admission_ref;
     // SEAM-13 INV-ID-57: check 4, the HELLO admission_ref names that decision
@@ -1048,7 +1302,7 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
     let node = NodeId::from_bytes(c.node_id).map_err(|_| id_refusal(IdCode::AdmissionMissing))?;
     tracing::info!(
         generation = c.generation,
-        clock = "system-bed",
+        clock = ident.clock_label,
         "lb admission decision verified"
     );
     Ok(VerifiedLb {
@@ -1653,7 +1907,7 @@ fn handshake(
         KEY_NAME,
         &ours_fields,
         SignerSide::Acceptor,
-        BED_TRUST_BUNDLE_GENERATION,
+        ident.bundle_generation,
     ) else {
         conn.refuse(internal(), "own proof");
         return None;
@@ -1718,7 +1972,7 @@ fn handshake(
             payload_transports: vec![1], // TransportKind::LocalIpc (0x01, SEAM-09), the local owned relay
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
-            trust_bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            trust_bundle_generation: ident.bundle_generation,
             service_cert_chain: ident.chain.clone(),
             cap_key_share: our_share.to_vec(),
             // D36 (c): named with bit 20 offered (`local_hello`), else 0
@@ -2871,6 +3125,10 @@ fn serve(
         }
     }
 }
+
+// P3a: the product identity and the lb checks on it, at an injected clock
+#[cfg(test)]
+mod product_tests;
 
 #[cfg(test)]
 mod tests {
