@@ -39,6 +39,8 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
+#[cfg(feature = "object-meta")]
+use nv_stx_format::crc32c::crc32c_append;
 use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_format::record::{
@@ -1070,48 +1072,87 @@ fn is_torn(code: nv_stx_errors::ErrorCode) -> bool {
     code == pf::PF_TORN_RECORD || code == pf::PF_CHECKSUM_MISMATCH
 }
 
-/// Option (A) (S6.20 E5): whether `tail`, every byte from a record start to EOF, is cut short of the prefix its own
-/// length evidence locates: the record magic (as far as `tail` reaches), a `total_header_len` inside its bounds and,
-/// when present, `stored_length` and `check_block_size`, which fix the block table and so the prefix end. Read only to
-/// decide that the file ends before the span ends (a silent tear, SEAM-04 §3.8: the length evidence that locates the
-/// checksummed span); never to accept a record. Anything else (bad magic, out-of-bound lengths, a prefix that fits and
-/// still failed) is not a cut.
+/// What the length evidence of the bytes at a record start locates ([`prefix_span`]).
 #[cfg(feature = "object-meta")]
-fn cut_by_eof(tail: &[u8]) -> bool {
+enum PrefixSpan {
+    /// The magic matches as far as the bytes reach, which end before a length field needed to locate the prefix.
+    Unreadable,
+    /// Not a locatable prefix: bad magic, or a length out of its bounds.
+    Bad,
+    /// The prefix (fixed header, TLVs, block table, padding) ends here, relative to the record start.
+    End(usize),
+}
+
+/// Option (A) (S6.20 E5): the end of the record prefix at the start of `bytes`, located only by the length evidence
+/// SEAM-04 §3.8 lets a reader use before the CRC (the one structure that locates the checksummed span): the record
+/// magic, `total_header_len` (u32 at 12) inside its bounds, `stored_length` (u64 at 136) and `check_block_size`
+/// (u32 at 152), which fix the block table. Never used to accept a record.
+#[cfg(feature = "object-meta")]
+fn prefix_span(bytes: &[u8]) -> PrefixSpan {
     use nv_stx_format::record::{FIXED_HEADER_LEN, MAX_TOTAL_HEADER_LEN};
     let u32_at = |at: usize| {
-        tail.get(at..at.checked_add(4)?)
+        bytes
+            .get(at..at.checked_add(4)?)
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map(u32::from_le_bytes)
     };
     let u64_at = |at: usize| {
-        tail.get(at..at.checked_add(8)?)
+        bytes
+            .get(at..at.checked_add(8)?)
             .and_then(|b| <[u8; 8]>::try_from(b).ok())
             .map(u64::from_le_bytes)
     };
-    let m = tail.len().min(RECORD_MAGIC.len());
-    if tail.get(..m) != RECORD_MAGIC.get(..m) {
-        return false;
+    let m = bytes.len().min(RECORD_MAGIC.len());
+    if bytes.get(..m) != RECORD_MAGIC.get(..m) {
+        return PrefixSpan::Bad;
     }
-    // record prefix (SEAM-04 §3.8): total_header_len u32 at 12, stored_length u64 at 136, check_block_size u32 at 152
     let Some(total) = u32_at(12).and_then(|t| usize::try_from(t).ok()) else {
-        return true;
+        return PrefixSpan::Unreadable;
     };
     if !(FIXED_HEADER_LEN..=MAX_TOTAL_HEADER_LEN).contains(&total) || !total.is_multiple_of(8) {
-        return false;
+        return PrefixSpan::Bad;
     }
     let (Some(stored), Some(cbs)) = (u64_at(136), u32_at(152)) else {
         // the fixed header itself is cut: total ≥ 192 > what is left
-        return true;
+        return PrefixSpan::Unreadable;
     };
-    let Some(prefix_end) = n_blocks(stored, cbs)
+    n_blocks(stored, cbs)
         .ok()
         .and_then(|n| usize::try_from(n).ok()?.checked_mul(4)?.checked_add(total))
         .and_then(|e| e.checked_add(7).map(|x| x & !7))
+        .map_or(PrefixSpan::Bad, PrefixSpan::End)
+}
+
+/// Option (A) (S6.20 E5): whether `tail`, every byte from a record start to EOF, is cut short of the prefix its own
+/// length evidence locates ([`prefix_span`]): the file ends before the span ends (a silent tear). Anything else (bad
+/// magic, out-of-bound lengths, a prefix that fits and still failed) is not a cut.
+#[cfg(feature = "object-meta")]
+fn cut_by_eof(tail: &[u8]) -> bool {
+    match prefix_span(tail) {
+        PrefixSpan::Unreadable => true,
+        PrefixSpan::Bad => false,
+        PrefixSpan::End(end) => tail.len() < end,
+    }
+}
+
+/// Option (A) (S6.20 E5): whether the record prefix at the start of `bytes` verifies its prefix CRC (u32 at 184, over
+/// the prefix with that field taken as zero) over the span its length evidence locates ([`prefix_span`]). The scan-local
+/// pre-check that tells a CRC-valid record breaking a field rule (unsupported: stop with a report) from garbage that
+/// broke a field the codec checks before its CRC (`header_format_version`, `fixed_header_len`): the codec's answer
+/// for those is unsupported, but SEAM-04 §3.8 lets nothing but the span-locating length evidence precede the CRC, so
+/// bytes whose CRC does not verify are no record, whatever field failed first.
+#[cfg(feature = "object-meta")]
+fn prefix_crc_verifies(bytes: &[u8]) -> bool {
+    let PrefixSpan::End(end) = prefix_span(bytes) else {
+        return false;
+    };
+    let (Some(head), Some(stored), Some(rest)) =
+        (bytes.get(..184), bytes.get(184..188), bytes.get(188..end))
     else {
         return false;
     };
-    tail.len() < prefix_end
+    let crc = crc32c_append(crc32c_append(crc32c(head), &[0; 4]), rest);
+    stored == crc.to_le_bytes()
 }
 
 /// Option (A) (S6.20 E5): reads segment `segment_id` of `allocation` the way SEAM-04 §3.19 step 3 recovery reads an
@@ -1147,7 +1188,14 @@ fn cut_by_eof(tail: &[u8]) -> bool {
 ///   replayed.
 /// - **Unsupported** (a CRC-valid chain record this reader cannot accept): the scan stops ([`ReplayEnd::Unsupported`];
 ///   the caller stops the start with a report), unchanged. Past a resync, such a record is not provable either, so it
-///   resyncs again instead of stopping the start.
+///   resyncs again instead of stopping the start. "CRC-valid" is checked, not assumed: the codec answers unsupported
+///   for `header_format_version` and `fixed_header_len` before its CRC, so an unsupported answer stops the scan only
+///   when the prefix CRC verifies over the span the length evidence locates ([`prefix_crc_verifies`]); otherwise the
+///   bytes are a prefix that does not verify (crash garbage over bytes 8..12 included) and resync as above, ending in
+///   an unverified tail or a quarantine, never a refused start. The price: a genuine newer writer's record (after a
+///   downgrade) whose prefix this reader cannot verify by the v1 layout is reported and never published instead of
+///   stopping the start. That fails closed for data and is visible, never silent; one whose v1 prefix CRC verifies
+///   still stops the start.
 ///
 /// Residual: a crash can leave an earlier in-flight record of the last unsynced batch torn while a later in-flight
 /// record of the same batch reached the medium whole (out-of-order writeback). With the earlier record's prefix intact,
@@ -1366,7 +1414,14 @@ impl Prober<'_> {
         ) {
             Ok(d) => d,
             Err(e) => {
-                let code = e.error_code();
+                // SEAM-04 INV-PF-13: an unsupported answer counts only from a prefix whose CRC verified. The codec
+                // checks header_format_version and fixed_header_len before its CRC; garbage over them is no record
+                // (scan-local pre-check, the codec's answers unchanged for its other readers)
+                let code = match e.error_code() {
+                    c if is_torn(c) => c,
+                    c if prefix_crc_verifies(&self.buf) => c,
+                    _ => pf::PF_CHECKSUM_MISMATCH,
+                };
                 // `buf` holds every byte to EOF when it is shorter than the prefix bound
                 let to_eof = u64::try_from(n).map_err(|_| overflow())? < max_prefix;
                 return Ok(if zero_to_eof(self.seg, off, self.len)? {

@@ -24,6 +24,8 @@
 //! - `the_tail_is_silent_only_when_the_file_ends_inside_a_span_or_is_all_zero`: a flip in the segment's LAST
 //!   acknowledged carrier is damage, non-zero bytes after the last good record are an unverified tail, and only a
 //!   cut inside a span or an all-zero tail is silent.
+//! - `garbage_over_the_fields_checked_before_the_crc_is_no_record_and_never_stops_the_start`: the codec's pre-CRC
+//!   unsupported answers count only when the prefix CRC verifies.
 //!
 //! Development evidence on the build host's filesystem: no durability qualification is claimed (flush profile 99,
 //! `DevelopmentOnly`).
@@ -954,6 +956,88 @@ fn five_acked(pool: &Pool, tag: u8) -> Vec<(DurabilityReceipt, ObjectMetaV1)> {
         .collect();
     st.quiesce_zero_ahead();
     v
+}
+
+#[test]
+fn garbage_over_the_fields_checked_before_the_crc_is_no_record_and_never_stops_the_start() {
+    // the codec answers unsupported for header_format_version (bytes 8..10) and fixed_header_len (10..12) before its
+    // prefix CRC; SEAM-04 §3.8 lets only the span-locating length evidence precede the CRC, so crash garbage there is a
+    // prefix that does not verify, never a refused start (XO, q79)
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let w = five_acked(&pool, 0xE1);
+    let seg = w[0].0.locator.segment_id;
+    let path = seg_file(&pool, &seg);
+    let orig = std::fs::read(&path).unwrap();
+    let all: Vec<_> = w.iter().map(|(r, m)| (m.clone(), rebuilt(r))).collect();
+    let garble = |r: &DurabilityReceipt| {
+        let mut img = orig.clone();
+        let o = r.locator.offset as usize;
+        img[o + 8..o + 12].copy_from_slice(&[0xFF; 4]);
+        std::fs::write(&path, &img).unwrap();
+    };
+    // DENY: on the last record (its whole span on disk, nothing after it): an unverified tail, the scan returns Ok
+    garble(&w[4].0);
+    let scan = store(&pool, 0xE2, TARGET)
+        .scan_object_meta_bounded(&sc)
+        .unwrap_or_else(|e| panic!("garbage over bytes 8..12 stopped the start: {e:?}"));
+    assert_eq!(scan.metas, all[..4].to_vec());
+    assert_eq!(
+        scan.tail_unverified
+            .iter()
+            .map(|t| (t.segment_id, t.offset, t.code))
+            .collect::<Vec<_>>(),
+        vec![(seg, w[4].0.locator.offset, pf::PF_CHECKSUM_MISMATCH)]
+    );
+    assert!(scan.damaged.is_empty() && scan.quarantined.is_empty() && scan.torn.is_empty());
+    assert!(scan.scanned.is_empty());
+    // the same garbage mid-chain: resync, the gap is damage with no record ID, the later records are quarantined
+    garble(&w[1].0);
+    let scan = restart_scan(&pool, 0xE3);
+    assert_eq!(scan.metas, all[..1].to_vec());
+    assert_eq!(
+        scan.damaged
+            .iter()
+            .map(|d| (d.offset, d.len, d.record_id))
+            .collect::<Vec<_>>(),
+        vec![(
+            w[1].0.locator.offset,
+            w[2].0.locator.offset - w[1].0.locator.offset,
+            None
+        )]
+    );
+    assert_eq!(
+        scan.quarantined
+            .iter()
+            .map(|q| (q.offset, q.record_id))
+            .collect::<Vec<_>>(),
+        w[2..]
+            .iter()
+            .map(|(r, _)| (r.locator.offset, Some(*r.record_id.as_bytes())))
+            .collect::<Vec<_>>()
+    );
+    assert!(scan.tail_unverified.is_empty());
+    // PRESERVE: a CRC-valid record whose header_format_version is one this reader does not know (a newer writer's,
+    // resealed with its CRC) still stops the start with its report: the pre-check tells it from garbage by the CRC
+    let r = &w[1].0;
+    let o = r.locator.offset as usize;
+    let p = record_bytes(&orig, r)[0].1 - r.stored_length as usize;
+    let mut img = orig.clone();
+    img[o + 8..o + 10].copy_from_slice(&2u16.to_le_bytes());
+    img[o + 184..o + 188].fill(0);
+    let crc = crc32c_table(0, &img[o..p]);
+    img[o + 184..o + 188].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, &img).unwrap();
+    let e = store(&pool, 0xE4, TARGET)
+        .scan_object_meta_bounded(&sc)
+        .unwrap_err();
+    let stop = e.stop.expect("a report");
+    assert_eq!(
+        (stop.segment_id, stop.offset, stop.code),
+        (seg, r.locator.offset, pf::PF_FORMAT_UNSUPPORTED)
+    );
+    assert_eq!(e.error.code(), pf::PF_FORMAT_UNSUPPORTED);
+    assert_eq!(std::fs::read(&path).unwrap(), img, "nothing cut");
 }
 
 #[test]
