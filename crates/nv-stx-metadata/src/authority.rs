@@ -1595,7 +1595,26 @@ impl ReadSetKey for JobQueueIndexKey {
     }
 }
 
-read_set_key!(JobKey, JobQueueIndexKey);
+/// (WP-D2-04 task 2, slice 5) The JobIdempotencyIndex family tag: SEAM-16 §3.18.3, one row per `IdempotencyKey`
+/// naming the job that holds it. Its §3.4.4 row and the regenerated registry are owed with the seam text (the daily
+/// docs PR).
+pub const FAMILY_JOB_IDEMPOTENCY_INDEX: u8 = 0x86;
+
+/// JobIdempotencyIndex `0x86` key: `(idem_key:digest)`, the job's 32-B `IdempotencyKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobIdempotencyKey {
+    pub key: [u8; 32],
+}
+
+impl ReadSetKey for JobIdempotencyKey {
+    const FAMILY: u8 = FAMILY_JOB_IDEMPOTENCY_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.digest_sha256(&self.key);
+        Ok(())
+    }
+}
+
+read_set_key!(JobKey, JobQueueIndexKey, JobIdempotencyKey);
 
 impl JobQueueIndexKey {
     /// The key a JobQueueIndex `0x83` row of `scope`'s namespace was written under (WP-D2-04 task 2, slice 2).
@@ -1678,6 +1697,11 @@ job_record!(
     crate::records::job::JobQueueEntry,
     JobQueueIndexKey,
     FAMILY_JOB_QUEUE_INDEX
+);
+job_record!(
+    crate::records::job::JobIdempotencyEntry,
+    JobIdempotencyKey,
+    FAMILY_JOB_IDEMPOTENCY_INDEX
 );
 
 /// The outbox family tags (§3.4.4; §3.6.6).
