@@ -35,7 +35,8 @@
 //! |---|---|
 //! | `object` | `properties` (names `[a-z][a-z0-9_]{0,63}`), `required` (unique names of `properties`), `additionalProperties` (required, and only `false`) |
 //! | `string` | `maxLength` (required, ≤ 65 536), `minLength` (≤ `maxLength`), `enum` (1-64 unique strings) |
-//! | `integer` | `minimum`, `maximum` (`minimum` ≤ `maximum`), `enum` (1-64 unique integers) |
+//! | `string` with `x-nv-stx-exact-number` | `maxLength` (required, 1-64: the field's token limit), `x-nv-stx-exact-number` |
+//! | `integer` | `minimum`, `maximum` (`minimum` ≤ `maximum`), `enum` (1-64 unique integers), `x-nv-stx-step` |
 //! | `boolean` | none |
 //! | `array` | `items` (required, one schema node), `maxItems` (required, ≤ 4 096), `minItems` (≤ `maxItems`) |
 //!
@@ -43,15 +44,40 @@
 //! `title` and `description` are plain text of at most [`MAX_TEXT_BYTES`] bytes with no control character and none of
 //! the invisible format characters listed in [`invisible`]. Integers are the I-JSON integers the strict parser admits.
 //!
+//! **Exact numbers** (SEAM-17 §3.16.4, the [`exact`] engine; the R5 refusal of `x-nv-stx-*` lifted for these two):
+//!
+//! - `x-nv-stx-exact-number` is an object of `kind` (required, `"integer"` or `"decimal"`) and the optional members
+//!   `minimum` and `maximum` (inclusive canonical-string bounds, the names SEAM-02 §3.8 uses), `step` and `step_base`
+//!   (canonical strings, both or neither). Bounds of kind `integer` are whole numbers. No other member is accepted:
+//!   inclusivity has no member name in the seam text yet, so an exclusive bound is not expressible.
+//! - `x-nv-stx-step` on an `integer` field is exactly `{size, base}`, canonical strings.
+//! - Every numeric field's controls must pass [`exact::NumericSpec::admit`]: an empty range, a step size ≤ 0, a
+//!   fractional step of an integer field or a non-canonical string is `descriptor_invalid`, naming the member. The
+//!   admitted constraint is [`LintedDescriptor::numeric_constraint`]; [`exact::NumericConstraint::validate`] checks a
+//!   submitted value's original token text.
+//!
 //! Refused, among everything else not listed: `$ref`, `$defs`, `$id`, `$comment`, `pattern`, `patternProperties`,
 //! `format`, `oneOf`, `anyOf`, `allOf`, `not`, `if`/`then`/`else`, `dependentRequired`, `prefixItems`,
 //! `uniqueItems`, `const`, `default`, `examples`, `readOnly`, `writeOnly`, `deprecated`, `multipleOf`,
-//! `exclusiveMinimum`, `exclusiveMaximum`, every `x-nv-stx-*` extension and every unknown keyword. Each is a later
-//! widening of this subset towards SEAM-17 §3.16.3, never a silent acceptance.
+//! `exclusiveMinimum`, `exclusiveMaximum`, every other `x-nv-stx-*` extension and every unknown keyword. Each is a
+//! later widening of this subset towards SEAM-17 §3.16.3, never a silent acceptance. The type `number` stays refused:
+//! its bounds are JSON numbers (the profile types `minimum`/`maximum` so), the descriptor reaches the lint as a
+//! `serde_json::Value`, which keeps no token text for a fraction, and V9's strict parser admits integers only, so a
+//! `number` field could be admitted only through a binary-float path. `multipleOf` and the exclusive bounds are not
+//! part of this widening.
 
 pub mod exact;
 
+use exact::{
+    Bound, ExactDecimal, MAX_NUMERIC_TOKEN_CHARS, NumberKind, NumericConstraint, NumericSpec, Step,
+    Wire,
+};
 use serde_json::{Map, Value};
+
+/// The exact-number keyword (SEAM-17 §3.16.4).
+const EXACT_NUMBER: &str = "x-nv-stx-exact-number";
+/// The offset-step keyword (SEAM-17 §3.16.4).
+const STEP: &str = "x-nv-stx-step";
 
 /// The largest packed descriptor (SEAM-17 §3.16.8 "Descriptor (all scopes) size").
 pub const MAX_DESCRIPTOR_BYTES: usize = 256 * 1024;
@@ -175,6 +201,151 @@ fn uint(v: Option<&Value>, at: &str, what: &str) -> Result<Option<u64>, Refusal>
     }
 }
 
+/// A canonical exact-number string member (SEAM-17 §3.16.4), if present.
+fn canonical(v: Option<&Value>, at: &str, what: &str) -> Result<Option<ExactDecimal>, Refusal> {
+    match v {
+        None => Ok(None),
+        Some(x) => x
+            .as_str()
+            .and_then(|s| ExactDecimal::parse_canonical(s).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                Refusal::DescriptorInvalid(format!(
+                    "{at}.{what}: not a canonical exact-number string"
+                ))
+            }),
+    }
+}
+
+/// A canonical exact-number string member that must be present.
+fn canonical_required(
+    obj: &Map<String, Value>,
+    at: &str,
+    what: &str,
+) -> Result<ExactDecimal, Refusal> {
+    canonical(obj.get(what), at, what)?
+        .ok_or_else(|| Refusal::DescriptorInvalid(format!("{at}: {what} is required")))
+}
+
+/// The engine's admission (SEAM-17 §3.16.4: contradictory or unusable controls are refused at admission).
+fn admitted(spec: NumericSpec, at: &str) -> Result<NumericConstraint, Refusal> {
+    // SEAM-16 INV-EXT-08: a control the engine cannot check refuses the descriptor; it is never dropped
+    spec.admit()
+        .map_err(|e| Refusal::DescriptorInvalid(format!("{at}: {e}")))
+}
+
+/// An `integer` node's controls: inclusive integer bounds and an optional `x-nv-stx-step {size, base}`.
+fn integer_constraint(obj: &Map<String, Value>, at: &str) -> Result<NumericConstraint, Refusal> {
+    let bound = |what: &str| -> Result<Option<Bound>, Refusal> {
+        Ok(uint(obj.get(what), at, what)?.map(|n| Bound {
+            value: ExactDecimal::from(n),
+            exclusive: false,
+        }))
+    };
+    let step = match obj.get(STEP) {
+        None => None,
+        Some(s) => {
+            let at = format!("{at}.{STEP}");
+            let Some(o) = s.as_object() else {
+                return invalid(format!("{at}: not an object"));
+            };
+            keys(o, &["size", "base"], &["size", "base"], &at)?;
+            Some(Step {
+                size: canonical_required(o, &at, "size")?,
+                base: canonical_required(o, &at, "base")?,
+            })
+        }
+    };
+    admitted(
+        NumericSpec {
+            kind: NumberKind::Integer,
+            wire: Wire::Json,
+            minimum: bound("minimum")?,
+            maximum: bound("maximum")?,
+            multiple_of: None,
+            step,
+            max_token_chars: MAX_NUMERIC_TOKEN_CHARS,
+        },
+        at,
+    )
+}
+
+/// A string node's `x-nv-stx-exact-number` (SEAM-17 §3.16.4): the value travels as a canonical exact-number string of
+/// at most `maxLength` characters.
+fn exact_number_constraint(
+    obj: &Map<String, Value>,
+    at: &str,
+) -> Result<NumericConstraint, Refusal> {
+    let max_token_chars = uint(obj.get("maxLength"), at, "maxLength")?
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=MAX_NUMERIC_TOKEN_CHARS).contains(n))
+        .ok_or_else(|| {
+            Refusal::DescriptorInvalid(format!(
+                "{at}.maxLength: an exact-number field takes 1-{MAX_NUMERIC_TOKEN_CHARS}"
+            ))
+        })?;
+    let at = format!("{at}.{EXACT_NUMBER}");
+    let Some(k) = obj.get(EXACT_NUMBER).and_then(Value::as_object) else {
+        return invalid(format!("{at}: not an object"));
+    };
+    // SEAM-16 INV-EXT-05: a member the engine does not understand (an inclusivity flag among them) refuses
+    keys(
+        k,
+        &["kind", "minimum", "maximum", "step", "step_base"],
+        &["kind"],
+        &at,
+    )?;
+    let kind = match k.get("kind").and_then(Value::as_str) {
+        Some("integer") => NumberKind::Integer,
+        Some("decimal") => NumberKind::Decimal,
+        _ => return invalid(format!("{at}.kind: not integer or decimal")),
+    };
+    let bound = |what: &str| -> Result<Option<Bound>, Refusal> {
+        let b = canonical(k.get(what), &at, what)?;
+        if kind == NumberKind::Integer && b.as_ref().is_some_and(|b| !b.is_integer()) {
+            return invalid(format!("{at}.{what}: not a whole number, for kind integer"));
+        }
+        Ok(b.map(|value| Bound {
+            value,
+            exclusive: false,
+        }))
+    };
+    let step = match (k.contains_key("step"), k.contains_key("step_base")) {
+        (false, false) => None,
+        (true, true) => Some(Step {
+            size: canonical_required(k, &at, "step")?,
+            base: canonical_required(k, &at, "step_base")?,
+        }),
+        _ => return invalid(format!("{at}: step and step_base go together")),
+    };
+    admitted(
+        NumericSpec {
+            kind,
+            wire: Wire::ExactString,
+            minimum: bound("minimum")?,
+            maximum: bound("maximum")?,
+            multiple_of: None,
+            step,
+            max_token_chars,
+        },
+        &at,
+    )
+}
+
+/// The numeric constraint of a schema node the lint accepted: `integer` and exact-number string nodes only.
+fn numeric(v: &Value, at: &str) -> Result<Option<NumericConstraint>, Refusal> {
+    let Some(obj) = v.as_object() else {
+        return Ok(None);
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("integer") => integer_constraint(obj, at).map(Some),
+        Some("string") if obj.contains_key(EXACT_NUMBER) => {
+            exact_number_constraint(obj, at).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 struct Walk {
     nodes: usize,
 }
@@ -260,6 +431,10 @@ impl Walk {
                     }
                 }
             }
+            Some("string") if obj.contains_key(EXACT_NUMBER) => {
+                keys(obj, &with(&["maxLength", EXACT_NUMBER]), &["maxLength"], at)?;
+                exact_number_constraint(obj, at)?;
+            }
             Some("string") => {
                 keys(
                     obj,
@@ -277,7 +452,7 @@ impl Walk {
                 enum_values(obj, at, |x| x.is_string())?;
             }
             Some("integer") => {
-                keys(obj, &with(&["minimum", "maximum", "enum"]), &[], at)?;
+                keys(obj, &with(&["minimum", "maximum", "enum", STEP]), &[], at)?;
                 let lo = uint(obj.get("minimum"), at, "minimum")?;
                 let hi = uint(obj.get("maximum"), at, "maximum")?;
                 if let (Some(lo), Some(hi)) = (lo, hi)
@@ -286,6 +461,7 @@ impl Walk {
                     return invalid(format!("{at}: minimum above maximum"));
                 }
                 enum_values(obj, at, |x| x.is_u64())?;
+                integer_constraint(obj, at)?;
             }
             Some("boolean") => keys(obj, &common, &[], at)?,
             Some("array") => {
@@ -356,6 +532,62 @@ fn configless_schema(v: &Value) -> bool {
     })
 }
 
+/// A packed descriptor [`linted_descriptor`] accepted: the only source of its fields' numeric constraints.
+#[derive(Clone, Copy, Debug)]
+pub struct LintedDescriptor<'a> {
+    descriptor: &'a Value,
+}
+
+impl LintedDescriptor<'_> {
+    /// The admitted exact-arithmetic constraint of the field at `pointer`, an RFC 6901 JSON Pointer into the `scope`
+    /// schema's instance (as `FieldDescriptor.pointer`; an array element is named by its index). `Some` for an
+    /// `integer` field and an `x-nv-stx-exact-number` string field; `None` when the scope or pointer names no field,
+    /// or a field with no numeric controls. Enforce a submitted value with [`NumericConstraint::validate`] on its
+    /// original token text (the JSON number's text, or the exact-number string's contents), never on a re-serialised
+    /// number.
+    ///
+    /// # Errors
+    /// None for a descriptor the lint accepted; the lint's own [`Refusal`] otherwise.
+    pub fn numeric_constraint(
+        &self,
+        scope: &str,
+        pointer: &str,
+    ) -> Result<Option<NumericConstraint>, Refusal> {
+        let Some(mut node) = self
+            .descriptor
+            .get("scopes")
+            .and_then(Value::as_array)
+            .and_then(|s| {
+                s.iter()
+                    .find(|s| s.get("scope").and_then(Value::as_str) == Some(scope))
+            })
+            .and_then(|s| s.get("schema"))
+        else {
+            return Ok(None);
+        };
+        if let Some(rest) = pointer.strip_prefix('/') {
+            // property names are [a-z][a-z0-9_]* (no `~` or `/`), so an escaped segment names nothing
+            for seg in rest.split('/') {
+                let index = seg == "0"
+                    || (seg.starts_with(|c: char| ('1'..='9').contains(&c))
+                        && seg.bytes().all(|b| b.is_ascii_digit()));
+                let next = match node.get("type").and_then(Value::as_str) {
+                    Some("object") => node.get("properties").and_then(|p| p.get(seg)),
+                    Some("array") if index => node.get("items"),
+                    _ => None,
+                };
+                let Some(n) = next else {
+                    return Ok(None);
+                };
+                node = n;
+            }
+        } else if !pointer.is_empty() {
+            return Ok(None);
+        }
+        numeric(node, &format!("{scope}{pointer}"))
+    }
+}
+
 /// V9's lint alone: checks a strictly parsed packed descriptor of `byte_len` bytes against the subset (module doc).
 /// `package_name` is the artifact manifest's `name`.
 pub fn lint_packed_descriptor(
@@ -363,6 +595,18 @@ pub fn lint_packed_descriptor(
     descriptor: &Value,
     package_name: &str,
 ) -> Result<(), Refusal> {
+    linted_descriptor(byte_len, descriptor, package_name).map(|_| ())
+}
+
+/// [`lint_packed_descriptor`], returning the accepted descriptor's [`LintedDescriptor`] view.
+///
+/// # Errors
+/// The first [`Refusal`] the lint finds.
+pub fn linted_descriptor<'a>(
+    byte_len: usize,
+    descriptor: &'a Value,
+    package_name: &str,
+) -> Result<LintedDescriptor<'a>, Refusal> {
     // SEAM-16 INV-EXT-08: a bound exceeded or a member not understood refuses; nothing is skipped
     if byte_len > MAX_DESCRIPTOR_BYTES {
         return invalid(format!("larger than {MAX_DESCRIPTOR_BYTES} bytes"));
@@ -475,7 +719,7 @@ pub fn lint_packed_descriptor(
         }
         walk.node(schema, &format!("{at}.schema"), 1, true)?;
     }
-    Ok(())
+    Ok(LintedDescriptor { descriptor })
 }
 
 /// V9 (SEAM-16 §3.6, §3.22.6): [`lint_packed_descriptor`], then the digest check. `config_schema_sha256` is the

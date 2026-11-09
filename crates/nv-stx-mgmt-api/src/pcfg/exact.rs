@@ -11,8 +11,9 @@
 //! [`MAX_SCALE`], and its value at most [`MAX_NUMERIC_TOKEN_CHARS`] integer digits after exponent expansion. The
 //! limits are checked from the token's digit counts before any number is built, so `1e999999999` costs nothing.
 //!
-//! No management field on main takes a `number`, `multipleOf` or `x-nv-stx-*` control yet (the V9 lint in
-//! [`super`] refuses them); this is the engine their admission and validation will use.
+//! The V9 lint in [`super`] admits `x-nv-stx-exact-number` on a string field and `x-nv-stx-step` on an `integer`
+//! field through [`NumericSpec::admit`], and [`super::LintedDescriptor::numeric_constraint`] hands out the admitted
+//! [`NumericConstraint`]. `number` fields and `multipleOf` stay refused by the lint (its module doc says why).
 
 use core::cmp::Ordering;
 
@@ -200,6 +201,16 @@ impl ExactDecimal {
     /// [`NumError::TooLong`], [`NumError::Syntax`] or [`NumError::Scale`].
     pub fn parse_json_token(tok: &str) -> Result<Self, NumError> {
         Token::read(tok, Wire::Json, MAX_NUMERIC_TOKEN_CHARS)?.value()
+    }
+}
+
+impl From<u64> for ExactDecimal {
+    /// A whole number, exactly.
+    fn from(n: u64) -> Self {
+        Self {
+            numerator: BigInt::from(n),
+            scale: 0,
+        }
     }
 }
 

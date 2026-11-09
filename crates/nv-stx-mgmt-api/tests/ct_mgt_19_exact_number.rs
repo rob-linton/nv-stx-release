@@ -3,14 +3,19 @@
 //! The golden fixture `tests/vectors/exact-number-v1.json` comes from the independent reference
 //! `tools/fixture-ref/mgmt_exact_number_ref.py` (Python `fractions`, written from the §3.16.4 text; M0 rule F24). Every
 //! case's spec is admitted and its token validated with the crate; the verdict and, on accept, the canonical string
-//! must equal the fixture's. Every admission case must admit or refuse as the fixture says. The server, SDK, CLI and
-//! form-preview halves need a management field that takes these controls; none exists on main yet.
+//! must equal the fixture's. Every admission case must admit or refuse as the fixture says.
+//!
+//! The descriptor half: the V9 lint (`pcfg::linted_descriptor`) admits a field declaring `x-nv-stx-exact-number` or
+//! `x-nv-stx-step`, refuses a declaration the engine refuses, and hands out the admitted constraint, which enforces
+//! submitted values (ALLOW and DENY below). The server, SDK, CLI and form-preview halves need a management route that
+//! validates configuration values; none exists on main yet.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nv_stx_mgmt_api::pcfg::exact::{
     Bound, ExactDecimal, MAX_NUMERIC_TOKEN_CHARS, NumError, NumberKind, NumericSpec, Step, Wire,
 };
-use serde_json::Value;
+use nv_stx_mgmt_api::pcfg::{self, Refusal};
+use serde_json::{Value, json};
 
 const VECTORS: &str = include_str!("vectors/exact-number-v1.json");
 
@@ -108,5 +113,207 @@ fn ct_mgt_19_exact_strings_round_trip_byte_identical() {
     assert_eq!(
         ExactDecimal::parse_canonical("1.50"),
         Err(NumError::NonCanonical)
+    );
+}
+
+// ---- the descriptor half: the V9 lint admits the controls the engine checks, and hands out their constraint ----
+
+fn descriptor(props: Value) -> Value {
+    json!({"descriptor_version": "1", "schema_version": "1", "schema_digest": format!("sha256:{}", "ab".repeat(32)),
+           "package_id": "p", "required_features": [], "fields": [], "callbacks": [], "configless": false,
+           "scopes": [{"scope": "bucket_binding",
+                       "schema": {"type": "object", "additionalProperties": false, "properties": props}}]})
+}
+
+/// A 16-character exact-number string field.
+fn exact_field(keyword: Value) -> Value {
+    json!({"type": "string", "maxLength": 16, "x-nv-stx-exact-number": keyword})
+}
+
+/// The ALLOW and DENY fields: a decimal ratio in [0.5, 10] on a 0.25 lattice, and an integer shard count in [1, 100]
+/// on the lattice 1 + 5k.
+fn fields() -> Value {
+    descriptor(json!({
+        "ratio": exact_field(json!({"kind": "decimal", "minimum": "0.5", "maximum": "10",
+                                    "step": "0.25", "step_base": "0"})),
+        "shards": {"type": "integer", "minimum": 1, "maximum": 100, "x-nv-stx-step": {"size": "5", "base": "1"}},
+        "ids": {"type": "array", "maxItems": 4,
+                "items": {"type": "string", "maxLength": 64, "x-nv-stx-exact-number": {"kind": "integer"}}},
+    }))
+}
+
+#[test]
+fn ct_mgt_19_allow_an_exact_number_field_is_admitted_and_enforced() {
+    let d = fields();
+    assert_eq!(pcfg::lint_packed_descriptor(256, &d, "p"), Ok(()));
+    let linted = pcfg::linted_descriptor(256, &d, "p").unwrap();
+
+    let ratio = linted
+        .numeric_constraint("bucket_binding", "/ratio")
+        .unwrap()
+        .expect("the exact-number field has a constraint");
+    assert_eq!(ratio.spec().wire, Wire::ExactString);
+    assert_eq!(ratio.spec().kind, NumberKind::Decimal);
+    assert_eq!(ratio.spec().max_token_chars, 16);
+    for ok in ["0.5", "1.5", "1.75", "10"] {
+        assert_eq!(
+            ratio.validate(ok).unwrap().to_canonical(),
+            ok,
+            "{ok} is in range and on the step"
+        );
+    }
+    // by value, not text: the canonical "1.5" is the JSON token 1.50
+    assert_eq!(
+        ratio.validate("1.5").unwrap(),
+        ExactDecimal::parse_json_token("1.50").unwrap()
+    );
+
+    let shards = linted
+        .numeric_constraint("bucket_binding", "/shards")
+        .unwrap()
+        .expect("the integer field has a constraint");
+    assert_eq!(shards.spec().wire, Wire::Json);
+    for ok in ["1", "6", "96"] {
+        shards.validate(ok).unwrap();
+    }
+
+    // an array element is named by its index; the §3.16.4 golden u64-max-plus-2 round-trips
+    let id = linted
+        .numeric_constraint("bucket_binding", "/ids/3")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        id.validate("18446744073709551617").unwrap().to_canonical(),
+        "18446744073709551617"
+    );
+
+    // no constraint where there is no numeric field
+    for (scope, pointer) in [
+        ("bucket_binding", ""),
+        ("bucket_binding", "/ids"),
+        ("bucket_binding", "/missing"),
+        ("bucket_binding", "/ids/01"),
+        ("bucket_binding", "ratio"),
+        ("system", "/ratio"),
+    ] {
+        assert!(
+            linted.numeric_constraint(scope, pointer).unwrap().is_none(),
+            "{scope} {pointer:?}"
+        );
+    }
+}
+
+#[track_caller]
+fn refused(field: Value, mention: &str) -> String {
+    match pcfg::lint_packed_descriptor(256, &descriptor(json!({ "f": field })), "p") {
+        Err(Refusal::DescriptorInvalid(m)) => {
+            assert!(m.contains(mention), "want {mention:?}: {m}");
+            m
+        }
+        other => panic!("{mention}: the lint accepted or misfiled it: {other:?}"),
+    }
+}
+
+#[test]
+fn ct_mgt_19_deny_values_and_declarations_the_engine_refuses_are_refused() {
+    // values: at the ALLOW fields, off the step or out of bounds
+    let d = fields();
+    let linted = pcfg::linted_descriptor(256, &d, "p").unwrap();
+    let ratio = linted
+        .numeric_constraint("bucket_binding", "/ratio")
+        .unwrap()
+        .unwrap();
+    for (tok, want) in [
+        ("1.6", NumError::Step),
+        ("0.25", NumError::Minimum),
+        ("10.25", NumError::Maximum),
+        ("1.50", NumError::NonCanonical),
+        ("1e1", NumError::NonCanonical),
+        ("12345678901234567", NumError::TooLong),
+    ] {
+        assert_eq!(ratio.validate(tok).unwrap_err(), want, "{tok}");
+    }
+    let shards = linted
+        .numeric_constraint("bucket_binding", "/shards")
+        .unwrap()
+        .unwrap();
+    for (tok, want) in [
+        ("7", NumError::Step),
+        ("0", NumError::Minimum),
+        ("101", NumError::Maximum),
+        ("6.0", NumError::Type),
+        ("6e0", NumError::Type),
+    ] {
+        assert_eq!(shards.validate(tok).unwrap_err(), want, "{tok}");
+    }
+
+    // declarations the engine refuses are descriptor_invalid, naming the member and never the value
+    let m = refused(
+        exact_field(json!({"kind": "decimal", "minimum": "777", "maximum": "555"})),
+        "empty range",
+    );
+    assert!(!m.contains("777") && !m.contains("555"), "{m}");
+    refused(
+        exact_field(json!({"kind": "integer", "minimum": "1.5"})),
+        "minimum",
+    );
+    refused(
+        exact_field(json!({"kind": "integer", "step": "0.5", "step_base": "0"})),
+        "step of an integer field",
+    );
+    refused(
+        exact_field(json!({"kind": "decimal", "step": "0", "step_base": "0"})),
+        "step size",
+    );
+    refused(
+        exact_field(json!({"kind": "decimal", "step": "0.5"})),
+        "step_base",
+    );
+    refused(
+        exact_field(json!({"kind": "decimal", "minimum": "1.50"})),
+        "minimum",
+    );
+    refused(
+        exact_field(json!({"kind": "decimal", "minimum": 1})),
+        "minimum",
+    );
+    refused(exact_field(json!({"kind": "float"})), "kind");
+    refused(exact_field(json!({})), "kind");
+    refused(exact_field(json!("decimal")), "x-nv-stx-exact-number");
+    // an unknown member is refused, never ignored (an inclusivity flag has no name in the seam text yet)
+    refused(
+        exact_field(json!({"kind": "decimal", "exclusive_minimum": true})),
+        "exclusive_minimum",
+    );
+    refused(
+        json!({"type": "string", "maxLength": 65, "x-nv-stx-exact-number": {"kind": "decimal"}}),
+        "maxLength",
+    );
+    refused(
+        json!({"type": "string", "maxLength": 16, "minLength": 1, "x-nv-stx-exact-number": {"kind": "decimal"}}),
+        "minLength",
+    );
+    refused(
+        json!({"type": "integer", "x-nv-stx-step": {"size": "0.5", "base": "0"}}),
+        "step of an integer field",
+    );
+    refused(
+        json!({"type": "integer", "x-nv-stx-step": {"size": "2"}}),
+        "base",
+    );
+    refused(
+        json!({"type": "integer", "x-nv-stx-step": {"size": "2", "base": "0", "origin": "1"}}),
+        "origin",
+    );
+    refused(
+        json!({"type": "string", "maxLength": 8, "x-nv-stx-step": {"size": "1", "base": "0"}}),
+        "x-nv-stx-step",
+    );
+    // still outside the subset: `number`, `multipleOf` and the exclusive bounds
+    refused(json!({"type": "number"}), "type");
+    refused(json!({"type": "integer", "multipleOf": 2}), "multipleOf");
+    refused(
+        json!({"type": "integer", "exclusiveMinimum": 0}),
+        "exclusiveMinimum",
     );
 }

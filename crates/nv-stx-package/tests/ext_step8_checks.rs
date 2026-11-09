@@ -317,6 +317,37 @@ fn v9_descriptor_invalid_unknown_keyword_is_refused() {
 }
 
 #[test]
+fn v9_admits_an_exact_number_field_and_refuses_a_spec_the_engine_refuses() {
+    // V9 on SEAM-17 §3.16.4: the R5 refusal of `x-nv-stx-*` is lifted for the exact-number engine's keywords
+    let schema = |kw: Value| {
+        json!({"type": "object", "additionalProperties": false, "properties": {
+            "ratio": {"type": "string", "maxLength": 16, "x-nv-stx-exact-number": kw},
+            "shards": {"type": "integer", "minimum": 1, "x-nv-stx-step": {"size": "5", "base": "1"}}}})
+    };
+    let ok = json!({"kind": "decimal", "minimum": "0.5", "maximum": "10", "step": "0.25", "step_base": "0"});
+    let d = descriptor_with(schema(ok), false);
+    assert_eq!(node(&pkg().with_descriptor(&d)), Ok(()));
+    for (kw, mention) in [
+        (
+            json!({"kind": "decimal", "minimum": "10", "maximum": "0.5"}),
+            "empty range",
+        ),
+        (json!({"kind": "integer", "minimum": "0.5"}), "minimum"),
+        (
+            json!({"kind": "decimal", "exclusive_minimum": true}),
+            "exclusive_minimum",
+        ),
+    ] {
+        let d = descriptor_with(schema(kw), false);
+        refused_with(
+            node(&pkg().with_descriptor(&d)),
+            "descriptor_invalid",
+            mention,
+        );
+    }
+}
+
+#[test]
 fn v11_capability_ceiling_is_refused() {
     // a capability the registry does not list
     refused_with(
