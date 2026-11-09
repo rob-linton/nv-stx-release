@@ -421,6 +421,14 @@ pub enum SuccessOutcome<'a> {
         /// The public version ID of the version untagged; `None` for an unversioned bucket.
         version_id: Option<&'a [u8]>,
     },
+    /// `PutObjectLegalHold` (S4.6 Object Lock slice 1): `200` with no body, once the version's hold is committed.
+    PutObjectLegalHold,
+    /// `GetObjectLegalHold` (S4.6 Object Lock slice 1): `200` with a `LegalHold` document whose `Status` is `ON` or
+    /// `OFF` (a version that never had a hold is `OFF`).
+    GetObjectLegalHold {
+        /// The hold is `ON`.
+        on: bool,
+    },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
         /// The bucket name as the request named it.

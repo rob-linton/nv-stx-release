@@ -166,6 +166,17 @@ fn has(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     ps.iter().any(|(n, _)| *n == name)
 }
 
+/// S4.6 Object Lock slice 1: `legal-hold` once with no value (or an empty one), and nothing else but one `versionId`.
+fn legal_hold(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    let flags = ps.iter().filter(|(n, _)| *n == b"legal-hold").count();
+    let versions = ps.iter().filter(|(n, _)| *n == b"versionId").count();
+    flags == 1
+        && versions <= 1
+        && ps.iter().all(|(n, v)| {
+            (*n == b"legal-hold" && v.is_none_or(<[u8]>::is_empty)) || *n == b"versionId"
+        })
+}
+
 /// Exactly one parameter, `name`, with no value or an empty one.
 fn only_flag(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     matches!(ps, [(n, v)] if *n == name && v.is_none_or(<[u8]>::is_empty))
@@ -257,6 +268,9 @@ pub fn classify<'a>(
         (false, false) => match method {
             // S4.6 slice 2: exactly `tagging`, as GetObjectTagging; with a copy source it is no operation
             b"PUT" if only_flag(&ps, b"tagging") && !copy_source => Op::PutObjectTagging,
+            // S4.6 Object Lock slice 1: `legal-hold` (no value), optionally with `versionId` (its text is checked by
+            // `adapter::version_selector`); with a copy source it is no operation
+            b"PUT" if legal_hold(&ps) && !copy_source => Op::PutObjectLegalHold,
             b"PUT" if names_within(&ps, &[b"partNumber", b"uploadId"]) => {
                 match (has(&ps, b"partNumber"), has(&ps, b"uploadId"), copy_source) {
                     (false, false, false) => Op::PutObject,
@@ -272,6 +286,7 @@ pub fn classify<'a>(
             // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
             // not served, never answered for the current version instead
             b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
+            b"GET" if legal_hold(&ps) => Op::GetObjectLegalHold,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
@@ -377,6 +392,23 @@ mod tests {
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
             ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
             ("PUT", "/b/k", Some("tagging"), false, Op::PutObjectTagging),
+            // S4.6 Object Lock slice 1: `legal-hold`, alone or with one `versionId`
+            ("PUT", "/b/k", Some("legal-hold"), false, Op::PutObjectLegalHold),
+            (
+                "PUT",
+                "/b/k",
+                Some("legal-hold&versionId=null"),
+                false,
+                Op::PutObjectLegalHold,
+            ),
+            ("GET", "/b/k", Some("legal-hold="), false, Op::GetObjectLegalHold),
+            (
+                "GET",
+                "/b/k",
+                Some("versionId=1abc&legal-hold"),
+                false,
+                Op::GetObjectLegalHold,
+            ),
             (
                 "DELETE",
                 "/b/k",
@@ -711,6 +743,12 @@ mod tests {
             ("PUT", "/b/k", Some("tagging&versionId=1abc"), false), // a version's PutObjectTagging
             ("PUT", "/b/k", Some("tagging"), true), // a copy source on PutObjectTagging
             ("PUT", "/b", Some("tagging"), false), // PutBucketTagging
+            ("PUT", "/b/k", Some("legal-hold=x"), false), // PutObjectLegalHold takes no value
+            ("PUT", "/b/k", Some("legal-hold"), true),   // nor a copy source
+            ("GET", "/b", Some("legal-hold"), false),    // nor a bucket
+            ("GET", "/b/k", Some("legal-hold&acl"), false), // nor another parameter
+            ("GET", "/b/k", Some("legal-hold&legal-hold"), false), // nor the flag twice
+            ("PUT", "/b/k", Some("legal-hold&versionId=a&versionId=b"), false), // nor two versions
             ("DELETE", "/b/k", Some("tagging&versionId=1abc"), false), // a version's DeleteObjectTagging
             ("DELETE", "/b/k", Some("tagging=x"), false), // DeleteObjectTagging takes no value
             ("GET", "/b/k", Some("versionId=null&acl"), false), // a version and anything else

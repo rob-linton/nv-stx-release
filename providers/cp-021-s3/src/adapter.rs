@@ -727,6 +727,30 @@ pub fn delete_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error
     get_object_tagging_args(req)
 }
 
+/// PutObjectLegalHold's head checks (S4.6 Object Lock slice 1): PutObjectTagging's (a body of 1 byte to
+/// [`crate::tagging::BODY_MAX`], at most one named digest, no header this version cannot honour), and the version the
+/// query names (`versionId`, or none for the current version; a malformed one is `DM_INVALID_ID`).
+///
+/// # Errors
+/// As [`put_object_tagging_args`] and [`version_selector`].
+pub fn put_object_legal_hold_args(
+    req: &ParsedRequest<'_>,
+) -> Result<(PutTaggingArgs, PublicVersionSelector), S3Error> {
+    let args = put_object_tagging_args(req)?;
+    Ok((args, version_selector(req.raw_query())?))
+}
+
+/// GetObjectLegalHold's head checks (S4.6 Object Lock slice 1): GetObjectTagging's, and the version the query names.
+///
+/// # Errors
+/// As [`get_object_tagging_args`] and [`version_selector`].
+pub fn get_object_legal_hold_args(
+    req: &ParsedRequest<'_>,
+) -> Result<PublicVersionSelector, S3Error> {
+    get_object_tagging_args(req)?;
+    version_selector(req.raw_query())
+}
+
 /// The head checks of the three S4.6 writer-lock operations (58-60): GetObjectTagging's (a valid bucket and key, no
 /// body, no header this version cannot honour), then the `x-nv-stx-lock-token` rule. Acquire carries none; heartbeat
 /// and release carry exactly one, returned as its text. SigV4 already refused an unsigned `x-nv-stx-*` header
@@ -2121,6 +2145,29 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     headers,
                     meta_headers: Vec::new(),
                     body: Vec::new(),
+                }
+            }
+            // S4.6 Object Lock slice 1: S3 answers PutObjectLegalHold 200 with no body, and GetObjectLegalHold 200 with
+            // the version's `LegalHold` document
+            SuccessOutcome::PutObjectLegalHold => S3Response {
+                status: 200,
+                headers,
+                meta_headers: Vec::new(),
+                body: Vec::new(),
+            },
+            SuccessOutcome::GetObjectLegalHold { on } => {
+                let mut body = String::from(XML_DECL);
+                body.push_str("<LegalHold xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><Status>");
+                body.push_str(if on { "ON" } else { "OFF" });
+                body.push_str("</Status></LegalHold>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: body.into_bytes(),
                 }
             }
             SuccessOutcome::CreateMultipartUpload {
