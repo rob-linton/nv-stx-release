@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_types::id::EnrollmentGrantId;
 
-use super::{ConsoleRemote, DEFAULT_ACTIONS, answer, failed, post_head, send};
+use super::{ConsoleRemote, DEFAULT_ACTIONS, answer, failed, head_for, send};
 use crate::remote::{EXIT_INTERNAL, EXIT_USAGE};
 
 /// The enrollment grants (per SEAM-23 §3.4.5).
@@ -299,7 +299,7 @@ fn post(
     token: Option<&str>,
     err: &mut impl Write,
 ) -> Result<(u16, Vec<u8>), u8> {
-    let Some(head) = post_head(path, host, token, payload.len()) else {
+    let Some(head) = head_for("POST", path, host, token, Some(payload.len())) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
         return Err(EXIT_USAGE);
     };
