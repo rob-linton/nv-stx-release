@@ -1,6 +1,12 @@
 //! `nv-stx-verifier serve`: `verifier.api` (SEAM-12 0x0040, port 7470, `tls.service`, ALPN `nvid/1`) for a development
 //! trust domain (S4.17, WP-D3-17 slice 1).
 //!
+//! **Feature `dev-host-verifier` only (operator ruling q74 (c), 9 November 2026: the development root stays on its
+//! card).** This module is the only place the verifier loads a development root ([`DevRoot::load`]) or issues a leaf
+//! from one ([`DevRoot::issue_admitted`]). Run off its card, it needs a copy of that card's root, which q74 (c)
+//! forbids, so it is compiled only under that non-default feature, which `xtask dist` refuses; without it `serve` exits 78 with
+//! `ID_DEVELOPMENT_MODE_FORBIDDEN` (`main.rs`).
+//!
 //! ```text
 //! nv-stx-verifier serve --dir DEV_ROOT_DIR --node NODE_ID --listen IP[:PORT] --associations FILE [--run-file FILE]
 //! ```

@@ -203,6 +203,8 @@ pub(crate) struct Replayed {
     /// Answered PUTs whose record was refused permanently on consecutive start attempts: never published, bytes kept,
     /// reported (XO follow-up to review M3).
     pub(crate) quarantined: u64,
+    /// E3: published v1 metas (written before E3, no audit IDs), whose T1 event got a fresh ID.
+    pub(crate) v1_audit_ids_reminted: u64,
 }
 
 /// S6.20 E5 (XO, review M2 raised to HIGH): whether the segments a start's replay read may join the replay floor.
@@ -501,7 +503,9 @@ fn replay_one(
         n.bucket,
         n.key.clone(),
         n.principal,
-        RequestId::from_bytes(m.commit_id).map_err(|_| integrity())?,
+        // SEAM-18 INV-TEL-45: a v2 meta carries the PUT's own RequestId; a v1 meta keeps the pre-E3 stand-in
+        RequestId::from_bytes(m.audit.map_or(m.commit_id, |a| a.request_id))
+            .map_err(|_| own(integrity()))?,
         deadline(),
     ) {
         Ok(c) => c,
@@ -534,7 +538,22 @@ fn replay_one(
             let (ready, verdict) =
                 PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)
                     .map_err(own)?;
-            let (audit_event_id, outbox_event_id, handoff_event_id) = ids()?;
+            // SEAM-05 INV-IO-22: the publication's own tag-set rule (on a set it writes: a non-empty one), first,
+            // so a carried set it would refuse is the record's own content, never a failure retried without end
+            if !m.tags.is_empty() {
+                nv_stx_metadata::records::object_tags::tag_set_rule(
+                    m.tags.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+                )
+                .map_err(|_| own(integrity()))?;
+            }
+            let (minted, outbox_event_id, handoff_event_id) = ids()?;
+            // SEAM-18 INV-TEL-02: a v2 meta replays the T1 event drawn before its answer; only a v1 meta's is reminted
+            let v1 = m.audit.is_none();
+            // a carried ID that does not decode is the record's own content (the quarantine allow-list)
+            let audit_event_id = m
+                .audit
+                .map_or(Ok(minted), |a| AuditEventId::from_bytes(a.audit_event_id))
+                .map_err(|_| own(integrity()))?;
             let job = Job {
                 ctx,
                 put: PutRequest {
@@ -546,9 +565,9 @@ fn replay_one(
                     metadata: PutMetadata {
                         content_type: m.content_type,
                         user_metadata: m.user_metadata,
-                        // a tagged PUT is never answered early (`PutExec::early_eligible`), so no OBJECT_META names
-                        // a tag set
-                        tags: Vec::new(),
+                        // S4.6 (E3a): the acked tag set the meta carries (empty for v1), published as the live PUT
+                        // would have published it
+                        tags: m.tags,
                     },
                 },
                 verdict,
@@ -557,6 +576,8 @@ fn replay_one(
                 manifest_id: n.manifest_id,
                 etag: m.etag,
                 committed_at_ns: m.committed_at_ns,
+                // S6.23 A2: a carrier's stamp may predate A2 (lifted), so its head is pre-TSO (fail-closed)
+                tso_ordered: false,
                 placement_generation: m.placement_generation,
                 audit_event_id,
                 outbox_event_id,
@@ -587,6 +608,13 @@ fn replay_one(
                         }
                     })?;
                     out.published = out.published.saturating_add(1);
+                    if v1 {
+                        tracing::warn!(
+                            namespace = %live.scope.namespace,
+                            "BENCH REPLAY: a v1 OBJECT_META carries no audit IDs; its T1 event was reminted"
+                        );
+                        out.v1_audit_ids_reminted = out.v1_audit_ids_reminted.saturating_add(1);
+                    }
                 }
             }
         }
