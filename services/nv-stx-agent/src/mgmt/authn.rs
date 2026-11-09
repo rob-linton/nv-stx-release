@@ -11,8 +11,9 @@
 //! - **Transaction** (§3.5). `begin` pins the realm and audience from the accepting listener, a fresh
 //!   `LoginTransactionId` and state nonce, and the SHA-256 of a client-held verifier; it holds at most
 //!   [`MAX_OUTSTANDING`] transactions, [`MAX_PER_SOURCE`] per source, each for [`TXN_TTL_MS`], refused with
-//!   `AUZ_RATE_LIMITED` before any dispatch (the pre-authentication budget; #1785's M2). `complete` takes the
-//!   transaction out first, whatever the outcome: an unknown, expired or used `challenge_id`, or one that is not a
+//!   `AUZ_RATE_LIMITED` before any dispatch (the pre-authentication budget; #1785's M2). A transaction counts until
+//!   it expires, answered or not, as the provider may hold its challenge that long. `complete` consumes the
+//!   transaction first, whatever the outcome: an unknown, expired or used `challenge_id`, or one that is not a
 //!   `LoginTransactionId`, is one `AUZ_TXN_EXPIRED`.
 //! - **Completion check** (§3.5, in order). The login throttle on the account key (`ref-keypair`, the submitted
 //!   subject; the same `AttemptLimiter` as the password login), the step and the client verifier, the provider's
@@ -107,6 +108,7 @@ pub(crate) fn is_route(target: &str) -> bool {
 }
 
 /// One begun transaction.
+#[derive(Clone)]
 struct Txn {
     source: Vec<u8>,
     client_binding: [u8; 32],
@@ -114,6 +116,9 @@ struct Txn {
     /// 0 while `BEGIN` is in flight, then the step `complete` must name.
     step: u32,
     expires_at_ms: u64,
+    /// Answered, or its `BEGIN` failed. It still counts against the budget until it expires: the provider may hold its
+    /// challenge that long whatever the broker decided (#1785 M2; review HIGH on 4b).
+    consumed: bool,
 }
 
 /// The broker: the provider session and the transactions.
@@ -270,22 +275,28 @@ impl AuthnBroker {
         Ok(())
     }
 
-    fn forget(&self, id: &[u8; 16]) {
-        self.txns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-    }
-
-    /// Takes the transaction out (consumed, whatever follows): `None` when it is unknown, used, expired or still
-    /// beginning.
-    fn take(&self, id: &[u8; 16], now: u64) -> Option<Txn> {
-        let t = self
+    /// Marks the transaction consumed; it stays counted until it expires.
+    fn retire(&self, id: &[u8; 16]) {
+        if let Some(t) = self
             .txns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)?;
-        (t.step != 0 && now < t.expires_at_ms).then_some(t)
+            .get_mut(id)
+        {
+            t.consumed = true;
+        }
+    }
+
+    /// Consumes the transaction, whatever follows: `None` when it is unknown, used, expired or still beginning. It
+    /// stays counted against the budget until it expires.
+    fn take(&self, id: &[u8; 16], now: u64) -> Option<Txn> {
+        let mut txns = self.txns.lock().unwrap_or_else(PoisonError::into_inner);
+        let t = txns.get_mut(id)?;
+        if t.consumed {
+            return None;
+        }
+        t.consumed = true;
+        (t.step != 0 && now < t.expires_at_ms).then(|| t.clone())
     }
 
     /// `BEGIN`: the reservation first (no dispatch over budget), then the provider's challenge, returned as the
@@ -312,6 +323,7 @@ impl AuthnBroker {
             state_nonce: nonce,
             step: 0,
             expires_at_ms: now.saturating_add(TXN_TTL_MS),
+            consumed: false,
         };
         if let Err(after) = self.reserve(&source, txn, t, now) {
             return Begun::Busy(after);
@@ -330,7 +342,7 @@ impl AuthnBroker {
             _ => None,
         };
         let Some(message) = challenge else {
-            self.forget(&t);
+            self.retire(&t);
             return Begun::Unavailable;
         };
         match self

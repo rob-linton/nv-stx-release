@@ -608,7 +608,8 @@ fn a_transaction_is_answered_once_and_bound_to_its_verifier() {
 }
 
 /// The pre-authentication budget (#1785 M2). DENY: a source holding [`MAX_PER_SOURCE`] transactions gets 429
-/// `AUZ_RATE_LIMITED` with a `Retry-After`, before any dispatch. ALLOW: another source still begins, and the first
+/// `AUZ_RATE_LIMITED` with a `Retry-After`, before any dispatch, and so does one that answered each at once with a
+/// bogus complete (they count until they expire). ALLOW: another source still begins, and the first
 /// source's held transactions still complete.
 #[test]
 fn the_per_source_budget_refuses_before_dispatch_and_spares_other_sources() {
@@ -630,6 +631,25 @@ fn the_per_source_budget_refuses_before_dispatch_and_spares_other_sources() {
     assert_eq!(status, 201, "{out}");
     let (id, msg) = &held[0];
     assert_eq!(n.complete(id, msg, "alice", &k[0]).0, 201);
+    // review HIGH on 4b: a begin answered at once with a bogus complete still holds its slot until it expires (the
+    // provider may hold its challenge that long), so the loop cannot fill the provider's pending table
+    let looper = [4, 203, 0, 113, 5];
+    for _ in 0..MAX_PER_SOURCE {
+        let (status, t, out) = n.begin_from(&looper);
+        assert_eq!(status, 201, "{out}");
+        let (id, _) = t.unwrap();
+        let target = format!("{CHALLENGES_PATH}/{id}{CHALLENGE_COMPLETE_SUFFIX}");
+        for body in [r#"{"step":1,"response":"zz","client_verifier":"00"}"#, "{}"] {
+            let (status, out) = n.post_from(&looper, &target, body);
+            assert!(matches!(status, 400 | 401), "{status} {out}");
+        }
+    }
+    let (status, _, out) = n.begin_from(&looper);
+    assert_eq!(
+        (status, detail(&out).as_str()),
+        (429, "AUZ_RATE_LIMITED"),
+        "{out}"
+    );
 }
 
 /// Configured public choices only (SEAM-14 §3.5), and no fallback. DENY: a host that does not host authn-reference
