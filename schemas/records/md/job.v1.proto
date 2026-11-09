@@ -4,7 +4,7 @@
 // SEAM-03 §3.6 record bodies for the SEAM-16 §3.18 job substrate (WP-D2-04 task 2, slice 1): Job `0x82`
 // (`schema_id` 0x031E, `schema_version` 1), keyed by `job_id:id128`, and its JobQueueIndex `0x83` entry (`schema_id`
 // 0x031F, `schema_version` 1), keyed by `state:u8, due_ns:u64, job_id:id128`, and (slice 5) its JobIdempotencyIndex
-// `0x86` entry (`schema_id` 0x0321, `schema_version` 1), keyed by `idem_key:digest`. Decode rules R1, R2 and R4
+// `0x86` entry (`schema_id` 0x0323, `schema_version` 1), keyed by `idem_key:digest`. Decode rules R1, R2 and R4
 // (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership is in the §3.5 value header, never in the body (INV-MD-05). A job and
 // its index entry are written in one transaction, and each lease grant increments `fence` (SEAM-16 §3.18.2). Every
 // other SEAM-16 §3.18.1 `JobRecord` field (binding, idempotency key, dependencies, outputs, outcome, cancel, processing
@@ -44,7 +44,7 @@ message JobQueueEntry {
   uint64 fence = 1;
 }
 
-// 0x0321, family 0x86 JobIdempotencyIndex, keyed by `idem_key:digest` (the job's 32-B IdempotencyKey): the job that
+// 0x0323, family 0x86 JobIdempotencyIndex, keyed by `idem_key:digest` (the job's 32-B IdempotencyKey): the job that
 // holds the key, written expected-absent in the job's enqueue transaction and never removed, so a second enqueue with
 // the same key (a restart, or a crash replay re-driving the same version under a new outbox event) resolves to it.
 message JobIdempotencyEntry {

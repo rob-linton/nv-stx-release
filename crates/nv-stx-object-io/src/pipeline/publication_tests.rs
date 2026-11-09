@@ -2352,3 +2352,184 @@ fn a_present_owner_refuses_the_publication_and_nothing_commits() {
     assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
     assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
 }
+
+// ---------------------------------------------------------------- SEAM-05 §3.14 W6: the null version by versioning
+
+/// The bucket's record, as `versioning` (Active): re-seeding it between PUTs is a versioning change.
+fn set_versioning(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+    crate::pipeline::multipart::tests::seed_bucket_in(md, ctx, versioning, BucketState::Active);
+}
+
+/// The head's (current, null_version), read back through the metadata crate's decoder.
+fn current_and_null(md: &Mem, ctx: &RequestContext) -> (Vec<u8>, Vec<u8>) {
+    let h = read::<ObjectHead>(md, ctx, &head_key()).unwrap().record;
+    (h.current, h.null_version)
+}
+
+/// Every `gc.handoff` event's payload, in commit order.
+fn handed_off(md: &Mem, ctx: &RequestContext) -> Vec<Handoff> {
+    handoffs(md, ctx).into_iter().map(|(_, _, h)| h).collect()
+}
+
+fn superseded_of(generation: u8) -> Handoff {
+    Handoff::Superseded {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+    }
+}
+
+/// Unversioned ALLOW: an overwrite makes the new generation the null version. DENY: the replaced generation is no
+/// longer the null version, and its one `Superseded` handoff commits with the overwrite.
+#[test]
+fn unversioned_put_makes_the_new_generation_the_null_version_and_hands_the_old_one_off() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Unversioned);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x12; 16])
+    );
+    assert_eq!(handed_off(&md, &ctx), vec![superseded_of(0x11)]);
+}
+
+/// Enabled DENY: a PUT over a head whose null version is N0 (written while the bucket was unversioned) never makes the
+/// new generation the null version: N0 is carried unchanged, and nothing is handed off (N0 and the old current stay
+/// readable).
+#[test]
+fn enabled_put_carries_the_previous_null_version_and_never_takes_it() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Unversioned);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x11; 16])
+    );
+    run(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x13; 16], vec![0x11; 16])
+    );
+    assert!(handed_off(&md, &ctx).is_empty());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_some());
+}
+
+/// Enabled ALLOW: the first PUT of a key in an Enabled bucket publishes with no null version (empty), and the head
+/// still passes the metadata crate's own checks (`read` decodes it).
+#[test]
+fn enabled_first_put_publishes_with_no_null_version() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    let out = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(current_and_null(&md, &ctx), (vec![0x11; 16], Vec::new()));
+    assert!(handed_off(&md, &ctx).is_empty());
+}
+
+/// Suspended ALLOW: a PUT makes the new generation the null version and hands the previous null version N0 off once,
+/// in its own transaction; the old current (another generation, written while Enabled) is not handed off and stays
+/// readable. A second Suspended PUT hands off the first one's null version (null = current there), again once.
+#[test]
+fn suspended_put_takes_the_null_version_and_hands_off_only_the_previous_null() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Unversioned);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert!(handed_off(&md, &ctx).is_empty());
+    set_versioning(&md, &ctx, Versioning::Suspended);
+    run(&md, &ctx, &Case::new(0x13, 0x63, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x13; 16], vec![0x13; 16])
+    );
+    assert_eq!(handed_off(&md, &ctx), vec![superseded_of(0x11)]);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x12)).is_some());
+    run(&md, &ctx, &Case::new(0x14, 0x64, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x14; 16], vec![0x14; 16])
+    );
+    assert_eq!(
+        handed_off(&md, &ctx),
+        vec![superseded_of(0x11), superseded_of(0x13)]
+    );
+}
+
+/// Suspended DENY: no previous null version (the key was written only while Enabled) hands nothing off, and the old
+/// current stays readable; a previous null version equal to the new generation (a replay) is never handed off.
+#[test]
+fn suspended_put_without_another_previous_null_hands_nothing_off() {
+    let ctx = context();
+    let md = Mem::default();
+    set_versioning(&md, &ctx, Versioning::Enabled);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    set_versioning(&md, &ctx, Versioning::Suspended);
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x12; 16])
+    );
+    assert!(handed_off(&md, &ctx).is_empty());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_some());
+
+    // the replay: the head's null version is the generation being published
+    let g = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(
+        superseded_null(Some(Versioning::Suspended), Some(&head), g),
+        None
+    );
+    let other = InternalGenerationId::from_bytes([0x13; 16]).unwrap();
+    assert_eq!(
+        superseded_null(Some(Versioning::Suspended), Some(&head), other),
+        Some(g),
+        "the same head hands its null version off to any other generation"
+    );
+}
+
+/// PRESERVE (today's behaviour): with no bucket record the new generation is the null version and nothing is handed
+/// off; an unknown versioning value is treated the same. `build` keeps the unversioned rule.
+#[test]
+fn absent_bucket_record_keeps_the_new_generation_as_null_and_hands_nothing_off() {
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    run(&md, &ctx, &Case::new(0x12, 0x62, &[10])).unwrap();
+    assert_eq!(
+        current_and_null(&md, &ctx),
+        (vec![0x12; 16], vec![0x12; 16])
+    );
+    assert!(handed_off(&md, &ctx).is_empty());
+
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    let mut unknown = BucketRecord {
+        versioning: 9,
+        ..Default::default()
+    };
+    assert_eq!(
+        versioning_of(Some(&Versioned {
+            record: unknown.clone(),
+            revision: 1
+        })),
+        None
+    );
+    unknown.versioning = Versioning::Enabled as i32;
+    assert_eq!(
+        versioning_of(Some(&Versioned {
+            record: unknown,
+            revision: 1
+        })),
+        Some(Versioning::Enabled)
+    );
+    let c = Case::new(0x13, 0x63, &[10]);
+    let set = build(&c.req(&ctx), Some(&head)).unwrap();
+    assert_eq!(set.head.null_version, vec![0x13; 16]);
+}
