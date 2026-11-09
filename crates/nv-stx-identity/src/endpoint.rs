@@ -121,7 +121,8 @@ impl EndpointResolver {
             }
             Err(c) => return Err(refused("endpoint_ca", "no certificate", c)),
         };
-        // SEAM-13 §3.18 rule 8: the endpoint CA is the configured customer PKI, pinned like the cluster root
+        // SEAM-13 INV-ID-48: the endpoint CA is the configured customer PKI (§3.18 rule 8), pinned like the cluster
+        // root, never a bundle plane
         if cert_spki_sha256(ca.as_ref()).as_ref() != Some(ca_spki_sha256) {
             return Err(refused(
                 "endpoint_ca",
@@ -149,7 +150,7 @@ impl EndpointResolver {
                     c,
                 )
             })?;
-        // SEAM-13 §3.18: a certificate covering another namespace's alias is no authority for this one
+        // §3.18: a certificate covering another namespace's alias is no authority for this one
         let ee = webpki::EndEntityCert::try_from(&leaf).map_err(|_| {
             refused(
                 "endpoint_cert_chain",
