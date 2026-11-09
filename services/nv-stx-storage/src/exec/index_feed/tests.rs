@@ -104,6 +104,7 @@ fn version(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &[u8]) 
         owner_principal: vec![6; 16],
         payload_sha256: vec![],
         inline_payload: vec![],
+        upload_id: vec![],
         provider_attachment: vec![],
     };
     let vk = ObjectVersionKey {

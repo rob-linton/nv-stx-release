@@ -1235,6 +1235,7 @@ mod devices_list;
 mod grant_writes;
 mod groups;
 mod jobs;
+mod sources;
 
 const EG: &str = "eg_00000000000000000000000001";
 const GRANTS: &str =

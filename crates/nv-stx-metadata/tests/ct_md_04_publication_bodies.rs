@@ -142,6 +142,8 @@ fn version_object() -> ObjectVersion {
         payload_sha256: vec![],
         // B4: absent, the bytes are in the manifest's records
         inline_payload: vec![],
+        // q87 MP2: absent, not a Complete's version
+        upload_id: vec![],
         // R5 (0.20): absent, the zero-plugin state
         provider_attachment: vec![],
     }
@@ -422,6 +424,50 @@ fn writers_are_held_to_the_reader_rules() {
         },
     ];
     for v in cases {
+        assert!(matches!(
+            encode_body(&v),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+    // q87 MP2 field 23 ALLOW: a manifest version linked to its upload round-trips, and its link reads back exactly
+    let linked = ObjectVersion {
+        upload_id: b(0x5C, 16),
+        ..version_object()
+    };
+    let bytes = encode_body(&linked).unwrap();
+    let back: ObjectVersion = decode_body(&bytes).unwrap();
+    assert_eq!(back.upload_link(), Some([0x5C; 16]));
+    assert_eq!(version_object().upload_link(), None);
+    // (the inline body of the third DENY is valid without its link, so the link alone is what it refuses)
+    assert!(
+        encode_body(&ObjectVersion {
+            manifest_root: None,
+            inline_payload: b(0x11, 5),
+            logical_length: 5,
+            payload_sha256: b(0x22, 32),
+            ..version_object()
+        })
+        .is_ok()
+    );
+    // DENY: a short, zero or root-less link is refused by the writer and the reader alike
+    for v in [
+        ObjectVersion {
+            upload_id: b(0x5C, 15),
+            ..version_object()
+        },
+        ObjectVersion {
+            upload_id: vec![0; 16],
+            ..version_object()
+        },
+        ObjectVersion {
+            upload_id: b(0x5C, 16),
+            manifest_root: None,
+            inline_payload: b(0x11, 5),
+            logical_length: 5,
+            payload_sha256: b(0x22, 32),
+            ..version_object()
+        },
+    ] {
         assert!(matches!(
             encode_body(&v),
             Err(MdCodecError::ValueMalformed(_))

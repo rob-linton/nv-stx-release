@@ -70,6 +70,7 @@ const PACKAGES_IMPORT: &str = "console:packages.import";
 const PACKAGES_ADMIN: &str = "console:packages.admin";
 const JOBS_RUN: &str = "console:jobs.run";
 const JOBS_READ: &str = "console:jobs.read";
+const SOURCES_ADMIN: &str = "console:sources.admin";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -139,6 +140,9 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("*", "/v1/system/device-groups/*", DEVICES_ADMIN, false),
     // WP-D3-29 task 4 (D329t-R1): S/trust, GET and PUT, never a read
     row("*", "/v1/system/trust", TRUST_ADMIN, false),
+    // WP-D3-29 task 2: the package sources; no row is a read, so console.read-only holds none
+    row("*", "/v1/system/package-sources", SOURCES_ADMIN, false),
+    row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -375,6 +379,26 @@ mod tests {
             "DELETE",
             "/v1/system/device-groups/gp_x",
             DEVICES_ADMIN,
+            false,
+        ),
+        ("GET", "/v1/system/package-sources", SOURCES_ADMIN, false),
+        ("POST", "/v1/system/package-sources", SOURCES_ADMIN, false),
+        (
+            "GET",
+            "/v1/system/package-sources/po_x",
+            SOURCES_ADMIN,
+            false,
+        ),
+        (
+            "PATCH",
+            "/v1/system/package-sources/po_x",
+            SOURCES_ADMIN,
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/system/package-sources/po_x",
+            SOURCES_ADMIN,
             false,
         ),
         (

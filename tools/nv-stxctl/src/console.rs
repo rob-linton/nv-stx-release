@@ -201,6 +201,8 @@ pub(crate) enum ConsoleCommand {
     Grants(grant_writes::GrantsCommand),
     /// `console deploy …` and `console jobs …` (WP-D1-02; [`jobs`]).
     Jobs(jobs::JobsCommand),
+    /// `console sources …` (WP-D3-29 task 2; [`sources`]).
+    Sources(sources::SourcesCommand),
 }
 
 impl ConsoleCommand {
@@ -351,7 +353,8 @@ pub(crate) fn parse_argv_with(
     let mut resume = None;
     // `--if-match` serves `console groups rename|delete`, `console devices set` and `console trust set`
     let mut if_match = None;
-    // WP-D3-29 task 4: `console trust set`'s own option
+    // WP-D3-29 task 4 and task 2: `--file`, the document file of `console trust set` and of `console sources
+    // create|update`; one slot, because a second `"--file"` match arm would never be reached
     let mut file_flag = None;
     // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
     // filters, taken from here by that verb (#1581)
@@ -495,6 +498,9 @@ pub(crate) fn parse_argv_with(
             role_flag.take(),
             password_file.take(),
         )?),
+        ["console", "sources", rest @ ..] => {
+            ConsoleCommand::Sources(sources::parse(rest, if_match.take(), file_flag.take())?)
+        }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -530,7 +536,7 @@ pub(crate) fn parse_argv_with(
             }
         }
         ["console", "trust", rest @ ..] => {
-            ConsoleCommand::Trust(trust::parse(rest, file_flag, if_match.take())?)
+            ConsoleCommand::Trust(trust::parse(rest, file_flag.take(), if_match.take())?)
         }
         ["console", "grants", "list"] => ConsoleCommand::GrantsList,
         ["console", "grants", "show", id] => ConsoleCommand::GrantsShow(
@@ -574,9 +580,6 @@ pub(crate) fn parse_argv_with(
             );
         }
     };
-    if !matches!(command, ConsoleCommand::Trust(_)) && file_flag.is_some() {
-        return Err("--file belongs to `console trust set` only".to_owned());
-    }
     // `console deploy` took its own: what is left was given to another verb
     if targets.is_some() || action.is_some() || idempotency_key.is_some() {
         return Err(
@@ -590,8 +593,8 @@ pub(crate) fn parse_argv_with(
     // `groups::parse`, `devices_set::parse` and `trust::parse` take the flag; one still here belongs to none of them
     if if_match.is_some() {
         return Err(
-            "--if-match belongs to `console groups rename|delete`, `console devices set` and `console trust set` \
-             only"
+            "--if-match belongs to `console groups rename|delete`, `console sources update|delete`, `console devices set` \
+             and `console trust set` only"
                 .to_owned(),
         );
     }
@@ -607,6 +610,12 @@ pub(crate) fn parse_argv_with(
     if role_flag.is_some() || password_file.is_some() {
         return Err(
             "--role belongs to `console administrators create` only, --password-file to it and `login`"
+                .to_owned(),
+        );
+    }
+    if file_flag.is_some() {
+        return Err(
+            "--file belongs to `console trust set` and `console sources create|update` only"
                 .to_owned(),
         );
     }
@@ -1001,6 +1010,7 @@ pub(crate) fn run(
             return grant_writes::run(c, g, &host, token.as_deref(), out, err);
         }
         ConsoleCommand::Jobs(j) => return jobs::run(c, j, &host, token.as_deref(), out, err),
+        ConsoleCommand::Sources(s) => return sources::run(c, s, &host, token.as_deref(), out, err),
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -1093,6 +1103,7 @@ mod devices_set;
 mod grant_writes;
 mod groups;
 pub(crate) mod jobs;
+mod sources;
 mod trust;
 
 /// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
