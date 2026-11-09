@@ -632,6 +632,14 @@ impl Rec {
             Self::Job(x) => Some((REC_DEPLOYMENT_JOB, serde_json::to_vec(x).ok()?)),
             Self::Rollout(x) => Some((REC_DEVICE_ROLLOUT, serde_json::to_vec(x).ok()?)),
             Self::CacheEvicted(x) => Some((REC_CACHE_EVICTED, x.encode()?)),
+            // never a way around C1: a kind SEAM-18 has registered refuses to encode, so its batch writes nothing
+            Self::InterimAudit(x)
+                if nv_stx_telemetry::audit::kinds::KINDS
+                    .iter()
+                    .any(|k| k.name == x.kind) =>
+            {
+                None
+            }
             Self::InterimAudit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
             // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
             Self::Audit(_) | Self::C1(_) => None,

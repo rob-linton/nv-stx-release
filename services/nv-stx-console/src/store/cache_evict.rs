@@ -104,4 +104,47 @@ mod tests {
         assert!(CacheEviction::decode(&serde_json::to_vec(&extra).unwrap()).is_none());
         assert!(CacheEviction::decode(b"not json").is_none());
     }
+
+    fn interim(kind: &str) -> crate::store::AuditRecord {
+        crate::store::AuditRecord {
+            kind: kind.to_owned(),
+            at_unix_ms: 7,
+            principal: Some(pr()),
+            grant: None,
+            device_authorization: None,
+            node_id: None,
+            outcome: format!("evicted:{D}"),
+            target_principal: None,
+            action: Some(36),
+        }
+    }
+
+    /// ALLOW: the interim record of an unregistered kind (`con.package.evicted`, 0x000B0015 held) encodes as the v1
+    /// `0xC00C` record and reads back as `Rec::Audit`. DENY (nv-stx4's ask): `InterimAudit` is never a way around C1, so
+    /// a kind SEAM-18 has registered (checked against the registry here) refuses to encode and its batch writes nothing.
+    #[test]
+    fn an_interim_audit_record_encodes_only_for_an_unregistered_kind() {
+        use nv_stx_telemetry::audit::kinds::KINDS;
+        let registered = |n: &str| KINDS.iter().any(|k| k.name == n);
+        assert!(!registered(crate::api::cache_evict::AUDIT_PACKAGE_EVICTED));
+        let (t, v, p) = crate::store::Rec::InterimAudit(interim(
+            crate::api::cache_evict::AUDIT_PACKAGE_EVICTED,
+        ))
+        .encode()
+        .unwrap();
+        assert_eq!((t, v), (crate::store::REC_AUDIT, 1));
+        assert!(matches!(
+            crate::store::Rec::decode(t, v, &p),
+            Some(crate::store::Rec::Audit(a)) if a.kind == crate::api::cache_evict::AUDIT_PACKAGE_EVICTED
+        ));
+        for kind in ["con.device_group.changed", "mgt.session.created"] {
+            assert!(registered(kind), "{kind} is a registered C1 kind");
+            assert!(
+                crate::store::Rec::InterimAudit(interim(kind))
+                    .encode()
+                    .is_none(),
+                "{kind} encoded on the interim path"
+            );
+        }
+    }
 }
