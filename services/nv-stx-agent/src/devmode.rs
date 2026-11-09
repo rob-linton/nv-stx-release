@@ -644,6 +644,12 @@ impl DevMode {
         self.cell.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a transition would have to wait for a reader now (tests: a path holding the read lock blocks one).
+    #[cfg(test)]
+    pub(crate) fn transition_blocked(&self) -> bool {
+        self.cell.try_write().is_err()
+    }
+
     /// The state's read lock: a caller that must see no transition between a check and its append holds it across
     /// both (module doc, "Lock order").
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, ModeState> {
