@@ -8,18 +8,20 @@
 //! [`destroy::evaluate`](crate::destroy::evaluate) for the phase, and only then writes, all inside one store
 //! transaction ([`Store::destroy_step`](crate::state::Store::destroy_step)).
 //!
+//! Slice 3a adds [`verify_admin_request`](verify::verify_admin_request): the strict `KmsAdminRequest` decode
+//! (`schemas/rpc/kms/v1/admin.proto`), the SEAM-13 §3.19.1 signer check (CT-ID-52), the SEAM-14 §3.20.1 payload checks
+//! and the op `0x0225` body, producing the [`AdminContext`] and [`DestroyOp`]. [`AdminContext`] has no public
+//! constructor, so outside this crate `verify_admin_request` is the only way to one, and the SCC listener (slice 3b)
+//! must call it before [`handle_destroy`].
+//!
 //! Not in this slice:
-//! - verification of the SEAM-14 `KmsAdminAssertion` (OD-KMS-15, closed in draft at (a); it ships with CT-ID-52): the
-//!   context is the result of that verification, owed;
-//! - the SCC transport, the `admin.proto` wire and the `op_body` bytes, and any `nv-stx-kms` wiring (the binary's
-//!   `serve` does not link this module yet);
+//! - the SCC transport and any `nv-stx-kms` wiring (slice 3b: the binary's `serve` does not link this module yet);
 //! - the general approvals engine (`ApprovalRecord`, family 0x40): the approvals of op 0x0225 live on its
 //!   `DestroyIntent`;
 //! - provider-held material (`ProviderOperation::Destroy`, CP-022): completion is the software custody path only.
 //!
-//! The request and outcome types are plain Rust here, not in `nv-stx-kms-proto::admin`: the agent relays `op_body` as
-//! opaque bytes (§3.19 envelope), so it needs no op type until the wire lands, and keeping them in kms-core adds no
-//! dependency to the relay.
+//! The request and outcome types are plain Rust here; the wire messages are `nv-stx-kms-proto::admin`'s (the agent
+//! relays `op_body` as opaque bytes, §3.19 envelope), and `verify_admin_request` maps one to the other.
 //!
 //! [`handle_destroy`] is the only public path to a destruction write. The store's step API, which re-checks state and
 //! stage but not the guards, is crate-private. From outside the crate the public items of `state::store` are reachable:
@@ -53,11 +55,13 @@
 
 pub mod approvals;
 pub mod handlers;
+pub mod verify;
 
 pub use handlers::{
     AdminContext, AdminRefusal, AdminRole, DestroyOp, DestroyOutcome, ErasureState,
     KeyVersionTarget, OP_KEY_DESTRUCTION, handle_destroy,
 };
+pub use verify::{DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, verify_admin_request};
 
 #[cfg(test)]
 mod tests;

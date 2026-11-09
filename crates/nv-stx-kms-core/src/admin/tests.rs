@@ -1393,3 +1393,6 @@ fn concealed_and_role_codes_are_the_registered_auz_codes() {
     assert_eq!(AdminRefusal::Denied.code(), Some("AUZ_DENIED"));
     assert_eq!(OP_KEY_DESTRUCTION, 0x0225);
 }
+
+/// `verify_admin_request` (slice 3a), on this module's store fixtures.
+mod wire;

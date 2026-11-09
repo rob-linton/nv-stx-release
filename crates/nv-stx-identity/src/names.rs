@@ -243,6 +243,21 @@ pub fn admission_uri_of(leaf_der: &[u8]) -> Result<AdmissionId, IdCode> {
     found.ok_or(IdCode::CertChainInvalid)
 }
 
+/// The admission lineages a leaf names (every SAN URI 2, §3.12 L1065), as 16-byte `AdmissionId`s; empty when it names
+/// none or does not parse. For the §3.13.1 and §3.19.1 revocation step, which checks the lineage without decision
+/// bytes; call it only on a leaf [`VerifiedLeaf::verify`] accepted (which already refused an `adm-uri` of another
+/// domain or cluster).
+pub(crate) fn lineage_of(leaf_der: &[u8]) -> Vec<[u8; 16]> {
+    let der = CertificateDer::from(leaf_der);
+    let Ok(cert) = webpki::EndEntityCert::try_from(&der) else {
+        return Vec::new();
+    };
+    cert.valid_uri_names()
+        .filter(|u| has_nvstx_scheme(u))
+        .filter_map(|u| parse_adm(u).map(|(_, _, id)| *id.as_bytes()))
+        .collect()
+}
+
 /// Whether a SAN URI uses the `nvstx` scheme, compared case-insensitively (RFC 3986 §3.1), so that an `NVSTX://` URI
 /// cannot pass unread beside the real identity URI.
 fn has_nvstx_scheme(uri: &str) -> bool {

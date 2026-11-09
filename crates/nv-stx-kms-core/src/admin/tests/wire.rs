@@ -1,0 +1,492 @@
+//! [`verify_admin_request`] (SEAM-22 §3.19 "Transport", SEAM-14 §3.20.1, SEAM-13 §3.19.1; WP-D3-14 task 6 slice 3a):
+//! a real development root issues the storage leaf that signs, a request built on the wire types, and the parent
+//! module's store. ALLOW yields the expected context and op, and that context reaches the handler; every DENY yields a
+//! refusal and no context, so nothing reaches [`handle_destroy`].
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
+};
+use nv_stx_auth::assertion::{
+    self as auz, AssertionRefusal, AssertionScope, KmsAdminAssertion, ReplayCache,
+};
+use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1};
+use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message};
+use nv_stx_identity::cert::{CertificateDer, IssueTime};
+use nv_stx_identity::evidence::IdCode;
+use nv_stx_identity::signing::{self, LeafRevocation, SignerRefusal};
+use nv_stx_kms_proto::admin::{self as wire, Body as _, DestroySubOp, KeyDestructionBody};
+use nv_stx_kms_proto::frame::FrameError;
+use nv_stx_types::id::{ClusterId, CredentialId};
+use nv_stx_types::principal::AuthorityScope;
+
+use super::*;
+use crate::admin::{DestroyStandIns, KEY_ADMIN_ROLE, VerifyEnv, verify_admin_request};
+
+/// `T0` in seconds and milliseconds (the parent's trusted time).
+const NOW_S: u64 = 1_793_577_600;
+const NOW_MS: u64 = 1_793_577_600_000;
+const STALENESS_MS: u64 = 300_000;
+const NONCE: [u8; 16] = [0x88; 16];
+
+/// The storage card that signs (its development cluster is the KMS's cluster).
+fn storage_node() -> NodeId {
+    NodeId::from_bytes(id16(0x0b)).unwrap()
+}
+fn cluster() -> ClusterId {
+    dev_cluster(&storage_node()).unwrap()
+}
+
+/// The same P-256 key twice: the fixed-width signer COSE needs, and the ASN.1 signer of the root's proof of possession.
+fn key_pair() -> (EcdsaKeyPair, EcdsaKeyPair) {
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .unwrap();
+    (
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap(),
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap(),
+    )
+}
+
+/// A development root and one leaf it issued for `role` on `node`, with the leaf's COSE signer.
+struct Pki {
+    _dir: TempDir,
+    root: DevRoot,
+    leaf: CertificateDer<'static>,
+    key: EcdsaKeyPair,
+}
+
+impl Pki {
+    fn new(tag: &str, node: &NodeId, role: ServiceRole) -> Pki {
+        let dir = TempDir::new(tag);
+        let root = DevRoot::create(&dir.path().join("root"), IssueTime(NOW_S - 3_600)).unwrap();
+        let (key, pop_key) = key_pair();
+        let nonce = root.nonce().unwrap();
+        let pop = pop_key
+            .sign(
+                &SystemRandom::new(),
+                &pop_message(root.trust_domain(), node, role, &nonce),
+            )
+            .unwrap();
+        let leaf = root
+            .issue(
+                key.public_key().as_ref(),
+                pop.as_ref(),
+                node,
+                role,
+                &nonce,
+                IssueTime(NOW_S - 60),
+            )
+            .unwrap()
+            .cert_der;
+        Pki {
+            _dir: dir,
+            root,
+            leaf,
+            key,
+        }
+    }
+
+    fn storage(tag: &str) -> Pki {
+        Pki::new(tag, &storage_node(), ServiceRole::Storage)
+    }
+
+    /// `[leaf, issuing CA]`.
+    fn chain(&self) -> Vec<Vec<u8>> {
+        vec![self.leaf.to_vec(), self.root.certificate().to_vec()]
+    }
+}
+
+/// A revocation feed stand-in: fresh, revoking nothing.
+struct FreshFeed;
+impl LeafRevocation for FreshFeed {
+    fn is_fresh(&self, _: u64, _: u64) -> bool {
+        true
+    }
+    fn revokes_leaf(&self, _: &[u8], _: &[u8; 16], _: &[[u8; 16]]) -> bool {
+        false
+    }
+}
+static FEED: FreshFeed = FreshFeed;
+
+/// The stand-in facts every guard passes with for v1 of `kid_a` (the parent's `Bed::ctx`).
+fn facts(bed: &Bed) -> DestroyStandIns {
+    DestroyStandIns {
+        entry: bed.entry(T0),
+        clearance: Some(KeyRetentionClearanceView {
+            namespace: scope_a(),
+            key_version: kref(scope_a(), kid_a(), 1),
+            checked_protection_generation_watermark: 17,
+        }),
+        backup_key_dependencies: 0,
+        retained_kms_backups: 0,
+        leader_change_lease_floor: None,
+        retention_strict: false,
+    }
+}
+
+fn env<'a>(
+    cas: &'a [CertificateDer<'a>],
+    trust_domain: &'a str,
+    facts: &'a DestroyStandIns,
+) -> VerifyEnv<'a> {
+    VerifyEnv {
+        authority_id: authority(),
+        trusted_now: Some(now(T0)),
+        svc_issuing_cas: cas,
+        trust_domain,
+        cluster: cluster(),
+        own_node: node(),
+        feed: Some(&FEED),
+        max_feed_staleness_ms: STALENESS_MS,
+        facts,
+    }
+}
+
+/// The op body of a destruction request for v`n` of `kid_a` (reason 2 `KeyCompromised`, the default cooling).
+fn body(n: u64) -> Vec<u8> {
+    KeyDestructionBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        version: n,
+        sub_op: DestroySubOp::Request.code(),
+        reason: 2,
+        cooling_days: COOLING_DAYS_DEFAULT,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
+/// The assertion the storage node's admin route mints for `op_body` in namespace A.
+fn assertion(op_body: &[u8]) -> KmsAdminAssertion {
+    KmsAdminAssertion {
+        principal_id: requester(),
+        roles: [KEY_ADMIN_ROLE.to_owned()].into_iter().collect(),
+        session_id: CredentialId::from_bytes(id16(0x22)).unwrap(),
+        authority: AuthorityScope::Cluster(cluster()),
+        audience: auz::audience_for(&authority()),
+        op: 0x0225,
+        op_digest: auz::op_digest(op_body),
+        scope: AssertionScope::Namespace(scope_a()),
+        approval_id: None,
+        issued_at_ms: NOW_MS,
+        ttl_ms: auz::MAX_TTL_MS,
+        nonce: NONCE,
+    }
+}
+
+fn sign(key: &EcdsaKeyPair, x5chain: Vec<Vec<u8>>, a: &KmsAdminAssertion) -> Vec<u8> {
+    let mut h = Sign1Header::new(CoseAlg::Es256);
+    h.content_type = Some(auz::CONTENT_TYPE.to_owned());
+    h.x5chain = x5chain;
+    sign1(
+        &h,
+        &auz::payload_value(a).unwrap(),
+        signing::EXTERNAL_AAD,
+        |tbs| {
+            key.sign(&SystemRandom::new(), tbs)
+                .ok()
+                .map(|s| s.as_ref().to_vec())
+        },
+    )
+    .unwrap()
+}
+
+/// The request the agent relays; its `principal` names someone else, which must not matter.
+fn request_msg(
+    assertion: Vec<u8>,
+    op_body: Vec<u8>,
+    scope: NamespaceScope,
+) -> wire::KmsAdminRequest {
+    wire::KmsAdminRequest {
+        admin_version: wire::ADMIN_VERSION,
+        request_id: vec![0x01; 16],
+        principal: Some(wire::PrincipalContext {
+            principal_id: vec![0xee; 16],
+            roles: vec!["system.kms-admin".to_owned()],
+            session_id: vec![0x22; 16],
+            authority: Some(wire::AuthorityScope {
+                kind: 2,
+                id: cluster().as_bytes().to_vec(),
+            }),
+        }),
+        authorization_assertion: assertion,
+        scope: Some(wire::KmsAdminRequest::namespace_scope(&scope)),
+        op: wire::OP_KEY_DESTRUCTION,
+        op_body,
+        approval_id: Vec::new(),
+        trace_context: Vec::new(),
+    }
+}
+
+fn request(assertion: Vec<u8>, op_body: Vec<u8>) -> Vec<u8> {
+    request_msg(assertion, op_body, scope_a())
+        .encode_body()
+        .unwrap()
+        .to_vec()
+}
+
+/// The valid request for v1 signed by `pki`'s leaf.
+fn valid(pki: &Pki) -> Vec<u8> {
+    request(sign(&pki.key, pki.chain(), &assertion(&body(1))), body(1))
+}
+
+/// Runs the verifier on a fresh replay cache and returns its refusal (there is no context on this path).
+fn refused(bytes: &[u8], env: &VerifyEnv<'_>) -> AdminRefusal {
+    verify_admin_request(bytes, env, &mut ReplayCache::new(64)).unwrap_err()
+}
+
+// ---- allow ----------------------------------------------------------------------------------------------------
+
+#[test]
+fn allow_a_verified_request_gives_the_context_and_op_and_reaches_the_handler() {
+    let mut bed = Bed::new("wire-allow");
+    let pki = Pki::storage("wire-allow-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let bytes = valid(&pki);
+
+    let (ctx, op) = verify_admin_request(&bytes, &e, &mut replay).unwrap();
+    // the principal, roles and namespace come from the verified assertion, never the relay's `principal` field
+    let expected = AdminContext {
+        principal: requester(),
+        roles: [AdminRole::NamespaceKeyAdmin].into_iter().collect(),
+        scope: scope_a(),
+        entry: f.entry,
+        clearance: f.clearance,
+        backup_key_dependencies: 0,
+        retained_kms_backups: 0,
+        leader_change_lease_floor: None,
+        retention_strict: false,
+    };
+    assert_eq!(ctx, expected);
+    assert_eq!(op, request_op(1, COOLING_DAYS_DEFAULT));
+    assert_eq!(replay.len(), 1);
+
+    // the context is the one the handler takes: request #1 waits for its two approvals
+    assert_eq!(
+        bed.run(&ctx, op).unwrap(),
+        DestroyOutcome::ApprovalPending {
+            counted: 0,
+            required: 2
+        }
+    );
+
+    // DENY: the same bytes again are a replay, refused before any context exists
+    assert_eq!(
+        verify_admin_request(&bytes, &e, &mut replay),
+        Err(AdminRefusal::Assertion(AssertionRefusal::Replay))
+    );
+}
+
+#[test]
+fn the_two_halves_name_the_same_content_type() {
+    assert_eq!(auz::CONTENT_TYPE, signing::CONTENT_TYPE);
+}
+
+// ---- deny -----------------------------------------------------------------------------------------------------
+
+#[test]
+fn deny_a_missing_assertion() {
+    let bed = Bed::new("wire-missing");
+    let pki = Pki::storage("wire-missing-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    // the strict encoder refuses this request, so it is encoded raw: the decoder's refusal is what is tested
+    let raw = prost::Message::encode_to_vec(&request_msg(Vec::new(), body(1), scope_a()));
+    let err = refused(&raw, &e);
+    assert_eq!(
+        err,
+        AdminRefusal::Request(FrameError::Field("authorization_assertion"))
+    );
+    assert_eq!(err.code(), Some("ERR_MALFORMED_MESSAGE"));
+    // PRESERVE
+    assert!(verify_admin_request(&valid(&pki), &e, &mut ReplayCache::new(64)).is_ok());
+}
+
+#[test]
+fn deny_a_forged_assertion() {
+    let bed = Bed::new("wire-forged");
+    let pki = Pki::storage("wire-forged-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let good = sign(&pki.key, pki.chain(), &assertion(&body(1)));
+    let possession = AdminRefusal::Signer(SignerRefusal::Id(IdCode::KeyPossessionFailed));
+
+    // a flipped signature byte (the signature is the object's last 64 bytes)
+    let mut sig = good.clone();
+    *sig.last_mut().unwrap() ^= 0x01;
+    assert_eq!(refused(&request(sig, body(1)), &e), possession);
+
+    // a flipped payload byte (one nonce byte): the signature no longer covers it
+    let mut payload = good.clone();
+    let at = payload
+        .windows(NONCE.len())
+        .position(|w| w == NONCE)
+        .unwrap();
+    payload[at] ^= 0x01;
+    assert_eq!(refused(&request(payload, body(1)), &e), possession);
+
+    // the same identity minted by another root, which this KMS's bundle does not hold
+    let other = Pki::storage("wire-forged-other");
+    let foreign = sign(&other.key, other.chain(), &assertion(&body(1)));
+    let err = refused(&request(foreign, body(1)), &e);
+    assert_eq!(
+        err,
+        AdminRefusal::Signer(SignerRefusal::Id(IdCode::CertChainInvalid))
+    );
+    assert_eq!(err.code(), Some("ID_CERT_CHAIN_INVALID"));
+
+    // PRESERVE
+    assert!(verify_admin_request(&request(good, body(1)), &e, &mut ReplayCache::new(64)).is_ok());
+}
+
+#[test]
+fn deny_a_wrong_key_assertion() {
+    let bed = Bed::new("wire-key");
+    let pki = Pki::storage("wire-key-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    // the real chain, signed by a key the leaf does not certify
+    let (wrong, _) = key_pair();
+    let err = refused(
+        &request(sign(&wrong, pki.chain(), &assertion(&body(1))), body(1)),
+        &e,
+    );
+    assert_eq!(
+        err,
+        AdminRefusal::Signer(SignerRefusal::Id(IdCode::KeyPossessionFailed))
+    );
+    assert_eq!(err.code(), Some("ID_KEY_POSSESSION_FAILED"));
+}
+
+#[test]
+fn deny_a_valid_assertion_attached_to_another_request() {
+    let bed = Bed::new("wire-body");
+    let pki = Pki::storage("wire-body-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let signed = sign(&pki.key, pki.chain(), &assertion(&body(1)));
+    let mut replay = ReplayCache::new(64);
+
+    // the assertion for v1 on a request to destroy v3
+    assert_eq!(
+        verify_admin_request(&request(signed.clone(), body(3)), &e, &mut replay),
+        Err(AdminRefusal::Assertion(AssertionRefusal::OpDigestMismatch))
+    );
+    // the assertion for namespace A on a request scoped to another tenant's namespace
+    let other_scope = request_msg(signed.clone(), body(1), scope_b())
+        .encode_body()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        verify_admin_request(&other_scope, &e, &mut replay),
+        Err(AdminRefusal::Assertion(AssertionRefusal::ScopeMismatch))
+    );
+    // a KMS that is another authority is not the audience
+    let mut elsewhere = e;
+    elsewhere.authority_id = KeyAuthorityId::from_bytes(id16(0x0c)).unwrap();
+    assert_eq!(
+        verify_admin_request(&request(signed.clone(), body(1)), &elsewhere, &mut replay),
+        Err(AdminRefusal::Assertion(AssertionRefusal::AudienceMismatch))
+    );
+
+    // PRESERVE: a refused binding spends no nonce, so the request it was minted for still verifies
+    assert!(replay.is_empty());
+    assert!(verify_admin_request(&request(signed, body(1)), &e, &mut replay).is_ok());
+}
+
+#[test]
+fn deny_without_trusted_time_or_a_fresh_feed() {
+    let bed = Bed::new("wire-env");
+    let pki = Pki::storage("wire-env-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let bytes = valid(&pki);
+
+    let untrusted = VerifyEnv {
+        trusted_now: None,
+        ..e
+    };
+    let err = refused(&bytes, &untrusted);
+    assert_eq!(err, AdminRefusal::Signer(SignerRefusal::TimeUntrusted));
+    assert_eq!(err.code(), Some("AUZ_TIME_UNTRUSTED"));
+
+    let no_feed = VerifyEnv { feed: None, ..e };
+    let err = refused(&bytes, &no_feed);
+    assert_eq!(
+        err,
+        AdminRefusal::Signer(SignerRefusal::Id(IdCode::RevocationFeedStale))
+    );
+    assert_eq!(err.code(), Some("ID_REVOCATION_FEED_STALE"));
+
+    // PRESERVE
+    assert!(verify_admin_request(&bytes, &e, &mut ReplayCache::new(64)).is_ok());
+}
+
+#[test]
+fn deny_a_signer_that_is_not_a_storage_leaf_or_a_principal_without_the_role() {
+    let bed = Bed::new("wire-role");
+    let pki = Pki::storage("wire-role-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+
+    // an agent leaf of the same root on the same node: op 0x0225 needs cluster authority (SEAM-13 INV-ID-49)
+    let (agent_key, agent_pop) = key_pair();
+    let nonce = pki.root.nonce().unwrap();
+    let pop = agent_pop
+        .sign(
+            &SystemRandom::new(),
+            &pop_message(
+                pki.root.trust_domain(),
+                &storage_node(),
+                ServiceRole::Agent,
+                &nonce,
+            ),
+        )
+        .unwrap();
+    let agent_leaf = pki
+        .root
+        .issue(
+            agent_key.public_key().as_ref(),
+            pop.as_ref(),
+            &storage_node(),
+            ServiceRole::Agent,
+            &nonce,
+            IssueTime(NOW_S - 60),
+        )
+        .unwrap()
+        .cert_der;
+    let chain = vec![agent_leaf.to_vec(), pki.root.certificate().to_vec()];
+    let err = refused(
+        &request(sign(&agent_key, chain, &assertion(&body(1))), body(1)),
+        &e,
+    );
+    assert_eq!(
+        err,
+        AdminRefusal::Signer(SignerRefusal::Id(IdCode::RoleMismatch))
+    );
+    assert_eq!(err.code(), Some("ID_ROLE_MISMATCH"));
+
+    // a properly signed assertion whose principal holds only another role
+    let mut reader = assertion(&body(1));
+    reader.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    assert_eq!(
+        refused(&request(sign(&pki.key, pki.chain(), &reader), body(1)), &e),
+        AdminRefusal::Assertion(AssertionRefusal::RoleMissing)
+    );
+}
