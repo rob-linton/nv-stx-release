@@ -44,6 +44,7 @@ pub const MAX_RESPONSE: usize = 16 * 1024;
 
 /// The broker's pinned facts for one call (§3.6 `ProviderInvocation`, plus `now_ms`).
 #[derive(Clone, PartialEq, Eq, Message)]
+#[prost(skip_debug)]
 pub struct Invocation {
     /// [`AUTHN_PROVIDER_API`]'s major.
     #[prost(uint32, tag = "1")]
@@ -83,6 +84,7 @@ pub struct Invocation {
 /// One call's body: the invocation and the method's fields (`mechanism` for `BEGIN`, `step` and `response` for
 /// `CHALLENGE` and `COMPLETE`; every other field empty).
 #[derive(Clone, PartialEq, Eq, Message)]
+#[prost(skip_debug)]
 pub struct Request {
     /// The pinned facts.
     #[prost(message, optional, tag = "1")]
@@ -108,6 +110,7 @@ pub struct Mechanisms {
 
 /// A further step for the client (`Continue`).
 #[derive(Clone, PartialEq, Eq, Message)]
+#[prost(skip_debug)]
 pub struct ChallengeStep {
     /// The step the client answers next.
     #[prost(uint32, tag = "1")]
@@ -119,6 +122,7 @@ pub struct ChallengeStep {
 
 /// A verified identity (§3.6 `AuthenticationResult`): never a role, grant, namespace or session.
 #[derive(Clone, PartialEq, Eq, Message)]
+#[prost(skip_debug)]
 pub struct AuthenticationResult {
     /// The issuer, 1-1024 bytes, byte-exact.
     #[prost(bytes = "vec", tag = "1")]
@@ -135,7 +139,7 @@ pub struct AuthenticationResult {
     /// The assurance level, 1-3.
     #[prost(uint32, tag = "5")]
     pub aal: u32,
-    /// The factors satisfied ([`FACTOR_POSSESSION`] and friends).
+    /// The factors satisfied, as SEAM-14 §3.6 `FactorSet` bits ([`FACTOR_PUBLIC_KEY`]).
     #[prost(uint32, tag = "6")]
     pub factors: u32,
     /// When the result expires.
@@ -149,8 +153,8 @@ pub struct AuthenticationResult {
     pub state_nonce_echo: Vec<u8>,
 }
 
-/// The possession factor (a key the subject holds).
-pub const FACTOR_POSSESSION: u32 = 1;
+/// The `public_key` factor: SEAM-14 §3.6 `FactorSet` bit 1 (bit 0 is `password`), the row naming OD-AUZ-13 (a).
+pub const FACTOR_PUBLIC_KEY: u32 = 1 << 1;
 
 /// Why a step failed (§3.6 `ProviderFailure`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
@@ -196,6 +200,54 @@ pub enum Outcome {
     /// The operation is not supported; never success (INV-AUZ-09).
     #[prost(bool, tag = "5")]
     Unsupported(bool),
+}
+
+// Credential material (a step response, a challenge, the broker's nonce, evidence) never reaches a log or a panic
+// message: these bodies print lengths and plain facts only (nv-stx6's SEAM-16 hardening; SEAM-08's CredentialAnswer).
+impl core::fmt::Debug for Invocation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Invocation")
+            .field("api", &(self.api_major, self.api_minor))
+            .field("provider_generation", &self.provider_generation)
+            .field("audience", &self.audience)
+            .field("config_generation", &self.config_generation)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("now_ms", &self.now_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl core::fmt::Debug for Request {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Request")
+            .field("invocation", &self.invocation)
+            .field("mechanism", &self.mechanism)
+            .field("step", &self.step)
+            .field("response_len", &self.response.len())
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for ChallengeStep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChallengeStep")
+            .field("step", &self.step)
+            .field("challenge_len", &self.challenge.len())
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for AuthenticationResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuthenticationResult")
+            .field("issuer_len", &self.issuer.len())
+            .field("subject_len", &self.subject.len())
+            .field("auth_time_ms", &self.auth_time_ms)
+            .field("aal", &self.aal)
+            .field("factors", &self.factors)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Response {
@@ -375,6 +427,24 @@ mod tests {
         short.state_nonce.pop();
         assert!(ref_keypair_message(&short, &[9; 32]).is_err());
         assert!(ref_keypair_message(&inv(), &[9; 31]).is_err());
+    }
+
+    #[test]
+    fn debug_prints_lengths_never_credential_bytes() {
+        let r = Request {
+            invocation: Some(inv()),
+            mechanism: REF_KEYPAIR.to_owned(),
+            step: 1,
+            response: b"SECRETRESPONSE".to_vec(),
+        };
+        let s = format!("{r:?}");
+        assert!(s.contains("response_len: 14"), "{s}");
+        assert!(!s.contains("SECRET") && !s.contains("state_nonce"), "{s}");
+        let c = ChallengeStep {
+            step: 1,
+            challenge: vec![0xAB; 32],
+        };
+        assert!(!format!("{c:?}").contains("171"));
     }
 
     #[test]

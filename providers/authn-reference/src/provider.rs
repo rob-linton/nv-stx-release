@@ -153,6 +153,10 @@ impl ProviderConfig {
             return Err(env_err(ENV_ISSUER, "must be 1-1024 visible ASCII bytes"));
         }
         let path = get(ENV_KEYS).ok_or_else(|| env_err(ENV_KEYS, "is not set"))?;
+        // set only by the helper-rendered drop-in (nv-stx4's SEAM-19 condition (c))
+        if !Path::new(&path).is_absolute() {
+            return Err(env_err(ENV_KEYS, "must be an absolute path"));
+        }
         let text = read(Path::new(&path)).ok_or_else(|| env_err(ENV_KEYS, "cannot be read"))?;
         Ok(Self {
             release_digest,
@@ -179,21 +183,108 @@ impl ProviderConfig {
     }
 }
 
-/// Reads the key file: a regular file of at most [`MAX_KEYS_FILE`] bytes, UTF-8.
+/// The key file's facts as the kernel reports them: the decision over them is pure ([`check_key_file`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileFacts {
+    /// A regular file (a symlink, read without following it, is not).
+    pub regular: bool,
+    /// Its owner.
+    pub uid: u32,
+    /// Its mode bits.
+    pub mode: u32,
+    /// Its length.
+    pub len: u64,
+}
+
+/// The key file decides who can authenticate (nv-stx4's SEAM-19 conditions): it must be a regular file owned by root,
+/// writable by no group and no other, of at most [`MAX_KEYS_FILE`] bytes.
+///
+/// # Errors
+/// The reason, for the log.
+pub fn check_key_file(f: FileFacts) -> Result<(), &'static str> {
+    if !f.regular {
+        return Err("not a regular file");
+    }
+    if f.uid != 0 {
+        return Err("not owned by root");
+    }
+    if f.mode & 0o022 != 0 {
+        return Err("group- or other-writable");
+    }
+    if f.len > MAX_KEYS_FILE {
+        return Err("larger than 256 KiB");
+    }
+    Ok(())
+}
+
+/// The key file's directory: a directory owned by root, writable by no group and no other.
+///
+/// # Errors
+/// The reason, for the log.
+pub fn check_key_dir(directory: bool, uid: u32, mode: u32) -> Result<(), &'static str> {
+    if !directory {
+        return Err("its parent is not a directory");
+    }
+    if uid != 0 {
+        return Err("its parent is not owned by root");
+    }
+    if mode & 0o022 != 0 {
+        return Err("its parent is group- or other-writable");
+    }
+    Ok(())
+}
+
+fn facts(m: &std::fs::Metadata) -> FileFacts {
+    use std::os::unix::fs::MetadataExt as _;
+    FileFacts {
+        regular: m.file_type().is_file(),
+        uid: m.uid(),
+        mode: m.mode(),
+        len: m.len(),
+    }
+}
+
+fn load_keys_file(path: &Path) -> Result<String, &'static str> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    if !path.is_absolute() {
+        return Err("not an absolute path");
+    }
+    let dir = path.parent().ok_or("has no parent directory")?;
+    let d = std::fs::symlink_metadata(dir).map_err(|_| "its parent cannot be read")?;
+    check_key_dir(d.file_type().is_dir(), d.uid(), d.mode())?;
+    // the path itself, not followed: a symlink is refused here
+    let before = std::fs::symlink_metadata(path).map_err(|_| "cannot be read")?;
+    check_key_file(facts(&before))?;
+    let file = std::fs::File::open(path).map_err(|_| "cannot be opened")?;
+    // what was opened is the file checked above, not one swapped in since (the O_NOFOLLOW intent, without an
+    // architecture-specific flag value)
+    let opened = file.metadata().map_err(|_| "cannot be read")?;
+    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return Err("changed while it was opened");
+    }
+    check_key_file(facts(&opened))?;
+    let mut s = String::new();
+    file.take(MAX_KEYS_FILE + 1)
+        .read_to_string(&mut s)
+        .map_err(|_| "is not UTF-8")?;
+    if s.len() as u64 > MAX_KEYS_FILE {
+        return Err("larger than 256 KiB");
+    }
+    Ok(s)
+}
+
+/// Reads the key file under [`check_key_dir`] and [`check_key_file`], or logs why not (path and reason, never key
+/// bytes) and gives `None`: the provider then refuses to start (78).
 #[must_use]
 pub fn read_keys_file(path: &Path) -> Option<String> {
-    use std::io::Read as _;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.file_type().is_file() || m.len() > MAX_KEYS_FILE {
-        return None;
+    match load_keys_file(path) {
+        Ok(s) => Some(s),
+        Err(reason) => {
+            tracing::error!(provider = "authn-reference", path = %path.display(), reason, "key file refused");
+            None
+        }
     }
-    let mut s = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_KEYS_FILE + 1)
-        .read_to_string(&mut s)
-        .ok()?;
-    (s.len() as u64 <= MAX_KEYS_FILE).then_some(s)
 }
 
 /// Serves `nvpv/1` sessions on `listener`, one at a time, until `stop` is set, over one [`Mechanism`].

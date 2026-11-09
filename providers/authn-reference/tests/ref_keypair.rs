@@ -23,7 +23,9 @@ use nv_stx_auth::provider::{
     method,
 };
 use nv_stx_authn_reference::mechanism::{CHALLENGE_TTL_MS, Mechanism};
-use nv_stx_authn_reference::provider::{ProviderConfig, parse_keys};
+use nv_stx_authn_reference::provider::{
+    FileFacts, ProviderConfig, check_key_dir, check_key_file, parse_keys, read_keys_file,
+};
 use nv_stx_extension_api::provider_channel::host::{
     DispatchIds, FamilyRef, HostSession, ProviderExpectation, ReconcileRef, Timeouts,
 };
@@ -195,6 +197,8 @@ fn allow_a_subject_signing_its_challenge_is_verified() {
             assert_eq!(v.auth_time_ms, NOW);
             assert!(v.expires_at_ms > NOW);
             assert_eq!(v.aal, 1);
+            // SEAM-14 §3.6 FactorSet: bit 1 `public_key`, never bit 0 `password`
+            assert_eq!(v.factors, 1 << 1);
             assert_eq!(v.evidence_digest.len(), 32);
         }
         o => panic!("complete: {o:?}"),
@@ -391,5 +395,77 @@ fn configuration_both_halves() {
             .unwrap_err()
             .variable,
         "NVSTX_AUTHN_REF_ISSUER"
+    );
+}
+
+/// The key file decides who can authenticate (nv-stx4's SEAM-19 conditions). ALLOW: a root 0644 file of at most
+/// 256 KiB under a root 0755 directory. DENY, each with nothing loaded: a group-writable file, a non-root owner, a
+/// symlink, an over-size file, a writable or non-root directory; on disk, a symlink and a user-owned file (the test's
+/// own) are refused, and so is a relative key path in the environment.
+#[test]
+fn key_file_owner_mode_and_shape_both_halves() {
+    let ok = FileFacts {
+        regular: true,
+        uid: 0,
+        mode: 0o100_644,
+        len: 4096,
+    };
+    assert_eq!(check_key_file(ok), Ok(()));
+    assert_eq!(check_key_dir(true, 0, 0o040_755), Ok(()));
+    for bad in [
+        FileFacts {
+            mode: 0o100_664,
+            ..ok
+        },
+        FileFacts {
+            mode: 0o100_646,
+            ..ok
+        },
+        FileFacts { uid: 1000, ..ok },
+        FileFacts {
+            regular: false,
+            ..ok
+        },
+        FileFacts {
+            len: 256 * 1024 + 1,
+            ..ok
+        },
+    ] {
+        assert!(check_key_file(bad).is_err(), "{bad:?}");
+    }
+    assert!(check_key_dir(true, 0, 0o040_775).is_err());
+    assert!(check_key_dir(true, 0, 0o041_777).is_err());
+    assert!(check_key_dir(true, 1000, 0o040_755).is_err());
+    assert!(check_key_dir(false, 0, 0o040_755).is_err());
+
+    // on disk: the test runs unprivileged, so its own file and directory are refused as not root's, and a symlink
+    // to a file is refused whatever it points at
+    let dir = std::env::temp_dir().join(format!("nvstx-authn-ref-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("keys");
+    std::fs::write(&file, format!("alice {}\n", "ab".repeat(32))).unwrap();
+    // group-writable too, so it is refused even where the tests run as root
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o664)).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(read_keys_file(&file).is_none());
+    assert!(read_keys_file(&link).is_none());
+    assert!(read_keys_file(std::path::Path::new("keys")).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let env = |name: &str| -> Option<String> {
+        match name {
+            "NVSTX_PROVIDER_RELEASE_DIGEST" => Some("07".repeat(32)),
+            "NVSTX_PROVIDER_HOST_UID" => Some("990".to_owned()),
+            "NVSTX_AUTHN_REF_ISSUER" => Some("issuer-1".to_owned()),
+            "NVSTX_AUTHN_REF_KEYS" => Some("etc/keys".to_owned()),
+            _ => None,
+        }
+    };
+    let read = |_: &std::path::Path| Some(format!("alice {}\n", "ab".repeat(32)));
+    assert_eq!(
+        ProviderConfig::from_env(env, read).unwrap_err().variable,
+        "NVSTX_AUTHN_REF_KEYS"
     );
 }

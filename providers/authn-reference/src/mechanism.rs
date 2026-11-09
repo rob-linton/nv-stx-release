@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use nv_stx_auth::provider::{
-    self as wire, AuthenticationResult, ChallengeStep, FACTOR_POSSESSION, FailureKind, Invocation,
+    self as wire, AuthenticationResult, ChallengeStep, FACTOR_PUBLIC_KEY, FailureKind, Invocation,
     Mechanisms, Outcome, REF_KEYPAIR, Request, Response, method,
 };
 use prost::Message as _;
@@ -208,7 +208,7 @@ impl Mechanism {
             realm: inv.realm.clone(),
             auth_time_ms: inv.now_ms,
             aal: 1,
-            factors: FACTOR_POSSESSION,
+            factors: FACTOR_PUBLIC_KEY,
             expires_at_ms: inv.now_ms.saturating_add(RESULT_TTL_MS),
             evidence_digest: wire::ref_keypair_evidence_digest(&msg, sig).to_vec(),
             state_nonce_echo: inv.state_nonce.clone(),
