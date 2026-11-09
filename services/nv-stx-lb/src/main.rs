@@ -901,7 +901,11 @@ mod meta_sessions {
                     pool.mark_lost(x);
                 }
             });
-            assert_eq!(swept, vec![0, 2], "both ended sessions, and only they, are swept");
+            assert_eq!(
+                swept,
+                vec![0, 2],
+                "both ended sessions, and only they, are swept"
+            );
             assert!(pool.any_lost());
             let held: Vec<u32> = (0..8).map(|_| *pool.pick()).collect();
             assert_eq!(held, vec![11; 8], "every pick goes to the healthy place");
