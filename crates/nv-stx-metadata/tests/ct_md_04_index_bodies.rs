@@ -130,6 +130,14 @@ fn expected(name: &str) -> Expect {
             failure_reason: "backfill aborted".into(),
             ..builtin
         }),
+        "building-with-resume" => Expect::Def(IndexDefinition {
+            backfill_after: b"photos/a.jpg".to_vec(),
+            ..IndexDefinition::builtin_content_type([0x33; 16], IndexState::Building, None)
+        }),
+        "building-resume-1024" => Expect::Def(IndexDefinition {
+            backfill_after: vec![b'k'; 1024],
+            ..IndexDefinition::builtin_content_type([0x33; 16], IndexState::Building, None)
+        }),
         "entry-empty" => Expect::Entry,
         "entry-key-image-jpeg" => Expect::Key(
             entry_key("image/jpeg", b"photos/a.jpg")
@@ -210,7 +218,7 @@ fn ct_md_04_index_golden_cases() {
         }
     }
     // non-vacuity: the generator's counts
-    assert_eq!((ok, bad), (7, 23));
+    assert_eq!((ok, bad), (9, 25));
 }
 
 #[test]

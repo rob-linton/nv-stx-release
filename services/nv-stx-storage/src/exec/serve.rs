@@ -770,6 +770,8 @@ fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
             loop {
                 std::thread::sleep(INDEX_TICK);
                 rt.block_on(index.run_once(meta.authority()));
+                // S4.2 (d): then the backfill of the buckets the consumer left Building (INV-MD-28)
+                rt.block_on(index.backfill_once(meta.authority()));
             }
         });
     if spawned.is_err() {

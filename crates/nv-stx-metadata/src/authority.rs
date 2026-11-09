@@ -1772,6 +1772,82 @@ fn tail_in<'a>(
     Ok(r)
 }
 
+impl ObjectHeadKey {
+    /// Parses an ObjectHead `0x10` key read back under `scope` (a [`GuardedTxn::heads_after`] row).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x10` header or of another shape.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_OBJECT_HEAD, key)?;
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("head bucket id"))?;
+        let k = ObjectKey::from_wire_bytes(&r.esc()?)
+            .map_err(|_| MdCodecError::KeyMalformed("head object key"))?;
+        r.finish()?;
+        Ok(Self { bucket, key: k })
+    }
+}
+
+/// The scan range of [`GuardedTxn::heads_after`]: the ObjectHead `0x10` keys of `bucket` strictly after object key
+/// `after` (all of them for `None`), `[H ‖ esc(after) ‖ 0x00, strinc(H))` with `H` = the scope's `0x10` header +
+/// bucket (INV-MD-07).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` from the codec.
+pub fn heads_after_range(
+    scope: &MetadataScope,
+    bucket: &BucketId,
+    after: Option<&[u8]>,
+) -> Result<crate::key::KeyRange, MdError> {
+    let mut h = scope.key(FAMILY_OBJECT_HEAD)?;
+    h.id(bucket.as_bytes())?;
+    let h = h.as_bytes().to_vec();
+    let end = crate::key::strinc(&h)?;
+    let start = match after {
+        Some(k) => crate::key::start_after_last(&h, k),
+        None => h,
+    };
+    Ok(crate::key::KeyRange { start, end })
+}
+
+impl IndexDefinitionKey {
+    /// Parses an IndexDefinition `0x51` key read back under `scope` (a [`GuardedTxn::index_definitions_after`] row).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x51` header or of another shape.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_INDEX_DEFINITION, key)?;
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("index definition bucket id"))?;
+        let field_id = r.u32()?;
+        r.finish()?;
+        Ok(Self { bucket, field_id })
+    }
+}
+
+/// The scan range of [`GuardedTxn::index_definitions_after`]: the IndexDefinition `0x51` keys of the scope's
+/// namespace strictly after `after` (all of them for `None`), `[K(after) ‖ 0x00, strinc(H))` with `H` the scope's
+/// `0x51` header (INV-MD-07). The key is fixed-width, so `K ‖ 0x00` is the first key past `K`.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` from the codec.
+pub fn index_definitions_after_range(
+    scope: &MetadataScope,
+    after: Option<&IndexDefinitionKey>,
+) -> Result<crate::key::KeyRange, MdError> {
+    let h = scope.key(FAMILY_INDEX_DEFINITION)?.as_bytes().to_vec();
+    let end = crate::key::strinc(&h)?;
+    let start = match after {
+        Some(k) => {
+            let mut s = k.encode(scope)?;
+            s.push(0x00);
+            s
+        }
+        None => h,
+    };
+    Ok(crate::key::KeyRange { start, end })
+}
+
 impl OutboxEventKey {
     /// Parses an OutboxEvent `0x70` key read back under `scope` (a scan's row).
     ///
@@ -2557,6 +2633,45 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, outbox::OutboxEvent)>, MdError>> + Send
     {
         let _ = (partition, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this
+    /// transaction's own namespace, in key order, strictly after object key `after` (from the first for `None`), read
+    /// (not locked) at the transaction's read timestamp over [`heads_after_range`] only (INV-MD-07). Every row passes
+    /// the §3.5 owner check. The caller is storage's own index backfill, never a facade. Implementors without a range
+    /// read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` of 0 or above [`MAX_OUTBOX_READ`]; the
+    /// store's failure class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a
+    /// row that fails decode.
+    fn heads_after(
+        &mut self,
+        bucket: BucketId,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(ObjectHeadKey, ObjectHead)>, MdError>> + Send {
+        let _ = (bucket, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// S4.2 (d) backfill pick-up: at most `limit` (≤ [`MAX_OUTBOX_READ`]) IndexDefinition `0x51` rows of this
+    /// transaction's own namespace, in key order, strictly after `after` (from the first for `None`), read (not
+    /// locked) at the transaction's read timestamp over [`index_definitions_after_range`] only (INV-MD-07). Every row
+    /// passes the §3.5 owner check. The caller is storage's own index thread, which resumes a Building definition's
+    /// backfill after a restart; never a facade. Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` of 0 or above [`MAX_OUTBOX_READ`]; the
+    /// store's failure class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a
+    /// row that fails decode.
+    fn index_definitions_after(
+        &mut self,
+        after: Option<IndexDefinitionKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<Vec<(IndexDefinitionKey, crate::records::index::IndexDefinition)>, MdError>,
+    > + Send {
+        let _ = (after, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// The newest AuditBatch `0x90` of `(stream_kind, partition)` in this namespace (WP-D0-11 (e) slice 2c): one

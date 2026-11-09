@@ -2081,6 +2081,20 @@ fn the_search_verb_parses_and_renders_its_table() {
             key_prefix: "a/".to_owned(),
             page_size: Some(5),
             cursor: Some("ab01".to_owned()),
+            content_type: None,
+        }))
+    );
+    // S4.2 (d): --content-type rides in the body
+    assert_eq!(
+        parse(&[&base[..], &["--content-type", "text/plain"]].concat()),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: Some("text/plain".to_owned()),
         }))
     );
     assert!(
@@ -2091,6 +2105,7 @@ fn the_search_verb_parses_and_renders_its_table() {
         &[&base[..], &["--page-size", "+5"]].concat(),
         &["trust", "show", "--bucket", "photos"],
         &["health", "show", "--prefix", "a"],
+        &["trust", "show", "--content-type", "text/plain"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
