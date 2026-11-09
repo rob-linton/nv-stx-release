@@ -475,9 +475,21 @@ pub(crate) fn run_login(
     line.0.push(b'\n');
     // the directory may have changed during the exchange: checked again, right before the write
     if let Err(e) = prepare_destination(dest, owned).and_then(|()| install_token(dest, &line.0)) {
+        // XO follow-up on #1500 (review L3): a session nobody holds is ended, best effort, with the token just issued;
+        // the exit stays non-zero either way, and only a 2xx (or the 401 of a session already gone) says it ended
+        let ended = logout_head(&host, access)
+            .ok()
+            .map(|h| Wiped(h.into_bytes()))
+            .and_then(|h| exchange(r, pin, &[h.0.as_slice()]).ok())
+            .is_some_and(|(s, _)| (200..300).contains(&s) || s == 401);
         let _ = writeln!(
             err,
-            "nv-stxctl: logged in, but the token was not written ({e}); the session stays live until it expires"
+            "nv-stxctl: logged in, but the token was not written ({e}); {}",
+            if ended {
+                "the session was ended again (logout sent)"
+            } else {
+                "ending the session failed: it stays live until it expires"
+            }
         );
         return EXIT_INTERNAL;
     }
