@@ -11,12 +11,16 @@
 //! - an AbortMultipartUpload's transaction: [`Handoff::Aborted`];
 //! - a chunked PUT's first chunk-staging transaction: [`Handoff::StagedChunks`], naming every chunk manifest the PUT
 //!   will stage and the PUT's staging lease (a consumer retires them only once no version of that generation exists).
+//! - (q87 MP2, design v2 H1) a DELETE of a Complete's version (linked to its upload, ObjectVersion field 23):
+//!   [`Handoff::CompletionRemoved`] instead of `Deleted`, since that version owns no record; its parts are the
+//!   upload's, and only the upload-level gate (MP2c) reclaims them.
 //!
 //! Payload v1 (namespace-private, never rendered; [`MAX_OUTBOX_DATA_LEN`] bounds it): big-endian, in this order, no
 //! trailing byte. `version` `0x01`; `kind` (1 superseded, 2 deleted, 3 aborted, 4 staged chunks); `bucket` 16 B;
 //! `generation` 16 B; `key_len` u16 then the key's bytes (1..=1,024); then by kind: nothing (1), the root as
 //! `manifest_id` 16 B, `page_count` u32, `root_digest` 32 B, `page_format_version` u32 (2), `upload` 16 B (3), or
-//! `staging_lease` 16 B, `count` u16 (1..=509) and `count` manifest IDs of 16 B (4). Every ID is a non-zero SEAM-02
+//! `staging_lease` 16 B, `count` u16 (1..=509) and `count` manifest IDs of 16 B (4), or `upload` 16 B (5, completion
+//! removed). Every ID is a non-zero SEAM-02
 //! ID; anything else decodes as `None`, never as a default.
 use nv_stx_metadata::authority::{
     OutboxEventDraft, outbox_partition_from_digest, stripe_hash_input,
@@ -73,6 +77,14 @@ pub enum Handoff {
         lease: StagingLeaseId,
         chunks: Vec<ManifestId>,
     },
+    /// (q87 MP2) A DELETE removed `generation`, the version a Complete of `upload` published; the version owned no
+    /// record, so nothing is retired from it, and the upload-level gate decides its parts.
+    CompletionRemoved {
+        bucket: BucketId,
+        key: ObjectKey,
+        generation: InternalGenerationId,
+        upload: UploadId,
+    },
 }
 
 impl Handoff {
@@ -82,6 +94,7 @@ impl Handoff {
             Self::Deleted { .. } => 2,
             Self::Aborted { .. } => 3,
             Self::StagedChunks { .. } => 4,
+            Self::CompletionRemoved { .. } => 5,
         }
     }
 
@@ -105,6 +118,12 @@ impl Handoff {
                 ..
             }
             | Self::StagedChunks {
+                bucket,
+                key,
+                generation,
+                ..
+            }
+            | Self::CompletionRemoved {
                 bucket,
                 key,
                 generation,
@@ -147,7 +166,9 @@ impl Handoff {
                 out.extend_from_slice(&root.root_digest);
                 out.extend_from_slice(&root.page_format_version.to_be_bytes());
             }
-            Self::Aborted { upload, .. } => out.extend_from_slice(upload.as_bytes()),
+            Self::Aborted { upload, .. } | Self::CompletionRemoved { upload, .. } => {
+                out.extend_from_slice(upload.as_bytes());
+            }
             Self::StagedChunks { lease, chunks, .. } => {
                 if chunks.is_empty() || chunks.len() > MAX_CHUNKS {
                     return None;
@@ -228,6 +249,12 @@ impl Handoff {
                     chunks,
                 }
             }
+            5 => Self::CompletionRemoved {
+                bucket,
+                key,
+                generation,
+                upload: UploadId::from_bytes(r.id()?).ok()?,
+            },
             _ => return None,
         };
         r.0.is_empty().then_some(h)
@@ -334,6 +361,12 @@ mod tests {
                 upload: UploadId::from_bytes(id16(0x55)).unwrap(),
                 generation,
             },
+            Handoff::CompletionRemoved {
+                bucket,
+                key: key.clone(),
+                generation,
+                upload: UploadId::from_bytes(id16(0x77)).unwrap(),
+            },
             Handoff::StagedChunks {
                 bucket,
                 key,
@@ -384,7 +417,7 @@ mod tests {
         long.push(0);
         assert_eq!(Handoff::decode(&long), None);
         assert_eq!(Handoff::decode(&good[..good.len() - 1]), None);
-        for (at, v) in [(0usize, 2u8), (1, 0), (1, 5)] {
+        for (at, v) in [(0usize, 2u8), (1, 0), (1, 5), (1, 6)] {
             let mut b = good.clone();
             b[at] = v;
             assert_eq!(Handoff::decode(&b), None, "byte {at} = {v}");
