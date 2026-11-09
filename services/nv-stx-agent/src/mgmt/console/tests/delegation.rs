@@ -800,11 +800,35 @@ fn a_dev_group_node_route_needs_channel_dev_on_a_pdk_binding() {
         ));
     }
 
-    // ALLOW, wired: a negotiated pdk session still routes the reserve in packages
+    // ALLOW, wired: a negotiated pdk session still routes the reserve in packages, in Production (check 8 is for the
+    // dev group only)
     let card = DelegationCard::new("deleg-devgroup");
     let mut a = card.dev_auth(ConsoleRole::Pdk, true);
     a.effective.push(ActionGroup::Packages);
     let mut reserve = http_req(1, HttpMethod::Post, uploads, ActionGroup::Packages);
     reserve.body = BodyDescriptor::Inline(b"{}".to_vec());
     assert!(matches!(check(&mut a, &reserve), Ok(ConsoleOp::Http(_))));
+}
+
+/// SEAM-23 §3.12 check 8 for a node route in the `dev` group (deny/allow pair; fail closed). Check 6 already passed
+/// (`dev` true), and the session opened at epoch 3. An HTTP op carries no key 14, so the session's HELLO epoch is the
+/// one compared.
+/// - DENY: the node in Production, in any other mode, or in Development at an epoch entered after the session
+///   opened (or an older one).
+/// - ALLOW: the node in Development at the session's epoch.
+#[test]
+fn a_dev_group_node_route_needs_development_mode_at_the_session_epoch() {
+    use crate::mgmt::console::delegation::dev_route_mode_ok;
+
+    for m in [
+        ModeCode::Production,
+        ModeCode::EnteringDevelopment,
+        ModeCode::Disabling,
+        ModeCode::ProductionIneligible,
+    ] {
+        assert!(!dev_route_mode_ok((m, 3), 3), "{m:?}");
+    }
+    assert!(!dev_route_mode_ok((ModeCode::Development, 4), 3));
+    assert!(!dev_route_mode_ok((ModeCode::Development, 2), 3));
+    assert!(dev_route_mode_ok((ModeCode::Development, 3), 3));
 }

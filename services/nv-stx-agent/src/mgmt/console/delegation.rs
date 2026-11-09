@@ -26,7 +26,9 @@
 //!   8. a `dev.*` op's development binding (key 14): `node_id` is this card (`CON_TARGET_MISMATCH`), its binding
 //!      generation is the request's key 4 (`CON_BINDING_STALE`), the node is in `Development` at that
 //!      `development_epoch` now (`CON_MODE_EPOCH_STALE`), and the deadline, receipt + min(key 12, key 14.7), has not
-//!      passed (`CON_REQUEST_EXPIRED`); a grant is not needed by any op served yet;
+//!      passed (`CON_REQUEST_EXPIRED`); a grant is not needed by any op served yet. A node route in the `dev` group
+//!      carries no key 14, so it needs the node in `Development` at the epoch its session's HELLO carried
+//!      (`CON_MODE_EPOCH_STALE`);
 //!   9. a mutation carries an `operation_key` (`ERR_IDEMPOTENCY_KEY_REQUIRED`): every §3.13 op, and every node route
 //!      other than `GET` and `HEAD`; a `dev.*` read is exempt, and a key it carries is ignored.
 //!
@@ -133,6 +135,14 @@ pub(crate) fn node_route_delegable(
     row.channel_delegable && !row.dev_only && group_ok && dev_ok
 }
 
+/// Check 8 for a `dev`-group node route. The node's `mode` must be `Development` at `session_epoch`, the epoch its
+/// session's HELLO carried. An HTTP op carries no key 14 (the decoder refuses one), so the session's epoch stands in
+/// for the binding's. Production, or a development epoch entered after the session opened, is
+/// `CON_MODE_EPOCH_STALE`.
+pub(crate) fn dev_route_mode_ok(mode: (ModeCode, u64), session_epoch: u64) -> bool {
+    mode.0 == ModeCode::Development && mode.1 == session_epoch
+}
+
 /// One session's view for the §3.12 checks: the binding's identity and generations, the effective set and the
 /// replay state. Built from the session's [`ChannelTarget`]; [`SessionAuth::delegated`] moves it after an applied
 /// update (R-C3-9).
@@ -148,6 +158,9 @@ pub(crate) struct SessionAuth {
     pub(crate) effective: Vec<ActionGroup>,
     /// `channel.dev` negotiated on this session and the binding's own role `pdk` (check 6, T6c).
     dev: bool,
+    /// HELLO key 13, the development epoch this session was opened at. A dev-group node route carries no key 14,
+    /// so this stands in for the binding's epoch at check 8.
+    session_epoch: u64,
     last_stream: u64,
     last_seq: u64,
     seen: VecDeque<[u8; 16]>,
@@ -159,6 +172,7 @@ impl SessionAuth {
     pub(crate) fn new(t: &ChannelTarget, dev_enabled: bool) -> Self {
         Self {
             dev: dev_enabled && t.console_role == binding::ConsoleRole::Pdk,
+            session_epoch: t.development_epoch.get(),
             node: t.node_id,
             binding_generation: t.g.get(),
             credential_generation: t.credential_generation.get(),
@@ -266,6 +280,12 @@ impl SessionAuth {
             // 7. the effective set
             if !self.effective.contains(&req.action_group) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            // 8. a dev-group route: the node in development mode at this session's epoch (fail closed)
+            if row.channel_group == Some(ChannelGroup::Dev)
+                && !dev_route_mode_ok(mode, self.session_epoch)
+            {
+                return Err(con::CON_MODE_EPOCH_STALE);
             }
             // 9. a mutation needs its operation key
             let read = matches!(method, HttpMethod::Get | HttpMethod::Head);
