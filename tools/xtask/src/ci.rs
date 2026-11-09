@@ -8,8 +8,10 @@
 //! [`PILOT_STEPS`] only: the builds, the tests, check-secrets, and the dependency guards that enforce the standing
 //! aws-lc-rs-only ruling (check-deps, cargo deny), plus check-seams (XO, 7 November 2026: #933 put an INV-WS-30 tag on
 //! main that no train step saw), and `evidence validate` (XO, 8 November 2026: 331 CT-WS-40 errors reached main
-//! because no train step ran it; #1299). The schema, layering, unsafe, codegen, coverage and benchmark-definition
-//! checks are no longer merge gates; `--all` or `--only <step>` still runs them.
+//! because no train step ran it; #1299), and the fast static checks check-layers, check-unsafe, check-schemas and
+//! `codegen --check` (XO GO, 10 November 2026: #1655's INV-WS-40 layering break merged green because no train step
+//! ran check-layers). The coverage, benchmark-definition and verification-manifest checks are not merge gates;
+//! `--all` or `--only <step>` still runs them.
 
 use crate::deps::FUZZ_DENY;
 use crate::evidence::manifests_counted;
@@ -267,7 +269,8 @@ pub const STEPS: &[&str] = &[
 /// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
 /// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
 /// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
-/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026). In
+/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026), and the
+/// fast static checks check-layers, check-unsafe, check-schemas and `codegen --check` (XO GO, 10 November 2026). In
 /// [`STEPS`] order.
 pub const PILOT_STEPS: &[&str] = &[
     "fmt",
@@ -278,10 +281,14 @@ pub const PILOT_STEPS: &[&str] = &[
     "test (agent card bed, bed-probe-root)",
     "test (cp-019 tikv-pd-fit example, three feature sets)",
     "zero-provider build",
+    "check-layers",
     "check-seams",
+    "check-unsafe",
     "check-allow-all",
     "cargo deny fetch (advisory database)",
     "check-deps",
+    "check-schemas",
+    "codegen --check",
     "evidence validate",
     "check-secrets",
     "cargo deny",
@@ -1571,8 +1578,8 @@ mod tests {
     }
 
     /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets, check-allow-all and the dependency
-    /// guards, check-seams and evidence validate, in `STEPS` order, and none of the schema, layering, unsafe, codegen,
-    /// coverage or benchmark-definition checks;
+    /// guards, check-seams, evidence validate and the fast static checks, in `STEPS` order, and none of the coverage,
+    /// benchmark-definition or verification-manifest checks;
     /// `--all` is every step; `--only` and `--preflight` keep their meaning; `--all` with either is refused.
     #[test]
     fn pilot_default_is_builds_tests_secrets_and_dependency_guards() {
@@ -1605,10 +1612,6 @@ mod tests {
             "evidence validate is a pilot merge gate and a static pre-flight step"
         );
         for gone in [
-            "check-layers",
-            "check-unsafe",
-            "check-schemas",
-            "codegen --check",
             "coverage-check",
             "evidence validate (benchmarks)",
             "verification manifest",
@@ -1627,6 +1630,26 @@ mod tests {
         );
         assert!(resolve(&s(&["fmt"]), false, true).is_err());
         assert!(resolve(&[], true, true).is_err());
+    }
+
+    /// XO GO, 10 November 2026: #1655's INV-WS-40 layering break merged green because the train's default `xtask ci`
+    /// ran no check-layers. The default selection now gates the four fast static checks, 24 of the 27 steps.
+    #[test]
+    fn pilot_selection_gates_the_fast_static_checks() {
+        let got = resolve(&[], false, false)
+            .expect("no flag")
+            .expect("a selection");
+        for gate in [
+            "check-layers",
+            "check-unsafe",
+            "check-schemas",
+            "codegen --check",
+        ] {
+            assert!(STEPS.contains(&gate), "{gate} is a ci step");
+            assert!(got.contains(&gate), "{gate} is a pilot merge gate");
+        }
+        assert_eq!(got.len(), 24, "{got:?}");
+        assert_eq!(STEPS.len(), 27);
     }
 
     /// CT-WS-67: `--only` is repeatable, one exact name per flag (a name may hold a comma), and runs in `STEPS` order.
