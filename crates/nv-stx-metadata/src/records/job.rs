@@ -12,6 +12,9 @@ use crate::error::MdCodecError;
 pub const JOB_SCHEMA_ID: u16 = 0x031E;
 /// `schema_id` of the JobQueueIndex entry body.
 pub const JOB_QUEUE_ENTRY_SCHEMA_ID: u16 = 0x031F;
+/// (Slice 5) `schema_id` of the JobIdempotencyIndex entry body. 0x0323, not 0x0321: #1655 took DestinationGrant's
+/// 0x0321 (#1669) and `tests/md_schema_id_unique.rs` now refuses any shared ID.
+pub const JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID: u16 = 0x0323;
 /// `schema_version` of the job bodies.
 pub const JOB_SCHEMA_VERSION: u16 = 1;
 /// `job.v1.proto`: a checkpoint is at most 4 KiB (SEAM-16 §3.18.1 `progress`).
@@ -120,6 +123,16 @@ pub struct Job {
     /// [`MAX_JOB_OUTCOME_LEN`] bytes of `[A-Z0-9_]`, empty when none.
     #[prost(string, tag = "15")]
     pub outcome: String,
+    /// (Slice 5) SEAM-16 §3.18.3 `IdempotencyKey`: 32 B, or empty for a job written before slice 5.
+    #[prost(bytes = "vec", tag = "16")]
+    pub idempotency_key: Vec<u8>,
+    /// (Slice 5) Dead-lettered because its attempts were spent, never for a refusal; only such a job is replayed
+    /// automatically.
+    #[prost(bool, tag = "17")]
+    pub exhausted: bool,
+    /// (Slice 5) Dead-letter replays so far.
+    #[prost(uint32, tag = "18")]
+    pub replays: u32,
 }
 
 impl Job {
@@ -170,6 +183,13 @@ impl Body for Job {
         {
             return Err(bad("job outcome is not a registered code name"));
         }
+        if !self.idempotency_key.is_empty() && self.idempotency_key.len() != 32 {
+            return Err(bad("job idempotency_key is not 32 bytes"));
+        }
+        // only a dead-letter job is exhausted
+        if self.exhausted && self.state != u32::from(JobState::DeadLetter.code()) {
+            return Err(bad("job is exhausted but not dead-letter"));
+        }
         opt_id(
             &self.input_commit_id,
             "job input_commit_id is not a 16-byte non-zero id",
@@ -188,6 +208,24 @@ impl Body for JobQueueEntry {
     const SCHEMA_ID: u16 = JOB_QUEUE_ENTRY_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
         Ok(())
+    }
+}
+
+/// (Slice 5) JobIdempotencyIndex entry body, family `0x86`, keyed `(idem_key:digest)`: the job holding the key.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct JobIdempotencyEntry {
+    /// JobId, 16 B.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+}
+
+impl Body for JobIdempotencyEntry {
+    const SCHEMA_ID: u16 = JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(
+            &self.job_id,
+            "job idempotency entry job_id is not a 16-byte non-zero id",
+        )
     }
 }
 
@@ -214,6 +252,9 @@ mod tests {
             input_commit_id: vec![0x21; 16],
             updated_ns: 1,
             outcome: "EXT_PROVIDER_UNAVAILABLE".into(),
+            idempotency_key: vec![0x1D; 32],
+            exhausted: false,
+            replays: 0,
         }
     }
 
@@ -222,7 +263,9 @@ mod tests {
     fn a_job_body_round_trips_and_each_rule_break_is_refused() {
         let j = leased();
         assert_eq!(decode_body::<Job>(&encode_body(&j).unwrap()).unwrap(), j);
-        let breaks: [fn(&mut Job); 10] = [
+        let breaks: [fn(&mut Job); 12] = [
+            |j| j.idempotency_key = vec![1; 31],
+            |j| j.exhausted = true,
             |j| j.outcome = "ext_provider".into(),
             |j| j.outcome = "A".repeat(MAX_JOB_OUTCOME_LEN + 1),
             |j| j.job_id = vec![0; 16],

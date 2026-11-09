@@ -7,6 +7,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_kms_core::seal::shamir::{
     SHARE_LEN, ShamirError, ShamirParams, Share, combine, combine_verified, split,
 };
+use nv_stx_kms_core::secret_memory::{SecretArena, SecretSlot};
 
 fn secret() -> [u8; 32] {
     let mut s = [0u8; 32];
@@ -102,38 +103,67 @@ fn ct_kms_14_wrong_share_attributed() {
     let s = secret();
     let shares = split(&s, ShamirParams::production(3, 5).unwrap(), &rng).unwrap();
     let check = |c: &[u8; 32]| c == &s;
+    // the reconstruction goes into a locked arena slot (SEAM-22 INV-KMS-31)
+    let arena = SecretArena::new(4096, 32).unwrap();
+    let mut slot = arena.alloc().unwrap();
+    let holds = |slot: &SecretSlot, want: &[u8]| slot.expose(|b| b == want).unwrap();
 
     // PRESERVE: k+1 honest shares verify with nothing rejected.
-    let ok = combine_verified(&pick(&shares, &[1, 2, 3, 4]), 3, check).unwrap();
-    assert_eq!(ok.secret.as_slice(), &s);
-    assert!(ok.rejected.is_empty());
+    let rejected = combine_verified(&pick(&shares, &[1, 2, 3, 4]), 3, &mut slot, check).unwrap();
+    assert!(holds(&slot, &s));
+    assert!(rejected.is_empty());
 
     // DENY + attribution: k+1 shares with x = 2 corrupted; the secret is recovered from the honest subset and
     // only x = 2 is named.
     let mut bad = pick(&shares, &[1, 2, 3, 4]);
     bad[1] = corrupt(&bad[1]);
-    let r = combine_verified(&bad, 3, check).unwrap();
-    assert_eq!(r.secret.as_slice(), &s);
-    assert_eq!(r.rejected, vec![2]);
+    let rejected = combine_verified(&bad, 3, &mut slot, check).unwrap();
+    assert!(holds(&slot, &s));
+    assert_eq!(rejected, vec![2]);
 
-    // Exactly k shares with one corrupted: a mismatch, and no share is falsely named.
+    // Exactly k shares with one corrupted: a mismatch, and no share is falsely named; the slot keeps no candidate.
     let mut k_only = pick(&shares, &[1, 2, 3]);
     k_only[2] = corrupt(&k_only[2]);
     assert_eq!(
-        combine_verified(&k_only, 3, check).map(|_| ()).unwrap_err(),
+        combine_verified(&k_only, 3, &mut slot, check).unwrap_err(),
         ShamirError::CommitmentMismatch
     );
+    assert!(holds(&slot, &[0u8; 32]), "a refused candidate is wiped");
 
     // Two of four corrupted with k = 3: no k-subset passes.
     let mut two_bad = pick(&shares, &[1, 2, 3, 4]);
     two_bad[0] = corrupt(&two_bad[0]);
     two_bad[3] = corrupt(&two_bad[3]);
     assert_eq!(
-        combine_verified(&two_bad, 3, check)
-            .map(|_| ())
-            .unwrap_err(),
+        combine_verified(&two_bad, 3, &mut slot, check).unwrap_err(),
         ShamirError::CommitmentMismatch
     );
+    assert!(holds(&slot, &[0u8; 32]), "a refused candidate is wiped");
+}
+
+#[test]
+fn ct_kms_14_verified_reconstruction_matches_combine_and_needs_a_secret_sized_slot() {
+    let rng = SystemRandom::new();
+    let s = secret();
+    let shares = split(&s, ShamirParams::production(3, 5).unwrap(), &rng).unwrap();
+    // PRESERVE: the in-slot reconstruction is byte-identical to `combine` for every 3-window.
+    let arena = SecretArena::new(4096, 32).unwrap();
+    let mut slot = arena.alloc().unwrap();
+    for w in [[1u8, 2, 3], [2, 3, 4], [3, 4, 5], [1, 3, 5]] {
+        let picked = pick(&shares, &w);
+        combine_verified(&picked, 3, &mut slot, |_| true).unwrap();
+        let plain = combine(&picked, 3).unwrap();
+        assert!(slot.expose(|b| b == plain.as_slice()).unwrap(), "{w:?}");
+        assert_eq!(plain.as_slice(), &s);
+    }
+    // DENY: a slot that is not one secret long is refused before any reconstruction.
+    let short = SecretArena::new(4096, 16).unwrap();
+    let mut short_slot = short.alloc().unwrap();
+    assert_eq!(
+        combine_verified(&pick(&shares, &[1, 2, 3]), 3, &mut short_slot, |_| true).unwrap_err(),
+        ShamirError::Slot
+    );
+    assert!(short_slot.expose(|b| b.iter().all(|&x| x == 0)).unwrap());
 }
 
 #[test]
