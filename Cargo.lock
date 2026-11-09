@@ -2537,6 +2537,8 @@ dependencies = [
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "redb",
+ "rustix",
  "rustls",
  "tracing",
  "zeroize",
