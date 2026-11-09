@@ -67,8 +67,8 @@
 //!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
-mod import_dir;
 pub(crate) mod idem;
+mod import_dir;
 pub(crate) mod upload;
 
 pub(crate) mod login;
