@@ -204,7 +204,7 @@ pub fn verify_admin_request(
         required_role: KEY_ADMIN_ROLE,
     };
     check_payload(&a, &expected, now_ms, replay).map_err(AdminRefusal::Assertion)?;
-    // SEAM-14 OD-AUZ-27 (owner decision, 9 Nov 2026, amended): from here the nonce is admitted, and handle_destroy
+    // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) from here the nonce is admitted, and handle_destroy
     // persists it whatever it answers; a refusal below (step 5) writes nothing, but the cache already holds it
     let nonce = AdmittedNonce {
         nonce: a.nonce,

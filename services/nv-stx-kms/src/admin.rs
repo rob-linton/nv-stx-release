@@ -346,7 +346,8 @@ fn run(svc: &Service, request: &[u8]) -> Result<(DestroyOutcome, u64), &'static 
     let mut state = svc.admin.lock().map_err(|_| "ERR_INTERNAL")?;
     let AdminState { view, replay } = &mut *state;
     if replay.is_none() {
-        // SEAM-14 owner decision (9 Nov 2026, amended): never an empty cache over a store that holds live nonces
+        // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) never an empty cache over a store that holds
+        // live nonces
         let store = auth.store().map_err(|_| "AUZ_DEPENDENCY_UNAVAILABLE")?;
         *replay = Some(open_admin_replay(&store).map_err(|e| refusal_code(&e))?);
     }

@@ -904,7 +904,8 @@ pub(crate) fn start(
             "--state-dir under {FORBIDDEN_STATE_ROOT} is refused"
         ));
     }
-    // SEAM-19 §3.7: the supervisor channel answers Hello with this launch's token (and the interim artifact digest)
+    // SEAM-17 OD-MGT-14: (SEAM-19 §3.7) the supervisor channel answers Hello with this launch's token (and the
+    // interim artifact digest)
     let scc = match (args.agent_uid, token) {
         (Some(_), Some(t)) => Some(SccLaunch::new(t)?),
         (Some(_), None) => {
@@ -1029,8 +1030,8 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             return ExitCode::from(exit::USAGE);
         }
     };
-    // SEAM-19 §3.7: the per-launch token, read once; missing, malformed or all zero refuses the start (exit 78). The
-    // refusal names the kind only, never a byte of the value
+    // SEAM-17 INV-MGT-13: (SEAM-19 §3.7) the per-launch token, read once; missing, malformed or all zero refuses
+    // the start (exit 78). The refusal names the kind only, never a byte of the value
     let token = match args.agent_uid {
         None => None,
         Some(_) => match InstanceToken::from_env(std::env::var_os(INSTANCE_TOKEN_ENV).as_deref()) {

@@ -86,7 +86,7 @@ pub(crate) struct SccLaunch {
 
 impl std::fmt::Debug for SccLaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // SEAM-19 §3.7: the instance token is never printed
+        // SEAM-17 INV-MGT-13: (SEAM-19 §3.7) the instance token is never printed
         f.debug_struct("SccLaunch").finish_non_exhaustive()
     }
 }

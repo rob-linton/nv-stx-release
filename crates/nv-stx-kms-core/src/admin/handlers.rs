@@ -440,7 +440,7 @@ pub fn handle_destroy(
         expires_ms,
         nonce,
     } = verified;
-    // SEAM-14 OD-AUZ-27 (owner decision, 9 Nov 2026, amended): a refused op's nonce is persisted in one separate write,
+    // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) a refused op's nonce is persisted in one separate write,
     // the same for every refusal (module docs "The admitted nonce"); if that write fails the answer is
     // AUZ_DEPENDENCY_UNAVAILABLE
     let refuse = |store: &Store, r: AdminRefusal| -> AdminRefusal {
