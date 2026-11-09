@@ -11,7 +11,8 @@
 //!    (a choice: §3.19.1 names no step for an unparseable object); nothing read here is trusted yet;
 //! 2. §3.15 check 1: `x5chain` holds exactly the leaf and one issuing CA, the CA is one of the KMS's current `svc`
 //!    issuing CAs ([`SignerEnv::svc_issuing_cas`]), and the leaf chains to that CA (`ID_CERT_CHAIN_INVALID`);
-//! 3. check 2: the leaf and CA are inside their validity at now (`ID_CERT_EXPIRED`);
+//! 3. check 2: the leaf and its issuing CA are inside their validity at now (`ID_CERT_EXPIRED`). webpki checks the
+//!    leaf's window but never a trust anchor's, so the matched CA's `notBefore`/`notAfter` are read and checked here;
 //! 4. check 3: the leaf's trust domain and cluster are the KMS's own; a production KMS passes `prod`, so every
 //!    `dev-*` leaf is refused (INV-ID-17; `ID_TRUST_DOMAIN_MISMATCH`);
 //! 5. check 4: the role per INV-ID-49: `agent` with this card's `node_id` for [`SignerAuthority::Node`], `storage` for
@@ -23,8 +24,9 @@
 //!
 //! The authority a check applies is the caller's, from the request's op (SEAM-22 §3.19 table), never read from the
 //! unverified payload; the payload's own `authority` is then held equal to it by SEAM-14's payload check. After the
-//! payload is decoded, [`VerifiedAssertion::check_lifetime`] refuses an assertion whose expiry exceeds its leaf's or
-//! CA's `notAfter` (INV-ID-49 "an assertion that outlives its leaf"; `ID_CERT_EXPIRED`).
+//! payload is decoded, [`VerifiedAssertion::check_lifetime`] refuses an assertion whose expiry exceeds the earlier of
+//! its leaf's and its CA's `notAfter` ([`VerifiedAssertion::not_after_ms`]; INV-ID-49 "an assertion that outlives its
+//! leaf"; `ID_CERT_EXPIRED`).
 //!
 //! The KMS verifies with public material only and presents no `svc` leaf of its own here; this module signs nothing.
 
@@ -37,7 +39,7 @@ use rustls::pki_types::{CertificateDer, UnixTime};
 
 use crate::cert::p256_point;
 use crate::evidence::IdCode;
-use crate::names::{LeafUsage, SvcUri, VerifiedLeaf, lineage_of};
+use crate::names::{LeafUsage, SvcUri, VerifiedLeaf, lineage_of, validity_window_s};
 use crate::revocation::RevocationView;
 
 /// The protected-header content type (SEAM-14 §3.20.1 "Form"; §3.19.1 "Encoding"). `nv_stx_auth::assertion` holds
@@ -145,9 +147,17 @@ pub struct VerifiedAssertion {
     payload: DValue,
     leaf: Vec<u8>,
     ca: Vec<u8>,
+    /// The earlier of the leaf's and the CA's `notAfter`, Unix seconds.
+    not_after_s: u64,
 }
 
 impl VerifiedAssertion {
+    /// The earlier of the leaf's and its issuing CA's `notAfter`, in Unix milliseconds: nothing this assertion
+    /// authorizes may outlive it (INV-ID-49).
+    pub fn not_after_ms(&self) -> u64 {
+        self.not_after_s.saturating_mul(1000)
+    }
+
     /// The signer's identity URI.
     pub fn signer(&self) -> &SvcUri {
         &self.signer
@@ -159,8 +169,9 @@ impl VerifiedAssertion {
     }
 
     /// INV-ID-49 "an assertion that outlives its leaf" (§3.19.1 "Lifetime"): `expires_at_ms` (the payload's
-    /// `issued_at_ms + ttl_ms`) must not exceed the leaf's or its CA's `notAfter`. The chain is verified again at that
-    /// instant (rounded up to the second), against the same CAs.
+    /// `issued_at_ms + ttl_ms`), rounded up to the second, must not exceed the earlier of the leaf's and its CA's
+    /// `notAfter`. The chain is also verified again at that instant, against the same CA, which must still be in the
+    /// bundle.
     ///
     /// # Errors
     /// `ID_CERT_EXPIRED` when the chain is not valid at the expiry; `ID_CERT_CHAIN_INVALID` should the CAs no longer
@@ -170,9 +181,12 @@ impl VerifiedAssertion {
         env: &SignerEnv<'_>,
         expires_at_ms: u64,
     ) -> Result<(), SignerRefusal> {
-        let at = UnixTime::since_unix_epoch(core::time::Duration::from_secs(
-            expires_at_ms.div_ceil(1000),
-        ));
+        let at_s = expires_at_ms.div_ceil(1000);
+        // SEAM-13 INV-ID-49: bounded by the CA's notAfter as well as the leaf's (webpki never checks the anchor's)
+        if at_s > self.not_after_s {
+            return Err(id(IdCode::CertExpired));
+        }
+        let at = UnixTime::since_unix_epoch(core::time::Duration::from_secs(at_s));
         let chain = [CertificateDer::from(self.leaf.as_slice())];
         // the CA must still be one of the current svc issuing CAs
         if !env
@@ -234,11 +248,20 @@ pub fn verify_authz_assertion(
         return Err(id(IdCode::CertChainInvalid));
     }
     // Steps 2-3 (§3.15 checks 1-2): the leaf chains to that CA (the one x5chain names, not another of the bundle),
-    // then validity at now
+    // then the leaf's validity at now
     let chain = [CertificateDer::from(leaf.as_slice())];
     let anchor = [CertificateDer::from(ca.as_slice())];
     let verified = VerifiedLeaf::verify(&chain, &anchor, now, LeafUsage::ClientAuth)
         .map_err(SignerRefusal::Id)?;
+    // Step 3, the CA's half. SEAM-13 INV-ID-49: webpki ignores a trust anchor's validity, so an expired or not yet
+    // valid svc issuing CA still in the bundle is refused here, at the same second resolution as the leaf
+    let (ca_not_before, ca_not_after) =
+        validity_window_s(ca).ok_or(id(IdCode::CertChainInvalid))?;
+    let now_s = now_ms / 1000;
+    if now_s < ca_not_before || now_s > ca_not_after {
+        return Err(id(IdCode::CertExpired));
+    }
+    let (_, leaf_not_after) = validity_window_s(leaf).ok_or(id(IdCode::CertChainInvalid))?;
     // Step 4 (check 3). SEAM-13 INV-ID-17: the KMS's own trust domain and cluster
     verified
         .require_domain(env.trust_domain, env.cluster)
@@ -281,6 +304,7 @@ pub fn verify_authz_assertion(
         payload: v.payload,
         leaf: leaf.clone(),
         ca: ca.clone(),
+        not_after_s: leaf_not_after.min(ca_not_after),
     })
 }
 

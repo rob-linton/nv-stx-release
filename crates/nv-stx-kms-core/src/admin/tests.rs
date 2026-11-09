@@ -421,8 +421,11 @@ impl Bed {
         }
     }
 
+    /// Handles `op` for `ctx` through the public entry point, sealed as `verify_admin_request` would seal it, with an
+    /// expiry no entry of these tests reaches (the expiry itself is tested in `wire`).
     fn run(&mut self, ctx: &AdminContext, op: DestroyOp) -> Result<DestroyOutcome, AdminRefusal> {
-        handle_destroy(self.store.as_mut().unwrap(), ctx, &op)
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX);
+        handle_destroy(self.store.as_mut().unwrap(), verified)
     }
 
     /// The seal-nonce log of v`n` in namespace A.
@@ -1338,7 +1341,7 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
         cooling_days: 7,
     };
     assert!(matches!(
-        handle_destroy(bed.store.as_mut().unwrap(), &own, &op),
+        bed.run(&own, op),
         Ok(DestroyOutcome::ApprovalPending { .. })
     ));
 }
