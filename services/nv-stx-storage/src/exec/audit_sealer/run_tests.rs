@@ -537,6 +537,10 @@ impl GuardedTxn for MemTxn<'_> {
             for (k, v) in self.writes {
                 match v {
                     Some(b) => {
+                        // as CP-019's commit does: every written key is of a registered family (slice 5 review H1)
+                        if let Err(e) = nv_stx_metadata::families::validate_key(&k) {
+                            panic!("the double refuses an unregistered key ({e:?}): {k:02x?}");
+                        }
                         let rev = rows.get(&k).map_or(1, |(r, _)| r + 1);
                         rows.insert(k, (rev, b));
                     }

@@ -2161,3 +2161,32 @@ fn upsert_key_dependency_writes_the_row_and_accepted_coverage_together() {
         "BackupRecord"
     );
 }
+
+/// WP-D2-04 slice 5 review H1: every job family key validates against the generated registry (the one CP-019's
+/// commit checks every put against), so a job record family missing from `key-layout.v1.toml` fails here, not on the
+/// bed.
+#[test]
+fn job_family_keys_validate_against_the_registry() {
+    let a = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let job = nv_stx_types::id::JobId::from_bytes([0x45; 16]).unwrap();
+    let keys = [
+        (JobKey { job }.encode(&a).unwrap(), "Job"),
+        (
+            JobQueueIndexKey {
+                state: 8,
+                due_ns: 7,
+                job,
+            }
+            .encode(&a)
+            .unwrap(),
+            "JobQueueIndex",
+        ),
+        (
+            JobIdempotencyKey { key: [0xD1; 32] }.encode(&a).unwrap(),
+            "JobIdempotencyIndex",
+        ),
+    ];
+    for (k, name) in keys {
+        assert_eq!(validate_key(&k).unwrap().1.name, name);
+    }
+}
