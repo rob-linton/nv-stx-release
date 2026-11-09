@@ -221,6 +221,7 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         tags: Vec::new(),
         records: Vec::new(),
         audit: None,
+        part: None,
         carrier_is_object: true,
     }
 }

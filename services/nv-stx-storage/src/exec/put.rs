@@ -41,7 +41,7 @@ use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz,
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
-use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
+use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartFate, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{
     ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
 };
@@ -86,6 +86,15 @@ pub(crate) trait Publish {
     /// PILOT multipart: an UploadPart's commit in place of the publication
     /// (`nv_stx_object_io::pipeline::multipart::commit_part`). A port without it refuses every part.
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
+        let _ = req;
+        Err(code(err::ERR_UNSUPPORTED))
+    }
+    /// q87 MP1: an early-answered UploadPart's background commit, ruled by its order stamp
+    /// (`nv_stx_object_io::pipeline::multipart::commit_part_ordered`). A port without it refuses every part.
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, PartFate), NvStxError> {
         let _ = req;
         Err(code(err::ERR_UNSUPPORTED))
     }
@@ -1586,12 +1595,18 @@ pub(crate) enum Early {
     Answer(PutAnswer),
     /// S6.22 slice A2: the key's head carries no raw TSO stamp (`HeadOrder::PreTso`), so its age cannot be compared
     /// with this PUT's; nothing was prepared or published, and the PUT takes the two-sync path once (no head-age guard),
-    /// whose publication writes a TSO-ordered head.
+    /// whose publication writes a TSO-ordered head. q87 MP1: also a part whose view does not find its upload
+    /// `Initiated` or finds another checksum algorithm; its two-sync commit then refuses it exactly as before.
     Normal,
 }
 
 #[cfg(feature = "bed-config-source")]
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// q87 MP1: whether this stream is an UploadPart.
+    pub(crate) fn is_part(&self) -> bool {
+        self.part.is_some()
+    }
+
     /// The object key's wire bytes (the bench ceiling orders background publications per key).
     pub(crate) fn key_bytes(&self) -> &[u8] {
         self.req.key.as_bytes()
@@ -1619,8 +1634,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let meta_ok = self.deferred.is_some() || !self.object_meta;
         #[cfg(not(feature = "bed-config-source"))]
         let meta_ok = true;
+        // q87 MP1: a part is answered early only with its one record held (its OBJECT_META v3 rides that record)
+        let part_ok = self.part.is_none() || self.deferred.is_some();
         self.outcome == Outcome::Pending
-            && self.part.is_none()
+            && part_ok
             && matches!(self.req.conditional, PutCondition::None)
             && ready.inline().is_none()
             && chunk_count(ready.receipts().len()) == 0
@@ -1658,7 +1675,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .map(|(n, v)| 4 + n.len() + v.len())
             .sum();
         let tags: usize = m.tags.iter().map(|(k, v)| 4 + k.len() + v.len()).sum();
+        // q87 MP1: a part's v3 section, its checksum at its bound
+        let part = if self.part.is_some() {
+            26 + nv_stx_format::object_meta::MAX_PART_CHECKSUM
+        } else {
+            0
+        };
         let len = nv_stx_format::object_meta::FIXED
+            + part
             + nv_stx_format::object_meta::MAX_PRINCIPAL
             + 64
             + self.req.key.as_bytes().len()
@@ -1683,8 +1707,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     nv_stx_types::context::EncryptionSummary::None
                 )
         });
-        if self.part.is_none()
-            && matches!(self.req.conditional, PutCondition::None)
+        // q87 MP1: an UploadPart is held as a PUT is (its OBJECT_META is v3, with the part section)
+        if matches!(self.req.conditional, PutCondition::None)
             && raw
             && self.object_meta_fits(0)
             && let Some(ingest) = self.ingest.as_mut()
@@ -1748,10 +1772,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     fn object_meta_value(
         &self,
         etag: &[u8],
+        part_checksum: Option<&[u8]>,
         committed_at_ns: i64,
         audit_event_id: AuditEventId,
     ) -> Option<Vec<u8>> {
-        use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
+        use nv_stx_format::object_meta::{MetaAudit, MetaPart, ObjectMetaV1};
         let ready = self.ready.as_ref()?;
         let meta = ObjectMetaV1 {
             bucket: *self.req.bucket.as_bytes(),
@@ -1778,6 +1803,21 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             audit: Some(MetaAudit {
                 request_id: *self.ctx.request_id().as_bytes(),
                 audit_event_id: *audit_event_id.as_bytes(),
+            }),
+            // q87 MP1: an UploadPart's v3 section, so the replay commits the part row (never a head), with the checksum
+            // the lb matched (the Complete compares it)
+            part: self.part.as_ref().map(|p| {
+                let alg = p.wire.checksum_alg;
+                MetaPart {
+                    upload_id: *p.upload_id.as_bytes(),
+                    part_number: u32::from(p.part_number),
+                    checksum_alg: alg,
+                    checksum: if alg == 0 {
+                        Vec::new()
+                    } else {
+                        part_checksum.map(<[u8]>::to_vec).unwrap_or_default()
+                    },
+                }
             }),
         };
         meta.encode().ok()
@@ -1809,6 +1849,35 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         }
         let (scope, bucket) = self.read_scope();
         let t = super::spans::Timer::start();
+        // q87 MP1: a part reads its upload in its view's snapshot at its `T` (Initiated, and the checksum algorithm
+        // requested at Create); anything else takes two-sync, which refuses it as before. A part has no head to order.
+        if let Some(part) = &self.part {
+            let view = reads
+                .view_for_part(
+                    &session.peer,
+                    peer_admission,
+                    scope,
+                    bucket,
+                    &self.req.key,
+                    part.upload_id,
+                )
+                .await;
+            t.end("cp019.permit_view", view.is_ok());
+            let wanted = part.wire.checksum_alg;
+            let (view, order_ts) = match view {
+                Ok((_, _, None)) => return Early::Normal,
+                Ok((_, _, Some(u)))
+                    if wanted != 0 && u.checksum_alg != 0 && wanted != u.checksum_alg =>
+                {
+                    return Early::Normal;
+                }
+                Ok((v, ts, Some(_))) => (Some(v), ts),
+                Err(_) => (None, None),
+            };
+            return self
+                .permit_early_over(session, view, order_ts, p, audit, at)
+                .await;
+        }
         let view = reads
             .view_for_put(&session.peer, peer_admission, scope, bucket, &self.req.key)
             .await;
@@ -1821,6 +1890,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok((v, ts, _)) => (Some(v), ts),
             Err(_) => (None, None),
         };
+        self.permit_early_over(session, view, order_ts, p, audit, at)
+            .await
+    }
+
+    /// [`Self::permit_early`] past its view read: steps 1-4 over `view`, ordered by its TSO `order_ts`.
+    async fn permit_early_over(
+        &mut self,
+        session: &ExecSession,
+        view: Option<super::bed_authority::ExecView>,
+        order_ts: Option<u64>,
+        p: &px::FinalValidationPermit,
+        audit: px::AuditEvidence,
+        at: Instant,
+    ) -> Early {
         // PILOT (D9-4): step 6 over the admitted guard digest, as permit_over_reads' unfolded path
         let pilot = view
             .as_ref()
@@ -1854,16 +1937,32 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         audit: px::AuditEvidence,
         committed_at_ns: i64,
     ) -> Early {
+        // q87 MP1: a part's answer is its PartStaged at its order stamp (the part generation its publication commits)
+        let part_generation = u64::try_from(committed_at_ns).unwrap_or(0);
         // D9: evidence that could never make a valid Completed is refused before anything is answered or published
-        let probe = px::Completed {
-            outcome: Some(px::Outcome {
-                kind: Some(px::outcome::Kind::Committed(
+        let (kind, probe) = match &self.part {
+            None => (
+                TargetKind::Put,
+                px::outcome::Kind::Committed(
                     self.committed_outcome(self.req.generation, &prepared.etag),
+                ),
+            ),
+            Some(part) => (
+                TargetKind::Part,
+                px::outcome::Kind::PartStaged(self.part_outcome(
+                    part,
+                    part_generation,
+                    &prepared.etag,
                 )),
-            }),
+            ),
+        };
+        let probe = px::Completed {
+            outcome: Some(px::Outcome { kind: Some(probe) }),
             audit: Some(audit.clone()),
         };
-        if validate_completed(&probe, TargetKind::Put, self.commit_id.as_bytes()).is_err() {
+        if part_generation == 0
+            || validate_completed(&probe, kind, self.commit_id.as_bytes()).is_err()
+        {
             let r = internal(PutCheck::Audit);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         }
@@ -1883,7 +1982,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(feature = "bed-config-source")]
         {
             let marked = if self.deferred.is_some() {
-                match self.object_meta_value(&prepared.etag, committed_at_ns, audit_event_id) {
+                match self.object_meta_value(
+                    &prepared.etag,
+                    prepared.part_checksum.as_deref(),
+                    committed_at_ns,
+                    audit_event_id,
+                ) {
                     Some(meta) => self.flush_deferred(Some(meta)).await,
                     None => Err(internal(PutCheck::Engine)),
                 }
@@ -1900,9 +2004,24 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         // from here metadata may reference the records: the stream's segments are kept whatever the outcome
         self.publish_began = true;
-        let outcome = self.committed_outcome(self.req.generation, &prepared.etag);
         // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
-        match self.worker.committed(outcome, audit) {
+        let answered = match &self.part {
+            None => {
+                let outcome = self.committed_outcome(self.req.generation, &prepared.etag);
+                self.worker.committed(outcome, audit)
+            }
+            Some(part) => {
+                let staged = self.part_outcome(part, part_generation, &prepared.etag);
+                self.worker.part_staged(staged, audit)
+            }
+        };
+        let job_part = self.part.as_ref().map(|p| super::bench_ack::JobPart {
+            upload_id: p.upload_id,
+            part_number: p.part_number,
+            checksum_alg: p.wire.checksum_alg,
+            checksum: prepared.part_checksum.clone(),
+        });
+        match answered {
             Ok(c) => {
                 self.outcome = Outcome::Resolved;
                 Early::Acked(
@@ -1922,6 +2041,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                         audit_event_id,
                         outbox_event_id,
                         handoff_event_id,
+                        part: job_part,
                     }),
                 )
             }

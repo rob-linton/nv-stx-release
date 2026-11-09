@@ -37,12 +37,13 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Effect, NvStxError, io};
 use nv_stx_object_io::pipeline::engine::PutRequest;
+use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartFate, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
-    AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId,
+    AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId, UploadId,
 };
 
 use super::put::{Publish, Reconciled};
@@ -345,6 +346,7 @@ impl BenchAck {
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
             pre_tso = self.pre_tso.load(Ordering::Relaxed),
+            orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
     }
@@ -628,7 +630,26 @@ pub(crate) struct Job {
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
+    /// q87 MP1: `Some` for an early-answered UploadPart, whose publication is the order-ruled part commit
+    /// (`multipart::commit_part_ordered`), never a version.
+    pub(crate) part: Option<JobPart>,
 }
+
+/// q87 MP1: the part a [`Job`] commits.
+#[derive(Clone, Debug)]
+pub(crate) struct JobPart {
+    pub(crate) upload_id: UploadId,
+    pub(crate) part_number: u16,
+    /// `PartTarget.checksum_alg` (0 = none).
+    pub(crate) checksum_alg: u32,
+    /// The checksum value the lb matched, kept with the part for the Complete.
+    pub(crate) checksum: Option<Vec<u8>>,
+}
+
+/// q87 MP1: early-answered parts whose publication found their upload closed (aborted or completed first): committed
+/// as their marker alone, never visible (`PartFate::Orphaned`; `nvstx_multipart_orphaned_parts_total` when SEAM-18
+/// registers it). Process-wide, logged with the counts.
+pub(crate) static ORPHANED_PARTS: AtomicU64 = AtomicU64::new(0);
 
 /// The publication port as a background thread drives it: blocking on the runtime `rt`.
 pub(crate) trait BgPublish: Send + Sync {
@@ -666,9 +687,27 @@ pub(crate) trait BgPublish: Send + Sync {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
+
+    /// q87 MP1: [`Publish::commit_part_ordered`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The part commit's.
+    fn commit_part_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, PartFate), NvStxError>;
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
+    fn commit_part_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, PartFate), NvStxError> {
+        rt.block_on(self.commit_part_ordered(req))
+    }
+
     fn publish_on(
         &self,
         rt: &tokio::runtime::Handle,
@@ -906,21 +945,32 @@ pub(crate) fn publish_settled_with(
         }
         attempt = attempt.saturating_add(1);
         let req = publish_request(job, &guarded);
-        match publisher.publish_on(rt, &req) {
-            Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
-                settled(stalled, attempt);
-                return Ok(());
+        // q87 MP1: a part commits by order; whatever its fate, its marker committed and it is settled
+        if let Some(part) = &job.part {
+            match commit_part_job(publisher, rt, job, &req, part) {
+                Ok(()) => {
+                    settled(stalled, attempt);
+                    return Ok(());
+                }
+                Err(e) => last = e,
             }
-            Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
-            // a newer version of the key is current: this answer was superseded, and nothing was written
-            Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
-                tracing::debug!(
-                    "OPTION (A): a late publication found a newer version current; superseded"
-                );
-                settled(stalled, attempt);
-                return Ok(());
+        } else {
+            match publisher.publish_on(rt, &req) {
+                Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
+                    settled(stalled, attempt);
+                    return Ok(());
+                }
+                Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
+                // a newer version of the key is current: this answer was superseded, and nothing was written
+                Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
+                    tracing::debug!(
+                        "OPTION (A): a late publication found a newer version current; superseded"
+                    );
+                    settled(stalled, attempt);
+                    return Ok(());
+                }
+                Err(e) => last = e,
             }
-            Err(e) => last = e,
         }
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
         match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
@@ -967,6 +1017,9 @@ pub(crate) fn publish_job(
     job: &Job,
 ) -> Result<(), NvStxError> {
     let req = publish_request(job, &job.put);
+    if let Some(part) = &job.part {
+        return commit_part_job(publisher, rt, job, &req, part);
+    }
     match publisher.publish_on(rt, &req) {
         Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => Ok(()),
         Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
@@ -983,6 +1036,54 @@ pub(crate) fn publish_job(
         }
         Err(e) => Err(e),
     }
+}
+
+/// q87 MP1: `job`'s part, committed by order once. `Ok` for every fate (stored, superseded by a later part of its number,
+/// or orphaned under a closed upload: counted in [`ORPHANED_PARTS`]); the marker committed in each.
+///
+/// # Errors
+/// The part commit's.
+fn commit_part_job(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    staged: &PublishRequest<'_>,
+    part: &JobPart,
+) -> Result<(), NvStxError> {
+    // the part is never a version and carries no head-age guard (`HeadOlderThan`): its own request, unguarded
+    let unguarded = PublishRequest {
+        put: &job.put,
+        ..staged.clone()
+    };
+    let req = PartCommitRequest {
+        staged: &unguarded,
+        upload_id: part.upload_id,
+        part_number: part.part_number,
+        checksum_alg: part.checksum_alg,
+        checksum: part.checksum.as_deref(),
+    };
+    let (_, fate) = publisher.commit_part_ordered_on(rt, &req)?;
+    match fate {
+        PartFate::Stored => {}
+        PartFate::Superseded => {
+            tracing::debug!(
+                "q87 MP1: an answered part found a later part of its number; superseded"
+            );
+        }
+        PartFate::Orphaned => {
+            let n = ORPHANED_PARTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::warn!(
+                upload_id = %part.upload_id.to_text(),
+                part_number = part.part_number,
+                orphaned_parts = n,
+                "q87 MP1: an answered part published after its upload closed (aborted or completed); an orphan, \
+                 never visible, its records left to CP-017"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
