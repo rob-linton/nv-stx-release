@@ -6,7 +6,10 @@
 //!   `packaging/core/tmpfiles.d/nv-stx.conf` must equal it exactly, so a fragment line that drifts from the seam, or a
 //!   seam row the fragment lacks, turns this red.
 //! - L2: every `ReadWritePaths=` entry of `packaging/core/systemd/nv-stx-agent.service` without a `-` prefix is a
-//!   listed `d` path (a missing one stops the unit from starting).
+//!   listed `d` path (a missing one stops the unit from starting), and none of them is under `/run/`: `/run` is
+//!   empty at every boot and systemd sets up the namespace before ExecStartPre's `prepare` can create the path, so a
+//!   required `/run` entry fails every cold start with 226/NAMESPACE (fsp01-bf3, 9 November 2026). A `/run` entry
+//!   carries `-` and is itself a listed `d` path, so `prepare` creates it before ExecStart.
 //! - L3: the parse of the shipped `packaging/core/sysusers.d/nv-stx.conf` equals the SEAM-19 §3.4 account list.
 //! - DENY, each paired with the PRESERVE that the shipped fragment parses: every grammar refusal of the plan's U7/U8
 //!   and the CT-DEP-80 fragment list (a non-`d` line, a path outside the roots, `..`, a duplicate, a setuid mode, a
@@ -137,20 +140,45 @@ fn ct_dep_80_l2_agent_read_write_paths_are_listed_d_paths() {
         .into_iter()
         .map(|s| s.path)
         .collect();
-    let required: Vec<&str> = unit
+    let entries: Vec<&str> = unit
         .lines()
         .filter_map(|l| l.trim().strip_prefix("ReadWritePaths="))
         .flat_map(str::split_whitespace)
+        .collect();
+    let required: Vec<&str> = entries
+        .iter()
+        .copied()
         .filter(|p| !p.starts_with('-'))
         .collect();
     assert!(
         !required.is_empty(),
         "harness: the agent unit has no required ReadWritePaths= entry (NO DATA)"
     );
-    for path in required {
+    for path in &required {
+        assert!(
+            listed.contains(*path),
+            "ReadWritePaths={path} is not a listed d path"
+        );
+        // DENY: a required /run entry is absent at every cold boot, before `prepare` can run (226/NAMESPACE)
+        assert!(
+            !path.starts_with("/run/"),
+            "ReadWritePaths={path} is under /run without a \"-\" prefix: every cold start fails 226/NAMESPACE"
+        );
+    }
+    // PRESERVE: the agent still writes both request queues, and `prepare` creates them before ExecStart
+    let run_optional: Vec<&str> = entries
+        .iter()
+        .filter_map(|p| p.strip_prefix('-'))
+        .filter(|p| p.starts_with("/run/"))
+        .collect();
+    assert_eq!(
+        run_optional,
+        ["/run/nv-stx/helper/queue", "/run/nv-stx/updater/queue"]
+    );
+    for path in run_optional {
         assert!(
             listed.contains(path),
-            "ReadWritePaths={path} is not a listed d path"
+            "-{path} is not a listed d path, so `prepare` never creates it"
         );
     }
 }
