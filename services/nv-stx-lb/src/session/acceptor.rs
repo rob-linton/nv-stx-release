@@ -682,6 +682,8 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             trust_bundle_generation: s.trust_bundle_generation,
             service_cert_chain: s.chain.clone(),
             cap_key_share: our_share,
+            // D36 (c): only a storage worker holds early windows
+            max_early_windows: 0,
         }),
         cap_key_id,
         permit_key_ref: Vec::new(),

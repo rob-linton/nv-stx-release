@@ -28,11 +28,14 @@
 //!   pinned cards must register again.
 //! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of the anchor, which a card registers as `expected_trust.ca_sha256`.
 //!
+//! `init` and `serve` log one `nvstx.log.v1` line per event to stderr ([`log_sink`]); stdout carries only results.
+//!
 //! Exit codes (sysexits): 0 done, 64 usage, 65 the password refused by policy, 70 internal, 73 the store exists,
 //! 74 I/O, 78 the store or key store is missing or damaged.
 #![forbid(unsafe_code)]
 
 mod api;
+mod log_sink;
 mod store;
 
 use std::io::{BufRead, Write};
@@ -662,6 +665,7 @@ pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
 }
 
 fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+    log_sink::install();
     let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
@@ -717,6 +721,8 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Init { state_dir, admin } => {
+            // here rather than in `init`, which the tests call
+            log_sink::install();
             let mut line = String::new();
             match std::io::stdin().lock().read_line(&mut line) {
                 Ok(_) => {
