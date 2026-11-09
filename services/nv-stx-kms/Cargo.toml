@@ -52,6 +52,10 @@ redb = { workspace = true }
 # src/tests.rs only: lowers the soft RLIMIT_MEMLOCK in a child test process (and reads the page size), so startup's
 # fail-closed refusal of an unlockable SEK arena runs for real (SEAM-22 INV-KMS-31); safe syscall wrappers, no unsafe
 rustix = { workspace = true, features = ["process", "param", "net"] }
+# WP-D3-14 task 6 slice 3b: the tests sign a fresh SEAM-13 §3.16 revocation-feed snapshot (`AdmissionSigner::sign_feed`)
+# and rewrite serve's feed file with it; a test edge only, so no nv-stx-kms artifact links the verifier's signing half
+# (kms-core keeps default features, SEAM-22 0.13; SEAM-13 INV-ID-32)
+nv-stx-identity = { workspace = true, features = ["verifier"] }
 
 [lints]
 workspace = true
