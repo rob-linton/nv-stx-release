@@ -498,7 +498,7 @@ fn part_deny_number_out_of_range() {
 // ---------------------------------------------------------------- CompleteMultipartUpload (S2)
 
 pub(crate) const E1: &[u8] = b"\"0123456789abcdef0123456789abcdef\"";
-const E2: &[u8] = b"\"fedcba9876543210fedcba9876543210\"";
+pub(crate) const E2: &[u8] = b"\"fedcba9876543210fedcba9876543210\"";
 const COMPLETE_GEN: u8 = 0xA7;
 const COMPLETE_MANIFEST: u8 = 0xA8;
 /// The multipart ETag of [E1, E2]. Oracle (Python hashlib, independent of the md-5 crate):
@@ -611,7 +611,7 @@ fn complete_event(
 }
 
 /// An `Initiated` upload of KEY with part 1 (5 MiB, E1, manifest 0x81) and part 2 (7 bytes, E2, manifest 0x82).
-fn two_parts(md: &Mem, ctx: &RequestContext) {
+pub(crate) fn two_parts(md: &Mem, ctx: &RequestContext) {
     seed_bucket(md, ctx, Versioning::Unversioned);
     create(md, ctx, KEY).unwrap();
     part_with(md, ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).unwrap();
@@ -1595,6 +1595,337 @@ fn abort_commits_its_gc_handoff_and_a_refused_abort_writes_none() {
         1,
         "the refused Abort committed nothing"
     );
+}
+
+// =====================================================================================================================
+// q87 MP2a: the one-sync Complete's read-only plan, its ordered publication, holds (design v2 H1-H3)
+// =====================================================================================================================
+
+pub(crate) const T0: i64 = 1_762_000_000_000_000_000;
+
+fn complete_req<'a>(
+    ctx: &'a RequestContext,
+    k: &'a ObjectKey,
+    listed: &'a [ListedPart<'a>],
+    commit: u8,
+) -> CompleteRequest<'a> {
+    CompleteRequest {
+        ctx,
+        bucket: bucket_ctx().bucket,
+        key: k,
+        upload_id: upload_id(),
+        generation: complete_gen(),
+        commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap(),
+        parts: listed,
+        committed_at_ns: T0,
+        placement_generation: 7,
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+        committed_event_id: None,
+    }
+}
+
+fn listed_of<'a>(parts: &[(u32, &'a [u8])]) -> Vec<ListedPart<'a>> {
+    parts
+        .iter()
+        .map(|(n, e)| ListedPart {
+            part_number: *n,
+            etag: e,
+            checksum_alg: 0,
+            checksum: &[],
+        })
+        .collect()
+}
+
+/// The plan of KEY's upload for `parts`.
+pub(crate) fn plan(
+    md: &Mem,
+    ctx: &RequestContext,
+    parts: &[(u32, &[u8])],
+) -> Result<CompletePlan, NvStxError> {
+    let k = key(KEY);
+    let listed = listed_of(parts);
+    block_on(plan_complete(md, &complete_req(ctx, &k, &listed, 0xC5)))
+}
+
+/// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, manifest `commit ^ 0x60`) at
+/// order `T0 + at`.
+pub(crate) fn ordered(
+    md: &Mem,
+    ctx: &RequestContext,
+    plan: &CompletePlan,
+    commit: u8,
+    at: i64,
+) -> Result<(CompleteFate, bool), NvStxError> {
+    let CompletePlan::Assembled {
+        root_page,
+        logical_length,
+        etag,
+    } = plan
+    else {
+        panic!("not assembled: {plan:?}");
+    };
+    let k = key(KEY);
+    block_on(complete_upload_ordered(
+        md,
+        &OrderedComplete {
+            ctx,
+            bucket: bucket_ctx().bucket,
+            key: &k,
+            upload_id: upload_id(),
+            generation: InternalGenerationId::from_bytes([commit ^ 0x0F; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([commit ^ 0x60; 16]).unwrap(),
+            order_ns: T0 + at,
+            placement_generation: 7,
+            root_page,
+            logical_length: *logical_length,
+            etag,
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x30; 16])
+                .unwrap(),
+            committed_event_id: None,
+        },
+    ))
+}
+
+fn upload_row(md: &Mem, ctx: &RequestContext) -> MultipartUpload {
+    read::<MultipartUpload>(md, ctx, &upload_key())
+        .unwrap()
+        .record
+}
+
+pub(crate) fn head_current(md: &Mem, ctx: &RequestContext) -> Vec<u8> {
+    read::<ObjectHead>(
+        md,
+        ctx,
+        &ObjectHeadKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+        },
+    )
+    .unwrap()
+    .record
+    .current
+}
+
+/// q87 MP2a ALLOW: the plan pins the root page of the listed parts read-only (nothing written, the upload stays
+/// `Initiated`); its ordered publication publishes the version by order, marks the upload `Completed` and records the
+/// completion; the plan is then S3's repeated Complete for the same list, NoSuchUpload for another.
+#[test]
+fn mp2a_a_planned_complete_publishes_by_order_and_records_its_completion() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let before = rows(&md);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    assert_eq!(rows(&md), before, "the plan writes nothing");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    let CompletePlan::Assembled {
+        etag,
+        logical_length,
+        ..
+    } = &p
+    else {
+        panic!("{p:?}")
+    };
+    assert_eq!(
+        (etag.as_slice(), *logical_length),
+        (ETAG_E1_E2, MIN_PART_SIZE + 7)
+    );
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Published, false)
+    );
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
+    let u = upload_row(&md, &ctx);
+    assert_eq!(u.completions.len(), 1);
+    assert_eq!(u.completions[0].commit_id, vec![0xD1; 16]);
+    assert_eq!(u.completions[0].order_ts, (T0 + 100) as u64);
+    assert_eq!(
+        plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap(),
+        CompletePlan::Repeated {
+            etag: ETAG_E1_E2.to_vec()
+        }
+    );
+    assert_eq!(
+        plan(&md, &ctx, &[(1, E1)]).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+/// q87 MP2a DENY (design v2 H1, same list): two acked Completes of one list publish one version: the second commits
+/// its marker only (`Repeated`), writes no version and leaves the head and the completion set as the first left them.
+#[test]
+fn mp2a_h1_a_second_complete_of_the_same_list_commits_its_marker_only() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    ordered(&md, &ctx, &p, 0xD1, 100).unwrap();
+    let before = rows(&md);
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD2, 200).unwrap(),
+        (CompleteFate::Repeated, false)
+    );
+    assert_eq!(rows(&md), before + 1, "its marker row only");
+    assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
+    assert_eq!(upload_row(&md, &ctx).completions.len(), 1);
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0xD2; 16])
+    );
+}
+
+/// q87 MP2a DENY (design v2 H1, another list): a later-ordered Complete of another list of the same upload publishes
+/// over the first and records its completion. The superseded completion is handed off as any overwrite's, but its
+/// version carries its upload (ObjectVersion field 23), so retire walks none of the parts the two share (the
+/// upload-level gate reclaims them; `reclaim_tests::mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts`
+/// runs the retire). PRESERVE: superseding another write of the key (not a completion) hands it off too, unlinked.
+#[test]
+fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
+    use nv_stx_metadata::records::publication::ObjectVersion;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    // the second list (part 2 alone) was planned while the upload was Initiated, as two acked Completes are
+    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &one, 0xD2, 200).unwrap(),
+        (CompleteFate::Published, false)
+    );
+    assert_eq!(head_current(&md, &ctx), vec![0xD2 ^ 0x0F; 16]);
+    assert_eq!(upload_row(&md, &ctx).completions.len(), 2);
+    let handed = crate::pipeline::publication::tests::handoffs(&md, &ctx);
+    assert_eq!(handed.len(), 1, "the sibling is handed off");
+    for g in [0xD1 ^ 0x0F, 0xD2 ^ 0x0F] {
+        let v = read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                generation: InternalGenerationId::from_bytes([g; 16]).unwrap(),
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(v.upload_link(), Some(*upload_id().as_bytes()), "{g:#x}");
+    }
+    // PRESERVE: a Complete over the key's current version written by a PUT (not a completion of this upload) still
+    // hands that version off
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    // generation 0x43: its records (low nibble 3) are fresh beside the parts' (1 and 2)
+    let case = Case::new(0x43, 0x53, &[5]);
+    block_on(crate::pipeline::publication::publish(&md, &case.req(&ctx))).unwrap();
+    create(&md, &ctx, KEY).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).unwrap();
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).unwrap();
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    ordered(&md, &ctx, &p, 0xD1, 100).unwrap();
+    assert_eq!(
+        crate::pipeline::publication::tests::handoffs(&md, &ctx).len(),
+        1,
+        "the PUT's version is handed off"
+    );
+}
+
+/// q87 MP2a DENY: an acked Complete whose order is older than the key's current head never replaces it
+/// (`Superseded`, no version); its upload still completes. ALLOW: the later one stays current.
+#[test]
+fn mp2a_an_older_ordered_complete_never_replaces_a_later_head() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    ordered(&md, &ctx, &both, 0xD1, 200).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &one, 0xD2, 100).unwrap(),
+        (CompleteFate::Superseded, false)
+    );
+    assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
+    assert_eq!(upload_row(&md, &ctx).completions.len(), 1);
+}
+
+/// q87 MP2a ALLOW (the override, design v2 §3.4 step 2): an Abort answered within an acked Complete's lag is
+/// overridden: the Complete publishes, the upload ends `Completed`, and the override is reported and counted.
+#[test]
+fn mp2a_an_acked_complete_overrides_an_abort_in_its_lag() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Aborted);
+    let before = ORDERED_COMPLETE_OVERRIDES.load(core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Published, true)
+    );
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
+    assert!(ORDERED_COMPLETE_OVERRIDES.load(core::sync::atomic::Ordering::Relaxed) > before);
+}
+
+/// q87 MP2a DENY (design v2 H3): an upload held for a given-up acked Complete is never aborted: the Abort answers the
+/// concealed NoSuchUpload and the upload stays `Initiated`, so CP-017 reclaims none of its parts. Holding is
+/// idempotent. ALLOW: an unheld upload aborts as before.
+#[test]
+fn mp2a_h3_an_abort_of_a_held_upload_is_no_such_upload() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let hold = |m: u8| {
+        block_on(hold_upload(
+            &md,
+            &ctx,
+            bucket_ctx().bucket,
+            &k,
+            upload_id(),
+            CommitId::from_bytes([0xD7; 16]).unwrap(),
+            T0 + 100,
+            (
+                CommitId::from_bytes([m; 16]).unwrap(),
+                InternalGenerationId::from_bytes([0xE8; 16]).unwrap(),
+            ),
+        ))
+    };
+    hold(0xE7).unwrap();
+    // each hold commits its own marker; the second finds the commit held and adds nothing
+    hold(0xE9).unwrap();
+    assert_eq!(upload_row(&md, &ctx).holds.len(), 1, "held once");
+    assert_eq!(
+        abort(&md, &ctx, KEY, 0xA1).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // ALLOW: an unheld upload
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Aborted);
+}
+
+/// q87 MP2a (design v2 H2, the data half): the two-sync Complete records its completion too, so the upload-level gate
+/// knows every Complete of an upload whichever path published it.
+#[test]
+fn mp2a_h2_the_two_sync_complete_records_its_completion() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    let u = upload_row(&md, &ctx);
+    assert_eq!(u.completions.len(), 1);
+    assert_eq!(u.completions[0].commit_id, vec![0xC5; 16]);
+    assert_eq!(u.completions[0].generation, vec![COMPLETE_GEN; 16]);
 }
 
 /// q87 MP1: an order-ruled ([`commit_part_ordered`]) part of number `n` from candidate `(g, c)` stamped `t`.
