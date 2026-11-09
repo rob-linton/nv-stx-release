@@ -137,6 +137,21 @@ fn run(
     (answers, seen, d)
 }
 
+/// L1 (fail closed): a tag write is decided only from a fresh ReadPolicyState, never from a cached answer whose policy
+/// may since have been revoked. DENY: neither tag write is cacheable. PRESERVE: a GetObject still is.
+#[test]
+fn a_tag_write_is_never_decided_from_the_policy_cache() {
+    assert!(!crate::pipeline::authz::policy_cacheable(
+        S3OperationId::PutObjectTagging
+    ));
+    assert!(!crate::pipeline::authz::policy_cacheable(
+        S3OperationId::DeleteObjectTagging
+    ));
+    assert!(crate::pipeline::authz::policy_cacheable(
+        S3OperationId::GetObject
+    ));
+}
+
 /// ALLOW (the owner): PutObjectTagging is `200` and DeleteObjectTagging `204`, each one `Metadata` dispatch of the
 /// resolved current version: the PUT carries the document's set sorted by key with entities decoded, the DELETE
 /// none; each under its own operation (27, 28) as the Dispatch op.

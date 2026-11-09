@@ -2476,10 +2476,14 @@ impl SessionExec {
                 served: Some(&served),
             });
             self.view_held(scope, bucket, object, None)
-        } else if let Some(px::target_identity::Kind::Put(_)) = target {
+        } else if let Some(
+            px::target_identity::Kind::Put(_) | px::target_identity::Kind::Metadata(_),
+        ) = target
+        {
             // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below. The PUT
             // guard fold: the carried set (`carried`, the one decode the re-read uses too) is fetched in the view's
-            // round, so that re-read is answered from this snapshot's cache with no round of its own
+            // round, so that re-read is answered from this snapshot's cache with no round of its own. A tag write
+            // holds one for the same re-read (S4.6 slice 2)
             self.view_held(scope, bucket, None, carried.as_ref().ok())
         } else {
             (self.view(scope, bucket), None)
@@ -2617,11 +2621,13 @@ impl SessionExec {
 
 /// Whether this worker re-reads a `Dispatch`'s carried guard pairs in its view's snapshot before step 6 (B3): an
 /// unresolved GET (the lb made no ResolveRead) and, D37 item C (b) step 1, a PutObject (nothing later in a PUT rereads
-/// them until SEAM-05 G2 lands at publication). Every other kind holds no snapshot and is not re-read here.
+/// them until SEAM-05 G2 lands at publication). S4.6 tagging slice 2: a tag write (`Metadata`) too, for the same
+/// reason: its transaction checks no policy guard, so a revocation after the lb's decision is refused here, fail
+/// closed. Every other kind holds no snapshot and is not re-read here.
 pub(crate) fn rereads_carried_guards(target: Option<&px::target_identity::Kind>) -> bool {
     match target {
         Some(px::target_identity::Kind::Read(t)) => t.generation.is_empty(),
-        Some(px::target_identity::Kind::Put(_)) => true,
+        Some(px::target_identity::Kind::Put(_) | px::target_identity::Kind::Metadata(_)) => true,
         _ => false,
     }
 }

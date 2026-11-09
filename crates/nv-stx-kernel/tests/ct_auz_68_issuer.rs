@@ -1354,6 +1354,35 @@ fn ct_auz_68_an_object_metadata_token_binds_the_current_version_and_tag_only() {
         }
         .unresolved();
         refused(&with(&named, CapOps::TAG), "a named version");
+        // the resolved path holds condition 2 too: a resolved context at `Current` issues, and one whose selector
+        // names a version or `null` is refused with nothing minted, never bound to the version it resolved to
+        let resolved = spec.resolved();
+        let _ = issued(&request(
+            &resolved,
+            &g,
+            CapKind::ObjectMetadata,
+            CapOps::TAG,
+            range(0, 0),
+            None,
+        ));
+        for selector in [version_selector(), PublicVersionSelector::Null] {
+            let named = Spec {
+                selector,
+                ..Spec::new(operation, AccessClass::Write)
+            }
+            .resolved();
+            refused(
+                &request(
+                    &named,
+                    &g,
+                    CapKind::ObjectMetadata,
+                    CapOps::TAG,
+                    range(0, 0),
+                    None,
+                ),
+                "a resolved named version",
+            );
+        }
         // no resolved generation
         refused(
             &request(

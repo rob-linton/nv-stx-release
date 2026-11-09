@@ -772,6 +772,23 @@ fn object_version(req: &IssueRequest<'_>, row: &IssueRow) -> Result<Bound, Refus
             if req.read_generation.is_some() {
                 return Err(refused("K1", "a read generation with a resolved context"));
             }
+            // SEAM-14 INV-AUZ-68: an `ObjectMetadata` token binds only the current version (the SEAM-14 owner's
+            // condition 2), so a resolved context whose selector names a version is refused here with nothing minted,
+            // as the unresolved path refuses it
+            if row.kind == CapKind::ObjectMetadata
+                && !matches!(
+                    target,
+                    ObjectTarget::Resolved {
+                        selector: PublicVersionSelector::Current,
+                        ..
+                    }
+                )
+            {
+                return Err(refused(
+                    "K1",
+                    "an object-metadata token for a named version",
+                ));
+            }
             // SEAM-14 INV-AUZ-68 OD-AUZ-34: (XO ruling R2, 6 November 2026) a DELETE token binds the resolved version,
             // whatever the selector: `versionId` = a token or `null` (SEAM-05 §3.19 "Permanent version deletion"), or
             // none (`Current`, resolved to the current version). The holder keeps a `Current` DELETE from creating a

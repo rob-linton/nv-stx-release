@@ -1346,9 +1346,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                         (c == auz::AUZ_STALE_GENERATION || c == dm::DM_STALE_GENERATION)
                             && before_accepted.load(std::sync::atomic::Ordering::Relaxed)
                     }
-                    // S4.6 slice 2: a tag write is not decided again here (a PUT's body is already read, and the
-                    // relay serves neither); its moved-policy refusal is the answer, and the client's retry decides
-                    // afresh (the cached entry was dropped)
+                    // S4.6 slice 2: a tag write is never decided from the cache (`authz::policy_cacheable`), so
+                    // `from_cache` is false for it and this arm is never reached; storage re-reads its carried guards
+                    // before step 6 (`rereads_carried_guards`), so a revocation after the decision refuses it
                     S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging => false,
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };

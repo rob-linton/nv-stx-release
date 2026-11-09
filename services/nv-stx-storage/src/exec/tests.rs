@@ -2472,6 +2472,16 @@ fn the_carried_guards_are_reread_for_a_put_and_an_unresolved_get_only() {
     assert!(super::serve::rereads_carried_guards(put.as_ref()));
     let unresolved = kind(&unresolved_get("token-get-a-unresolved", 1));
     assert!(super::serve::rereads_carried_guards(unresolved.as_ref()));
+    // S4.6 tagging slice 2: a tag write's guards are re-read too (its transaction checks none)
+    let tag = kind(&tagging_with(
+        A,
+        "token-tag-put-a",
+        px::METADATA_OP_PUT_TAGGING,
+        27,
+        1,
+    ));
+    assert!(matches!(tag, Some(px::target_identity::Kind::Metadata(_))));
+    assert!(super::serve::rereads_carried_guards(tag.as_ref()));
     let resolved = kind(&get_with(A, &lb_claim(A), v("token-get-a"), 1));
     assert!(matches!(resolved, Some(px::target_identity::Kind::Read(_))));
     assert!(!super::serve::rereads_carried_guards(resolved.as_ref()));
@@ -2972,6 +2982,48 @@ fn tagging_admitted_with_its_object_metadata_token() {
             "{token}"
         );
         assert!(a.stage_pass.is_none());
+    }
+}
+
+/// S4.6 tagging slice 2 (L1, fail closed): a tag write's carried guards are re-read in this worker's snapshot
+/// (`rereads_carried_guards`), so a policy revoked after the lb's decision refuses it. DENY: a moved pair is refused as
+/// stale at step 6, and a failed re-read as dependency-unavailable, both with nothing recorded. PRESERVE: current
+/// guards admit the tag write.
+#[test]
+fn a_tag_write_is_refused_when_its_guards_moved_or_their_reread_failed() {
+    for (live, want) in [
+        (
+            Ok(false),
+            Some((RpcStatus::StaleGeneration, auz::AUZ_STALE_GENERATION)),
+        ),
+        (
+            Err(ReadFailed),
+            Some((
+                RpcStatus::AuthorityUnavailable,
+                auz::AUZ_DEPENDENCY_UNAVAILABLE,
+            )),
+        ),
+        (Ok(true), None),
+    ] {
+        let mut fx = Fx::from(Spec {
+            live: Some(live_with(|m| m.guards_live = Some(live))),
+            ..spec()
+        });
+        let g = reserve_write(&mut fx, A, 1);
+        let r = fx.admit(
+            &tagging_with(A, "token-tag-put-a", px::METADATA_OP_PUT_TAGGING, 27, g),
+            fx.at(1),
+        );
+        match want {
+            Some((status, code)) => {
+                deny(r, AdmitCheck::Capability, status, code);
+                assert_eq!(fx.s.dedupe_len(), 0, "{live:?}: nothing recorded");
+            }
+            None => {
+                let a = admitted(r);
+                assert!(matches!(a.target, AdmittedTarget::Metadata { .. }));
+            }
+        }
     }
 }
 
