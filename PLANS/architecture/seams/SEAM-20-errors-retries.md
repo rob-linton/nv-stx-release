@@ -1115,6 +1115,7 @@ partial outage cannot multiply load (MVP §18 L1237: admission control instead o
 | S3 `503 SlowDown` | Always | ADM's value (SEAM-21 §3.11, §6.1: `ceil(deficit / rate)` clamped to 1..30 s with ±20 % jitter, never encoding another scope's state); 1 s only when no ADM hint exists (OD-ERR-10) |
 | S3 `409 OperationAborted` (lock conflict) | Always (OD-S3-03) | 1 s default; never derived from another session's private lease data beyond "held" |
 | S3 `503 ServiceUnavailable` | When the hint is known (not ready, maintenance) | Hint |
+| S3 `503 ServiceUnavailable` from nv-stx-lb while a storage session is down (q81) | The code's rule is `WhenHintKnown`, the error carries no hint, no effect and no reconcile reference, and at least one of the lb's storage session places (exec or META) is marked lost | 1 s: the lb's first re-establish interval (`SESSION_RETRY`). It never encodes storage state beyond "a session is down". Cleared per place; held until the last lost place is re-established [PROPOSED] (#1666) |
 | Management `429`/`503` | Always for `overloaded`; when known otherwise | ADM's value for `ADM_*` codes (as for `SlowDown`, 1..30 s with jitter); otherwise the hint; 1 s only when no hint exists |
 
 Header value: integer seconds, `ceil(ms / 1000)`, minimum 1, maximum 3,600.

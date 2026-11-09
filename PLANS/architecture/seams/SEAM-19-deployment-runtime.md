@@ -567,6 +567,12 @@ Exit codes for every nv-stx service [PROPOSED]: `0` clean stop; `64` usage; `69`
 (actionable failure, ADMIN §1.2 L50); `70` internal error; `75` temporary failure (restart allowed);
 `78` configuration invalid; abort (SIGABRT) for fail-stop scopes of SEAM-01 §3.12.
 
+nv-stx-lb and a storage outage (operator ruling q81, #1666) [PROPOSED]: the lb exits 75 only when no storage session
+forms at start. A session lost after READY is re-established with backoff (1 s to 8 s, each attempt cut at 10 s); the
+lb never exits for it. After 30 s down it keeps READY and `lb.s3` open, logs one ERROR and sends `STATUS=degraded...`,
+then `STATUS=serving` when the session forms. Per the 0.37 interim row (§3.11), `STATUS=` is display text, not a
+readiness signal. While a session is down the lb answers 503 with SEAM-20 §3.12's 1 s `Retry-After` hint.
+
 ### 3.6 Privileged helper and updater
 
 The agent runs unprivileged. Every action that needs root goes through a typed request that systemd
