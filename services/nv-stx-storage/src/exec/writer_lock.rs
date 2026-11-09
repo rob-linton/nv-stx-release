@@ -287,9 +287,14 @@ pub(crate) fn admit_writer_lock(
     })
 }
 
-/// The most locks one storage process keeps an observation of. Past it a new lock is not recorded, which only delays
-/// its orphaning (never brings it forward), and an entry is never evicted.
+/// The most locks one storage process keeps an observation of. A new lock that finds the table full first evicts the
+/// [`EVICT_OBSERVED_LOCKS`] stalest sights (the oldest `at`), so a process never wedges on entries left by locks that
+/// other storage processes released (#1719 review M3).
 pub(crate) const MAX_OBSERVED_LOCKS: usize = 65_536;
+
+/// How many of the stalest sights one eviction drops (1/16 of the bound), so the O(n) scan runs once per this many
+/// new locks while the table stays full.
+pub(crate) const EVICT_OBSERVED_LOCKS: usize = MAX_OBSERVED_LOCKS / 16;
 
 /// One observation: the `heartbeat_seq` and `record_revision` of an active lock, and when this process saw them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,11 +367,20 @@ impl LockObservations {
             return;
         }
         if seen.len() >= MAX_OBSERVED_LOCKS {
+            // SEAM-06 INV-LK-36: evicting a sight only delays that lock's orphaning (its next sight starts the clock
+            // again, later), never brings it forward. The stalest sights go first: mostly locks released through
+            // another storage process, which this one never sees leave.
+            let mut by_age: Vec<(Instant, [u8; 32])> =
+                seen.iter().map(|(k, s)| (s.at, *k)).collect();
+            by_age.select_nth_unstable_by_key(EVICT_OBSERVED_LOCKS - 1, |(at, _)| *at);
+            for (_, k) in &by_age[..EVICT_OBSERVED_LOCKS] {
+                seen.remove(k);
+            }
             tracing::debug!(
                 bound = MAX_OBSERVED_LOCKS,
-                "exec: the writer-lock observation table is full; this lock's orphaning waits"
+                evicted = EVICT_OBSERVED_LOCKS,
+                "exec: the writer-lock observation table was full; evicted the stalest sights"
             );
-            return;
         }
         seen.insert(
             identity,
@@ -566,8 +580,8 @@ mod tests {
 
     /// SEAM-06 INV-LK-36 at the use site. DENY (no early orphaning): an unseen lock has no observation (a first sight
     /// only starts the clock), and a new seq or revision restarts it. ALLOW: an unchanged pair keeps its first sight, so
-    /// the elapsed time grows; a released lock or a vanished record is forgotten; past the bound a new lock is not
-    /// recorded (its orphaning waits) while a known one still is.
+    /// the elapsed time grows; a released lock or a vanished record is forgotten; at the bound a known lock is still
+    /// updated in place (no eviction).
     #[test]
     fn lock_observations_start_keep_and_restart_the_clock() {
         let t = LockObservations::default();
@@ -597,19 +611,65 @@ mod tests {
         t.record(id, Some(&active_lock(0, 4)), later);
         t.record(id, None, later);
         assert!(t.observed(&id, later).is_none());
-        // the bound: a new lock is not recorded once full, a known one still is
+        // at the bound a known lock is updated in place and nothing is evicted
         let full = LockObservations::default();
-        for i in 0..MAX_OBSERVED_LOCKS {
-            let mut k = [0u8; 32];
-            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            full.record(k, Some(&active_lock(0, 1)), t0);
-        }
-        assert_eq!(full.len(), MAX_OBSERVED_LOCKS);
-        full.record([0xFF; 32], Some(&active_lock(0, 1)), t0);
-        assert!(full.observed(&[0xFF; 32], later).is_none());
+        fill(&full, 0, MAX_OBSERVED_LOCKS, t0);
         let known = [0u8; 32];
         full.record(known, Some(&active_lock(5, 6)), later);
         assert_eq!(full.observed(&known, later).unwrap().heartbeat_seq, 5);
+        assert_eq!(full.len(), MAX_OBSERVED_LOCKS);
+    }
+
+    /// Records `n` distinct active locks, keys `start..start + n`, seen at `at`.
+    fn fill(t: &LockObservations, start: u64, n: usize, at: Instant) {
+        for i in start..start + n as u64 {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&i.to_be_bytes());
+            t.record(k, Some(&active_lock(0, 1)), at);
+        }
+    }
+
+    /// #1719 review M3, SEAM-06 INV-LK-36: a table filled past its bound by locks released through other storage
+    /// processes never wedges this one. A new lock evicts the stalest sights and is recorded, so the orphaning that a
+    /// reconcile or break runs (`nv_stx_locks::orphan`, the decision of the use-site transaction) still answers
+    /// correctly. ALLOW: once `orphan_after_ms` has passed since its first sight, the lock orphans, even while the table
+    /// keeps churning. DENY: before that, or after a heartbeat changed its seq, it does not (LK_LOCK_HELD stands).
+    #[test]
+    fn a_full_observation_table_evicts_the_stalest_and_orphaning_still_answers() {
+        let t = LockObservations::default();
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        // stale sights: locks released elsewhere, never seen leaving
+        fill(&t, 0, MAX_OBSERVED_LOCKS, t0);
+        assert_eq!(t.len(), MAX_OBSERVED_LOCKS);
+        // a reconcile or break refused LK_LOCK_HELD records its first sight of lock X (serve.rs)
+        let x = [0xFF; 32];
+        let rec = active_lock(3, 7);
+        t.record(x, Some(&rec), t1);
+        assert_eq!(t.len(), MAX_OBSERVED_LOCKS - EVICT_OBSERVED_LOCKS + 1);
+        // keep churning past the bound twice over: the stalest (t0) go, X (t1) stays
+        fill(&t, 1 << 32, 2 * EVICT_OBSERVED_LOCKS, t1);
+        assert!(t.len() <= MAX_OBSERVED_LOCKS);
+        let now = |ms: u64| t1 + std::time::Duration::from_millis(ms);
+        let orphan_at = |ms: u64, r: &nv_stx_locks::WriterLockRecord| {
+            let o = t.observed(&x, now(ms)).expect("X is still observed");
+            nv_stx_locks::orphan(
+                r,
+                o.heartbeat_seq,
+                o.record_revision,
+                o.elapsed_ms,
+                nv_stx_locks::UnixMillis::from_millis(0),
+            )
+            .unwrap()
+        };
+        // DENY: one millisecond early, the lock is not orphaned
+        assert!(!orphan_at(u64::from(rec.orphan_after_ms) - 1, &rec).changed);
+        // ALLOW: at orphan_after_ms the retried reconcile or break orphans it in its transaction
+        let due = orphan_at(u64::from(rec.orphan_after_ms), &rec);
+        assert!(due.changed);
+        assert_eq!(due.record.state, nv_stx_locks::WriterLockState::Orphaned);
+        // DENY: a heartbeat committed since the sight (new seq and revision) keeps it active
+        assert!(!orphan_at(u64::from(rec.orphan_after_ms), &active_lock(4, 8)).changed);
     }
 
     /// The key is per namespace and never the root itself; a verify-only member opens and never seals; a retired or
