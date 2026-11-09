@@ -67,6 +67,8 @@ pub fn forbidden_feature(name: &str) -> bool {
             // storage's bench ceiling (XO GO 8 November 2026): acknowledges a PUT before its publication, not
             // crash-safe; a bench build is a plain `cargo build`, never an artifact
             "bench-ack-before-publish",
+            // storage's SEAM-05 §3.29 `io.w7.after_ack` failpoint (S6.20 E3): bed fault path only, never an artifact
+            "dev-failpoints",
         ]
         .contains(&name)
 }
@@ -156,6 +158,7 @@ mod tests {
             "bed-test-pki",
             "bed-probe-root",
             "bench-ack-before-publish",
+            "dev-failpoints",
             "insecure-tls",
             "skip-verify",
             "fake-clock",
@@ -170,6 +173,7 @@ mod tests {
             "bed-test-pki-extra",
             "bed-probe-root-extra",
             "bench-ack-before-publish-extra",
+            "dev-failpoints-extra",
         ] {
             assert!(!forbidden_feature(f), "{f}");
         }

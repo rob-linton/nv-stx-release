@@ -410,8 +410,9 @@ pub(crate) struct ExecHost {
     put_meters: PutMeters,
     /// WP-D0-13 task 6 (basic CP-017): the PUT and DELETE arms hand superseded versions to it after their commits.
     reclaim: Arc<Reclaimer>,
-    /// D9 S1.13 bed evidence: the W6 failpoints `NVSTX_BED_FAILPOINTS` armed (none when unset).
-    failpoints: Failpoints,
+    /// D9 S1.13 bed evidence: the W6 failpoints `NVSTX_BED_FAILPOINTS` armed (none when unset); E3's W7 one, in a
+    /// `dev-failpoints` build, through the PUT arm's bench state.
+    failpoints: Arc<Failpoints>,
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer the PUT arm queues committed partitions on.
     sealer: Arc<AuditSealer>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
@@ -503,7 +504,7 @@ impl ExecHost {
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(Reclaimer::from_env()),
-            failpoints: Failpoints::from_env(),
+            failpoints: Arc::new(Failpoints::from_env()),
             sealer,
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
@@ -727,6 +728,7 @@ impl ExecHost {
                 refused = n.refused,
                 withdrawn = n.withdrawn,
                 replay_quarantined = n.quarantined,
+                v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
         }
@@ -1075,7 +1077,7 @@ fn segment_hex(id: &[u8; 16]) -> String {
 ///
 /// [`POISON_ATTEMPTS`]: super::bench_ack::POISON_ATTEMPTS
 #[cfg(feature = "bed-config-source")]
-fn scan_replay(
+pub(super) fn scan_replay(
     store: &nv_stx_cp_014_xfs_store::store::XfsStore,
     read: &StoreScope,
     scope: &NamespaceScope,
@@ -2021,7 +2023,7 @@ impl SessionExec {
         let publisher = MdPublisher(
             self.host.meta.authority(),
             Some((&*self.host.reclaim, cap)),
-            Some(&self.host.failpoints),
+            Some(&*self.host.failpoints),
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
             self.host.index.as_deref(),
@@ -2059,6 +2061,8 @@ impl SessionExec {
                     }),
                     live: Some(Arc::clone(&self.host.reclaim)),
                     rt: self.host.rt.clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::clone(&self.host.failpoints),
                 }),
             early_windows,
         };
