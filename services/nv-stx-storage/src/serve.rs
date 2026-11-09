@@ -704,7 +704,17 @@ async fn start_and_serve(
         )),
         _ => None,
     };
-    #[cfg(not(feature = "bed-config-source"))]
+    // P7: a product build opens its configured pools against the P6 catalog's rows (a stub that refuses until q88) on
+    // the main runtime: while it stands, every mount is refused before the host is read
+    #[cfg(all(not(feature = "bed-config-source"), feature = "provider-cp-014"))]
+    let mut open = {
+        drop(read);
+        Some(crate::pools::product_opening(
+            &cfg.pools,
+            tokio::runtime::Handle::current(),
+        ))
+    };
+    #[cfg(all(not(feature = "bed-config-source"), not(feature = "provider-cp-014")))]
     let mut open: Option<engines::NoOpen> = {
         drop(read);
         None

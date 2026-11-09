@@ -367,6 +367,41 @@ fn a_missing_pool_root_is_not_created_at_start() {
     );
 }
 
+/// P7 (product data path, G3; XO ruling (a), 10 Nov 2026): a product build opens its configured pools against the P6
+/// catalog's pool rows, a stub that refuses until q88. The start is not refused (exit 78 is not taken): READY=1, the
+/// role reads `data=not_ready (pools_not_open)` though the mount holds a pool root, and nothing is written in it. The
+/// refusal's `no-registration-source` line is checked by `pools::tests` (a product build installs no log subscriber).
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_product_start_with_the_catalog_stub_is_ready_and_opens_no_pool() {
+    let s = scratch("p7stub");
+    let pool = s.0.join("pool");
+    std::fs::create_dir_all(pool.join("nv-stx")).expect("pool root");
+    let cfg = config(&s.0, &pool);
+    if bed_unmapped(&s.0, &cfg) {
+        return;
+    }
+    let mut st = Storage::spawn(&s.0, &cfg, true);
+    st.wait_for("READY=1")
+        .expect("READY=1: the stub refuses the pools, never the start");
+    let status = st
+        .wait_for_line(|l| l.starts_with("STATUS=") && l.contains("data="))
+        .expect("a STATUS line");
+    assert!(
+        status.ends_with("data=not_ready (pools_not_open)"),
+        "{status}"
+    );
+    st.sigterm();
+    assert_eq!(st.exit_code(), Some(0));
+    assert_eq!(
+        std::fs::read_dir(pool.join("nv-stx"))
+            .expect("root")
+            .count(),
+        0,
+        "nothing written in the pool root"
+    );
+}
+
 #[test]
 fn without_notify_socket_storage_still_binds_and_serves() {
     let s = scratch("nonotify");

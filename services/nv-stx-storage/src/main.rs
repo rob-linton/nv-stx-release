@@ -22,9 +22,9 @@ mod engines;
 mod meta_host;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
-// D9 E2b: the pool-open pass and the GET engine's hosting; opened in a bed-config-source build (the one registration
-// source), unit-tested in every build that links CP-014
-#[cfg(all(feature = "provider-cp-014", any(test, feature = "bed-config-source")))]
+// D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
+// pool rows are the bed's registration source, the P6 catalog's (a stub that refuses until q88) the product's
+#[cfg(feature = "provider-cp-014")]
 mod pools;
 // D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
 // session passes it from E4, the production session peer arrives with D9-4, and an admitted Dispatch has no engine
