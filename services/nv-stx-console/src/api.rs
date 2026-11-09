@@ -74,6 +74,7 @@ pub(crate) mod packages;
 pub(crate) mod role;
 pub(crate) mod rollout;
 pub(crate) mod sources;
+pub(crate) mod trust;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -508,6 +509,10 @@ pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
 /// What a request is answered with.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
+    /// JSON with an `ETag` (the quoted entity tag), the `S/trust` revision ([`trust`]).
+    Tagged(u16, String, Vec<u8>),
+    /// A problem document already rendered (one with `field_errors`, [`trust`]).
+    ProblemBody(u16, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -1029,6 +1034,9 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
+        // WP-D3-29 task 4: S/trust (console:trust.admin)
+        ("GET", trust::TRUST_PATH) => trust::get(console),
+        ("PUT", trust::TRUST_PATH) => trust::put(if_match, &body, &session, console),
         ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
         ("PATCH", _) if admin_item.is_some() => {
             admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
@@ -1416,6 +1424,15 @@ fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
 fn render(a: Answer) -> Option<Vec<u8>> {
     match a {
         Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
+        Answer::Tagged(status, tag, body) => Some(response(
+            status,
+            "application/json",
+            &format!("etag: {tag}\r\n"),
+            &body,
+        )),
+        Answer::ProblemBody(status, body) => {
+            Some(response(status, "application/problem+json", "", &body))
+        }
         Answer::Problem(code, status) => {
             problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
         }

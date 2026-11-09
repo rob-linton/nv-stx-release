@@ -326,3 +326,4 @@ mod roles;
 mod signin;
 mod signout;
 mod sources;
+mod trust;
