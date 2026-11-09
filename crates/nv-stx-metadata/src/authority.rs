@@ -1484,6 +1484,45 @@ impl object_tags::ObjectTags {
     }
 }
 
+/// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).
+pub const FAMILY_DESTINATION_GRANT: u8 = 0x44;
+
+/// DestinationGrant `0x44` key (§3.4.4): `(grant_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DestinationGrantKey {
+    pub grant: nv_stx_types::id::DestinationGrantId,
+}
+
+impl ReadSetKey for DestinationGrantKey {
+    const FAMILY: u8 = FAMILY_DESTINATION_GRANT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.grant.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(DestinationGrantKey);
+
+impl Record for crate::records::destination_grant::DestinationGrant {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DESTINATION_GRANT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 =
+        crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION;
+    type Key = DestinationGrantKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::destination_grant::DESTINATION_GRANT_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// The job family tags (§3.4.4; SEAM-16 §3.18; WP-D2-04 task 2).
 pub const FAMILY_JOB: u8 = 0x82;
 pub const FAMILY_JOB_QUEUE_INDEX: u8 = 0x83;
