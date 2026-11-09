@@ -18,6 +18,10 @@
 //! - **A failed launch backs off.** It answers `EXT_PROVIDER_UNAVAILABLE`, and no new launch is tried for
 //!   [`RESTART_BACKOFF_MIN`], doubling to [`RESTART_BACKOFF_MAX`]. SEAM-16 sets no restart policy for synchronous
 //!   workers; these are `nv-stx-plugin dev --serve`'s values.
+//! - **A crash loop backs off too.** A worker that fails before it has answered any call counts as a failed launch, so
+//!   a release that dies on every first call is not relaunched for every request. A worker that has answered is
+//!   replaced at once when it fails, and the backoff starts again from [`RESTART_BACKOFF_MIN`] only once a worker has
+//!   answered.
 //!
 //! One lock serialises dispatch to the worker: a worker serves one invocation at a time in this slice (the warm pool
 //! of §3.21 is later).
@@ -78,6 +82,8 @@ struct State {
     worker: Option<Box<dyn LiveWorker>>,
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// Whether the current worker has answered a call (the crash-loop rule).
+    served: bool,
 }
 
 impl State {
@@ -119,6 +125,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 worker: None,
                 retry_at: None,
                 backoff: RESTART_BACKOFF_MIN,
+                served: false,
             }),
         }
     }
@@ -163,7 +170,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 Ok(w) if w.digest() == key.digest => {
                     s.worker = Some(w);
                     s.retry_at = None;
-                    s.backoff = RESTART_BACKOFF_MIN;
+                    s.served = false;
                 }
                 // SEAM-16 INV-EXT-59: other bytes than the pinned release are never asked anything
                 Ok(mut w) => {
@@ -176,10 +183,18 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         let w = s.worker.as_mut().ok_or(ExtError::ProviderUnavailable)?;
         let out = w.gate(hook, input, deadline);
         // SEAM-16 INV-EXT-80: a failed session is never reused; the next dispatch starts a fresh process
-        if let Err(e) = &out
-            && worker_failed(e)
-        {
-            s.end_worker();
+        match &out {
+            Err(e) if worker_failed(e) => {
+                s.end_worker();
+                // a worker that never answered is a crash loop: back off as for a failed launch
+                if !s.served {
+                    let _ = s.launch_failed(Instant::now());
+                }
+            }
+            _ => {
+                s.served = true;
+                s.backoff = RESTART_BACKOFF_MIN;
+            }
         }
         out
     }

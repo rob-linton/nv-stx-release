@@ -146,17 +146,21 @@ fn deny_a_failed_worker_is_never_asked_again_and_a_fresh_one_serves_next() {
         ExtError::WorkerUnauthenticated,
     ] {
         let (l, s) = supervisor();
-        l.next
-            .lock()
-            .unwrap()
-            .push(Some((DIGEST, vec![Err(failure)])));
+        l.next.lock().unwrap().push(Some((
+            DIGEST,
+            vec![Ok(GateOutcome::Continue), Err(failure)],
+        )));
+        assert_eq!(
+            s.gate(&key(1), hook(), view(&[]), DEADLINE),
+            Ok(GateOutcome::Continue)
+        );
         assert_eq!(s.gate(&key(1), hook(), view(&[]), DEADLINE), Err(failure));
         assert!(
             l.killed(100),
             "{failure:?}: the failed worker was not killed"
         );
         assert_eq!(s.worker_pid(), None);
-        // the next dispatch runs on a fresh process, at once (only a failed launch backs off)
+        // it had answered, so the next dispatch runs on a fresh process at once
         assert_eq!(
             s.gate(&key(1), hook(), view(&[]), DEADLINE),
             Ok(GateOutcome::Continue)
@@ -164,6 +168,44 @@ fn deny_a_failed_worker_is_never_asked_again_and_a_fresh_one_serves_next() {
         assert_eq!(s.worker_pid(), Some(101), "{failure:?}");
         assert_eq!(l.launches.load(Ordering::SeqCst), 2);
     }
+}
+
+/// Review M2 of #1778: a worker that dies on its first call every time is not relaunched for every request.
+#[test]
+fn deny_a_crash_loop_backs_off_and_allow_a_worker_that_answered_resets_it() {
+    let (l, s) = supervisor();
+    l.next.lock().unwrap().extend([
+        Some((DIGEST, vec![Err(ExtError::WorkerCrashed)])),
+        Some((DIGEST, vec![Err(ExtError::WorkerCrashed)])),
+    ]);
+    // DENY: the first worker dies before answering anything; the next call inside the backoff launches nothing
+    let before = Instant::now();
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::WorkerCrashed)
+    );
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+    // the second one dies the same way: its wait doubles (read, not timed)
+    std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
+    let second = Instant::now();
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::WorkerCrashed)
+    );
+    let retry_at = s.state.lock().unwrap().retry_at.unwrap();
+    assert!(retry_at >= second + RESTART_BACKOFF_MIN * 2, "{before:?}");
+    // ALLOW: the third (healthy) one answers, and the backoff is back at its floor
+    std::thread::sleep(RESTART_BACKOFF_MIN * 2 + Duration::from_millis(20));
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 3);
+    assert_eq!(s.state.lock().unwrap().backoff, RESTART_BACKOFF_MIN);
 }
 
 #[test]
