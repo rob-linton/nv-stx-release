@@ -27,8 +27,14 @@
 //! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. A pending poll inside the
 //! interval is `CON_AUTHORIZATION_SLOW_DOWN` (+5 s each; the third expires it). Not yet: cancel, the per-source and
 //! lookup budgets, create idempotency by `request_id`, `If-Match` and
-//! `Idempotency-Key` on approve and deny, `con.*` audit. Expiry and the credential's validity read the system clock
-//! (no SEAM-06 trusted time yet).
+//! `Idempotency-Key` on approve and deny. Expiry and the credential's validity read the system clock (no SEAM-06
+//! trusted time yet).
+//!
+//! C1 audit (nv-stx3's rulings, 9 November 2026): a create the pre-auth budget admitted, an approve, a deny, a first
+//! redeem and a registered-device PATCH each write their `con.enrollment.requested` / `_approved` / `_denied` /
+//! `_redeemed` or `con.device.updated` record (SEAM-17 audit codes 40-44) in the same batch as the state they record,
+//! so an unknown outcome reconciles by request ID. Their refusals that still write state (a counted fingerprint
+//! mismatch, an expiry, a poll) carry no record yet.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,7 +52,15 @@ use nv_stx_identity::cert::{
 };
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_telemetry::audit::kinds::{CON_BINDING_ADMIN_REMOVED, CON_BINDING_REVOKED};
+use nv_stx_telemetry::audit::kinds::{
+    CON_BINDING_ADMIN_REMOVED, CON_BINDING_REVOKED, CON_DEVICE_UPDATED, CON_ENROLLMENT_APPROVED,
+    CON_ENROLLMENT_DENIED, CON_ENROLLMENT_REDEEMED, CON_ENROLLMENT_REQUESTED,
+};
+use nv_stx_telemetry::audit::proto::audit_details::Details;
+use nv_stx_telemetry::audit::proto::{
+    ConDeviceUpdated, ConEnrollmentApproved, ConEnrollmentDenied, ConEnrollmentRedeemed,
+    ConEnrollmentRequested,
+};
 use nv_stx_types::id::{ConsoleBindingId, DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
@@ -504,6 +518,46 @@ impl Console {
     }
 }
 
+/// The ID bytes of authorization `a` and of its card (stored text that no longer parses is an internal fault).
+fn ids_of(a: &DeviceAuthorization) -> Result<([u8; 16], [u8; 16]), ErrorCode> {
+    let dz = DeviceAuthorizationId::parse_text(&a.id).map_err(|_| err::ERR_INTERNAL)?;
+    let node = NodeId::parse_text(&a.node_id).map_err(|_| err::ERR_INTERNAL)?;
+    Ok((*dz.as_bytes(), *node.as_bytes()))
+}
+
+/// The draft of an enrollment or device kind `kind` (audit code `action`) about card `node` by `who`: target the card
+/// (its node scope, `registered_device`; nv-stx3's rulings, 9 November 2026), details `details` (IDs and codes only).
+fn device_draft(
+    kind: u32,
+    action: u32,
+    who: super::audit::Who,
+    node: [u8; 16],
+    binding: Option<[u8; 16]>,
+    details: Details,
+) -> super::audit::Draft {
+    super::audit::Draft {
+        kind,
+        action,
+        who,
+        what: super::audit::What::Device { node, binding },
+        refused: None,
+        details: Some(details),
+    }
+}
+
+/// The SEAM-23 §3.5.3 codes of the action-group names in `names`, ascending and without repeats (a name that is not
+/// a group has no code and is left out).
+fn group_codes(names: &[String]) -> Vec<u8> {
+    let mut codes: Vec<u8> = names
+        .iter()
+        .filter_map(|n| ActionGroup::from_name(n))
+        .map(ActionGroup::code)
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes
+}
+
 /// A pending or approved authorization past its TTL reads as expired.
 fn live_state(a: &DeviceAuthorization, now: u64) -> AuthState {
     match a.state {
@@ -602,6 +656,23 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         slow_downs: 0,
         redeemed_unix_ms: None,
     };
+    // con.enrollment.requested (audit code 40): actor anonymous (the card is not authenticated to the console here),
+    // target the card; IDs and the key fingerprint only, never the user code or the device_code
+    let requested = super::audit::Draft {
+        kind: CON_ENROLLMENT_REQUESTED,
+        action: super::audit::ACTION_DEVICE_AUTHORIZATIONS_CREATE,
+        who: super::audit::Who::Anonymous,
+        what: super::audit::What::Device {
+            node: *node.as_bytes(),
+            binding: None,
+        },
+        refused: None,
+        details: Some(Details::ConEnrollmentRequested(ConEnrollmentRequested {
+            authorization_id: dz.as_bytes().to_vec(),
+            node_id: node.as_bytes().to_vec(),
+            key_fingerprint: fp.as_bytes().to_vec(),
+        })),
+    };
     let c = Arc::clone(console);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
@@ -637,17 +708,23 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             if other_keys >= PENDING_PER_NODE {
                 return Err(con::CON_ENROLLMENT_BUDGET_EXHAUSTED);
             }
+            // admitted by the pre-auth budget (INV-CON-35): only now is the request a C1 event, in this batch; a budget
+            // refusal above stays a metric, so anonymous traffic cannot grow the chain
+            let mut drafts = vec![requested];
             match grant_digest.as_deref() {
                 None => recs.push(Rec::Authorization(rec)),
-                Some(digest) => recs.extend(apply_grant(
-                    e,
-                    c.store.console_id_bytes(),
-                    digest,
-                    rec,
-                    now,
-                    c.store.identity().role,
-                )?),
+                Some(digest) => {
+                    let (r, d) = apply_grant(e, digest, rec, now, c.store.identity().role)?;
+                    recs.extend(r);
+                    drafts.push(d);
+                }
             }
+            recs.extend(super::audit::records(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &drafts,
+            )?);
             Ok((recs, ()))
         })
     })
@@ -694,20 +771,19 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
 /// `CON_AUTHORIZATION_EXPIRED`, a fingerprint it does not allow `CON_FINGERPRINT_MISMATCH`, no common action
 /// `CON_ACTION_NOT_DELEGATED`, another MK's registration `CON_OWNER_CONFLICT`. The console's `role` caps the actions:
 /// a production console's grant never delegates `dev` (none left is `CON_ACTION_NOT_DELEGATED`).
+///
+/// The audit record is returned as its draft, so the create chains it after its own `con.enrollment.requested` record
+/// in the same batch.
 fn apply_grant(
     e: &Enrollment,
-    console_id: [u8; 16],
     digest: &str,
     rec: DeviceAuthorization,
     now: u64,
     role: u8,
-) -> Result<Vec<Rec>, ErrorCode> {
+) -> Result<(Vec<Rec>, super::audit::Draft), ErrorCode> {
     let node = rec.node_id.clone();
     let audit = |kind, grant: Option<&str>, refused| {
-        grants::audit(
-            e,
-            console_id,
-            now,
+        grants::draft(
             kind,
             super::audit::Who::Anonymous,
             grant,
@@ -721,7 +797,7 @@ fn apply_grant(
             None,
             Some(con::CON_AUTHORIZATION_DENIED),
         )?;
-        return Ok(vec![Rec::Authorization(rec), a]);
+        return Ok((vec![Rec::Authorization(rec)], a));
     };
     // the role ceiling holds for an unattended approval too: a production console's grant never delegates `dev`
     let delegated: Vec<String> = rec
@@ -744,7 +820,7 @@ fn apply_grant(
     };
     if let Some(code) = refusal {
         let a = audit(grants::AUDIT_MISMATCH, Some(&g.id), Some(code))?;
-        return Ok(vec![Rec::Authorization(rec), a]);
+        return Ok((vec![Rec::Authorization(rec)], a));
     }
     let consumed = EnrollmentGrant {
         state: GrantState::Consumed,
@@ -758,7 +834,7 @@ fn apply_grant(
         approved_by: Some(g.issued_by.clone()),
         ..rec
     };
-    Ok(vec![Rec::Authorization(approved), Rec::Grant(consumed), a])
+    Ok((vec![Rec::Authorization(approved), Rec::Grant(consumed)], a))
 }
 
 /// `GET /v1/system/device-authorizations` with exactly one filter (SEAM-23 §11 `S/device-authorizations`, "GET list
@@ -861,6 +937,7 @@ pub(crate) async fn approve(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = super::audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
@@ -916,7 +993,25 @@ pub(crate) async fn approve(
                 ..a.clone()
             };
             let view = authorization_view(&approved);
-            Ok((vec![Rec::Authorization(approved)], Ok(view)))
+            let (dz_b, node_b) = ids_of(a)?;
+            let record = super::audit::record(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &device_draft(
+                    CON_ENROLLMENT_APPROVED,
+                    super::audit::ACTION_DEVICE_AUTHORIZATIONS_APPROVE,
+                    who,
+                    node_b,
+                    None,
+                    Details::ConEnrollmentApproved(ConEnrollmentApproved {
+                        authorization_id: dz_b.to_vec(),
+                        node_id: node_b.to_vec(),
+                        action_groups: group_codes(&approved.delegated_actions),
+                    }),
+                ),
+            )?;
+            Ok((vec![Rec::Authorization(approved), record], Ok(view)))
         })
     })
     .await;
@@ -951,6 +1046,7 @@ pub(crate) async fn deny(
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
     let (c, dz, now) = (Arc::clone(console), dz.to_owned(), now_ms());
+    let who = super::audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
@@ -980,7 +1076,24 @@ pub(crate) async fn deny(
                 ..a.clone()
             };
             let view = authorization_view(&denied);
-            Ok((vec![Rec::Authorization(denied)], Ok(view)))
+            let (dz_b, node_b) = ids_of(a)?;
+            let record = super::audit::record(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &device_draft(
+                    CON_ENROLLMENT_DENIED,
+                    super::audit::ACTION_DEVICE_AUTHORIZATIONS_DENY,
+                    who,
+                    node_b,
+                    None,
+                    Details::ConEnrollmentDenied(ConEnrollmentDenied {
+                        authorization_id: dz_b.to_vec(),
+                        node_id: node_b.to_vec(),
+                    }),
+                ),
+            )?;
+            Ok((vec![Rec::Authorization(denied), record], Ok(view)))
         })
     })
     .await;
@@ -1154,9 +1267,41 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         redeemed_unix_ms: Some(now),
                         ..polled
                     };
-                    // one durable batch: the consumption, the registration and its credential (§3.4.4, single use)
+                    // con.enrollment.redeemed (audit code 43): actor anonymous, as at create; the binding ID is unknown
+                    // until the card's HELLO names it
+                    let binding = device
+                        .binding_id
+                        .as_deref()
+                        .map(ConsoleBindingId::parse_text)
+                        .transpose()
+                        .map_err(|_| err::ERR_INTERNAL)?
+                        .map(|b| *b.as_bytes());
+                    let (dz_b, node_b) = ids_of(a)?;
+                    let record = super::audit::record(
+                        e,
+                        c.store.console_id_bytes(),
+                        now,
+                        &device_draft(
+                            CON_ENROLLMENT_REDEEMED,
+                            super::audit::ACTION_DEVICE_AUTHORIZATIONS_REDEEM,
+                            super::audit::Who::Anonymous,
+                            node_b,
+                            binding,
+                            Details::ConEnrollmentRedeemed(ConEnrollmentRedeemed {
+                                authorization_id: dz_b.to_vec(),
+                                node_id: node_b.to_vec(),
+                                binding_id: binding.map(|b| b.to_vec()).unwrap_or_default(),
+                            }),
+                        ),
+                    )?;
+                    // one durable batch: the consumption, the registration and its credential (§3.4.4, single use), and
+                    // its C1 record
                     Ok((
-                        vec![Rec::Authorization(redeemed), Rec::Device(device.clone())],
+                        vec![
+                            Rec::Authorization(redeemed),
+                            Rec::Device(device.clone()),
+                            record,
+                        ],
                         Ok(device),
                     ))
                 }
@@ -1350,6 +1495,18 @@ pub(crate) async fn patch_device(
         }
     };
     let sent = delegated.is_some();
+    // the fields this PATCH replaces, as con.device.updated's codes (1 labels, 2 groups, 3 delegated_actions), never
+    // their values
+    let changed: Vec<u8> = [
+        (req.labels.is_some(), 1u8),
+        (groups.is_some(), 2),
+        (delegated.is_some(), 3),
+    ]
+    .into_iter()
+    .filter_map(|(present, code)| present.then_some(code))
+    .collect();
+    let who = super::audit::admin(session);
+    let now = now_ms();
     let (c, node_id, if_match) = (Arc::clone(console), node_id.to_owned(), if_match.to_owned());
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
@@ -1398,7 +1555,31 @@ pub(crate) async fn patch_device(
                 pending_delegation,
                 ..d.clone()
             };
-            Ok((vec![Rec::Device(next.clone())], next))
+            let node = NodeId::parse_text(&next.node_id).map_err(|_| err::ERR_INTERNAL)?;
+            let binding = next
+                .binding_id
+                .as_deref()
+                .map(ConsoleBindingId::parse_text)
+                .transpose()
+                .map_err(|_| err::ERR_INTERNAL)?
+                .map(|b| *b.as_bytes());
+            let record = super::audit::record(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &device_draft(
+                    CON_DEVICE_UPDATED,
+                    super::audit::ACTION_REGISTERED_DEVICES_UPDATE,
+                    who,
+                    *node.as_bytes(),
+                    binding,
+                    Details::ConDeviceUpdated(ConDeviceUpdated {
+                        node_id: node.as_bytes().to_vec(),
+                        changed_fields: changed,
+                    }),
+                ),
+            )?;
+            Ok((vec![Rec::Device(next.clone()), record], next))
         })
     })
     .await;

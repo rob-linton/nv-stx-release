@@ -319,6 +319,42 @@ fn well_formed_boot_id(id: &str) -> bool {
         })
 }
 
+/// The 16 bytes of a [`well_formed_boot_id`] (its 32 hex digits in order), or `None`.
+fn boot_id_bytes(id: &str) -> Option<[u8; 16]> {
+    if !well_formed_boot_id(id) {
+        return None;
+    }
+    let hex: Vec<u8> = id.bytes().filter(|b| *b != b'-').collect();
+    let mut out = [0u8; 16];
+    for (o, pair) in out.iter_mut().zip(hex.chunks(2)) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Test fault hook: the store directories whose next open starts with failing syncs, so the recovery batch an open
+/// writes ([`ConsoleStore::recover`]) fails.
+#[cfg(test)]
+static FAIL_SYNC_AT_OPEN_FOR_TEST: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Makes the next [`ConsoleStore::open`] of `dir` start with failing syncs (once).
+#[cfg(test)]
+pub(crate) fn fail_syncs_at_open_for_test(dir: &Path) {
+    FAIL_SYNC_AT_OPEN_FOR_TEST
+        .lock()
+        .unwrap()
+        .push(dir.to_path_buf());
+}
+
+/// Whether this open of `dir` starts with failing syncs (consumes the request).
+#[cfg(test)]
+fn fail_sync_at_open(dir: &Path) -> bool {
+    let mut m = FAIL_SYNC_AT_OPEN_FOR_TEST.lock().unwrap();
+    let before = m.len();
+    m.retain(|d| d != dir);
+    m.len() != before
+}
+
 /// Writes [`POISON_FILE`] in `dir` with the running boot's ID: mode 0600, never through a symlink (an existing marker
 /// is unlinked, then created with `O_CREAT | O_EXCL`, which never follows one). Not synced: it only has to survive a
 /// same-boot restart. A failure is logged and the store stays broken; it never panics.
@@ -655,7 +691,7 @@ impl ConsoleStore {
     /// Opens the journal in `dir` and replays it, unless a [`POISON_FILE`] marker of this boot (or one that cannot be
     /// judged) is there: then only the identity is read, nothing is replayed, and the store answers every read and
     /// write [`StoreError::Unavailable`] while the process stays up. A marker of another boot is removed after the
-    /// replay.
+    /// replay, once the `con.store.recovered` C1 record is durable ([`Self::recover`]).
     ///
     /// # Errors
     /// I/O errors, and [`ConsoleStoreError::Damaged`] for anything but a clean sequence of known v1 frames that starts
@@ -767,24 +803,7 @@ impl ConsoleStore {
             return Err(ConsoleStoreError::Damaged("C1 audit chain"));
         }
         let file = OpenOptions::new().append(true).open(&path)?;
-        // a marker of an earlier boot: the replay above read what the disk holds, so the marker has done its work
-        if let Poison::Rebooted { marker, current } = poison {
-            match std::fs::remove_file(dir.join(POISON_FILE)) {
-                Ok(()) => tracing::warn!(
-                    f.marker_boot_id = %marker,
-                    f.boot_id = %current,
-                    "console store recovered after a reboot: a journal write had failed in an earlier boot; replayed \
-                     from the disk and removed the poison marker"
-                ),
-                Err(e) => tracing::error!(
-                    f.errno_class = ?e.kind(),
-                    f.marker_boot_id = %marker,
-                    f.boot_id = %current,
-                    "console store replayed after a reboot but could not remove the poison marker"
-                ),
-            }
-        }
-        Ok(Arc::new(Self {
+        let store = Arc::new(Self {
             identity,
             state: Mutex::new(State {
                 file,
@@ -795,9 +814,69 @@ impl ConsoleStore {
                 refused: false,
                 dir: dir.to_path_buf(),
                 #[cfg(test)]
-                fail_sync: false,
+                fail_sync: fail_sync_at_open(dir),
             }),
-        }))
+        });
+        // a marker of an earlier boot: the replay above read what the disk holds, so the marker has done its work once
+        // the recovery is on the C1 chain
+        if let Poison::Rebooted { marker, current } = poison {
+            store.recover(dir, &marker, &current);
+        }
+        Ok(store)
+    }
+
+    /// After a replay under an earlier boot's poison marker (`marker`, the running boot `current`): writes the
+    /// `con.store.recovered` C1 record (SEAM-23 0x000B001F, action 54) in its own batch, and only once it is durable
+    /// removes the marker. A batch that fails poisons the store again ([`write_batch`] rewrites the marker with this
+    /// boot's ID) and leaves it broken, so a same-boot reopen is refused; a record that cannot be built leaves the marker
+    /// and the store as they are (the next open in another boot tries again).
+    fn recover(&self, dir: &Path, marker: &str, current: &str) {
+        let (Some(poisoned), Some(now_boot)) = (boot_id_bytes(marker), boot_id_bytes(current))
+        else {
+            tracing::error!(
+                f.marker_boot_id = %marker,
+                f.boot_id = %current,
+                "console store replayed after a reboot but the boot IDs do not convert; the recovery is not recorded \
+                 and the poison marker stays"
+            );
+            return;
+        };
+        let console_id = self.console_id_bytes();
+        let written = self.transact(|e: &Enrollment| {
+            let chain_index = e.c1.last().map_or(0, |r| r.index);
+            let draft = crate::api::audit::store_recovered(poisoned, now_boot, chain_index);
+            crate::api::audit::record(e, console_id, crate::now_unix().1, &draft)
+                .map(|r| (vec![r], chain_index))
+        });
+        let chain_index = match written {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::error!(
+                    f.marker_boot_id = %marker,
+                    f.boot_id = %current,
+                    f.outcome_unknown = matches!(e, TxnError::Store(StoreError::OutcomeUnknown)),
+                    "console store replayed after a reboot but its con.store.recovered record was not written; the \
+                     store stays broken and poisoned"
+                );
+                return;
+            }
+        };
+        match std::fs::remove_file(dir.join(POISON_FILE)) {
+            Ok(()) => tracing::warn!(
+                f.marker_boot_id = %marker,
+                f.boot_id = %current,
+                f.chain_index = chain_index,
+                "console store recovered after a reboot: a journal write had failed in an earlier boot; replayed from \
+                 the disk, recorded con.store.recovered and removed the poison marker"
+            ),
+            Err(e) => tracing::error!(
+                f.errno_class = ?e.kind(),
+                f.marker_boot_id = %marker,
+                f.boot_id = %current,
+                "console store replayed after a reboot and recorded con.store.recovered but could not remove the poison \
+                 marker"
+            ),
+        }
     }
 
     /// The state under the lock, unless the open was refused ([`POISON_FILE`]).

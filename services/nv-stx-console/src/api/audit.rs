@@ -16,7 +16,9 @@
 //!   `auth.sessions.expire` (actor system: the console itself), 13
 //!   `system.console_bindings.revoke`, 14 `system.console_bindings.delete`, 15 `console.enrollment_grants.create`, 16
 //!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`, 25 (a console administrator's create
-//!   or role change), 29 (a device group's create, rename or delete).
+//!   or role change), 29 (a device group's create, rename or delete), 40-53 (the device-authorization ceremony, the
+//!   registered-device PATCH, the deployment-job create and the `/dev/v1` session writes) and 54
+//!   `console.store.recover` (actor system), by nv-stx3's ruling of 9 November 2026.
 //! - **Event ID.** `AuditEventId` 0x00A3 from the OS CSPRNG through the kind's generate path (nv-stx's SEAM-01 grant
 //!   of 8 November 2026), one per record, never derived from another ID.
 //!
@@ -26,9 +28,9 @@ use std::collections::HashMap;
 
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_telemetry::audit::kinds::{
-    KindName, MGT_CREDENTIAL_ROTATED, MGT_SESSION_CREATED, MGT_SESSION_EXPIRED,
-    MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED,
-    TEL_AUDIT_REFUSAL_CEILING_REACHED,
+    CON_DEV_SESSION_OPERATION, CON_STORE_RECOVERED, KindName, MGT_CREDENTIAL_ROTATED,
+    MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
+    MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED, TEL_AUDIT_REFUSAL_CEILING_REACHED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
@@ -229,6 +231,38 @@ pub(crate) const ACTION_GRANTS_CREATE: u32 = 15;
 pub(crate) const ACTION_GRANTS_REVOKE: u32 = 16;
 /// SEAM-17 audit code 17, `console.enrollment_grants.redeem` (consumed and mismatch).
 pub(crate) const ACTION_GRANTS_REDEEM: u32 = 17;
+/// SEAM-17 audit code 40, `system.device_authorizations.create`: a card's device-authorization create the
+/// pre-authentication budget admitted (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEVICE_AUTHORIZATIONS_CREATE: u32 = 40;
+/// SEAM-17 audit code 41, `system.device_authorizations.approve` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEVICE_AUTHORIZATIONS_APPROVE: u32 = 41;
+/// SEAM-17 audit code 42, `system.device_authorizations.deny` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEVICE_AUTHORIZATIONS_DENY: u32 = 42;
+/// SEAM-17 audit code 43, `system.device_authorizations.redeem` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEVICE_AUTHORIZATIONS_REDEEM: u32 = 43;
+/// SEAM-17 audit code 44, `system.registered_devices.update` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_REGISTERED_DEVICES_UPDATE: u32 = 44;
+/// SEAM-17 audit code 45, `system.deployment_jobs.create` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEPLOYMENT_JOBS_CREATE: u32 = 45;
+/// SEAM-17 audit code 46, `dev.sessions.create` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_SESSIONS_CREATE: u32 = 46;
+/// SEAM-17 audit code 47, `dev.sessions.stop` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_SESSIONS_STOP: u32 = 47;
+/// SEAM-17 audit code 48, `dev.sessions.os_actions.create` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_OS_ACTIONS_CREATE: u32 = 48;
+/// SEAM-17 audit code 49, `dev.sessions.builds.create` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_BUILDS_CREATE: u32 = 49;
+/// SEAM-17 audit code 50, `dev.sessions.builds.cancel` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_BUILDS_CANCEL: u32 = 50;
+/// SEAM-17 audit code 51, `dev.sessions.artifacts.create` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_ARTIFACTS_CREATE: u32 = 51;
+/// SEAM-17 audit code 52, `dev.sessions.bundles.create` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_BUNDLES_CREATE: u32 = 52;
+/// SEAM-17 audit code 53, `dev.sessions.core_bootstraps.create` (nv-stx3's ruling, 9 November 2026).
+pub(crate) const ACTION_DEV_CORE_BOOTSTRAPS_CREATE: u32 = 53;
+/// SEAM-17 audit code 54, `console.store.recover`: route none, system-originated, like 19 and 22 (nv-stx3's ruling, 9
+/// November 2026); the action of the `con.store.recovered` record.
+pub(crate) const ACTION_STORE_RECOVER: u32 = 54;
 /// SEAM-18 §3.7 refusal folding: one record per key per window ...
 pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
 /// ... and at most this many source keys with records of their own, then one overflow key: per kind at most
@@ -542,6 +576,60 @@ pub(crate) fn refusal_ceiling_reached(ceiling: u64) -> Draft {
         details: Some(Details::TelAuditRefusalCeilingReached(
             proto::TelAuditRefusalCeilingReached { ceiling },
         )),
+    }
+}
+
+/// The actor of a request made in the console administrator's `session`.
+pub(crate) fn admin(session: &nv_stx_auth::session::VerifiedSession) -> Who {
+    Who::Admin {
+        principal: *session.principal_id.as_bytes(),
+        session: Some(*session.session_id.as_bytes()),
+    }
+}
+
+/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 47-53) of development session `ds` by
+/// `who`: `action` the route's audit code, `op` its operation (1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact,
+/// 6 bundle, 7 core_bootstrap), the record's `seq` when it has one and the artifact digest it names, if any. Target the
+/// session; never a unit name, package, label, path or payload.
+pub(crate) fn dev_operation(
+    who: Who,
+    ds: [u8; 16],
+    action: u32,
+    op: u32,
+    seq: Option<u32>,
+    digest: Option<[u8; 32]>,
+) -> Draft {
+    Draft {
+        kind: CON_DEV_SESSION_OPERATION,
+        action,
+        who,
+        what: What::DevSession(ds),
+        refused: None,
+        details: Some(Details::ConDevSessionOperation(
+            proto::ConDevSessionOperation {
+                session_id: ds.to_vec(),
+                op,
+                seq: seq.map(u64::from),
+                digest: digest.map(|d| d.to_vec()).unwrap_or_default(),
+            },
+        )),
+    }
+}
+
+/// The `con.store.recovered` draft (action 54, by the console itself, target the console): the store replayed under
+/// the poison marker of boot `poisoned` in boot `current`, the last C1 index replayed `chain_index` (0 when none).
+pub(crate) fn store_recovered(poisoned: [u8; 16], current: [u8; 16], chain_index: u64) -> Draft {
+    Draft {
+        kind: CON_STORE_RECOVERED,
+        action: ACTION_STORE_RECOVER,
+        who: Who::System,
+        what: What::Console,
+        refused: None,
+        details: Some(Details::ConStoreRecovered(proto::ConStoreRecovered {
+            poisoned_boot_id: poisoned.to_vec(),
+            current_boot_id: current.to_vec(),
+            chain_index,
+        })),
     }
 }
 

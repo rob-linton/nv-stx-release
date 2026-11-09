@@ -684,3 +684,122 @@ fn a_failed_sync_poisons_the_store_for_this_boot_and_a_reboot_replays_it() {
     assert_refused(&ConsoleStore::open(&d).unwrap());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The 16 bytes of a boot ID's text, decoded here (not through the store's own conversion).
+fn boot_bytes(text: &str) -> Vec<u8> {
+    let digits: String = text.chars().filter(|c| *c != '-').collect();
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The `con.store.recovered` records of `s`.
+fn recoveries(s: &ConsoleStore) -> Vec<C1View> {
+    s.read(c1_view)
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.kind == "con.store.recovered")
+        .collect()
+}
+
+/// The ninth kind, `con.store.recovered` 0x000B001F (nv-stx3's approval, 9 November 2026), both halves:
+///
+/// - ALLOW: the first open in another boot after a poisoned batch replays it, writes exactly one recovery record as
+///   the next C1 record (actor system, action 54, details the marker's boot, this boot and the last C1 index
+///   replayed), and only then removes the marker; a later open writes none.
+/// - DENY: with that record's batch failing (the sync failure injected before the open), the marker stays, rewritten
+///   with this boot's ID, no recovery record is in memory, the store writes nothing more, and the next open in the same
+///   boot is refused.
+#[test]
+fn a_reboot_after_a_poisoned_batch_records_one_recovery_before_the_marker_goes() {
+    use nv_stx_telemetry::audit::proto::{actor::Actor, audit_details::Details};
+    let marker = |d: &std::path::Path| d.join(super::POISON_FILE);
+    // a store with one C1 record, then a role change whose fdatasync fails (its batch is on the disk after all)
+    let poisoned = |tag: &str| {
+        let d = scratch(tag);
+        super::set_boot_id_for_test(&d, BOOT_A);
+        let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+        write_c1(&s, 9);
+        s.fail_syncs();
+        assert!(matches!(
+            change_role(&s, ConsoleRole::ReadOnly),
+            Err(super::TxnError::Store(
+                nv_stx_auth::local::StoreError::OutcomeUnknown
+            ))
+        ));
+        drop(s);
+        assert!(marker(&d).exists());
+        d
+    };
+
+    // ALLOW
+    let d = poisoned("recover");
+    super::set_boot_id_for_test(&d, BOOT_B);
+    let s = ConsoleStore::open(&d).unwrap();
+    assert!(!s.refused());
+    let r = recoveries(&s);
+    assert_eq!(r.len(), 1, "{r:?}");
+    let chain = s.read(|e| e.c1.clone()).unwrap();
+    // the session record (1) and the faulted change's record (2) were replayed; the recovery is the next one
+    assert_eq!(chain.len(), 3);
+    assert_eq!(r[0].index, 3);
+    assert_eq!(chain[2].prev, chain[1].digest());
+    assert_eq!(r[0].action, 54);
+    assert!(matches!(
+        r[0].event.actor.as_ref().and_then(|a| a.actor.as_ref()),
+        Some(Actor::System(_))
+    ));
+    match r[0].event.details.as_ref().and_then(|x| x.details.as_ref()) {
+        Some(Details::ConStoreRecovered(x)) => {
+            assert_eq!(x.poisoned_boot_id, boot_bytes(BOOT_A));
+            assert_eq!(x.current_boot_id, boot_bytes(BOOT_B));
+            assert_eq!(x.chain_index, 2);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        !marker(&d).exists(),
+        "the marker goes once the record is durable"
+    );
+    // the store writes again, and a later open (no marker) records no second recovery
+    change_role(&s, ConsoleRole::Admin).unwrap().unwrap();
+    drop(s);
+    let s = ConsoleStore::open(&d).unwrap();
+    assert_eq!(recoveries(&s).len(), 1);
+    assert_eq!(
+        s.admin_role(admin().principal_id).unwrap(),
+        Some(ConsoleRole::Admin)
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // DENY: the recovery's own batch fails
+    let d = poisoned("recover-fail");
+    super::set_boot_id_for_test(&d, BOOT_B);
+    super::fail_syncs_at_open_for_test(&d);
+    let s = ConsoleStore::open(&d).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(marker(&d)).unwrap(),
+        format!("{BOOT_B}\n"),
+        "the marker stays, now naming this boot"
+    );
+    assert!(recoveries(&s).is_empty(), "no recovery in memory");
+    let written = std::fs::metadata(d.join(JOURNAL_FILE)).unwrap().len();
+    assert!(matches!(
+        change_role(&s, ConsoleRole::Admin),
+        Err(super::TxnError::Store(
+            nv_stx_auth::local::StoreError::Unavailable
+        ))
+    ));
+    assert_eq!(
+        std::fs::metadata(d.join(JOURNAL_FILE)).unwrap().len(),
+        written,
+        "the broken store appends nothing"
+    );
+    drop(s);
+    // the next open in the same boot is refused
+    assert_refused(&ConsoleStore::open(&d).unwrap());
+    assert!(marker(&d).exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
