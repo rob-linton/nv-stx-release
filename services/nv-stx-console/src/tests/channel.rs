@@ -80,7 +80,7 @@ use crate::{TLS_CERT_FILE, init, prepare};
 
 /// The injected heartbeat of the session tests: milliseconds, so R-C7 runs in well under a second.
 const HB_MS: u64 = 60;
-const BINDING: [u8; 16] = [0x33; 16];
+pub(super) const BINDING: [u8; 16] = [0x33; 16];
 const OTHER_BINDING: [u8; 16] = [0x34; 16];
 
 /// The card's TLS client identity: its credential chain over `MK` in its key store.
@@ -97,15 +97,15 @@ impl ResolvesClientCert for Credential {
 }
 
 /// A card: its node, `MK` in a temp file key store, and the chain the console issued it.
-struct Card {
-    node: NodeId,
+pub(super) struct Card {
+    pub(super) node: NodeId,
     keys: Arc<dyn ServiceKeyStore + Send + Sync>,
     spki: Vec<u8>,
-    chain: Vec<CertificateDer<'static>>,
+    pub(super) chain: Vec<CertificateDer<'static>>,
 }
 
 impl Card {
-    fn new(console: &Console, tag: u8, g: u64) -> Self {
+    pub(super) fn new(console: &Console, tag: u8, g: u64) -> Self {
         let keys: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::new(
             FileKeyStore::create(scratch(&format!("chan-mk-{tag}")).join("keys")).unwrap(),
         );
@@ -120,7 +120,10 @@ impl Card {
         }
     }
 
-    fn certified(&self, chain: Vec<CertificateDer<'static>>) -> Option<Arc<CertifiedKey>> {
+    pub(super) fn certified(
+        &self,
+        chain: Vec<CertificateDer<'static>>,
+    ) -> Option<Arc<CertifiedKey>> {
         let key = KeyStoreTlsKey::new(Arc::clone(&self.keys), MK_KEY_NAME).unwrap();
         Some(Arc::new(CertifiedKey::new(chain, Arc::new(key))))
     }
@@ -128,7 +131,10 @@ impl Card {
 
 /// The h2 client config: the console's pinned leaf as the root, ALPN exactly `h2`, no resumption, and `cred` as the
 /// client certificate (none when `None`).
-fn h2_client(server_cert: &[u8], cred: Option<Arc<CertifiedKey>>) -> tokio_rustls::TlsConnector {
+pub(super) fn h2_client(
+    server_cert: &[u8],
+    cred: Option<Arc<CertifiedKey>>,
+) -> tokio_rustls::TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(server_cert.to_vec()))
@@ -149,7 +155,7 @@ fn h2_client(server_cert: &[u8], cred: Option<Arc<CertifiedKey>>) -> tokio_rustl
     tokio_rustls::TlsConnector::from(Arc::new(cfg))
 }
 
-fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16]) -> Hello {
+pub(super) fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16]) -> Hello {
     Hello {
         proto_minor: 0,
         features_required: FeatureSet::EMPTY.with(feature::CHANNEL_CORE),
@@ -198,7 +204,7 @@ fn frame(t: FrameType, body: &[u8]) -> Bytes {
 }
 
 /// The card's open channel: the request body it writes and the response body it reads.
-struct Session {
+pub(super) struct Session {
     send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
     buf: Vec<u8>,
@@ -247,7 +253,12 @@ type Opened = Result<(u16, Option<Session>, String), String>;
 
 /// Opens `POST /v1/system/registered-devices/{device}/channel`; the status, and the session on a 200. `Err` names the
 /// stage when no TLS or h2 session (or no response) was established.
-async fn open(c: &tokio_rustls::TlsConnector, addr: SocketAddr, device: &NodeId, g: u64) -> Opened {
+pub(super) async fn open(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    device: &NodeId,
+    g: u64,
+) -> Opened {
     open_cg(c, addr, device, g, 1).await
 }
 
@@ -342,7 +353,7 @@ fn code_of(code: ErrorCode) -> u32 {
 }
 
 /// HELLO, then the HELLO_ACK.
-async fn handshake(s: &mut Session, h: &Hello) -> HelloAck {
+pub(super) async fn handshake(s: &mut Session, h: &Hello) -> HelloAck {
     s.send(FrameType::Hello, &h.encode().unwrap());
     let (fh, body) = s.next_non_ping().await.expect("HELLO_ACK");
     assert_eq!(fh.frame_type, FrameType::HelloAck);
