@@ -59,7 +59,7 @@ fn cursor(mem: &Mem, s: &MetadataScope, partition: u16, acked_order: u64) {
 
 /// The verdict of a PUT with no pending places of its own.
 fn verdict(sealer: &AuditSealer) -> Verdict {
-    sealer.reserve().verdict(&ctx(), bucket(), |_| 0, 0, false)
+    sealer.reserve().verdict(&ctx(), bucket(), || 0, 0, false)
 }
 
 /// ALLOW: the load reads every head and cursor in ONE transaction (one begin, one rollback, no commit), counts
@@ -183,7 +183,7 @@ fn e3b3_the_tier_comes_from_tier_of_at_its_boundaries() {
     ] {
         let r = AuditReserve::new(10);
         r.preload(used);
-        assert_eq!(r.verdict(&c, bucket(), |_| 0, 0, false), want, "{used}");
+        assert_eq!(r.verdict(&c, bucket(), || 0, 0, false), want, "{used}");
         assert_eq!(
             tier_of(used, 10),
             match want {
@@ -194,21 +194,46 @@ fn e3b3_the_tier_comes_from_tier_of_at_its_boundaries() {
     }
     let r = AuditReserve::new(10);
     r.preload(8);
-    // one pending place of the namespace's bucket: 9, the floor
+    // one pending place: 9, the floor
     assert_eq!(
-        r.verdict(
-            &c,
-            bucket(),
-            |bs| u64::from(bs.contains(&bucket())),
-            0,
-            false
-        ),
+        r.verdict(&c, bucket(), || 1, 0, false),
         Verdict::Floor(ReserveTier::MutationFloor)
     );
     // ...unless it is the asking PUT's own
     assert_eq!(
-        r.verdict(&c, bucket(), |_| 1, 1, false),
+        r.verdict(&c, bucket(), || 1, 1, false),
         Verdict::Below(ReserveTier::Warn)
     );
-    assert_eq!(r.verdict(&c, bucket(), |_| 0, 0, true), Verdict::Unknown);
+    assert_eq!(r.verdict(&c, bucket(), || 0, 0, true), Verdict::Unknown);
+}
+
+/// nv-stx5 (exact pending): a one-sync place taken for a bucket the namespace's reading has never seen counts in the
+/// verdict at once (`BenchAck::pending_all`), and stops counting when it finishes. Budget 10, 8 unsealed: Warn; the
+/// unseen bucket's place makes 9, the floor.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e3b3_a_place_of_a_bucket_the_reserve_never_saw_counts_at_once() {
+    let sealer = std::sync::Arc::new(AuditSealer::new([1; 16], None, None));
+    sealer.reserve().set_budget(10);
+    sealer.reserve().preload(8);
+    let ack = std::sync::Arc::new(crate::exec::bench_ack::BenchAck::default());
+    ack.set_sealer(std::sync::Arc::clone(&sealer));
+    let check = ReserveCheck::of(&ack).expect("harness: a sealer is set");
+    assert_eq!(
+        check.verdict(&ctx(), bucket(), 0),
+        Verdict::Below(ReserveTier::Warn)
+    );
+    let unseen = nv_stx_types::id::BucketId::from_bytes([0x77; 16]).unwrap();
+    assert_ne!(unseen, bucket(), "harness: another bucket");
+    let place = ack.admit(unseen, b"k").expect("harness: a place");
+    assert_eq!(
+        check.verdict(&ctx(), bucket(), 0),
+        Verdict::Floor(ReserveTier::MutationFloor),
+        "a place of a bucket the reserve never saw did not count"
+    );
+    ack.finish(&place);
+    assert_eq!(
+        check.verdict(&ctx(), bucket(), 0),
+        Verdict::Below(ReserveTier::Warn)
+    );
 }

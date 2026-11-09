@@ -2894,6 +2894,14 @@ impl SessionExec {
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
                 self.host.reclaim.note(&a.ctx, cap);
+                // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox event (its gc.handoff, in the object's
+                // partition) counts in the namespace's T1 reserve now, not at the next reload (one at most: a DELETE
+                // without a root wrote none and is overcounted, the safe direction)
+                self.host.sealer.committed(
+                    &a.ctx,
+                    bucket,
+                    nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                );
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
@@ -3148,6 +3156,14 @@ impl SessionExec {
                 if done.is_ok() {
                     let cap = *a.capability.header().capability_id.as_bytes();
                     self.host.reclaim.note(&a.ctx, cap);
+                    // S6.20 E3b-3 (nv-stx5, no undercount): the Complete's outbox events count in the namespace's T1
+                    // reserve now, in the object's partition: at most a superseded version's gc.handoff plus, with a
+                    // consumer, its object.committed, so the upper bound is counted (an overcount is the safe direction)
+                    let partition =
+                        nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key);
+                    for _ in 0..1 + usize::from(req.committed_event_id.is_some()) {
+                        self.host.sealer.committed(&a.ctx, bucket, partition);
+                    }
                 }
                 // WP-D1-07 task 5: the event's partition is queued for delivery, as after a PUT (a failure that names a
                 // reconcile may have committed: its namespace is queued)

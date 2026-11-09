@@ -381,15 +381,13 @@ impl BenchAck {
         self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
     }
 
-    /// S6.20 E3b-3: [`Self::pending`] summed over `buckets` (a namespace's), under one lock.
-    pub(crate) fn pending_in(&self, buckets: &[BucketId]) -> u64 {
-        let s = self.lock();
-        buckets.iter().fold(0u64, |n, b| {
-            n.saturating_add(
-                s.buckets
-                    .get(b)
-                    .map_or(0, |q| u64::try_from(q.len()).unwrap_or(u64::MAX)),
-            )
+    /// S6.20 E3b-3 (nv-stx5, exact pending): [`Self::pending`] summed over EVERY bucket this process holds places
+    /// for, in one pass under one lock. Not restricted to the buckets a namespace's reading has seen, so a place of a
+    /// bucket the reserve never noted counts at once (other namespaces' places count too: an overcount, the safe
+    /// direction).
+    pub(crate) fn pending_all(&self) -> u64 {
+        self.lock().buckets.values().fold(0u64, |n, q| {
+            n.saturating_add(u64::try_from(q.len()).unwrap_or(u64::MAX))
         })
     }
 

@@ -5,8 +5,9 @@
 //!
 //! The reading, per namespace, in events: for every outbox partition `p`,
 //! `OutboxPartitionHead[p].next_order − 1 − OutboxConsumer[audit-sealer, p].acked_order`, summed, plus
-//! `BenchAck::pending` over the namespace's buckets (answered or placed one-sync PUTs whose publication has not
-//! finished: each will write one event). The tier is `nv_stx_telemetry::audit::reserve::tier_of(used, budget)`, the one
+//! `BenchAck::pending_all`, the places of every bucket the process holds (answered or placed one-sync PUTs whose
+//! publication has not finished: each will write one event; never only the buckets this reading has seen, so a new
+//! bucket's place counts at once). The tier is `nv_stx_telemetry::audit::reserve::tier_of(used, budget)`, the one
 //! SEAM-18 classifier; no second threshold exists here.
 //!
 //! How the reading is kept (one storage node per namespace, one-sync's own precondition):
@@ -398,14 +399,15 @@ impl AuditReserve {
         });
     }
 
-    /// The verdict for a PUT of `bucket` in `ctx`'s namespace. `pending` sums the unfinished one-sync places of the
-    /// buckets it is given; `own` is the asking PUT's own place, if it holds one (the re-check before the answer), which
-    /// is not counted against itself. `two_sync`: the process is in its S6.19 fallback (Unknown).
+    /// The verdict for a PUT of `bucket` in `ctx`'s namespace. `pending` sums the unfinished one-sync places of every
+    /// bucket the process holds places for (`BenchAck::pending_all`, never only the buckets seen here); `own` is the
+    /// asking PUT's own place, if it holds one (the re-check before the answer), which is not counted against itself.
+    /// `two_sync`: the process is in its S6.19 fallback (Unknown).
     pub(crate) fn verdict(
         &self,
         ctx: &RequestContext,
         bucket: BucketId,
-        pending: impl FnOnce(&[BucketId]) -> u64,
+        pending: impl FnOnce() -> u64,
         own: u64,
         two_sync: bool,
     ) -> Verdict {
@@ -413,16 +415,14 @@ impl AuditReserve {
             let r = self.entry(m, ctx)?;
             r.note_bucket(bucket);
             match (r.unsealed(), r.buckets_full) {
-                (Some(n), false) if !two_sync => {
-                    Some((n, r.buckets.iter().copied().collect::<Vec<_>>()))
-                }
+                (Some(n), false) if !two_sync => Some(n),
                 _ => None,
             }
         });
-        let Some(Some((unsealed, buckets))) = snapshot else {
+        let Some(Some(unsealed)) = snapshot else {
             return Verdict::Unknown;
         };
-        let pending = pending(&buckets);
+        let pending = pending();
         let used = unsealed.saturating_add(pending).saturating_sub(own);
         let budget = self.budget();
         let tier = self
@@ -505,7 +505,7 @@ impl ReserveCheck {
         self.sealer.reserve().verdict(
             ctx,
             bucket,
-            |bs| self.ack.pending_in(bs),
+            || self.ack.pending_all(),
             own,
             self.ack.two_sync_everywhere(),
         )
