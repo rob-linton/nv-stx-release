@@ -81,11 +81,14 @@ use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
+mod family;
+
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output table|json] <command>\n       \
      (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it)\n\
      commands: health show\n          \
      capabilities show\n          \
+     backup status | billing status | platform status   (the family's feature state; exit 9 until installed)\n          \
      readiness show\n          \
      api get <path>\n          \
      node footprint\n          \
@@ -209,6 +212,8 @@ pub(crate) enum Command {
     BindingShow(String),
     /// `capabilities show` (S6-R5): `GET /v1/capabilities`.
     CapabilitiesShow,
+    /// `backup|billing|platform status` (WP-D1-14 task 4, [`family`]): the family's row of `GET /v1/capabilities`.
+    FamilyStatus(&'static family::Family),
     /// `readiness show` (S6-R5): `GET /v1/readiness`.
     ReadinessShow,
     /// `api get <path>` (S6-R5): a `GET` of one checked `/v1/` path ([`api_path`]).
@@ -658,6 +663,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeOwnership(None)
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
+        | Command::FamilyStatus(_)
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
@@ -934,6 +940,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         (["capabilities", "show"], None) => Command::CapabilitiesShow,
+        ([word, "status"], None) => Command::FamilyStatus(family::family(word)?),
         (["readiness", "show"], None) => Command::ReadinessShow,
         (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
@@ -1351,6 +1358,9 @@ pub(crate) fn run_with(
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
+        }
+        Command::FamilyStatus(f) => {
+            return family::run(r, pin, &host, token.as_deref(), f, out, err);
         }
         c => match get_target(c) {
             Some(target) => (
