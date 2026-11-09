@@ -113,18 +113,15 @@ pub(crate) const POOL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const POOL_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A segment's sealing threshold: SEAM-04 §3.7's [ARCH] "initially 256 MiB to 1 GiB".
-#[cfg(feature = "bed-config-source")]
 const SEGMENT_TARGET_BYTES: u64 = 1 << 30;
 
 // D9 E5 owes: the digest of the artifact that contains CP-014 (SEAM-04 §3.21a `PackageDigest`). It reaches a segment
 // header only through a write, and no write path is hosted before E5 (Q5; `pools::tests::no_write_path_reaches_an_opened_pool`
 // guards it)
-#[cfg(feature = "bed-config-source")]
 const STUB_PROVIDER_DIGEST_UNTIL_E5: nv_stx_types::ArtifactDigest =
     nv_stx_types::ArtifactDigest([0; 32]);
 
 // D9 E5 owes: S8 adoption reads the allocation's first segment generation; until then nothing writes a segment
-#[cfg(feature = "bed-config-source")]
 const STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8: u64 = 1;
 
 /// CP-014's segment IDs, minted by the storage kernel (kind 0x0009) from the OS CSPRNG.
@@ -280,22 +277,23 @@ pub(crate) trait Discover: Send + Sync + 'static {
     fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError>;
 }
 
-/// The node's own discovery: `/proc/self/mountinfo`, `/sys` and the udev database.
-#[cfg(feature = "bed-config-source")]
+/// The node's own discovery: `/proc/self/mountinfo`, `/sys` and the udev database (in every build; a product build
+/// never takes the plain-directory shortcut).
 pub(crate) struct HostDiscovery {
     cluster: [u8; 16],
     /// PILOT (`[metadata] bed_plain_pools`): the configured plain-directory pools, reported without reading the host.
+    #[cfg(feature = "bed-config-source")]
     plain: Option<Vec<PathBuf>>,
 }
 
-#[cfg(feature = "bed-config-source")]
 impl Discover for HostDiscovery {
     fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError> {
         use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host};
-        match &self.plain {
-            Some(mounts) => Ok(mounts.iter().map(|m| plain_record(m)).collect()),
-            None => discover_host(&HostRoots::card(), self.cluster),
+        #[cfg(feature = "bed-config-source")]
+        if let Some(mounts) = &self.plain {
+            return Ok(mounts.iter().map(|m| plain_record(m)).collect());
         }
+        discover_host(&HostRoots::card(), self.cluster)
     }
 }
 
@@ -746,6 +744,68 @@ impl<L: PoolLifecycle, D: Discover, H: Host<L::Pool>> OpenDriver for Opening<L, 
     }
 }
 
+/// CP-014's lifecycle configuration, one for the bed and the product opening.
+fn lifecycle_config() -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycleConfig {
+    use nv_stx_cp_014_xfs_store::discovery::HostRoots;
+    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
+    nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycleConfig {
+        host: HostRoots::card(),
+        ids: Arc::new(KernelSegmentIds::new()),
+        repr: Arc::new(BaselineRepr),
+        provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
+        target_size_bytes: SEGMENT_TARGET_BYTES,
+        first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
+    }
+}
+
+/// S1.23 P7: a product build's hosting of its opened pools. No engine is hosted until the product metadata authority
+/// (P5) exists; the open pools are kept for the life of the process, so each pool's `LOCK` is held and the role reads
+/// `engine_stage_no_worker`, never `pools_not_open`.
+pub(crate) struct KeepPools;
+
+impl<P: Send + 'static> Host<P> for KeepPools {
+    fn host(&mut self, pools: Vec<P>) -> Hosted {
+        tracing::info!(
+            pools = pools.len(),
+            "storage: every catalog pool is open; no engine is hosted before the product metadata authority (P5)"
+        );
+        Hosted {
+            sources: crate::engines::Sources::none(),
+            keep: Box::new(pools),
+        }
+    }
+}
+
+/// S1.23 P7: a product build's opening. The registration rows are the verified catalog's pool rows (P6; never a
+/// bed file, never a plain directory): CP-014's lifecycle with full host discovery (`discover_host`), every configured
+/// mount opened only through its one catalog row naming this node (`row_for`: a mount the catalog does not carry is
+/// `no-registration-row` and never opens), the §8a class check and SEAM-04 §3.4's verification. `own_node` is the
+/// node of storage's verified admission decision. Called after `READY=1`, like [`bed_opening`].
+pub(crate) fn product_opening(
+    mounts: &[PathBuf],
+    cluster: [u8; 16],
+    rows: Vec<ConfiguredRow>,
+    own_node: [u8; 16],
+    read: Handle,
+) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, KeepPools> {
+    let lc = nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle::new(lifecycle_config());
+    Opening {
+        opener: Opener::start(
+            lc,
+            HostDiscovery {
+                cluster,
+                #[cfg(feature = "bed-config-source")]
+                plain: None,
+            },
+            mounts.to_vec(),
+            rows,
+            own_node,
+            read,
+        ),
+        host: KeepPools,
+    }
+}
+
 /// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
 /// `TikvAuthority`. Called after `READY=1`: the first pass is spawned on `read` here.
 #[cfg(feature = "bed-config-source")]
@@ -761,9 +821,7 @@ pub(crate) fn bed_opening(
     HostDiscovery,
     GetHost<crate::meta_host::SharedAuthority>,
 > {
-    use nv_stx_cp_014_xfs_store::discovery::HostRoots;
-    use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
-    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
+    use nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle;
     let src = bed.source.source();
     let cluster = *src.cluster().as_bytes();
     let rows = src
@@ -771,14 +829,7 @@ pub(crate) fn bed_opening(
         .iter()
         .map(|r| ConfiguredRow::from_bed(cluster, r))
         .collect();
-    let lcc = XfsLifecycleConfig {
-        host: HostRoots::card(),
-        ids: Arc::new(KernelSegmentIds::new()),
-        repr: Arc::new(BaselineRepr),
-        provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
-        target_size_bytes: SEGMENT_TARGET_BYTES,
-        first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
-    };
+    let lcc = lifecycle_config();
     // PILOT (`[metadata] bed_plain_pools`): plain-directory pools, opened without block-device discovery
     let (lc, plain) = if plain_pools {
         (XfsLifecycle::bed_plain_dir(lcc), Some(mounts.to_vec()))

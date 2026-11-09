@@ -691,6 +691,78 @@ async fn no_registration_source_never_opens_a_pool() {
     assert!(r.hosted.is_none());
 }
 
+// ---- S1.23 P7: the product opening ----------------------------------------------------------------------------
+
+/// ALLOW: a product build's mount opens through its catalog row, and the open pool is kept (no engine before P5), so
+/// the role reads `engine_stage_no_worker`, not `pools_not_open`. DENY: a configured mount the catalog does not carry
+/// is never opened, and fail-closed keeps the whole role `pools_not_open` (the carried pool is opened, not hosted).
+#[tokio::test(start_paused = true)]
+async fn a_product_build_opens_only_the_pools_its_catalog_carries() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open)]);
+    let (disc, _) = Disc::new(0, pcie(&[A]));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A]),
+            vec![row(A, 1, AttachmentClass::DpuPcie)],
+            OWN,
+            Handle::current(),
+        ),
+        host: KeepPools,
+    };
+    let r = run_until(&mut o, 1, Duration::from_secs(1)).await;
+    assert_eq!(r.statuses.last(), Some(&no_worker()), "{:?}", r.statuses);
+    let keep = r.hosted.expect("the open pools are kept");
+    assert_eq!(keep.downcast_ref::<Vec<TestPool>>().map(Vec::len), Some(1));
+    assert_eq!(calls.of(A), 1);
+
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open)]);
+    let (disc, _) = Disc::new(0, pcie(&[A, B]));
+    let mut o = Opening {
+        opener: Opener::start(
+            lc,
+            disc,
+            mounts(&[A, B]),
+            vec![row(A, 1, AttachmentClass::DpuPcie)],
+            OWN,
+            Handle::current(),
+        ),
+        host: KeepPools,
+    };
+    let r = run_until(&mut o, 2, Duration::from_secs(5)).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert!(r.hosted.is_none());
+    assert_eq!(
+        calls.of(B),
+        0,
+        "a mount with no catalog row is never opened"
+    );
+}
+
+/// DENY (the real composition): `product_opening` runs CP-014's lifecycle behind full host discovery, never the bed's
+/// plain-directory shortcut, so a catalog row whose mount is a plain directory (no discovered filesystem) never opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_product_opening_never_opens_an_undiscovered_mount() {
+    let dir = std::env::temp_dir().join(format!("nvstx-p7-plain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = dir.to_string_lossy().into_owned();
+    let mut o = product_opening(
+        &[dir.clone()],
+        [1; 16],
+        vec![row(&m, 1, AttachmentClass::DpuPcie)],
+        OWN,
+        Handle::current(),
+    );
+    let r = run_until(&mut o, 1, Duration::from_secs(2)).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert!(r.hosted.is_none());
+    // nothing was written beneath the mount (SEAM-19 §3.12)
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- the GET engine's hosting ---------------------------------------------------------------------------------
 
 fn get_opening(
