@@ -22,6 +22,12 @@
 //! `[dev_gate]` provider takes this path. Limit (INV-EXT-79 on the bed): with no `[dev_gate]` the PUT arm keeps the
 //! zero-plugin host and reads no record, so a benchmark bed's PUT path is unchanged; a binding seeded on such a bed is
 //! not enforced, so bindings are seeded only on a dev-gate bed. No product build can create a binding yet.
+//!
+//! Part 2: the bed's `object.committed` feed ([`super::committed_feed`]) reads the same records for each event's bucket,
+//! once per bucket in its page's read transaction ([`committed_plan_in`]), with the same fold for hook `object.committed`: `Run` delivers the event, `Empty` consumes it
+//! with no delivery (no binding observes it now: none subscribed, or each one disabled, or optional and not active),
+//! `Refuse` holds the partition (an event is never dropped while a binding that must see it cannot), and `NoRecords`
+//! keeps the list's answer.
 use nv_stx_errors::{ErrorCode, NvStxError, ext};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, PluginBindingKey,
@@ -34,6 +40,8 @@ use nv_stx_types::id::BucketId;
 
 /// The `put.admit` hook code (SEAM-16 hook catalogue).
 const PUT_ADMIT: u32 = 1;
+/// The `object.committed` hook code (SEAM-16 hook catalogue).
+const OBJECT_COMMITTED: u32 = 8;
 
 /// What a bucket's records say about one PUT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,13 +70,36 @@ pub(crate) async fn put_admit_plan<M: MetadataAuthority>(
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let read = read_bindings(&mut t, bucket).await;
+    let read = plan_in(&mut t, bucket, package, PUT_ADMIT).await;
     let _ = t.rollback().await;
-    Ok(match read? {
+    read
+}
+
+/// Part 2: what `bucket`'s records say about delivering one `object.committed` event (module doc), read in the
+/// caller's transaction `t`: `Run` delivers it through this process's provider (`package`), `Empty` consumes it
+/// undelivered, `Refuse` holds it.
+///
+/// # Errors
+/// The read's own failure; the caller holds the event.
+pub(crate) async fn committed_plan_in<T: GuardedTxn>(
+    t: &mut T,
+    bucket: BucketId,
+    package: Option<[u8; 32]>,
+) -> Result<Plan, MdError> {
+    plan_in(t, bucket, package, OBJECT_COMMITTED).await
+}
+
+async fn plan_in<T: GuardedTxn>(
+    t: &mut T,
+    bucket: BucketId,
+    package: Option<[u8; 32]>,
+    hook: u32,
+) -> Result<Plan, MdError> {
+    Ok(match read_bindings(t, bucket).await? {
         None => Plan::NoRecords,
         // more bindings than one page: the plan is never guessed from part of them
         Some((_, true)) => Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE),
-        Some((bindings, false)) => plan_from(&bindings, package),
+        Some((bindings, false)) => fold(hook, &bindings, package),
     })
 }
 
@@ -102,9 +133,14 @@ async fn read_bindings<T: GuardedTxn>(
 
 /// The plan of one page of a bucket's bindings (module doc).
 pub(crate) fn plan_from(bindings: &[PluginBinding], package: Option<[u8; 32]>) -> Plan {
+    fold(PUT_ADMIT, bindings, package)
+}
+
+/// The plan of one page of a bucket's bindings for `hook` (module doc).
+fn fold(hook: u32, bindings: &[PluginBinding], package: Option<[u8; 32]>) -> Plan {
     let mut plan = Plan::Empty;
     for b in bindings {
-        let Some(sub) = b.subscription(PUT_ADMIT) else {
+        let Some(sub) = b.subscription(hook) else {
             continue;
         };
         // every stored binding passed R22 on read, so these never fail; a failure refuses rather than skips
