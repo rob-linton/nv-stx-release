@@ -1,0 +1,62 @@
+# Data-service release (the lb role): /usr/local/lib/systemd/system/nv-stx-lb.service (SEAM-19 §3.2, §3.5).
+# The helper installs it, digest-checked, only where the lb role is assigned (§3.2 "Ingress" row). It is a role unit,
+# not a core unit: it lives beside the KMS release's packaging/kms/, never under packaging/core/, whose systemd/ files
+# all ship in the core-only package (tools/xtask package_core).
+# The §3.5 role-unit sketch (storage's, with the lb lines), each comment on its own line because systemd reads "#" only
+# at the start of a line. CPU, memory, LimitMEMLOCK and TasksMax come from the rendered 50-nv-stx-preset.conf drop-in,
+# never from this file.
+[Unit]
+Description=nv-stx S3 ingress role (nv-stx-lb)
+# ordering only: no Requires=/BindsTo= between roles (INV-DEP-23). time-sync.target orders the start after the host's
+# time daemon where one is configured; a clock still unsynchronised at start is exit 75, restarted below
+After=nv-stx-agent.service nv-stx-storage.service time-sync.target
+# a start that never reaches READY (no storage session, no synchronised clock) stops after 10 starts in 300 s, never
+# an endless 5 s loop
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# READY=1 only after the storage session is Ready and lb.s3 is bound (SEAM-19 INV-DEP-30)
+Type=notify
+NotifyAccess=main
+User=nvstx-lb
+Group=nvstx-lb
+Slice=nvstx-data.slice
+ExecStart=/var/lib/nv-stx/roles/lb/active/bin/nv-stx-lb --config /var/lib/nv-stx/services/lb/current.json
+Restart=on-failure
+RestartSec=5s
+# usage, platform unsupported, config invalid: an explicit failure, never a restart loop. 75 (no storage session, or
+# the kernel clock not yet synchronised at start) and 70 are restarted
+RestartPreventExitStatus=64 69 78
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+# lb.s3 binds 443 as non-root (SEAM-12 0x0010); no other capability, no CAP_SYS_TIME (the lb never sets the clock)
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+# its service and endpoint keys, its producer epoch counter and the supervisor socket directory the agent connects to
+# (§3.7, §3.9); no spool path (OD-DEP-36). The storage socket directory /run/nv-stx/storage is storage's, group
+# nvstx-lb, and is only connected to
+ReadWritePaths=/var/lib/nv-stx/keys/lb /var/lib/nv-stx/producers/nvstx-lb /run/nv-stx/supervisor/lb
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+# AF_INET/AF_INET6 for lb.s3; AF_UNIX for storage's rpc.sock and payload.sock and the supervisor socket
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# No SystemCallFilter=@system-service and no ProtectClock=yes, unlike the agent and KMS units: both filter the @clock
+# set, which holds adjtimex(2), and the lb's qualified time is one read-only adjtimex call per request (SEAM-06
+# OD-LK-25 widened, q89 A; nv-stx-kernel-clock). Either line would make every S3 request 503 AUZ_TIME_UNTRUSTED and
+# every start exit 75. A filter for the lb is a set qualified with adjtimex allowed (P8 review L5), never these two
+# no core dumps of a role holding endpoint private keys (§3.5)
+LimitCORE=0
+# IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
+IPAccounting=yes
