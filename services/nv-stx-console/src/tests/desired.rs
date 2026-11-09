@@ -7,9 +7,11 @@
 //!   - a malformed body is `ERR_MALFORMED_MESSAGE`: a tag instead of a digest, an upper-case digest, a bad package ID,
 //!     an unknown `desired_state`, a repeated package, 65 staged artifacts, a `node_config` at revision 0, and any
 //!     unknown field, a development-mode one included (INV-CON-29);
-//!   - asking for a receipt (§3.15.3, stage M1) is `ERR_FEATURE_PLANNED`, never a silent no-op;
+//!   - the planned `receipt` opt-in is an unknown field (`ERR_MALFORMED_MESSAGE`): every revision is receipted
+//!     (§3.15.3, WP-D1-01 T5; the receipt's delivery is `tests/channel.rs`'s);
 //!   - a revoked device is 409 `CON_CREDENTIAL_REVOKED`; an unknown device is the concealed 404.
-//! - ALLOW: `PUT` at `"r0"` answers revision 1 with `staged` sorted and without repeats; `GET` reads it back; `"r0"`
+//! - ALLOW: `PUT` at `"r0"` answers revision 1 with `staged` sorted and without repeats and its receipt `pending` (no
+//!   live session); `GET` reads it back; `"r0"`
 //!   is then stale; `PUT {}` at `"r1"` empties it at revision 2. The store has both revisions' C1 records
 //!   `con.desired_state.updated` (action 21, the administrator, the device's node; details 0→1, then 1→2) and keeps
 //!   revision 2 across a reopen.
@@ -211,14 +213,18 @@ fn a_desired_state_put_needs_an_admin_and_the_revision_and_is_recorded_with_it()
                 "{bad}: {body}"
             );
         }
-        // DENY: a receipt is stage M1 (§3.15.3): refused with the registered unsupported-feature code
+        // DENY: the planned `receipt` opt-in is gone (WP-D1-01 T5: every revision is receipted, §3.15.3), so it is an
+        // unknown field like any other
         let mut with_receipt = good.clone();
         with_receipt["receipt"] = serde_json::json!(true);
         let (st, body) = ask(put(&item, Some(&admin), &["\"r0\""], &with_receipt))
             .await
             .unwrap();
-        assert_eq!(code(&body), "ERR_FEATURE_PLANNED", "{st}: {body}");
-        assert!(st >= 400, "{st}: {body}");
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (400, "ERR_MALFORMED_MESSAGE"),
+            "{body}"
+        );
         // DENY: a revoked device, an unknown device
         let (st, body) = ask(put(
             &format!("{DEVICES}/{revoked}/desired-state"),
@@ -254,6 +260,13 @@ fn a_desired_state_put_needs_an_admin_and_the_revision_and_is_recorded_with_it()
         assert_eq!(v["staged"], serde_json::json!([A1, B2]), "{body}");
         assert_eq!(v["installations"][0]["package_id"], "hello-plugin", "{body}");
         assert_eq!(v["node_config"]["revision"], 3, "{body}");
+        // T5: the device has no live session, so revision 1's receipt is pending (sent when its session opens)
+        assert_eq!(
+            v["receipt"],
+            serde_json::json!({"revision": 1, "state": "pending"}),
+            "{body}"
+        );
+        assert!(v.get("desired_state_revision_seen").is_none(), "{body}");
         let (st, again) = ask(get(&item, Some(&admin))).await.unwrap();
         assert_eq!((st, val(&again)), (200, v), "{again}");
         let (st, body) = ask(put(&item, Some(&admin), &["\"r0\""], &good)).await.unwrap();

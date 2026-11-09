@@ -56,7 +56,7 @@ const MAC_DOMAIN: &[u8] = b"NXCAP1";
 const DEVICE_LABEL: &[u8] = b"nvstx-cap-device-v1";
 const TAG_LEN: usize = 32;
 
-/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-5, 13 and 14; the others are value forms
+/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-5 and 13-15; the others are value forms
 /// or arrive with their ops mapping, and are refused as tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -79,6 +79,12 @@ pub enum CapKind {
     /// worker: replace or remove the tag set of one resolved object version (PutObjectTagging / DeleteObjectTagging).
     /// Its ops are exactly `TAG`; it binds the SEAM-02 `CapabilityBinding` of that version, as `ObjectDelete` does.
     ObjectMetadata = 14,
+    /// 15 (S4.6 writer locks; SEAM-14 owner's OK of 9 November 2026, row owed in the docs PR), lb kernel → storage
+    /// worker: acquire, heartbeat or release the writer lock of one exact key (SEAM-06 §3.13, operations 58-60). Its
+    /// ops are exactly `LOCK`; it binds a [`WriterLockBinding`] (struct `0x1404`), never an object version, because
+    /// storage reads the lock record in its own transaction. Only [`verify_writer_lock`] accepts it; [`verify`] and
+    /// [`verify_bucket_admin`] refuse it.
+    WriterLock = 15,
 }
 
 impl CapKind {
@@ -91,6 +97,7 @@ impl CapKind {
             5 => Self::ObjectDelete,
             13 => Self::BucketAdmin,
             14 => Self::ObjectMetadata,
+            15 => Self::WriterLock,
             _ => return None,
         })
     }
@@ -105,6 +112,7 @@ impl CapKind {
             Self::ObjectDelete => CapOps::DELETE.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
             Self::ObjectMetadata => CapOps::TAG.0,
+            Self::WriterLock => CapOps::LOCK.0,
         })
     }
 }
@@ -134,7 +142,9 @@ impl CapOps {
     pub const BUCKET_ADMIN: Self = Self(1 << 8);
     /// Bit 9: replace or remove one version's tag set (kind 14 only; the token's operation says which).
     pub const TAG: Self = Self(1 << 9);
-    const KNOWN: u32 = 0x3FF;
+    /// Bit 10: acquire, heartbeat or release one key's writer lock (kind 15 only; the token's operation says which).
+    pub const LOCK: Self = Self(1 << 10);
+    const KNOWN: u32 = 0x7FF;
 
     /// The union of two sets.
     pub const fn with(self, other: Self) -> Self {
@@ -483,8 +493,9 @@ pub fn mint(req: &MintRequest<'_>, key: &SessionCapKey) -> Result<Vec<u8>, AuthE
     if req.ttl_ms == 0 || req.ttl_ms > MAX_TTL_MS {
         return Err(invalid());
     }
-    // a BucketAdmin token binds a bucket, never an object version (mint_bucket_admin)
-    if req.kind == CapKind::BucketAdmin {
+    // a BucketAdmin token binds a bucket, never an object version (mint_bucket_admin); a WriterLock token binds a
+    // lock identity (mint_writer_lock)
+    if matches!(req.kind, CapKind::BucketAdmin | CapKind::WriterLock) {
         return Err(invalid());
     }
     let header = encode_header(
@@ -954,8 +965,9 @@ fn run(
     }
     let mut r = Reader::new(token);
     let header = decode_header(&mut r)?;
-    // a BucketAdmin token binds no object: only verify_bucket_admin accepts it
-    if header.kind == CapKind::BucketAdmin {
+    // a BucketAdmin token binds no object: only verify_bucket_admin accepts it; a WriterLock token neither: only
+    // verify_writer_lock accepts it (SEAM-14 owner's condition, 9 November 2026)
+    if matches!(header.kind, CapKind::BucketAdmin | CapKind::WriterLock) {
         return Err(invalid().into());
     }
     let header_end = token.len() - r.remaining();
@@ -1408,6 +1420,360 @@ pub fn verify_bucket_admin(
     Ok(VerifiedBucketAdmin { header, body })
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Kind 15, WriterLock (S4.6 writer locks; SEAM-14 owner's OK of 9 November 2026): the token that lets one storage
+// worker acquire, heartbeat or release the writer lock of one exact key (SEAM-06 §3.13). The header, the MAC, the
+// holder, the lifetime and the revocation steps are the object kinds' own; the binding names the lock identity
+// (SEAM-06 INV-LK-01: bucket ID and exact key bytes) and, for heartbeat and release, the SHA-256 fingerprint of the
+// lock token the client presented (`nv_stx_locks::token::lock_token_fp`, the only function that computes it), so a
+// capability minted for one token is useless with another. The lb never holds the lock-token ring (SEAM-06
+// INV-LK-15) and so cannot bind the lock's counter or session; storage opens the token in its transaction.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// DM-CBE struct code of `WriterLockBinding v1` (SEAM-14 block; row owed in the docs PR).
+pub const WRITER_LOCK_BINDING_CODE: u16 = 0x1404;
+/// Schema version of `WriterLockBinding`.
+pub const WRITER_LOCK_BINDING_VERSION: u16 = 1;
+/// SEAM-07 §3.9 operation code of `WriterLockAcquire`.
+pub const OP_WRITER_LOCK_ACQUIRE: u16 = 58;
+/// SEAM-07 §3.9 operation code of `WriterLockHeartbeat`.
+pub const OP_WRITER_LOCK_HEARTBEAT: u16 = 59;
+/// SEAM-07 §3.9 operation code of `WriterLockRelease`.
+pub const OP_WRITER_LOCK_RELEASE: u16 = 60;
+/// S3 keys are at most 1,024 bytes (SEAM-07 INV-S3-10); a binding never carries more.
+pub const MAX_LOCK_KEY_LEN: usize = 1024;
+
+/// What a `WriterLock` token binds (struct `0x1404` v1, the first field of its `CapBody`): the namespace, the bucket,
+/// the exact key bytes, the operation (58/59/60), the presented token's fingerprint (heartbeat and release only), the
+/// worker and the policy generation. Decoded at the holder as a claim and compared field by field with the request
+/// ([`verify_writer_lock`] step 5); it authorizes nothing by itself.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WriterLockBinding {
+    /// Tenant and namespace.
+    pub scope: NamespaceScope,
+    /// The bucket (its immutable ID, never the name: SEAM-06 INV-LK-01).
+    pub bucket: BucketId,
+    /// The exact key bytes, 1..=1,024, never normalized.
+    pub key: Vec<u8>,
+    /// The operation: 58 acquire, 59 heartbeat, 60 release.
+    pub operation: OperationCode,
+    /// `lock_token_fp` of the presented lock token: `None` for acquire, `Some` for heartbeat and release (the SEAM-14
+    /// owner's condition (b); any other pairing is malformed at mint and at decode).
+    pub token_fp: Option<[u8; 32]>,
+    /// The worker the token is for.
+    pub worker: ServiceInstanceRef,
+    /// The namespace policy generation of the decision.
+    pub policy: PolicyGeneration,
+}
+
+impl core::fmt::Debug for WriterLockBinding {
+    /// The key is tenant data: only its length shows (MVP §16 L1089).
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriterLockBinding")
+            .field("scope", &self.scope)
+            .field("bucket", &self.bucket)
+            .field("key_len", &self.key.len())
+            .field("operation", &self.operation)
+            .field("token_fp", &self.token_fp.is_some())
+            .field("worker", &self.worker)
+            .field("policy", &self.policy)
+            .finish()
+    }
+}
+
+fn writer_lock_binding_code() -> Result<StructCode, AuthError> {
+    StructCode::new(WRITER_LOCK_BINDING_CODE).map_err(|_| invalid())
+}
+
+/// SEAM-14 owner's condition (b): the fingerprint's presence follows the operation, and an operation outside 58-60 is
+/// never a lock operation.
+fn check_lock_shape(
+    operation: OperationCode,
+    key: &[u8],
+    fp: Option<&[u8; 32]>,
+) -> Result<(), AuthError> {
+    if key.is_empty() || key.len() > MAX_LOCK_KEY_LEN {
+        return Err(invalid());
+    }
+    match (operation.0, fp) {
+        (OP_WRITER_LOCK_ACQUIRE, None)
+        | (OP_WRITER_LOCK_HEARTBEAT | OP_WRITER_LOCK_RELEASE, Some(_)) => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
+impl WriterLockBinding {
+    #[cfg(feature = "mint")]
+    fn encode(&self, w: &mut Writer) -> Result<(), AuthError> {
+        check_lock_shape(self.operation, &self.key, self.token_fp.as_ref())?;
+        w.struct_header(writer_lock_binding_code()?, WRITER_LOCK_BINDING_VERSION);
+        self.scope.encode(w);
+        self.bucket.encode(w);
+        w.bytes16(&self.key).map_err(|_| invalid())?;
+        self.operation.encode(w);
+        match &self.token_fp {
+            None => w.u8(0),
+            Some(fp) => {
+                w.u8(1);
+                w.raw(fp);
+            }
+        }
+        self.worker.encode(w);
+        self.policy.encode(w);
+        Ok(())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, AuthError> {
+        if r.struct_header(writer_lock_binding_code()?).map_err(dm)? != WRITER_LOCK_BINDING_VERSION
+        {
+            return Err(invalid());
+        }
+        let scope = NamespaceScope::decode(r).map_err(dm)?;
+        let bucket = BucketId::decode(r).map_err(dm)?;
+        let key = r.bytes16().map_err(dm)?.to_vec();
+        let operation = OperationCode::decode(r).map_err(dm)?;
+        let token_fp = match r.u8().map_err(dm)? {
+            0 => None,
+            1 => Some(r.array::<32>().map_err(dm)?),
+            _ => return Err(invalid()),
+        };
+        check_lock_shape(operation, &key, token_fp.as_ref())?;
+        Ok(Self {
+            scope,
+            bucket,
+            key,
+            operation,
+            token_fp,
+            worker: ServiceInstanceRef::decode(r).map_err(dm)?,
+            policy: PolicyGeneration::decode(r).map_err(dm)?,
+        })
+    }
+}
+
+/// What the issuing kernel puts in a `WriterLock` token. The binding's fields come from the kernel-minted context
+/// (and, for heartbeat and release, the fingerprint of the client's token); only the kernel enables `mint`.
+#[cfg(feature = "mint")]
+#[derive(Debug)]
+pub struct WriterLockMintRequest<'a> {
+    /// Fresh CSPRNG ID, minted by the kernel.
+    pub capability_id: ScopedCapabilityId,
+    /// The issuing kernel's instance.
+    pub issuer: InstanceRef,
+    /// The holder.
+    pub holder: HolderBinding,
+    /// Issuer trusted time, or 0 when untrusted (OD-AUZ-05).
+    pub issued_at_ms: u64,
+    /// Lifetime, 1..=300,000 ms.
+    pub ttl_ms: u32,
+    /// What the token binds.
+    pub binding: &'a WriterLockBinding,
+    /// The validated principal.
+    pub principal: PrincipalId,
+    /// [`guard_digest`] of the decision's guard set.
+    pub guard_digest: [u8; 16],
+    /// The holder's current admission.
+    pub admission: AdmissionRef,
+}
+
+/// Builds a `WriterLock` (kind 15) token under `key`: ops exactly `LOCK`, no `io`, not renewable.
+///
+/// # Errors
+/// `AUZ_CAPABILITY_INVALID` for a field out of its bounds (ttl, an all-zero device digest, a key of 0 or more than
+/// 1,024 bytes, an operation outside 58-60, a fingerprint present on acquire or absent on heartbeat or release) or a
+/// token above 4,096 bytes.
+// SEAM-14 INV-AUZ-34: only the kernel mints (feature `mint`, SEAM-01 [mint] "*/mint")
+#[cfg(feature = "mint")]
+pub fn mint_writer_lock(
+    req: &WriterLockMintRequest<'_>,
+    key: &SessionCapKey,
+) -> Result<Vec<u8>, AuthError> {
+    if req.ttl_ms == 0 || req.ttl_ms > MAX_TTL_MS {
+        return Err(invalid());
+    }
+    let header = encode_header(
+        CapKind::WriterLock,
+        false,
+        &req.capability_id,
+        &req.issuer,
+        &req.holder,
+        key,
+        req.issued_at_ms,
+        req.ttl_ms,
+        CapOps::LOCK,
+    )?;
+    let mut b = Writer::new();
+    b.struct_header(body_code()?, 1);
+    req.binding.encode(&mut b)?;
+    req.principal.encode(&mut b);
+    b.raw(&req.guard_digest);
+    req.admission.encode(&mut b);
+    b.u32(CapOps::LOCK.0);
+    b.u8(0);
+    ExtensionContext::empty().encode(&mut b);
+    let body = b.into_bytes();
+    let tag = key.tag(&header, &body);
+    let mut out = Vec::with_capacity(header.len() + body.len() + TAG_LEN);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(tag.as_ref());
+    // SEAM-14 INV-AUZ-31: the issuer never sends what the holder refuses (step 1 bound)
+    if out.len() > MAX_TOKEN_LEN {
+        return Err(invalid());
+    }
+    Ok(out)
+}
+
+/// A decoded `WriterLock` body (step 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterLockBodyClaim {
+    /// The binding as claimed by the token.
+    pub binding: WriterLockBinding,
+    /// Principal.
+    pub principal: PrincipalId,
+    /// Guard set digest.
+    pub guard_digest: [u8; 16],
+    /// Holder admission.
+    pub admission: AdmissionRef,
+    /// Ops (exactly `LOCK`).
+    pub ops: CapOps,
+}
+
+fn decode_writer_lock_body(r: &mut Reader<'_>) -> Result<WriterLockBodyClaim, AuthError> {
+    if r.struct_header(body_code()?).map_err(dm)? != 1 {
+        return Err(invalid());
+    }
+    let binding = WriterLockBinding::decode(r)?;
+    let principal = PrincipalId::decode(r).map_err(dm)?;
+    let guard_digest = r.array::<16>().map_err(dm)?;
+    let admission = AdmissionRef::decode(r).map_err(dm)?;
+    let ops = CapOps(r.u32().map_err(dm)?);
+    check_ops(CapKind::WriterLock, ops)?;
+    // a lock operation carries no SEAM-05 io fields
+    if r.u8().map_err(dm)? != 0 {
+        return Err(invalid());
+    }
+    // SEAM-02 INV-DM-10: an extension entry this version cannot carry is refused, never skipped
+    ExtensionContext::decode(r).map_err(dm)?;
+    Ok(WriterLockBodyClaim {
+        binding,
+        principal,
+        guard_digest,
+        admission,
+        ops,
+    })
+}
+
+/// The lock request the holder is about to execute (step 5).
+#[derive(Debug)]
+pub struct WriterLockRequestFacts<'a> {
+    /// The envelope's tenant and namespace.
+    pub scope: &'a NamespaceScope,
+    /// The bucket the request names.
+    pub bucket: &'a BucketId,
+    /// The exact key bytes the request names.
+    pub key: &'a [u8],
+    /// The operation.
+    pub operation: OperationCode,
+    /// `lock_token_fp` over the token bytes the request carries (heartbeat and release), computed by the holder with
+    /// `nv_stx_locks::token::lock_token_fp` BEFORE anything opens the token (the SEAM-14 owner's condition (c)).
+    pub token_fp: Option<&'a [u8; 32]>,
+}
+
+/// Steps 6 and 7 for a `WriterLock` token (as [`CurrencyCheck`]); an error is a failed read and refuses.
+pub trait WriterLockCurrencyCheck {
+    /// Admission, policy generation and guard digest are current.
+    ///
+    /// # Errors
+    /// A failed read of current authority.
+    fn is_current(&self, header: &CapHeader, body: &WriterLockBodyClaim)
+    -> Result<bool, AuthError>;
+    /// The token is on the session's revocation list.
+    ///
+    /// # Errors
+    /// A failed read of the revocation list.
+    fn is_revoked(&self, id: &ScopedCapabilityId) -> Result<bool, AuthError>;
+}
+
+/// A `WriterLock` token that passed every step. Built only by [`verify_writer_lock`]; not `Clone`.
+#[derive(Debug)]
+pub struct VerifiedWriterLock {
+    header: CapHeader,
+    body: WriterLockBodyClaim,
+}
+
+impl VerifiedWriterLock {
+    /// The verified header.
+    pub fn header(&self) -> &CapHeader {
+        &self.header
+    }
+
+    /// The verified body.
+    pub fn body(&self) -> &WriterLockBodyClaim {
+        &self.body
+    }
+}
+
+/// SEAM-14 §3.15 verification of a `WriterLock` (kind 15) token at the holder, steps 1-7 in the object kinds' order;
+/// the first failure refuses with no partial result. Step 5: the token's scope, bucket, key, operation and token
+/// fingerprint equal the request's, and its ops are exactly `LOCK`. Any other kind (14 included) is refused at step 1.
+///
+/// # Errors
+/// Step 1, 2, 3a, 4, 5, 7: `AUZ_CAPABILITY_INVALID` (3a with `security_event`); step 3b, 6: `AUZ_STALE_GENERATION`;
+/// a failed read in step 6 or 7 refuses with that error.
+pub fn verify_writer_lock(
+    token: &[u8],
+    holder: &HolderContext<'_>,
+    request: &WriterLockRequestFacts<'_>,
+    currency: &dyn WriterLockCurrencyCheck,
+    seen: &mut SeenTable,
+) -> Result<VerifiedWriterLock, Refusal> {
+    // step 1: bounded decode, before any parsing
+    if token.len() > MAX_TOKEN_LEN || token.len() < TAG_LEN {
+        return Err(invalid().into());
+    }
+    let mut r = Reader::new(token);
+    let header = decode_header(&mut r)?;
+    if header.kind != CapKind::WriterLock {
+        return Err(invalid().into());
+    }
+    let header_end = token.len() - r.remaining();
+    let body = decode_writer_lock_body(&mut r)?;
+    let body_end = token.len() - r.remaining();
+    let tag = r.take(TAG_LEN).map_err(dm)?;
+    r.finish().map_err(dm)?;
+    // steps 2-4
+    session_steps(
+        token,
+        header_end,
+        body_end,
+        tag,
+        &header,
+        holder,
+        Some(seen),
+    )?;
+    // step 5: the request is exactly the token's; the fingerprint comparison is what keeps a capability minted for
+    // one lock token from carrying another
+    let claim = &body.binding;
+    if claim.scope != *request.scope
+        || claim.bucket != *request.bucket
+        || claim.key.as_slice() != request.key
+        || claim.operation != request.operation
+        || claim.token_fp.as_ref() != request.token_fp
+        || body.ops != CapOps::LOCK
+    {
+        return Err(invalid().into());
+    }
+    // step 6: admission, policy and guard digest current; a failed read refuses
+    if !currency.is_current(&header, &body)? {
+        return Err(AuthError::StaleGeneration.into());
+    }
+    // step 7: not revoked; a failed read refuses
+    if currency.is_revoked(&header.capability_id)? {
+        return Err(invalid().into());
+    }
+    Ok(VerifiedWriterLock { header, body })
+}
+
 /// SEAM-14 0.25 (D36 D9-3b): the head's `StagePass` (unit tests, because the seed is private). The tokens are the
 /// independent reference's (`tools/fixture-ref/capability_token_ref.py`, CT-AUZ-62's vectors in nv-stx-kernel), so no
 /// test here mints; the re-run's DENY and PRESERVE halves are CT-AUZ-62's, in nv-stx-kernel.
@@ -1835,7 +2201,8 @@ mod object_metadata_kind {
         ] {
             assert!(check_ops(kind, CapOps::TAG).is_err(), "{kind:?}");
         }
-        // DENY: the bit above TAG is still unknown
-        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 10)).is_err());
+        // DENY: LOCK (bit 10) is kind 15's alone, and the bit above it is unknown
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps::LOCK).is_err());
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 11)).is_err());
     }
 }

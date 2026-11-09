@@ -202,9 +202,10 @@ fn parse_svc_uri_refuses_everything_else() {
 fn adm_uri_grammar() {
     let ad = format!("ad_{}", &nd()[3..]);
     let good = format!("nvstx://dev-t1/{}/admission/{ad}", cl());
-    let (d, c) = parse_adm(&good).unwrap();
+    let (d, c, a) = parse_adm(&good).unwrap();
     assert_eq!(d, "dev-t1");
     assert_eq!(c.to_text(), cl());
+    assert_eq!(a.to_text(), ad);
     for bad in [
         format!("{good}/"),
         format!("nvstx://dev/{}/admission/{ad}", cl()),
