@@ -68,6 +68,7 @@ use nv_stx_types::id::{
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::version::ObjectIdentity;
 
+use super::quota_cache::QuotaCeilingCache;
 use super::{Admitted, AdmittedTarget, AuthoritySource, ExecSession};
 #[cfg(feature = "bed-config-source")]
 use {
@@ -688,15 +689,31 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// W1 commit is answered `MD_AUTHORITY_UNAVAILABLE` (the PUT is definitely not published) and its reservation,
     /// if it landed, is released with the others ([`Self::release_quota`]).
     /// SEAM-21 R1/R6: whether this PUT's bucket has a finite `logical_total_bytes` ceiling (a multipart part never
-    /// reserves). A failed probe answers `true`, so the caller takes the gated reserve, which fails closed.
-    pub(crate) async fn quota_limited<Pb: Publish>(&self, publisher: &Pb) -> bool {
+    /// reserves). A bucket `ceilings` read as unlimited less than its TTL before `now` answers `false` with no probe;
+    /// any other bucket is probed and the reading stored. A failed probe is not stored and answers `true`, so the
+    /// caller takes the reserve, which fails closed.
+    pub(crate) async fn quota_limited<Pb: Publish>(
+        &self,
+        publisher: &Pb,
+        ceilings: &QuotaCeilingCache,
+        now: std::time::Instant,
+    ) -> bool {
         if self.part.is_some() {
             return false;
         }
-        !matches!(
-            publisher.quota_ceiling(&self.ctx, self.req.bucket).await,
-            Ok(None)
-        )
+        let key = self.read_scope();
+        // SEAM-21 R2: only "unlimited" is served from the cache; a limited bucket's decision is the reserve's own
+        // transaction, which re-reads the authoritative ceiling
+        if ceilings.fresh_unlimited(key, now) {
+            return false;
+        }
+        match publisher.quota_ceiling(&self.ctx, self.req.bucket).await {
+            Ok(ceiling) => {
+                ceilings.store(key, ceiling, now);
+                ceiling.is_some()
+            }
+            Err(_) => true,
+        }
     }
 
     pub(crate) async fn reserve_quota<Pb: Publish>(

@@ -59,6 +59,7 @@ use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::index_feed::IndexFeed;
 use super::put::{Outcome, Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::quota_cache::QuotaCeilingCache;
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
 
@@ -465,6 +466,8 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
     /// body as records).
     pub(crate) limits: EngineLimits,
+    /// SEAM-21 slice 2 W1: the process's buckets last read as unlimited ([`QuotaCeilingCache`]); W1 consults it first.
+    pub(crate) quota_ceilings: &'a QuotaCeilingCache,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
     /// answered before its publication ([`bench_permit`]).
     #[cfg(feature = "bed-config-source")]
@@ -539,6 +542,8 @@ where
         &mut put,
         a.publisher,
         a.rt,
+        a.quota_ceilings,
+        Instant::now(),
         #[cfg(feature = "bed-config-source")]
         a.bench.as_ref(),
     );
@@ -600,21 +605,28 @@ where
 /// bucket's in-process gate and counts its pending in-process admissions `P`; a one-sync candidate that fits beside
 /// them is admitted in process and counted in `P` until its publication ends. Any other PUT takes the durable
 /// reservation (and is then never answered early, `PutExec::early_eligible`).
-fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
+///
+/// On both paths, first: a bucket `ceilings` read as unlimited less than `QUOTA_CEILING_TTL` before `now` skips W1
+/// with no CP-019 read; any other bucket is probed (read-only, no gate), and only a limited one (or a failed probe)
+/// goes on to the reserve, whose own transaction re-reads the ceiling.
+pub(crate) fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
     put: &mut PutExec<'_, St, E>,
     publisher: &Pb,
     rt: &tokio::runtime::Handle,
+    ceilings: &QuotaCeilingCache,
+    now: Instant,
     #[cfg(feature = "bed-config-source")] bench: Option<&super::bench_ack::BenchPut>,
 ) -> Result<(), PutRefused> {
+    // SEAM-21 R1/R6 (#1743-stack pilot review HIGH 1): the reserve (and, under a bench start, the bucket gate) only for
+    // a LIMITED bucket. An unlimited bucket's PUTs never queue behind each other and make no reserve (it would answer
+    // `None`). SEAM-21 R2: a limit set after the probe, or less than `QUOTA_CEILING_TTL` before this PUT on another
+    // process, does not count this PUT, as for one set between W1 and E8. A probe that fails takes the reserve below,
+    // which fails closed.
+    if !rt.block_on(put.quota_limited(publisher, ceilings, now)) {
+        return Ok(());
+    }
     #[cfg(feature = "bed-config-source")]
     if let Some(b) = bench {
-        // SEAM-21 R1/R6 (#1743-stack pilot review HIGH 1): the bucket gate is taken only for a LIMITED bucket. An
-        // unlimited bucket's PUTs never queue behind each other: a read-only probe without the gate, and no reserve
-        // (it would answer `None`). A limit set after the probe does not count this PUT, as for one set between W1
-        // and E8 (R2). A probe that fails takes the gated reserve below, which fails closed.
-        if !rt.block_on(put.quota_limited(publisher)) {
-            return Ok(());
-        }
         let gate = b.ack.quota_gate(put.read_scope().1);
         let mut pending = gate
             .lock()

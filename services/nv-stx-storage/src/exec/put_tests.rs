@@ -262,6 +262,12 @@ struct Pub {
     gate_runs: core::cell::Cell<usize>,
     /// SEAM-21 slice 2: what W1 answers (`None`: an unlimited bucket, the port's default).
     w1: Option<W1>,
+    /// SEAM-21 slice 2: `quota_ceiling` probes so far.
+    ceiling_reads: core::cell::Cell<usize>,
+    /// SEAM-21 slice 2: `quota_reserve` calls so far.
+    reserves: core::cell::Cell<usize>,
+    /// SEAM-21 slice 2: when set, `quota_ceiling` fails (a CP-019 read that did not answer).
+    ceiling_fails: bool,
     /// The quota decision each publication carried, in order.
     quotas: RefCell<Vec<Option<QuotaCommit>>>,
     /// Every release asked for: (reservation, the PUT's CommitId).
@@ -347,6 +353,9 @@ impl Pub {
             attempts: RefCell::new(default_attempts()),
             gate_runs: core::cell::Cell::new(0),
             w1: None,
+            ceiling_reads: core::cell::Cell::new(0),
+            reserves: core::cell::Cell::new(0),
+            ceiling_fails: false,
             quotas: RefCell::new(Vec::new()),
             released: RefCell::new(Vec::new()),
         }
@@ -478,6 +487,7 @@ impl Publish for Pub {
         &self,
         req: &ReserveRequest<'_>,
     ) -> Result<Option<QuotaCommit>, NvStxError> {
+        self.reserves.set(self.reserves.get() + 1);
         match self.w1 {
             None => Ok(None),
             Some(W1::Decide(q)) => Ok(Some(q)),
@@ -493,6 +503,10 @@ impl Publish for Pub {
         bucket: BucketId,
     ) -> Result<Option<u64>, NvStxError> {
         let _ = (ctx, bucket);
+        self.ceiling_reads.set(self.ceiling_reads.get() + 1);
+        if self.ceiling_fails {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         Ok(match self.w1 {
             None => None,
             Some(W1::Decide(q)) => Some(q.ceiling),
@@ -2026,8 +2040,10 @@ mod bed_rerun {
         use nv_stx_rpc::exec::{TargetKind, validate_accepted};
         use nv_stx_rpc::proto::exec::stream_event::Event;
 
+        use crate::exec::quota_cache::{CeilingKey, QUOTA_CEILING_TTL, QuotaCeilingCache};
         use crate::exec::route_put::{
-            CREDITS, PutArgs, PutFailure, PutMeters, StreamClosed, StreamIo, route_put_with,
+            CREDITS, PutArgs, PutFailure, PutMeters, StreamClosed, StreamIo, quota_w1,
+            route_put_with,
         };
         use nv_stx_kms_client::KeyProviderHandle;
 
@@ -2134,6 +2150,7 @@ mod bed_rerun {
                     live,
                     // the record path: this test watches the records' staging lease
                     limits: RECORD_PATH,
+                    quota_ceilings: &QuotaCeilingCache::default(),
                     #[cfg(feature = "bed-config-source")]
                     bench: None,
                     early_windows: script.early,
@@ -2188,6 +2205,112 @@ mod bed_rerun {
                     "a committed PUT keeps its bytes"
                 );
             }
+        }
+
+        /// One W1 (`quota_w1`, no bench start) of a fresh 3-byte PUT on its own session, under `ceilings` at `now`; with
+        /// the PUT's cache key.
+        fn w1_at(
+            publisher: &Pub,
+            ceilings: &QuotaCeilingCache,
+            now: std::time::Instant,
+        ) -> (Result<(), PutRefused>, CeilingKey) {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let mut put = open(&mut fx, &store, 3);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let r = quota_w1(&mut put, publisher, rt.handle(), ceilings, now, None);
+            (r, put.read_scope())
+        }
+
+        /// (probes, reserves) the publisher saw.
+        fn w1_calls(p: &Pub) -> (usize, usize) {
+            (p.ceiling_reads.get(), p.reserves.get())
+        }
+
+        /// SEAM-21 slice 2 W1 ceiling cache, ALLOW: an unlimited bucket makes zero ceiling reads while its cache entry
+        /// is fresh: eight PUTs inside the TTL make exactly one probe in total and no reserve, and each is admitted.
+        #[test]
+        fn an_unlimited_bucket_makes_no_ceiling_read_while_cached() {
+            let publisher = Pub::new(Then::Commit);
+            let ceilings = QuotaCeilingCache::default();
+            let t0 = std::time::Instant::now();
+            for i in 0..8u32 {
+                let at = t0 + QUOTA_CEILING_TTL / 8 * i;
+                assert!(w1_at(&publisher, &ceilings, at).0.is_ok());
+            }
+            assert_eq!(w1_calls(&publisher), (1, 0), "one probe, no reserve");
+        }
+
+        /// SEAM-21 slice 2 W1 ceiling cache, DENY: a limit set after a W1 is enforced within the TTL. A bucket cached
+        /// as unlimited gets a limit (here: over it); inside the TTL the cached reading still admits (the R2 window);
+        /// once the TTL passed the next PUT probes, sees the limit and takes the reserve, which refuses it; a limited
+        /// bucket is never served from the cache (probed and reserved every time). The same process's PutBucketLimits
+        /// invalidation (`QuotaCeilingCache::invalidate`, what op 64 calls) makes the very next PUT probe.
+        #[test]
+        fn a_limit_set_after_w1_is_enforced_within_the_ttl() {
+            let over = W1::Refuse(nv_stx_errors::adm::ADM_QUOTA_EXCEEDED);
+            let mut publisher = Pub::new(Then::Commit);
+            let ceilings = QuotaCeilingCache::default();
+            let t0 = std::time::Instant::now();
+            assert!(w1_at(&publisher, &ceilings, t0).0.is_ok());
+            assert_eq!(w1_calls(&publisher), (1, 0));
+            publisher.w1 = Some(over);
+            assert!(
+                w1_at(&publisher, &ceilings, t0 + QUOTA_CEILING_TTL / 2)
+                    .0
+                    .is_ok(),
+                "inside the TTL (R2)"
+            );
+            assert_eq!(w1_calls(&publisher), (1, 0));
+            for n in 1..=2 {
+                let r = w1_at(&publisher, &ceilings, t0 + QUOTA_CEILING_TTL).0;
+                assert_eq!(
+                    r.unwrap_err().error.code(),
+                    nv_stx_errors::adm::ADM_QUOTA_EXCEEDED
+                );
+                assert_eq!(w1_calls(&publisher), (1 + n, n), "probed and reserved");
+            }
+
+            // op 64 on this process: the very next PUT, well inside the TTL, probes and is refused
+            let mut publisher = Pub::new(Then::Commit);
+            let ceilings = QuotaCeilingCache::default();
+            let (r, key) = w1_at(&publisher, &ceilings, t0);
+            assert!(r.is_ok());
+            publisher.w1 = Some(over);
+            ceilings.invalidate(key);
+            let r = w1_at(&publisher, &ceilings, t0 + QUOTA_CEILING_TTL / 10).0;
+            assert_eq!(
+                r.unwrap_err().error.code(),
+                nv_stx_errors::adm::ADM_QUOTA_EXCEEDED
+            );
+            assert_eq!(w1_calls(&publisher), (2, 1));
+        }
+
+        /// SEAM-21 slice 2 W1 ceiling cache: a limited bucket is probed on every PUT and its reserve always runs (the
+        /// decision is the reserve's); a failed probe is never cached and takes the reserve (fail closed), so the next
+        /// PUT probes again.
+        #[test]
+        fn a_limited_bucket_and_a_failed_probe_always_take_the_reserve() {
+            let publisher = Pub::new(Then::Commit).with_w1(W1::Decide(reserved_quota(3)));
+            let ceilings = QuotaCeilingCache::default();
+            let t0 = std::time::Instant::now();
+            for n in 1..=3 {
+                assert!(w1_at(&publisher, &ceilings, t0).0.is_ok());
+                assert_eq!(w1_calls(&publisher), (n, n));
+            }
+
+            let mut publisher = Pub::new(Then::Commit);
+            publisher.ceiling_fails = true;
+            let ceilings = QuotaCeilingCache::default();
+            for n in 1..=2 {
+                let (r, key) = w1_at(&publisher, &ceilings, t0);
+                assert!(r.is_ok(), "the reserve answered unlimited");
+                assert_eq!(w1_calls(&publisher), (n, n));
+                assert!(!ceilings.fresh_unlimited(key, t0), "nothing cached");
+            }
+            assert_eq!(ceilings.len(), 0);
         }
 
         /// SEAM-21 slice 2 R5: a reserved PUT refused at its publication releases its reservation once (anchored on its
@@ -2633,6 +2756,7 @@ mod bed_rerun {
                         meters: &meters,
                         live: None,
                         limits,
+                        quota_ceilings: &QuotaCeilingCache::default(),
                         bench,
                         early_windows: 0,
                     },

@@ -428,6 +428,9 @@ pub(crate) struct ExecHost {
     whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     /// The engine limits every PUT runs under; B4's inline threshold comes from `namespace_profiles.inline_max_bytes`.
     limits: nv_stx_object_io::pipeline::engine::EngineLimits,
+    /// SEAM-21 slice 2 W1: the buckets this process last read as unlimited; every PUT consults it before W1, and a
+    /// PutBucketLimits served here removes its bucket's entry.
+    quota_ceilings: super::quota_cache::QuotaCeilingCache,
     /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight; `None` when the bed
     /// turned it off (`NVSTX_BED_WARM_WORKER=0`).
     warm: Option<super::warm::WarmWorker>,
@@ -537,6 +540,7 @@ impl ExecHost {
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
+            quota_ceilings: super::quota_cache::QuotaCeilingCache::default(),
             warm,
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
@@ -2099,6 +2103,7 @@ impl SessionExec {
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
+            quota_ceilings: &self.host.quota_ceilings,
             // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
             #[cfg(feature = "bed-config-source")]
             bench: self
@@ -2756,6 +2761,15 @@ impl SessionExec {
             .block_on(put_bucket_limits(self.host.meta.authority(), &req))
         {
             Ok(w) => {
+                // SEAM-21 R2: this process's next PUT into the bucket probes its ceiling again; other storage
+                // processes catch up within `QUOTA_CEILING_TTL`
+                if let (Some(tenant), Some(namespace)) =
+                    (md_scope.tenant_id(), md_scope.namespace_id())
+                {
+                    self.host
+                        .quota_ceilings
+                        .invalidate((NamespaceScope { tenant, namespace }, bucket));
+                }
                 tracing::info!(generation = w.generation, "exec: bucket limits written");
                 ok_with(proto::response_envelope::Body::Completed(
                     super::bucket_limits::written_completed(bucket, commit_id, w.generation),
