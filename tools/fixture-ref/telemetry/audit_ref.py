@@ -618,9 +618,19 @@ def validate_member(name, m):
             g = m.get("action_groups", b"")
             need(len(g) <= 8 and all(1 <= c <= 8 for c in g) and all(a < b for a, b in zip(g, g[1:])),
                  "details.action_groups")
+            need(m.get("unrecognized_count", 0) <= 16, "details.unrecognized_count")
         elif name == "con_enrollment_redeemed":
             b = m.get("binding_id", b"")
             need(len(b) == 0 or id16(b), "details.binding_id")
+            need(m.get("delivery", 0) in (1, 2), "details.delivery")
+    elif name in ("con_enrollment_mismatch", "con_enrollment_expired"):
+        need(id16(m.get("authorization_id", b"")), "details.authorization_id")
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        if name == "con_enrollment_mismatch":
+            need(opt_len(m.get("expected_fingerprint", b""), 32), "details.expected_fingerprint")
+            need(len(m.get("presented_fingerprint", b"")) == 32, "details.presented_fingerprint")
+        else:
+            need(m.get("observed_by", 0) in (1, 2, 3), "details.observed_by")
     elif name == "con_device_updated":
         need(id16(m.get("node_id", b"")), "details.node_id")
         c = m.get("changed_fields", b"")
@@ -825,6 +835,7 @@ K_ENROLLMENT_REQUESTED, K_ENROLLMENT_APPROVED = 0x000B0017, 0x000B0018
 K_ENROLLMENT_DENIED, K_ENROLLMENT_REDEEMED = 0x000B0019, 0x000B001A
 K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
+K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
 DEVICE_AUTHORIZATIONS_CREATE, DEVICE_AUTHORIZATIONS_APPROVE = 40, 41
 DEVICE_AUTHORIZATIONS_DENY, DEVICE_AUTHORIZATIONS_REDEEM = 42, 43
 REGISTERED_DEVICES_UPDATE, DEPLOYMENT_JOBS_CREATE, DEV_SESSIONS_CREATE = 44, 45, 46
@@ -833,6 +844,7 @@ CONSOLE_STORE_RECOVER = 54
 AUTHORIZATION = bytes.fromhex("647a0000000000000000000000000017")
 DEPLOYMENT_JOB = bytes.fromhex("646a0000000000000000000000000018")
 FINGERPRINT = bytes(range(32))
+FINGERPRINT_OTHER = bytes(range(32, 64))
 BOOT_POISONED = bytes.fromhex("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
 BOOT_CURRENT = bytes.fromhex("00112233445566778899aabbccddeeff")
 SYSTEM_SCOPE = {"kind": 1}
@@ -1308,11 +1320,11 @@ def goldens():
             (63, K_ENROLLMENT_REQUESTED, "kind-con-enrollment-requested", DEVICE_AUTHORIZATIONS_CREATE,
              {"anonymous": {}}, {"con_enrollment_requested": {**ids, "key_fingerprint": FINGERPRINT}}),
             (64, K_ENROLLMENT_APPROVED, "kind-con-enrollment-approved", DEVICE_AUTHORIZATIONS_APPROVE, admin,
-             {"con_enrollment_approved": {**ids, "action_groups": bytes([1, 5])}}),
+             {"con_enrollment_approved": {**ids, "action_groups": bytes([1, 5]), "unrecognized_count": 1}}),
             (65, K_ENROLLMENT_DENIED, "kind-con-enrollment-denied", DEVICE_AUTHORIZATIONS_DENY, admin,
              {"con_enrollment_denied": dict(ids)}),
             (66, K_ENROLLMENT_REDEEMED, "kind-con-enrollment-redeemed", DEVICE_AUTHORIZATIONS_REDEEM,
-             {"anonymous": {}}, {"con_enrollment_redeemed": dict(ids)}),
+             {"anonymous": {}}, {"con_enrollment_redeemed": {**ids, "delivery": 1}}),
             (67, K_DEVICE_UPDATED, "kind-con-device-updated", REGISTERED_DEVICES_UPDATE, admin,
              {"con_device_updated": {"node_id": NODE, "changed_fields": bytes([1, 3])}})):
         ev = base(n, kind)
@@ -1347,6 +1359,23 @@ def goldens():
               details={"con_store_recovered": {"poisoned_boot_id": BOOT_POISONED, "current_boot_id": BOOT_CURRENT,
                                                 "chain_index": 7}})
     g["kind-con-store-recovered"] = ev
+    # ... the enrollment refusals that write state (nv-stx3's rulings, 9 November 2026): a counted fingerprint
+    # mismatch (denied), an expiry observed by the redeem (denied), and a redeem's re-delivery (delivery 2)
+    for n, kind, name, action, actor, outcome, details in (
+            (74, K_ENROLLMENT_MISMATCH, "kind-con-enrollment-mismatch", DEVICE_AUTHORIZATIONS_APPROVE, admin,
+             {"denied": {"reason": "CON_FINGERPRINT_MISMATCH"}},
+             {"con_enrollment_mismatch": {**ids, "expected_fingerprint": FINGERPRINT_OTHER,
+                                          "presented_fingerprint": FINGERPRINT}}),
+            (75, K_ENROLLMENT_EXPIRED, "kind-con-enrollment-expired", DEVICE_AUTHORIZATIONS_REDEEM,
+             {"anonymous": {}}, {"denied": {"reason": "CON_AUTHORIZATION_EXPIRED"}},
+             {"con_enrollment_expired": {**ids, "observed_by": 3}}),
+            (76, K_ENROLLMENT_REDEEMED, "kind-con-enrollment-redeemed-redelivery", DEVICE_AUTHORIZATIONS_REDEEM,
+             {"anonymous": {}}, {"succeeded": {}},
+             {"con_enrollment_redeemed": {**ids, "binding_id": CON_BINDING, "delivery": 2}})):
+        ev = base(n, kind)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(actor), action=action,
+                  request_id=REQ, claim_class=3, target=dict(device), outcome=outcome, details=details)
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1552,6 +1581,21 @@ def refusals(g):
              "digest", b"\x01" * 31),
             ("store-boot-same", "kind-con-store-recovered", "con_store_recovered", "current_boot_id", BOOT_POISONED),
             ("store-boot-short", "kind-con-store-recovered", "con_store_recovered", "poisoned_boot_id",
+             b"\x01" * 15),
+            ("approved-unrecognized-seventeen", "kind-con-enrollment-approved", "con_enrollment_approved",
+             "unrecognized_count", 17),
+            ("redeemed-delivery-zero", "kind-con-enrollment-redeemed", "con_enrollment_redeemed", "delivery", 0),
+            ("redeemed-delivery-three", "kind-con-enrollment-redeemed-redelivery", "con_enrollment_redeemed",
+             "delivery", 3),
+            ("mismatch-expected-ragged", "kind-con-enrollment-mismatch", "con_enrollment_mismatch",
+             "expected_fingerprint", b"\x01" * 31),
+            ("mismatch-presented-none", "kind-con-enrollment-mismatch", "con_enrollment_mismatch",
+             "presented_fingerprint", b""),
+            ("mismatch-dz-zero", "kind-con-enrollment-mismatch", "con_enrollment_mismatch", "authorization_id",
+             bytes(16)),
+            ("expired-observer-zero", "kind-con-enrollment-expired", "con_enrollment_expired", "observed_by", 0),
+            ("expired-observer-four", "kind-con-enrollment-expired", "con_enrollment_expired", "observed_by", 4),
+            ("expired-node-short", "kind-con-enrollment-expired", "con_enrollment_expired", "node_id",
              b"\x01" * 15)):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))

@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 786433, 786434, 983041"
+        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -660,6 +660,12 @@ pub mod audit_details {
         /// 0x000B001F `con.store.recovered` (SEAM-23).
         #[prost(message, tag = "720927")]
         ConStoreRecovered(super::ConStoreRecovered),
+        /// 0x000B0020 `con.enrollment.mismatch` (SEAM-23).
+        #[prost(message, tag = "720928")]
+        ConEnrollmentMismatch(super::ConEnrollmentMismatch),
+        /// 0x000B0021 `con.enrollment.expired` (SEAM-23).
+        #[prost(message, tag = "720929")]
+        ConEnrollmentExpired(super::ConEnrollmentExpired),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -1056,6 +1062,9 @@ pub struct ConEnrollmentApproved {
     /// 0-8 bytes, the delegated groups' SEAM-23 §3.5.3 codes (1-8), strictly ascending.
     #[prost(bytes = "vec", tag = "3")]
     pub action_groups: Vec<u8>,
+    /// 0-16: the distinct delegated names that are not §3.5.3 group names (they grant nothing).
+    #[prost(uint32, tag = "4")]
+    pub unrecognized_count: u32,
 }
 
 /// `ConEnrollmentDenied` (SEAM-23 §3.4.3).
@@ -1081,6 +1090,9 @@ pub struct ConEnrollmentRedeemed {
     /// 0 or 16 bytes, the `ConsoleBindingId` the console knows (empty until the card's HELLO names it).
     #[prost(bytes = "vec", tag = "3")]
     pub binding_id: Vec<u8>,
+    /// 1 first (the consumption), 2 redelivery (the stored credential re-delivered, INV-CON-06).
+    #[prost(uint32, tag = "4")]
+    pub delivery: u32,
 }
 
 /// `ConDeviceUpdated` (SEAM-23 §11 `S/registered-devices` PATCH).
@@ -1148,6 +1160,38 @@ pub struct ConStoreRecovered {
     /// The last C1 index replayed; 0 when none.
     #[prost(uint64, tag = "3")]
     pub chain_index: u64,
+}
+
+/// `ConEnrollmentMismatch` (SEAM-23 §3.4.3, §3.4.6; nv-stx3's shape, 9 November 2026). Fingerprints only, never key
+/// bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentMismatch {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 0 or 32 bytes: the administrator's `expected_fingerprint` as a v1 `NodeFingerprint` (empty when it is not one).
+    #[prost(bytes = "vec", tag = "3")]
+    pub expected_fingerprint: Vec<u8>,
+    /// 32 bytes, the card's v1 `NodeFingerprint`, as presented at create.
+    #[prost(bytes = "vec", tag = "4")]
+    pub presented_fingerprint: Vec<u8>,
+}
+
+/// `ConEnrollmentExpired` (SEAM-23 §3.4.7; nv-stx3's shape, 9 November 2026).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentExpired {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// The route that observed the transition: 1 approve, 2 deny, 3 redeem.
+    #[prost(uint32, tag = "3")]
+    pub observed_by: u32,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

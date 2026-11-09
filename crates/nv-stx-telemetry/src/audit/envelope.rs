@@ -331,6 +331,8 @@ const DETAILS: Shape = Shape {
         (kinds::CON_DEV_SESSION_CREATED, &LEAF),
         (kinds::CON_DEV_SESSION_OPERATION, &LEAF),
         (kinds::CON_STORE_RECOVERED, &LEAF),
+        (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
+        (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
@@ -417,6 +419,8 @@ fn member_number(d: &Details) -> u32 {
         Details::ConDevSessionCreated(_) => kinds::CON_DEV_SESSION_CREATED,
         Details::ConDevSessionOperation(_) => kinds::CON_DEV_SESSION_OPERATION,
         Details::ConStoreRecovered(_) => kinds::CON_STORE_RECOVERED,
+        Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
+        Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
@@ -959,7 +963,8 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                     && c.action_groups.iter().all(|b| (1..=8).contains(b))
                     && c.action_groups.windows(2).all(|w| w.first() < w.get(1)),
                 "details.action_groups",
-            )
+            )?;
+            ensure(c.unrecognized_count <= 16, "details.unrecognized_count")
         }
         Details::ConEnrollmentDenied(c) => {
             ensure(id16(&c.authorization_id), "details.authorization_id")?;
@@ -971,7 +976,8 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 c.binding_id.is_empty() || id16(&c.binding_id),
                 "details.binding_id",
-            )
+            )?;
+            ensure((1..=2).contains(&c.delivery), "details.delivery")
         }
         Details::ConDeviceUpdated(c) => {
             ensure(id16(&c.node_id), "details.node_id")?;
@@ -1009,6 +1015,23 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 id16(&c.current_boot_id) && c.current_boot_id != c.poisoned_boot_id,
                 "details.current_boot_id",
             )
+        }
+        Details::ConEnrollmentMismatch(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                opt_len(&c.expected_fingerprint, 32),
+                "details.expected_fingerprint",
+            )?;
+            ensure(
+                c.presented_fingerprint.len() == 32,
+                "details.presented_fingerprint",
+            )
+        }
+        Details::ConEnrollmentExpired(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure((1..=3).contains(&c.observed_by), "details.observed_by")
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;
