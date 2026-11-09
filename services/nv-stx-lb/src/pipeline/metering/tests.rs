@@ -335,6 +335,144 @@ fn b6_the_seal_line_carries_counts_and_never_a_bucket_principal_or_series_value(
     }
 }
 
+/// The (namespace, final, delta sum) of each sealed checkpoint, read back through `evidence::decode`.
+fn summary(sealed: &[SealedCheckpoint]) -> Vec<(NamespaceId, bool, u64)> {
+    sealed
+        .iter()
+        .map(|s| {
+            let delta = s
+                .parts
+                .iter()
+                .map(|b| match decode(b).expect("decodes").body {
+                    Some(Body::Counter(c)) => {
+                        assert_eq!(
+                            c.r#final, s.r#final,
+                            "the part carries the checkpoint's final"
+                        );
+                        c.series.iter().map(|x| x.delta).sum::<u64>()
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .sum();
+            (s.namespace, s.r#final, delta)
+        })
+        .collect()
+}
+
+/// SEAM-25 INV-BIL-04 (WP-D3-20 task 1 review HIGH) through `serve::close`, the orderly end `main` runs after the
+/// accept loop is dropped, on the service's own runtime (`build_runtime`, two workers). Two connection tasks are live
+/// at the stop: one is answering a request (a poll in progress, which no abort interrupts; it is counted at its
+/// terminal response 300 ms into the stop), the other an idle keep-alive connection waiting for its next request.
+/// PRESERVE: the answered request's count is in namespace NS's `final` checkpoint, and `close` is not held by the idle
+/// connection (it is aborted). DENY: before the fix the seal ran while the tasks still ran, and the count reached no
+/// checkpoint.
+#[test]
+fn inv_bil_04_final_is_sealed_only_after_every_connection_task_has_finished() {
+    let d = scratch("close");
+    let m = Arc::new(LbMetering::open(assignment(), &d, None).expect("start"));
+    let rt = nv_stx_runtime::service::build_runtime(
+        &nv_stx_runtime::service::RuntimeSpec::new("lb-close-test")
+            .with_worker_threads(core::num::NonZeroUsize::new(2).expect("2")),
+    )
+    .expect("runtime");
+    let (sealed, took) = rt.block_on(async {
+        let mut tasks = tokio::task::JoinSet::new();
+        let (answering, started) = tokio::sync::oneshot::channel::<()>();
+        let mm = Arc::clone(&m);
+        tasks.spawn(async move {
+            let _ = answering.send(());
+            // the answer is being computed when the stop comes: no await point before its count
+            std::thread::sleep(Duration::from_millis(300));
+            mm.count(
+                &facts(NS, 1),
+                Some(S3OperationId::GetObject),
+                Stage::Served,
+                200,
+            );
+        });
+        // an idle keep-alive connection: it never ends by itself
+        tasks.spawn(std::future::pending::<()>());
+        started
+            .await
+            .expect("harness: the request is being answered");
+        let t = Instant::now();
+        let sealed = crate::serve::close(&mut tasks, Some(&m)).await;
+        assert!(tasks.is_empty(), "every connection task was joined");
+        (sealed, t.elapsed())
+    });
+    let ns = NamespaceId::from_bytes(NS).expect("ns");
+    assert_eq!(
+        summary(&sealed),
+        vec![(ns, true, 1)],
+        "PRESERVE: the request answered during the stop is in NS's final checkpoint"
+    );
+    assert!(
+        took < Duration::from_secs(5),
+        "PRESERVE: an idle connection does not hold the stop: {took:?}"
+    );
+    assert!(
+        rt.block_on(crate::serve::close(
+            &mut tokio::task::JoinSet::new(),
+            Some(&m)
+        ))
+        .is_empty(),
+        "final is sealed once"
+    );
+}
+
+/// SEAM-25 INV-BIL-04 (the backstop): an add after the `final` seal reaches no checkpoint, so it is refused with a
+/// WARN line carrying the dropped count, at node scope, with no bucket, principal or series value; nothing more is
+/// sealed. PRESERVE: the same request before the seal is in the final checkpoint.
+#[test]
+fn inv_bil_04_an_add_after_the_final_seal_is_logged_never_lost_silently() {
+    let d = scratch("late");
+    let log = Arc::new(Capture::default());
+    let f = facts(NS, 9);
+    let (fin, after) = tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        let m = LbMetering::open(assignment(), &d, None).expect("start");
+        m.count(&f, Some(S3OperationId::GetObject), Stage::Served, 200);
+        let fin = m.drain();
+        let before = log.lines().len();
+        m.count(&f, Some(S3OperationId::GetObject), Stage::Served, 200);
+        m.count(&f, Some(S3OperationId::GetObject), Stage::Served, 200);
+        assert!(m.cut(false, true).is_empty(), "nothing sealed after final");
+        (fin, log.lines()[before..].to_vec())
+    });
+    let ns = NamespaceId::from_bytes(NS).expect("ns");
+    assert_eq!(
+        summary(&fin),
+        vec![(ns, true, 1)],
+        "PRESERVE: counted before the seal"
+    );
+    let warns: Vec<_> = after
+        .iter()
+        .filter(|l| l.contains("level=WARN") && l.contains("after the final checkpoint"))
+        .collect();
+    assert_eq!(warns.len(), 2, "DENY: each late add is logged: {after:#?}");
+    for (i, w) in warns.iter().enumerate() {
+        assert!(
+            w.contains("scope=\"node\"")
+                && w.contains("dropped=1;")
+                && w.contains(&format!("dropped_total={};", i + 1)),
+            "{w}"
+        );
+    }
+    let bucket = f.bucket.expect("bucket");
+    let principal = f.principal.expect("principal");
+    for l in &after {
+        for needle in [
+            bucket.to_text(),
+            hex(bucket.as_bytes()),
+            principal.to_text(),
+            hex(principal.as_bytes()),
+            ns.to_text(),
+        ] {
+            assert!(!l.contains(&needle), "DENY an id in a late-add line: {l}");
+        }
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

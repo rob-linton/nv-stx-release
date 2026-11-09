@@ -425,17 +425,19 @@ pub(crate) type FrontEnd = Arc<crate::pipeline::Pipeline>;
 #[cfg(not(feature = "provider-cp-021"))]
 pub(crate) type FrontEnd = Infallible;
 
-/// The accept loop of `lb.s3`. It never returns: the caller drops it (closing the listener and every connection, whose
-/// tasks the `JoinSet` owns) when the session ends or a stop signal arrives. With `front`, each connection is the S3
-/// front end's ([`crate::pipeline::connection`]); without it, #608's not-ready 503 ([`respond::connection`]).
+/// The accept loop of `lb.s3`. It never returns: the caller drops it (closing the listener, so nothing more is
+/// accepted) when the session ends or a stop signal arrives, then ends the connections, whose tasks are in `tasks`
+/// (the caller's set, so they outlive the loop): with CP-021 through [`close`], otherwise by dropping the set. With
+/// `front`, each connection is the S3 front end's ([`crate::pipeline::connection`]); without it, #608's not-ready 503
+/// ([`respond::connection`]).
 pub(crate) async fn run(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
     front: Option<FrontEnd>,
+    tasks: &mut JoinSet<()>,
 ) -> Infallible {
     let gate = gate::Gate::new(limits);
-    let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             // finished connections are reaped as they end, so the set holds live connections only
@@ -488,6 +490,20 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+/// The orderly end of `lb.s3`, after [`run`] was dropped (the listener closed): every connection task in `tasks` is
+/// aborted and joined, as dropping the set would, but awaited, so none still runs; only then does the producer seal
+/// its `final` checkpoints (SEAM-25 §3.9 rule 3), which are returned. A request whose answer was being computed when
+/// the stop came is counted before the seal; an aborted one was never answered and is not counted.
+#[cfg(feature = "provider-cp-021")]
+pub(crate) async fn close(
+    tasks: &mut JoinSet<()>,
+    metering: Option<&crate::pipeline::metering::LbMetering>,
+) -> Vec<nv_stx_billing::producer::SealedCheckpoint> {
+    // SEAM-25 INV-BIL-04: final is sealed only after every connection task has finished
+    tasks.shutdown().await;
+    metering.map_or_else(Vec::new, crate::pipeline::metering::LbMetering::drain)
 }
 
 // The S3 front end's TLS tests (`pipeline/tests.rs`) reuse this module's fixture acceptor and client.

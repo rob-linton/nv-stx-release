@@ -180,6 +180,10 @@ pub(crate) struct LbMetering {
     forced: AtomicBool,
     /// Adds refused after a forced seal (B3), for the rate-limited warning.
     refused: AtomicU64,
+    /// The `final` checkpoints are sealed (the drain ran): no later add can reach a checkpoint of this epoch.
+    sealed_final: AtomicBool,
+    /// Adds refused because they came after the `final` seal, for their warning.
+    after_final: AtomicU64,
     stop: Stop,
 }
 
@@ -222,6 +226,8 @@ impl LbMetering {
             }),
             forced: AtomicBool::new(false),
             refused: AtomicU64::new(0),
+            sealed_final: AtomicBool::new(false),
+            after_final: AtomicU64::new(0),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
         };
         let (now, _) = me.now();
@@ -294,6 +300,22 @@ impl LbMetering {
             binding: None,
             meter,
         };
+        if self.sealed_final.load(Ordering::Acquire) {
+            // SEAM-25 INV-BIL-04: an add after the `final` seal would reach no checkpoint; it is refused and logged,
+            // never lost silently (node scope: the running total only, no bucket, principal or series value)
+            let dropped = self
+                .after_final
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::warn!(
+                scope = "node",
+                producer_kind = "LbRelay",
+                dropped = 1u64,
+                dropped_total = dropped,
+                "lb metering: a request was counted after the final checkpoint was sealed; it was served and not counted"
+            );
+            return;
+        }
         if let Err(full) = self.set.add(&key, 1) {
             // SEAM-25 INV-BIL-19: owner ruling B3, while disabled, a full reserve forces one seal per period and never refuses
             if !self.forced.swap(true, Ordering::AcqRel) {
@@ -374,6 +396,7 @@ impl LbMetering {
         c.last_monotonic_ms = mono;
         if fin {
             c.drained = true;
+            self.sealed_final.store(true, Ordering::Release);
         }
         if periodic {
             self.forced.store(false, Ordering::Release);
@@ -381,14 +404,16 @@ impl LbMetering {
         sealed
     }
 
-    /// The graceful end: stops the period task and seals `final` for every namespace seen (§3.9 rule 3). Once only.
-    pub(crate) fn drain(&self) {
+    /// The graceful end: stops the period task and seals `final` for every namespace seen (§3.9 rule 3), returning
+    /// those checkpoints (empty after the first drain). Once only. The caller has ended every counting task first
+    /// ([`crate::serve::close`]).
+    pub(crate) fn drain(&self) -> Vec<SealedCheckpoint> {
         {
             let (m, cv) = &*self.stop;
             *lock(m) = true;
             cv.notify_all();
         }
-        self.cut(true, false);
+        self.cut(true, false)
     }
 
     /// Starts the period task: a cut at every period boundary of the producer's time until [`LbMetering::drain`].

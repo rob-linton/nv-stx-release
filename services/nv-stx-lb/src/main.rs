@@ -426,7 +426,15 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
             // WP-D3-20 task 1: held here so the orderly end below seals `final` (SEAM-25 §3.9 rule 3)
             let metering = front.metering.clone();
-            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
+            // the connection tasks outlive the accept loop, so the orderly end can join them before the seal
+            let mut connections = tokio::task::JoinSet::new();
+            let serving = serve::run(
+                bound,
+                listener.acceptor.clone(),
+                start.serve,
+                Some(front),
+                &mut connections,
+            );
             let (me, ins, params) = (&id, &inputs, &start.session);
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
@@ -527,28 +535,39 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 stop.await;
                 let _ = stop_tx.send(true);
             };
-            tokio::pin!(supervise, serving, stop_all);
-            let mut stopping = false;
-            let (h, withdraw) = loop {
-                tokio::select! {
-                    h = &mut supervise => break h,
-                    never = &mut serving => match never {},
-                    () = &mut stop_all, if !stopping => stopping = true,
+            // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
+            let h = {
+                tokio::pin!(supervise, serving, stop_all);
+                let mut stopping = false;
+                let (h, withdraw) = loop {
+                    tokio::select! {
+                        h = &mut supervise => break h,
+                        never = &mut serving => match never {},
+                        () = &mut stop_all, if !stopping => stopping = true,
+                    }
+                };
+                if withdraw {
+                    // per SEAM-19 §3.12, no READY without a session: STOPPING=1 withdraws it before the exit (75)
+                    notify_stopping(&notifier);
                 }
+                h
             };
-            if withdraw {
-                // per SEAM-19 §3.12, no READY without a session: STOPPING=1 withdraws it before the exit (75)
-                notify_stopping(&notifier);
-            }
-            // the producer's epoch ends gracefully with the process: one `final` checkpoint per namespace seen
-            if let Some(m) = &metering {
-                m.drain();
-            }
+            // the producer's epoch ends gracefully with the process: every connection task ended, then one `final`
+            // checkpoint per namespace seen (review HIGH: sealed while connections still ran, a late count was lost)
+            let _final = serve::close(&mut connections, metering.as_deref()).await;
             h
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {
-            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, None);
+            // no producer without CP-021: dropping the set at the end aborts every connection
+            let mut connections = tokio::task::JoinSet::new();
+            let serving = serve::run(
+                bound,
+                listener.acceptor.clone(),
+                start.serve,
+                None,
+                &mut connections,
+            );
             tokio::select! {
                 h = session::hold(ready, stop) => h,
                 never = serving => match never {},
