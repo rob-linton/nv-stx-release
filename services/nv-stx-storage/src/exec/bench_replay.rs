@@ -410,19 +410,17 @@ pub(crate) fn replay_namespace_quarantining(
         if current {
             out.current = out.current.saturating_add(1);
             out.fast = out.fast.saturating_add(1);
-            if !fed {
-                if let Ok(n) = named(&m) {
-                    match carrier_context(live, &m, &n, deadline) {
-                        Ok(ctx) => {
-                            port.seen(&ctx, n.bucket, &n.key);
-                            fed = true;
-                        }
-                        // the next current carrier tries; a namespace none can serve waits for its next commit (F)
-                        Err(_) => tracing::warn!(
-                            namespace = %live.scope.namespace,
-                            "BENCH REPLAY: no context for a current carrier; its feeds are not told of the namespace by it"
-                        ),
+            if !fed && let Ok(n) = named(&m) {
+                match carrier_context(live, &m, &n, deadline) {
+                    Ok(ctx) => {
+                        port.seen(&ctx, n.bucket, &n.key);
+                        fed = true;
                     }
+                    // the next current carrier tries; a namespace none can serve waits for its next commit (F)
+                    Err(_) => tracing::warn!(
+                        namespace = %live.scope.namespace,
+                        "BENCH REPLAY: no context for a current carrier; its feeds are not told of the namespace by it"
+                    ),
                 }
             }
             continue;
