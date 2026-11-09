@@ -537,3 +537,30 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
     );
     scope_violation(refuse_grant_scope(&s), "a restricted purpose");
 }
+
+/// DENY (k): the typed range read (`GuardedTxn::scan`) asks the gate by the record's own family, as the named range
+/// reads do: under either grant purpose ObjectHead 0x10 and PluginBinding 0x80 (the two `ScanKey` families), and
+/// ObjectVersion 0x11 and Job 0x82 (point reads only), are `MD_SCOPE_VIOLATION`. PRESERVE: OutboxEvent 0x70 under both,
+/// JobQueueIndex 0x83 under FeedDelivery only, and every family under an ungated purpose.
+#[test]
+fn s625f_k_the_typed_scan_is_gated_by_its_records_family() {
+    use crate::records::plugin_binding::PluginBinding;
+    for purpose in [ScopePurpose::OutboxScan, ScopePurpose::FeedDelivery] {
+        let g = ScopeGate::new(&scope(purpose, 2)).unwrap();
+        scope_violation(g.scan_of::<ObjectHead>(), "0x10 scan");
+        scope_violation(g.scan_of::<PluginBinding>(), "0x80 scan");
+        scope_violation(g.scan_of::<ObjectVersion>(), "0x11 scan");
+        scope_violation(g.scan_of::<Job>(), "0x82 scan");
+        g.scan_of::<OutboxEvent>().unwrap();
+    }
+    let feed = ScopeGate::new(&scope(ScopePurpose::FeedDelivery, 2)).unwrap();
+    feed.scan_of::<JobQueueEntry>().unwrap();
+    let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
+    scope_violation(
+        outbox.scan_of::<JobQueueEntry>(),
+        "0x83 scan under OutboxScan",
+    );
+    let io = ScopeGate::new(&scope(ScopePurpose::ObjectIo, 2)).unwrap();
+    io.scan_of::<ObjectHead>().unwrap();
+    io.scan_of::<PluginBinding>().unwrap();
+}

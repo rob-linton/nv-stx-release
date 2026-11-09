@@ -28,7 +28,7 @@ capabilities = ["dep:nv-stx-auth", "nv-stx-auth/mint"]
 test-doubles = []
 # Option (A) (small-put-parity-replay.md §4): `authority::mint_recovery_context`, the context option (A)'s crash
 # replay publishes an acknowledged PUT under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled
-# only by its data path (`bed-config-source`)
+# only by its `data-path` feature (in storage's `default`, `generic` and `bed-config-source`; P1 of the product data path)
 recovery-mint = []
 # S6.25 (F) (SEAM-14 ruling of 9 November 2026): `authority::mint_outbox_scan_grant` and
 # `authority::revalidate_outbox_scan`, the sealed read-only grant an idle namespace's outbox is delivered under after a
