@@ -2667,10 +2667,12 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
  "serde",
  "serde_json",
 ]
