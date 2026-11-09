@@ -641,7 +641,14 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    let rows = t.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+    let rows = super::reclaim::outbox_after_or_reset(
+        t,
+        &ck.consumer_id,
+        partition,
+        acked,
+        MAX_OUTBOX_READ,
+    )
+    .await?;
     let full = rows.len() >= MAX_OUTBOX_READ as usize;
     let wanted = event_type(EventClass::ObjectCommitted);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();

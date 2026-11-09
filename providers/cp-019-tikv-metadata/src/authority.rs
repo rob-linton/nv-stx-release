@@ -51,8 +51,8 @@ use nv_stx_metadata::authority::{
     MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnOptions,
     VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
-    check_outbox_run, conflict, heads_after_range, index_definitions_after_range,
-    outbox_after_range,
+    check_outbox_run, conflict, feed_gap, heads_after_range, index_definitions_after_range,
+    outbox_after_range, outbox_leading_gap,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -2023,6 +2023,29 @@ impl TikvTxn<'_> {
         Ok(fresh)
     }
 
+    /// At most `limit` OutboxEvent `0x70` rows of `[start, end)`, a range the caller built under this transaction's
+    /// scope (INV-MD-07), read at the start timestamp; every row passes the §3.5 owner check (INV-MD-05).
+    async fn outbox_scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError> {
+        let pairs = self
+            .txn
+            .scan(start..end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut run = Vec::new();
+        for p in pairs {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            let k = Vec::<u8>::from(k);
+            let event = decode::<OutboxEvent>(&self.scope, &k, &v)?.record;
+            run.push((OutboxEventKey::decode_under(&self.scope, &k)?, event));
+        }
+        Ok(run)
+    }
+
     /// `get_fenced`'s keys: `k`'s, the scope's NamespaceFence key, and the read set (the fence, then `k` unless it is
     /// the fence itself).
     fn fenced_keys<R: Record>(&self, k: &R::Key) -> Result<FencedKeys, MdError> {
@@ -2496,20 +2519,37 @@ impl GuardedTxn for TikvTxn<'_> {
         // SEAM-03 INV-MD-07: one partition of this transaction's own 0x70 range, built by the codec under its scope,
         // bounded by `limit` (INV-MD-08); read at the start timestamp, so it sees a gap-free prefix (INV-MD-31)
         let r = outbox_after_range(&self.scope, partition, after)?;
-        let pairs = self
-            .txn
-            .scan(r.start..r.end, limit)
-            .await
-            .map_err(|e| map_client_error(&e, None))?;
-        let mut run = Vec::new();
-        for p in pairs {
-            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
-            let k = Vec::<u8>::from(k);
-            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check before it is released
-            let event = decode::<OutboxEvent>(&self.scope, &k, &v)?.record;
-            run.push((OutboxEventKey::decode_under(&self.scope, &k)?, event));
+        let run = self.outbox_scan(r.start.clone(), r.end, limit).await?;
+        // SEAM-03 INV-MD-31: outbox retention (§3.12): a run past `after + 1` with nothing retained at or below `after` is a trimmed
+        // prefix (MD_FEED_GAP); with an older event still retained it is a hole, and `check_outbox_run` refuses it
+        if outbox_leading_gap(after, &run) {
+            let front = outbox_after_range(&self.scope, partition, 0)?;
+            if after == 0 || self.outbox_scan(front.start, r.start, 1).await?.is_empty() {
+                return Err(feed_gap());
+            }
         }
         check_outbox_run(partition, after, limit, &run)?;
+        Ok(run)
+    }
+
+    async fn outbox_from(
+        &mut self,
+        partition: u16,
+        from: u64,
+        limit: u32,
+    ) -> Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError> {
+        if limit == 0 || limit > MAX_OUTBOX_READ {
+            return Err(MdCodecError::KeyMalformed("outbox read limit outside 1..=256").into());
+        }
+        let Some(after) = from.checked_sub(1) else {
+            return Err(MdCodecError::KeyMalformed("outbox read from order 0").into());
+        };
+        // SEAM-03 INV-MD-07: the same partition range as `outbox_after`; the run is checked from its own first event
+        let r = outbox_after_range(&self.scope, partition, after)?;
+        let run = self.outbox_scan(r.start, r.end, limit).await?;
+        if let Some((k, _)) = run.first() {
+            check_outbox_run(partition, k.commit_order.saturating_sub(1), limit, &run)?;
+        }
         Ok(run)
     }
 

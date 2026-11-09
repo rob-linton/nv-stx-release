@@ -406,7 +406,7 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    let rows = t.outbox_after(partition, acked, PAGE).await?;
+    let rows = super::reclaim::outbox_after_or_reset(t, CONSUMER, partition, acked, PAGE).await?;
     let full = rows.len() >= PAGE as usize;
     let last = rows.last().map_or(acked, |(k, _)| k.commit_order);
     let wanted = event_type(EventClass::ObjectCommitted);

@@ -373,12 +373,39 @@ impl GuardedTxn for MemTxn<'_> {
         after: u64,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
+        let outbox = self.mem.outbox.lock().unwrap();
+        let page: Vec<_> = outbox
+            .range((partition, after + 1)..=(partition, u64::MAX))
+            .take(usize::try_from(limit).unwrap())
+            .map(|(_, v)| v.clone())
+            .collect();
+        // as CP-019: a run past `after + 1` with nothing retained at or below `after` is a trimmed prefix
+        let gap = nv_stx_metadata::authority::outbox_leading_gap(after, &page)
+            && outbox
+                .range((partition, 0)..=(partition, after))
+                .next()
+                .is_none();
+        drop(outbox);
+        async move {
+            if gap {
+                Err(nv_stx_metadata::authority::feed_gap())
+            } else {
+                Ok(page)
+            }
+        }
+    }
+    fn outbox_from(
+        &mut self,
+        partition: u16,
+        from: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
         let page: Vec<_> = self
             .mem
             .outbox
             .lock()
             .unwrap()
-            .range((partition, after + 1)..=(partition, u64::MAX))
+            .range((partition, from)..=(partition, u64::MAX))
             .take(usize::try_from(limit).unwrap())
             .map(|(_, v)| v.clone())
             .collect();
@@ -541,6 +568,14 @@ impl GuardedTxn for MemTxn<'_> {
                         rows.insert(k, (rev, b));
                     }
                     None => {
+                        // the retention trim deletes 0x70 rows, which this double keeps in its typed outbox
+                        if let Ok(ok) = OutboxEventKey::decode_under(&self.scope, &k) {
+                            self.mem
+                                .outbox
+                                .lock()
+                                .unwrap()
+                                .remove(&(ok.partition, ok.commit_order));
+                        }
                         rows.remove(&k);
                     }
                 }

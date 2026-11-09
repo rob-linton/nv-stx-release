@@ -2240,6 +2240,23 @@ pub fn check_outbox_run(
     Ok(())
 }
 
+/// §3.12 retention: whether an [`GuardedTxn::outbox_after`] run skips `after + 1`. An implementor that sees this
+/// checks whether any event of the partition at or below `after` is still retained. If none is, the events the
+/// consumer still needed were trimmed: [`feed_gap`]. If one is, the skip is a hole in retained events: corruption,
+/// left to [`check_outbox_run`]. A trim removes events from the front only, oldest first, so a trimmed prefix
+/// never leaves an older event behind.
+#[must_use]
+pub fn outbox_leading_gap(after: u64, run: &[(OutboxEventKey, outbox::OutboxEvent)]) -> bool {
+    run.first()
+        .is_some_and(|(k, _)| k.commit_order > after.saturating_add(1))
+}
+
+/// `MD_FEED_GAP`: the consumer is behind the retained outbox history (FPC §4.1, §3.12 retention). An optional
+/// consumer resets to the first retained event ([`GuardedTxn::outbox_from`]).
+pub fn feed_gap() -> MdError {
+    NvStxError::builder(nv_stx_errors::md::MD_FEED_GAP).build()
+}
+
 /// One event a mutation writes into its namespace's outbox, in its own transaction ([`GuardedTxn::emit`], §3.12). The
 /// event ID is kernel-minted (SEAM-02 0x0022: "Kernel, inserted by CP-019"): MD inserts it and draws none (INV-MD-59).
 #[derive(Clone)]
@@ -2811,7 +2828,9 @@ pub trait GuardedTxn: Send {
     /// # Errors
     /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a partition outside `0..P` or a `limit` of 0 or
     /// above [`MAX_OUTBOX_READ`]; the store's failure class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or
-    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode; `MD_FEED_GAP` ([`feed_gap`]) when the events after
+    /// `after` start past `after + 1` and no event at or below `after` is retained: the retention trim removed what
+    /// the consumer still needed ([`outbox_leading_gap`]).
     fn outbox_after(
         &mut self,
         partition: u16,
@@ -2820,6 +2839,26 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, outbox::OutboxEvent)>, MdError>> + Send
     {
         let _ = (partition, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// §3.12 retention: the first `limit` (≤ [`MAX_OUTBOX_READ`]) retained events of this namespace's `partition` with
+    /// `commit_order ≥ from` (≥ 1), in order, read (not locked) at the transaction's read timestamp. The run is
+    /// gap-free from its own first event, which may lie past `from`: a trimmed prefix is not an error here. The retention
+    /// trim reads the front of a partition through it, and an optional consumer answered `MD_FEED_GAP` resets to its
+    /// first event. Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a partition outside `0..P`, a `from` of 0 or a
+    /// `limit` of 0 or above [`MAX_OUTBOX_READ`]; the store's failure class; `MD_VALUE_MALFORMED` or
+    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode or a gap inside the run.
+    fn outbox_from(
+        &mut self,
+        partition: u16,
+        from: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(OutboxEventKey, outbox::OutboxEvent)>, MdError>> + Send
+    {
+        let _ = (partition, from, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this

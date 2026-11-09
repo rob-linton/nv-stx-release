@@ -1910,6 +1910,14 @@ fn t8_outbox_runs_are_gap_free_and_bodies_repeat_their_keys() {
         code(&check_outbox_run(4, 4, 3, &ok).unwrap_err()),
         md::MD_VALUE_MALFORMED
     );
+    // §3.12 retention: a run that starts past `after + 1` is a leading gap. With nothing retained at or below `after` it
+    // is a trimmed prefix (MD_FEED_GAP, decided by the implementor); with an older event retained it is a hole, which
+    // `check_outbox_run` still refuses as MALFORMED
+    assert!(outbox_leading_gap(2, &ok));
+    assert!(!outbox_leading_gap(4, &ok));
+    assert!(!outbox_leading_gap(4, &[]));
+    assert_eq!(malformed(&ok, 2, 3), md::MD_VALUE_MALFORMED);
+    assert_eq!(code(&feed_gap()), md::MD_FEED_GAP);
 }
 
 /// Slice 2c: the OutboxConsumer body round-trips through `Record` and refuses each `outbox.v1.proto` rule break; the
