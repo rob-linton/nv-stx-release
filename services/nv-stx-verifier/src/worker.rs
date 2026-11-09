@@ -14,7 +14,9 @@
 //! Slice 2 adds [`OP_SERVICE_POP`]: a service admission's role and its key's proof of possession (§3.12).
 
 use std::io::{Read, Write};
+#[cfg(feature = "dev-host-verifier")]
 use std::path::Path;
+#[cfg(feature = "dev-host-verifier")]
 use std::process::{Command, Stdio};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
@@ -359,7 +361,9 @@ pub(crate) fn run_worker() -> std::io::Result<()> {
 }
 
 /// Run `exe worker` with an empty environment and no inherited stdin, stdout or stderr except the two pipes, send
-/// `req` and read its reply (blocking).
+/// `req` and read its reply (blocking). Only `serve` starts a worker, so this exists only with `dev-host-verifier`
+/// (q74 (c)); the `worker` subcommand itself is in every build.
+#[cfg(feature = "dev-host-verifier")]
 pub(crate) fn call_worker(exe: &Path, req: &WorkerRequest) -> std::io::Result<WorkerReply> {
     let mut child = Command::new(exe)
         .arg("worker")

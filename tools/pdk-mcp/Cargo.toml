@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 nv-stx-mgmt-api = { workspace = true, features = ["client", "dev"] }
 nv-stx-config = { workspace = true }
+# WP-D1-15 slice 1: the MCP JSON-RPC messages, one per line on stdio, and the child's `--output json`. [library] and
+# already in the graph through nv-stx-mgmt-api; no new third-party crate
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -36,12 +36,12 @@ fn ct_tel_65_alarm_kinds_are_system_only_a1() {
         assert_eq!(k.name, name);
         assert_eq!(KindName(code).to_string(), name, "{name}: rendered name");
         assert_eq!(
-            k.stream,
-            Stream::Infrastructure,
+            k.streams,
+            &[Stream::Infrastructure],
             "{name}: system-only, never a namespace or tenant stream (§3.7 Integrity alarms)"
         );
-        assert_ne!(k.stream, Stream::Namespace, "{name}");
-        assert_ne!(k.stream, Stream::PerScope, "{name}");
+        assert!(!k.streams.contains(&Stream::Namespace), "{name}");
+        assert!(!k.streams.contains(&Stream::PerScope), "{name}");
         assert_eq!(k.requirement, Requirement::A1, "{name}");
         assert_eq!(k.owner_seam, "SEAM-14", "{name}");
         assert_eq!(
@@ -82,8 +82,8 @@ fn ct_tel_65_s3_access_kinds_unchanged() {
         let k = row(code);
         assert_eq!(k.name, name);
         assert_eq!(
-            k.stream,
-            Stream::Namespace,
+            k.streams,
+            &[Stream::Namespace],
             "{name}: still a namespace-stream kind"
         );
         assert_eq!(k.requirement, requirement, "{name}");

@@ -30,6 +30,19 @@ pub mod switches {
     pub static ASYNC_LOCKS_MET: AtomicU64 = AtomicU64::new(0);
     /// How many of those it resolved through the secondaries.
     pub static ASYNC_LOCKS_RESOLVED: AtomicU64 = AtomicU64::new(0);
+    /// #1521 kind-2 repro: when set, a pessimistic lock request names this key as its primary (and the transaction
+    /// takes it as its primary) without locking it, as if the client died before the primary's shard landed.
+    pub static PRIMARY_OVERRIDE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+    /// #1521 kind-2 repro: one line per CheckTxnStatus / ResolveLock the client sent, with TiKV's answer.
+    pub static RESOLVE_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    /// Patch 0007 review M1 repro: when not empty, a 2PC prewrite lands one listed key per wave, in this order
+    /// (mutations not listed ride with the last wave), as if each key's region answered late; wave `i` is sent once
+    /// `PREWRITE_GATE` reaches `i`, and `PREWRITE_WAVES_SENT` counts the waves TiKV accepted.
+    pub static PREWRITE_WAVES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+    /// The highest prewrite wave that may be sent.
+    pub static PREWRITE_GATE: AtomicU64 = AtomicU64::new(0);
+    /// How many prewrite waves TiKV accepted.
+    pub static PREWRITE_WAVES_SENT: AtomicU64 = AtomicU64::new(0);
 }
 
 #[cfg(feature = "nvstx-test-hooks")]
@@ -87,4 +100,124 @@ pub(crate) fn count_async_lock_met() {
 pub(crate) fn count_async_lock_resolved() {
     #[cfg(feature = "nvstx-test-hooks")]
     switches::ASYNC_LOCKS_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// #1521 kind-2 repro: the primary a pessimistic lock request names instead of its first key (test hooks only).
+pub(crate) fn primary_override() -> Option<Vec<u8>> {
+    #[cfg(feature = "nvstx-test-hooks")]
+    return switches::PRIMARY_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    None
+}
+
+/// Patch 0007 review M1 repro: the keys a 2PC prewrite lands one per wave (empty: one prewrite, as upstream).
+pub(crate) fn prewrite_waves() -> Vec<Vec<u8>> {
+    #[cfg(feature = "nvstx-test-hooks")]
+    return switches::PREWRITE_WAVES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    Vec::new()
+}
+
+/// Waits (bounded, 5 min) until prewrite wave `i` may be sent; false when the gate never opened.
+#[allow(unused_variables)]
+pub(crate) async fn prewrite_wave_gate(i: u64) -> bool {
+    #[cfg(feature = "nvstx-test-hooks")]
+    for _ in 0..6000 {
+        if switches::PREWRITE_GATE.load(std::sync::atomic::Ordering::Relaxed) >= i {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    #[cfg(feature = "nvstx-test-hooks")]
+    return false;
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    true
+}
+
+/// Counts one prewrite wave TiKV accepted.
+pub(crate) fn prewrite_wave_sent() {
+    #[cfg(feature = "nvstx-test-hooks")]
+    switches::PREWRITE_WAVES_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The shape of a client error for the resolve log: variants and which key-error fields are set, never key bytes.
+pub(crate) fn error_label(e: &crate::Error) -> String {
+    use crate::Error as E;
+    match e {
+        E::KeyError(k) => {
+            let mut f = Vec::new();
+            if k.locked.is_some() {
+                f.push("locked");
+            }
+            if k.conflict.is_some() {
+                f.push("conflict");
+            }
+            if k.txn_not_found.is_some() {
+                f.push("txn_not_found");
+            }
+            if !k.retryable.is_empty() {
+                f.push("retryable");
+            }
+            if !k.abort.is_empty() {
+                f.push("abort");
+            }
+            if k.already_exist.is_some() {
+                f.push("already_exist");
+            }
+            if k.deadlock.is_some() {
+                f.push("deadlock");
+            }
+            if k.commit_ts_expired.is_some() {
+                f.push("commit_ts_expired");
+            }
+            if k.txn_lock_not_found.is_some() {
+                f.push("txn_lock_not_found");
+            }
+            if k.primary_mismatch.is_some() {
+                f.push("primary_mismatch");
+            }
+            if k.assertion_failed.is_some() {
+                f.push("assertion_failed");
+            }
+            format!("KeyError{f:?}")
+        }
+        E::PessimisticLockError {
+            inner,
+            success_keys,
+        } => format!(
+            "PessimisticLockError(success_keys={}, {})",
+            success_keys.len(),
+            error_label(inner)
+        ),
+        E::MultipleKeyErrors(v) => format!(
+            "MultipleKeyErrors[{}]",
+            v.iter().map(error_label).collect::<Vec<_>>().join(", ")
+        ),
+        E::ExtractedErrors(v) => format!(
+            "ExtractedErrors[{}]",
+            v.iter().map(error_label).collect::<Vec<_>>().join(", ")
+        ),
+        E::ResolveLockError(v) => format!("ResolveLockError({} live)", v.len()),
+        E::TxnNotFound(_) => "TxnNotFound".to_owned(),
+        other => format!("{other:?}")
+            .split(['(', ' ', '{'])
+            .next()
+            .unwrap_or("?")
+            .to_owned(),
+    }
+}
+
+/// #1521 kind-2 repro: records one resolution step (test hooks only).
+#[allow(unused_variables)]
+pub(crate) fn resolve_log(line: impl FnOnce() -> String) {
+    #[cfg(feature = "nvstx-test-hooks")]
+    if let Ok(mut g) = switches::RESOLVE_LOG.lock() {
+        g.push(line());
+    }
 }

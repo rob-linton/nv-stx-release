@@ -151,6 +151,12 @@ impl Packages {
     fn part(&self, id: &str) -> PathBuf {
         self.uploads.join(format!("{id}.part"))
     }
+
+    /// The cached bytes' path of the `sha256:<hex>` digest `artifact` (WP-D1-02: the deployment executor re-reads them);
+    /// `None` for a digest that is not one.
+    pub(crate) fn cache_file(&self, artifact: &str) -> Option<PathBuf> {
+        digest_hex(artifact).map(|h| self.cache.join(format!("{h}.nvx")))
+    }
 }
 
 /// The body cap of `method` `target`: a chunk's, or `None` for the router's default.
@@ -230,7 +236,7 @@ async fn blocking(f: impl FnOnce() -> Answer + Send + 'static) -> Answer {
 }
 
 /// The one `Idempotency-Key` (SEAM-20 §3.14).
-fn one_key(head: &Head) -> Result<String, ErrorCode> {
+pub(super) fn one_key(head: &Head) -> Result<String, ErrorCode> {
     match head.all("idempotency-key").as_slice() {
         [] => Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
         [one] => idempotency(one)

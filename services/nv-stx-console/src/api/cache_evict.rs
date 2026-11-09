@@ -103,7 +103,11 @@ fn evict(c: &Console, artifact: &str, actor: &str) -> Answer {
             target_principal: None,
             action: Some(AUDIT_PACKAGE_EVICTED_ACTION),
         };
-        Ok((vec![Rec::CacheEvicted(eviction), Rec::Audit(audit)], ()))
+        // interim: con.package.evicted (0x000B0015) has no registered C1 kind yet
+        Ok((
+            vec![Rec::CacheEvicted(eviction), Rec::InterimAudit(audit)],
+            (),
+        ))
     });
     // SEAM-17 INV-MGT-07: no 200 before the batch is durable; a store failure or an outcome-unknown leaves the file
     if let Err(e) = done {

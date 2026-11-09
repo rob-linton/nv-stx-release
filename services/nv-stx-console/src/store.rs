@@ -21,12 +21,21 @@
 //! - `0xC00B` `enrollment_grant` (upsert by `eg`; WP-D1-01 task 4): an unattended enrollment grant's metadata and
 //!   consumption state (SEAM-23 §3.4.5, content SEAM-13 §3.6 rule 7), with the SHA-256 of its signed bytes; the signed
 //!   bytes themselves are never stored, JSON.
-//! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
-//!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
 //! - `0xC00D` `package_cache` (upsert by artifact digest; WP-D1-14 slice 7, both roles): a cached `.nvx` artifact
 //!   (SEAM-23 §3.16.4) and its target-independent precheck (§3.16.3), JSON. The bytes are `packages/cache/<hex>.nvx`,
 //!   made durable and renamed into place before this record commits; a file with no record is removed at start.
+//! - `0xC00E` `deployment_job` (upsert by `dj`; WP-D1-02 slice 1): a deployment job's frozen spec (one digest, one
+//!   card, the action), its state and how it was created (SEAM-23 §3.18.1), JSON.
+//! - `0xC00F` `device_rollout` (upsert by (`dj`, `node_id`); WP-D1-02 slice 1): one card's §3.18.2 rollout state in a
+//!   job, its wait reason or error code and the card's upload session, JSON.
+//! - `0xC00C` `audit` (append): the console's C1 audit stream (SEAM-18 §3.7; WP-D1-01 C1a, nv-stx3's rulings of 8
+//!   November 2026), each record written in the same batch as the change it records, before the answer. Payload v2:
+//!   `index u64 ‖ prev [32] ‖ event`, one canonical SEAM-18 `AuditEvent` on stream C1, the index assigned at write
+//!   (from 1, strictly increasing, never reused; next = the highest stored + 1) and the records hash-chained (`prev` =
+//!   SHA-256 of the previous payload; a broken chain fails the open). Payload v1 is the legacy interim JSON of WP-D1-01
+//!   task 4 (a development bed only): read explicitly as legacy, never written again, never a C1 event. Every other
+//!   family is payload v1. No secret, grant bytes or credential.
 //! - `0xC014` `cache_evicted` (append; WP-D3-29): removes the `0xC00D` entry of one artifact digest
 //!   ([`cache_evict`]), JSON. A later `0xC00D` for the digest adds the entry again.
 //!
@@ -59,10 +68,11 @@ mod enrollment;
 pub(crate) mod groups;
 pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
 pub(crate) use enrollment::{
-    AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
-    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DevArtifact, DevBuild, DevBundle,
-    DevSession, DevSessionState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
-    OsAction, OsActionKind, PendingDelegation, Rec, RegisteredDevice, TxnError,
+    AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
+    CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
+    DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevSession,
+    DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant, GrantState,
+    OsAction, OsActionKind, PendingDelegation, Rec, ReceiptState, RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -96,16 +106,23 @@ pub(crate) const REC_AUDIT: u16 = 0xC00C;
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
 /// A package-cache entry (SEAM-23 §3.16.4; JSON payload, WP-D1-14 slice 7), upserted by artifact digest.
 pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
+/// A deployment job (SEAM-23 §3.18.1 `deployment_job`, upsert by `dj`; JSON payload, WP-D1-02 slice 1).
+pub(crate) const REC_DEPLOYMENT_JOB: u16 = 0xC00E;
+/// One card's rollout in a job (SEAM-23 §3.18.2 `device_rollout`, upsert by (`dj`, `node_id`); JSON payload).
+pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
 /// A package-cache eviction (SEAM-23 §3.16.4; JSON payload, WP-D3-29): removes the `0xC00D` entry of its digest.
 pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
 /// The only payload version slice 1 writes or reads.
-const PAYLOAD_V1: u16 = 1;
-/// The role byte of a PDK console (SEAM-23 console role).
+use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
+/// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
+pub(crate) const ROLE_PRODUCTION: u8 = 0;
+/// The role byte of a PDK console (SEAM-23 `console_role` code 1).
 pub(crate) const ROLE_PDK: u8 = 1;
 
 /// The `console_role` wire name of role byte `role` (SEAM-23: `production` | `pdk`). Only [`ROLE_PDK`] is `pdk`: any
 /// other byte reads as `production`, the role that never serves `/dev/v1`, so an unknown role is never presented as a
-/// development console. [`decode_identity`] admits only a PDK console today.
+/// development console. [`decode_identity`] admits only [`ROLE_PRODUCTION`] and [`ROLE_PDK`], so a stored identity
+/// only ever reaches this with a known byte.
 pub(crate) fn role_name(role: u8) -> &'static str {
     if role == ROLE_PDK {
         "pdk"
@@ -308,7 +325,8 @@ fn decode_identity(p: &[u8]) -> Option<Identity> {
     let role = c.u8()?;
     let console_id = ConsoleId::from_bytes(c.id()?).ok()?;
     let realm = RealmId::from_bytes(c.id()?).ok()?;
-    (c.0.is_empty() && role == ROLE_PDK).then_some(Identity {
+    // D329a-R2: production or pdk; any other byte fails the open (unknown is refused, never read as production)
+    (c.0.is_empty() && matches!(role, ROLE_PRODUCTION | ROLE_PDK)).then_some(Identity {
         role,
         console_id,
         realm,
@@ -446,7 +464,8 @@ impl ConsoleStore {
             if f.seq != expect_seq
                 || f.flags & !(FLAG_BATCH_START | FLAG_BATCH_END) != 0
                 || starts != batch.is_empty()
-                || f.payload_version != PAYLOAD_V1
+                || !(f.payload_version == PAYLOAD_V1
+                    || (f.payload_version == PAYLOAD_C1 && f.record_type == REC_AUDIT))
             {
                 return Err(ConsoleStoreError::Damaged(
                     "frame out of order, outside a batch or of another version",
@@ -481,10 +500,12 @@ impl ConsoleStore {
                             | REC_AUDIT
                             | REC_DEVICE_GROUP
                             | REC_PACKAGE_CACHE
+                            | REC_DEPLOYMENT_JOB
+                            | REC_DEVICE_ROLLOUT
                             | REC_CACHE_EVICTED,
                             true,
                         ) => enrollment.apply(
-                            Rec::decode(f.record_type, &f.payload)
+                            Rec::decode(f.record_type, f.payload_version, &f.payload)
                                 .ok_or(ConsoleStoreError::Damaged("enrollment record"))?,
                         ),
                         // a second identity, a record before the identity, or a type this build does not know (all
@@ -500,6 +521,10 @@ impl ConsoleStore {
             return Err(ConsoleStoreError::Damaged("torn batch"));
         }
         let identity = identity.ok_or(ConsoleStoreError::Damaged("no identity record"))?;
+        // the C1 records are one hash chain (SEAM-18 OD-TEL-22 (a), C1a)
+        if !enrollment.c1_chained() {
+            return Err(ConsoleStoreError::Damaged("C1 audit chain"));
+        }
         let file = OpenOptions::new().append(true).open(&path)?;
         Ok(Arc::new(Self {
             identity,
@@ -541,6 +566,16 @@ impl ConsoleStore {
         if recs.is_empty() {
             return Ok(answer);
         }
+        // the batch's C1 records continue the chain (index and link from the state), else nothing is written
+        let mut link = s.enrollment.c1_next();
+        for r in &recs {
+            if let Rec::C1(c) = r {
+                if (c.index, c.prev) != link {
+                    return Err(TxnError::Store(StoreError::Unavailable));
+                }
+                link = (c.index.saturating_add(1), c.digest());
+            }
+        }
         if s.broken {
             return Err(TxnError::Store(StoreError::Unavailable));
         }
@@ -554,13 +589,13 @@ impl ConsoleStore {
             if i + 1 == n {
                 flags |= FLAG_BATCH_END;
             }
-            let (record_type, payload) =
+            let (record_type, payload_version, payload) =
                 r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?;
             let frame = Frame {
                 flags,
                 seq: s.next_seq.saturating_add(i as u64),
                 record_type,
-                payload_version: PAYLOAD_V1,
+                payload_version,
                 payload,
             }
             .encode()
@@ -583,6 +618,30 @@ impl ConsoleStore {
     }
 
     /// The console's identity.
+    /// This console's `ConsoleId` bytes: the producer of its C1 audit records.
+    /// Appends one raw single-frame batch at the next sequence number, bypassing every check: how a test plants a
+    /// legacy or a damaged record.
+    #[cfg(test)]
+    pub(crate) fn append_raw(&self, record_type: u16, payload_version: u16, payload: Vec<u8>) {
+        let mut s = self.state.lock().unwrap();
+        let bytes = Frame {
+            flags: FLAG_BATCH_START | FLAG_BATCH_END,
+            seq: s.next_seq,
+            record_type,
+            payload_version,
+            payload,
+        }
+        .encode()
+        .unwrap();
+        s.file.write_all(&bytes).unwrap();
+        s.file.sync_data().unwrap();
+        s.next_seq += 1;
+    }
+
+    pub(crate) const fn console_id_bytes(&self) -> [u8; 16] {
+        *self.identity.console_id.as_bytes()
+    }
+
     pub(crate) const fn identity(&self) -> Identity {
         self.identity
     }
@@ -600,6 +659,104 @@ impl ConsoleStore {
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
             .map(|a| (a.login.clone(), a.generation)))
+    }
+
+    /// Changes the active administrator `principal`'s password (C1c, `POST /v1/me/login-credentials`): one durable batch
+    /// of its `0xC002` record (the new `verifier`, the generation after `expected`, `must_change` cleared) and the C1
+    /// records `audit` builds from the state, so the change and its record are written together or not at all. The
+    /// generation advance ends every session of the principal (SEAM-14 §3.7 `session_generation`).
+    ///
+    /// # Errors
+    /// [`TxnError::Refused`] with `AUZ_STALE_GENERATION` when the administrator is no longer active at `expected` (a
+    /// concurrent change), or `audit`'s code; [`TxnError::Store`] when the batch is refused or its outcome unknown.
+    pub(crate) fn change_admin_password(
+        &self,
+        principal: PrincipalId,
+        expected: CredentialGeneration,
+        verifier: PhcString,
+        audit: impl FnOnce(&Enrollment, CredentialId) -> Result<Vec<Rec>, nv_stx_errors::ErrorCode>,
+    ) -> Result<(), TxnError<nv_stx_errors::ErrorCode>> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let current = s
+            .admins
+            .iter()
+            .find(|a| {
+                a.principal_id == principal
+                    && a.generation == expected
+                    && a.state == CredentialState::Active
+            })
+            .cloned()
+            .ok_or(TxnError::Refused(nv_stx_errors::auz::AUZ_STALE_GENERATION))?;
+        let generation = expected
+            .next()
+            .map_err(|_| TxnError::Refused(nv_stx_errors::auz::AUZ_STALE_GENERATION))?;
+        let updated = Admin {
+            verifier,
+            generation,
+            must_change: false,
+            ..current
+        };
+        let recs = audit(&s.enrollment, updated.credential_id).map_err(TxnError::Refused)?;
+        // the C1 records continue the chain, else nothing is written
+        let mut link = s.enrollment.c1_next();
+        for r in &recs {
+            let Rec::C1(c) = r else {
+                return Err(TxnError::Store(StoreError::Unavailable));
+            };
+            if (c.index, c.prev) != link {
+                return Err(TxnError::Store(StoreError::Unavailable));
+            }
+            link = (c.index.saturating_add(1), c.digest());
+        }
+        if s.broken {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        let mut frames = vec![(
+            REC_ADMIN,
+            PAYLOAD_V1,
+            encode_admin(&updated).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
+        )];
+        for r in &recs {
+            frames.push(r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?);
+        }
+        let n = frames.len();
+        let mut bytes = Vec::new();
+        for (i, (record_type, payload_version, payload)) in frames.into_iter().enumerate() {
+            let mut flags = 0;
+            if i == 0 {
+                flags |= FLAG_BATCH_START;
+            }
+            if i + 1 == n {
+                flags |= FLAG_BATCH_END;
+            }
+            let frame = Frame {
+                flags,
+                seq: s.next_seq.saturating_add(i as u64),
+                record_type,
+                payload_version,
+                payload,
+            }
+            .encode()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+            bytes.extend_from_slice(&frame);
+        }
+        if s.file
+            .write_all(&bytes)
+            .and_then(|()| s.file.sync_data())
+            .is_err()
+        {
+            s.broken = true;
+            return Err(TxnError::Store(StoreError::OutcomeUnknown));
+        }
+        s.next_seq = s.next_seq.saturating_add(n as u64);
+        apply_admin(&mut s.admins, updated);
+        for r in recs {
+            s.enrollment.apply(r);
+        }
+        Ok(())
     }
 
     /// One administrator change under the store lock (WP-D1-01 T3): `f` reads every administrator and returns the
@@ -623,10 +780,12 @@ impl ConsoleStore {
         if s.broken {
             return Err(TxnError::Store(StoreError::Unavailable));
         }
-        let audit = Rec::Audit(audit);
-        let (audit_type, audit_payload) = audit
-            .encode()
-            .ok_or(TxnError::Store(StoreError::Unavailable))?;
+        // interim: con.admin.role_changed has no registered C1 kind yet, so this one record stays the v1 interim record
+        // (read as legacy); it moves onto the C1 path when SEAM-18 registers the kind
+        let (audit_type, audit_payload) = (
+            REC_AUDIT,
+            serde_json::to_vec(&audit).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
+        );
         let admin_payload =
             encode_admin(&admin).map_err(|_| TxnError::Store(StoreError::Unavailable))?;
         let mut bytes = Vec::new();
@@ -659,7 +818,7 @@ impl ConsoleStore {
         }
         s.next_seq = s.next_seq.saturating_add(2);
         apply_admin(&mut s.admins, admin.clone());
-        s.enrollment.apply(audit);
+        s.enrollment.apply(Rec::Audit(audit));
         Ok(Some(admin))
     }
 

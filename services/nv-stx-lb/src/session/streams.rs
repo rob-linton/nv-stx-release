@@ -217,6 +217,8 @@ enum Command {
         end_stream: bool,
         /// (P5-3d-2) A unary call's forwarded budget: storage must end the stream within it plus [`ANSWER_GRACE`].
         answer_within: Option<Duration>,
+        /// A Dispatch's stream: storage's answer is due soon, so the session polls for it after the REQUEST.
+        poll: bool,
         reply: oneshot::Sender<Result<(u64, mpsc::Receiver<Item>), OpenError>>,
     },
     Credit {
@@ -346,7 +348,9 @@ impl Client {
     }
 
     /// Opens a stream and sends `envelope` (an encoded `Envelope`) as its `REQUEST`; with `end_stream` the lb's half
-    /// closes on it. Returns once the frame is sent, or the refusal.
+    /// closes on it. Returns once the frame is sent, or the refusal. This is a Dispatch's open: after the REQUEST the
+    /// session polls briefly for storage's answer (`Sock::arm_poll`), which a META call ([`Client::open_unary`]) does
+    /// not.
     ///
     /// # Errors
     /// [`OpenError`]: the machine's refusal, an envelope over `max_frame_body`, or a session that ended.
@@ -355,7 +359,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
     ) -> Result<Stream, OpenError> {
-        self.open_within(envelope, end_stream, None).await
+        self.open_within(envelope, end_stream, None, true).await
     }
 
     /// (P5-3d-2) A unary call ([`Client::open`] with `end_stream`) whose forwarded budget is `budget`: storage must end
@@ -370,7 +374,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         budget: Duration,
     ) -> Result<Stream, OpenError> {
-        self.open_within(envelope, true, Some(budget)).await
+        self.open_within(envelope, true, Some(budget), false).await
     }
 
     async fn open_within(
@@ -378,6 +382,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
         answer_within: Option<Duration>,
+        poll: bool,
     ) -> Result<Stream, OpenError> {
         let (reply, answer) = oneshot::channel();
         self.commands
@@ -385,6 +390,7 @@ impl Client {
                 envelope,
                 end_stream,
                 answer_within,
+                poll,
                 reply,
             })
             .await
@@ -748,9 +754,14 @@ async fn command(
             envelope,
             end_stream,
             answer_within,
+            poll,
             reply,
         } => {
             let opened = open(conn, &envelope, end_stream).await?;
+            if poll && opened.is_ok() {
+                // a Dispatch went out: storage's answer is due, so the next receives spin briefly for it
+                conn.sock.arm_poll();
+            }
             let answer = opened.map(|id| {
                 let (tx, rx) = mpsc::channel(depth);
                 routes.insert(id, tx);

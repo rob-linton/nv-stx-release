@@ -23,8 +23,9 @@
 //! Audit (WP-D0-11): a login and a logout write J1 `mgt.session.created`/`revoked` before the answer
 //! ([`super::session_audit`]); a refused login (`AUZ_LOGIN_FAILED`, the throttle's `AUZ_RATE_LIMITED`) is folded per
 //! source and written after the answer ([`ClaimHost::login_refused`]). A verified session asking for the development
-//! enable or disable (routes of `agent.admin.local` only) gets the concealed 404 after its `dev.mode.refused` record,
-//! actor the principal (WP-D1-04 task 6); an unauthenticated one gets the 401 and no record.
+//! enable or disable (routes of `agent.admin.local` only), by any method (POST, PATCH, PUT, DELETE, GET, ...), gets the
+//! concealed 404 after its `dev.mode.refused` record, action 5 or 6 by path, actor the principal (WP-D1-04 task 6); an
+//! unauthenticated one gets the 401 and no record.
 //!
 //! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; the
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
@@ -198,6 +199,25 @@ pub(crate) struct Head {
     pub(crate) declared: usize,
     /// Body bytes read with the head.
     prefix: Vec<u8>,
+}
+
+impl Head {
+    /// The head of a console channel request the card dispatches to a node route (WP-D1-02 E1; SEAM-23 §3.12 step
+    /// 10): its body follows in full from the request's reader, `declared` bytes.
+    pub(crate) fn for_channel(
+        method: &str,
+        target: String,
+        headers: Headers,
+        declared: usize,
+    ) -> Self {
+        Self {
+            method: method.to_owned(),
+            target,
+            headers,
+            declared,
+            prefix: Vec::new(),
+        }
+    }
 }
 
 /// What a route answered.
@@ -464,6 +484,11 @@ async fn route<S: AsyncRead + Unpin>(
     if head.method == "PUT" && head.target == nv_stx_mgmt_api::trust::TRUST_PATH {
         return package::trust_update_route(s, head, &session, host, request).await;
     }
+    // WP-D1-03 T6a: the core-upgrade plan, start and view read their Idempotency-Key from the head (the list stays the
+    // registry's Reserved row, below)
+    if super::upgrades::is_route(&head.method, &head.target) {
+        return super::upgrades::route(s, head, &session, host, request).await;
+    }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -477,16 +502,22 @@ async fn route<S: AsyncRead + Unpin>(
         .split_once('?')
         .map_or(rq.target.as_str(), |(p, _)| p);
     // WP-D1-04 task 6: the development enable and disable are agent.admin.local's only; asked for here by a verified
-    // session they get the same concealed not_found, after their dev.mode.refused record (actor the principal)
-    if let Some(action) = development_action(&rq.method, path) {
+    // session, by any method, they get the same concealed not_found, after their dev.mode.refused record (actor the
+    // principal)
+    if let Some(action) = super::admin::development_action(path) {
         refuse_development(host, &session, action).await;
         return concealed();
     }
     let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
-    // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404
+    // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404.
+    // WP-M0-07 task 7: it has no handler to gate it, so the registry's roles column does, before the planned answer:
+    // a caller without the row's role learns nothing about the family.
     if matches!(row.class, RouteClass::Reserved { .. }) {
+        if let Err(r) = require_roles(row, &session, host) {
+            return Answer::Refused(r);
+        }
         return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
     }
     match row.operation.0 {
@@ -535,17 +566,6 @@ async fn route<S: AsyncRead + Unpin>(
     }
 }
 
-/// The SEAM-17 audit_code of `method path` when it is a development route of `agent.admin.local` (5 enable, 6 disable).
-fn development_action(method: &str, path: &str) -> Option<u32> {
-    use super::admin::{DISABLE_PATH, ENABLE_PATH};
-    use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE};
-    match (method, path) {
-        ("POST", ENABLE_PATH) => Some(ACTION_ENABLE),
-        ("POST", DISABLE_PATH) => Some(ACTION_DISABLE),
-        _ => None,
-    }
-}
-
 /// Writes the `dev.mode.refused` record of `session` asking for development route `action` on this listener, before
 /// the answer. A host without the state machine has no mode to stamp and writes nothing (logged); a record that is
 /// not written is logged by [`crate::devmode::DevMode::refuse_session`]. Neither changes the answer.
@@ -562,6 +582,23 @@ async fn refuse_development(host: &Arc<ClaimHost>, session: &VerifiedSession, ac
         *session.session_id.as_bytes(),
     );
     let _ = tokio::task::spawn_blocking(move || dev.refuse_session(principal, sid, action)).await;
+}
+
+/// The roles a registry row declares (`RouteSpec::roles`, WP-M0-07 task 7), checked for `session`: none passes, exactly
+/// `node.admin` is [`ClaimHost::require_node_admin`], and anything else is a role this host has no gate for, refused
+/// (fail closed; the generator admits no other role today).
+fn require_roles(
+    row: &route::RouteSpec,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+) -> Result<(), Refusal> {
+    match row.roles {
+        [] => Ok(()),
+        [r] if *r == nv_stx_auth::node::journal::NODE_ADMIN_ROLE => {
+            host.require_node_admin(session)
+        }
+        _ => Err(Refusal::problem(auz::AUZ_DENIED)),
+    }
 }
 
 /// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every
@@ -697,7 +734,7 @@ fn node_roles(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) ->
 }
 
 /// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed, and
-/// the CP-023 provider process in the state its supervisor reports (S1.18 slice 1).
+/// the CP-023 and CP-020 provider processes in the states their supervisors report (S1.18 slice 1; WP-D3-21 slice 3).
 fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
     match own_node_admin(params, v, host) {
         Ok(own) => json_200(&node::NodeServices {
@@ -708,16 +745,20 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
     }
 }
 
-/// The one services list `/services` and the health components derive from: the empty host's, with the CP-023
-/// entry's state taken from the supervisor (`not_installed` when node.toml hosts nothing).
+/// The one services list `/services` and the health components derive from: the empty host's, with each provider
+/// entry's state taken from its own supervisor (CP-023's session, CP-020's management session; `not_installed` when
+/// node.toml does not host it).
 fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
     let mut services = node::empty_host_services();
-    let state = host.provider.get().as_str();
-    for s in services
-        .iter_mut()
-        .filter(|s| s.service == node::CP023_PROVIDER_SERVICE)
-    {
-        state.clone_into(&mut s.state);
+    // SEAM-17 INV-MGT-06: one provider down fails only its entry; each entry reads only its own supervisor
+    for (service, status) in [
+        (node::CP023_PROVIDER_SERVICE, &host.provider),
+        (node::CP020_PROVIDER_SERVICE, &host.cp020),
+    ] {
+        let state = status.get().as_str();
+        for s in services.iter_mut().filter(|s| s.service == service) {
+            state.clone_into(&mut s.state);
+        }
     }
     services
 }
@@ -1017,7 +1058,12 @@ fn system_health(host: &ClaimHost) -> Answer {
 /// The read-only development-mode projection (§3.18.3): the state machine's mode and epoch, `production`/`1`
 /// without one.
 fn development_summary(host: &ClaimHost) -> discovery::DevelopmentSummary {
-    host.devmode.as_ref().map_or_else(
+    development_of(host.devmode.as_deref())
+}
+
+/// [`development_summary`] of a development-mode state machine.
+fn development_of(devmode: Option<&crate::devmode::DevMode>) -> discovery::DevelopmentSummary {
+    devmode.map_or_else(
         || discovery::DevelopmentSummary {
             mode: "production".to_owned(),
             development_epoch: "1".to_owned(),
@@ -1235,17 +1281,41 @@ async fn footprint_body(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
 /// `NO_DESIRED_GENERATION` and `desired` is `null`; development is readiness's projection, the verification policy
 /// the package verifier's own admission mode, and the footprint the footprint route's body.
 async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    use nv_stx_mgmt_api::config::{
-        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
-    };
-    use nv_stx_package::verify::AdmissionMode;
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
     }
-    let body = match footprint_body(host).await {
+    config_view(
+        host.node,
+        host.footprint.as_ref(),
+        host.devmode.as_deref(),
+        host.packages.as_deref(),
+    )
+    .await
+}
+
+/// The body of `GET /v1/system/config`: the one builder of the `agent.mgmt` route and of the console channel's
+/// (WP-D1-03 T6a, group `observe`), so the two never disagree.
+pub(crate) async fn config_view(
+    node: nv_stx_types::id::NodeId,
+    footprint: Option<&Arc<crate::footprint::FootprintHost>>,
+    devmode: Option<&crate::devmode::DevMode>,
+    packages: Option<&package::PackageHost>,
+) -> Answer {
+    use nv_stx_mgmt_api::config::{
+        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
+    };
+    use nv_stx_package::verify::AdmissionMode;
+    // SEAM-17 INV-MGT-34: no footprint host, or a report that cannot be built, is never an empty report (INV-MGT-44)
+    let Some(f) = footprint else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let body = match f.report_json().await {
         Ok(b) => b,
-        Err(r) => return Answer::Refused(r),
+        Err(e) => {
+            tracing::warn!(error = %e, "footprint report not served");
+            return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
     };
     let Ok(footprint) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
     else {
@@ -1253,10 +1323,7 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     };
     // the decision staging verifies under (PackageHost::admission_mode); without a package store, the same function
     // over the agent's development-mode state machine
-    let mode = host.packages.as_ref().map_or_else(
-        || package::admission_mode(host.devmode.as_deref()),
-        |p| p.admission_mode(),
-    );
+    let mode = packages.map_or_else(|| package::admission_mode(devmode), |p| p.admission_mode());
     let verification_policy = match mode {
         AdmissionMode::Production => VerificationPolicyView::ProductionSigned {},
         AdmissionMode::Development { epoch } => {
@@ -1266,12 +1333,12 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         }
     };
     json_200(&NodeConfigView {
-        node_id: host.node.to_text(),
+        node_id: node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
         // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
         generation: NO_DESIRED_GENERATION,
         desired: NoDesiredDocument::NONE,
-        development: development_summary(host),
+        development: development_of(devmode),
         verification_policy,
         footprint,
     })

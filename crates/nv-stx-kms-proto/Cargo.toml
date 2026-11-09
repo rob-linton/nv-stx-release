@@ -17,13 +17,16 @@ prost = { workspace = true }
 bytes = { workspace = true }
 # SECRET_BODY frames and lease material are wiped on drop (SEAM-15 §3.12.3, INV-KEY-12)
 zeroize = { workspace = true }
+# SEAM-18 §3.2 (INV-TEL-07, CT-TEL-03): the share-carrying admin types (KmsAdmin, SubmitUnsealShare, AdminRequest)
+# implement nv_stx_telemetry::scope::NeverEmit; L1 -> L1, a listed [same-layer] edge
+nv-stx-telemetry = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-15"]
-seams-consumed = ["SEAM-02", "SEAM-20"]
+seams-consumed = ["SEAM-02", "SEAM-18", "SEAM-20"]
 layer          = "codec"
 role           = "library"
 unsafe-policy  = "forbid"
