@@ -697,11 +697,22 @@ impl AuditSealer {
                 acked_order: last_order,
                 consumer_fence: fence,
                 updated_ns: now_ns,
+                // outbox byte budget: the partition's running byte count through the last event passed (any class)
+                bytes_acked: through(&events, last_order),
             },
             revision,
         )?;
         Ok(Queued::Batch(batch_seq, n))
     }
+}
+
+/// Outbox byte budget: the `bytes_through` of the event at `order` in `events`; `None` when that event carries none
+/// (emitted before the head counted bytes), so the cursor says unknown rather than a count it cannot know.
+pub(crate) fn through(events: &[(OutboxEventKey, OutboxEvent)], order: u64) -> Option<u64> {
+    events
+        .iter()
+        .find(|(k, _)| k.commit_order == order)
+        .and_then(|(_, e)| e.bytes_through)
 }
 
 /// What [`AuditSealer::queue_seal`] queued in its transaction.

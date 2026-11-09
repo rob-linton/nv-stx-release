@@ -37,6 +37,7 @@ fn event(mem: &Mem, order: u64, time_ns: i64) {
         event: id,
     };
     let e = OutboxEvent {
+        bytes_through: None,
         id: id.as_bytes().to_vec(),
         r#type: event_type(EventClass::AuditRequired),
         time_ns,
@@ -60,6 +61,7 @@ fn cursor(mem: &Mem, consumer: &str, acked: u64) {
     .unwrap();
     let mut body = Vec::new();
     OutboxConsumer {
+        bytes_acked: None,
         consumer_id: consumer.into(),
         mandatory: true,
         class_filter: Vec::new(),

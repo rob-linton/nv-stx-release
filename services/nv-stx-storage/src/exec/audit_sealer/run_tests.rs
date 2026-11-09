@@ -162,6 +162,7 @@ fn event(p: u16, order: u64) -> (OutboxEventKey, OutboxEvent) {
             event: id,
         },
         OutboxEvent {
+            bytes_through: None,
             id: id.as_bytes().to_vec(),
             r#type: event_type(EventClass::AuditRequired),
             time_ns: 1,
@@ -659,4 +660,39 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_q
     let run = block_on(sealer.run_once(&mem));
     assert_eq!((run.batches, run.failed), (0, 0));
     assert_eq!(mem.counts(), (0, 0, 0));
+}
+
+/// Outbox byte budget (PR-1): the sealer's cursor copies the partition's running byte count from the last event it
+/// passed, whatever its class (here a gc.handoff before the audit event), and stays unknown after a pre-PR event.
+#[test]
+fn the_sealers_cursor_copies_the_bytes_through_of_the_last_event_it_passed() {
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = primed(&mem, &c);
+    let bytes_acked = || {
+        mem.get::<OutboxConsumer>(
+            &scope(&c),
+            &OutboxConsumerKey {
+                consumer_id: CONSUMER.into(),
+                partition: P,
+            },
+        )
+        .and_then(|r| r.bytes_acked)
+    };
+    // a pre-PR event (no count): the cursor moves, its byte count stays unknown
+    mem.publish(P, 1);
+    sealer.committed(&c, bucket(), P);
+    assert_eq!(block_on(sealer.run_once(&mem)).batches, 1);
+    assert_eq!(bytes_acked(), None);
+    // counted events: a gc.handoff, then the audit event the batch ends at
+    let (k2, mut e2) = event(P, 2);
+    e2.r#type = event_type(EventClass::GcHandoff);
+    e2.bytes_through = Some(500);
+    let (k3, mut e3) = event(P, 3);
+    e3.bytes_through = Some(900);
+    mem.outbox.lock().unwrap().insert((P, 2), (k2, e2));
+    mem.outbox.lock().unwrap().insert((P, 3), (k3, e3));
+    sealer.committed(&c, bucket(), P);
+    assert_eq!(block_on(sealer.run_once(&mem)).batches, 1);
+    assert_eq!(chain(&mem, &c, P).0, 3);
+    assert_eq!(bytes_acked(), Some(900));
 }

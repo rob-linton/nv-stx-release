@@ -45,6 +45,7 @@ fn ev(order: u64, audit: bool, data: Vec<u8>) -> (OutboxEventKey, OutboxEvent) {
             event: id,
         },
         OutboxEvent {
+            bytes_through: None,
             id: id.as_bytes().to_vec(),
             r#type: event_type(class),
             time_ns: 1,

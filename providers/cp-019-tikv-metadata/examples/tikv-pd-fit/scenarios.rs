@@ -528,6 +528,7 @@ async fn s15_audit_sealer_reads(
         acked_order: 3,
         consumer_fence: 1,
         updated_ns: 1,
+        bytes_acked: None,
     };
     let bk = |n: u64| AuditBatchKey {
         stream_kind: T1,

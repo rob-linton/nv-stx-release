@@ -1336,6 +1336,11 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 class_filter: vec![EventClass::GcHandoff.as_str().into()],
                 max_evidence_version: 0,
                 acked_order: reached,
+                // outbox byte budget: the partition's running byte count through the last event passed (any class)
+                bytes_acked: page
+                    .iter()
+                    .find(|(k, _)| k.commit_order == reached)
+                    .and_then(|(_, e)| e.bytes_through),
                 consumer_fence: fence,
                 updated_ns: i64::try_from(now_ms)
                     .unwrap_or(i64::MAX)

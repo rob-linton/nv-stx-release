@@ -2773,10 +2773,16 @@ pub trait GuardedTxn: Send {
                 Some(h) => (h.record.next_order, Some(h.revision)),
                 None => (1, None),
             };
+            // outbox byte budget: the head's running count, and each event's count through itself (a pre-PR head
+            // starts at 0 here, and every later event and consumer measures from that same origin)
+            let mut bytes = head
+                .as_ref()
+                .and_then(|h| h.record.bytes_emitted)
+                .unwrap_or(0);
             let mut out = Vec::with_capacity(evs.len());
             let mut last = None;
             for ev in evs {
-                let body = outbox::OutboxEvent {
+                let mut body = outbox::OutboxEvent {
                     id: ev.event_id.as_bytes().to_vec(),
                     r#type: outbox::event_type(ev.class),
                     time_ns: ev.time_ns,
@@ -2789,7 +2795,10 @@ pub trait GuardedTxn: Send {
                     policy_generation: ev.policy_generation,
                     trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
                     data: ev.data,
+                    bytes_through: None,
                 };
+                bytes = bytes.saturating_add(outbox::event_bytes(&body));
+                body.bytes_through = Some(bytes);
                 let key = OutboxEventKey {
                     partition,
                     commit_order: order,
@@ -2813,6 +2822,7 @@ pub trait GuardedTxn: Send {
                 &outbox::OutboxPartitionHead {
                     next_order: order,
                     last_event_id: last.as_bytes().to_vec(),
+                    bytes_emitted: Some(bytes),
                 },
                 revision,
             )?;
