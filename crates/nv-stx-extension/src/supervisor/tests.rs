@@ -1,0 +1,380 @@
+//! The worker supervisor (WP-D1-07 task 2, first slice): its rules on a scripted launcher, then the real SDK worker
+//! (the `seccomp_worker` example) started, served, killed and replaced through the supervised gate (feature
+//! `local-launch`). Every DENY is paired with the ALLOW twin on the same supervisor.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // a test module; SEAM-01 §3.11
+
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nv_stx_extension_api::hooks::BoundedReason;
+
+use super::*;
+
+fn hook() -> HookId {
+    HookId::from_name("put.admit").unwrap()
+}
+
+fn view<'a>(md: &'a [(&'a [u8], &'a [u8])]) -> MetadataView<'a> {
+    MetadataView {
+        content_type: b"text/csv",
+        user_metadata: md,
+    }
+}
+
+const DEADLINE: Duration = Duration::from_secs(2);
+const DIGEST: [u8; 32] = [0xD1; 32];
+
+fn key(generation: u64) -> WorkerKey {
+    WorkerKey {
+        binding: [0xB1; 16],
+        generation,
+        digest: DIGEST,
+    }
+}
+
+/// One scripted worker: answers from `answers` in order (then `Continue`), records its own kill.
+struct Fake {
+    pid: i32,
+    digest: [u8; 32],
+    answers: Vec<Result<GateOutcome, ExtError>>,
+    killed: Arc<AtomicBool>,
+}
+
+impl LiveWorker for Fake {
+    fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    fn pid(&self) -> i32 {
+        self.pid
+    }
+    fn gate(
+        &mut self,
+        _hook: HookId,
+        _input: MetadataView<'_>,
+        _deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        assert!(
+            !self.killed.load(Ordering::SeqCst),
+            "a killed worker was asked"
+        );
+        if self.answers.is_empty() {
+            Ok(GateOutcome::Continue)
+        } else {
+            self.answers.remove(0)
+        }
+    }
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Launches `Fake`s with fresh pids; `next` scripts each launch (`None`: the launch fails), then plain workers.
+#[derive(Default)]
+struct Launcher {
+    launches: AtomicUsize,
+    next_pid: AtomicI32,
+    #[allow(clippy::type_complexity)]
+    next: Mutex<Vec<Option<([u8; 32], Vec<Result<GateOutcome, ExtError>>)>>>,
+    kills: Mutex<Vec<(i32, Arc<AtomicBool>)>>,
+}
+
+impl Launcher {
+    fn killed(&self, pid: i32) -> bool {
+        self.kills
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, k)| *p == pid && k.load(Ordering::SeqCst))
+    }
+}
+
+impl WorkerLauncher for Arc<Launcher> {
+    fn launch(&self, key: &WorkerKey) -> Result<Box<dyn LiveWorker>, ExtError> {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        let script = {
+            let mut n = self.next.lock().unwrap();
+            if n.is_empty() {
+                Some((key.digest, Vec::new()))
+            } else {
+                n.remove(0)
+            }
+        };
+        let (digest, answers) = script.ok_or(ExtError::ProviderUnavailable)?;
+        let pid = self.next_pid.fetch_add(1, Ordering::SeqCst) + 100;
+        let killed = Arc::new(AtomicBool::new(false));
+        self.kills.lock().unwrap().push((pid, killed.clone()));
+        Ok(Box::new(Fake {
+            pid,
+            digest,
+            answers,
+            killed,
+        }))
+    }
+}
+
+fn supervisor() -> (Arc<Launcher>, WorkerSupervisor<Arc<Launcher>>) {
+    let l = Arc::new(Launcher::default());
+    (l.clone(), WorkerSupervisor::new(l))
+}
+
+#[test]
+fn allow_the_first_dispatch_launches_one_worker_and_reuses_it() {
+    let (l, s) = supervisor();
+    assert_eq!(
+        s.worker_pid(),
+        None,
+        "nothing runs before the first dispatch"
+    );
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    let pid = s.worker_pid().unwrap();
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(s.worker_pid(), Some(pid));
+    assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn deny_a_failed_worker_is_never_asked_again_and_a_fresh_one_serves_next() {
+    for failure in [
+        ExtError::WorkerCrashed,
+        ExtError::HookTimeout,
+        ExtError::WorkerUnauthenticated,
+    ] {
+        let (l, s) = supervisor();
+        l.next
+            .lock()
+            .unwrap()
+            .push(Some((DIGEST, vec![Err(failure)])));
+        assert_eq!(s.gate(&key(1), hook(), view(&[]), DEADLINE), Err(failure));
+        assert!(
+            l.killed(100),
+            "{failure:?}: the failed worker was not killed"
+        );
+        assert_eq!(s.worker_pid(), None);
+        // the next dispatch runs on a fresh process, at once (only a failed launch backs off)
+        assert_eq!(
+            s.gate(&key(1), hook(), view(&[]), DEADLINE),
+            Ok(GateOutcome::Continue)
+        );
+        assert_eq!(s.worker_pid(), Some(101), "{failure:?}");
+        assert_eq!(l.launches.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn allow_a_typed_author_answer_leaves_the_worker_in_place() {
+    let (l, s) = supervisor();
+    let deny = GateOutcome::Deny {
+        reason: BoundedReason::new("no"),
+    };
+    l.next.lock().unwrap().push(Some((
+        DIGEST,
+        vec![Err(ExtError::HookError), Ok(deny.clone())],
+    )));
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::HookError)
+    );
+    assert_eq!(s.gate(&key(1), hook(), view(&[]), DEADLINE), Ok(deny));
+    assert_eq!(s.worker_pid(), Some(100));
+    assert!(!l.killed(100));
+    assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn deny_other_bytes_than_the_pin_and_back_off_a_failed_launch() {
+    let (l, s) = supervisor();
+    let mut other = DIGEST;
+    other[0] ^= 1;
+    l.next.lock().unwrap().push(Some((other, Vec::new())));
+    // DENY: a worker of other bytes is killed before it is asked anything (Fake asserts it is never asked)
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    assert!(l.killed(100));
+    assert_eq!(s.worker_pid(), None);
+    // within the backoff no launch is tried
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+    // after it, the next launch (the pinned bytes) serves
+    std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 2);
+    // a failing launcher: ProviderUnavailable, then the backoff doubles
+    let (l, s) = supervisor();
+    l.next.lock().unwrap().extend([None, None]);
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
+    // 120 ms after the second failure is inside its 200 ms backoff: no third launch yet
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn deny_a_worker_serving_another_key_and_allow_a_fresh_one_for_the_new_key() {
+    let (l, s) = supervisor();
+    assert_eq!(
+        s.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    // a new binding generation: the old worker is ended, never asked, and a fresh process serves
+    assert_eq!(
+        s.gate(&key(2), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert!(l.killed(100));
+    assert_eq!(s.worker_pid(), Some(101));
+    // a new release digest for the same generation is a new key too
+    let mut k = key(2);
+    k.digest = [0xD2; 32];
+    assert_eq!(
+        s.gate(&k, hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert!(l.killed(101));
+    assert_eq!(l.launches.load(Ordering::SeqCst), 3);
+    // the supervisor's drop kills the last one
+    drop(s);
+    assert!(l.killed(102));
+}
+
+/// The real SDK worker through the supervised gate: launched on first dispatch, answers ALLOW and DENY, killed from
+/// outside and replaced by a fresh process, replaced again on a new binding generation, and refused when the pin is
+/// not its bytes.
+#[cfg(feature = "local-launch")]
+#[test]
+fn the_real_sdk_worker_is_started_served_and_replaced() {
+    // the shared staleness check, also included by the allowlist tests; each `#[path]` copy is test-only
+    #[allow(clippy::duplicate_mod)]
+    #[path = "../../tests/support/dep_info.rs"]
+    mod dep_info;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let alive = |pid: i32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+    let exe = dep_info::example("seccomp_worker");
+    let bytes = std::fs::read(&exe).unwrap();
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(d.as_ref());
+    let scratch = std::env::temp_dir().join(format!("nvstx-supervisor-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let k1 = WorkerKey {
+        binding: [0xB1; 16],
+        generation: 1,
+        digest,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = scratch.clone();
+    // one long-lived dispatching thread: the local-development worker's parent-death signal follows it
+    std::thread::spawn(move || {
+        let gate = SupervisedGate::new(LocalDevLauncher { exe, scratch: s2 }, k1);
+        let ds: &[(&[u8], &[u8])] = &[(b"dataset-id", b"ds-1")];
+        let allow = gate.gate(hook(), view(ds), DEADLINE);
+        let pid1 = gate.supervisor().worker_pid().unwrap();
+        let deny = gate.gate(hook(), view(&[]), DEADLINE);
+        let same = gate.supervisor().worker_pid() == Some(pid1);
+        // the worker dies outside the host's control
+        kill_process(Pid::from_raw(pid1).unwrap(), Signal::KILL).unwrap();
+        let crashed = gate.gate(hook(), view(ds), DEADLINE);
+        let gone_after_crash = gate.supervisor().worker_pid().is_none();
+        let fresh = gate.gate(hook(), view(ds), DEADLINE);
+        let pid2 = gate.supervisor().worker_pid().unwrap();
+        // a new binding generation: a fresh process, the old one ended
+        gate.rebind(WorkerKey {
+            generation: 2,
+            ..k1
+        });
+        let regen = gate.gate(hook(), view(ds), DEADLINE);
+        let pid3 = gate.supervisor().worker_pid().unwrap();
+        let pid2_gone = !alive(pid2);
+        // DENY: a pin that is not these bytes runs nothing
+        let mut other = k1;
+        other.digest[0] ^= 1;
+        gate.rebind(other);
+        let pinned = gate.gate(hook(), view(ds), DEADLINE);
+        let none_after_pin = gate.supervisor().worker_pid().is_none();
+        let pid3_gone = !alive(pid3);
+        let _ = tx.send((
+            allow,
+            deny,
+            same,
+            crashed,
+            gone_after_crash,
+            fresh,
+            (pid1, pid2, pid3),
+            regen,
+            pid2_gone,
+            pinned,
+            none_after_pin,
+            pid3_gone,
+        ));
+    });
+    let (
+        allow,
+        deny,
+        same,
+        crashed,
+        gone_after_crash,
+        fresh,
+        (pid1, pid2, pid3),
+        regen,
+        pid2_gone,
+        pinned,
+        none_after_pin,
+        pid3_gone,
+    ) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the supervised run did not finish: a hang");
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert_eq!(allow, Ok(GateOutcome::Continue));
+    assert_eq!(
+        deny,
+        Ok(GateOutcome::Deny {
+            reason: BoundedReason::new("dataset-id metadata is required"),
+        })
+    );
+    assert!(same, "the healthy worker was replaced");
+    assert_eq!(crashed, Err(ExtError::WorkerCrashed));
+    assert!(gone_after_crash, "the failed worker was kept");
+    assert_eq!(fresh, Ok(GateOutcome::Continue));
+    assert_eq!(regen, Ok(GateOutcome::Continue));
+    assert!(
+        pid1 != pid2 && pid2 != pid3 && pid1 != pid3,
+        "{pid1} {pid2} {pid3}"
+    );
+    assert!(!alive(pid1), "the killed worker was not reaped");
+    assert!(
+        pid2_gone,
+        "the previous generation's worker outlived the rebind"
+    );
+    assert_eq!(pinned, Err(ExtError::ProviderUnavailable));
+    assert!(none_after_pin);
+    assert!(
+        pid3_gone,
+        "the last worker outlived the move to another pin"
+    );
+}
