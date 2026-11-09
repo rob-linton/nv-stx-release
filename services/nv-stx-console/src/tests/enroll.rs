@@ -498,9 +498,13 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         let (_, body) = ask(post(&approve, Some(&admin), &wrong_fp)).await.unwrap();
         assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
         let mut too_much = approval.clone();
-        too_much["delegated_actions"] = serde_json::json!(["dev", "admin"]);
+        too_much["delegated_actions"] = serde_json::json!(["dev", "transfer"]);
         let (_, body) = ask(post(&approve, Some(&admin), &too_much)).await.unwrap();
         assert_eq!(code(&body), "CON_ACTION_NOT_DELEGATED", "{body}");
+        // DENY: a name that is no §3.5.3 group is refused as the device PATCH refuses it (nv-stx3's ruling "A + P1")
+        too_much["delegated_actions"] = serde_json::json!(["dev", "admin"]);
+        let (st, body) = ask(post(&approve, Some(&admin), &too_much)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
         // ALLOW: the administrator approves
         let (st, body) = ask(post(&approve, Some(&admin), &approval)).await.unwrap();
         assert_eq!(st, 200, "{body}");
