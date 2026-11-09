@@ -21,6 +21,9 @@
 //! - `a_damaged_prefix_quarantines_every_record_the_resync_reaches`: the resync path and its stated cost.
 //! - `a_record_forged_inside_a_payload_is_never_published`: a client payload shaped like a record (CRC32C is no MAC)
 //!   is never parsed on the trusted chain, and once a resync reaches it, it is quarantined, never published.
+//! - `the_tail_is_silent_only_when_the_file_ends_inside_a_span_or_is_all_zero`: a flip in the segment's LAST
+//!   acknowledged carrier is damage, non-zero bytes after the last good record are an unverified tail, and only a
+//!   cut inside a span or an all-zero tail is silent.
 //!
 //! Development evidence on the build host's filesystem: no durability qualification is claimed (flush profile 99,
 //! `DevelopmentOnly`).
@@ -397,6 +400,7 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
     let mut unacked_found = 0usize;
     let mut damage_seen = 0usize;
     let mut quarantine_seen = 0usize;
+    let mut tail_unverified_seen = 0usize;
     const ITERATIONS: u64 = 400;
     for i in 0..ITERATIONS {
         restore();
@@ -412,15 +416,20 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
             .open(&path)
             .unwrap();
         let mode = rng.within(0, 4);
+        // the byte range modes 1-3 rewrote, and mode 3's record
+        let mut changed: Option<(u64, u64)> = None;
+        let mut u_idx: Option<usize> = None;
         match mode {
-            // a prefix of the in-flight writes reached the medium: truncated anywhere from the synced end to EOF
-            0 => f.set_len(rng.within(lo, orig_len)).unwrap(),
+            // a prefix of the in-flight writes reached the medium: truncated anywhere from the synced end to 64 KiB past
+            // the last record (most cuts inside the in-flight records, where a tear can fall in a prefix or a span)
+            0 => f.set_len(rng.within(lo, hi)).unwrap(),
             // garbage in an in-flight range
             1 => {
                 let a = rng.within(lo, hi - 1);
                 let b = rng.within(a + 1, hi.min(a + 8192));
                 let junk: Vec<u8> = (a..b).map(|_| rng.next() as u8).collect();
                 f.write_all_at(&junk, a).unwrap();
+                changed = Some((a, b));
             }
             // pages that never reached the medium: still zeros (the zero-ahead's)
             2 => {
@@ -429,11 +438,14 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
                 if a < hi {
                     f.write_all_at(&vec![0u8; n.min(hi - a) as usize], a)
                         .unwrap();
+                    changed = Some((a, a + n.min(hi - a)));
                 }
             }
             // out-of-order writeback: one in-flight record (not the last) damaged, the later ones whole
             3 => {
-                let u = &unacked[rng.within(0, unacked.len() as u64 - 2) as usize].receipt;
+                let k = rng.within(0, unacked.len() as u64 - 2) as usize;
+                u_idx = Some(k);
+                let u = &unacked[k].receipt;
                 let a = rng.within(u.locator.offset, span_end(u) - 1);
                 let b = rng.within(a + 1, span_end(u));
                 let junk: Vec<u8> = (a..b).map(|_| rng.next() as u8).collect();
@@ -491,8 +503,11 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
                 scan.skipped, 1,
                 "iteration {i}: the settled segment is skipped"
             );
-            // a segment with damage or quarantined records is never settled (every start reports it again)
-            let reported = !scan.damaged.is_empty() || !scan.quarantined.is_empty();
+            // a segment with damage, quarantined records or an unverified tail is never settled (every start reports it
+            // again)
+            let reported = !scan.damaged.is_empty()
+                || !scan.quarantined.is_empty()
+                || !scan.tail_unverified.is_empty();
             assert_eq!(
                 scan.scanned,
                 if reported { vec![] } else { vec![s2] },
@@ -554,14 +569,27 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
         let known =
             settled.len() + acked.len() + unacked.iter().filter(|w| w.meta.is_some()).count();
         assert!(scan.metas.len() <= known);
-        // damage and quarantine (XO HIGHs): only in the unsettled segment, only past the synced prefix (no acknowledged
-        // record is ever damaged or quarantined here), and damage only where a complete record follows it: a cut past
-        // the last acknowledged record with nothing whole after it is a tail tear, never damage
+        // damage, quarantine and unverified tails (XO HIGHs), against an oracle decoded from the bytes as written:
+        // `intact` = every byte the scan verifies is on disk as written (prefix and trailer; the payload too for a
+        // carrier, the only payload the scan reads), `prefix_ok` = the prefix is
+        let at = |(a, b): (usize, usize)| now.len() >= b && now[a..b] == orig[a..b];
         let intact = |w: &Written| {
-            record_bytes(&orig, &w.receipt)
-                .iter()
-                .all(|&(a, b)| now.len() >= b && now[a..b] == orig[a..b])
+            let [body, trailer] = record_bytes(&orig, &w.receipt);
+            let prefix = (body.0, body.1 - w.receipt.stored_length as usize);
+            at(trailer)
+                && if w.meta.is_some() {
+                    at(body)
+                } else {
+                    at(prefix)
+                }
         };
+        let prefix_ok = |w: &Written| {
+            let [body, _] = record_bytes(&orig, &w.receipt);
+            at((body.0, body.1 - w.receipt.stored_length as usize))
+        };
+        let zero_from = |x: usize| now.get(x..).is_none_or(|t| t.iter().all(|b| *b == 0));
+        let whole_span = |w: &Written| now.len() as u64 >= span_end(&w.receipt);
+        // only in the unsettled segment and only past the synced prefix: no acknowledged record is ever reported here
         for d in scan.damaged.iter().chain(&scan.quarantined) {
             assert_eq!(d.segment_id, s2, "iteration {i} mode {mode}");
             assert!(
@@ -569,19 +597,98 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
                 "iteration {i} mode {mode}: an acked record damaged"
             );
         }
-        if let Some(first) = scan
-            .damaged
-            .iter()
-            .chain(&scan.quarantined)
-            .map(|d| d.offset)
-            .min()
-        {
-            assert!(
-                unacked
+        // damage with a record ID is exactly a record whose prefix is whole and whose whole span is on disk but does
+        // not verify; damage without one is the gap before a resync hit
+        for d in &scan.damaged {
+            if d.record_id.is_some() {
+                let w = unacked
                     .iter()
-                    .any(|w| w.receipt.locator.offset > first && intact(w)),
-                "iteration {i} mode {mode}: damage reported with no complete record after it"
+                    .find(|w| w.receipt.locator.offset == d.offset)
+                    .unwrap_or_else(|| panic!("iteration {i} mode {mode}: damaged {d:?}"));
+                assert_eq!(d.record_id, Some(*w.receipt.record_id.as_bytes()));
+                assert!(
+                    prefix_ok(w) && whole_span(w) && !intact(w),
+                    "iteration {i} mode {mode}: {d:?}"
+                );
+            } else {
+                assert!(
+                    scan.quarantined
+                        .iter()
+                        .any(|q| q.offset == d.offset + d.len),
+                    "iteration {i} mode {mode}: a resync gap with no hit after it"
+                );
+            }
+        }
+        // an unverified tail: one per segment at most, in s2 past the synced prefix, over bytes that are not all zero
+        assert!(scan.tail_unverified.len() <= 1, "iteration {i} mode {mode}");
+        for t in &scan.tail_unverified {
+            assert!(
+                t.segment_id == s2 && t.offset >= lo,
+                "iteration {i} mode {mode}"
             );
+            assert!(
+                !zero_from(t.offset as usize),
+                "iteration {i} mode {mode}: {t:?}"
+            );
+            tail_unverified_seen += 1;
+        }
+        let quiet = scan.damaged.is_empty()
+            && scan.quarantined.is_empty()
+            && scan.tail_unverified.is_empty();
+        // never silent about what could be acknowledged: silence only where the file ends inside the first record
+        // that does not verify, or every byte from it (or from the end of the records) is zero
+        let first_bad = unacked.iter().find(|w| !intact(w));
+        if quiet {
+            let silent_ok = match first_bad {
+                None => zero_from(records_end as usize),
+                Some(b) => !whole_span(b) || zero_from(b.receipt.locator.offset as usize),
+            };
+            assert!(silent_ok, "iteration {i} mode {mode}: a silent loss");
+        }
+        // no whole chain record is lost: an intact carrier is listed when every record before it has a whole prefix
+        // and its whole span on disk (the chain steps over each by its verified length)
+        for (k, w) in unacked.iter().enumerate() {
+            if !unacked[..k].iter().all(|u| prefix_ok(u) && whole_span(u)) {
+                break;
+            }
+            if let (Some(m), true) = (&w.meta, intact(w)) {
+                assert_eq!(
+                    found.get(&m.generation),
+                    Some(&1),
+                    "iteration {i} mode {mode}: a whole chain carrier was not listed"
+                );
+            }
+        }
+        // per mode: truncation is quiet; zero pages that touch no verified byte are quiet; garbage confined to the
+        // zero-ahead tail is one unverified tail at the end of the records; an in-flight record damaged with the later
+        // ones whole is reported from its own offset
+        match (mode, changed, u_idx) {
+            (0, _, _) => assert!(quiet, "iteration {i}: truncation reported {scan:?}"),
+            (2, Some(_), _) if first_bad.is_none() => {
+                assert!(quiet, "iteration {i}: zero pages reported")
+            }
+            (1, Some((a, _)), _) if a >= records_end && !zero_from(records_end as usize) => {
+                assert!(scan.damaged.is_empty() && scan.quarantined.is_empty());
+                assert_eq!(
+                    scan.tail_unverified
+                        .iter()
+                        .map(|t| t.offset)
+                        .collect::<Vec<_>>(),
+                    vec![records_end],
+                    "iteration {i}"
+                );
+            }
+            (3, _, Some(k)) if !intact(&unacked[k]) => {
+                assert_eq!(
+                    scan.damaged.first().map(|d| d.offset),
+                    Some(unacked[k].receipt.locator.offset),
+                    "iteration {i}"
+                );
+                assert!(scan.tail_unverified.is_empty(), "iteration {i}");
+            }
+            _ => {}
+        }
+        if !scan.damaged.is_empty() {
             damage_seen += 1;
         }
         // the resync never invents a record: each quarantined one is an in-flight record this test wrote, whole, and
@@ -603,16 +710,19 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
         }
         torn_seen += scan.torn.len();
     }
-    // harness health: both new paths ran
-    assert!(
-        damage_seen > 0,
-        "the loop never produced mid-segment damage"
-    );
+    // harness health: every outcome ran (silent tears, damage, resync quarantine, unverified tails), the loop really
+    // damaged the in-flight tail in a large share of its cuts, and it left some in-flight records whole
+    assert!(torn_seen > 0, "the loop never produced a silent tear");
+    assert!(damage_seen > 0, "the loop never produced damage");
     assert!(quarantine_seen > 0, "the loop never reached a resync");
-    // harness health: the loop really produced torn tails, and also left some in-flight records whole
     assert!(
-        torn_seen > ITERATIONS as usize / 4,
-        "only {torn_seen} torn tails in {ITERATIONS} cuts"
+        tail_unverified_seen > 0,
+        "the loop never left an unverified tail"
+    );
+    let tails = torn_seen + tail_unverified_seen + damage_seen;
+    assert!(
+        tails > ITERATIONS as usize / 4,
+        "only {tails} torn, unverified or damaged tails in {ITERATIONS} cuts"
     );
     assert!(unacked_found > 0, "no in-flight record ever survived whole");
 }
@@ -694,35 +804,130 @@ fn an_unsupported_record_stops_the_scan_with_its_report_and_a_torn_one_does_not(
             .code(),
         pf::PF_FORMAT_UNSUPPORTED
     );
-    // a torn tail: the same edit to the last record without the CRC is an incomplete write, absent, and the start
-    // goes on with the records before it
+    // the same edit to the last record without the CRC: a prefix that does not verify, its bytes on disk and nothing
+    // whole after it. A torn write and a damaged acknowledged prefix look alike, so it is not silent (XO HIGH #3): the
+    // start goes on with the records before it and reports the tail as unverified, never published
     std::fs::write(&path, &orig).unwrap();
     break_reserved(&pool, &w[2].0, false);
+    let seg = w[0].0.locator.segment_id;
+    let first_two = vec![
+        (w[0].1.clone(), rebuilt(&w[0].0)),
+        (w[1].1.clone(), rebuilt(&w[1].0)),
+    ];
     let scan = restart_scan(&pool, 0x75);
+    assert_eq!(scan.metas, first_two);
     assert_eq!(
-        scan.metas,
-        vec![
-            (w[0].1.clone(), rebuilt(&w[0].0)),
-            (w[1].1.clone(), rebuilt(&w[1].0))
-        ]
+        scan.tail_unverified
+            .iter()
+            .map(|t| (t.segment_id, t.offset, t.code))
+            .collect::<Vec<_>>(),
+        vec![(seg, w[2].0.locator.offset, pf::PF_CHECKSUM_MISMATCH)]
     );
-    assert_eq!(scan.torn.len(), 1);
+    assert!(scan.torn.is_empty() && scan.damaged.is_empty() && scan.quarantined.is_empty());
+    assert!(scan.scanned.is_empty(), "an unverified tail never settles");
+}
+
+#[test]
+fn the_tail_is_silent_only_when_the_file_ends_inside_a_span_or_is_all_zero() {
+    let pool = pool();
+    let w: Vec<(DurabilityReceipt, ObjectMetaV1)> = {
+        let st = store(&pool, 0xD1, TARGET);
+        let v = (0..3)
+            .map(|n| {
+                let (r, m) = put(&st, n, 6000, true);
+                (r, m.unwrap())
+            })
+            .collect();
+        st.quiesce_zero_ahead();
+        v
+    };
+    let seg = w[0].0.locator.segment_id;
+    let path = seg_file(&pool, &seg);
+    let orig = std::fs::read(&path).unwrap();
+    let all: Vec<_> = w.iter().map(|(r, m)| (m.clone(), rebuilt(r))).collect();
+    let first_two = all[..2].to_vec();
+    let last = &w[2].0;
+    let quiet = |s: &ObjectMetaScan| {
+        s.damaged.is_empty() && s.quarantined.is_empty() && s.tail_unverified.is_empty()
+    };
+    // DENY (XO HIGH #3): one payload byte of the FINAL acknowledged carrier flipped, its whole span on disk and
+    // nothing after it on the chain. Not a silent tear: damage with its record ID, never published, never settled
+    let mut img = orig.clone();
+    img[record_bytes(&orig, last)[0].1 - 100] ^= 0x40;
+    std::fs::write(&path, &img).unwrap();
+    let scan = restart_scan(&pool, 0xD2);
+    assert_eq!(scan.metas, first_two);
     assert_eq!(
-        (scan.torn[0].offset, scan.torn[0].code),
-        (w[2].0.locator.offset, pf::PF_CHECKSUM_MISMATCH)
+        scan.damaged
+            .iter()
+            .map(|d| (d.segment_id, d.offset, d.len, d.record_id))
+            .collect::<Vec<_>>(),
+        vec![(
+            seg,
+            last.locator.offset,
+            u64::from(last.locator.span_len),
+            Some(*last.record_id.as_bytes())
+        )]
     );
-    // PRESERVE (XO HIGH): a plain tail tear is no damage and quarantines nothing; its segment settles
-    assert!(scan.damaged.is_empty() && scan.quarantined.is_empty());
-    assert_eq!(scan.scanned, vec![w[0].0.locator.segment_id]);
-    // a payload byte of the last carrier flipped, prefix and trailer whole (out-of-order writeback): absent too
-    let mut after = orig.clone();
-    after[record_bytes(&orig, &w[2].0)[0].1 - 100] ^= 0x40;
-    std::fs::write(&path, &after).unwrap();
-    let scan = restart_scan(&pool, 0x76);
-    assert_eq!(scan.metas.len(), 2);
-    assert_eq!(scan.torn.len(), 1);
-    assert_eq!(scan.torn[0].offset, w[2].0.locator.offset);
-    assert!(scan.damaged.is_empty() && scan.quarantined.is_empty());
+    assert!(scan.torn.is_empty() && scan.tail_unverified.is_empty() && scan.quarantined.is_empty());
+    assert!(scan.scanned.is_empty());
+    // the same for a flipped trailer byte
+    let mut img = orig.clone();
+    img[span_end(last) as usize - 20] ^= 0x40;
+    std::fs::write(&path, &img).unwrap();
+    let scan = restart_scan(&pool, 0xD3);
+    assert_eq!(scan.metas, first_two);
+    assert_eq!(scan.damaged.len(), 1);
+    assert_eq!(scan.damaged[0].record_id, Some(*last.record_id.as_bytes()));
+    // DENY: non-zero bytes after the last good record that form no prefix (and no record whole after them): counted
+    // as tail_unverified at the end of the chain, nothing published from them, nothing cut
+    let mut img = orig.clone();
+    let junk_at = span_end(last) as usize + 700;
+    img[junk_at..junk_at + 64].fill(0xA5);
+    std::fs::write(&path, &img).unwrap();
+    let scan = restart_scan(&pool, 0xD4);
+    assert_eq!(scan.metas, all);
+    assert_eq!(
+        scan.tail_unverified
+            .iter()
+            .map(|t| (t.segment_id, t.offset))
+            .collect::<Vec<_>>(),
+        vec![(seg, span_end(last))]
+    );
+    assert!(scan.damaged.is_empty() && scan.quarantined.is_empty() && scan.scanned.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), img, "nothing cut");
+    // PRESERVE: the file ends inside the last record's span (after its prefix, inside its prefix, inside its magic):
+    // a silent tear, nothing reported, the segment settles
+    // the absolute end of the last record's prefix, decoded from the bytes as written
+    let p = record_bytes(&orig, last)[0].1 - last.stored_length as usize;
+    for cut in [
+        span_end(last) as usize - 1,
+        p + 10,
+        p - 30,
+        last.locator.offset as usize + 5,
+    ] {
+        std::fs::write(&path, &orig[..cut]).unwrap();
+        let scan = restart_scan(&pool, 0xD5);
+        assert_eq!(scan.metas, first_two, "cut at {cut}");
+        assert!(quiet(&scan), "cut at {cut}: {scan:?}");
+        assert_eq!(
+            scan.torn
+                .iter()
+                .map(|t| (t.segment_id, t.offset))
+                .collect::<Vec<_>>(),
+            vec![(seg, last.locator.offset)],
+            "cut at {cut}"
+        );
+        assert_eq!(scan.scanned, vec![seg], "cut at {cut}");
+    }
+    // PRESERVE: an all-zero tail (the last record's pages never reached the medium): silent, the end of the log
+    let mut img = orig.clone();
+    img[last.locator.offset as usize..].fill(0);
+    std::fs::write(&path, &img).unwrap();
+    let scan = restart_scan(&pool, 0xD6);
+    assert_eq!(scan.metas, first_two);
+    assert!(quiet(&scan) && scan.torn.is_empty());
+    assert_eq!(scan.scanned, vec![seg]);
 }
 
 /// Flips one bit at absolute offset `at` of segment `segment`.

@@ -891,10 +891,19 @@ pub struct ReplayCarrier {
 pub enum ReplayEnd {
     /// The end of the log: EOF on a record boundary, or only zeros from the first undecodable prefix to EOF.
     Clean,
-    /// A tail tear at `offset` (a length, CRC or trailer failure, `code`) with no CRC-valid record after it: that record
-    /// and every byte after it are absent (SEAM-04 §3.19 step 3). Never acknowledged: a segment's acknowledged records
-    /// are a contiguous prefix (one writer per lane, each receipt after an `fdatasync` covering everything before it).
+    /// A silent tail tear at `offset` (`code`): the file ends before the span of the record there ends (its verified
+    /// prefix, or the length evidence of a prefix the file's end cuts, locates a span past EOF). That record is absent
+    /// (SEAM-04 §3.19 step 3). Never acknowledged: a segment's acknowledged records are a contiguous synced prefix
+    /// (one writer per lane, each receipt after an `fdatasync` covering everything before it), and a synced span is
+    /// whole on disk.
     Torn {
+        offset: u64,
+        code: nv_stx_errors::ErrorCode,
+    },
+    /// Non-zero bytes at `offset`, after the last record of the chain, that do not form a verified prefix (`code`), and
+    /// no resync hit after them. A torn in-flight write cannot be told from a damaged acknowledged prefix here, so it is
+    /// reported, never published and never cut, and the segment is never settled.
+    TailUnverified {
         offset: u64,
         code: nv_stx_errors::ErrorCode,
     },
@@ -918,9 +927,9 @@ pub struct ReplaySegmentScan {
     pub carriers: Vec<ReplayCarrier>,
     /// The complete records of the trusted chain (carriers or not).
     pub records: usize,
-    /// Mid-segment damage: bytes skipped although a CRC-valid record follows them (a media fault, or a record in
-    /// flight at the crash whose later batch-mate reached the medium whole). `record_id` only when the damaged
-    /// record's prefix verified.
+    /// Damage: a record whose prefix verified and whose whole span is on disk but whose trailer or payload does not
+    /// verify (wherever it stands, the segment's last record included), and the gap before a resync hit. A media fault,
+    /// or a record in flight at the crash. `record_id` only when the damaged record's prefix verified.
     pub damaged: Vec<ReplayRegion>,
     /// Records reached only by resync, after a damaged prefix of unknown span, and every record after them in the
     /// segment: not provable as ours (their bytes could be a client's payload shaped like a record), so reported and
@@ -1061,6 +1070,50 @@ fn is_torn(code: nv_stx_errors::ErrorCode) -> bool {
     code == pf::PF_TORN_RECORD || code == pf::PF_CHECKSUM_MISMATCH
 }
 
+/// Option (A) (S6.20 E5): whether `tail`, every byte from a record start to EOF, is cut short of the prefix its own
+/// length evidence locates: the record magic (as far as `tail` reaches), a `total_header_len` inside its bounds and,
+/// when present, `stored_length` and `check_block_size`, which fix the block table and so the prefix end. Read only to
+/// decide that the file ends before the span ends (a silent tear, SEAM-04 §3.8: the length evidence that locates the
+/// checksummed span); never to accept a record. Anything else (bad magic, out-of-bound lengths, a prefix that fits and
+/// still failed) is not a cut.
+#[cfg(feature = "object-meta")]
+fn cut_by_eof(tail: &[u8]) -> bool {
+    use nv_stx_format::record::{FIXED_HEADER_LEN, MAX_TOTAL_HEADER_LEN};
+    let u32_at = |at: usize| {
+        tail.get(at..at.checked_add(4)?)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    };
+    let u64_at = |at: usize| {
+        tail.get(at..at.checked_add(8)?)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+    };
+    let m = tail.len().min(RECORD_MAGIC.len());
+    if tail.get(..m) != RECORD_MAGIC.get(..m) {
+        return false;
+    }
+    // record prefix (SEAM-04 §3.8): total_header_len u32 at 12, stored_length u64 at 136, check_block_size u32 at 152
+    let Some(total) = u32_at(12).and_then(|t| usize::try_from(t).ok()) else {
+        return true;
+    };
+    if !(FIXED_HEADER_LEN..=MAX_TOTAL_HEADER_LEN).contains(&total) || !total.is_multiple_of(8) {
+        return false;
+    }
+    let (Some(stored), Some(cbs)) = (u64_at(136), u32_at(152)) else {
+        // the fixed header itself is cut: total ≥ 192 > what is left
+        return true;
+    };
+    let Some(prefix_end) = n_blocks(stored, cbs)
+        .ok()
+        .and_then(|n| usize::try_from(n).ok()?.checked_mul(4)?.checked_add(total))
+        .and_then(|e| e.checked_add(7).map(|x| x & !7))
+    else {
+        return false;
+    };
+    tail.len() < prefix_end
+}
+
 /// Option (A) (S6.20 E5): reads segment `segment_id` of `allocation` the way SEAM-04 §3.19 step 3 recovery reads an
 /// unsealed segment, and lists the OBJECT_META carriers replay may publish. Each record is decoded (CRC first), its
 /// owner checked against the header, its span located inside the file, its trailer verified and, for a carrier, its
@@ -1068,16 +1121,22 @@ fn is_torn(code: nv_stx_errors::ErrorCode) -> bool {
 /// order, so a valid prefix and trailer do not prove the bytes between them). A non-carrier record's payload is not
 /// read: replay publishes only carriers. Read-only: nothing is cut, rewritten or sealed (the S8 recovery owns those).
 ///
-/// The trusted chain, and how a failure is classified (XO HIGHs on 08b3bc098):
+/// The trusted chain, and how a failure is classified (XO HIGHs on 08b3bc098 and c4efe4d8c). The scan never tries to
+/// tell a torn in-flight write from a damaged acknowledged record (it cannot); it only refuses to be silent about
+/// anything that could be the latter:
 /// - **Trusted chain.** The records reached from the first record offset by following CRC-verified prefix lengths.
 ///   No payload byte is ever parsed as a record there, so a client cannot forge a chain record. Only chain carriers
 ///   are listed.
-/// - **Span known** (the prefix verifies, the trailer or carrier payload does not): exactly that span is skipped and
-///   the chain goes on. If a complete chain record follows, the skipped span is mid-segment damage
-///   ([`ReplaySegmentScan::damaged`], with its record ID) and every valid carrier after it is replayed. If none
-///   follows, it was a tail tear ([`ReplayEnd::Torn`]): absent, the start goes on.
-/// - **Prefix fails** over bytes that are not all zero: the span is unknown, so the scan resyncs, looking for a
-///   record verified whole at each record-alignment boundary up to EOF. None: a tail tear, as above. One found: the
+/// - **Silent only** when the file ends before the span of the record at the end of the chain ends (its verified
+///   prefix's span, or a prefix the file's end cuts, by the length evidence that locates it: [`ReplayEnd::Torn`]),
+///   or every byte after the chain's last record is zero ([`ReplayEnd::Clean`]). A synced span is whole on disk, so
+///   neither can hide an acknowledged record.
+/// - **Span known** (the prefix verifies and the whole span is on disk, the trailer or carrier payload does not):
+///   exactly that span is skipped, the chain goes on, and it is damage ([`ReplaySegmentScan::damaged`], with its
+///   record ID) wherever it stands, the last record included. Never published; every valid carrier after it is.
+/// - **Prefix fails** over bytes that are not all zero (and the file's end does not cut it): the span is unknown, so
+///   the scan resyncs, looking for a record verified whole at each record-alignment boundary up to EOF. None:
+///   [`ReplayEnd::TailUnverified`], reported, never published, never cut. One found: the
 ///   gap is damage (no record ID), and that record and every record after it in this segment are
 ///   [`ReplaySegmentScan::quarantined`]: reported and NEVER published. A resync can land inside an object's payload,
 ///   and CRC32C is not a MAC, so a client could upload bytes shaped like a record (valid magic, prefix CRC and trailer)
@@ -1167,10 +1226,6 @@ pub fn scan_segment_for_replay(
     let mut records = 0usize;
     let mut damaged: Vec<ReplayRegion> = Vec::new();
     let mut quarantined: Vec<ReplayRegion> = Vec::new();
-    // trusted-chain records whose prefix verified but whose trailer or payload did not: damage if a CRC-valid record
-    // follows them, else the start of a tail tear
-    let mut pending: Vec<ReplayRegion> = Vec::new();
-    let mut pending_code = pf::PF_TORN_RECORD;
     // set once a record was reached by resync: from there on nothing in this segment is trusted
     let mut quarantine = false;
     let mut end = ReplayEnd::Clean;
@@ -1191,8 +1246,6 @@ pub fn scan_segment_for_replay(
                         record_id: Some(record_id),
                     });
                 } else {
-                    // a CRC-valid record follows the skipped spans: they were mid-segment damage, not a tail
-                    damaged.append(&mut pending);
                     if let Some(c) = carrier {
                         carriers.push(*c);
                     }
@@ -1202,40 +1255,29 @@ pub fn scan_segment_for_replay(
             }
             Examined::Unsupported { code } if !quarantine => {
                 // SEAM-04 INV-PF-13: a CRC-valid record of the trusted chain this reader cannot accept stops the scan
-                // with a report (§3.19 step 3) (the skipped spans before it were damage: something CRC-valid follows)
-                damaged.append(&mut pending);
+                // with a report (§3.19 step 3)
                 end = ReplayEnd::Unsupported { offset: off, code };
                 break;
             }
             Examined::SpanKnown {
                 end: rec_end,
                 record_id,
-                code,
             } => {
-                // the span comes from a CRC-verified prefix: skip exactly it (no payload byte is parsed as a record)
-                let region = ReplayRegion {
+                // SEAM-04 INV-PF-13: the whole span is on disk and does not verify. A synced span would have, so this
+                // is a media fault or a write in flight at the crash, and the scan cannot tell which: damage, never
+                // silent, never published. The span comes from a CRC-verified prefix: skip exactly it (no payload byte
+                // is parsed as a record)
+                damaged.push(ReplayRegion {
                     offset: off,
                     len: rec_end.saturating_sub(off),
                     record_id: Some(record_id),
-                };
-                if quarantine {
-                    damaged.push(region);
-                } else {
-                    if pending.is_empty() {
-                        pending_code = code;
-                    }
-                    pending.push(region);
-                }
+                });
                 off = rec_end;
             }
-            Examined::PastEof => {
-                // a CRC-valid prefix whose span the file's end cuts: nothing can follow it
-                if !quarantine && pending.is_empty() {
-                    end = ReplayEnd::Torn {
-                        offset: off,
-                        code: pf::PF_TORN_RECORD,
-                    };
-                }
+            // SEAM-04 INV-PF-13: the file ends before the span at `off` ends (a verified prefix's span, or the length
+            // evidence of a prefix the end cuts): an incomplete write, never a synced one, so absent and silent
+            Examined::PastEof { code } => {
+                end = ReplayEnd::Torn { offset: off, code };
                 break;
             }
             // a prefix that does not verify (or, past a resync, one this reader cannot accept): its span is unknown
@@ -1243,7 +1285,6 @@ pub fn scan_segment_for_replay(
                 let from = off.checked_add(align).ok_or_else(overflow)?;
                 match p.resync(from)? {
                     Some(next) => {
-                        damaged.append(&mut pending);
                         damaged.push(ReplayRegion {
                             offset: off,
                             len: next.saturating_sub(off),
@@ -1253,21 +1294,14 @@ pub fn scan_segment_for_replay(
                         off = next;
                     }
                     None => {
-                        if !quarantine && pending.is_empty() {
-                            end = ReplayEnd::Torn { offset: off, code };
-                        }
+                        // non-zero bytes no verified prefix explains, nothing whole after them: a torn write and a
+                        // damaged acknowledged prefix look alike here, so reported, never silent (XO HIGH)
+                        end = ReplayEnd::TailUnverified { offset: off, code };
                         break;
                     }
                 }
             }
         }
-    }
-    // spans skipped with no CRC-valid record after them: a tail tear from the first of them, not damage
-    if let Some(first) = pending.first() {
-        end = ReplayEnd::Torn {
-            offset: first.offset,
-            code: pending_code,
-        };
     }
     Ok(ReplaySegmentScan {
         header: Some(header),
@@ -1291,14 +1325,11 @@ enum Examined {
         record_id: [u8; 16],
         carrier: Option<Box<ReplayCarrier>>,
     },
-    /// A CRC-valid prefix whose trailer or payload fails (`code`): its span (to `end`) is known from verified bytes.
-    SpanKnown {
-        end: u64,
-        record_id: [u8; 16],
-        code: nv_stx_errors::ErrorCode,
-    },
-    /// A CRC-valid prefix whose span runs past EOF.
-    PastEof,
+    /// A CRC-valid prefix whose trailer or payload fails as torn: its span (to `end`) is known from verified bytes.
+    SpanKnown { end: u64, record_id: [u8; 16] },
+    /// The file ends before the span here ends: a CRC-valid prefix whose span runs past EOF, or a prefix the file's end
+    /// cuts ([`cut_by_eof`]).
+    PastEof { code: nv_stx_errors::ErrorCode },
     /// A prefix that does not verify (`code`: torn or checksum), over bytes that are not all zero.
     PrefixTorn { code: nv_stx_errors::ErrorCode },
     /// A CRC-valid record this reader cannot accept (`code`): another owner, an unsupported field, an unlocatable span.
@@ -1336,8 +1367,12 @@ impl Prober<'_> {
             Ok(d) => d,
             Err(e) => {
                 let code = e.error_code();
+                // `buf` holds every byte to EOF when it is shorter than the prefix bound
+                let to_eof = u64::try_from(n).map_err(|_| overflow())? < max_prefix;
                 return Ok(if zero_to_eof(self.seg, off, self.len)? {
                     Examined::ZerosToEof
+                } else if is_torn(code) && to_eof && cut_by_eof(&self.buf) {
+                    Examined::PastEof { code }
                 } else if is_torn(code) {
                     Examined::PrefixTorn { code }
                 } else {
@@ -1370,7 +1405,9 @@ impl Prober<'_> {
         };
         // SEAM-04 INV-PF-13: a span the file's end cuts is length evidence of an incomplete write
         let Some(rec_end) = off.checked_add(span).filter(|e| *e <= self.len) else {
-            return Ok(Examined::PastEof);
+            return Ok(Examined::PastEof {
+                code: pf::PF_TORN_RECORD,
+            });
         };
         let Ok(span_u32) = u32::try_from(span) else {
             return Ok(Examined::Unsupported {
@@ -1383,7 +1420,6 @@ impl Prober<'_> {
                 Examined::SpanKnown {
                     end: rec_end,
                     record_id: h.record_id,
-                    code,
                 }
             } else {
                 Examined::Unsupported { code }

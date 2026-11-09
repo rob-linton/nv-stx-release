@@ -627,17 +627,20 @@ impl ExecHost {
             }
             let scanned = scan.scanned;
             let metas = scan.metas;
-            // E5: the operator's counts of damaged regions and quarantined records (each also logged by scan_replay)
+            // E5: the operator's counts of damaged regions, quarantined records and unverified tails (each also logged
+            // by scan_replay)
             let damaged = scan.damaged.len();
             let quarantined = scan.quarantined.len();
+            let tail_unverified = scan.tail_unverified.len();
             if metas.is_empty() {
                 settle_floor(store, &read, &scanned, "start");
-                if damaged > 0 || quarantined > 0 {
+                if damaged > 0 || quarantined > 0 || tail_unverified > 0 {
                     tracing::warn!(
                         namespace = %scope.namespace,
                         found = 0,
                         damaged,
                         quarantined,
+                        tail_unverified,
                         scan_ms,
                         "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
                     );
@@ -692,6 +695,7 @@ impl ExecHost {
                 found,
                 damaged,
                 quarantined,
+                tail_unverified,
                 scan_ms,
                 replay_ms = replay_started.elapsed().as_millis(),
                 published = n.published,
@@ -1160,6 +1164,18 @@ fn scan_replay(
             offset = t.offset,
             code = %t.code,
             "BENCH REPLAY: a torn tail (an incomplete write, never answered) is treated as absent; the start goes on"
+        );
+    }
+    // E5 (XO HIGH): one per segment at most (a scan stops at its tail)
+    for t in &scan.tail_unverified {
+        tracing::warn!(
+            namespace = %scope.namespace,
+            segment = %segment_hex(&t.segment_id),
+            offset = t.offset,
+            code = %t.code,
+            "BENCH REPLAY: tail_unverified: non-zero bytes after the last verified record, no record whole after them \
+             (a torn write, or a damaged acknowledged prefix); never published, nothing cut, the segment stays off the \
+             replay floor"
         );
     }
     // E5 (XO HIGHs): never a silent absence. Once per start, each region; no object names

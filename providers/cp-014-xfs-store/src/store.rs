@@ -200,15 +200,18 @@ pub struct ObjectMetaScan {
     /// Every complete OBJECT_META carrier of the segments read, each with its rebuilt receipt, segment by segment in
     /// file order.
     pub metas: Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>,
-    /// The segments read in full with nothing damaged or quarantined in them: settled once the replay of `metas` ends.
-    /// A segment with damage or quarantined records is never settled, so every start reports it again (never a silent
-    /// absence).
+    /// The segments read in full with nothing damaged, quarantined or unverified in them: settled once the replay of
+    /// `metas` ends. Any other segment is never settled, so every start reports it again (never a silent absence).
     pub scanned: Vec<[u8; 16]>,
     /// The segments the floor listed, not read.
     pub skipped: usize,
-    /// The torn tails treated as absent (a header block's at offset 0).
+    /// The silent tears treated as absent: the file ends inside the span (a header block's at offset 0).
     pub torn: Vec<ScanStop>,
-    /// Mid-segment damage skipped while the valid records after it were listed ([`crate::lane::ReplayEnd`] rules).
+    /// Non-zero tails no verified prefix explains, with nothing whole after them
+    /// ([`crate::lane::ReplayEnd::TailUnverified`]): reported, never published, never cut.
+    pub tail_unverified: Vec<ScanStop>,
+    /// Records whose whole span is on disk and does not verify, and gaps before a resync hit: skipped, never
+    /// published, while the valid chain records after them are listed ([`crate::lane::scan_segment_for_replay`]).
     pub damaged: Vec<ScanRegion>,
     /// Records reached only by resync after a damaged prefix (and every record after them in their segment): never
     /// listed in `metas`.
@@ -1040,15 +1043,15 @@ impl XfsStore {
     ///   rebuilt from the record's verified prefix and trailer exactly as the write issued it, except `sync_seq` (a
     ///   lane counter, never on disk: 0). What a crash replay publishes into the index
     ///   (`small-put-parity-replay.md` §5).
-    /// - A torn tail (CRC, length or trailer evidence of an incomplete write, a torn header block included) is absent:
-    ///   it and everything after it in its segment are never listed, and the scan goes on (reported in
-    ///   [`ObjectMetaScan::torn`]). Nothing acknowledged is behind one: a lane's acknowledged records are a synced
-    ///   prefix of its segment.
-    /// - Damage with a CRC-valid record after it is not a tail: a damaged record whose prefix verified is skipped by
-    ///   its verified span and the valid carriers after it are listed ([`ObjectMetaScan::damaged`]); records reached
-    ///   only by resync past a damaged prefix are [`ObjectMetaScan::quarantined`], never listed
-    ///   ([`crate::lane::scan_segment_for_replay`] states the rule, its residual and its exit). Either keeps the
-    ///   segment out of `scanned`, so it is reported at every start.
+    /// - Silent only where the file ends inside a record's span (a torn header block included) or the tail is all
+    ///   zero: that record is absent and the scan goes on (reported in [`ObjectMetaScan::torn`]). Nothing acknowledged
+    ///   is behind one: a lane's acknowledged records are a synced prefix of its segment, whole on disk.
+    /// - Anything else that does not verify is reported, never published, never cut: a record whose whole span is on
+    ///   disk ([`ObjectMetaScan::damaged`], the segment's last record included, the valid carriers after it listed);
+    ///   records reached only by resync past a damaged prefix ([`ObjectMetaScan::quarantined`]); non-zero tail bytes
+    ///   no verified prefix explains ([`ObjectMetaScan::tail_unverified`]). [`crate::lane::scan_segment_for_replay`]
+    ///   states the rule, its residual and its exit. Each keeps the segment out of `scanned` (off the floor), so it is
+    ///   reported at every start until an operator acts or the segment is reclaimed.
     ///
     /// # Errors
     /// `PF_OWNERSHIP_MISMATCH` for a scope without READ or an allocation that does not match its `ALLOC.desc`; a
@@ -1089,6 +1092,7 @@ impl XfsStore {
             scanned: Vec::new(),
             skipped: 0,
             torn: Vec::new(),
+            tail_unverified: Vec::new(),
             damaged: Vec::new(),
             quarantined: Vec::new(),
             floor,
@@ -1105,6 +1109,11 @@ impl XfsStore {
                 ReplayEnd::Clean => {}
                 // SEAM-04 INV-PF-13: an incomplete write is absent, never listed and never a failed start
                 ReplayEnd::Torn { offset, code } => out.torn.push(ScanStop {
+                    segment_id: id,
+                    offset,
+                    code,
+                }),
+                ReplayEnd::TailUnverified { offset, code } => out.tail_unverified.push(ScanStop {
                     segment_id: id,
                     offset,
                     code,
@@ -1175,9 +1184,11 @@ impl XfsStore {
                 len: r.len,
                 record_id: r.record_id,
             };
-            // never silent: a segment with damage or quarantined records is reported, and stays unsettled so every
-            // start reports it again
-            let unsettled = !scan.damaged.is_empty() || !scan.quarantined.is_empty();
+            // never silent: a segment with damage, quarantined records or an unverified tail is reported, and stays
+            // unsettled (never on the floor) so every start reports it again until an operator acts or it is reclaimed
+            let unsettled = !scan.damaged.is_empty()
+                || !scan.quarantined.is_empty()
+                || matches!(scan.end, ReplayEnd::TailUnverified { .. });
             out.damaged.extend(scan.damaged.iter().map(region));
             out.quarantined.extend(scan.quarantined.iter().map(region));
             if !unsettled {
