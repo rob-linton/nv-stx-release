@@ -3773,7 +3773,9 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
         let [r] = seen.as_slice() else {
             panic!("one broker call: {seen:?}")
         };
-        let BrokerOp::Search(s) = &r.op;
+        let BrokerOp::Search(s) = &r.op else {
+            panic!("not a search: {r:?}")
+        };
         assert_eq!(s.content_type.as_deref(), Some("text/plain"));
     }
     // an empty content type is a malformed body, refused before the broker

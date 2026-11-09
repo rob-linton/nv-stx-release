@@ -296,7 +296,9 @@ fn request(
 /// [`request`] in A's `photos` with the S4.2 (d) `content_type` filter.
 fn indexed(who: u8, prefix: &str, ct: &str, page: u16, cursor: Option<Vec<u8>>) -> Vec<u8> {
     let mut r = broker::decode_request(&request(who, a(), "photos", prefix, page, cursor)).unwrap();
-    let BrokerOp::Search(s) = &mut r.op;
+    let BrokerOp::Search(s) = &mut r.op else {
+        panic!("not a search")
+    };
     s.content_type = Some(ct.into());
     broker::encode_request(&r).unwrap()
 }

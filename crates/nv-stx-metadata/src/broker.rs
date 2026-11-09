@@ -50,8 +50,6 @@ pub const INDEXES_MAX: usize = 64;
 pub const INDEX_FIELD_MAX: usize = 64;
 /// The name of the built-in `content_type` index's field (IndexDefinition `field_id` 1, SystemField `content_type`).
 pub const INDEX_FIELD_CONTENT_TYPE: &str = "content_type";
-/// The most partitions a watermark frontier names (SEAM-03 §3.12 `P`).
-pub const WATERMARK_PARTITIONS_MAX: usize = 256;
 
 /// A refused broker message: malformed, out of bounds or of an unknown shape. Rendered as `ERR_MALFORMED_MESSAGE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,16 +139,6 @@ pub enum BrokerOp {
 pub struct ListIndexes {
     /// The bucket, by ID, resolved under the admitted namespace (a bucket of another namespace is not there).
     pub bucket: BucketId,
-}
-
-/// An index watermark (SEAM-03 §3.11 `IndexWatermark`, INV-MD-28): every outbox event of the namespace at or below
-/// `frontier` (the last commit order per partition) is reflected, as of `snapshot_ts`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Watermark {
-    /// The TiKV timestamp the watermark was written at (≥ 1).
-    pub snapshot_ts: u64,
-    /// The last outbox commit order applied per partition (1..=256 entries).
-    pub frontier: Vec<u64>,
 }
 
 /// The status of one typed index of a bucket (its IndexDefinition `0x51`, never its entries).
@@ -402,16 +390,6 @@ fn check_search(s: &SearchKeyPrefix) -> Result<(), BrokerReject> {
         && (ct.is_empty() || ct.len() > CONTENT_TYPE_MAX)
     {
         return Err(reject("content_type is not 1..=1,024 bytes"));
-    }
-    Ok(())
-}
-
-fn check_watermark(w: &Watermark) -> Result<(), BrokerReject> {
-    if w.snapshot_ts == 0 {
-        return Err(reject("watermark snapshot_ts is 0"));
-    }
-    if w.frontier.is_empty() || w.frontier.len() > WATERMARK_PARTITIONS_MAX {
-        return Err(reject("watermark frontier is not 1..=256 entries"));
     }
     Ok(())
 }
