@@ -1119,10 +1119,10 @@ fn ct_net_48_seqpacket_refuses_a_live_socket_and_replaces_a_stale_one() {
     assert!(!gone(&other.join("supervisor/kms/supervisor.sock")));
     let h = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid), KMS)
         .expect("stale seqpacket replaced");
-    let h2 = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &other, Some(gid), KMS)
+    let second = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &other, Some(gid), KMS)
         .expect("stale stream socket replaced");
     drop(spawn);
-    for h in [h, h2] {
+    for h in [h, second] {
         let _c = seq_client(h.path()).expect("connect");
         h.accept().expect("accept");
     }
