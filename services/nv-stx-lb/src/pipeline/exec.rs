@@ -1665,6 +1665,30 @@ impl ExecClient {
         }
     }
 
+    /// (S4.6 writer locks) One unary WriterLock Acquire, Heartbeat or Release. Its only answer is `Completed` with
+    /// `WriterLockDone`. Never replayed: a lost session is an unknown outcome.
+    pub(crate) async fn writer_lock(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::WriterLockTarget,
+    ) -> Result<px::WriterLockDone, ExecFail> {
+        let op = Operation::writer_lock(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::WriterLock(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::WriterLock(done) => Ok(done),
+            _ => Err(internal("a writer-lock Completed outside its shape")),
+        }
+    }
+
     /// Pilot multipart: one unary CreateMultipartUpload or AbortMultipartUpload (`target.op`). Its only answer is
     /// `Completed` with `Meta` naming `target.upload_id`. Never replayed: a lost session is an unknown outcome.
     pub(crate) async fn upload(

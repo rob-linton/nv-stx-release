@@ -229,6 +229,74 @@ impl core::fmt::Debug for CreatedPrincipalCredential {
     }
 }
 
+/// What one committed writer-lock operation hands its caller (S4.6, SEAM-06 §3.13's response fields): the lock's
+/// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire only, the token's 280-character
+/// text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
+pub struct WriterLockGranted {
+    state: &'static str,
+    fencing_counter: u64,
+    namespace_epoch: u64,
+    heartbeat_seq: u64,
+    token: Option<zeroize::Zeroizing<String>>,
+}
+
+impl WriterLockGranted {
+    /// The values as storage returned them; `state` is `"active"` or `"released"`.
+    pub fn new(
+        state: &'static str,
+        fencing_counter: u64,
+        namespace_epoch: u64,
+        heartbeat_seq: u64,
+        token: Option<zeroize::Zeroizing<String>>,
+    ) -> Self {
+        Self {
+            state,
+            fencing_counter,
+            namespace_epoch,
+            heartbeat_seq,
+            token,
+        }
+    }
+
+    /// `"active"` or `"released"`.
+    pub fn state(&self) -> &'static str {
+        self.state
+    }
+
+    /// The lock's fencing counter.
+    pub fn fencing_counter(&self) -> u64 {
+        self.fencing_counter
+    }
+
+    /// The namespace epoch the lock was acquired under.
+    pub fn namespace_epoch(&self) -> u64 {
+        self.namespace_epoch
+    }
+
+    /// The accepted heartbeats so far.
+    pub fn heartbeat_seq(&self) -> u64 {
+        self.heartbeat_seq
+    }
+
+    /// The token's text form (acquire only); rendered only into the one 2xx body.
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref().map(String::as_str)
+    }
+}
+
+impl core::fmt::Debug for WriterLockGranted {
+    // SEAM-06 INV-LK-40: a lock token never reaches Debug output, so never a log
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriterLockGranted")
+            .field("state", &self.state)
+            .field("fencing_counter", &self.fencing_counter)
+            .field("namespace_epoch", &self.namespace_epoch)
+            .field("heartbeat_seq", &self.heartbeat_seq)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// What a served operation answers on the wire (§3.9 `OperationOutcome`, the parts a client sees), one arm per
 /// operation. Exhaustive on purpose: an added arm must be rendered by every adapter in the same change, never by a
 /// fallback.
@@ -253,6 +321,12 @@ pub enum SuccessOutcome<'a> {
     CreateTenantPrincipal {
         /// The new principal and its first credential.
         created: &'a CreatedPrincipalCredential,
+    },
+    /// The three S4.6 writer-lock operations (58-60; pilot, SEAM-07 text owed in the docs PR): `200` with the
+    /// `WriterLockResult` document and `Cache-Control: no-store`. Only acquire's carries the lock token.
+    WriterLock {
+        /// The lock's state after the operation.
+        result: &'a WriterLockGranted,
     },
     /// `PutBucketPolicy` (WP-D0-17 PR-2): `204` with no body.
     PutBucketPolicy,
@@ -740,7 +814,11 @@ impl ErrorTarget {
             | S3OperationId::GetObjectTagging
             | S3OperationId::PutObjectTagging
             | S3OperationId::DeleteObjectTagging
-            | S3OperationId::CreateMultipartUpload => S3Resource::Object,
+            | S3OperationId::CreateMultipartUpload
+            // S4.6 writer locks: a lock is on the object key, including a key not yet created (SEAM-06 §3.5)
+            | S3OperationId::WriterLockAcquire
+            | S3OperationId::WriterLockHeartbeat
+            | S3OperationId::WriterLockRelease => S3Resource::Object,
             S3OperationId::UploadPart
             | S3OperationId::UploadPartCopy
             | S3OperationId::CompleteMultipartUpload

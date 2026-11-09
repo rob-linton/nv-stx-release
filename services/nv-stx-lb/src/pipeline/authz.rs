@@ -89,6 +89,11 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::PutBucketPolicy => Some("s3:PutBucketPolicy"),
         S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
         S3OperationId::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
+        // S4.6 writer locks (SEAM-14 names, s46-locks-nvstx7-ok): on the object target, which the bucket owner holds
+        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`); nvstx:WriterLockBreak is never served here
+        S3OperationId::WriterLockAcquire => Some("nvstx:WriterLockAcquire"),
+        S3OperationId::WriterLockHeartbeat => Some("nvstx:WriterLockHeartbeat"),
+        S3OperationId::WriterLockRelease => Some("nvstx:WriterLockRelease"),
         _ => None,
     }
 }

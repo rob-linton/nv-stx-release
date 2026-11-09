@@ -2629,6 +2629,8 @@ dependencies = [
 name = "nv-stx-locks"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-errors",
  "nv-stx-types",
 ]
 
@@ -2710,6 +2712,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-kernel",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-telemetry",
  "nv-stx-types",

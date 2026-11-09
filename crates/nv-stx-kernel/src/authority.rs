@@ -95,6 +95,13 @@ pub mod op {
     /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
     /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.
     pub const CREATE_PRINCIPAL: OperationCode = OperationCode(55);
+    /// (S4.6 writer locks, pilot allocation; SEAM-07 row owed in the docs PR) `WriterLockAcquire` (58; 56 and 57 are
+    /// nv-stx's DestinationGrant operations): a kind 15 `WriterLock` token with no token fingerprint.
+    pub const WRITER_LOCK_ACQUIRE: OperationCode = OperationCode(58);
+    /// `WriterLockHeartbeat` (59): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_HEARTBEAT: OperationCode = OperationCode(59);
+    /// `WriterLockRelease` (60): a kind 15 token binding the presented lock token's fingerprint.
+    pub const WRITER_LOCK_RELEASE: OperationCode = OperationCode(60);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the

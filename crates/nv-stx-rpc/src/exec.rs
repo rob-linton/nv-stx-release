@@ -562,7 +562,19 @@ pub enum TargetKind {
     /// `TargetIdentity::Metadata` (S4.6 tagging slice 2, Put/DeleteObjectTagging): unary; its `Completed` is
     /// `Committed` naming the tagged version, as a DELETE's names the removed one.
     Metadata,
+    /// `TargetIdentity::WriterLock` (S4.6 writer locks, pilot): unary; its `Completed` is `WriterLock`.
+    WriterLock,
 }
+
+/// (S4.6 writer locks, pilot allocation) SEAM-07 §3.9 `S3OperationId` of WriterLockAcquire: a `WriterLock` Dispatch's
+/// `op` for `ACQUIRE` (2 bytes, big-endian).
+pub const WRITER_LOCK_OPERATION_ACQUIRE: u16 = 58;
+/// SEAM-07 §3.9 `S3OperationId` of WriterLockHeartbeat.
+pub const WRITER_LOCK_OPERATION_HEARTBEAT: u16 = 59;
+/// SEAM-07 §3.9 `S3OperationId` of WriterLockRelease.
+pub const WRITER_LOCK_OPERATION_RELEASE: u16 = 60;
+/// A SEAM-06 §3.8 lock token is exactly 210 bytes.
+pub const LOCK_TOKEN_LEN: usize = 210;
 
 /// (S4.6 tagging slice 2) SEAM-07 §3.9 `S3OperationId` of PutObjectTagging: a `Metadata` Dispatch's `op` for
 /// `PUT_TAGGING` (2 bytes, big-endian).
@@ -1085,6 +1097,22 @@ pub fn validate_dispatch(
             });
         }
     }
+    // S4.6 writer locks: a WriterLock Dispatch's op is its target's S3OperationId
+    if let Some(px::target_identity::Kind::WriterLock(w)) =
+        d.target.as_ref().and_then(|t| t.kind.as_ref())
+    {
+        // validate_target refused every other op above
+        let want = match w.op {
+            px::WRITER_LOCK_OP_ACQUIRE => WRITER_LOCK_OPERATION_ACQUIRE,
+            px::WRITER_LOCK_OP_HEARTBEAT => WRITER_LOCK_OPERATION_HEARTBEAT,
+            _ => WRITER_LOCK_OPERATION_RELEASE,
+        };
+        if d.op.as_slice() != want.to_be_bytes() {
+            return Err(ExecError::Inconsistent {
+                rule: "a WriterLock Dispatch's op is its target's S3OperationId",
+            });
+        }
+    }
     match need(&d.credit, "credit")?.kind {
         Some(px::credit_ref::Kind::GrantId(g)) => {
             nonzero(g, "credit.grant_id")?;
@@ -1439,6 +1467,33 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             Ok(TargetKind::Metadata)
         }
+        // S4.6 writer locks: the exact key, and a 210-byte lock token exactly for heartbeat and release
+        Some(px::target_identity::Kind::WriterLock(w)) => {
+            id(&w.bucket, "target.bucket")?;
+            key(&w.key, "target.key")?;
+            match w.op {
+                px::WRITER_LOCK_OP_ACQUIRE if w.lock_token.is_empty() => {}
+                px::WRITER_LOCK_OP_ACQUIRE => {
+                    return Err(ExecError::Unexpected {
+                        field: "target.lock_token",
+                    });
+                }
+                px::WRITER_LOCK_OP_HEARTBEAT | px::WRITER_LOCK_OP_RELEASE => {
+                    if w.lock_token.len() != LOCK_TOKEN_LEN {
+                        return Err(ExecError::Length {
+                            field: "target.lock_token",
+                        });
+                    }
+                }
+                code => {
+                    return Err(ExecError::BadCode {
+                        field: "target.op",
+                        code,
+                    });
+                }
+            }
+            Ok(TargetKind::WriterLock)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -1529,6 +1584,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Bucket
         | TargetKind::Principal
         | TargetKind::Metadata
+        | TargetKind::WriterLock
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -1540,7 +1596,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Upload
         | TargetKind::Bucket
         | TargetKind::Principal
-        | TargetKind::Metadata => Err(ExecError::Unexpected {
+        | TargetKind::Metadata
+        | TargetKind::WriterLock => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -1625,7 +1682,8 @@ pub fn validate_accepted(
         | TargetKind::Upload
         | TargetKind::Bucket
         | TargetKind::Principal
-        | TargetKind::Metadata => {
+        | TargetKind::Metadata
+        | TargetKind::WriterLock => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -1974,6 +2032,27 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         // S1.14 task 3: the new principal, its access key ID and secret, and storage's own commit (unary, no Accepted)
         (Some(px::outcome::Kind::Principal(p)), TargetKind::Principal) => {
             validate_principal_done(p)?;
+        }
+        // S4.6 writer locks: the record's state and fencing values and storage's own commit (unary, no Accepted); the
+        // lb checks that a token is present exactly for its acquire
+        (Some(px::outcome::Kind::WriterLock(w)), TargetKind::WriterLock) => {
+            if !matches!(
+                w.state,
+                px::WRITER_LOCK_STATE_ACTIVE | px::WRITER_LOCK_STATE_RELEASED
+            ) {
+                return Err(ExecError::BadCode {
+                    field: "state",
+                    code: w.state,
+                });
+            }
+            nonzero(w.fencing_counter, "fencing_counter")?;
+            nonzero(w.namespace_epoch, "namespace_epoch")?;
+            if !w.lock_token.is_empty() && w.lock_token.len() != LOCK_TOKEN_LEN {
+                return Err(ExecError::Length {
+                    field: "lock_token",
+                });
+            }
+            id(&w.commit_id, "commit_id")?;
         }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),

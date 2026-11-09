@@ -761,6 +761,33 @@ pub(crate) fn fence_admits(
     Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
 }
 
+/// SEAM-06 §3.9 rows 9-13 for a decoded WriterLock `0x12` record under [`Guard::NoWriterLock`] (S4.6; nv-stx5's
+/// conditions of 9 November 2026): `released` admits (the tombstone keeps only the counter); `active` is
+/// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`; a `format_version`,
+/// `kind` or `state` this release does not know is `LK_UNSUPPORTED_RECORD` and treated as held (INV-LK-47). Until slice
+/// 3 carries the lock token on a PUT, the lock's own owner is refused like anyone else.
+pub(crate) fn writer_lock_admits(
+    lock: &nv_stx_metadata::records::writer_lock::WriterLock,
+) -> Result<(), MdError> {
+    let Some(code) = lock.publish_refusal() else {
+        return Ok(());
+    };
+    if code == lk::LK_UNSUPPORTED_RECORD {
+        tracing::error!(
+            format_version = lock.format_version,
+            kind = lock.kind,
+            state = lock.state,
+            "cp-019: a writer-lock record of an unknown format guards this key; treated as held"
+        );
+    }
+    // SEAM-06 INV-LK-04: the lock record is read inside the publication transaction, never from a cache
+    tracing::debug!(
+        state = lock.state,
+        "cp-019: a writer lock refuses the mutation"
+    );
+    Err(NvStxError::builder(code).build())
+}
+
 fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
@@ -2201,16 +2228,24 @@ impl TikvTxn<'_> {
                     .map(|v| (k.as_slice(), v))
             })
             .collect();
-        if self
-            .absent
-            .iter()
-            .any(|k| stored.contains_key(k.as_slice()))
-        {
-            // WP-D0-13 task 5: a writer-lock record exists, and no lock can be honoured yet: refused, never "no lock"
-            tracing::warn!(
-                "cp-019: a writer-lock record guards this key; locks are not supported, so the write is refused"
-            );
-            return Err(unsupported());
+        // S4.6: a present writer-lock record is decoded from the value this locking read returned (nv-stx5's condition
+        // 1: no second read; the absent path is unchanged). A header, owner or body fault keeps its MD class
+        // (condition 2), logged at error and never folded into a lock answer
+        for k in &self.absent {
+            if let Some(bytes) = stored.get(k.as_slice()) {
+                let lock = decode::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                    &self.scope,
+                    k,
+                    bytes,
+                )
+                .inspect_err(|e| {
+                    tracing::error!(
+                        error = ?e,
+                        "cp-019: a writer-lock record guarding this key does not decode"
+                    );
+                })?;
+                writer_lock_admits(&lock.record)?;
+            }
         }
         let mut writes = Vec::with_capacity(muts.len() + self.lease_rows.len());
         // S6 B1 (q40 B): every row is rewritten in this commit with its holders kept and revoked (a populate that read

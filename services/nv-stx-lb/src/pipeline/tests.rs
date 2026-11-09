@@ -5818,7 +5818,30 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 30] = [
+    // S4.6 writer locks: CP-021 checks only the token's presence and ASCII (its shape is the kernel's and storage's)
+    const LOCK: Headers = &[("x-nv-stx-lock-token", "t")];
+    let cases: [Case; 33] = [
+        (
+            O::WriterLockAcquire,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-acquire",
+            &[],
+        ),
+        (
+            O::WriterLockHeartbeat,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-heartbeat",
+            LOCK,
+        ),
+        (
+            O::WriterLockRelease,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-release",
+            LOCK,
+        ),
         (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
         (O::PutBucketVersioning, "PUT", "/own", "versioning", POLICY),
         (O::ListObjects, "GET", "/own", "marker=a&max-keys=5", &[]),
@@ -5936,6 +5959,12 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(p).map(|_| ())
             } else if matches!(p.op(), O::GetBucketPolicy | O::DeleteBucketPolicy) {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
+            } else if matches!(
+                p.op(),
+                O::WriterLockAcquire | O::WriterLockHeartbeat | O::WriterLockRelease
+            ) {
+                // S4.6 writer locks: a WriterLock target, never normalized: CP-021's writer-lock checks
+                nv_stx_cp_021_s3::adapter::writer_lock_args(p).map(|_| ())
             } else if p.op() == O::GetObjectTagging {
                 // S4.6: answered from the resolved version, never normalized: CP-021's GetObjectTagging checks
                 nv_stx_cp_021_s3::adapter::get_object_tagging_args(p)
