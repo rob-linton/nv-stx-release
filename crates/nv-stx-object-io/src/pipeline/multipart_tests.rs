@@ -1773,6 +1773,7 @@ fn a_gated_complete_publishes_only_its_candidate_with_the_gates_metadata() {
     let meta = PutMetadata {
         content_type: b"text/csv".to_vec(),
         user_metadata: vec![(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())],
+        tags: Vec::new(),
     };
     let out = block_on(complete_upload(
         &md,
@@ -1849,6 +1850,7 @@ fn a_gate_denies_or_annotates_a_complete_with_nothing_published_on_a_deny() {
     let meta = PutMetadata {
         content_type: Vec::new(),
         user_metadata: vec![(b"x-nvstx-plugin-dev-schema-version".to_vec(), b"3".to_vec())],
+        tags: Vec::new(),
     };
     let out = block_on(complete_upload_gated(&md, &req, |_| Ok(meta.clone()))).unwrap();
     assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
