@@ -46,6 +46,12 @@
 //!   no share and no ARR (section "export and verify-bundle" below). Genesis keeps the AuSK private key sealed under
 //!   the SEK in `feasibility/ausk.v1` (0600), never in plaintext.
 //!
+//! - `canary-hold --arena-canary-fd A --heap-canary-fd H` (CT-KMS-30, method §4 step 8; `tools/kms-card-run/
+//!   ct-kms-30.sh`): reads two 32-byte canaries from descriptors, copies the first into a slot of a locked
+//!   `MADV_DONTDUMP` arena and keeps the second in ordinary heap, prints `ready pid=<pid>` and blocks until killed,
+//!   so a core dump taken meanwhile can be scanned: the heap canary must be in it (the dump is real), the arena
+//!   canary must not (SEAM-22 INV-KMS-31). The arena canary's descriptor buffer is zeroized before `ready`.
+//!
 //! Every argument is checked before anything runs: one that looks like a secret is refused (exit 2), following SEAM-22
 //! §3.14 ("a secret-looking argument is rejected"). This tool's rule: a run of 64 or more hex digits, or, within one
 //! path component, a run of 20 or more `[A-Za-z0-9+]` characters that has a digit, an upper-case and a lower-case
@@ -185,6 +191,7 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "key-revoke" => cmd_key_revoke(rest),
         Some((cmd, rest)) if cmd == "export" => cmd_export(rest),
         Some((cmd, rest)) if cmd == "verify-bundle" => cmd_verify_bundle(rest),
+        Some((cmd, rest)) if cmd == "canary-hold" => cmd_canary_hold(rest),
         _ => {
             eprintln!(
                 "usage: kms-feasibility status [--profile development] [--arena-bytes N]\n       \
@@ -198,7 +205,8 @@ fn main() -> ExitCode {
                  [--version current|N]\n       \
                  kms-feasibility key-revoke --state-dir D --version N\n       \
                  kms-feasibility export --state-dir D --ausk-public P --share-fd F... --out B\n       \
-                 kms-feasibility verify-bundle --in B --ausk-public P"
+                 kms-feasibility verify-bundle --in B --ausk-public P\n       \
+                 kms-feasibility canary-hold --arena-canary-fd A --heap-canary-fd H"
             );
             EXIT_REFUSED
         }
@@ -390,6 +398,83 @@ fn cmd_status(args: &[String]) -> u8 {
         eprintln!("kms-feasibility status: {e}");
         EXIT_REFUSED
     })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// canary-hold (CT-KMS-30)
+
+/// The canary length `ct-kms-30.sh` writes (`head -c 32 /dev/urandom`).
+const CANARY_LEN: usize = 32;
+
+/// What `canary-hold` keeps while it blocks: the arena canary in a slot of a locked `MADV_DONTDUMP` arena, and the
+/// heap canary in ordinary heap memory.
+struct Held {
+    slot: SecretSlot,
+    heap: Vec<u8>,
+    _arena: SecretArena,
+}
+
+/// Reads both canaries from their descriptors and places them (module doc, `canary-hold`). The arena canary's read
+/// buffer is zeroized as soon as it is copied into the slot, so the arena is its only copy in this process.
+fn canary_hold_setup(args: &[String]) -> Result<Held, String> {
+    let (opts, pos) = parse(args)?;
+    known(&opts, &["arena-canary-fd", "heap-canary-fd"])?;
+    if !pos.is_empty() {
+        return Err("canary-hold takes no positional arguments".to_owned());
+    }
+    let arena_fd = one(&opts, "arena-canary-fd")?.ok_or("--arena-canary-fd is required")?;
+    let heap_fd = one(&opts, "heap-canary-fd")?.ok_or("--heap-canary-fd is required")?;
+    if arena_fd == heap_fd {
+        return Err("the two canaries need two descriptors".to_owned());
+    }
+    // SEAM-22 INV-KMS-31: the arena is locked and excluded from dumps, or there is no arena (never a fallback)
+    let arena =
+        SecretArena::new(rustix::param::page_size(), CANARY_LEN).map_err(|e| e.to_string())?;
+    let mut slot = arena.alloc().map_err(|e| e.to_string())?;
+    {
+        let canary = read_fd_secret(arena_fd, CANARY_LEN, CANARY_LEN)?;
+        let copied = slot
+            .fill(|b| {
+                (b.len() == canary.len())
+                    .then(|| b.copy_from_slice(&canary))
+                    .is_some()
+            })
+            .unwrap_or(false);
+        if !copied {
+            return Err("arena slot unavailable or not 32 bytes".to_owned());
+        }
+        // `canary` (Zeroizing) is wiped here, before `ready`
+    }
+    // ordinary memory on purpose: the dump must show this one (the falsification half)
+    let heap = read_fd_secret(heap_fd, CANARY_LEN, CANARY_LEN)?.to_vec();
+    Ok(Held {
+        slot,
+        heap,
+        _arena: arena,
+    })
+}
+
+/// Blocks until the process is killed, keeping both canaries live.
+fn hold_forever(held: Held) -> ! {
+    loop {
+        std::hint::black_box(&held.heap);
+        let _ = held.slot.expose(|b| std::hint::black_box(b.len()));
+        std::thread::park();
+    }
+}
+
+fn cmd_canary_hold(args: &[String]) -> u8 {
+    match canary_hold_setup(args) {
+        Ok(held) => {
+            println!("ready pid={}", std::process::id());
+            let _ = io::Write::flush(&mut io::stdout());
+            hold_forever(held)
+        }
+        Err(e) => {
+            eprintln!("kms-feasibility canary-hold: {e}");
+            EXIT_REFUSED
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -5106,5 +5191,135 @@ mod tests {
         let out = r.unwrap();
         let e = export_core(&a.state.0, &a.public, &shares_of(&a, &[0, 1]), &out).unwrap_err();
         assert!(e.contains("exists"), "{e}");
+    }
+
+    /// The VmFlags words of the `/proc/self/smaps` entry that contains `addr`.
+    fn vm_flags(addr: usize) -> Vec<String> {
+        let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in smaps.lines() {
+            if let Some((range, _)) = line.split_once(' ')
+                && let Some((a, b)) = range.split_once('-')
+                && let (Ok(s), Ok(e)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+            {
+                inside = s <= addr && addr < e;
+                continue;
+            }
+            if inside && let Some(flags) = line.strip_prefix("VmFlags:") {
+                return flags.split_whitespace().map(str::to_owned).collect();
+            }
+        }
+        panic!("{addr:#x} is in no smaps entry");
+    }
+
+    /// CT-KMS-30's hook, ALLOW: `canary-hold` puts the arena canary, byte for byte, in memory the kernel reports locked
+    /// (`lo`) and excluded from core dumps (`dd`), and keeps the heap canary in memory a dump includes (no `dd`), so a
+    /// dump of the held process can show the one and must not show the other.
+    #[test]
+    fn ct_kms_30_canary_hold_places_the_arena_canary_undumpable_and_the_heap_canary_dumpable() {
+        let d = TempDir::new("canary-hold");
+        let (arena_c, heap_c) = ([0xA5u8; CANARY_LEN], [0x5Au8; CANARY_LEN]);
+        let fa = File::open(d.file("arena", &arena_c)).unwrap();
+        let fh = File::open(d.file("heap", &heap_c)).unwrap();
+        let args: Vec<String> = [
+            "--arena-canary-fd",
+            &fa.as_raw_fd().to_string(),
+            "--heap-canary-fd",
+            &fh.as_raw_fd().to_string(),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let held = canary_hold_setup(&args).unwrap();
+        let (equal, at) = held
+            .slot
+            .expose(|b| (b == arena_c, b.as_ptr().addr()))
+            .unwrap();
+        assert!(equal, "the arena slot holds the arena canary");
+        let flags = vm_flags(at);
+        assert!(
+            flags.iter().any(|f| f == "lo"),
+            "arena canary not locked: {flags:?}"
+        );
+        assert!(
+            flags.iter().any(|f| f == "dd"),
+            "arena canary dumpable: {flags:?}"
+        );
+        assert_eq!(held.heap, heap_c, "the heap canary as read");
+        let heap_flags = vm_flags(held.heap.as_ptr().addr());
+        assert!(
+            !heap_flags.iter().any(|f| f == "dd"),
+            "the heap canary must be dumpable (the falsification half): {heap_flags:?}"
+        );
+    }
+
+    /// CT-KMS-30's hook, DENY: a canary of 31 or 33 bytes, one descriptor for both canaries, a missing descriptor, an
+    /// unknown option and a positional argument are each refused before anything is held.
+    #[test]
+    fn ct_kms_30_canary_hold_refuses_a_bad_canary_or_bad_arguments() {
+        let d = TempDir::new("canary-hold-deny");
+        let ok = File::open(d.file("ok", &[1u8; CANARY_LEN])).unwrap();
+        let short = File::open(d.file("short", &[1u8; CANARY_LEN - 1])).unwrap();
+        let long = File::open(d.file("long", &[1u8; CANARY_LEN + 1])).unwrap();
+        let fd = |f: &File| f.as_raw_fd().to_string();
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        for (case, args) in [
+            (
+                "short arena",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&short),
+                    "--heap-canary-fd",
+                    &fd(&ok),
+                ]),
+            ),
+            (
+                "long heap",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&long),
+                ]),
+            ),
+            (
+                "one fd",
+                a(&["--arena-canary-fd", &fd(&ok), "--heap-canary-fd", &fd(&ok)]),
+            ),
+            ("no heap fd", a(&["--arena-canary-fd", &fd(&ok)])),
+            (
+                "unknown option",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&long),
+                    "--x",
+                    "1",
+                ]),
+            ),
+            (
+                "positional",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&long),
+                    "p",
+                ]),
+            ),
+        ] {
+            assert!(canary_hold_setup(&args).is_err(), "DENY {case}");
+        }
+        // PRESERVE on the same files: two good descriptors are held
+        let ok2 = File::open(d.file("ok2", &[2u8; CANARY_LEN])).unwrap();
+        assert!(
+            canary_hold_setup(&a(&[
+                "--arena-canary-fd",
+                &fd(&ok),
+                "--heap-canary-fd",
+                &fd(&ok2)
+            ]))
+            .is_ok()
+        );
     }
 }
