@@ -18,4 +18,5 @@ pub mod hooks;
 pub mod nvwk;
 pub mod plan;
 pub mod provider_channel;
+pub mod publication;
 pub mod version_lifecycle;

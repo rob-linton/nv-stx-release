@@ -8,19 +8,26 @@
 //!
 //! Minor 1 (WP-D1-07 task 5 slice 1) adds the `object.committed` method (code 0x0008): a [`CommittedRequest`]
 //! answered by a [`CommittedReply`], delivered after the PUT is acknowledged, so no answer alters it (INV-EXT-24).
+//!
+//! Minor 2 (WP-D2-05 slice 1) lets the acknowledging reply carry one derived output ([`CommittedReply::output`]),
+//! which storage publishes through its `PublicationSink`. Only a request with [`CommittedRequest::output_allowed`]
+//! (a channel at minor 2 or above on both sides) may be answered with one.
 
 use prost::Message as _;
 
 use crate::dispatch::MetadataView;
 use crate::errors::ExtError;
 use crate::hooks::{BoundedReason, GateOutcome};
+use crate::publication::DerivedOutput;
 
 /// The family ID.
 pub const FAMILY: &str = "nv-stx.dev-gate.v1";
 /// Its major version.
 pub const MAJOR: u32 = 1;
-/// Its minor version (1: the `object.committed` method).
-pub const MINOR: u32 = 1;
+/// Its minor version (1: the `object.committed` method; 2: a committed reply may carry one derived output).
+pub const MINOR: u32 = 2;
+/// The first minor whose committed reply may carry an output.
+pub const MINOR_OUTPUT: u32 = 2;
 
 /// `CommittedReply.outcome`: the worker acknowledged the event.
 pub const COMMITTED_ACK: u32 = 1;
@@ -60,6 +67,25 @@ pub struct CommittedRequest {
     /// `x-amz-meta-*`, ascending by name.
     #[prost(message, repeated, tag = "5")]
     pub user_metadata: Vec<MetadataEntry>,
+    /// (Minor 2) Set only when the channel's minor is at least [`MINOR_OUTPUT`]; a provider answers
+    /// [`CommittedReply::output`] only to a request with it set (nv-stx6, 9 November 2026: a minor-1 host would drop
+    /// the output silently).
+    #[prost(bool, tag = "6")]
+    pub output_allowed: bool,
+}
+
+/// (Minor 2) One derived output on the wire; [`crate::publication::DerivedOutput`] once decoded and checked.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OutputMessage {
+    /// The output's object key.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// Its `Content-Type`; empty for none.
+    #[prost(bytes = "vec", tag = "2")]
+    pub content_type: Vec<u8>,
+    /// Its bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub body: Vec<u8>,
 }
 
 /// The `object.committed` `DISPATCH_RESULT` body.
@@ -71,11 +97,17 @@ pub struct CommittedReply {
     /// The author error's reason, bounded by `MAX_REASON_BYTES`.
     #[prost(string, tag = "2")]
     pub reason: String,
+    /// (Minor 2) One derived output: only with [`COMMITTED_ACK`], and only in reply to a request with
+    /// [`CommittedRequest::output_allowed`].
+    #[prost(message, optional, tag = "3")]
+    pub output: Option<OutputMessage>,
 }
 
-/// Encodes the `object.committed` request body of `input`.
-pub fn encode_committed(input: CommittedView<'_>) -> Vec<u8> {
+/// Encodes the `object.committed` request body of `input`; `output_allowed` is set only on a channel whose minor is at
+/// least [`MINOR_OUTPUT`].
+pub fn encode_committed(input: CommittedView<'_>, output_allowed: bool) -> Vec<u8> {
     CommittedRequest {
+        output_allowed,
         bucket: input.bucket.to_vec(),
         key: input.key.to_vec(),
         size: input.size,
@@ -103,16 +135,51 @@ pub fn encode_committed_reply(outcome: Result<(), &str>) -> Vec<u8> {
         Ok(()) => (COMMITTED_ACK, String::new()),
         Err(r) => (COMMITTED_ERROR, BoundedReason::new(r).as_str().to_owned()),
     };
-    CommittedReply { outcome, reason }.encode_to_vec()
+    CommittedReply {
+        outcome,
+        reason,
+        output: None,
+    }
+    .encode_to_vec()
 }
 
-/// Decodes an `object.committed` reply: `Ok` only for [`COMMITTED_ACK`]. An author error is `HookError`; a malformed
-/// body or an unknown outcome is `ProviderUnavailable`.
-pub fn decode_committed_reply(body: &[u8]) -> Result<(), ExtError> {
+/// (Minor 2) Encodes an acknowledging `object.committed` reply carrying `output`. Only for a request with
+/// [`CommittedRequest::output_allowed`].
+pub fn encode_committed_output(output: &DerivedOutput) -> Vec<u8> {
+    CommittedReply {
+        outcome: COMMITTED_ACK,
+        reason: String::new(),
+        output: Some(OutputMessage {
+            key: output.key.clone(),
+            content_type: output.content_type.clone(),
+            body: output.body.clone(),
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// Decodes an `object.committed` reply to a request for the object at `source_key`, sent with `output_allowed`:
+/// `Ok(None)` is an ack, `Ok(Some)` an ack with a checked output ([`DerivedOutput::check`]). An author error is
+/// `HookError`. A malformed body, an unknown outcome, an output with anything but an ack, an output the request did
+/// not allow, or one out of bounds is `ProviderUnavailable`: a broken provider, from which nothing is published.
+pub fn decode_committed_reply(
+    body: &[u8],
+    output_allowed: bool,
+    source_key: &[u8],
+) -> Result<Option<DerivedOutput>, ExtError> {
     let r = CommittedReply::decode(body).map_err(|_| ExtError::ProviderUnavailable)?;
-    match r.outcome {
-        COMMITTED_ACK => Ok(()),
-        COMMITTED_ERROR => Err(ExtError::HookError),
+    match (r.outcome, r.output) {
+        (COMMITTED_ACK, None) => Ok(None),
+        (COMMITTED_ACK, Some(o)) if output_allowed => {
+            let out = DerivedOutput {
+                key: o.key,
+                content_type: o.content_type,
+                body: o.body,
+            };
+            out.check(source_key)?;
+            Ok(Some(out))
+        }
+        (COMMITTED_ERROR, None) => Err(ExtError::HookError),
         _ => Err(ExtError::ProviderUnavailable),
     }
 }
@@ -253,41 +320,104 @@ mod tests {
     #[test]
     fn committed_round_trips_and_only_ack_is_ok() {
         let md: [(&[u8], &[u8]); 1] = [(b"dataset-id", b"ds-7")];
-        let body = encode_committed(CommittedView {
-            bucket: b"b1",
-            key: b"k/1",
-            size: 65536,
-            content_type: b"text/csv",
-            user_metadata: &md,
-        });
+        let body = encode_committed(
+            CommittedView {
+                bucket: b"b1",
+                key: b"k/1",
+                size: 65536,
+                content_type: b"text/csv",
+                user_metadata: &md,
+            },
+            false,
+        );
         let r = decode_committed(&body).unwrap();
         assert_eq!(
             (r.bucket.as_slice(), r.key.as_slice(), r.size),
             (&b"b1"[..], &b"k/1"[..], 65536)
         );
         assert_eq!(r.user_metadata.len(), 1);
+        assert!(!r.output_allowed);
         // ALLOW: an ack is Ok
         assert_eq!(
-            decode_committed_reply(&encode_committed_reply(Ok(()))),
-            Ok(())
+            decode_committed_reply(&encode_committed_reply(Ok(())), false, b"k/1"),
+            Ok(None)
         );
         // DENY: an author error, an empty body (outcome 0) and an unknown outcome are never Ok
         assert_eq!(
-            decode_committed_reply(&encode_committed_reply(Err("bad"))),
+            decode_committed_reply(&encode_committed_reply(Err("bad")), false, b"k/1"),
             Err(ExtError::HookError)
         );
         assert_eq!(
-            decode_committed_reply(&[]),
+            decode_committed_reply(&[], false, b"k/1"),
             Err(ExtError::ProviderUnavailable)
         );
         let unknown = CommittedReply {
             outcome: 7,
             reason: String::new(),
+            output: None,
         }
         .encode_to_vec();
         assert_eq!(
-            decode_committed_reply(&unknown),
+            decode_committed_reply(&unknown, false, b"k/1"),
             Err(ExtError::ProviderUnavailable)
+        );
+    }
+
+    /// Minor 2 (WP-D2-05 slice 1, nv-stx6's conditions 1-3). ALLOW: an ack with an output, on a request that allowed
+    /// it, decodes to the checked output. DENY: the same output on a request that did not allow it (a minor-1 channel),
+    /// an output beside an author error, and an output out of bounds are each a broken provider, never an ack.
+    #[test]
+    fn an_output_decodes_only_with_an_ack_on_a_request_that_allowed_it() {
+        let md: [(&[u8], &[u8]); 0] = [];
+        let view = CommittedView {
+            bucket: b"b1",
+            key: b"k/1",
+            size: 1,
+            content_type: b"",
+            user_metadata: &md,
+        };
+        assert!(
+            decode_committed(&encode_committed(view, true))
+                .unwrap()
+                .output_allowed
+        );
+        let out = DerivedOutput {
+            key: b".nvstx-derived/k/1.txt".to_vec(),
+            content_type: b"text/plain".to_vec(),
+            body: b"derived".to_vec(),
+        };
+        let reply = encode_committed_output(&out);
+        assert_eq!(
+            decode_committed_reply(&reply, true, b"k/1"),
+            Ok(Some(out.clone()))
+        );
+        assert_eq!(
+            decode_committed_reply(&reply, false, b"k/1"),
+            Err(ExtError::ProviderUnavailable),
+            "an output the request did not allow"
+        );
+        let beside_error = CommittedReply {
+            outcome: COMMITTED_ERROR,
+            reason: "bad".into(),
+            output: Some(OutputMessage {
+                key: out.key.clone(),
+                content_type: Vec::new(),
+                body: Vec::new(),
+            }),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            decode_committed_reply(&beside_error, true, b"k/1"),
+            Err(ExtError::ProviderUnavailable)
+        );
+        let outside = DerivedOutput {
+            key: b"k/2".to_vec(),
+            ..out
+        };
+        assert_eq!(
+            decode_committed_reply(&encode_committed_output(&outside), true, b"k/1"),
+            Err(ExtError::ProviderUnavailable),
+            "outside the generated prefix"
         );
     }
 

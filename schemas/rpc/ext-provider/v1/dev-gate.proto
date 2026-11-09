@@ -37,6 +37,21 @@ message CommittedRequest {
   uint64 size = 3;                            // the object's length in bytes
   bytes content_type = 4;                     // empty = none sent
   repeated MetadataEntry user_metadata = 5;   // ascending by name
+  // Minor 2 (WP-D2-05 slice 1): set only by a host whose channel minor (the lower of its own and the provider's
+  // offer) is at least 2. A provider sends CommittedReply.output (tag 3) only in reply to a request with this set.
+  bool output_allowed = 6;
+}
+
+// Minor 2 (WP-D2-05 slice 1): one derived output, published by storage as a new object in the source object's bucket
+// (the family carries no bucket), under the binding's generated prefix. Bounds, checked by the provider before sending
+// and by the host before any publication work; out of bounds is a broken provider and nothing is published:
+// key a SEAM-02 ObjectKey (1..=1024 bytes) inside the generated prefix and never the source key; content_type at most
+// 256 bytes, no control characters (empty = none); body at most 1 MiB and the whole reply within the session's
+// max_body (which wins: with the default 256 KiB, an output is a little under 256 KiB).
+message DerivedOutput {
+  bytes key = 1;
+  bytes content_type = 2;
+  bytes body = 3;
 }
 
 // DISPATCH_RESULT body of object.committed. outcome: 1 ack, 2 author error (with reason); any other value is a
@@ -44,4 +59,7 @@ message CommittedRequest {
 message CommittedReply {
   uint32 outcome = 1;
   string reason = 2;                          // at most 256 bytes
+  // Minor 2 (WP-D2-05 slice 1): only with outcome 1, and only in reply to a request with output_allowed (tag 6);
+  // otherwise the host treats the reply as a broken provider.
+  DerivedOutput output = 3;
 }

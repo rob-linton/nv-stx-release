@@ -309,6 +309,8 @@ pub struct HostSession {
     stream: UnixStream,
     /// For each offered family index: whether the host accepted it.
     accepted: Vec<bool>,
+    /// For each offered family index: the minor version the provider offered.
+    minors: Vec<u32>,
     max_body: u32,
     next_stream: u64,
     next_request: u64,
@@ -622,9 +624,11 @@ impl HostSession {
         };
         write_frame(&mut stream, FrameType::HelloAck, 0, 0, &ack.encode_to_vec())
             .map_err(|e| unavailable(format!("HELLO_ACK: {e}")))?;
+        let minors = hello.families.iter().map(|f| f.minor).collect();
         Ok(HostSession {
             stream,
             accepted,
+            minors,
             max_body: frame::DEFAULT_MAX_BODY,
             next_stream: 1,
             next_request: 1,
@@ -686,6 +690,16 @@ impl HostSession {
             .get(usize::from(family))
             .copied()
             .unwrap_or(false)
+    }
+
+    /// The minor version the provider offered for the family at this `HELLO` index, if the host accepted it. A
+    /// family's channel minor is the lower of this and the host's own.
+    pub fn offered_minor(&self, family: u16) -> Option<u32> {
+        let i = usize::from(family);
+        if !self.accepts(family) {
+            return None;
+        }
+        self.minors.get(i).copied()
     }
 
     /// Sends one `DISPATCH`, carrying the correlation and trace of `ids` (built by [`DispatchIds::new`], so never
