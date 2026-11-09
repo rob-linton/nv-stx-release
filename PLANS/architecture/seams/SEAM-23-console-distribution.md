@@ -1446,9 +1446,9 @@ order and codes [PROPOSED]:
 | 3 | `binding_generation`, `credential_generation`, `delegation_revision` equal current; credential generation above `revoked_credential_floor` | `CON_BINDING_STALE` / `CON_CREDENTIAL_REVOKED` |
 | 4 | `seq` greater than the last seen; `request_id` not in the session's last 4 096 IDs | `CON_REPLAY_REJECTED` |
 | 5 | Local deadline from `ttl_ms` not passed | `CON_REQUEST_EXPIRED` |
-| 6 | Route exists, is node authority, `channel_delegable`, tagged with `action_group` (SEAM-17 registry); or the op is a named `dev.*` operation (SEAM-17) or a console-originated `con.*` operation of §3.13 with its fixed group | `CON_ACTION_NOT_DELEGATED`; cluster route ⇒ `CON_AUTHORITY_MISMATCH` |
+| 6 | Route exists, is node authority, `channel_delegable`, tagged with `action_group` (SEAM-17 registry); or the op is a console-originated `con.*` operation of §3.13 with its fixed group; or it is a named `dev.*` operation this card serves (SEAM-17 §3.18.4), in group `dev`. As built (#1313 T6c): a `dev.*` op needs the session to have negotiated `channel.dev` (HELLO_ACK key 12) and the binding's own `console_role` (`0x8021` key 16, never the HELLO_ACK's) to be `pdk`. A node route in group `dev` needs the same gate, and a `dev_only` route is never dispatched as a route (#1648) | `CON_ACTION_NOT_DELEGATED`; cluster route ⇒ `CON_AUTHORITY_MISMATCH` |
 | 7 | `action_group` in the effective delegated set | `CON_ACTION_NOT_DELEGATED` |
-| 8 | Group `dev`: mode `Development`, `dev.development_epoch == current`, session grant valid (SEAM-17) | `CON_MODE_EPOCH_STALE` / `MGT` codes |
+| 8 | Group `dev`: mode `Development`, `dev.development_epoch == current`, session grant valid (SEAM-17). As built (#1313 T6c), a `dev.*` op's `DevBinding` (request key 14) is checked in this order: `node_id` is this card; `binding_generation` equals request key 4; the node is in `Development` at `development_epoch` now (read per request, never from the HELLO); the deadline, receipt + min(key 12, key 14 `ttl_ms`), has not passed. A node route in group `dev` carries no key 14 and needs `Development` at its session's epoch (#1648) | `CON_TARGET_MISMATCH` / `CON_BINDING_STALE` / `CON_MODE_EPOCH_STALE` / `CON_REQUEST_EXPIRED`; `MGT` codes |
 | 9 | Mutation without `operation_key` | `ERR_IDEMPOTENCY_KEY_REQUIRED` |
 | 10 | Dispatch into the node router with role `node.console-delegate` (SEAM-14 §3.19) and `origin = console_channel` (SEAM-17), `on_behalf_of` audit-only; route handlers apply their own checks (generations, If-Match, package verification) | route's own codes |
 
@@ -2082,6 +2082,28 @@ registered, development mode enabled, development channel authenticated and data
 | Workspace reset | `/dev/v1` reset/reseed replaces only the session's disposable workspace; the card binding, credential and revocation floors and the console registry record are untouched [ARCH] (PDE §2 L37) |
 | Target confinement | a session operates only on its pinned cards and test data; a dead channel is never a reason to select another card [ARCH] (DIST §2.1 L57; PDE §4 L76) |
 | Session grant | the agent is granted the session once, including authenticated SSH inspection/restart recovery of the assigned card; ordinary iterations, diagnostic tools and routine core restarts need no further prompts [ARCH] (PDE §4 L76; PDE §3 L66; MVP §3 L252; ADMIN §9.5 L340). [PROPOSED] the grant is a `DevSession` field `granted_scope` fixed at `POST /dev/v1/sessions`; widening it creates a new session |
+
+[PROPOSED] As built (#1303 T6b and #1313 T6c, WP-D1-01, lane nv-stx4; on main through combined B 6685fa674; nv-stx3's
+rulings of 8 November 2026; `services/nv-stx-console/src/api/dev.rs`, `api/channel.rs`):
+- **Start.** `POST /dev/v1/sessions/{ds}/start` (SEAM-17 §3.18.5) takes a `created` session to `active`.
+  - The caller must own it. Another administrator's session, or an unknown one, is the concealed 404.
+  - Then, per card in the session's order:
+    1. the registry still delegates `dev` (`CON_ACTION_NOT_DELEGATED`);
+    2. the card has a live `nvcc/1` session (`CON_CHANNEL_DISCONNECTED`);
+    3. that session's HELLO_ACK enabled `channel.dev` (`CON_ACTION_NOT_DELEGATED`);
+    4. its HELLO's mode is `Development` (`CON_MODE_EPOCH_STALE`).
+  - The first failing card refuses the start, with nothing written.
+  - The pins (each card's HELLO `development_epoch`), the state `active` and `con.dev_session.started` (SEAM-18
+    0x000B000C, SEAM-17 audit code 23) are written in one durable batch before the 200.
+  - A repeat on an `active` session answers it unchanged, with no re-pin and no record.
+- **Epoch fence.** On every accepted HELLO, before the HELLO_ACK, two kinds of `active` session become `invalidated`:
+  every session that pins the card at another epoch, and every session that pins it when the HELLO's mode is not
+  `Development`.
+  - Each gets one `con.dev_session.invalidated` (0x000B000D, system actor, audit code 24), all in one durable batch.
+  - A fence that cannot be written ends the channel session (`SESSION_ERROR` `AUZ_DEPENDENCY_UNAVAILABLE`).
+  - A lost channel alone invalidates nothing.
+  - No `ModeChanged` EVENT exists yet, so a mode change is fenced at the card's next HELLO. Until then the card's §3.12
+    check 8 refuses `dev.*` at a stale mode or epoch.
 
 #### 3.20.2 Sequence: first development session on a card
 
