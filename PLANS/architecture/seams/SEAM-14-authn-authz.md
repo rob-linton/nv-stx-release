@@ -1436,6 +1436,14 @@ whose action set or condition set is not a subset of a delegable binding the gra
 the new scope; reject unknown fields and nested IDs that do not resolve under the target's parent chain. A parent
 security revocation fences descendants and child settings cannot undo it [ARCH] (MVP §15 L1053).
 
+As built (#1545, `nv_stx_auth::rbac::may_grant`) [PROPOSED]: "condition set is not a subset" above reads inverted. The
+implemented, safe direction is that every condition of the granter's covering binding must appear on the new binding
+(`b.conditions.iter().all(|c| new.conditions.contains(c))`). The new binding may add conditions, but it may never drop
+one. A delegable binding that covers the scope and the actions but whose conditions are not all carried over refuses
+with `Escalation::ConditionsDropped`. Every refusal is `AUZ_ESCALATION_REJECTED` (HTTP 403) and is audited, and the
+first refusal in rule order wins. Still owed (#1545 review M1): the role's bindable scope kind (`system_only`, or a
+data role bindable only at `Prefix`). `may_grant` does not check it yet.
+
 ### 3.10 Data-plane decision composition and the S3 action map
 
 [ARCH] CP-021 verifies the original request and CP-018 evaluates applicable access policy; the kernel validates

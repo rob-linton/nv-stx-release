@@ -1560,6 +1560,13 @@ pub struct ProviderAttachment {
 | Constructor | `ProviderAttachment::new(provider, schema, bytes)` refuses `schema` 0 and `bytes` outside 1..=1,024 bytes with `MalformedEncoding`. There is no mint gate: any crate may build one, because core grants an attachment no authority |
 | Not here | Which providers may attach to which record, and how core checks that the bucket's binding names the attachment's provider: SEAM-16 (the provider class) and SEAM-05 (publication sequencing), D37 step 2b |
 
+[PROPOSED] Bucket versioning state (#1586, S4.6 slice 1; lane nv-stx8, SEAM-02 owner; XO S4.6 ruling D1 (i)): the
+bucket-level versioning state is not a `ProviderAttachment`. It uses the existing SEAM-03 BucketRecord `versioning`
+(1 Unversioned, 2 Enabled, 3 Suspended), written only through the version-lifecycle provider's `admit_change`
+(SEAM-16 family `nv-stx.version-lifecycle.v1`, `nv-stx-extension-api` `version_lifecycle`) inside CP-019
+`put_bucket_versioning`. The record bytes are unchanged. Per-version provider state (slice 2, SEAM-05
+`destructive_gate`) is open.
+
 ### 3.14 Namespace-bound scoped tokens and object references
 
 [ARCH] Continuation tokens, upload IDs, lock tokens and restore handles cannot be replayed in another
