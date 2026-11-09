@@ -24,7 +24,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, CreateDestinationGrantRequest, DeleteBucketRequest, OWNER_ONLY_POLICY,
     PutBucketPolicyRequest, PutBucketVersioningRequest, RevokeDestinationGrantRequest,
-    create_bucket, create_destination_grant, delete_bucket, put_bucket_policy,
+    create_bucket, create_destination_grant, delete_bucket_fenced, put_bucket_policy,
     put_bucket_versioning, revoke_destination_grant,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
@@ -2613,11 +2613,16 @@ impl SessionExec {
             bucket,
             commit_id,
         };
-        match self
-            .host
-            .rt
-            .block_on(delete_bucket(self.host.meta.authority(), &req))
-        {
+        // q90 Q3 (review M2): the delete's own transaction locks the other nodes' window rows and refuses while one
+        // lists the bucket, so no PUT another node answers after the barrier above lands in a bucket this deletes
+        let others = self.host.bench.as_deref().and_then(|ack| {
+            super::bench_ack::fence_nodes(ack, self.host.source.source().holder_nodes())
+        });
+        match self.host.rt.block_on(delete_bucket_fenced(
+            self.host.meta.authority(),
+            &req,
+            others.as_deref().unwrap_or(&[]),
+        )) {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {

@@ -674,6 +674,16 @@ pub(crate) fn cross_node_barrier(
         .is_none_or(|w| w.hold_for(scope, bucket, READ_BARRIER, &std::thread::sleep))
 }
 
+/// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's
+/// `holders` but this one; `None` without a window (one node, or two-sync), where nothing is fenced.
+pub(crate) fn fence_nodes(
+    ack: &BenchAck,
+    holders: Vec<nv_stx_types::id::NodeId>,
+) -> Option<Vec<nv_stx_types::id::NodeId>> {
+    let me = ack.window.get()?.node();
+    Some(holders.into_iter().filter(|n| *n != me).collect())
+}
+
 /// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of a key waits for that key's background
 /// publications answered before it arrived ([`READ_BARRIER`]; E4: never for the whole bucket, and never for PUTs
 /// answered after it); `false` when the bound ran out (refused as unavailable). Other kinds do not wait. Called before

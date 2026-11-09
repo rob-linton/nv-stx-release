@@ -134,6 +134,11 @@ impl core::fmt::Debug for NodeWindows {
 }
 
 impl NodeWindows {
+    /// The node these rows are kept for (this process's).
+    pub(crate) fn node(&self) -> NodeId {
+        self.node
+    }
+
     /// The rows of `node`, kept through `port`.
     pub(crate) fn new(node: NodeId, port: Arc<dyn WindowPort>) -> Self {
         Self {
