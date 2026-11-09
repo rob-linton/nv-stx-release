@@ -2,7 +2,8 @@
 //! on `reconcile: {kind: request}`), end to end over loopback TLS with the store's fault hook (a batch written, then
 //! its `fdatasync` failed).
 //!
-//! - ALLOW: a device-group create (through `store_answer`) and a password change, whose batches carry a C1 record,
+//! - ALLOW: a device-group create (through `store_answer`), a password change and a sign-out (which answered 503
+//!   `AUZ_DEPENDENCY_UNAVAILABLE`, "not written", before), whose batches carry a C1 record,
 //!   answer a 500 problem document (`code` `outcome_unknown`, `detail_code` `ERR_OUTCOME_UNKNOWN`) with `reconcile`
 //!   `{kind: request, id: <the document's request_id>}`, never a dropped connection; after a restart the batch's C1
 //!   record holds that same request ID.
@@ -32,14 +33,14 @@ fn unknown(st: u16, body: &str) -> (u16, String, String, String, serde_json::Val
     )
 }
 
-/// The request ID (text) of the reopened store's one C1 record of `resource_kind`.
-fn recorded(d: &std::path::Path, resource_kind: &str) -> String {
+/// The request ID (text) of the reopened store's one C1 record of `kind`.
+fn recorded(d: &std::path::Path, kind: &str) -> String {
     let s = ConsoleStore::open(d).unwrap();
     let r: Vec<_> = s
         .read(c1_view)
         .unwrap()
         .into_iter()
-        .filter(|a| a.resource_kind == resource_kind)
+        .filter(|a| a.kind == kind)
         .collect();
     assert_eq!(r.len(), 1, "{r:?}");
     let rq =
@@ -65,7 +66,7 @@ fn check(st: u16, body: &str) -> String {
 
 #[test]
 fn an_unknown_store_outcome_answers_a_problem_with_the_recorded_request_id() {
-    for route in ["group", "password"] {
+    for route in ["group", "password", "logout"] {
         let d = scratch("outcome");
         init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -94,6 +95,10 @@ fn an_unknown_store_outcome_answers_a_problem_with_the_recorded_request_id() {
                     Some(&token),
                     &serde_json::json!({"name": "lab"}),
                 )
+            } else if route == "logout" {
+                format!(
+                    "DELETE /v1/auth/sessions/current HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\ncontent-length: 0\r\n\r\n"
+                )
             } else {
                 post(
                     "/v1/me/login-credentials",
@@ -112,10 +117,10 @@ fn an_unknown_store_outcome_answers_a_problem_with_the_recorded_request_id() {
             server.abort();
             rq
         });
-        let kind = if route == "group" {
-            "console_device_group"
-        } else {
-            "console_credential"
+        let kind = match route {
+            "group" => "con.device_group.changed",
+            "logout" => "mgt.session.revoked",
+            _ => "mgt.credential.rotated",
         };
         // the reconcile id is the one the batch recorded: its C1 record, durable after all, holds it
         assert_eq!(recorded(&d, kind), rq, "{route}");

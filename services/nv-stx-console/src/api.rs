@@ -1168,16 +1168,18 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
 
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session (SEAM-17 §3.10.1). A session already gone was
 /// refused by `bearer` before this runs. The C1 `mgt.session.revoked` record is written before the 204; when it is
-/// not, the session stays ended and the answer is 503 (as the agent's logout).
+/// not, the session stays ended and the answer is 503 (as the agent's logout); when the record's batch may be durable,
+/// `ERR_OUTCOME_UNKNOWN` (SEAM-20 INV-ERR-13), never a 503 that says it was not written.
 async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let (principal, sid) = (v.principal_id, v.session_id);
+    let unavailable = || Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
     let done = audit::blocking(move || {
         match c.sessions.revoke(sid, RevokeReason::Logout) {
             Ok(Some(_)) => {}
             // revoked or expired by another request since this one was verified: nothing to record
             Ok(None) => return Ok(()),
-            Err(_) => return Err(()),
+            Err(_) => return Err(unavailable()),
         }
         let console_id = c.store.console_id_bytes();
         let wall = c.wall_ms();
@@ -1185,7 +1187,13 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
         c.store
             .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
             .map_err(|e| {
-                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written");
+                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written or its outcome is unknown");
+                match e {
+                    crate::store::TxnError::Store(
+                        nv_stx_auth::local::StoreError::OutcomeUnknown,
+                    ) => Answer::Problem(err::ERR_OUTCOME_UNKNOWN, None),
+                    _ => unavailable(),
+                }
             })
     })
     .await;
@@ -1194,7 +1202,8 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
             tracing::info!(f.session_id = %v.session_id.to_text(), "console logout on console.api");
             Answer::NoContent
         }
-        _ => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        Ok(Err(a)) => a,
+        Err(_) => unavailable(),
     }
 }
 
