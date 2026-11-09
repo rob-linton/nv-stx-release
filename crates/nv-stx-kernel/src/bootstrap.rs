@@ -34,7 +34,7 @@ pub struct FirstTenantIds {
 /// # Errors
 /// The entropy source's error, unchanged; `InvalidId` if it returned only zeros (SEAM-02 INV-DM-24).
 pub fn draw_first_tenant_ids(entropy: &mut impl IdEntropy) -> Result<FirstTenantIds, DomainError> {
-    // SEAM-02 INV-DM-32 (nv-stx's Q3 ruling, condition 2): the one draw site of 0x0001 and 0x0002
+    // SEAM-02 INV-DM-32: the one draw site of 0x0001 and 0x0002 (nv-stx's Q3 ruling, condition 2)
     Ok(FirstTenantIds {
         tenant: ids::mint::<Storage, TenantKind>(entropy)?,
         namespace: ids::mint::<Storage, NamespaceKind>(entropy)?,
