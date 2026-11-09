@@ -62,6 +62,9 @@ struct Inner {
     wake: Notify,
     /// The spinner is parked on `wake` (read by the tests).
     parked: AtomicBool,
+    /// Awaited replies begun so far (read by the tests: which paths count their metadata wait).
+    #[cfg(test)]
+    begun: AtomicUsize,
 }
 
 impl Inner {
@@ -143,6 +146,8 @@ impl WarmWorker {
             base: Instant::now(),
             wake: Notify::new(),
             parked: AtomicBool::new(false),
+            #[cfg(test)]
+            begun: AtomicUsize::new(0),
         });
         rt.spawn(spin(inner.clone()));
         Self(inner)
@@ -156,6 +161,12 @@ impl WarmWorker {
     #[cfg(test)]
     fn parked(&self) -> bool {
         self.0.parked.load(Ordering::Acquire)
+    }
+
+    /// How many awaited replies armed threads have begun on this worker (tests: which paths count their wait).
+    #[cfg(test)]
+    pub(crate) fn begun(&self) -> usize {
+        self.0.begun.load(Ordering::Acquire)
     }
 }
 
@@ -179,6 +190,8 @@ pub(crate) struct Awaiting(Arc<Inner>);
 
 impl Awaiting {
     fn begin(inner: Arc<Inner>) -> Self {
+        #[cfg(test)]
+        inner.begun.fetch_add(1, Ordering::AcqRel);
         if inner.awaiting.fetch_add(1, Ordering::AcqRel) == 0 {
             inner.wait_start_ns.store(inner.now_ns(), Ordering::Release);
             // with no waiter this stores the one permit, so a spinner about to park returns at once

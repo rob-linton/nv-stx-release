@@ -623,7 +623,11 @@ where
             nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
         )));
     };
-    match a.rt.block_on(put.permit_early(
+    // D36 (q66): the permit's re-run is this write's metadata wait on the early-ack path too (option (A) 1-sync is on by
+    // default in every bed-config-source build, q76), as `permit_over_reads` is on the normal path; the background
+    // publication runs on its own unarmed thread and is never counted
+    let waiting = super::warm::awaiting();
+    let early = a.rt.block_on(put.permit_early(
         a.session,
         a.reads,
         a.lb_admission,
@@ -631,7 +635,9 @@ where
         audit,
         committed_at_ns(),
         Instant::now(),
-    )) {
+    ));
+    drop(waiting);
+    match early {
         Early::Acked(c, job) => {
             if let Err(job) = slot.send(job) {
                 // the thread is gone (a panic): publish here, before the answer, which then stays truthful
