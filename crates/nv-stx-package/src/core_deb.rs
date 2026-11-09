@@ -17,7 +17,8 @@
 //!   entrypoint's verified file; each entrypoint appears exactly once;
 //! - every other regular file is 0444 and is not code (no ELF image, no `#!` script), so nothing loadable bypasses the
 //!   identity rule; files lie only under `/usr/lib/nv-stx/core/`, directly in `/usr/lib/systemd/system/` as a
-//!   `.service`, `.path` or `.slice` unit (the suffixes the producer emits; no timer, socket or other unit type), or
+//!   `.service`, `.path` or `.slice` unit, or the one socket unit `nv-stx-provider@.socket` (what the producer emits;
+//!   no timer, other socket or other unit type), or
 //!   at the core's preset; directories are 0755 and only those paths or their parents; the one symlink is
 //!   `/usr/bin/nv-stxctl` to the core's `nv-stxctl`;
 //! - every entry is owned by root (uid and gid 0, names `root`), has a canonical path, and appears once;
@@ -101,6 +102,10 @@ const CONTROL_FIELDS: [&str; 8] = [
 /// two lists cannot drift apart unseen.
 const UNIT_SUFFIXES: [&str; 4] = [".service", ".path", ".slice", ".socket"];
 
+/// The one socket unit the core ships (SEAM-19 §3.9; the owner's ruling on the #1770 follow-up: exactly
+/// `nv-stx-provider@.socket`). Any other `.socket` name is outside the core's install paths.
+const CORE_SOCKET_UNIT: &str = "nv-stx-provider@.socket";
+
 /// `n` is `<stem><suffix>` with a non-empty stem.
 fn unit_named(n: &str, suffix: &str) -> bool {
     n.strip_suffix(suffix).is_some_and(|stem| !stem.is_empty())
@@ -113,9 +118,12 @@ fn dir_allowed(path: &str) -> bool {
 fn file_allowed(path: &str) -> bool {
     path.starts_with(CORE_ROOT)
         || path == PRESET_PATH
-        || path
-            .strip_prefix(UNIT_DIR)
-            .is_some_and(|n| !n.contains('/') && UNIT_SUFFIXES.iter().any(|x| unit_named(n, x)))
+        || path.strip_prefix(UNIT_DIR).is_some_and(|n| {
+            // SEAM-19 INV-DEP-49: a socket unit is only the core's provider template, never another listener
+            !n.contains('/')
+                && UNIT_SUFFIXES.iter().any(|x| unit_named(n, x))
+                && (!n.ends_with(".socket") || n == CORE_SOCKET_UNIT)
+        })
 }
 
 /// `./control` (§3.16): one `Field: value` per line, exactly [`CONTROL_FIELDS`], `Package: nv-stx-core`, the
