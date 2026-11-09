@@ -1395,7 +1395,7 @@ pub async fn plan_complete<Md: MetadataAuthority>(
         if upload.record.pipeline_generation != bucket.pipeline_generation.get() {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
-        let a = assemble(&mut txn, req).await?;
+        let a = assemble(&mut txn, req, true).await?;
         let (page_bytes, children, _) = assembly_pages(req, a.total, a.entries)?;
         if state == UploadState::Completed {
             // S3's repeated Complete: the same list pins the same root (its parts' manifests and digests); another
