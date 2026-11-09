@@ -1396,6 +1396,13 @@ mod tests {
             assert!(g.iter().any(|x| x.name == VERIFIER), "harness: empty graph");
             assert!(g.iter().any(|x| x.name == own), "{own} missing: {g:?}");
             assert!(!g.iter().any(|x| x.name == other), "{other} present");
+            // operator ruling q74 (c): neither profile resolves the host development verifier
+            assert!(
+                !g.iter()
+                    .any(|x| x.name == VERIFIER
+                        && x.features.iter().any(|f| f == "dev-host-verifier")),
+                "generic={generic}: dev-host-verifier resolved: {g:?}"
+            );
             let mut f = Findings::default();
             audit_attestation_profile(VERIFIER, generic, &declares, &g, &mut f);
             assert!(f.ok(), "generic={generic}: {f:?}");
@@ -1639,6 +1646,23 @@ mod tests {
         // since SEAM-01 0.49: the bed's scratch CA is test tooling (refused); the bed build's product features are not
         assert!(forbidden_feature("bed-test-pki"));
         assert!(!forbidden_feature("bed-files") && !forbidden_feature("bed-file-identity"));
+        // operator ruling q74 (c): the verifier's host development verifier never enters an artifact. PRESERVE: the
+        // verifier's profile features
+        let verifier = |feats: &[&str]| {
+            let mut f = Findings::default();
+            audit_graph(
+                "nv-stx-verifier",
+                "card",
+                &[n("nv-stx-verifier", feats)],
+                &layers(),
+                &mut f,
+            );
+            f
+        };
+        let f = verifier(&["default", "provider-attest-bf3", "dev-host-verifier"]);
+        assert!(f.has("nv-stx-verifier/dev-host-verifier"), "{f:?}");
+        assert!(verifier(&["default", "provider-attest-bf3"]).ok());
+        assert!(verifier(&["generic", "provider-attest-tpm"]).ok());
     }
 
     /// CT-WS-06 (SEAM-01 0.49, D36 D9-1 plan §10b): `audit_graph` refuses every `[mint.dev-only]` key resolved in an

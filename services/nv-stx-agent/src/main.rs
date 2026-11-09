@@ -85,6 +85,10 @@ mod log_sink;
 #[path = "bin/nv-stx-helper/accounts.rs"]
 mod accounts;
 
+// S1.18 slice 2a (R-D): the one admitted-release rule, shared with the helper's UnitControl (no copy)
+#[path = "bin/nv-stx-helper/release.rs"]
+mod release;
+
 mod mgmt;
 
 mod build_info {

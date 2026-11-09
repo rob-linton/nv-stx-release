@@ -35,6 +35,11 @@ aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+# tests/client_e2e.rs: the real lease client (SEAM-15) against the real `serve` binary; a test edge only, so the
+# SEAM-15 rule "the KMS links the proto, not the client" holds for every artifact (check-layers ignores dev edges)
+nv-stx-kms-client = { workspace = true }
+
 [lints]
 workspace = true
 

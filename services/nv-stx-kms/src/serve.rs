@@ -52,7 +52,11 @@ use rustls::{RootCertStore, ServerConfig};
 use zeroize::Zeroizing;
 
 use crate::dev_state::DevState;
+use crate::refusal_line;
 use crate::session::{self, Authority, CUSTODY_DEV, Ended};
+
+/// Who a startup refusal line names ([`refusal_line`]).
+const WHO: &str = "nv-stx-kms serve";
 
 /// The socket's file name and directory (SEAM-12 0x0032 `kms/local.sock`, SEAM-19 §3.9).
 const KMS_LOCAL_FILE: &str = "local.sock";
@@ -449,6 +453,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(e) => {
             tracing::error!(reason = %e, "nv-stx-kms serve: usage");
+            refusal_line(WHO, "usage", &e);
             return ExitCode::from(exit::USAGE);
         }
     };
@@ -456,6 +461,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(ids) => ids,
         Err(e) => {
             tracing::error!(error = %e, "this process's uids cannot be read");
+            refusal_line(
+                WHO,
+                "config",
+                &format!("this process's uids cannot be read: {e}"),
+            );
             return ExitCode::from(exit::CONFIG);
         }
     };
@@ -463,6 +473,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(n) => n,
         Err(e) => {
             tracing::error!(rule = "NOTIFY_SOCKET", error = %e, "the notification socket is unusable");
+            refusal_line(WHO, "config", &format!("NOTIFY_SOCKET is unusable: {e}"));
             return ExitCode::from(exit::CONFIG);
         }
     };
@@ -472,6 +483,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!(error = %e, "the service runtime cannot be built");
+            refusal_line(
+                WHO,
+                "internal",
+                &format!("the service runtime cannot be built: {e}"),
+            );
             return ExitCode::from(exit::INTERNAL);
         }
     };
@@ -480,6 +496,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(error = %e, "the stop signals cannot be installed");
+                refusal_line(
+                    WHO,
+                    "internal",
+                    &format!("the stop signals cannot be installed: {e}"),
+                );
                 return ExitCode::from(exit::INTERNAL);
             }
         };
@@ -487,6 +508,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(reason = %e, "nv-stx-kms serve refused to start");
+                refusal_line(WHO, "config", &format!("refused to start: {e}"));
                 return ExitCode::from(exit::CONFIG);
             }
         };
@@ -496,6 +518,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             .spawn(move || accept_loop(&listener, &svc));
         if let Err(e) = acceptor {
             tracing::error!(error = %e, "the accept thread could not start");
+            refusal_line(
+                WHO,
+                "internal",
+                &format!("the accept thread could not start: {e}"),
+            );
             let _ = fs::remove_file(&path);
             return ExitCode::from(exit::INTERNAL);
         }
