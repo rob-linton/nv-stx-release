@@ -1484,6 +1484,75 @@ impl object_tags::ObjectTags {
     }
 }
 
+/// The job family tags (§3.4.4; SEAM-16 §3.18; WP-D2-04 task 2).
+pub const FAMILY_JOB: u8 = 0x82;
+pub const FAMILY_JOB_QUEUE_INDEX: u8 = 0x83;
+
+/// Job `0x82` key (§3.4.4): `(job_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobKey {
+    pub job: nv_stx_types::id::JobId,
+}
+
+impl ReadSetKey for JobKey {
+    const FAMILY: u8 = FAMILY_JOB;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.job.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// JobQueueIndex `0x83` key (§3.4.4): `(state:u8, due_ns:u64, job_id)`, so due jobs of one state are one range in
+/// due order (SEAM-16 §3.18.2). `state` is a [`crate::records::job::JobState`] code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobQueueIndexKey {
+    pub state: u8,
+    pub due_ns: u64,
+    pub job: nv_stx_types::id::JobId,
+}
+
+impl ReadSetKey for JobQueueIndexKey {
+    const FAMILY: u8 = FAMILY_JOB_QUEUE_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if crate::records::job::JobState::from_code(u32::from(self.state)).is_none() {
+            return Err(
+                MdCodecError::KeyMalformed("job queue state is not a JobState code").into(),
+            );
+        }
+        k.u8(self.state).u64(self.due_ns).id(self.job.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(JobKey, JobQueueIndexKey);
+
+macro_rules! job_record {
+    ($body:ty, $key:ty, $family:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = $family;
+            const SCHEMA_ID: u16 = <$body as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = crate::records::job::JOB_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(schema_version, crate::records::job::JOB_SCHEMA_VERSION)?;
+                Ok(bodies::decode_body(body)?)
+            }
+        }
+    };
+}
+
+job_record!(crate::records::job::Job, JobKey, FAMILY_JOB);
+job_record!(
+    crate::records::job::JobQueueEntry,
+    JobQueueIndexKey,
+    FAMILY_JOB_QUEUE_INDEX
+);
+
 /// The outbox family tags (§3.4.4; §3.6.6).
 pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;
 pub const FAMILY_OUTBOX_PARTITION_HEAD: u8 = 0x71;
