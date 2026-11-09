@@ -12,9 +12,11 @@
 //! - `FeedDelivery` (one page, built after that page's revalidation): get and range-read `0x70`; get and
 //!   compare-and-set `0x72` of the scope's OWN consumer ID only, forward only from the value this transaction read; get
 //!   and put Job `0x82` and JobIdempotencyIndex `0x86`; get, range-read, put and delete JobQueueIndex `0x83` (a job's
-//!   queue row moves with its state). Any outbox write or delete (`0x70`, `0x71`) and every other family is refused.
-//!   The transaction's own PublicationMarker (`0x16`), written by `commit`, is admitted ([`ScopeGate::marker`]); a
-//!   typed put of `0x16` is not.
+//!   queue row moves with its state); get (read only) BucketRecord `0x03` and ObjectVersion `0x11`, which the event
+//!   delivery reads for the bucket's name and the version's user metadata. Any outbox write or delete (`0x70`,
+//!   `0x71`), any write or delete of `0x03` or `0x11`, and every other family is refused.
+//!   PublicationMarker `0x16` is write-only and only as the commit's own standalone marker, in a transaction that also
+//!   wrote an admitted row ([`ScopeGate::marker`]): no typed get, put or delete of `0x16`, no marker-only commit.
 //!
 //! Locking ahead, guards, fenced reads, `resolve` and read snapshots are refused under both purposes: neither feed uses
 //! them, and none names a family the gate could check.
@@ -22,15 +24,13 @@
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
-    FAMILY_JOB, FAMILY_JOB_QUEUE_INDEX, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, MdError,
-    MetadataScope, OutboxConsumerKey, Record, RecordKey, ScopePurpose, Versioned,
+    FAMILY_BUCKET_RECORD, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
+    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, MarkerPut, MdError,
+    MetadataScope, OutboxConsumerKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
+    Versioned,
 };
-use crate::key::{DomainClass, ScopeHeader};
+use crate::key::{DomainClass, ScopeHeader, read_header};
 use crate::records::outbox::OutboxConsumer;
-
-/// JobIdempotencyIndex `0x86` (SEAM-03 §3.4.4, WP-D2-04): named by the ruling's admit-set. Its record type arrives with
-/// the job-idempotency change; until then no row of it exists and the gate admits it by code.
-pub const FAMILY_JOB_IDEMPOTENCY: u8 = 0x86;
 
 /// What a typed operation does to a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,14 +75,16 @@ pub fn family_admitted(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan) | (FAMILY_OUTBOX_CONSUMER, Get)
         ),
-        // SEAM-03 INV-MD-02: S6.25 (F) D2 = R1, condition 2 (SEAM-14), the scan's reads, the job rows, the own cursor
+        // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 (SEAM-14), the scan's reads, the job rows, the own cursor, and the
+        // event's bucket and version read-only
         ScopePurpose::FeedDelivery => matches!(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan)
                 | (FAMILY_OUTBOX_CONSUMER, Get | Put)
                 | (FAMILY_JOB, Get | Put)
                 | (FAMILY_JOB_QUEUE_INDEX, Get | Scan | Put | Delete)
-                | (FAMILY_JOB_IDEMPOTENCY, Get | Put)
+                | (FAMILY_JOB_IDEMPOTENCY_INDEX, Get | Put)
+                | (FAMILY_BUCKET_RECORD | FAMILY_OBJECT_VERSION, Get)
         ),
         _ => true,
     }
@@ -103,6 +105,9 @@ pub struct ScopeGate {
     own_cursor: Option<Vec<u8>>,
     /// `FeedDelivery`: each own cursor row this transaction read, with its `acked_order` and revision (`None`: absent).
     cursors: Vec<(Vec<u8>, CursorSeen)>,
+    /// Whether this transaction wrote (put or deleted) a row the gate admitted: a `FeedDelivery` commit writes its
+    /// marker only then.
+    wrote: bool,
 }
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
@@ -141,20 +146,23 @@ impl ScopeGate {
             header,
             own_cursor,
             cursors: Vec::new(),
+            wrote: false,
         })
     }
 
-    /// Under a grant purpose: `key` is a key of this scope's own namespace and of family `family` (INV-MD-02), so a
-    /// forged key of another namespace or family is refused before the store sees it.
+    /// Under a grant purpose: `key` is a key of this scope's own namespace and names a record of family `family` (the
+    /// logical family under an ObjectGroup `0xE7` key, so an object's `0x11` version qualifies) (INV-MD-02). A forged
+    /// key of another namespace or family is refused before the store sees it.
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
         }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
-        match key.strip_prefix(self.header.as_slice()) {
-            Some([f, ..]) if !self.header.is_empty() && *f == family => Ok(()),
-            _ => Err(violation()),
+        let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
+        if self.header.is_empty() || !key.starts_with(self.header.as_slice()) || !named {
+            return Err(violation());
         }
+        Ok(())
     }
 
     /// Whether this gate restricts anything (module doc).
@@ -221,7 +229,7 @@ impl ScopeGate {
     /// consumer's, not a compare-and-set at the revision this transaction read, or not forward of the value it read.
     // SEAM-03 INV-MD-02: S6.25 (F) condition 2 (SEAM-14), the cursor moves forward only, by compare-and-set
     pub fn put<R: Record>(
-        &self,
+        &mut self,
         key: &[u8],
         v: &R,
         expected: Option<Option<u64>>,
@@ -229,6 +237,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+            self.wrote = true;
             return Ok(());
         }
         if !self.own_cursor(key) {
@@ -248,6 +257,7 @@ impl ScopeGate {
         if revision != expected || next.is_none_or(|n| n <= base) {
             return Err(violation());
         }
+        self.wrote = true;
         Ok(())
     }
 
@@ -255,9 +265,11 @@ impl ScopeGate {
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
-    pub fn delete<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
+    pub fn delete<R: Record>(&mut self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
-        self.own_key(R::FAMILY, key)
+        self.own_key(R::FAMILY, key)?;
+        self.wrote = true;
+        Ok(())
     }
 
     /// Before an operation that names no family the gate can check (`lock_ahead`, `guard`, a fenced read).
@@ -271,15 +283,22 @@ impl ScopeGate {
         Ok(())
     }
 
-    /// Before `commit` writes the transaction's PublicationMarker (`0x16`, SEAM-20 INV-ERR-13).
+    /// Before `commit` writes `m`, the transaction's own PublicationMarker (`0x16`, SEAM-20 INV-ERR-13).
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` under `OutboxScan`, which writes nothing.
-    pub fn marker(&self) -> Result<(), MdError> {
-        if self.purpose == ScopePurpose::OutboxScan {
-            return Err(violation());
+    /// `MD_SCOPE_VIOLATION` under `OutboxScan`, which writes nothing; under `FeedDelivery`, an object-grouped marker or
+    /// a commit that wrote no admitted row (no standalone marker write).
+    // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 Q3(a) (SEAM-14), 0x16 is write-only, the commit's own marker beside a write
+    pub fn marker(&self, m: &MarkerPut) -> Result<(), MdError> {
+        match self.purpose {
+            ScopePurpose::OutboxScan => Err(violation()),
+            ScopePurpose::FeedDelivery
+                if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
+            {
+                Err(violation())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 

@@ -567,8 +567,8 @@ impl GuardedTxn for MemTxn<'_> {
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
         let r = (|| {
             // S6.25 (F) D3: the marker (0x16) through the purpose's gate
-            if marker.is_some() {
-                self.gate.marker()?;
+            if let Some(m) = &marker {
+                self.gate.marker(m)?;
             }
             let mut rows = self.mem.rows.lock().unwrap();
             for (k, rev) in &self.reads {

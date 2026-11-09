@@ -2738,8 +2738,8 @@ impl GuardedTxn for TikvTxn<'_> {
 
     async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
         // S6.25 (F) D3: the marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
-        if marker.is_some()
-            && let Err(e) = self.gate.marker()
+        if let Some(m) = &marker
+            && let Err(e) = self.gate.marker(m)
         {
             return Err(self.abort(e).await);
         }

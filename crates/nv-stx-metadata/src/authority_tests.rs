@@ -777,8 +777,8 @@ impl GuardedTxn for MemTxn<'_> {
         marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
         let r = (|| {
-            if marker.is_some() {
-                self.gate.marker()?;
+            if let Some(m) = &marker {
+                self.gate.marker(m)?;
             }
             let mut rows = self.mem.rows.lock().unwrap();
             // every read (and expected revision) must still hold: otherwise another writer won (MD_CONFLICT)

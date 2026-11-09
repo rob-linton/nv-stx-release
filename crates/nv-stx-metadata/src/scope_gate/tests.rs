@@ -11,15 +11,17 @@
 
 use super::*;
 use crate::authority::{
-    BucketRecordKey, JobKey, JobQueueIndexKey, ObjectHeadKey, OutboxEventKey,
+    BucketRecordKey, JobKey, JobQueueIndexKey, ObjectHeadKey, ObjectVersionKey, OutboxEventKey,
     OutboxPartitionHeadKey,
 };
 use crate::records::job::{Job, JobQueueEntry};
 use crate::records::outbox::{OutboxEvent, OutboxPartitionHead};
 use crate::records::policy_state::BucketRecord;
-use crate::records::publication::ObjectHead;
+use crate::records::publication::{ObjectHead, ObjectVersion, PublicationMarker};
 use nv_stx_errors::Deadline;
-use nv_stx_types::id::{BucketId, JobId, NamespaceId, OutboxEventId, TenantId};
+use nv_stx_types::id::{
+    BucketId, InternalGenerationId, JobId, NamespaceId, OutboxEventId, TenantId,
+};
 use nv_stx_types::name::ObjectKey;
 use std::time::{Duration, Instant};
 
@@ -28,9 +30,13 @@ use FamilyOp::{Delete, Get, Put, Scan};
 /// OutboxScan: OutboxEvent 0x70 get and range read, OutboxConsumer 0x72 get. Nothing else, no write.
 const OUTBOX_SCAN_ALLOWS: &[(u8, FamilyOp)] = &[(0x70, Get), (0x70, Scan), (0x72, Get)];
 
-/// FeedDelivery: the scan's reads, the own cursor's compare-and-set, Job 0x82, JobQueueIndex 0x83 (its row moves with
-/// the job's state, so put and delete), JobIdempotencyIndex 0x86.
+/// FeedDelivery (ruling 2): the scan's reads, the own cursor's compare-and-set, Job 0x82, JobQueueIndex 0x83 (its row
+/// moves with the job's state, so put and delete), JobIdempotencyIndex 0x86, and BucketRecord 0x03 and ObjectVersion
+/// 0x11 read only. PublicationMarker 0x16 is in no list: no typed get, put or delete (the commit's own marker is
+/// `ScopeGate::marker`'s, tested below).
 const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x03, Get),
+    (0x11, Get),
     (0x70, Get),
     (0x70, Scan),
     (0x72, Get),
@@ -240,7 +246,7 @@ fn s625f_b_outbox_scan_writes_nothing_not_even_its_cursor() {
     );
     let job = JobKey { job: job_id() }.encode(&s).unwrap();
     scope_violation(g.put(&job, &Job::default(), Some(None)), "job put");
-    scope_violation(g.marker(), "commit marker");
+    scope_violation(g.marker(&standalone()), "commit marker");
 }
 
 /// DENY (g), and the FeedDelivery outbox rules: under FeedDelivery a cursor of another consumer (read or write), a job
@@ -314,6 +320,8 @@ fn s625f_g_feed_delivery_writes_only_its_own_cursor_forward_and_its_own_namespac
         "outbox head put",
     );
     scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    // Q3(a): no marker before an admitted write (every write above was refused)
+    scope_violation(g.marker(&standalone()), "a marker-only commit");
     // PRESERVE on the same gate
     g.put(&ck, &cursor(OWN, 9), Some(Some(3))).unwrap();
     g.put(&job.encode(&s).unwrap(), &Job::default(), Some(None))
@@ -327,7 +335,9 @@ fn s625f_g_feed_delivery_writes_only_its_own_cursor_forward_and_its_own_namespac
     .unwrap();
     g.put(&q, &JobQueueEntry::default(), None).unwrap();
     g.delete::<JobQueueEntry>(&q).unwrap();
-    g.marker().unwrap();
+    // Q3(a): after an admitted write, the commit's own standalone marker only, never an object-grouped one
+    scope_violation(g.marker(&object_marker()), "an object-grouped marker");
+    g.marker(&standalone()).unwrap();
     // an absent cursor moves forward from 0, expected absent
     let mut g = ScopeGate::new(&s).unwrap();
     let ck2 = cursor_key(OWN, 2).encode(&s).unwrap();
@@ -344,7 +354,10 @@ fn s625f_g_feed_delivery_writes_only_its_own_cursor_forward_and_its_own_namespac
 fn s625f_other_purposes_are_not_restricted_by_the_gate() {
     let s =
         MetadataScope::for_grant_test(tenant(), ns(2), ScopePurpose::ObjectIo, None, deadline());
-    let g = ScopeGate::new(&s).unwrap();
+    let mut g = ScopeGate::new(&s).unwrap();
+    // a marker-only commit and an object-grouped marker stay admitted outside the grant purposes
+    g.marker(&standalone()).unwrap();
+    g.marker(&object_marker()).unwrap();
     let head = ObjectHeadKey {
         bucket: BucketId::from_bytes([3; 16]).unwrap(),
         key: ObjectKey::from_wire_bytes(b"k").unwrap(),
@@ -356,6 +369,97 @@ fn s625f_other_purposes_are_not_restricted_by_the_gate() {
     g.delete::<ObjectHead>(&head).unwrap();
     g.scan(0x10).unwrap();
     g.unchecked().unwrap();
-    g.marker().unwrap();
     refuse_grant_scope(&s).unwrap();
+}
+
+fn marker_body() -> PublicationMarker {
+    PublicationMarker {
+        commit_id: vec![0x44; 16],
+        outcome: 1,
+        bucket_id: vec![3; 16],
+        key: b"k".to_vec(),
+        generation: vec![0x45; 16],
+        expires_after_ns: 0,
+    }
+}
+
+fn standalone() -> MarkerPut {
+    MarkerPut::standalone(marker_body()).unwrap()
+}
+
+fn object_marker() -> MarkerPut {
+    MarkerPut::object(marker_body()).unwrap()
+}
+
+fn bucket_key() -> BucketRecordKey {
+    BucketRecordKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+    }
+}
+
+fn version_key() -> ObjectVersionKey {
+    ObjectVersionKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+        generation: InternalGenerationId::from_bytes([0x45; 16]).unwrap(),
+    }
+}
+
+/// DENY (i): under FeedDelivery a put or delete of BucketRecord 0x03 or ObjectVersion 0x11 (with or without a
+/// revision), and the commit marker after only those refused writes, are `MD_SCOPE_VIOLATION`. PRESERVE: the same gate
+/// reads both in its own namespace (the 0x11 key is grouped under its object, 0xE7).
+#[test]
+fn s625f_i_feed_delivery_reads_the_bucket_and_version_and_writes_neither() {
+    let s = scope(ScopePurpose::FeedDelivery, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let bk = bucket_key().encode(&s).unwrap();
+    let vk = version_key().encode(&s).unwrap();
+    scope_violation(g.put(&bk, &BucketRecord::default(), None), "0x03 put");
+    scope_violation(
+        g.put(&bk, &BucketRecord::default(), Some(Some(1))),
+        "0x03 CAS put",
+    );
+    scope_violation(g.delete::<BucketRecord>(&bk), "0x03 delete");
+    scope_violation(g.put(&vk, &ObjectVersion::default(), None), "0x11 put");
+    scope_violation(
+        g.put(&vk, &ObjectVersion::default(), Some(None)),
+        "0x11 CAS put",
+    );
+    scope_violation(g.delete::<ObjectVersion>(&vk), "0x11 delete");
+    scope_violation(g.scan(0x03), "0x03 range read");
+    scope_violation(g.scan(0x11), "0x11 range read");
+    scope_violation(
+        g.marker(&standalone()),
+        "a marker after only refused writes",
+    );
+    // PRESERVE
+    g.get::<BucketRecord>(&bk).unwrap();
+    g.get::<ObjectVersion>(&vk).unwrap();
+}
+
+/// DENY (j): under FeedDelivery a read of another namespace's BucketRecord 0x03 or ObjectVersion 0x11 (keys built
+/// under the other namespace's scope and handed to this gate), or a key of one family read as the other, is
+/// `MD_SCOPE_VIOLATION` before the store is asked. PRESERVE: the own namespace's keys read. OutboxScan reads neither.
+#[test]
+fn s625f_j_feed_delivery_reads_no_other_namespaces_bucket_or_version() {
+    let s = scope(ScopePurpose::FeedDelivery, 2);
+    let other = scope(ScopePurpose::FeedDelivery, 3);
+    let g = ScopeGate::new(&s).unwrap();
+    let theirs_b = bucket_key().encode(&other).unwrap();
+    let theirs_v = version_key().encode(&other).unwrap();
+    scope_violation(g.get::<BucketRecord>(&theirs_b), "another namespace's 0x03");
+    scope_violation(
+        g.get::<ObjectVersion>(&theirs_v),
+        "another namespace's 0x11",
+    );
+    let bk = bucket_key().encode(&s).unwrap();
+    let vk = version_key().encode(&s).unwrap();
+    scope_violation(g.get::<ObjectVersion>(&bk), "a 0x03 key read as 0x11");
+    scope_violation(g.get::<BucketRecord>(&vk), "a 0x11 key read as 0x03");
+    g.get::<BucketRecord>(&bk).unwrap();
+    g.get::<ObjectVersion>(&vk).unwrap();
+    let scan = scope(ScopePurpose::OutboxScan, 2);
+    let gs = ScopeGate::new(&scan).unwrap();
+    scope_violation(gs.get::<BucketRecord>(&bk), "0x03 under OutboxScan");
+    scope_violation(gs.get::<ObjectVersion>(&vk), "0x11 under OutboxScan");
 }
