@@ -2390,21 +2390,17 @@ impl SessionExec {
             let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
             failure(engine_status(&e), &e)
         };
-        let presented = if t.lock_token.is_empty() {
-            None
-        } else {
-            // the SEAM-14 owner's condition (c): opening takes the admission, so the fingerprint was compared first
-            let Some(payload) = super::writer_lock::open_presented(
-                &admitted,
-                &t.lock_token,
-                cluster,
-                &scope,
-                &identity,
-                ring,
-            ) else {
-                return invalid();
-            };
-            Some(payload)
+        let presented = match &admitted.presented {
+            None => None,
+            // the SEAM-14 owner's condition (c): opening takes the fingerprint proof, so the fingerprint was compared first
+            Some(proof) => {
+                let Some(payload) =
+                    super::writer_lock::open_presented(proof, cluster, &scope, &identity, ring)
+                else {
+                    return invalid();
+                };
+                Some(payload)
+            }
         };
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         let mut entropy = OsEntropy::new();
@@ -3591,7 +3587,7 @@ impl SessionExec {
         let t = super::spans::Timer::start();
         let admission = admit(&mut self.session, authority, env, d, kind, received_at);
         t.end("exec.admit", admission.is_ok());
-        let admitted = match admission {
+        let mut admitted = match admission {
             Ok(Admission::New(a)) => *a,
             // PILOT: a duplicate does not attach to the running execution yet
             Ok(Admission::Duplicate(_)) => {
@@ -3641,6 +3637,24 @@ impl SessionExec {
                 )
             }
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
+                // S4.6 slice 3: the holder's own PUT. admit matched the token with the capability's io fingerprint, so
+                // only that proof is opened here, before Accepted; the publication is then guarded by this exact lock
+                if let Some(proof) = admitted.lock.take() {
+                    let Some(cluster) = self.host.cluster else {
+                        tracing::error!("exec: a locked PUT on a storage with no admitted cluster");
+                        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+                    };
+                    let ring: &dyn nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing =
+                        &self.host.source;
+                    let Some(writer) =
+                        super::writer_lock::open_put_lock(&proof, &admitted.ctx, cluster, ring)
+                    else {
+                        // SEAM-06 INV-LK-17: the one LK_TOKEN_INVALID, whichever open step failed
+                        let e = NvStxError::builder(nv_stx_errors::lk::LK_TOKEN_INVALID).build();
+                        return failure(engine_status(&e), &e);
+                    };
+                    admitted.writer = Some(writer);
+                }
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. D36 (c): the PUT
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
                 // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped

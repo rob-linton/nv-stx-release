@@ -987,6 +987,9 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         committed_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
+        // S4.6 slice 3: a PUT presenting a writer-lock token is never eligible (`PutExec::early_eligible`), so an
+        // early-answered one holds no lock and publishes under NoWriterLock
+        writer: None,
     }
 }
 

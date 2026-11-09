@@ -37,6 +37,7 @@ use nv_stx_types::{Cbe, PublicVersionSelector};
 use zeroize::Zeroizing;
 
 use super::credits::{CreditClass, GrantFor, GrantSlot};
+use super::lock_fp::LockFpMatched;
 use super::{
     AdmitCheck, AuthoritySource, ExecAuthority, ExecSession, Refused, capability_invalid,
     capability_refusal, concealed, envelope_scope, holder_ctx, id16, overload, refused,
@@ -59,6 +60,9 @@ pub(crate) struct LockAdmitted {
     pub(crate) bucket: BucketId,
     /// The consumed grant, freed when this admission drops.
     pub(crate) grant: GrantSlot,
+    /// The presented lock token (heartbeat, release, reconcile), which `verify_writer_lock` matched by fingerprint
+    /// with the capability before anything opened it; `None` for acquire and break.
+    pub(crate) presented: Option<LockFpMatched>,
 }
 
 /// Steps 6 and 7 for a `WriterLock` token at this worker: the holder admission is this worker's, the namespace's
@@ -269,12 +273,17 @@ pub(crate) fn admit_writer_lock(
     }) else {
         return Err(overload(AdmitCheck::Credit));
     };
+    // the SEAM-14 owner's condition (c): step 5 of `verify_writer_lock` compared `token_fp` (over these bytes) with the
+    // capability's, so these bytes are the ones the capability names
+    let presented =
+        (!t.lock_token.is_empty()).then(|| LockFpMatched::after_writer_lock_verify(&t.lock_token));
     Ok(LockAdmitted {
         ctx,
         capability: cap,
         key,
         bucket,
         grant,
+        presented,
     })
 }
 
@@ -443,27 +452,60 @@ pub(crate) fn lock_token_key(
     Some(out)
 }
 
-/// SEAM-06 §3.8 steps 2-6 for the lock token a heartbeat or release presents: plaintext checks against `cluster` and the
-/// envelope's `scope`, the namespace's lock-token key from `ring`, the AEAD open and the identity. `None` for any
-/// failure (the caller answers the one `LK_TOKEN_INVALID`, INV-LK-17).
+/// SEAM-06 §3.8 steps 2-6 for the lock token a heartbeat, release, reconcile or (slice 3) the holder's PutObject
+/// presents: plaintext checks against `cluster` and the envelope's `scope`, the namespace's lock-token key from `ring`,
+/// the AEAD open and the identity. `None` for any failure (the caller answers the one `LK_TOKEN_INVALID`, INV-LK-17).
 ///
-/// The SEAM-14 owner's condition (c): it takes the [`LockAdmitted`] by reference, and a `LockAdmitted` exists only after
-/// `verify_writer_lock` matched the capability's fingerprint with `lock_token_fp` over these same bytes, so no code path
-/// can touch the ring for a token the capability does not name.
+/// The SEAM-14 owner's condition (c), type-enforced: the only token it opens is the one inside a [`LockFpMatched`],
+/// which exists only after the capability's fingerprint was compared with `lock_token_fp` over those same bytes, so no
+/// code path can touch the ring for a token the capability does not name.
 pub(crate) fn open_presented(
-    _admitted: &LockAdmitted,
-    raw: &[u8],
+    proof: &LockFpMatched,
     cluster: nv_stx_types::id::ClusterId,
     scope: &NamespaceScope,
     identity: &nv_stx_locks::LockIdentity,
     ring: &dyn TokenRootRing,
 ) -> Option<nv_stx_locks::LockTokenPayload> {
     use nv_stx_locks::token::{applies_to, check_bytes, open};
-    let checked = check_bytes(raw, cluster, scope).ok()?;
+    let checked = check_bytes(proof.bytes(), cluster, scope).ok()?;
     let key = lock_token_key(ring, checked.header().sealing_key_id.get(), scope, false)?;
     let payload = open(&checked, &key).ok()?;
     // SEAM-06 INV-LK-01: the token names exactly this lock's identity (§3.8 step 6)
     applies_to(&checked, &payload, identity).then_some(payload)
+}
+
+/// S4.6 slice 3: the holder's own PutObject. Opens the fingerprint-matched token (`proof`, see
+/// [`super::lock_fp::match_put_lock`]) against the admitted context's namespace, bucket and exact key, and names the
+/// writer lock the publication is guarded by: the token's fence and the requesting principal as the owner (SEAM-06
+/// §3.9; CP-019 compares both with the 0x0602 record inside the publication's one locked batch). `None` for any open
+/// failure, or a context with no bucket or no unresolved key: the caller answers the one `LK_TOKEN_INVALID`
+/// (INV-LK-17).
+pub(crate) fn open_put_lock(
+    proof: &LockFpMatched,
+    ctx: &RequestContext,
+    cluster: nv_stx_types::id::ClusterId,
+    ring: &dyn TokenRootRing,
+) -> Option<nv_stx_object_io::pipeline::publication::HeldWriter> {
+    let scope = ctx.scope();
+    let Some(ObjectTarget::Unresolved { key, .. }) = ctx.object() else {
+        return None;
+    };
+    let identity = nv_stx_locks::LockIdentity {
+        tenant: scope.tenant,
+        namespace: scope.namespace,
+        bucket: ctx.bucket()?.bucket,
+        key: key.clone(),
+    };
+    let p = open_presented(proof, cluster, scope, &identity, ring)?;
+    Some(nv_stx_object_io::pipeline::publication::HeldWriter {
+        fence: nv_stx_types::generation::WriterFenceRef {
+            identity_digest: p.identity_digest,
+            fencing_counter: p.fencing_counter,
+            session: p.lock_session_id,
+            namespace_epoch: p.namespace_epoch,
+        },
+        owner: ctx.principal().principal,
+    })
 }
 
 #[cfg(test)]

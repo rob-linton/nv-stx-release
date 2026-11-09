@@ -707,6 +707,59 @@ fn put_target_metadata_bounds() {
     assert_eq!(without.encode_to_vec(), expected);
 }
 
+/// S4.6 slice 3: `PutTarget.lock_token` (field 8). PRESERVE: absent (empty) and exactly 210 bytes validate as a PUT,
+/// and an absent token adds no wire byte. DENY: 1, 209 and 211 bytes are `Length` (PROTOCOL_VIOLATION). `Debug`
+/// shows the token's length, never its bytes.
+#[test]
+fn put_target_lock_token_both_halves() {
+    use prost::Message as _;
+    fn put_with(token: Vec<u8>) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => p.lock_token = token,
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    for len in [0, LOCK_TOKEN_LEN] {
+        assert!(
+            matches!(
+                validate_envelope(&put_with(vec![0x3C; len]), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{len} bytes"
+        );
+    }
+    for len in [1, LOCK_TOKEN_LEN - 1, LOCK_TOKEN_LEN + 1] {
+        let r = validate_envelope(&put_with(vec![0x3C; len]), negotiated()).expect_err("length");
+        assert_eq!(
+            r,
+            ExecError::Length {
+                field: "target.lock_token"
+            },
+            "{len} bytes"
+        );
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation);
+    }
+    let bare = PutTarget {
+        bucket: vec![0x66; 16],
+        ..PutTarget::default()
+    };
+    let with = PutTarget {
+        lock_token: vec![0x3C; LOCK_TOKEN_LEN],
+        ..bare.clone()
+    };
+    assert_eq!(
+        with.encode_to_vec().len(),
+        bare.encode_to_vec().len() + 1 + 2 + LOCK_TOKEN_LEN
+    );
+    let d = format!("{with:?}");
+    assert!(
+        d.contains("lock_token_len: 210") && !d.contains("60, 60"),
+        "{d}"
+    );
+}
+
 /// PILOT (XO ruling R2, 6 November 2026): the unary key DELETE is `TargetIdentity` field 3. PRESERVE: a resolved
 /// generation validates as `TargetKind::Delete`, and its `Completed` (the removed generation, the DELETE's own commit,
 /// no ETag) passes with no `Accepted` commit to compare. DENY: a zero generation, a release token, any `Accepted`, an

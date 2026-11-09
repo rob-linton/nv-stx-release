@@ -272,6 +272,9 @@ message PutTarget {
   repeated Tag tags = 7;                      // S4.6 (pilot): x-amz-tagging as CP-021 parsed it, strictly ascending by
                                               // key; empty = none; at most 10; key 1..=128 and value 0..=256 Unicode
                                               // characters of UTF-8 (SEAM-03 ObjectTags 0x15 tag_set_rule)
+  bytes lock_token = 8;                       // S4.6 slice 3: the holder's SEAM-06 §3.8 writer-lock token, exactly 210
+                                              // bytes, or empty for none (secret class: Debug shows the length); the
+                                              // capability's io IoCapabilityFields (0x0501) names its lock_token_fp
 }
 
 // S4.6 (pilot): one S3 tag; the wire shape of SEAM-03's ObjectTags Tag and md-lb-adapter Tag.

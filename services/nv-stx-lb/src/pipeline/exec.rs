@@ -158,9 +158,18 @@ pub(crate) struct PutMetadata {
     user_metadata: Vec<px::UserMetadataEntry>,
     /// S4.6, `PutTarget` field 7: the tag set, ascending by key; empty for none (zero wire bytes).
     tags: Vec<px::Tag>,
+    /// S4.6 slice 3, `PutTarget` field 8: the holder's writer-lock token (210 bytes) the capability's io names; empty
+    /// for none (zero wire bytes).
+    lock_token: Vec<u8>,
 }
 
 impl PutMetadata {
+    /// S4.6 slice 3: the writer-lock token a whole PutObject presents, after `check_plaintext` (`None`: none).
+    pub(crate) fn with_lock_token(mut self, token: Option<Zeroizing<Vec<u8>>>) -> PutMetadata {
+        self.lock_token = token.map(|t| t.to_vec()).unwrap_or_default();
+        self
+    }
+
     /// S4.6: the PutObject's `x-amz-tagging` set, as CP-021's `tagging::put_tagging` parsed, bounded and sorted it.
     pub(crate) fn with_tags(mut self, tags: Vec<(Vec<u8>, Vec<u8>)>) -> PutMetadata {
         self.tags = tags
@@ -191,6 +200,7 @@ impl PutMetadata {
                 .unwrap_or_default(),
             user_metadata,
             tags: Vec::new(),
+            lock_token: Vec::new(),
         }
     }
 
@@ -222,6 +232,8 @@ impl PutMetadata {
                     value: t.value.clone(),
                 })
                 .collect(),
+            // a COPY's destination write presents no lock token (owed; CP-021 refuses one on a COPY)
+            lock_token: Vec::new(),
         }
     }
 }
@@ -1063,6 +1075,8 @@ impl ExecClient {
             content_type: metadata.content_type,
             user_metadata: metadata.user_metadata,
             tags: metadata.tags,
+            // S4.6 slice 3: the token the capability's io fingerprint names; storage compares the two before opening it
+            lock_token: metadata.lock_token,
         });
         self.begin_stream(
             h,

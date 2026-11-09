@@ -1341,6 +1341,13 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             // absent reads as empty in proto3, so absence is the same refusal and no PUT executes without one
             id(&p.generation, "target.generation")?;
             put_metadata(p)?;
+            // S4.6 slice 3: a writer-lock token is exactly the SEAM-06 §3.8 210 bytes, or absent; its fingerprint and
+            // contents are storage's to check (before anything opens it)
+            if !p.lock_token.is_empty() && p.lock_token.len() != LOCK_TOKEN_LEN {
+                return Err(ExecError::Length {
+                    field: "target.lock_token",
+                });
+            }
             Ok(TargetKind::Put)
         }
         Some(px::target_identity::Kind::Delete(t)) => {

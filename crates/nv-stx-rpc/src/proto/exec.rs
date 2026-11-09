@@ -538,8 +538,9 @@ pub struct RangeSpec {
     pub suffix_len: Option<u64>,
 }
 
-/// A PUT target.
+/// A PUT target. `Debug` shows the lock token's length only (S4.6 slice 3).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct PutTarget {
     /// 16-byte `BucketId`.
     #[prost(bytes = "vec", tag = "1")]
@@ -565,6 +566,28 @@ pub struct PutTarget {
     /// [`crate::exec::MAX_TAGS`] tags.
     #[prost(message, repeated, tag = "7")]
     pub tags: Vec<Tag>,
+    /// S4.6 slice 3: the holder's SEAM-06 §3.8 writer-lock token, exactly [`crate::exec::LOCK_TOKEN_LEN`] bytes, or
+    /// empty for none (zero wire bytes). The capability's SEAM-05 `io` names its `lock_token_fp`; storage compares the
+    /// two before anything opens the token.
+    #[prost(bytes = "vec", tag = "8")]
+    pub lock_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for PutTarget {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows. The other fields print as prost's
+    // derive printed them (the key and metadata were shown before; their own redaction is not this slice's)
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PutTarget")
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("declared_len", &self.declared_len)
+            .field("generation", &self.generation)
+            .field("content_type", &self.content_type)
+            .field("user_metadata", &self.user_metadata)
+            .field("tags", &self.tags)
+            .field("lock_token_len", &self.lock_token.len())
+            .finish()
+    }
 }
 
 /// One S3 tag (S4.6). `Debug` shows lengths only.

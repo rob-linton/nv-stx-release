@@ -333,6 +333,71 @@ pub(super) fn issue_object(
     range: ByteRange,
     kind: CapKind,
 ) -> Result<capability::IssuedCapability, S3Error> {
+    issue_object_io(
+        ctx,
+        decided,
+        authority,
+        peer,
+        capability_id,
+        (write, read),
+        range,
+        kind,
+        None,
+    )
+}
+
+/// [`put_lock`]'s answer: the token bytes `PutTarget.lock_token` forwards (wiped on drop) and the capability's io bytes.
+pub(super) type PutLock = (Option<Zeroizing<Vec<u8>>>, Option<Vec<u8>>);
+
+/// S4.6 slice 3: a whole PutObject's presented writer-lock token `text` (`None`: none), as the lb forwards it in
+/// `PutTarget.lock_token`, and the capability's SEAM-05 `io` bytes naming it: `IoCapabilityFields` (0x0501) with
+/// `lock_token_fp` over exactly the forwarded bytes. SEAM-06 §3.8 steps 2-3 (`check_plaintext`, against `cluster` and
+/// the endpoint's namespace `scope`) run first; the lb holds no ring and never opens the token (INV-LK-15). No token:
+/// `(None, None)`, so the capability's io stays `None`.
+///
+/// # Errors
+/// `LK_TOKEN_INVALID` for every step 2-3 failure, a foreign namespace's or cluster's token included (INV-LK-17).
+pub(super) fn put_lock(
+    text: Option<&str>,
+    cluster: nv_stx_types::id::ClusterId,
+    scope: &NamespaceScope,
+) -> Result<PutLock, S3Error> {
+    let Some(text) = text else {
+        return Ok((None, None));
+    };
+    // SEAM-06 INV-LK-17: one refusal for every cause, before any capability exists
+    let checked = nv_stx_locks::token::check_plaintext(text, cluster, scope)
+        .map_err(|_| code(nv_stx_errors::lk::LK_TOKEN_INVALID))?;
+    let bytes = Zeroizing::new(checked.token().as_bytes().to_vec());
+    // the one fingerprint function, over the bytes forwarded (SEAM-14 owner's condition (a), as the lock operations)
+    let io = nv_stx_types::io_capability::IoCapabilityFields {
+        lock_token_fp: Some(nv_stx_locks::token::lock_token_fp(&bytes)),
+    }
+    .to_cbe_vec();
+    Ok((Some(bytes), Some(io)))
+}
+
+/// [`issue_object`] with the SEAM-05 `io` slot (S4.6 slice 3): the encoded `IoCapabilityFields` (0x0501) a whole
+/// PutObject's token carries when the request presents a writer-lock token, `None` for every other token. The kernel
+/// issuer takes the bytes as they are and binds them under the MAC; storage decodes them.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one issuance's inputs, each from its own source"
+)]
+pub(super) fn issue_object_io(
+    ctx: &nv_stx_types::context::RequestContext,
+    decided: &Decided,
+    authority: &AuthenticatedNamespaceAuthority,
+    peer: &ExecPeer,
+    capability_id: nv_stx_types::id::ScopedCapabilityId,
+    (write, read): (
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<nv_stx_types::id::InternalGenerationId>,
+    ),
+    range: ByteRange,
+    kind: CapKind,
+    io: Option<&[u8]>,
+) -> Result<capability::IssuedCapability, S3Error> {
     // a row is the kind's for this operation: ObjectStage serves a PUT and three multipart steps
     let ops = capability::issue_row(kind, ctx.operation())
         .map(|row| row.ops)
@@ -357,7 +422,7 @@ pub(super) fn issue_object(
             // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
             // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
             ttl_ms: Some(DATA_TOKEN_TTL_MS),
-            io: None,
+            io,
         },
         capability_id,
         &peer.cap_key,
@@ -994,12 +1059,32 @@ impl<C: MonotonicClock> Pipeline<C> {
             Some((_, _, n, _)) => *n,
             None => declared_len(r.p, r.ev)?,
         };
+        // S4.6 slice 3: the holder's own PutObject under its lock. A signed x-nv-stx-lock-token (CP-021 admits it on a
+        // whole PutObject only) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
+        // one LK_TOKEN_INVALID (INV-LK-17); the lb holds no ring (INV-LK-15), so it never opens it. The capability's
+        // SEAM-05 io slot then names its lock_token_fp, the one fingerprint function over the bytes forwarded in
+        // PutTarget.lock_token. A PUT with no token keeps io None
+        let presented = match normalized.op {
+            S3OperationId::PutObject => nv_stx_cp_021_s3::adapter::put_lock_token(r.p)?,
+            _ => None,
+        };
+        let (lock_token, io_fields) = put_lock(presented.as_deref(), self.cluster, &scope)?;
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         // D37 item C: the PUT's own steps are child spans (bed_spans): the capability, the body, the finish
         let timer = crate::bed_spans::Timer::start();
-        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage);
+        let token = issue_object_io(
+            &ctx,
+            r.decided,
+            r.authority,
+            peer,
+            capability_id,
+            (Some(generation), None),
+            range,
+            CapKind::ObjectStage,
+            io_fields.as_deref(),
+        );
         timer.end("lb.capability", token.is_ok());
         let token = token?;
         parts.capability = Zeroizing::new(token.into_token());
@@ -1035,7 +1120,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 PutMetadata::from_args(p).with_tags(nv_stx_cp_021_s3::tagging::put_tagging(r.p)?)
             }
             _ => PutMetadata::default(),
-        };
+        }
+        // S4.6 slice 3: PutTarget field 8, the bytes the io slot's fingerprint names (empty: no token)
+        .with_lock_token(lock_token);
         let begun = exec
             .begin_put(
                 &eh,

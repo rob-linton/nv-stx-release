@@ -1027,6 +1027,53 @@ fn the_writer_lock_guard_answers_by_the_records_state() {
     }
 }
 
+/// S4.6 slice 3: `Guard::WriterLockHeld`'s answer for the record `apply` read (nv-stx5's ruling). ALLOW: the active
+/// lock's own holder. DENY: absent `LK_FENCED`; the same holder after a break (released, counter + 1) `LK_FENCED`;
+/// another owner `LK_LOCK_HELD`; an orphaned lock `LK_LOCK_ORPHANED`.
+#[test]
+fn the_held_writer_lock_guard_admits_only_the_current_holder() {
+    use nv_stx_metadata::records::writer_lock::{LockHolder, WriterLock};
+    let active = WriterLock {
+        format_version: 1,
+        kind: 1,
+        state: 1,
+        owner_principal: vec![8; 16],
+        owner_session: vec![9; 16],
+        fencing_counter: 3,
+        acquired_epoch: 1,
+        ..WriterLock::default()
+    };
+    let holder = LockHolder {
+        fencing_counter: 3,
+        session: [9; 16],
+        owner: [8; 16],
+        namespace_epoch: 1,
+    };
+    assert!(super::writer_lock_held(Some(&active), &holder).is_ok());
+    let code =
+        |l: Option<&WriterLock>, h: &LockHolder| super::writer_lock_held(l, h).unwrap_err().code();
+    assert_eq!(code(None, &holder), nv_stx_errors::lk::LK_FENCED);
+    let broken = WriterLock {
+        state: 4,
+        fencing_counter: 4,
+        ..active.clone()
+    };
+    assert_eq!(code(Some(&broken), &holder), nv_stx_errors::lk::LK_FENCED);
+    let other = LockHolder {
+        owner: [7; 16],
+        ..holder
+    };
+    assert_eq!(code(Some(&active), &other), nv_stx_errors::lk::LK_LOCK_HELD);
+    let orphaned = WriterLock {
+        state: 2,
+        ..active.clone()
+    };
+    assert_eq!(
+        code(Some(&orphaned), &holder),
+        nv_stx_errors::lk::LK_LOCK_ORPHANED
+    );
+}
+
 /// D37: a batch read's pairs come back in any order and only for present keys; `get_many` answers one value per key,
 /// in key order, `None` for an absent key and the same value for a key asked twice (never shifted or dropped).
 #[test]

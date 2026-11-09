@@ -201,6 +201,52 @@ fn a_break_header_on_another_lock_operation_is_refused() {
     }
 }
 
+fn put_token(headers: Vec<(&[u8], &[u8])>) -> Result<Option<String>, S3Error> {
+    put_lock_token(&ParsedRequest::new(ParsedParts {
+        head_len: 0,
+        method: b"PUT",
+        raw_path: b"/",
+        raw_query: b"",
+        headers,
+        authority: b"s3.example",
+        framing: Framing::Length(5),
+        expect_continue: false,
+        keep_alive: true,
+        op: S3OperationId::PutObject,
+        bucket: Some(b"bucket".to_vec()),
+        key: Some(b"k/x".to_vec()),
+        addressing: Addressing::Path,
+        access_key_id: AccessKeyId::new(b"AKIDEXAMPLE").expect("akid"),
+        date: SigV4Date::new(*b"20261109").expect("date"),
+        region: SigningRegion::new(b"us-east-1").expect("region"),
+        request_id: rid(),
+    }))
+}
+
+/// S4.6 slice 3: a whole PutObject's token. ALLOW: none is `None`; one is its text, trimmed as HTTP trims it. DENY:
+/// two, an empty one and a non-ASCII one are each the one `LK_TOKEN_INVALID` (SEAM-06 INV-LK-17).
+#[test]
+fn a_put_carries_at_most_one_ascii_token() {
+    assert_eq!(put_token(vec![]).unwrap(), None);
+    assert_eq!(put_token(vec![TOKEN]).unwrap().as_deref(), Some("AAAA"));
+    assert_eq!(
+        put_token(vec![(b"x-nv-stx-lock-token", b" AAAA ")])
+            .unwrap()
+            .as_deref(),
+        Some("AAAA")
+    );
+    for bad in [
+        vec![TOKEN, TOKEN],
+        vec![(b"x-nv-stx-lock-token".as_slice(), b"".as_slice())],
+        vec![(b"x-nv-stx-lock-token".as_slice(), "é".as_bytes())],
+    ] {
+        match put_token(bad) {
+            Ok(t) => panic!("expected a refusal, got {t:?}"),
+            Err(e) => assert_eq!(e.error().code(), lk::LK_TOKEN_INVALID),
+        }
+    }
+}
+
 /// `Debug` never shows the token, and shows the reason by length only.
 #[test]
 fn writer_lock_args_debug_redacts_the_token_and_the_reason() {

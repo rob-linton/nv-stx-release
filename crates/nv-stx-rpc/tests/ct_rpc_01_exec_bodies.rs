@@ -456,6 +456,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "PutTarget", "content_type", 5),
     ("exec", "PutTarget", "user_metadata", 6),
     ("exec", "PutTarget", "tags", 7),
+    // S4.6 slice 3: the holder's writer-lock token on its own PutObject
+    ("exec", "PutTarget", "lock_token", 8),
     ("exec", "Tag", "key", 1),
     ("exec", "Tag", "value", 2),
     ("exec", "UserMetadataEntry", "name", 1),
