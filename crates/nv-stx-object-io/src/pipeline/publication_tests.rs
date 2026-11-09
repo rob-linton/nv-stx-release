@@ -745,6 +745,7 @@ impl Case {
     }
     pub(crate) fn req<'a>(&'a self, ctx: &'a RequestContext) -> PublishRequest<'a> {
         PublishRequest {
+            tso_ordered: false,
             ctx,
             put: &self.put,
             verdict: &self.verdict,
@@ -1539,6 +1540,56 @@ fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
     )
     .unwrap();
     assert_eq!(out.version_seq, 2);
+}
+
+/// S6.22 slice A2 (XO required test 1, the publication half; storage's
+/// `a2_a_put_over_a_pre_tso_head_takes_two_sync_once_then_one_sync` is the route half). A head written before A2
+/// (`tso_ordered` false, as every request not stamped from a raw TSO writes it) is stamped 2 s ahead of PD. The
+/// two-sync PUT that follows is stamped by PD behind it and publishes unconditionally (no head-age guard): it becomes
+/// current, TSO-ordered, and the head names its version. The next PUT, one-sync under the head-age guard at a later
+/// TSO, also becomes current.
+#[cfg(feature = "object-meta")]
+#[test]
+fn a2_a_two_sync_publication_replaces_a_pre_tso_head_stamped_ahead_of_pd() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    let head = |md: &Mem| read::<ObjectHead>(md, &ctx, &head_key()).unwrap().record;
+    let pre = Case::new(0x11, 0x61, &[10]);
+    let mut r = pre.req(&ctx);
+    r.committed_at_ns = T + 2_000_000_000;
+    block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    let h = head(&md);
+    assert!(
+        !h.summary.as_ref().unwrap().tso_ordered,
+        "a request not stamped from a raw TSO writes a pre-TSO head"
+    );
+    let two_sync = Case::new(0x12, 0x62, &[10]);
+    let mut r = two_sync.req(&ctx);
+    r.tso_ordered = true;
+    assert!(matches!(two_sync.put.conditional, PutCondition::None));
+    let out = block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 2);
+    let h = head(&md);
+    assert_eq!(
+        h.current,
+        two_sync.put.generation.as_bytes().to_vec(),
+        "current"
+    );
+    let s = h.summary.unwrap();
+    assert!(s.tso_ordered);
+    assert_eq!(s.last_modified_ns, T, "behind the replaced head's stamp");
+    let one_sync = Case::new(0x13, 0x63, &[10]).with(PutCondition::HeadOlderThan(T + 1));
+    let mut r = one_sync.req(&ctx);
+    r.committed_at_ns = T + 1;
+    r.tso_ordered = true;
+    let out = block_on(publish_paced(&md, &r, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 3);
+    assert_eq!(
+        head(&md).current,
+        one_sync.put.generation.as_bytes().to_vec(),
+        "the one-sync PUT is current too"
+    );
 }
 
 /// P6 PRESERVE (unit half of CT-IO-55): an `If-None-Match: *` PUT whose first commit conflicts on a non-head guard key
