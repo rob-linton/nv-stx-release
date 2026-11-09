@@ -1,0 +1,1357 @@
+{
+  "openapi": "3.1.0",
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "info": {
+    "title": "nv-stx development API (/dev/v1, PDK console)",
+    "version": "1.0.0-m0",
+    "description": "The /dev/v1 extension schemas (SEAM-17 §3.18.5, §3.26; OD-MGT-16 closed (a)): served by nv-stx-console in its pdk role only; any other role answers every /dev/v1 path with the concealed 404 (SEAM-23 OD-CON-25). D abbreviates /dev/v1/sessions/{session_id}; every D/ route answers only the session's creator, and another principal's, a missing or (for writes) a dead session is the concealed 404 before any handler runs. Every operation is console authority on console.api and development-only. Written by hand, not generated. Served operations carry the request and response bodies the console builds and parses on main (services/nv-stx-console/src/api/dev.rs); an operation marked with x-nv-stx-stage is planned for DEV-1 (SEAM-17 §9): not served, the console answers it as an unknown path (the concealed 404), and it has no frozen body. Its method and verb paths follow the served D/builds forms (create = POST collection, list = GET collection, detail = GET item, other verbs = POST item/<verb>, remove = DELETE item) and are frozen with the slice that serves them. x-nv-stx-action is the console action gate's row (SEAM-23 §11, services/nv-stx-console/src/api/actions.rs); a served operation without one is unlisted there and needs console.admin. Problem statuses come from the code's SEAM-20 kind (a card refusal passes through with the card's code)."
+  },
+  "servers": [
+    {
+      "description": "console.api (SEAM-12 0x0050) of a pdk-role nv-stx-console",
+      "url": "https://{console}:443",
+      "variables": {"console": {"default": "console"}}
+    }
+  ],
+  "components": {
+    "parameters": {
+      "session_id": {
+        "name": "session_id",
+        "in": "path",
+        "required": true,
+        "description": "SEAM-02 DevSessionId text form `ds_...` (kind 0x001D)",
+        "schema": {"type": "string"}
+      },
+      "node_id": {
+        "name": "node_id",
+        "in": "path",
+        "required": true,
+        "description": "SEAM-02 NodeId text form of a card the session pinned",
+        "schema": {"type": "string"}
+      },
+      "seq": {
+        "name": "seq",
+        "in": "path",
+        "required": true,
+        "description": "The record's number in the session, 1, 2, ...: 1-10 ASCII digits without a leading zero, at most 4294967295",
+        "schema": {"type": "string", "pattern": "^[1-9][0-9]{0,9}$"}
+      },
+      "artifact_digest": {
+        "name": "artifact_digest",
+        "in": "path",
+        "required": true,
+        "description": "The package digest in its one canonical text form (SEAM-02 §3.16 ArtifactDigest)",
+        "schema": {"$ref": "#/components/schemas/ArtifactDigest"}
+      },
+      "deployment_id": {
+        "name": "deployment_id",
+        "in": "path",
+        "required": true,
+        "description": "A deployment's ID; its form is frozen with the slice that serves it",
+        "schema": {"type": "string"}
+      },
+      "run_id": {
+        "name": "run_id",
+        "in": "path",
+        "required": true,
+        "description": "A run's ID; its form is frozen with the slice that serves it",
+        "schema": {"type": "string"}
+      },
+      "request_id": {"name": "request_id", "in": "path", "required": true, "description": "A SEAM-18 RequestId text form", "schema": {"type": "string"}},
+      "job_id": {
+        "name": "job_id",
+        "in": "path",
+        "required": true,
+        "description": "A job's ID; its form is frozen with the slice that serves it",
+        "schema": {"type": "string"}
+      },
+      "debug_session_id": {
+        "name": "debug_session_id",
+        "in": "path",
+        "required": true,
+        "description": "A debug session's ID; its form is frozen with the slice that serves it",
+        "schema": {"type": "string"}
+      },
+      "fault_id": {
+        "name": "fault_id",
+        "in": "path",
+        "required": true,
+        "description": "A fault's ID; its form is frozen with the slice that serves it",
+        "schema": {"type": "string"}
+      },
+      "checkpoint_id": {
+        "name": "checkpoint_id",
+        "in": "path",
+        "required": true,
+        "description": "A checkpoint's ID; its form is frozen with the slice that serves it",
+        "schema": {"type": "string"}
+      }
+    },
+    "responses": {
+      "Problem": {"content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}, "description": "A SEAM-20 problem document"}
+    },
+    "schemas": {
+      "ArtifactDigest": {"description": "SEAM-19 `artifact_digest`", "pattern": "^sha256:[0-9a-f]{64}$", "type": "string"},
+      "ArtifactRequest": {
+        "description": "POST D/artifacts. Unknown members are refused",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["abi", "artifact_digest", "package", "target"],
+        "properties": {
+          "abi": {"description": "The ABI identity: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"},
+          "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "build_seq": {
+            "description": "The build that produced it (an unknown build is the concealed 404)",
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "package": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"},
+          "source_digest": {"description": "SHA-256, lowercase hex", "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "symbol_digest": {"description": "SHA-256, lowercase hex", "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "target": {"description": "The target triple: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"}
+        }
+      },
+      "ArtifactView": {
+        "description": "A recorded development artifact",
+        "type": "object",
+        "required": [
+          "abi",
+          "artifact_digest",
+          "build_seq",
+          "created_at",
+          "package",
+          "provenance_status",
+          "session_id",
+          "signature_status",
+          "source_digest",
+          "symbol_digest",
+          "target"
+        ],
+        "properties": {
+          "abi": {"type": "string"},
+          "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "build_seq": {"type": ["integer", "null"]},
+          "created_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "package": {"type": "string"},
+          "provenance_status": {"description": "Always unverified (SEAM-23 §3.20.1)", "type": "string", "enum": ["unverified"]},
+          "session_id": {"type": "string"},
+          "signature_status": {"description": "Always not_required_development (SEAM-23 §3.20.1)", "type": "string", "enum": ["not_required_development"]},
+          "source_digest": {"type": ["string", "null"]},
+          "symbol_digest": {"type": ["string", "null"]},
+          "target": {"type": "string"}
+        }
+      },
+      "BuildRequest": {
+        "description": "POST D/builds. Unknown members are refused",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["package", "profile"],
+        "properties": {
+          "package": {"description": "A Cargo package name", "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"},
+          "profile": {"type": "string", "enum": ["dev", "release"]}
+        }
+      },
+      "BuildView": {
+        "description": "An off-card build",
+        "type": "object",
+        "required": ["artifact_digest", "created_at", "finished_at", "package", "profile", "seq", "session_id", "state"],
+        "properties": {
+          "artifact_digest": {"description": "The produced package digest, null until recorded", "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+          "created_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "finished_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "package": {"type": "string"},
+          "profile": {"type": "string", "enum": ["dev", "release"]},
+          "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+          "session_id": {"type": "string"},
+          "state": {"type": "string", "enum": ["requested", "running", "succeeded", "failed", "cancelled"]}
+        }
+      },
+      "BundleRequest": {
+        "description": "POST D/bundles. Unknown members are refused",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label"],
+        "properties": {
+          "artifact_digests": {
+            "description": "At most 256 distinct digests of the session's recorded artifacts; default none",
+            "type": "array",
+            "maxItems": 256,
+            "uniqueItems": true,
+            "items": {"$ref": "#/components/schemas/ArtifactDigest"}
+          },
+          "cards": {
+            "description": "1-16 distinct cards of the session; omitted or null: all of them",
+            "type": ["array", "null"],
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {"description": "SEAM-02 NodeId text form", "type": "string"}
+          },
+          "label": {"description": "The bundle label: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"}
+        }
+      },
+      "BundleView": {
+        "description": "A reproduction bundle",
+        "type": "object",
+        "required": ["artifact_digests", "bundle_digest", "cards", "consistency", "created_at", "label", "seq", "session_id", "state"],
+        "properties": {
+          "artifact_digests": {"type": "array", "items": {"$ref": "#/components/schemas/ArtifactDigest"}},
+          "bundle_digest": {"type": ["string", "null"]},
+          "cards": {"type": "array", "items": {"description": "SEAM-02 NodeId text form", "type": "string"}},
+          "consistency": {"description": "Always crash_consistent until real quiescing exists (SEAM-17 §3.18.6)", "type": "string", "enum": ["crash_consistent"]},
+          "created_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "label": {"type": "string"},
+          "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+          "session_id": {"type": "string"},
+          "state": {"type": "string", "enum": ["requested", "capturing", "captured", "failed"]}
+        }
+      },
+      "CapabilitiesView": {
+        "description": "The card's dev.capabilities.get answer: the CBOR members' names (SEAM-17 §3.18.5 JSON)",
+        "type": "object",
+        "required": ["debug", "faults", "ops"],
+        "properties": {
+          "debug": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "faults": {"type": "array", "items": {"type": "string"}},
+          "ops": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "CoreBootstrapRequest": {
+        "description": "POST D/core-bootstraps. Only these members: any other (a key, a password, a token) is refused before anything is written",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["account", "artifact_digest", "host_key_fingerprint", "verification"],
+        "properties": {
+          "account": {"description": "A login name", "type": "string", "pattern": "^[a-z_][a-z0-9_-]{0,31}$"},
+          "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "host_key_fingerprint": {"description": "OpenSSH SHA-256 host key fingerprint", "type": "string", "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"},
+          "trust_anchors": {
+            "description": "verified: 1-8 distinct anchors; not_required_development: none. Default none",
+            "type": "array",
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {"description": "A trust anchor: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"}
+          },
+          "verification": {"type": "string", "enum": ["verified", "not_required_development"]}
+        }
+      },
+      "CoreBootstrapView": {
+        "description": "A core bootstrap record (SEAM-23 §3.20)",
+        "type": "object",
+        "required": ["account", "actor", "artifact_digest", "host_key_fingerprint", "installed_at", "seq", "session_id", "trust_anchors", "verification"],
+        "properties": {
+          "account": {"type": "string"},
+          "actor": {"description": "The reporting principal's SEAM-02 text form", "type": "string"},
+          "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "host_key_fingerprint": {"type": "string"},
+          "installed_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+          "session_id": {"type": "string"},
+          "trust_anchors": {"type": "array", "items": {"type": "string"}},
+          "verification": {"type": "string", "enum": ["verified", "not_required_development"]}
+        }
+      },
+      "EpochPin": {
+        "description": "A card's development epoch pinned at D/start",
+        "type": "object",
+        "required": ["development_epoch", "node_id"],
+        "properties": {
+          "development_epoch": {"description": "SEAM-02 DevelopmentEpoch; a JSON integer as served", "type": "integer", "minimum": 0},
+          "node_id": {"description": "SEAM-02 NodeId text form", "type": "string"}
+        }
+      },
+      "OsActionRequest": {
+        "description": "POST D/os-actions. Unknown members are refused",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "card", "unit"],
+        "properties": {
+          "action": {"type": "string", "enum": ["inspect", "restart"]},
+          "card": {"description": "SEAM-02 NodeId text form", "type": "string"},
+          "unit": {"description": "A systemd unit name", "type": "string", "pattern": "^[A-Za-z0-9:_.@\\\\-]{1,256}$"}
+        }
+      },
+      "OsActionView": {
+        "description": "A recorded SSH/OS action (SEAM-23 §3.20.4)",
+        "type": "object",
+        "required": ["action", "at", "card", "reconciled", "seq", "session_id", "unit"],
+        "properties": {
+          "action": {"type": "string", "enum": ["inspect", "restart"]},
+          "at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "card": {"description": "SEAM-02 NodeId text form", "type": "string"},
+          "reconciled": {"type": "boolean"},
+          "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+          "session_id": {"type": "string"},
+          "unit": {"type": "string"}
+        }
+      },
+      "Problem": {
+        "description": "SEAM-20 §3.21 problem document (application/problem+json). A concealed refusal (the concealed 404) has no detail_code",
+        "type": "object",
+        "required": ["type", "title", "status", "code"],
+        "properties": {
+          "code": {"description": "SEAM-20 ErrorKind", "type": "string"},
+          "detail_code": {"description": "Registered code (for example CON_CHANNEL_DISCONNECTED), absent when concealed", "type": "string"},
+          "request_id": {"type": "string"},
+          "status": {"type": "integer"},
+          "title": {"type": "string"},
+          "type": {"type": "string"}
+        }
+      },
+      "SessionCreateRequest": {
+        "description": "POST /dev/v1/sessions. Unknown members are refused (ERR_MALFORMED_MESSAGE)",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cards", "permitted_operations", "workspace"],
+        "properties": {
+          "cards": {
+            "description": "1-16 distinct cards registered to this console whose binding delegates the dev group (an unknown card is the concealed 404, one without dev CON_ACTION_NOT_DELEGATED)",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {"description": "SEAM-02 NodeId text form", "type": "string"}
+          },
+          "external_test_endpoints": {"description": "At most 16; default none", "type": "array", "maxItems": 16, "items": {"type": "string", "pattern": "^[!-~]{1,256}$"}},
+          "permitted_operations": {
+            "description": "1-64 operation names (builds, artifacts, bundles and core_bootstraps gate their D/ writes)",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {"description": "An operation name: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"}
+          },
+          "ttl_s": {"description": "Session lifetime in seconds; default 28800 (8 h)", "type": "integer", "minimum": 60, "maximum": 86400},
+          "workspace": {"description": "The disposable workspace: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"}
+        }
+      },
+      "SessionView": {
+        "description": "A development session (SEAM-17 §3.18.5 DevSession)",
+        "type": "object",
+        "required": [
+          "cards",
+          "created_at",
+          "development_epochs",
+          "expires_at",
+          "external_test_endpoints",
+          "permitted_operations",
+          "session_id",
+          "state",
+          "workspace"
+        ],
+        "properties": {
+          "cards": {"type": "array", "items": {"description": "SEAM-02 NodeId text form", "type": "string"}},
+          "created_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "development_epochs": {"description": "Empty until D/start", "type": "array", "items": {"$ref": "#/components/schemas/EpochPin"}},
+          "expires_at": {"description": "SEAM-17 §3.4 Rfc3339Millis (UTC, milliseconds); null when the stored time does not convert", "type": ["string", "null"]},
+          "external_test_endpoints": {"type": "array", "items": {"type": "string"}},
+          "permitted_operations": {"type": "array", "items": {"type": "string"}},
+          "session_id": {"description": "SEAM-02 DevSessionId `ds_...`", "type": "string"},
+          "state": {"type": "string", "enum": ["created", "active", "stopping", "stopped", "invalidated"]},
+          "workspace": {"type": "string"}
+        }
+      },
+      "StateView": {
+        "description": "The card's dev.state.snapshot answer (SEAM-17 §3.18.5 JSON): every u64 a decimal string",
+        "type": "object",
+        "required": [
+          "binding_generation",
+          "credential_generation",
+          "delegation_revision",
+          "development_epoch",
+          "journal_high_seq",
+          "key_epoch",
+          "loaded_core",
+          "mode"
+        ],
+        "properties": {
+          "binding_generation": {"description": "u64, decimal string", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "credential_generation": {"description": "u64, decimal string", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "delegation_revision": {"description": "u64, decimal string", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "development_epoch": {"description": "u64, decimal string", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "journal_high_seq": {"description": "u64, decimal string", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "key_epoch": {"description": "u64, decimal string", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "loaded_core": {
+            "description": "sha256:<hex>, or null: the card does not report its loaded core yet",
+            "type": ["string", "null"],
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "mode": {
+            "description": "The SEAM-19 NodeMode name",
+            "type": "string",
+            "enum": ["production", "entering_development", "development", "disabling", "production_ineligible"]
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "consoleSession": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A console administrator's access token from this console's POST /v1/auth/sessions (SEAM-14; SEAM-23 §3.22); a node token is refused with 401"
+      }
+    }
+  },
+  "paths": {
+    "/dev/v1/sessions": {
+      "post": {
+        "operationId": "dev.sessions.create",
+        "summary": "Create a development session: pins the exact registered cards, the disposable workspace, the permitted operations and the external test endpoints; durable before the 201, state created (SEAM-17 §3.18.5; SEAM-23 §3.20.1 session admission)",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionCreateRequest"}}}},
+        "responses": {
+          "201": {
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionView"}}},
+            "description": "The session, state created, no epoch pinned yet"
+          },
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "get": {
+        "operationId": "dev.sessions.list",
+        "summary": "The caller's own development sessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/SessionView"}}}
+                }
+              }
+            },
+            "description": "The caller's sessions only"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "get": {
+        "operationId": "dev.sessions.get",
+        "summary": "One development session of the caller",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionView"}}}, "description": "The session"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/start": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.start",
+        "summary": "Start a created session: per card, in order, pins the development epoch of the card's current live channel HELLO; the pins, state active and con.dev_session.started (audit code 23) are one durable batch; a repeat on an active session answers it unchanged (SEAM-17 §3.18.5 as built; SEAM-23 §3.20.1). Refusals: a card without a live channel CON_CHANNEL_DISCONNECTED, channel.dev not negotiated or dev no longer delegated CON_ACTION_NOT_DELEGATED, a card not in Development CON_MODE_EPOCH_STALE; nothing is written",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionView"}}}, "description": "The session, state active"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/stop": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.stop",
+        "summary": "Stop the caller's session: created, active or stopping becomes stopped and its requested or running builds are cancelled in the same batch; a stopped or invalidated session is answered unchanged",
+        "responses": {
+          "200": {
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionView"}}},
+            "description": "The session, state stopped (or unchanged)"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/reset": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.reset",
+        "summary": "Reset the session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/reseed": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.reseed",
+        "summary": "Reseed the session's disposable workspace (SEAM-17 §3.18.5 session lifecycle; SEAM-23 §3.20.1 workspace reset)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/cards/{node_id}/capabilities": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/node_id"}],
+      "get": {
+        "operationId": "dev.sessions.cards.capabilities.get",
+        "summary": "The card's dev.capabilities.get over its live channel, for the owner of an active session that pins the card (else the concealed 404); no live channel is CON_CHANNEL_DISCONNECTED, no answer within ttl_ms 5000 CON_REQUEST_EXPIRED, a card refusal passes through with the card's code; a read, no C1 record (SEAM-17 §3.18.5 as built)",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/CapabilitiesView"}}}, "description": "The card's capabilities"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/cards/{node_id}/state": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/node_id"}],
+      "get": {
+        "operationId": "dev.sessions.cards.state.get",
+        "summary": "The card's dev.state.snapshot over its live channel, under the same checks and outcomes as /capabilities (SEAM-17 §3.18.5 as built)",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/StateView"}}}, "description": "The card's state snapshot"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/os-actions": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.os_actions.create",
+        "summary": "Record an SSH/OS action (inspect or restart of a unit) on one of the session's pinned cards (SEAM-23 §3.20.4 OsActionRecord); another card is CON_TARGET_MISMATCH; numbered 1, 2, ... in the session, durable before the 201, unreconciled until the card's host audit is recovered",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OsActionRequest"}}}},
+        "responses": {
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/OsActionView"}}}, "description": "The recorded action"},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "get": {
+        "operationId": "dev.sessions.os_actions.list",
+        "summary": "The session's recorded SSH/OS actions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/OsActionView"}}}
+                }
+              }
+            },
+            "description": "The session's actions"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/builds": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.builds.create",
+        "summary": "Request an off-card build of one package and profile; needs the session's builds operation (else CON_ACTION_NOT_DELEGATED); durable before the 201, state requested",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BuildRequest"}}}},
+        "responses": {
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/BuildView"}}}, "description": "The build, state requested"},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "get": {
+        "operationId": "dev.sessions.builds.list",
+        "summary": "The session's builds",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/BuildView"}}}
+                }
+              }
+            },
+            "description": "The session's builds"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/builds/{seq}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
+      "get": {
+        "operationId": "dev.sessions.builds.get",
+        "summary": "One build",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/BuildView"}}}, "description": "The build"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/builds/{seq}/cancel": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
+      "post": {
+        "operationId": "dev.sessions.builds.cancel",
+        "summary": "Cancel a requested or running build; a repeat answers the same record; a succeeded or failed build is ERR_OPERATION_NOT_CANCELLABLE",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/BuildView"}}}, "description": "The build, state cancelled"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/artifacts": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.artifacts.create",
+        "summary": "Record a package artifact by digest with its source, target, ABI and symbol identities; needs the session's artifacts operation; a build_seq fills that build's empty artifact_digest in the same batch (another digest there is ERR_REVISION_CONFLICT); a repeated digest answers the first record with 200 and writes nothing",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ArtifactRequest"}}}},
+        "responses": {
+          "200": {
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ArtifactView"}}},
+            "description": "A repeated digest: the first record, nothing written"
+          },
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ArtifactView"}}}, "description": "The recorded artifact"},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "412": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "get": {
+        "operationId": "dev.sessions.artifacts.list",
+        "summary": "The session's artifacts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/ArtifactView"}}}
+                }
+              }
+            },
+            "description": "The session's artifacts"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/artifacts/{artifact_digest}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/artifact_digest"}],
+      "get": {
+        "operationId": "dev.sessions.artifacts.get",
+        "summary": "One artifact, by its canonical digest",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ArtifactView"}}}, "description": "The artifact"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/deployments": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.deployments.create",
+        "summary": "Create a deployment through the ordinary upload, installation, PCFG and /v1/system/upgrades operations (SEAM-17 §3.18.5 D/deployments)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      },
+      "get": {
+        "operationId": "dev.sessions.deployments.list",
+        "summary": "The session's deployments (SEAM-17 §3.18.5 D/deployments)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/deployments/{deployment_id}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/deployment_id"}],
+      "get": {
+        "operationId": "dev.sessions.deployments.get",
+        "summary": "One deployment (SEAM-17 §3.18.5 D/deployments)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/runs": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.runs.create",
+        "summary": "Submit a workload or test run (SEAM-17 §3.18.5 D/runs submit)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      },
+      "get": {
+        "operationId": "dev.sessions.runs.list",
+        "summary": "The session's runs (SEAM-17 §3.18.5 D/runs list)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/runs/{run_id}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/run_id"}],
+      "get": {
+        "operationId": "dev.sessions.runs.get",
+        "summary": "One run (SEAM-17 §3.18.5 D/runs detail)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/runs/{run_id}/cancel": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/run_id"}],
+      "post": {
+        "operationId": "dev.sessions.runs.cancel",
+        "summary": "Cancel a run (SEAM-17 §3.18.5 D/runs cancel)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/requests/{request_id}/explanation": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/request_id"}],
+      "get": {
+        "operationId": "dev.sessions.requests.explanation.get",
+        "summary": "A request's causal explanation (SEAM-17 §3.18.5; card operation dev.requests.explain)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/jobs/{job_id}/explanation": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/job_id"}],
+      "get": {
+        "operationId": "dev.sessions.jobs.explanation.get",
+        "summary": "A job's causal explanation (SEAM-17 §3.18.5; card operation dev.jobs.explain)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/traces": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "get": {
+        "operationId": "dev.sessions.traces.query",
+        "summary": "A bounded trace query (SEAM-17 §3.18.5 trace queries; card operations dev.traces.*); the path name is provisional",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/logs": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "get": {
+        "operationId": "dev.sessions.logs.query",
+        "summary": "A bounded log query (SEAM-17 §3.18.5 log queries; card operations dev.logs.*); the path name is provisional",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/events": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "get": {
+        "operationId": "dev.sessions.events.query",
+        "summary": "A bounded event query (SEAM-17 §3.18.5 event queries); the path name is provisional",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/debug-sessions": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.debug_sessions.create",
+        "summary": "Create a debug session (SEAM-17 §3.18.5 D/debug-sessions create)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      },
+      "get": {
+        "operationId": "dev.sessions.debug_sessions.list",
+        "summary": "The session's debug sessions (SEAM-17 §3.18.5 D/debug-sessions list)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/debug-sessions/{debug_session_id}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/debug_session_id"}],
+      "get": {
+        "operationId": "dev.sessions.debug_sessions.get",
+        "summary": "One debug session (SEAM-17 §3.18.5 D/debug-sessions detail)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/debug-sessions/{debug_session_id}/attach": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/debug_session_id"}],
+      "post": {
+        "operationId": "dev.sessions.debug_sessions.attach",
+        "summary": "Attach to a debug session (SEAM-17 §3.18.5 D/debug-sessions attach)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/debug-sessions/{debug_session_id}/stop": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/debug_session_id"}],
+      "post": {
+        "operationId": "dev.sessions.debug_sessions.stop",
+        "summary": "Stop a debug session (SEAM-17 §3.18.5 D/debug-sessions stop)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/faults": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.faults.create",
+        "summary": "Create a fault (SEAM-17 §3.18.5 D/faults create; §3.18.6 failpoint registry)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      },
+      "get": {
+        "operationId": "dev.sessions.faults.list",
+        "summary": "The session's faults (SEAM-17 §3.18.5 D/faults list)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/faults/{fault_id}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/fault_id"}],
+      "get": {
+        "operationId": "dev.sessions.faults.get",
+        "summary": "One fault (SEAM-17 §3.18.5 D/faults detail)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      },
+      "delete": {
+        "operationId": "dev.sessions.faults.remove",
+        "summary": "Remove a fault (SEAM-17 §3.18.5 D/faults remove)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/checkpoints": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.checkpoints.create",
+        "summary": "Create a checkpoint (SEAM-17 §3.18.5 D/checkpoints create)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      },
+      "get": {
+        "operationId": "dev.sessions.checkpoints.list",
+        "summary": "The session's checkpoints (SEAM-17 §3.18.5 D/checkpoints list)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/checkpoints/{checkpoint_id}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/checkpoint_id"}],
+      "get": {
+        "operationId": "dev.sessions.checkpoints.get",
+        "summary": "One checkpoint (SEAM-17 §3.18.5 D/checkpoints detail)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/checkpoints/{checkpoint_id}/restore": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/checkpoint_id"}],
+      "post": {
+        "operationId": "dev.sessions.checkpoints.restore",
+        "summary": "Restore a checkpoint into the session's disposable workspace (SEAM-17 §3.18.5 D/checkpoints restore)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/checkpoints/{checkpoint_id}/export": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/checkpoint_id"}],
+      "post": {
+        "operationId": "dev.sessions.checkpoints.export",
+        "summary": "Export a checkpoint (SEAM-17 §3.18.5 D/checkpoints export)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/bundles": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.bundles.create",
+        "summary": "Request a reproduction bundle of a subset of the session's cards (default all) and of its recorded artifacts; needs the session's bundles operation; a card outside the session is CON_TARGET_MISMATCH, an unrecorded artifact the concealed 404; labelled crash_consistent and requested until the channel's dev.bundles.capture exists (SEAM-17 §3.18.5-§3.18.6)",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BundleRequest"}}}},
+        "responses": {
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/BundleView"}}}, "description": "The bundle, state requested"},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "get": {
+        "operationId": "dev.sessions.bundles.list",
+        "summary": "The session's bundles",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/BundleView"}}}
+                }
+              }
+            },
+            "description": "The session's bundles"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/bundles/{seq}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
+      "get": {
+        "operationId": "dev.sessions.bundles.get",
+        "summary": "One bundle",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/BundleView"}}}, "description": "The bundle"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/bundles/{seq}/restore": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
+      "post": {
+        "operationId": "dev.sessions.bundles.restore",
+        "summary": "Restore a bundle into the session's disposable workspace (SEAM-17 §3.18.5 D/bundles restore)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/bundles/{seq}/export": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
+      "post": {
+        "operationId": "dev.sessions.bundles.export",
+        "summary": "Export a bundle (SEAM-17 §3.18.5 D/bundles export)",
+        "responses": {
+          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06",
+        "x-nv-stx-stage": "DEV-1"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/core-bootstraps": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "post": {
+        "operationId": "dev.sessions.core_bootstraps.create",
+        "summary": "Record an nv-stx-plugin core bootstrap (SEAM-23 §3.20 bootstrap record): the target's SSH host key fingerprint, the account, the installed core (one of the session's recorded artifacts, else the concealed 404), how it was verified and its trust anchors; needs the session's core_bootstraps operation; durable before the 201 and never replaced; holds no SSH credential (any other field is refused, nothing written); never creates or changes a binding or a registered device",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CoreBootstrapRequest"}}}},
+        "responses": {
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/CoreBootstrapView"}}}, "description": "The record"},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "get": {
+        "operationId": "dev.sessions.core_bootstraps.list",
+        "summary": "The session's core bootstrap records",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/CoreBootstrapView"}}}
+                }
+              }
+            },
+            "description": "The session's records"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/core-bootstraps/{seq}": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/seq"}],
+      "get": {
+        "operationId": "dev.sessions.core_bootstraps.get",
+        "summary": "One core bootstrap record",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/CoreBootstrapView"}}}, "description": "The record"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    }
+  }
+}
