@@ -1,9 +1,10 @@
 //! The bench ceiling's gate, order and read barrier (`exec::bench_ack`). Every DENY has its PRESERVE on the same state.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
@@ -205,13 +206,29 @@ fn held_back(k: &px::target_identity::Kind) -> bool {
 #[test]
 fn the_exec_barrier_holds_reads_deletes_and_completes_only() {
     use px::target_identity::Kind;
+    // the pending publication is of key "k" (held_back): a Dispatch of that key waits
+    let key = b"k".to_vec();
     for k in [
-        Kind::Read(px::ReadTarget::default()),
-        Kind::Delete(px::DeleteTarget::default()),
-        Kind::Complete(px::CompleteTarget::default()),
+        Kind::Read(px::ReadTarget {
+            key: key.clone(),
+            ..Default::default()
+        }),
+        Kind::Delete(px::DeleteTarget {
+            key: key.clone(),
+            ..Default::default()
+        }),
+        Kind::Complete(px::CompleteTarget {
+            key: key.clone(),
+            ..Default::default()
+        }),
     ] {
         assert!(held_back(&k), "{k:?} went ahead of the publication");
     }
+    // E4 PRESERVE: a GET of another key of the bucket does not wait for "k"
+    assert!(!held_back(&Kind::Read(px::ReadTarget {
+        key: b"other".to_vec(),
+        ..Default::default()
+    })));
     for k in [
         Kind::Put(px::PutTarget::default()),
         Kind::Part(px::PartTarget::default()),
@@ -226,6 +243,112 @@ fn the_exec_barrier_holds_reads_deletes_and_completes_only() {
         Some(&Kind::Read(px::ReadTarget::default())),
         None
     ));
+}
+
+/// E4 DENY of starvation: under steady ingest (a new PUT of the bucket and of the key answered every few ms, so neither
+/// ever drains to zero) the bucket barrier and the key barrier still return, once the publications answered before
+/// them finished. ALLOW: the reader still waited for those earlier publications.
+#[test]
+fn e4_steady_ingest_never_starves_a_reader() {
+    /// On any exit (a failed assert included) the ingest stops and the held tickets finish, so the scope never hangs.
+    struct Cleanup<'a> {
+        ack: &'a BenchAck,
+        stop: &'a AtomicBool,
+        held: std::sync::Mutex<Vec<Ticket>>,
+    }
+    impl Cleanup<'_> {
+        fn release(&self) {
+            for t in self.held.lock().unwrap().drain(..) {
+                self.ack.finish(&t);
+            }
+        }
+    }
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.release();
+        }
+    }
+    let ack = BenchAck::default();
+    let first_b = ack.admit(bucket(4), b"x").unwrap();
+    let first_k = ack.admit(bucket(4), b"k").unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let cleanup = Cleanup {
+            ack: &ack,
+            stop: &stop,
+            held: std::sync::Mutex::new(vec![first_b, first_k]),
+        };
+        // the ingest: every 2 ms one more PUT of the key and one of another key, each finishing 20 ms later
+        let ingest = s.spawn(|| {
+            let mut live = VecDeque::new();
+            while !stop.load(Ordering::Relaxed) {
+                live.push_back((Instant::now(), ack.admit(bucket(4), b"k").unwrap()));
+                live.push_back((Instant::now(), ack.admit(bucket(4), b"y").unwrap()));
+                while live
+                    .front()
+                    .is_some_and(|(at, _)| at.elapsed() >= Duration::from_millis(20))
+                {
+                    let (_, t) = live.pop_front().unwrap();
+                    ack.wait_turn(&t);
+                    ack.finish(&t);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            for (_, t) in live {
+                ack.wait_turn(&t);
+                ack.finish(&t);
+            }
+        });
+        let bucket_reader = s.spawn(|| ack.wait_bucket(bucket(4), Duration::from_secs(10)));
+        let key_reader = s.spawn(|| ack.wait_key(bucket(4), b"k", Duration::from_secs(10)));
+        std::thread::sleep(STILL);
+        // ALLOW half: both still wait for the publications answered before them
+        assert!(!bucket_reader.is_finished());
+        assert!(!key_reader.is_finished());
+        assert!(ack.pending(bucket(4)) > 2, "the ingest is running");
+        cleanup.release();
+        let t = Instant::now();
+        assert!(
+            bucket_reader.join().unwrap(),
+            "the bucket reader was starved"
+        );
+        assert!(key_reader.join().unwrap(), "the key reader was starved");
+        // bounded by the ingest's 20 ms publications, never by the 10 s bound
+        assert!(t.elapsed() < Duration::from_secs(2));
+        drop(cleanup);
+        ingest.join().unwrap();
+    });
+}
+
+/// E4: the async (META) barrier is epoch-bound too: a publication answered after the read arrived is not waited for.
+#[test]
+fn e4_the_meta_barrier_does_not_wait_for_later_puts() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let ack = Arc::new(BenchAck::default());
+    let earlier = ack.admit(bucket(5), b"a").unwrap();
+    // DENY: the earlier publication is still pending, so the bound runs out
+    assert!(!rt.block_on(ack.wait_bucket_async(bucket(5), Duration::from_millis(50))));
+    // a reader arrives while `earlier` is pending ...
+    let a2 = ack.clone();
+    let reader = rt.spawn(async move {
+        a2.wait_bucket_async(bucket(5), Duration::from_secs(10))
+            .await
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    // ... then a later PUT is answered, and `earlier` finishes
+    let later = ack.admit(bucket(5), b"b").unwrap();
+    ack.finish(&earlier);
+    // ALLOW: the reader goes on, though `later` is still pending
+    let t = Instant::now();
+    assert!(rt.block_on(reader).unwrap());
+    assert!(t.elapsed() < Duration::from_secs(2));
+    assert_eq!(ack.pending(bucket(5)), 1);
+    ack.finish(&later);
 }
 
 /// `meta_bucket` has no bucket for a method that reads no object of one (ListBuckets, LookupCredential) or for a body

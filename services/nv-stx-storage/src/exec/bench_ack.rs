@@ -28,7 +28,7 @@
 //! ([`BenchAck::meta_barrier`]) wait until it is 0, at most [`READ_BARRIER`], then refuse with the retryable
 //! `MD_AUTHORITY_UNAVAILABLE`. Reads served by any other process do not see it (single node only).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -94,8 +94,9 @@ type KeyRef = (BucketId, Vec<u8>);
 
 #[derive(Debug, Default)]
 struct State {
-    /// Background publications not yet finished, per bucket (the read barrier).
-    buckets: HashMap<BucketId, usize>,
+    /// The tickets of each bucket's unfinished background publications (the read barrier; E4: a reader waits only for
+    /// the tickets taken before it arrived, never for the bucket to drain to zero).
+    buckets: HashMap<BucketId, BTreeSet<u64>>,
     /// The tickets of each key's unfinished publications, in answer order.
     keys: HashMap<KeyRef, VecDeque<u64>>,
     /// E1: the DeleteBuckets in flight, per bucket ([`DeleteFence`]); a PUT of such a bucket takes no early place.
@@ -227,8 +228,7 @@ impl BenchAck {
         let seq = s.next;
         s.next = s.next.wrapping_add(1);
         s.total = s.total.saturating_add(1);
-        let n = s.buckets.entry(bucket).or_insert(0);
-        *n = n.saturating_add(1);
+        s.buckets.entry(bucket).or_default().insert(seq);
         s.keys
             .entry((bucket, key.to_vec()))
             .or_default()
@@ -265,9 +265,9 @@ impl BenchAck {
         if empty {
             s.keys.remove(&k);
         }
-        let zero = s.buckets.get_mut(&t.bucket).is_some_and(|n| {
-            *n = n.saturating_sub(1);
-            *n == 0
+        let zero = s.buckets.get_mut(&t.bucket).is_some_and(|q| {
+            q.remove(&t.seq);
+            q.is_empty()
         });
         if zero {
             s.buckets.remove(&t.bucket);
@@ -280,7 +280,7 @@ impl BenchAck {
 
     /// The bucket's background publications not yet finished.
     pub(crate) fn pending(&self, bucket: BucketId) -> usize {
-        self.lock().buckets.get(&bucket).copied().unwrap_or(0)
+        self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
     }
 
     /// (published, lost): the background publications that committed, and those that did not after their answer.
@@ -415,30 +415,56 @@ impl BenchAck {
         }
     }
 
-    /// The read barrier: blocks until no background publication of `bucket` is pending, at most `bound`; `false` when
-    /// the bound ran out first.
-    pub(crate) fn wait_bucket(&self, bucket: BucketId, bound: Duration) -> bool {
-        self.wait_until(bound, |s| !s.buckets.contains_key(&bucket))
+    /// The next ticket's number: every PUT answered before this call holds a lower one (E4's epoch).
+    fn epoch(&self) -> u64 {
+        self.lock().next
     }
 
-    /// Blocks until no background publication of `(bucket, key)` is pending, at most `bound` (a normal-path PUT of the
-    /// key publishes after the earlier answered ones).
+    /// Whether every background publication of `bucket` answered before `epoch` has finished (later ones do not
+    /// count: E4, a reader is never starved by PUTs answered after it arrived).
+    fn bucket_done_before(s: &State, bucket: BucketId, epoch: u64) -> bool {
+        s.buckets
+            .get(&bucket)
+            .and_then(BTreeSet::first)
+            .is_none_or(|first| *first >= epoch)
+    }
+
+    /// The read barrier: blocks until every background publication of `bucket` answered before this call has
+    /// finished, at most `bound`; `false` when the bound ran out first. E4: publications answered after the call are not
+    /// waited for, so steady ingest cannot starve it.
+    pub(crate) fn wait_bucket(&self, bucket: BucketId, bound: Duration) -> bool {
+        let epoch = self.epoch();
+        self.wait_until(bound, |s| Self::bucket_done_before(s, bucket, epoch))
+    }
+
+    /// Blocks until every background publication of `(bucket, key)` answered before this call has finished, at most
+    /// `bound` (a normal-path PUT, GET, DELETE or Complete of the key orders after the earlier answered ones; E4: later
+    /// ones are not waited for).
     pub(crate) fn wait_key(&self, bucket: BucketId, key: &[u8], bound: Duration) -> bool {
+        let epoch = self.epoch();
         let k = (bucket, key.to_vec());
-        self.wait_until(bound, |s| !s.keys.contains_key(&k))
+        // a key's queue is in answer order, so its front is its oldest unfinished ticket
+        self.wait_until(bound, |s| {
+            s.keys
+                .get(&k)
+                .and_then(VecDeque::front)
+                .is_none_or(|front| *front >= epoch)
+        })
     }
 
     /// [`Self::wait_bucket`] for a task on the runtime (no thread is blocked).
     pub(crate) async fn wait_bucket_async(&self, bucket: BucketId, bound: Duration) -> bool {
+        let epoch = self.epoch();
+        let done = || Self::bucket_done_before(&self.lock(), bucket, epoch);
         let deadline = tokio::time::Instant::now() + bound;
         loop {
             // registered before the check: a finish between the check and the wait still wakes it
             let notified = self.cleared.notified();
-            if self.pending(bucket) == 0 {
+            if done() {
                 return true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.pending(bucket) == 0;
+                return done();
             }
         }
     }
@@ -511,7 +537,7 @@ pub(crate) fn delete_bucket_gate(
         return Ok(None);
     };
     let mut s = ack.lock();
-    if s.buckets.get(&bucket).is_some_and(|n| *n > 0) {
+    if s.buckets.get(&bucket).is_some_and(|q| !q.is_empty()) {
         return Err(NvStxError::builder(md::MD_BUCKET_NOT_EMPTY).build());
     }
     let n = s.deleting.entry(bucket).or_insert(0);
@@ -559,20 +585,26 @@ pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
     }
 }
 
-/// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of `bucket` waits for the bucket's
-/// background publications ([`READ_BARRIER`]); `false` when the bound ran out (refused as unavailable). Other kinds
-/// do not wait. Called before the Dispatch reads its view, so the snapshot it reads at is taken after the publications.
+/// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of a key waits for that key's background
+/// publications answered before it arrived ([`READ_BARRIER`]; E4: never for the whole bucket, and never for PUTs
+/// answered after it); `false` when the bound ran out (refused as unavailable). Other kinds do not wait. Called before
+/// the Dispatch reads its view, so the snapshot it reads at is taken after the publications.
 pub(crate) fn read_barrier(
     ack: &BenchAck,
     target: Option<&px::target_identity::Kind>,
     bucket: Option<BucketId>,
 ) -> bool {
     use px::target_identity::Kind;
-    match (target, bucket) {
-        (Some(Kind::Read(_) | Kind::Delete(_) | Kind::Complete(_)), Some(b)) => {
-            ack.wait_bucket(b, READ_BARRIER)
-        }
-        _ => true,
+    // E4: a key's reads and writes wait for that key's earlier answered PUTs only, never for the bucket to drain
+    let key = match target {
+        Some(Kind::Read(t)) => &t.key,
+        Some(Kind::Delete(t)) => &t.key,
+        Some(Kind::Complete(t)) => &t.key,
+        _ => return true,
+    };
+    match bucket {
+        Some(b) => ack.wait_key(b, key, READ_BARRIER),
+        None => true,
     }
 }
 
