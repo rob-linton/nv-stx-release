@@ -204,6 +204,8 @@ pub(crate) enum ConsoleCommand {
     Grants(grant_writes::GrantsCommand),
     /// `console deploy …` and `console jobs …` (WP-D1-02; [`jobs`]).
     Jobs(jobs::JobsCommand),
+    /// `console sources …` (WP-D3-29 task 2; [`sources`]).
+    Sources(sources::SourcesCommand),
 }
 
 impl ConsoleCommand {
@@ -352,6 +354,8 @@ pub(crate) fn parse_argv_with(
     // slice 7: `packages upload`'s own option
     let mut resume = None;
     let mut if_match = None;
+    // WP-D3-29 task 2: `console sources create|update`'s document file
+    let mut doc_file = None;
     // `devices set`'s repeated flags and switches, in argv order; `--label` and `--group` are also `devices list`'s
     // filters, taken from here by that verb (#1581)
     let mut set_flags = Vec::new();
@@ -412,6 +416,7 @@ pub(crate) fn parse_argv_with(
             "--targets" => &mut targets,
             "--action" => &mut action,
             "--idempotency-key" => &mut idempotency_key,
+            "--file" => &mut doc_file,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -487,6 +492,10 @@ pub(crate) fn parse_argv_with(
             ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "dev", "os-actions", rest @ ..] => {
+            // `--action` is also `deploy`'s flag and the scan above filed it there; `report` takes it here
+            if let Some(a) = action.take() {
+                dev_flags.push(("--action", a));
+            }
             ConsoleCommand::DevOsActions(dev_os_actions::parse(rest, &dev_flags)?)
         }
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
@@ -511,6 +520,9 @@ pub(crate) fn parse_argv_with(
             role_flag.take(),
             password_file.take(),
         )?),
+        ["console", "sources", rest @ ..] => {
+            ConsoleCommand::Sources(sources::parse(rest, if_match.take(), doc_file.take())?)
+        }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -610,7 +622,7 @@ pub(crate) fn parse_argv_with(
     }
     if if_match.is_some() {
         return Err(
-            "--if-match belongs to `console groups rename|delete` and `console devices set` only"
+            "--if-match belongs to `console groups rename|delete`, `console sources update|delete` and `console devices set` only"
                 .to_owned(),
         );
     }
@@ -628,6 +640,9 @@ pub(crate) fn parse_argv_with(
             "--role belongs to `console administrators create` only, --password-file to it and `login`"
                 .to_owned(),
         );
+    }
+    if doc_file.is_some() {
+        return Err("--file belongs to `console sources create|update` only".to_owned());
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
@@ -1025,6 +1040,7 @@ pub(crate) fn run(
             return grant_writes::run(c, g, &host, token.as_deref(), out, err);
         }
         ConsoleCommand::Jobs(j) => return jobs::run(c, j, &host, token.as_deref(), out, err),
+        ConsoleCommand::Sources(s) => return sources::run(c, s, &host, token.as_deref(), out, err),
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -1119,6 +1135,7 @@ mod devices_set;
 mod grant_writes;
 mod groups;
 pub(crate) mod jobs;
+mod sources;
 
 /// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
 /// pair with the next argument.

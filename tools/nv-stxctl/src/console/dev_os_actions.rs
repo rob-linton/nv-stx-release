@@ -23,7 +23,7 @@ use std::io::Write;
 use nv_stx_mgmt_api::health::get_request;
 use nv_stx_types::id::{DevSessionId, NodeId};
 
-use super::{ConsoleRemote, USER_AGENT, answer, failed, post_head, send};
+use super::{ConsoleRemote, USER_AGENT, answer, failed, head_for, send};
 use crate::remote::EXIT_USAGE;
 
 /// The session collection (`D/sessions`, per SEAM-17 §3.18.5).
@@ -157,7 +157,7 @@ pub(crate) fn run(
         ),
     };
     let head = match &body {
-        Some(b) => post_head(&path, host, token, b.len()),
+        Some(b) => head_for("POST", &path, host, token, Some(b.len())),
         None => get_request(&path, host, token, USER_AGENT).ok(),
     };
     let Some(head) = head else {

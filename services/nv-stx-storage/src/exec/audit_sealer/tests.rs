@@ -58,6 +58,17 @@ fn ev(order: u64, audit: bool, data: Vec<u8>) -> (OutboxEventKey, OutboxEvent) {
     )
 }
 
+/// `events` (gap-free) as the broker's class-filtered read of them answers the sealer.
+fn fp(events: &[(OutboxEventKey, OutboxEvent)]) -> OutboxClassPage {
+    let after = events.first().map_or(0, |(k, _)| k.commit_order - 1);
+    nv_stx_metadata::authority::outbox_class_page(
+        events.to_vec(),
+        after,
+        MAX_OUTBOX_READ,
+        EventClass::AuditRequired,
+    )
+}
+
 fn data(order: u64) -> Vec<u8> {
     vec![u8::try_from(order).unwrap(); 40]
 }
@@ -106,7 +117,7 @@ fn the_genesis_batch_takes_the_audit_events_and_consumes_the_range() {
         ev(2, false, data(2)),
         ev(3, true, data(3)),
     ];
-    let p = plan(None, 0, &events).unwrap().unwrap();
+    let p = plan(None, 0, &fp(&events)).unwrap().unwrap();
     assert_eq!(
         (p.batch_seq, p.first_audit_seq, p.first_order, p.last_order),
         (1, 1, 1, 3)
@@ -114,15 +125,15 @@ fn the_genesis_batch_takes_the_audit_events_and_consumes_the_range() {
     assert_eq!(p.prev_batch_digest, [0; 32]);
     assert_eq!(p.events, vec![data(1), data(3)]);
     // only non-audit events: nothing is sealed and the cursor does not move
-    assert_eq!(plan(None, 0, &[ev(1, false, data(1))]).unwrap(), None);
+    assert_eq!(plan(None, 0, &fp(&[ev(1, false, data(1))])).unwrap(), None);
 }
 
 #[test]
 fn the_next_batch_chains_from_the_newest_and_the_cursor_must_agree() {
     let events = [ev(1, true, data(1)), ev(2, true, data(2))];
-    let b1 = built(plan(None, 0, &events).unwrap().unwrap(), None);
+    let b1 = built(plan(None, 0, &fp(&events)).unwrap().unwrap(), None);
     let more = [ev(3, true, data(3))];
-    let p2 = plan(Some(&b1), 2, &more).unwrap().unwrap();
+    let p2 = plan(Some(&b1), 2, &fp(&more)).unwrap().unwrap();
     assert_eq!(
         (
             p2.batch_seq,
@@ -136,21 +147,24 @@ fn the_next_batch_chains_from_the_newest_and_the_cursor_must_agree() {
     // DENY: a cursor behind or ahead of the newest batch, or a moved cursor with no batch, refuses the seal
     for acked in [1, 3] {
         assert_eq!(
-            plan(Some(&b1), acked, &more).unwrap_err().code(),
+            plan(Some(&b1), acked, &fp(&more)).unwrap_err().code(),
             err::ERR_INTERNAL
         );
     }
-    assert_eq!(plan(None, 2, &more).unwrap_err().code(), err::ERR_INTERNAL);
+    assert_eq!(
+        plan(None, 2, &fp(&more)).unwrap_err().code(),
+        err::ERR_INTERNAL
+    );
 }
 
 #[test]
 fn a_batch_closes_at_256_events_or_before_the_value_budget() {
     let many: Vec<_> = (1..=300).map(|o| ev(o, true, vec![7; 10])).collect();
-    let p = plan(None, 0, &many).unwrap().unwrap();
+    let p = plan(None, 0, &fp(&many)).unwrap().unwrap();
     assert_eq!((p.events.len(), p.last_order), (256, 256));
     // events of the largest AuditEvent (12 KiB, the batch codec's per-event bound)
     let big: Vec<_> = (1..=6).map(|o| ev(o, true, vec![7; 12 * 1024])).collect();
-    let p = plan(None, 0, &big).unwrap().unwrap();
+    let p = plan(None, 0, &fp(&big)).unwrap().unwrap();
     assert_eq!(p.events.len(), BATCH_BUDGET / (12 * 1024 + 4));
     assert!(p.events.len() < 6);
     assert_eq!(p.last_order, u64::try_from(p.events.len()).unwrap());
@@ -167,7 +181,7 @@ fn a_batch_closes_at_256_events_or_before_the_value_budget() {
 fn a_signed_batch_verifies_under_its_leaf_and_a_tampered_one_does_not() {
     let s = signer();
     let events = [ev(1, true, data(1)), ev(2, true, data(2))];
-    let b = built(plan(None, 0, &events).unwrap().unwrap(), Some(&s));
+    let b = built(plan(None, 0, &fp(&events)).unwrap().unwrap(), Some(&s));
     let b = decode_batch(&encode_batch(&b).unwrap()).unwrap();
     let leaf = &b.sealer_cert_chain[0];
     let by = b.sealed_by.as_ref().unwrap();
@@ -185,7 +199,7 @@ fn a_signed_batch_verifies_under_its_leaf_and_a_tampered_one_does_not() {
     );
     let v = verify(std::slice::from_ref(&b), &source(&events));
     assert_eq!((v.signed_unchecked, v.unsigned), (1, 0));
-    let unsigned = built(plan(None, 0, &events).unwrap().unwrap(), None);
+    let unsigned = built(plan(None, 0, &fp(&events)).unwrap().unwrap(), None);
     let v = verify(std::slice::from_ref(&unsigned), &source(&events));
     assert_eq!((v.signed_unchecked, v.unsigned), (0, 1));
 }
@@ -201,12 +215,12 @@ fn a_seal_lost_before_its_commit_is_planned_again_and_the_chain_stays_whole() {
         ev(2, false, data(2)),
         ev(3, true, data(3)),
     ];
-    let lost = plan(None, 0, &first).unwrap().unwrap();
-    let again = plan(None, 0, &first).unwrap().unwrap();
+    let lost = plan(None, 0, &fp(&first)).unwrap().unwrap();
+    let again = plan(None, 0, &fp(&first)).unwrap().unwrap();
     assert_eq!(lost, again);
     let b1 = built(again, Some(&s));
     let later = [ev(4, true, data(4)), ev(5, true, data(5))];
-    let b2 = built(plan(Some(&b1), 3, &later).unwrap().unwrap(), Some(&s));
+    let b2 = built(plan(Some(&b1), 3, &fp(&later)).unwrap().unwrap(), Some(&s));
     let all: Vec<_> = first.iter().chain(later.iter()).cloned().collect();
     let v = verify(&[b1, b2], &source(&all));
     assert_eq!((v.batches, v.events, v.next.next_order), (2, 4, 6));
@@ -234,16 +248,16 @@ fn the_seal_failpoints_arm_only_on_their_exact_items() {
 fn a_full_page_without_an_audit_event_is_read_past_and_the_range_still_starts_after_the_cursor() {
     let n = u64::from(MAX_OUTBOX_READ);
     let skipped: Vec<_> = (1..=n).map(|o| ev(o, false, data(o % 200))).collect();
-    assert_eq!(skip_past(&skipped), Some(n));
+    assert_eq!(skip_past(&fp(&skipped)), Some(n));
     // a full page holding one audit event, a short page, and an empty one are planned, never skipped
     let mut with_audit = skipped.clone();
     with_audit[7] = ev(8, true, data(8));
-    assert_eq!(skip_past(&with_audit), None);
-    assert_eq!(skip_past(&skipped[..10]), None);
-    assert_eq!(skip_past(&[]), None);
+    assert_eq!(skip_past(&fp(&with_audit)), None);
+    assert_eq!(skip_past(&fp(&skipped[..10])), None);
+    assert_eq!(skip_past(&fp(&[])), None);
     // the next page: the audit event that made the partition dirty
     let next = [ev(n + 1, false, data(1)), ev(n + 2, true, data(2))];
-    let p = plan(None, 0, &next).unwrap().unwrap();
+    let p = plan(None, 0, &fp(&next)).unwrap().unwrap();
     assert_eq!((p.first_order, p.last_order), (1, n + 2));
     assert_eq!(p.events, vec![data(2)]);
     let b = built(p, None);
@@ -267,7 +281,7 @@ fn a_long_run_without_audit_events_pauses_at_the_skip_cap_and_reads_on_from_its_
     let mut after = scan_from(0, None);
     let mut skipped = 0;
     let paused = loop {
-        match scan_step(skipped, &page(after + 1)) {
+        match scan_step(skipped, &fp(&page(after + 1))) {
             Scan::Next(o) => {
                 after = o;
                 skipped += 1;
@@ -286,6 +300,6 @@ fn a_long_run_without_audit_events_pauses_at_the_skip_cap_and_reads_on_from_its_
     // a page with an audit event, or a short page, is planned at once
     let mut with_audit = page(1);
     with_audit[3] = ev(4, true, data(4));
-    assert_eq!(scan_step(MAX_SKIP_PAGES, &with_audit), Scan::Plan);
-    assert_eq!(scan_step(0, &page(1)[..9]), Scan::Plan);
+    assert_eq!(scan_step(MAX_SKIP_PAGES, &fp(&with_audit)), Scan::Plan);
+    assert_eq!(scan_step(0, &fp(&page(1)[..9])), Scan::Plan);
 }
