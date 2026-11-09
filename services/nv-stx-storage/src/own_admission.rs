@@ -82,6 +82,8 @@ pub(crate) struct OwnInputs<'a> {
     pub(crate) member_keys: &'a [MemberKey<'a>],
     /// SHA-256 of the SPKI of the instance's own leaf: the key the decision binds (key 33).
     pub(crate) presented_spki_sha256: Option<[u8; 32]>,
+    /// A development decision is refused (P3a: a product identity outside a `dev-*` domain; the bed's is false).
+    pub(crate) require_production: bool,
 }
 
 /// Why the instance's own admission is not current at the time asked.
@@ -128,7 +130,8 @@ pub(crate) fn admitted_at(
         expected_kind: DecisionKind::Service,
         now_ms,
         member_keys: inputs.member_keys,
-        require_production: false,
+        // SEAM-13 INV-ID-17: a development decision only in a dev-* domain (the bed's signers are one)
+        require_production: inputs.require_production,
         is_revoked: match revocation {
             Revocation::ById(f) => f,
             Revocation::NotConfigured | Revocation::Feed { .. } => &never,
