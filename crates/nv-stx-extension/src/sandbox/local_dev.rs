@@ -28,6 +28,8 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
+/// The binding's settings [`launch_configured`] sends, and their bound.
+pub use crate::rpc::hello::{BindingConfigOffer, ConfigRefusal, MAX_SETTINGS_JSON};
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
 pub use crate::rpc::proto::CommittedInput;
 pub use nv_stx_extension_api::errors::ExtError;
@@ -128,6 +130,23 @@ pub fn launch_pinned(
     scratch: &Path,
     pinned: Option<[u8; 32]>,
 ) -> Result<LocalDevWorker, LaunchError> {
+    launch_configured(exe, scratch, pinned, &BindingConfigOffer::default())
+}
+
+/// [`launch_pinned`], with `config` as the binding's settings the worker gets in `HELLO_ACK` (WP-D2-02 slice 4; the
+/// others launch with `{}`). `nv-stx-plugin dev --config` passes the author's file here, canonicalised (RFC 8785).
+/// Settings outside the broker's bounds (`BindingConfigOffer::check`) are refused before the spawn:
+/// `LaunchError::Hello(StartFailure::Config(_))`, and nothing is executed.
+pub fn launch_configured(
+    exe: &Path,
+    scratch: &Path,
+    pinned: Option<[u8; 32]>,
+    config: &BindingConfigOffer,
+) -> Result<LocalDevWorker, LaunchError> {
+    // the session would refuse them at start; refusing here runs nothing
+    config
+        .check()
+        .map_err(|r| LaunchError::Hello(StartFailure::Config(r)))?;
     let package = exe
         .parent()
         .ok_or_else(|| {
@@ -166,6 +185,7 @@ pub fn launch_pinned(
         pinned_digest: digest,
         launched_digest: digest,
         spawn_nonce: nonce,
+        config: config.clone(),
     };
     let (broker_end, worker_end) = socketpair(
         AddressFamily::UNIX,

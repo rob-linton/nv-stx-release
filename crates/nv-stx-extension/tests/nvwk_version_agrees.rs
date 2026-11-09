@@ -40,6 +40,7 @@ fn a_hello_between_the_sdk_and_the_broker_agrees_on_that_version() {
         pinned_digest: [7; 32],
         launched_digest: [7; 32],
         spawn_nonce: [9; 32],
+        config: Default::default(),
     };
     assert_eq!(
         negotiate(&worker, &broker).unwrap().rpc_version,

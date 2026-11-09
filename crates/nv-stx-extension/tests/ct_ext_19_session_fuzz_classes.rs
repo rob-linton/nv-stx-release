@@ -112,6 +112,7 @@ fn offer() -> BrokerOffer {
         pinned_digest: DIGEST,
         launched_digest: DIGEST,
         spawn_nonce: NONCE,
+        config: Default::default(),
     }
 }
 

@@ -3,8 +3,8 @@
 //
 // nvwk/1 session and invocation bodies (SEAM-16 §3.12.2-§3.12.3). The 24-byte frame header carries the type; each
 // body below is the protobuf payload of one frame type. WP-M0-15 slice 2 covers the session frames and metadata
-// invocations. WP-D2-02 slice 3 adds HOST_CALL, HOST_RESULT and the `log` arguments; INVOKE_EVENT, DATA and CREDIT
-// bodies arrive with the dispatcher (WP-D1-07).
+// invocations. WP-D2-02 slice 3 adds HOST_CALL, HOST_RESULT and the `log` arguments, and slice 4 the binding's
+// settings in HELLO_ACK; INVOKE_EVENT, DATA and CREDIT bodies arrive with the dispatcher (WP-D1-07).
 //
 // Every frame body carries `extensions` (field 100, INV-EXT-75): an entry the receiver does not know is ignored
 // unless it is critical, and an unknown critical entry is a protocol violation.
@@ -54,6 +54,17 @@ message HelloAck {
   SessionLimits limits = 3;
   bytes worker_instance = 4;
   bytes allowlist_digest = 5;
+  BindingConfig config = 6;  // WP-D2-02 slice 4; a HELLO_ACK without it is a protocol violation
+  map<string, Extension> extensions = 100;
+}
+
+// The binding's validated settings (WP-D2-02 slice 4). A worker serves one (binding, binding_generation)
+// (INV-EXT-29), so they travel once, in HELLO_ACK. The broker refuses to start a session whose settings are over
+// 32 KiB, not UTF-8 or not a JSON object; it never truncates them. The worker refuses a config whose digest is not 32
+// bytes, whose settings are over 32 KiB, not UTF-8 or do not start with `{` after JSON whitespace.
+message BindingConfig {
+  bytes settings_json = 1;  // RFC 8785 (JCS) JSON, at most 32 KiB; "{}" for a configless package (INV-EXT-45)
+  bytes config_digest = 2;  // 32 bytes, SHA-256(settings_json), the receipts' config_digest
   map<string, Extension> extensions = 100;
 }
 

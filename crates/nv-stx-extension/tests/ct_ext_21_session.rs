@@ -10,6 +10,10 @@
 //! host policy holds `log.emit`, a denial is answered `EXT_CAPABILITY_DENIED` and the third ends the session, and a
 //! scripted peer's calls with a wrong invocation, a wrong stream or an out-of-bounds record are refused.
 //!
+//! WP-D2-02 slice 4 adds the binding's settings in `HELLO_ACK` (`wp_d2_02_*`): the real SDK worker's handler sees
+//! exactly the offered settings and their SHA-256, settings outside the broker's bounds do not start the session, and
+//! the broker's `HELLO_ACK` is the golden fixture `hello-ack-config.hex`.
+//!
 //! Not proven here: spawn and sandboxing of a real worker, and fd 3 adoption under a supervisor (`sandbox::spawn`
 //! tests prove spawn and the per-process credential check; the full worker under every control is slice 4 on the
 //! card).
@@ -22,7 +26,9 @@ use std::thread;
 use std::time::Duration;
 
 use nv_stx_extension::broker::allowlist::Allowlist;
-use nv_stx_extension::rpc::hello::{BrokerOffer, HelloRefusal};
+use nv_stx_extension::rpc::hello::{
+    BindingConfigOffer, BrokerOffer, ConfigRefusal, HelloRefusal, MAX_SETTINGS_JSON,
+};
 use nv_stx_extension::rpc::proto as bp;
 use nv_stx_extension::rpc::recv;
 use nv_stx_extension::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
@@ -97,6 +103,7 @@ fn offer() -> BrokerOffer {
         pinned_digest: DIGEST,
         launched_digest: DIGEST,
         spawn_nonce: NONCE,
+        config: Default::default(),
     }
 }
 
@@ -528,8 +535,14 @@ fn handshake(b: &UnixDatagram) {
         (hello.spawn_nonce, hello.release_digest),
         (NONCE.to_vec(), DIGEST.to_vec())
     );
+    // a configless binding's settings: since WP-D2-02 slice 4 the worker refuses a HELLO_ACK without them
     let ack = wp::HelloAck {
         rpc_version: 1,
+        config: Some(wp::BindingConfig {
+            settings_json: b"{}".to_vec(),
+            config_digest: nv_stx_plugin_sdk_rt::config::EMPTY_SETTINGS_DIGEST.to_vec(),
+            extensions: Default::default(),
+        }),
         ..Default::default()
     };
     b.send(&frame(FrameType::HelloAck, 0, &ack.encode_to_vec()))
@@ -1240,4 +1253,157 @@ fn inv_ext_14_host_call_stream_and_invocation_rules() {
         fake.join().unwrap(),
         [Some(String::new()), Some(String::new())]
     );
+}
+
+// ---- WP-D2-02 slice 4: the binding's settings in HELLO_ACK ----
+
+/// A gate that denies with its binding's settings as the reason (or their length, past the 256-byte reason bound).
+#[hook("put.admit")]
+fn echo_settings(ctx: &MetadataContext) -> Decision {
+    match ctx.config_json() {
+        j if j.len() <= 200 => Decision::deny(j),
+        j => Decision::deny(&format!("len={}", j.len())),
+    }
+}
+
+/// A gate that denies with its binding's settings digest, in lowercase hex.
+#[hook("head.admit")]
+fn echo_digest(ctx: &MetadataContext) -> Decision {
+    let hex: String = ctx
+        .config_digest()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Decision::deny(&hex)
+}
+
+/// `{"required":"dataset-id"}` and its SHA-256, computed outside the code under test
+/// (`printf '{"required":"dataset-id"}' | sha256sum`; the golden fixture `hello-ack-config.hex` carries the same).
+const SETTINGS: &[u8] = br#"{"required":"dataset-id"}"#;
+const SETTINGS_SHA256: &str = "581cbb749034f3d0fed7046c6416a063256c198eebc0325e9a9edcc4b73d363b";
+/// `printf '{}' | sha256sum`.
+const EMPTY_SHA256: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+fn configured(settings: &[u8]) -> BrokerOffer {
+    BrokerOffer {
+        config: BindingConfigOffer {
+            settings_json: settings.to_vec(),
+        },
+        ..offer()
+    }
+}
+
+/// The two echo gates' answers in one session with `offer`.
+fn echoed(offer: &BrokerOffer) -> (Result<GateOutcome, ExtError>, Result<GateOutcome, ExtError>) {
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[echo_settings::ENTRY, echo_digest::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, offer, HELLO_DEADLINE, &this_process()).unwrap();
+    let t = Duration::from_secs(2);
+    let settings = s.invoke(hook("put.admit"), ctx(), md(&[]), t);
+    let digest = s.invoke(hook("head.admit"), ctx(), md(&[]), t);
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+    (settings, digest)
+}
+
+/// ALLOW: the real SDK worker's handler sees exactly the offered settings and their SHA-256 (independent oracle:
+/// sha256sum), in every invocation of the session; the default offer is a configless binding's `{}`, whose digest
+/// the SDK's fixture constant and the broker agree on. Exactly 32 KiB is delivered whole.
+#[test]
+fn wp_d2_02_the_worker_sees_exactly_the_offered_settings() {
+    assert_eq!(
+        echoed(&configured(SETTINGS)),
+        (
+            deny_reason(std::str::from_utf8(SETTINGS).unwrap()),
+            deny_reason(SETTINGS_SHA256)
+        )
+    );
+    assert_eq!(
+        echoed(&offer()),
+        (deny_reason("{}"), deny_reason(EMPTY_SHA256))
+    );
+    assert_eq!(
+        BindingConfigOffer::default().digest(),
+        nv_stx_plugin_sdk_rt::config::EMPTY_SETTINGS_DIGEST
+    );
+    let mut full = vec![b' '; MAX_SETTINGS_JSON - 2];
+    full.extend_from_slice(b"{}");
+    let (settings, _) = echoed(&configured(&full));
+    assert_eq!(settings, deny_reason(&format!("len={MAX_SETTINGS_JSON}")));
+}
+
+/// DENY: settings over 32 KiB, not UTF-8 or not a JSON object do not start the session (`EXT_BINDING_INVALID`), and
+/// the broker sends nothing, not even `LAUNCH`: they are never truncated or passed on.
+#[test]
+fn wp_d2_02_settings_outside_the_bounds_do_not_start_the_session() {
+    let mut over = vec![b' '; MAX_SETTINGS_JSON - 1];
+    over.extend_from_slice(b"{}");
+    for (case, settings, want) in [
+        ("over 32 KiB", over, ConfigRefusal::TooLarge),
+        (
+            "not UTF-8",
+            b"{\"\xff\":1}".to_vec(),
+            ConfigRefusal::NotUtf8,
+        ),
+        ("an array", b"[1,2]".to_vec(), ConfigRefusal::NotAnObject),
+    ] {
+        let (b, w) = pair();
+        let err = BrokerSession::start(b, &configured(&settings), HELLO_DEADLINE, &this_process())
+            .err()
+            .unwrap_or_else(|| panic!("{case}: the session started"));
+        assert_eq!(err, StartFailure::Config(want), "{case}");
+        assert_eq!(err.ext_error(), ExtError::BindingInvalid, "{case}");
+        // the broker's end was dropped with the refused session: end of file, so nothing was sent
+        assert!(read(&w).is_none(), "{case}: the broker sent a frame");
+    }
+}
+
+/// The `HELLO_ACK` the broker sends for `{"required":"dataset-id"}` is the hand-assembled golden fixture
+/// `hello-ack-config.hex`, byte for byte (F24: the fixture is independent of the codec, its digest from sha256sum).
+#[test]
+fn wp_d2_02_the_broker_hello_ack_is_the_golden_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/rpc/fixtures/ext-worker/messages.v1/hello-ack-config.hex");
+    let golden: Vec<u8> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace())
+        .map(|t| u8::from_str_radix(t, 16).unwrap())
+        .collect();
+    let (b, w) = pair();
+    // the fixture agrees feature 1: the fake worker offers it and the broker knows it
+    let hello = |l: &wp::Launch| {
+        let h = wp::Hello {
+            sdk_version: "fake".to_owned(),
+            rpc_min: 1,
+            rpc_max: 1,
+            release_digest: l.release_digest.clone(),
+            entry: "fake".to_owned(),
+            features: 1,
+            features_required: 0,
+            spawn_nonce: l.spawn_nonce.clone(),
+            extensions: Default::default(),
+        };
+        frame(FrameType::Hello, 0, &h.encode_to_vec())
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fake = fake_worker(w, hello, move |s| {
+        let (h, body) = read(s).expect("HELLO_ACK");
+        assert_eq!(h.frame_type, FrameType::HelloAck);
+        tx.send(body).unwrap();
+    });
+    let offer = BrokerOffer {
+        known_features: 1,
+        ..configured(SETTINGS)
+    };
+    let s = BrokerSession::start(b, &offer, HELLO_DEADLINE, &this_process()).unwrap();
+    fake.join().unwrap();
+    assert_eq!(
+        rx.recv().unwrap(),
+        golden,
+        "the broker's HELLO_ACK differs from hello-ack-config.hex"
+    );
+    drop(s);
 }

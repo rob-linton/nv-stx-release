@@ -3,7 +3,9 @@
 //! Single-threaded and blocking: `max_inflight_invocations` is 1 per worker (§3.12.3 step 5). The sequence is
 //! `LAUNCH` → `HELLO` → `HELLO_ACK`, then `INVOKE` → `INVOKE_RESULT` on the invocation's stream, `PING` → `PONG`, until
 //! `GOAWAY`, `SESSION_ERROR` or end of file. Every frame is checked against the §3.12.2 rules before its body is
-//! decoded. A violation is answered with `SESSION_ERROR` and ends the session.
+//! decoded. A violation is answered with `SESSION_ERROR` and ends the session. `HELLO_ACK` carries the binding's
+//! settings (WP-D2-02 slice 4, `crate::config`); one without them, or with settings that fail the checks, is a
+//! violation.
 //!
 //! While a handler runs, it may make host calls (`crate::host`, WP-D2-02 slice 3): `HOST_CALL` on a new even stream,
 //! answered by `HOST_RESULT` on that stream. The session's transport is shared with the handler's host link for that
@@ -14,9 +16,11 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use prost::Message;
 
+use crate::config::BindingSettings;
 use crate::frame::{
     DEFAULT_MAX_CONTROL_BODY, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header,
     encode_header,
@@ -99,6 +103,7 @@ pub fn run<T: Transport + 'static>(
             last_host_stream: Cell::new(0),
         }),
         last_stream: 0,
+        settings: Arc::default(),
     };
     s.handshake(cfg)?;
     loop {
@@ -234,6 +239,8 @@ impl<T: Transport> Channel for Wire<T> {
 struct WorkerSession<T: Transport> {
     wire: Rc<Wire<T>>,
     last_stream: u64,
+    /// The binding's settings from `HELLO_ACK` (WP-D2-02 slice 4): the same for every invocation of the session.
+    settings: Arc<BindingSettings>,
 }
 
 impl<T: Transport + 'static> WorkerSession<T> {
@@ -295,6 +302,12 @@ impl<T: Transport + 'static> WorkerSession<T> {
             .filter(|m| *m > 0)
             .unwrap_or(DEFAULT_MAX_CONTROL_BODY)
             .min(HARD_MAX_BODY);
+        // SEAM-16 INV-EXT-29: the worker serves one binding generation, so its settings arrive once, here. A config
+        // that is absent or fails `BindingSettings::from_wire` is a violation; the digest is not recomputed (the SDK
+        // has no SHA-256 edge), only its length is checked
+        let settings =
+            BindingSettings::from_wire(ack.config).map_err(|why| self.wire.violation(why))?;
+        self.settings = Arc::new(settings);
         self.wire.max_body.set(limit);
         *self.wire.buf.borrow_mut() = vec![0u8; HEADER_LEN + limit as usize + 1];
         Ok(())
@@ -327,7 +340,12 @@ impl<T: Transport + 'static> WorkerSession<T> {
         let entry = hooks.iter().find(|e| u32::from(e.code) == code);
         // The handler's host link exists exactly while it runs, and names this invocation and its stream.
         let channel: Rc<dyn Channel> = self.wire.clone();
-        let link = host::Link::new(channel, context.invocation_id, h.stream_id);
+        let link = host::Link::new(
+            channel,
+            context.invocation_id,
+            h.stream_id,
+            Arc::clone(&self.settings),
+        );
         let (outcome, end) = host::with_link(link, || match (entry.map(|e| e.handler), &input) {
             (Some(Handler::Gate(f)), proto::hook_input::Input::Metadata(m)) => {
                 proto::hook_result::Result::Decision(f(m))

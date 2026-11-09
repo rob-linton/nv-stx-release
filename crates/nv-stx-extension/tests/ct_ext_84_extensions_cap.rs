@@ -99,6 +99,7 @@ fn start(msgs: Vec<Vec<u8>>) -> (Result<BrokerSession<Tx>, StartFailure>, Rc<Ref
         pinned_digest: [0x22; 32],
         launched_digest: [0x22; 32],
         spawn_nonce: [0x11; 32],
+        config: Default::default(),
     };
     (
         BrokerSession::start(Tx(Rc::clone(&s)), &offer, Duration::from_secs(5), &PEER),

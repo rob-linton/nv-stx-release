@@ -84,6 +84,50 @@ fn dev_invoke_put_admit_continues_with_dataset_id_and_denies_without() {
     std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
 }
 
+/// The worker of the `--config` test: `put.admit` denies with its binding's settings as the reason.
+const ECHO_CONFIG_WORKER: &str = r#"#![forbid(unsafe_code)]
+use nv_stx_plugin_sdk::prelude::*;
+
+#[hook("put.admit")]
+fn echo_config(ctx: &MetadataContext) -> Decision {
+    Decision::deny(ctx.config_json())
+}
+
+nv_stx_plugin_sdk::plugin!("echo-config", echo_config);
+"#;
+
+/// WP-D2-02 slice 4: `dev --invoke --config <file>` delivers the author's file to the worker in RFC 8785 form (keys
+/// ordered, no whitespace: the expected bytes are written out here), and without `--config` the worker gets `{}`.
+/// DENY: a file that is not a JSON object fails the run before anything is built or launched (no report on stdout).
+#[test]
+fn dev_invoke_config_reaches_the_worker_canonicalised() {
+    let p = scaffold("config");
+    std::fs::write(p.join("src/main.rs"), ECHO_CONFIG_WORKER).unwrap();
+    let file = p.join("settings.json");
+    std::fs::write(
+        &file,
+        "{\n  \"required\": \"dataset-id\",\n  \"max_rows\": 10\n}\n",
+    )
+    .unwrap();
+    let cfg = file.to_str().unwrap();
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["result"]["outcome"], "deny", "{j}");
+    assert_eq!(
+        j["result"]["reason"],
+        r#"{"max_rows":10,"required":"dataset-id"}"#
+    );
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit"]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["result"]["reason"], "{}", "{j}");
+    std::fs::write(&file, "[\"not\", \"an object\"]").unwrap();
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(j, Value::Null, "{err}");
+    assert!(err.contains("not a JSON object"), "{err}");
+    std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn dev_refuses_an_unknown_hook_and_a_missing_project_before_any_build() {
     let missing = std::env::temp_dir().join(format!("nvstx-dev-none-{}", std::process::id()));

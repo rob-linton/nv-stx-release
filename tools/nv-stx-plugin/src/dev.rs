@@ -11,7 +11,7 @@
 use crate::failure::Failure;
 use nv_stx_errors::{ErrorKind, registry};
 use nv_stx_extension::sandbox::local_dev::{
-    self, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
+    self, BindingConfigOffer, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -39,17 +39,20 @@ pub(crate) struct DevArgs {
     pub(crate) content_type: String,
     /// `--invoke object.committed` only: the committed object's bucket, key and length.
     pub(crate) object: Option<(String, String, u64)>,
+    /// `--config`: a JSON file with the binding's settings, canonicalised (RFC 8785) before the worker gets them in
+    /// `HELLO_ACK` (WP-D2-02 slice 4). Without it the worker gets `{}`.
+    pub(crate) config: Option<PathBuf>,
 }
 
 /// The observer hook `--bucket`, `--key` and `--size` describe.
 const COMMITTED: &str = "object.committed";
 
-/// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... [--content-type <type>]
-/// [--bucket <b> --key <k> --size <n>]` (the last three with `object.committed` only), or
-/// `dev --serve <socket> [--dir <project> | --worker <exe>]`.
+/// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] [--meta <key>=<value>]...
+/// [--content-type <type>] [--bucket <b> --key <k> --size <n>]` (the last three with `object.committed` only), or
+/// `dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]`.
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
-    let mut worker = None;
+    let (mut worker, mut config) = (None, None);
     let (mut bucket, mut key, mut size) = (None, None, None);
     let mut meta = BTreeMap::new();
     let mut it = args.iter();
@@ -79,6 +82,11 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             "--worker" => {
                 if worker.replace(PathBuf::from(value()?)).is_some() {
                     return Err("--worker given twice".into());
+                }
+            }
+            "--config" => {
+                if config.replace(PathBuf::from(value()?)).is_some() {
+                    return Err("--config given twice".into());
                 }
             }
             "--bucket" => {
@@ -150,7 +158,40 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
         meta,
         content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
         object,
+        config,
     })
+}
+
+/// The binding's settings from an author's `--config` file: parsed as strict I-JSON (`nv_stx_package::json`, the
+/// parser of SEAM-19's manifest: no duplicate key, integers only, no `null`, as the PCFG descriptor types allow),
+/// required to be an object, re-serialised as RFC 8785 JCS by the same module's `jcs` (the artifact digest's
+/// canonicaliser), and held to the broker's 32 KiB bound. Local development only: the PCFG engine validates a real
+/// binding's settings against its descriptor; this does not.
+pub(crate) fn canonical_settings(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let v = nv_stx_package::json::parse_strict(bytes, false)?;
+    if !v.is_object() {
+        return Err("the settings are not a JSON object".into());
+    }
+    let jcs = nv_stx_package::json::jcs(&v)?;
+    if jcs.len() > local_dev::MAX_SETTINGS_JSON {
+        return Err(format!(
+            "the canonical settings are {} bytes, over the {} byte bound",
+            jcs.len(),
+            local_dev::MAX_SETTINGS_JSON
+        ));
+    }
+    Ok(jcs)
+}
+
+/// The settings the worker gets: `--config`'s, canonicalised, or `{}`.
+fn settings(a: &DevArgs) -> Result<BindingConfigOffer, Failure> {
+    let Some(path) = &a.config else {
+        return Ok(BindingConfigOffer::default());
+    };
+    let bytes = std::fs::read(path).map_err(|e| Failure::io(path, &e))?;
+    let settings_json = canonical_settings(&bytes)
+        .map_err(|why| Failure::invalid(format!("{}: {why}", path.display())))?;
+    Ok(BindingConfigOffer { settings_json })
 }
 
 /// The one worker executable the host build produced, from cargo's JSON build records.
@@ -259,9 +300,11 @@ fn make_scratch() -> Result<PathBuf, Failure> {
 
 /// Runs `dev --invoke` or `dev --serve`.
 pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
+    // read and canonicalised before any build or launch, so a bad file fails fast and runs nothing
+    let config = settings(a)?;
     match (&a.hook, &a.serve) {
-        (Some(h), _) => run_invoke(a, h),
-        (None, Some(sock)) => run_serve(a, sock),
+        (Some(h), _) => run_invoke(a, h, &config),
+        (None, Some(sock)) => run_serve(a, sock, config),
         (None, None) => Err(Failure::usage(
             "dev needs --invoke <hook> or --serve <socket>",
         )),
@@ -302,7 +345,7 @@ fn hex(b: &[u8]) -> String {
 /// death), so storage's `put.admit` session and its `object.committed` session never wait on each other. Local
 /// development, never isolation evidence.
 #[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
-fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
+fn run_serve(a: &DevArgs, sock: &Path, config: BindingConfigOffer) -> Result<Value, Failure> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -314,7 +357,8 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
     let served = (|| {
         // a first launch proves the worker starts and gives the ready line its digest; each session then runs on a
         // worker of its own (below), so this one is stopped once the digest is read
-        let worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
+        let worker =
+            local_dev::launch_configured(&exe, &scratch, None, &config).map_err(launch_failure)?;
         let digest = worker.digest();
         drop(worker);
         // bind refuses a path that exists, so an old socket or another file is never replaced, and only a socket this
@@ -345,10 +389,10 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
             };
             // WP-D1-07 task 5 slice 2 (the XO's condition): every host session runs on its own thread and worker, so
             // a slow or wedged object.committed observer holds only its own session, never put.admit's
-            let exe = exe.clone();
+            let (exe, config) = (exe.clone(), config.clone());
             let spawned = std::thread::Builder::new()
                 .name("dev-serve-session".to_owned())
-                .spawn(move || serve_session(&exe, digest, stream));
+                .spawn(move || serve_session(&exe, digest, &config, stream));
             if let Err(e) = spawned {
                 eprintln!("nv-stx-plugin dev --serve: session thread failed: {e}");
             }
@@ -364,7 +408,12 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
 /// and the host's gate fails closed (SEAM-16 INV-EXT-18). Every launch, the session's first included, runs only the
 /// release the ready line announced (`pinned`): bytes swapped on disk are refused before the spawn, never run.
 #[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
-fn serve_session(exe: &Path, pinned: [u8; 32], mut stream: std::os::unix::net::UnixStream) {
+fn serve_session(
+    exe: &Path,
+    pinned: [u8; 32],
+    config: &BindingConfigOffer,
+    mut stream: std::os::unix::net::UnixStream,
+) {
     let scratch = match make_scratch() {
         Ok(s) => s,
         Err(e) => {
@@ -373,13 +422,13 @@ fn serve_session(exe: &Path, pinned: [u8; 32], mut stream: std::os::unix::net::U
         }
     };
     // SEAM-16 INV-EXT-29: the session's first worker is the announced release too, checked before the spawn
-    match local_dev::launch_pinned(exe, &scratch, Some(pinned)) {
+    match local_dev::launch_configured(exe, &scratch, Some(pinned), config) {
         // WP-D1-07 task 7: a worker that crashed or timed out is replaced by a fresh one before the session's next
         // dispatch, so one bad hook never wedges the session; the replacement runs only if the executable's bytes are
         // still the release this session's HELLO pinned (checked on the descriptor it executes, before the spawn)
         Ok(mut worker) => {
             let served = local_dev::serve_dev_gate(&mut stream, &mut worker, || {
-                local_dev::launch_pinned(exe, &scratch, Some(pinned))
+                local_dev::launch_configured(exe, &scratch, Some(pinned), config)
             });
             match served {
                 Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
@@ -393,13 +442,14 @@ fn serve_session(exe: &Path, pinned: [u8; 32], mut stream: std::os::unix::net::U
 
 /// Runs `dev --invoke`: the report names the hook, the outcome, the worker's exit and the label. A `Continue` or a
 /// `Deny` is a successful run (exit 0): the gate answered. A gate that times out, errors or crashes is a failure.
-fn run_invoke(a: &DevArgs, name: &str) -> Result<Value, Failure> {
+fn run_invoke(a: &DevArgs, name: &str, config: &BindingConfigOffer) -> Result<Value, Failure> {
     let hook = HookId::from_name(name)
         .ok_or_else(|| Failure::usage(format!("{name:?} is not a catalogued hook")))?;
     let exe = worker_exe(a)?;
     let scratch = make_scratch()?;
     let run = (|| {
-        let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
+        let mut worker =
+            local_dev::launch_configured(&exe, &scratch, None, config).map_err(launch_failure)?;
         let outcome = match &a.object {
             // an observer: its Ack is the answer (an author error, timeout or crash fails the run)
             Some((bucket, key, size)) => {
@@ -520,6 +570,63 @@ mod tests {
             &["--serve", "/s", "--worker", "/w", "--worker", "/x"][..],
         ] {
             assert!(parse_dev(&v(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// WP-D2-02 slice 4: `--config` is taken once, with `--invoke` or `--serve`; absent, the worker gets `{}`.
+    #[test]
+    fn dev_config_argument() {
+        let a = parse_dev(&v(&["--invoke", "put.admit", "--config", "s.json"])).unwrap();
+        assert_eq!(a.config, Some(PathBuf::from("s.json")));
+        let s = parse_dev(&v(&["--serve", "/s", "--config", "/c/s.json"])).unwrap();
+        assert_eq!(s.config, Some(PathBuf::from("/c/s.json")));
+        let none = parse_dev(&v(&["--invoke", "put.admit"])).unwrap();
+        assert_eq!(none.config, None);
+        assert_eq!(settings(&none).unwrap(), BindingConfigOffer::default());
+        for bad in [
+            &["--invoke", "put.admit", "--config"][..],
+            &["--invoke", "put.admit", "--config", "a", "--config", "b"][..],
+        ] {
+            assert!(parse_dev(&v(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// ALLOW: the author's file is re-serialised as RFC 8785 (keys ordered, no whitespace, minimal escapes); the
+    /// expected bytes are written out here, not computed. DENY: a non-object, a duplicate key, a float, `null`,
+    /// invalid JSON, and canonical settings over 32 KiB.
+    #[test]
+    fn config_files_are_canonicalised_or_refused() {
+        let pretty = b"{\n  \"required\": [\"dataset-id\"],\n  \"max_rows\": 1000,\n  \"note\": \"caf\\u00e9 \\/ ok\"\n}\n";
+        assert_eq!(
+            canonical_settings(pretty).unwrap(),
+            "{\"max_rows\":1000,\"note\":\"caf\u{e9} / ok\",\"required\":[\"dataset-id\"]}"
+                .as_bytes()
+        );
+        assert_eq!(canonical_settings(b" { } ").unwrap(), b"{}");
+        let big = format!(
+            "{{\"k\":\"{}\"}}",
+            "x".repeat(local_dev::MAX_SETTINGS_JSON - 8)
+        );
+        assert_eq!(
+            canonical_settings(big.as_bytes()).unwrap().len(),
+            local_dev::MAX_SETTINGS_JSON,
+            "exactly 32 KiB is accepted"
+        );
+        let over = format!(
+            "{{\"k\":\"{}\"}}",
+            "x".repeat(local_dev::MAX_SETTINGS_JSON - 7)
+        );
+        for (case, bad) in [
+            ("array", &b"[1]"[..]),
+            ("string", b"\"x\""),
+            ("duplicate key", b"{\"a\":1,\"a\":2}"),
+            ("float", b"{\"a\":1.5}"),
+            ("null", b"{\"a\":null}"),
+            ("invalid", b"{\"a\":"),
+            ("trailing", b"{} {}"),
+            ("over 32 KiB", over.as_bytes()),
+        ] {
+            assert!(canonical_settings(bad).is_err(), "{case}");
         }
     }
 

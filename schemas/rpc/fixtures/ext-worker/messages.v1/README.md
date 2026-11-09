@@ -15,6 +15,11 @@ field by field. They are not produced by the codec under test (M0 rule F24). Eac
 `host-call-log.hex`, `host-result-ok.hex` (an empty body: every field at its default) and `host-result-denied.hex`
 are the `HOST_CALL`/`HOST_RESULT` pair of WP-D2-02 slice 3, with a `log` (0x000B) `LogRecord` as the call's `args`.
 
+`hello-ack-config.hex` is `hello-ack.hex` with field 6, the binding's settings (WP-D2-02 slice 4): JCS bytes
+`{"required":"dataset-id"}` and their SHA-256, computed with `sha256sum` (the comment in the file). It is also the exact
+`HELLO_ACK` the broker sends for those settings (`ct_ext_21_session`). `hello-ack.hex` keeps its meaning as a body
+without config, which a worker now refuses as a protocol violation.
+
 `ct_ext_21_message_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture and checks the
 annotated field values. For the bodies a worker sends, it also holds the broker's allocation-free reader
 (`nv-stx-extension::rpc::recv`, SEAM-16 0.13) to the same bytes: the reader agrees with prost on every field and on the

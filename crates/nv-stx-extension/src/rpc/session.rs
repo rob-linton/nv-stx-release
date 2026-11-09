@@ -1,7 +1,9 @@
 //! The broker side of an `nvwk/1` session (SEAM-16 0.3 §3.12.2-§3.12.3).
 //!
 //! `BrokerSession::start` sends `LAUNCH` (in production the supervisor writes it before exec; WP-M0-15 slice 3), reads
-//! the worker's `HELLO` within the §3.12.3 step 1 deadline, negotiates (`hello::negotiate`) and answers `HELLO_ACK`.
+//! the worker's `HELLO` within the §3.12.3 step 1 deadline, negotiates (`hello::negotiate`) and answers `HELLO_ACK`,
+//! which carries the binding's settings and their SHA-256 (WP-D2-02 slice 4; settings outside
+//! `hello::BindingConfigOffer::check` do not start the session, and nothing is sent).
 //! `invoke` runs one metadata gate and returns its outcome. Every worker frame is untrusted input. It is bounded
 //! by `max_control_body`, checked against the §3.12.2 rules before its body is decoded, and any violation
 //! closes the session. Every failure of a gate is an error, never `Continue` (INV-EXT-18). Bodies are read in place
@@ -30,7 +32,7 @@ use prost::Message;
 use super::frame::{
     FrameError, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header, encode_header,
 };
-use super::hello::{Agreed, BrokerOffer, HelloOffer, HelloRefusal, negotiate};
+use super::hello::{Agreed, BrokerOffer, ConfigRefusal, HelloOffer, HelloRefusal, negotiate};
 use super::proto;
 use super::recv::{self, ReadError};
 use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
@@ -87,6 +89,9 @@ pub enum StartFailure {
     Protocol(&'static str),
     /// `HELLO` was refused (§3.12.3).
     Refused(HelloRefusal),
+    /// The binding's settings are outside the broker's bounds (WP-D2-02 slice 4): refused before `LAUNCH`, so nothing
+    /// was sent.
+    Config(ConfigRefusal),
 }
 
 impl StartFailure {
@@ -94,6 +99,7 @@ impl StartFailure {
     pub fn ext_error(&self) -> ExtError {
         match self {
             StartFailure::Refused(r) => r.ext_error(),
+            StartFailure::Config(_) => ExtError::BindingInvalid,
             _ => ExtError::WorkerCrashed,
         }
     }
@@ -166,6 +172,9 @@ impl<T: Transport> BrokerSession<T> {
         hello_deadline: Duration,
         peer: &ExpectedPeer,
     ) -> Result<BrokerSession<T>, StartFailure> {
+        // WP-D2-02 slice 4 (the SEAM-16 owner's ruling, 10 November 2026): settings over 32 KiB, not UTF-8 or not an
+        // object do not start the session, and are never truncated; checked before any frame is sent
+        offer.config.check().map_err(StartFailure::Config)?;
         t.enable_passcred()
             .map_err(|e| StartFailure::Io(e.kind()))?;
         let mut s = BrokerSession {
@@ -236,6 +245,12 @@ impl<T: Transport> BrokerSession<T> {
             }),
             worker_instance: Vec::new(),
             allowlist_digest: Vec::new(),
+            // SEAM-16 INV-EXT-29: the worker serves this one binding generation, so its settings travel once, here
+            config: Some(proto::BindingConfig {
+                settings_json: offer.config.settings_json.clone(),
+                config_digest: offer.config.digest().to_vec(),
+                extensions: Default::default(),
+            }),
             extensions: Default::default(),
         };
         s.send(FrameType::HelloAck, 0, &ack.encode_to_vec())

@@ -12,9 +12,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use prost::Message;
 
+use crate::config::BindingSettings;
 use crate::frame::FrameType;
 use crate::proto;
 use crate::session::{Channel, SessionFault, decode};
@@ -66,15 +68,23 @@ pub(crate) struct Link {
     invocation_id: Vec<u8>,
     invoke_stream: u64,
     end: Option<End>,
+    /// The session's binding settings (WP-D2-02 slice 4), read by the contexts through `crate::config::current`.
+    settings: Arc<BindingSettings>,
 }
 
 impl Link {
-    pub(crate) fn new(ch: Rc<dyn Channel>, invocation_id: Vec<u8>, invoke_stream: u64) -> Link {
+    pub(crate) fn new(
+        ch: Rc<dyn Channel>,
+        invocation_id: Vec<u8>,
+        invoke_stream: u64,
+        settings: Arc<BindingSettings>,
+    ) -> Link {
         Link {
             ch,
             invocation_id,
             invoke_stream,
             end: None,
+            settings,
         }
     }
 
@@ -171,6 +181,11 @@ pub(crate) fn with_link<R>(link: Link, f: impl FnOnce() -> R) -> (R, Option<End>
     let end = LINK.with(|l| l.borrow_mut().take()).and_then(|k| k.end);
     drop(remove);
     (r, end)
+}
+
+/// The settings of the session running this handler; `None` outside a running handler.
+pub(crate) fn settings() -> Option<Arc<BindingSettings>> {
+    LINK.with(|l| l.borrow().as_ref().map(|k| Arc::clone(&k.settings)))
 }
 
 /// Calls host method `method` with its encoded arguments and returns its encoded result. Outside a running handler it
@@ -318,9 +333,15 @@ mod tests {
         fixed(frame(FrameType::Launch, 0, &l.encode_to_vec()))
     }
 
+    /// A `HELLO_ACK` with a configless binding's settings (`{}`; WP-D2-02 slice 4 makes the config mandatory).
     fn hello_ack() -> Step {
         let a = proto::HelloAck {
             rpc_version: 1,
+            config: Some(proto::BindingConfig {
+                settings_json: b"{}".to_vec(),
+                config_digest: crate::config::EMPTY_SETTINGS_DIGEST.to_vec(),
+                extensions: Default::default(),
+            }),
             ..Default::default()
         };
         fixed(frame(FrameType::HelloAck, 0, &a.encode_to_vec()))
@@ -593,5 +614,119 @@ mod tests {
         let key = format!("a{}", "b".repeat(LOG_MAX_KEY - 1));
         assert!(log_args(4, "ok", &[(key.as_str(), "v")]).is_ok());
         assert!(log_args(1, &long[..LOG_MAX_MESSAGE], &[]).is_ok());
+    }
+
+    // ---- WP-D2-02 slice 4: the binding's settings in HELLO_ACK ----
+
+    /// The bytes of a golden fixture's `.hex` text.
+    fn hex_fixture(text: &str) -> Vec<u8> {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace())
+            .map(|t| u8::from_str_radix(t, 16).unwrap())
+            .collect()
+    }
+
+    /// A gate that denies naming the first key of its settings and that key's value, then the settings' digest.
+    fn config_gate(_: &proto::MetadataInput) -> proto::Decision {
+        let s = crate::config::current();
+        let parts: Vec<&str> = s.json().split('"').collect();
+        let digest: String = s.digest().iter().map(|b| format!("{b:02x}")).collect();
+        proto::Decision {
+            kind: proto::decision::Kind::Deny as i32,
+            reason: format!(
+                "{}={} {digest}",
+                parts.get(1).unwrap_or(&""),
+                parts.get(3).unwrap_or(&"")
+            ),
+        }
+    }
+
+    fn run_config(ack: Vec<u8>) -> (Result<Exit, SessionFault>, Vec<Vec<u8>>) {
+        let tx = Tx::default();
+        tx.0.script.borrow_mut().extend([
+            launch(),
+            fixed(frame(FrameType::HelloAck, 0, &ack)),
+            invoke(1),
+        ]);
+        let gate = [HookEntry {
+            hook: "put.admit",
+            code: 1,
+            handler: Handler::Gate(config_gate),
+        }];
+        // the golden HELLO_ACK agrees feature 1, so this worker offers it (as the golden HELLO does)
+        let offers_1 = WorkerConfig {
+            features: 1,
+            ..cfg()
+        };
+        let r = session::run(tx.clone(), &gate, &offers_1);
+        let sent = tx.0.sent.borrow().clone();
+        (r, sent)
+    }
+
+    /// ALLOW: the golden `HELLO_ACK` with config (`hello-ack-config.hex`) reaches the handler, which denies naming the
+    /// key it found in `config_json` and the digest; the digest is the fixture's, computed outside the code (sha256sum).
+    #[test]
+    fn a_handler_reads_the_settings_of_hello_ack() {
+        let ack = hex_fixture(include_str!(
+            "../../../schemas/rpc/fixtures/ext-worker/messages.v1/hello-ack-config.hex"
+        ));
+        let (r, sent) = run_config(ack);
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        let results = of_type(&sent, FrameType::InvokeResult);
+        assert_eq!(results.len(), 1);
+        let res = proto::InvokeResult::decode(results[0].1.as_slice()).unwrap();
+        let Some(proto::hook_result::Result::Decision(d)) = res.outcome.and_then(|o| o.result)
+        else {
+            panic!("no decision");
+        };
+        assert_eq!(d.kind, proto::decision::Kind::Deny as i32);
+        assert_eq!(
+            d.reason,
+            "required=dataset-id 581cbb749034f3d0fed7046c6416a063256c198eebc0325e9a9edcc4b73d363b"
+        );
+        // and outside the handler there are no settings left behind: `{}` again
+        assert_eq!(crate::config::current().json(), "{}");
+    }
+
+    /// DENY: a `HELLO_ACK` without config (the slice-2 fixture `hello-ack.hex`), with a digest that is not 32 bytes, or
+    /// with settings that are not an object is a violation: `SESSION_ERROR`, a protocol fault, and no handler runs.
+    #[test]
+    fn a_bad_or_absent_config_is_a_session_violation() {
+        let with = |json: &[u8], digest: Vec<u8>| {
+            proto::HelloAck {
+                rpc_version: 1,
+                config: Some(proto::BindingConfig {
+                    settings_json: json.to_vec(),
+                    config_digest: digest,
+                    extensions: Default::default(),
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        let absent = hex_fixture(include_str!(
+            "../../../schemas/rpc/fixtures/ext-worker/messages.v1/hello-ack.hex"
+        ));
+        for (case, ack) in [
+            ("absent", absent),
+            ("31-byte digest", with(b"{}", vec![0; 31])),
+            ("no digest", with(b"{}", Vec::new())),
+            ("an array", with(b"[]", vec![0; 32])),
+            ("not UTF-8", with(b"{\xc3}", vec![0; 32])),
+        ] {
+            let (r, sent) = run_config(ack);
+            assert!(matches!(r, Err(SessionFault::Protocol(_))), "{case}: {r:?}");
+            let errors = of_type(&sent, FrameType::SessionError);
+            assert_eq!(errors.len(), 1, "{case}");
+            let e = proto::SessionError::decode(errors[0].1.as_slice()).unwrap();
+            assert_eq!(e.status, "protocol_violation", "{case}");
+            assert!(of_type(&sent, FrameType::InvokeResult).is_empty(), "{case}");
+        }
+        // paired positive: the same frame with `{}` and a 32-byte digest is accepted and the handler runs (the worker
+        // checks the digest's length only; it has no SHA-256 to recompute it, `crate::config`)
+        let (r, sent) = run_config(with(b"{}", vec![0; 32]));
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(of_type(&sent, FrameType::InvokeResult).len(), 1);
     }
 }

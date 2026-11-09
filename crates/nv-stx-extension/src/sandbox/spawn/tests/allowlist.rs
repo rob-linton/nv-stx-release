@@ -97,6 +97,7 @@ fn offer() -> BrokerOffer {
         pinned_digest: [0x22; 32],
         launched_digest: [0x22; 32],
         spawn_nonce: [0x11; 32],
+        config: Default::default(),
     }
 }
 
@@ -385,6 +386,75 @@ mod derived {
             })
         );
         assert_eq!(exit, WorkerExit::Exited(0));
+    }
+
+    #[test]
+    fn local_dev_config_reaches_the_worker() {
+        // WP-D2-02 slice 4: `launch_configured` (what `nv-stx-plugin dev --config` calls) delivers the settings to the
+        // real SDK worker: its `list.admit` denies with exactly the bytes offered (ALLOW), and a plain `launch` gives
+        // `{}`. DENY: settings over 32 KiB are refused before anything is spawned (never truncated)
+        use crate::rpc::session::StartFailure;
+        use crate::sandbox::local_dev::{
+            BindingConfigOffer, ConfigRefusal, LaunchError, MAX_SETTINGS_JSON, launch,
+            launch_configured,
+        };
+        let scratch = std::env::temp_dir().join(format!("nvstx-localcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let exe = example_path();
+        let settings = br#"{"max_rows":1000,"required":["dataset-id"]}"#;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s2, e2) = (scratch.clone(), exe.clone());
+        thread::spawn(move || {
+            let offer = BindingConfigOffer {
+                settings_json: settings.to_vec(),
+            };
+            let echo = |w: &mut crate::sandbox::local_dev::LocalDevWorker| {
+                w.invoke(
+                    hook("list.admit"),
+                    Default::default(),
+                    "text/csv",
+                    INVOKE_DEADLINE,
+                )
+            };
+            let mut w = launch_configured(&e2, &s2, None, &offer).unwrap();
+            let configured = echo(&mut w);
+            let exit = w.finish(Duration::from_secs(2)).unwrap();
+            let mut plain = launch(&e2, &s2).unwrap();
+            let empty = echo(&mut plain);
+            let _ = plain.finish(Duration::from_secs(2));
+            let _ = tx.send((configured, empty, exit));
+        });
+        let (configured, empty, exit) = rx
+            .recv_timeout(WATCHDOG)
+            .expect("the local-development run did not finish: a hang");
+        let deny = |r: &str| {
+            Ok(GateOutcome::Deny {
+                reason: BoundedReason::new(r),
+            })
+        };
+        assert_eq!(configured, deny(std::str::from_utf8(settings).unwrap()));
+        assert_eq!(empty, deny("{}"));
+        assert_eq!(exit, WorkerExit::Exited(0));
+        let mut over = vec![b' '; MAX_SETTINGS_JSON - 1];
+        over.extend_from_slice(b"{}");
+        let refused = launch_configured(
+            &exe,
+            &scratch,
+            None,
+            &BindingConfigOffer {
+                settings_json: over,
+            },
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(LaunchError::Hello(StartFailure::Config(
+                    ConfigRefusal::TooLarge
+                )))
+            ),
+            "settings over 32 KiB must not start a worker"
+        );
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 
     #[test]

@@ -136,6 +136,29 @@ fn ct_ext_21_message_golden_fixtures() {
                     ),
                     (65_536, 1_048_576, 1, 16)
                 );
+                // WP-D2-02 slice 4: `hello-ack-config.hex` carries the binding's settings (field 6) and their
+                // SHA-256 as sha256sum computed it (the fixture's comment); `hello-ack.hex` keeps its meaning, a body
+                // without config
+                match f.name.as_str() {
+                    "hello-ack-config.hex" => {
+                        let cfg = m.config.clone().unwrap();
+                        let offer = nv_stx_extension::rpc::hello::BindingConfigOffer {
+                            settings_json: cfg.settings_json.clone(),
+                        };
+                        assert_eq!(cfg.settings_json, br#"{"required":"dataset-id"}"#);
+                        assert_eq!(
+                            cfg.config_digest,
+                            offer.digest(),
+                            "{}: broker digest",
+                            f.name
+                        );
+                        assert!(cfg.extensions.is_empty());
+                        let w = wp::HelloAck::decode(f.bytes.as_slice()).unwrap();
+                        assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                    }
+                    "hello-ack.hex" => assert_eq!(m.config, None, "{}", f.name),
+                    n => panic!("{n}: unexpected HelloAck fixture"),
+                }
                 (s, c)
             }
             "Invoke" => {

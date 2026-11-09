@@ -1,10 +1,30 @@
 //! What a metadata gate and an `object.committed` observer see (SEAM-16 §3.9 "Input"; INV-EXT-32: no body handle).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use nv_stx_plugin_sdk_rt::config::{self as rt_config, BindingSettings};
 use nv_stx_plugin_sdk_rt::proto;
 
 use crate::host::{self, HostError, Level};
+
+/// The binding's settings every context offers (WP-D2-02 slice 4; SEAM-16 §3.13, §3.16, INV-EXT-45). The runtime
+/// fills them from the session's `HELLO_ACK`; a context built with `::new` (a unit-test fixture) has `{}` and the
+/// SHA-256 of `{}`.
+macro_rules! config_methods {
+    () => {
+        /// The binding's validated settings as canonical JSON (RFC 8785, JCS), or `{}` for a configless package.
+        /// Parse them with the JSON crate of your choice; a typed form arrives with the SDK's `#[config]`.
+        pub fn config_json(&self) -> &str {
+            self.config.json()
+        }
+
+        /// SHA-256 of [`Self::config_json`]'s bytes: the `config_digest` the broker's receipts carry.
+        pub fn config_digest(&self) -> [u8; 32] {
+            self.config.digest()
+        }
+    };
+}
 
 /// The host methods every context offers (SEAM-16 §3.12.4; WP-D2-02 slice 3: `log`). They reach the host only while
 /// the runtime runs this handler; on a context built with `::new` (a unit-test fixture) they return `Err` with code
@@ -35,17 +55,19 @@ macro_rules! host_methods {
 /// Read-only request metadata given to a metadata gate. It holds no handle to object bytes.
 ///
 /// [DESIGN] interim: SEAM-16 §3.13 sketches `MetadataContext<Settings>` passed by value with typed configuration.
-/// Configuration (`#[config]`, PCFG) is not in WP-M0-15 slice 2, so the context has no settings parameter yet; a
-/// defaulted type parameter can add it without breaking authors (Gate B2 SDK freeze).
+/// Typed configuration (`#[config]`, PCFG) is not here yet, so the context has no settings parameter; since WP-D2-02
+/// slice 4 the settings are offered as canonical JSON (`config_json`, `config_digest`). A defaulted type parameter
+/// can add the typed form without breaking authors (Gate B2 SDK freeze).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataContext {
     hook: String,
     user_metadata: BTreeMap<String, String>,
     content_type: String,
+    config: Arc<BindingSettings>,
 }
 
 impl MetadataContext {
-    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly).
+    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly, with settings `{}`).
     pub fn new(
         hook: &str,
         user_metadata: BTreeMap<String, String>,
@@ -55,11 +77,15 @@ impl MetadataContext {
             hook: hook.to_owned(),
             user_metadata,
             content_type: content_type.to_owned(),
+            config: Arc::default(),
         }
     }
 
     pub(crate) fn from_input(hook: &str, input: &proto::MetadataInput) -> MetadataContext {
-        MetadataContext::new(hook, input.user_metadata.clone(), &input.content_type)
+        MetadataContext {
+            config: rt_config::current(),
+            ..MetadataContext::new(hook, input.user_metadata.clone(), &input.content_type)
+        }
     }
 
     /// The hook being run, for example `put.admit`.
@@ -83,6 +109,7 @@ impl MetadataContext {
     }
 
     host_methods!();
+    config_methods!();
 }
 
 /// What an `object.pre-publish` gate sees of the exact candidate (SEAM-16 §3.9 0x0006, W5 before the commit
@@ -99,10 +126,11 @@ pub struct CandidateContext {
     size: u64,
     user_metadata: BTreeMap<String, String>,
     content_type: String,
+    config: Arc<BindingSettings>,
 }
 
 impl CandidateContext {
-    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly).
+    /// Builds a context (the runtime builds it from `INVOKE`; tests build it directly, with settings `{}`).
     pub fn new(
         bucket: &str,
         key: &str,
@@ -116,17 +144,21 @@ impl CandidateContext {
             size,
             user_metadata,
             content_type: content_type.to_owned(),
+            config: Arc::default(),
         }
     }
 
     pub(crate) fn from_input(input: &proto::CandidateInput) -> CandidateContext {
-        CandidateContext::new(
-            &input.bucket,
-            &input.key,
-            input.size,
-            input.user_metadata.clone(),
-            &input.content_type,
-        )
+        CandidateContext {
+            config: rt_config::current(),
+            ..CandidateContext::new(
+                &input.bucket,
+                &input.key,
+                input.size,
+                input.user_metadata.clone(),
+                &input.content_type,
+            )
+        }
     }
 
     /// The bucket name.
@@ -160,6 +192,7 @@ impl CandidateContext {
     }
 
     host_methods!();
+    config_methods!();
 }
 
 /// What an `object.committed` observer sees of a committed PutObject (SEAM-16 §3.9 0x0008): the object's bucket,
@@ -175,10 +208,11 @@ pub struct CommittedEvent {
     size: u64,
     user_metadata: BTreeMap<String, String>,
     content_type: String,
+    config: Arc<BindingSettings>,
 }
 
 impl CommittedEvent {
-    /// Builds an event (the runtime builds it from `INVOKE`; tests build it directly).
+    /// Builds an event (the runtime builds it from `INVOKE`; tests build it directly, with settings `{}`).
     pub fn new(
         bucket: &str,
         key: &str,
@@ -192,17 +226,21 @@ impl CommittedEvent {
             size,
             user_metadata,
             content_type: content_type.to_owned(),
+            config: Arc::default(),
         }
     }
 
     pub(crate) fn from_input(input: &proto::CommittedInput) -> CommittedEvent {
-        CommittedEvent::new(
-            &input.bucket,
-            &input.key,
-            input.size,
-            input.user_metadata.clone(),
-            &input.content_type,
-        )
+        CommittedEvent {
+            config: rt_config::current(),
+            ..CommittedEvent::new(
+                &input.bucket,
+                &input.key,
+                input.size,
+                input.user_metadata.clone(),
+                &input.content_type,
+            )
+        }
     }
 
     /// The bucket name.
@@ -236,4 +274,32 @@ impl CommittedEvent {
     }
 
     host_methods!();
+    config_methods!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A context built with `::new` (a unit-test fixture) has the configless settings `{}` and their SHA-256; so does
+    /// one the runtime builds outside a session (the runtime fills the session's settings while a handler runs:
+    /// `nv-stx-plugin-sdk-rt` and `ct_ext_21_session` test that half).
+    #[test]
+    fn fixture_contexts_have_the_empty_settings() {
+        // printf '{}' | sha256sum
+        const EMPTY: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let m = MetadataContext::new("put.admit", BTreeMap::new(), "text/csv");
+        let c = CandidateContext::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        let e = CommittedEvent::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        let r = MetadataContext::from_input("put.admit", &proto::MetadataInput::default());
+        for (json, digest) in [
+            (m.config_json(), m.config_digest()),
+            (c.config_json(), c.config_digest()),
+            (e.config_json(), e.config_digest()),
+            (r.config_json(), r.config_digest()),
+        ] {
+            assert_eq!((json, hex(digest).as_str()), ("{}", EMPTY));
+        }
+    }
 }

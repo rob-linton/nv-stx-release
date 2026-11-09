@@ -99,6 +99,23 @@ pub struct HelloAck {
     /// Digest of the host-call allowlist.
     #[prost(bytes = "vec", tag = "5")]
     pub allowlist_digest: Vec<u8>,
+    /// The binding's settings (WP-D2-02 slice 4); the worker refuses a `HELLO_ACK` without it.
+    #[prost(message, optional, tag = "6")]
+    pub config: Option<BindingConfig>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The binding's validated settings in `HELLO_ACK` (one per worker: it serves one binding generation, INV-EXT-29).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BindingConfig {
+    /// The settings as RFC 8785 (JCS) JSON, at most 32 KiB; `{}` for a configless package.
+    #[prost(bytes = "vec", tag = "1")]
+    pub settings_json: Vec<u8>,
+    /// SHA-256 of `settings_json` (32 bytes), the receipts' `config_digest`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub config_digest: Vec<u8>,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,
