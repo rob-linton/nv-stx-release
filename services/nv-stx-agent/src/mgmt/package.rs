@@ -229,8 +229,25 @@ pub(crate) struct PackageHost {
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
+    /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
+    /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
+    helper: (PathBuf, PathBuf, std::time::Duration),
     inner: Mutex<Inner>,
 }
+
+/// What one installation step holds (S1.7 PR-2, `super::installations`): the operation store and served staged
+/// records (`inner`), the mode read under the development-mode read lock, and the host journal, taken in that order
+/// (`crate::devmode` "Lock order"), so no other change lands between the step's checks and its batch.
+pub(crate) struct InstallTxn<'a> {
+    pub(crate) journal: &'a mut (dyn Journal + 'static),
+    pub(crate) ops: &'a mut OperationStore,
+    pub(crate) staged: &'a HashMap<[u8; 32], StagedArtifactRecord>,
+    pub(crate) mode: ModeState,
+    pub(crate) now_unix_ms: u64,
+}
+
+/// How long an installation waits for one helper result in production.
+const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// What `GET /v1/system/config` needs besides the packages store (WP-D1-03 T6a, the channel's `observe` route).
 pub(crate) struct ChannelConfig {
@@ -304,7 +321,7 @@ struct Upload {
 
 /// Whether a staged record of `mode` at `epoch` is eligible under the node's `now` (S1.8 task 7, ruling R2): a
 /// production-verified one always; a development-verified one only in `Development` at its own epoch.
-fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
+pub(crate) fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
     match mode {
         Mode::Production => true,
         Mode::Development => {
@@ -744,6 +761,11 @@ impl PackageHost {
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
             channel_config: std::sync::OnceLock::new(),
+            helper: (
+                PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
+                PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
+                HELPER_WAIT,
+            ),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -1571,6 +1593,55 @@ impl PackageHost {
         self.upgrade_sources = sources;
         self.updater_queue = queue;
         self
+    }
+
+    /// An installation's helper queue, results directory and wait for one result (a test's own; S1.7 PR-2).
+    #[cfg(test)]
+    pub(crate) fn with_helper(
+        mut self,
+        queue: PathBuf,
+        results: PathBuf,
+        wait: std::time::Duration,
+    ) -> Self {
+        self.helper = (queue, results, wait);
+        self
+    }
+
+    /// Where an installation queues its helper requests, where it reads their results, and how long it waits.
+    pub(crate) fn helper(&self) -> (&Path, &Path, std::time::Duration) {
+        (&self.helper.0, &self.helper.1, self.helper.2)
+    }
+
+    /// Runs one installation step `f` over [`InstallTxn`]: `inner`, then the development-mode read lock (a store
+    /// without one reads the journal's persisted mode under the journal's lock), then the journal.
+    ///
+    /// # Errors
+    /// `ERR_DEPENDENCY_UNAVAILABLE` when the journal or its mode cannot be read; otherwise `f`'s.
+    pub(crate) fn install_txn<T>(
+        &self,
+        f: impl FnOnce(InstallTxn<'_>) -> Result<T, ErrorCode>,
+    ) -> Result<T, ErrorCode> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let held = self.devmode.as_ref().map(|d| d.read());
+        let mut j = self
+            .journal
+            .lock()
+            .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        let mode = match held.as_deref() {
+            Some(s) => *s,
+            None => crate::identity_floors::persisted_mode(j.frames())
+                .map(|(mode, epoch)| ModeState { mode, epoch })
+                .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?,
+        };
+        let now_unix_ms = self.wall_now_ms();
+        f(InstallTxn {
+            journal: &mut *j,
+            ops: &mut inner.ops,
+            staged: &inner.staged,
+            mode,
+            now_unix_ms,
+        })
     }
 
     /// The core upgrade's sources (the plan checks' and the restart reconciliation's).

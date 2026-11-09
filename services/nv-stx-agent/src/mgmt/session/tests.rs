@@ -904,10 +904,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 33 = WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
+    // 34 = S1.7 PR-2's POST /v1/system/plugin-installations (33 + 1; without a key it answers its documented 400)
+    // beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3), S4.2 c's POST /v1/search (30), S5c's GET
     // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 33, "the routes this host serves: {ops:?}");
+    assert_eq!(ops.len(), 34, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -3027,7 +3028,8 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
             others.push(r);
         }
     }
-    assert_eq!(table.len(), 6);
+    // 7: S1.7 PR-2's installation create needs the packages store too
+    assert_eq!(table.len(), 7);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);

@@ -354,6 +354,115 @@ impl HelperRequest {
     pub fn file_name(&self) -> String {
         format!("{}.json", self.request_id)
     }
+
+    /// The request's JSON bytes, as [`HelperRequest::parse`] reads them (keys in a fixed order; no `instance_token`
+    /// member when absent).
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        use serde_json::Value;
+        // #1808's body (nv-stx7), with the S1.7 verbs: PR-1 made `HelperAction` three variants, so the `UnitControl`
+        // arm is #1808's destructuring and the other two arms are the shapes `parse` reads
+        let mut action = serde_json::Map::new();
+        match &self.action {
+            HelperAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token,
+            } => {
+                action.insert("verb".into(), Value::String("unit_control".into()));
+                action.insert("unit".into(), Value::String(unit.as_str().into()));
+                action.insert("op".into(), Value::String(op.as_str().into()));
+                action.insert(
+                    "expected_release".into(),
+                    Value::String(expected_release.to_string()),
+                );
+                if let Some(t) = instance_token {
+                    action.insert("instance_token".into(), Value::String(t.clone()));
+                }
+            }
+            HelperAction::InstallRelease { artifact } => {
+                action.insert("verb".into(), Value::String("install_release".into()));
+                action.insert("artifact".into(), Value::String(artifact.to_string()));
+            }
+            HelperAction::ActivateGeneration {
+                target: ActivationTarget::Installation(instance),
+                artifact,
+                generation,
+            } => {
+                let mut target = serde_json::Map::new();
+                target.insert(
+                    "installation".into(),
+                    Value::String(instance.as_str().into()),
+                );
+                action.insert("verb".into(), Value::String("activate_generation".into()));
+                action.insert("target".into(), Value::Object(target));
+                action.insert("artifact".into(), Value::String(artifact.to_string()));
+                action.insert("generation".into(), Value::from(*generation));
+            }
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("schema".into(), Value::String(REQUEST_SCHEMA.into()));
+        m.insert(
+            "request_id".into(),
+            Value::String(self.request_id.to_string()),
+        );
+        m.insert("node_id".into(), Value::String(self.node_id.to_string()));
+        m.insert("journal_seq".into(), Value::from(self.journal_seq));
+        m.insert(
+            "expected_development_epoch".into(),
+            Value::from(self.expected_development_epoch.get()),
+        );
+        m.insert("action".into(), Value::Object(action));
+        Value::Object(m).to_string().into_bytes()
+    }
+}
+
+/// Puts `req` in the helper queue `queue` (SEAM-19 §3.6 step 1, after the caller persisted the authorizing journal
+/// record): `<request_id>.json.tmp` created new with mode 0600, written and `fsync`ed, renamed to `<request_id>.json`,
+/// then the directory `fsync`ed. The helper's `nv-stx-helper.path` fires on the rename; a `.json.tmp` is never taken.
+///
+/// # Errors
+/// The I/O error. A failed write, `fsync` or rename removes the `.json.tmp` before returning.
+pub fn enqueue(queue: &std::path::Path, req: &HelperRequest) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let name = req.file_name();
+    let tmp = queue.join(format!("{name}.tmp"));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let placed = f
+        .write_all(&req.to_json())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, queue.join(&name))
+        });
+    if let Err(e) = placed {
+        // nv-stx4's SEAM-19 condition on #1808: a stray `.json.tmp` would keep `DirectoryNotEmpty=` firing the
+        // helper until the path unit's start limit stops it serving every request, so it is removed on any failure
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::File::open(queue)?.sync_all()
+}
+
+/// The `outcome`, `code` and `detail` of a result file's bytes (`HelperResult::to_json`'s form), or `None` for
+/// anything else.
+#[must_use]
+pub fn read_result(bytes: &[u8]) -> Option<(Outcome, Option<String>, String)> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let outcome = match v.get("outcome")?.as_str()? {
+        "executed" => Outcome::Executed,
+        "refused" => Outcome::Refused,
+        _ => return None,
+    };
+    let code = v.get("code").and_then(|c| c.as_str()).map(str::to_owned);
+    let detail = v.get("detail")?.as_str()?.to_owned();
+    Some((outcome, code, detail))
 }
 
 /// What the helper did with a request.
@@ -436,6 +545,80 @@ mod tests {
 
     fn parse(v: &serde_json::Value) -> Result<HelperRequest, RequestInvalid> {
         HelperRequest::parse(&serde_json::to_vec(v).unwrap())
+    }
+
+    /// nv-stx4's SEAM-19 condition on #1808: `enqueue` places exactly `<id>.json`, 0600; when the request cannot be
+    /// placed (here the rename fails, `<id>.json` being a directory) it errors and leaves no `.json.tmp` behind.
+    #[test]
+    fn enqueue_places_the_request_or_leaves_no_tmp() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let r = parse(&doc()).unwrap();
+        let dir = std::env::temp_dir().join(format!("nvstx-enqueue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        enqueue(&dir, &r).unwrap();
+        assert_eq!(names(), [r.file_name()]);
+        let m = std::fs::metadata(dir.join(r.file_name())).unwrap();
+        assert_eq!(m.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(std::fs::read(dir.join(r.file_name())).unwrap(), r.to_json());
+        std::fs::remove_file(dir.join(r.file_name())).unwrap();
+        std::fs::create_dir(dir.join(r.file_name())).unwrap();
+        assert!(enqueue(&dir, &r).is_err());
+        assert_eq!(names(), [r.file_name()]);
+        assert!(dir.join(r.file_name()).is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// WP-D3-07 slice 4d: what the agent writes is what the helper reads, byte for byte after a round trip, and the
+    /// result reader reads what the helper writes.
+    #[test]
+    fn to_json_round_trips_through_parse_and_results_read_back() {
+        let r = parse(&doc()).unwrap();
+        let again = HelperRequest::parse(&r.to_json()).unwrap();
+        assert_eq!(again, r);
+        assert_eq!(again.to_json(), r.to_json());
+        let res = HelperResult {
+            request_id: r.request_id,
+            outcome: Outcome::Refused,
+            code: Some("DEP_HELPER_REFUSED".into()),
+            detail: "why".into(),
+        };
+        assert_eq!(
+            read_result(&res.to_json()),
+            Some((
+                Outcome::Refused,
+                Some("DEP_HELPER_REFUSED".into()),
+                "why".into()
+            ))
+        );
+        assert_eq!(read_result(br#"{"outcome":"maybe","detail":""}"#), None);
+    }
+
+    /// S1.7 PR-2: the agent's `install_release` and `activate_generation` requests are the bytes `parse` reads back to
+    /// the same request, with the wire shapes of the module doc (the oracle is the hand-written JSON, not `to_json`).
+    #[test]
+    fn s17_install_verbs_round_trip_through_parse() {
+        let digest = format!("sha256:{}", "cd".repeat(32));
+        for action in [
+            json!({"verb": "install_release", "artifact": digest}),
+            json!({"verb": "activate_generation", "target": {"installation": "cp-023"},
+                   "artifact": digest, "generation": 4}),
+        ] {
+            let mut d = doc();
+            d["action"] = action.clone();
+            let r = parse(&d).unwrap();
+            let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+            assert_eq!(wire, d, "{action}");
+            assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        }
     }
 
     #[test]

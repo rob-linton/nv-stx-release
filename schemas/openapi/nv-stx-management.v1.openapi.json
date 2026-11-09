@@ -294,6 +294,40 @@
         "required": ["status"],
         "type": "object"
       },
+      "InstallationAccepted": {
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": ["installation_id", "operation", "warnings"],
+        "type": "object"
+      },
+      "InstallationCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
+        "properties": {
+          "desired_state": { "type": "string" },
+          "expected_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "initial_config": { "description": "Refused (unsupported_feature)" },
+          "release": {
+            "additionalProperties": false,
+            "properties": {
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+              "package_id": { "description": "Refused (unsupported_feature): registration is not served" },
+              "release_id": { "description": "Refused (unsupported_feature): registration is not served" }
+            },
+            "required": ["artifact_digest"],
+            "type": "object"
+          },
+          "resources": { "description": "Refused (unsupported_feature)" },
+          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+        },
+        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -662,7 +696,7 @@
           "finished_at": { "format": "date-time", "type": "string" },
           "id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "initiated_by": { "type": "string" },
-          "kind": { "enum": ["upload_complete"], "type": "string" },
+          "kind": { "enum": ["upload_complete", "plugin_installation"], "type": "string" },
           "origin": {
             "enum": ["http_node", "http_cluster", "local_socket", "console_channel", "recovery"],
             "type": "string"
@@ -2001,6 +2035,60 @@
           "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/system/plugin-installations": {
+      "post": {
+        "operationId": "system.plugin_installations.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/InstallationCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationAccepted" } }
+            },
+            "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.create",
+        "x-nv-stx-async": "plugin_installation",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
     },
     "/v1/system/plugin-packages/uploads": {
       "post": {
