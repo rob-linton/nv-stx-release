@@ -101,9 +101,16 @@ pub enum S3OperationId {
     /// creates a principal in the endpoint's namespace with its first S3 credential, for the namespace owner only. The
     /// SEAM-07 §3.8/§3.9 rows are owed in lane nv-stx's docs PR.
     CreateTenantPrincipal,
+    /// 56 (WP-D2-05 task 2 PR-2, pilot allocation): `POST /{bucket}?x-nv-stx-destination-grants=<release digest>`, an
+    /// nv-stx extension of the S3 surface: the bucket's owner grants one extension release the right to write derived
+    /// output into the bucket (SEAM-14 §3.16). The SEAM-07 §3.8/§3.9 rows are owed in lane nv-stx's docs PR.
+    CreateDestinationGrant,
+    /// 57 (WP-D2-05 task 2 PR-2, pilot allocation): `DELETE /{bucket}?x-nv-stx-destination-grant=<grant ID>`, its
+    /// revoke, likewise the bucket owner's alone.
+    RevokeDestinationGrant,
 }
 
-const CODES: [(S3OperationId, u16); 41] = [
+const CODES: [(S3OperationId, u16); 43] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -145,6 +152,8 @@ const CODES: [(S3OperationId, u16); 41] = [
     (S3OperationId::PutBucketNotificationConfiguration, 53),
     (S3OperationId::GetBucketNotificationConfiguration, 54),
     (S3OperationId::CreateTenantPrincipal, 55),
+    (S3OperationId::CreateDestinationGrant, 56),
+    (S3OperationId::RevokeDestinationGrant, 57),
 ];
 
 impl S3OperationId {

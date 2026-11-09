@@ -3,16 +3,17 @@
 //! colocated development KMS agree on `nvkms/1`, `kms-mtls-v1` and the lease, with nothing stubbed on either side.
 //!
 //! The bed, per test: a fresh state directory written by the development genesis (`src/test_fixtures.rs`, the same
-//! fixture `serve`'s in-crate tests use, included here with `src/dev_state.rs` by `#[path]`), a real development root
-//! (`nv_stx_identity::cert::dev_root::DevRoot`) issuing the KMS leaf (`role/kms` on the genesis node) and the storage
-//! client leaf, and the binary (`CARGO_BIN_EXE_nv-stx-kms`) started with `serve`'s own command line, ready once it sends
-//! `READY=1` on a test-owned `NOTIFY_SOCKET`.
+//! fixture `serve`'s in-crate tests use, included here by `#[path]`: the unseal manifest and the SEAM-22 state store), a
+//! real development root (`nv_stx_identity::cert::dev_root::DevRoot`) issuing the KMS leaf (`role/kms` on the genesis
+//! node) and the storage client leaf, and the binary (`CARGO_BIN_EXE_nv-stx-kms`) started with `serve`'s own command
+//! line, its officer share on an inherited descriptor (`--share-fd 3`, opened by the shell that execs it; SEAM-22
+//! INV-KMS-13), ready once it sends `READY=1` on a test-owned `NOTIFY_SOCKET`.
 //!
-//! Oracles: the genesis's IDs (what the state files serve loads say), the IANA code points of the negotiated TLS
-//! values, SEAM-15 §3.11.1's deadline formula on a manual `CLOCK_BOOTTIME`, and serve's lease log as serve itself
-//! reports it: each grant's `AuthorityStamp` commit index is one past the leases serve has recorded
-//! (`DevView::applying`), so a first grant at index 1 proves serve recorded no lease before it. The binary installs no
-//! tracing subscriber, so its log lines are not an observable here.
+//! Oracles: the genesis's IDs (what the store serve unseals holds), the IANA code points of the negotiated TLS values,
+//! SEAM-15 §3.11.1's deadline formula on a manual `CLOCK_BOOTTIME`, and serve's entry log as serve itself reports it:
+//! each grant's `AuthorityStamp` commit index is one past the last entry applied, genesis's entries included, and a
+//! refusal applies none, so a first grant at the entry after genesis's proves serve recorded no lease before it. The
+//! binary installs no tracing subscriber, so its log lines are not an observable here.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,9 +21,6 @@
     clippy::indexing_slicing
 )] // test code
 
-#[allow(dead_code)]
-#[path = "../src/dev_state.rs"]
-mod dev_state;
 #[allow(dead_code)]
 #[path = "../src/test_fixtures.rs"]
 mod test_fixtures;
@@ -54,14 +52,28 @@ use nv_stx_types::id::{InstanceId, KeyId, NodeId};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CertificateError, Error as TlsError};
 
-use test_fixtures::{Fixture, Scratch, genesis, pem, random16, write_file};
+use test_fixtures::{DEV, Fixture, Genesis, Scratch, genesis, pem, random16, write_file};
 
 /// IANA code points (RFC 8446 B.4; draft-ietf-tls-ecdhe-mlkem): the only values `hybrid-kms@1` admits.
 const TLS13: u16 = 0x0304;
 const TLS_AES_256_GCM_SHA384: u16 = 0x1302;
 const X25519MLKEM768: u16 = 0x11EC;
-/// The development policy's longest lease (`src/dev_state.rs` module docs: "at most 900 s").
+/// The development policy's longest lease (the genesis policy's `max_ttl_ms`, `src/test_fixtures.rs`).
 const POLICY_MAX_TTL_MS: u32 = 900_000;
+/// The entries the development genesis applies (`src/test_fixtures.rs` `populate_store`: entries 1..=8, then 9 and 10
+/// to add version 2 and revoke version 1).
+fn genesis_entries(g: Genesis) -> u64 {
+    if g.revoke_v1 { 10 } else { 8 }
+}
+/// The store's revocation sequence after genesis: one revocation with `revoke_v1`, none without.
+fn genesis_revocation_seq(g: Genesis) -> u64 {
+    u64::from(g.revoke_v1)
+}
+/// The development genesis with version 1 revoked and version 2 active.
+const REVOKED_V1: Genesis = Genesis {
+    revoke_v1: true,
+    ..DEV
+};
 /// SEAM-15 §3.11.1: `drift_margin_ms = max(1 000, ttl_ms / 1 000)`.
 fn drift_margin_ms(ttl_ms: u32) -> u64 {
     (u64::from(ttl_ms) / 1_000).max(1_000)
@@ -153,6 +165,10 @@ fn group_name(gid: u32) -> String {
 struct Bed {
     scratch: Scratch,
     fixture: Fixture,
+    /// The last entry genesis applied: serve's next grant is the entry after it.
+    applied: u64,
+    /// The store's revocation sequence, which the client's HELLO reports as its own.
+    revocation_seq: u64,
     root: DevRoot,
     socket: PathBuf,
     client_chain: Vec<CertificateDer<'static>>,
@@ -160,8 +176,8 @@ struct Bed {
     _serve: Serve,
 }
 
-/// A genesis'd state with `versions`, the development root's leaves, and `nv-stx-kms serve` bound and ready.
-fn bed(tag: &str, versions: &[&str]) -> Bed {
+/// A genesis'd state store (`g`), the development root's leaves, and `nv-stx-kms serve` unsealed, bound and ready.
+fn bed(tag: &str, g: Genesis) -> Bed {
     let scratch = Scratch::new(tag);
     let dir = scratch.0.clone();
     let mkdir = |name: &str| {
@@ -170,12 +186,16 @@ fn bed(tag: &str, versions: &[&str]) -> Bed {
         p
     };
     let state_dir = mkdir("state");
-    let fixture = genesis(&state_dir, versions, 1);
+    let fixture = genesis(&state_dir, g);
     let ausk_public = dir.join("ausk.pub");
     write_file(&ausk_public, &fixture.ausk_public, 0o644);
+    // the officer share (the development genesis is 1-of-1), outside the state directory, 0600
+    assert_eq!(fixture.shares.len(), 1, "harness: a 1-of-1 genesis");
+    let share = dir.join("share-0");
+    write_file(&share, &fixture.shares[0], 0o600);
     // the KMS leaf names the genesis node's role/kms identity; the client leaf is storage on the same node
     let root = DevRoot::create(&dir.join("dev-identity"), IssueTime(now_s())).unwrap();
-    let node = NodeId::from_bytes(fixture.node()).unwrap();
+    let node = NodeId::from_bytes(fixture.node).unwrap();
     let (kms_leaf, kms_key) = dev_leaf(&root, &node, ServiceRole::Kms);
     let (client_leaf, client_key) = dev_leaf(&root, &node, ServiceRole::Storage);
     let cert_chain = dir.join("chain.pem");
@@ -207,12 +227,19 @@ fn bed(tag: &str, versions: &[&str]) -> Bed {
         .unwrap();
     // this process's uid and gid, as the kernel records them on a directory it created
     let own = fs::metadata(&dir).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_nv-stx-kms"))
+    // SEAM-22 INV-KMS-13: the share reaches serve only on an inherited descriptor, never as an argument: the shell
+    // opens the share file onto descriptor 3 and execs the binary in its place (as tests/backup_export_cli.rs does)
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"share=$1; shift; exec "$0" "$@" 3<"$share""#)
+        .arg(env!("CARGO_BIN_EXE_nv-stx-kms"))
+        .arg(&share)
         .arg("serve")
         .arg("--state-dir")
         .arg(&state_dir)
         .arg("--ausk-public")
         .arg(&ausk_public)
+        .args(["--share-fd", "3"])
         .args(["--separation", "dpu"])
         .arg("--cert-chain")
         .arg(&cert_chain)
@@ -261,6 +288,8 @@ fn bed(tag: &str, versions: &[&str]) -> Bed {
     Bed {
         scratch,
         fixture,
+        applied: genesis_entries(g),
+        revocation_seq: genesis_revocation_seq(g),
         root,
         socket,
         client_chain: vec![client_leaf.cert_der],
@@ -271,7 +300,7 @@ fn bed(tag: &str, versions: &[&str]) -> Bed {
 
 impl Bed {
     fn node(&self) -> NodeId {
-        NodeId::from_bytes(self.fixture.node()).unwrap()
+        NodeId::from_bytes(self.fixture.node).unwrap()
     }
 
     /// The client pinned to this bed's root and the genesis node's `role/kms` identity, dialling serve.
@@ -292,24 +321,24 @@ impl Bed {
     fn hello(&self, role: KmsClientRole) -> HelloParams {
         let f = &self.fixture;
         HelloParams {
-            scope: f.scope(),
+            scope: f.scope,
             role,
             node_id: self.node(),
-            instance_id: InstanceId::from_bytes(f.instance()).unwrap(),
+            instance_id: InstanceId::from_bytes(f.instance).unwrap(),
             instance_generation: 1,
             admission_result: b"development-admission".to_vec(),
             node_mode: NODE_MODE_DEVELOPMENT,
             development_epoch: 1,
             software_digest: [7u8; 32],
             purposes: vec![KeyPurpose::ObjectRecord],
-            last_revocation_seq: 1,
+            last_revocation_seq: self.revocation_seq,
             lb_ingress: vec![],
         }
     }
 
     fn request(&self, selector: KeySelector, ttl_ms: u32) -> LeaseRequest {
         LeaseRequest::new(
-            self.fixture.domain(),
+            self.fixture.domain,
             selector,
             wrap_unwrap(),
             ReleaseMode::PrewrappedPool,
@@ -320,7 +349,7 @@ impl Bed {
 
     fn exact(&self, v: u64) -> KeySelector {
         KeySelector::Exact {
-            key_id: self.fixture.key_id(),
+            key_id: self.fixture.key_id,
             version: KeyVersion::new(v).unwrap(),
         }
     }
@@ -349,17 +378,19 @@ fn refused(r: Result<Lease, ClientError>) -> (KeyStatus, u32) {
 // tests
 
 /// ALLOW: a storage client acquires an `object-record` lease from serve. The lease names the genesis's authority,
-/// domain, key and its one active version, the requested ops and pool mode, the manifest's epoch as the stamp term,
-/// the genesis member and commit index 1 (serve's first recorded lease), policy generation 1 and revocation sequence 1;
-/// a TTL above the policy is clamped by serve to 900 s, and the deadline is the first send plus that TTL less the drift
-/// margin. The negotiated TLS is 1.3 / X25519MLKEM768 / TLS_AES_256_GCM_SHA384. A second lease on the same session is
-/// commit index 2: serve recorded the first. Positive control for the DENY tests' oracle: after that session closes, a
-/// fresh session (a new connect to the same serve) gets commit index 3, so serve's lease log spans sessions and "index 1
-/// on a fresh session" means serve recorded no lease before it.
+/// domain, key and its one active version, the requested ops and pool mode, the genesis store's term as the stamp term,
+/// the genesis member and the entry after genesis's (serve's first recorded lease), policy generation 1 and the
+/// store's revocation sequence 0; a TTL above the policy is clamped by serve to 900 s, and the deadline is the first
+/// send plus that TTL less the drift margin. The negotiated TLS is 1.3 / X25519MLKEM768 / TLS_AES_256_GCM_SHA384. A
+/// second lease on the same session is the entry after that: serve recorded the first. Positive control for the DENY
+/// tests' oracle: after that session closes, a fresh session (a new connect to the same serve) gets the entry after
+/// both, so serve's entry log spans sessions and "the entry after genesis's on a fresh session" means serve recorded no
+/// lease before it.
 #[test]
 fn e2e_storage_client_acquires_a_lease_from_serve() {
-    let b = bed("e2e-allow", &["active"]);
+    let b = bed("e2e-allow", DEV);
     let f = &b.fixture;
+    let base = b.applied;
     let c = clock();
     let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
     let n = s.negotiated();
@@ -368,24 +399,28 @@ fn e2e_storage_client_acquires_a_lease_from_serve() {
         (TLS13, X25519MLKEM768, TLS_AES_256_GCM_SHA384)
     );
     assert!(n.pq_key_establishment && !n.resumed);
-    assert_eq!(s.authority_id(), f.ids[0].as_slice());
+    assert_eq!(s.authority_id(), f.authority.as_slice());
 
     let requested = 1_200_000;
     let mut req = b.request(KeySelector::CurrentForWrite, requested);
     let lease = s.acquire(&mut req, [1u8; 32], &c).unwrap();
     let key = lease.key();
-    assert_eq!(key.authority().as_bytes(), &f.ids[0]);
-    assert_eq!(*key.domain(), f.domain());
-    assert_eq!(key.key_id().as_bytes(), &f.ids[8]);
+    assert_eq!(key.authority().as_bytes(), &f.authority);
+    assert_eq!(*key.domain(), f.domain);
+    assert_eq!(*key.key_id(), f.key_id);
     assert_eq!(key.version().get(), 1);
     assert_eq!(lease.ops(), wrap_unwrap());
     assert_eq!(lease.mode(), ReleaseMode::PrewrappedPool);
     let stamp = lease.stamp();
-    assert_eq!(stamp.term(), 1, "the genesis manifest's epoch");
-    assert_eq!(stamp.member_id().as_bytes(), &f.ids[1]);
-    assert_eq!(stamp.commit_index(), 1, "serve's first recorded lease");
+    assert_eq!(stamp.term(), 1, "the genesis store's term");
+    assert_eq!(stamp.member_id().as_bytes(), &f.member);
+    assert_eq!(
+        stamp.commit_index(),
+        base + 1,
+        "serve's first recorded lease"
+    );
     assert_eq!(lease.policy_generation(), 1);
-    assert_eq!(lease.revocation_seq(), 1);
+    assert_eq!(lease.revocation_seq(), 0, "the store's revocation sequence");
     assert_eq!(lease.version_state(), VERSION_STATE_ACTIVE);
     // the deadline: anchored at the first send, the smaller of the granted and requested TTL, less the drift margin
     assert_eq!(
@@ -408,7 +443,11 @@ fn e2e_storage_client_acquires_a_lease_from_serve() {
     let second = s
         .acquire(&mut b.request(b.exact(1), 600_000), [1u8; 32], &c)
         .unwrap();
-    assert_eq!(second.stamp().commit_index(), 2, "serve recorded the first");
+    assert_eq!(
+        second.stamp().commit_index(),
+        base + 2,
+        "serve recorded the first"
+    );
     assert_ne!(second.lease_id(), lease.lease_id());
     assert_eq!(second.ttl_ms(), 600_000);
 
@@ -417,8 +456,8 @@ fn e2e_storage_client_acquires_a_lease_from_serve() {
     let third = b.acquire_once(KeySelector::CurrentForWrite).unwrap();
     assert_eq!(
         third.stamp().commit_index(),
-        3,
-        "serve's lease log spans sessions"
+        base + 3,
+        "serve's entry log spans sessions"
     );
     assert_ne!(third.lease_id(), second.lease_id());
 }
@@ -426,10 +465,10 @@ fn e2e_storage_client_acquires_a_lease_from_serve() {
 /// DENY, decided by serve: requests the client's role filter passes (storage, `object-record`, WRAP|UNWRAP) but serve's
 /// state refuses: a revoked version is `KEY_REVOKED` and a key ID the store does not hold is `KEY_UNAVAILABLE`, each
 /// with serve's `ErrorStatus` (`ERR_UNKNOWN_CODE` until the KEY domain is registered; a client-filter refusal carries
-/// code 0). PRESERVE: the active version is granted, at commit index 1: the refusals recorded no lease.
+/// code 0). PRESERVE: the active version is granted, at the entry after genesis's: the refusals recorded no lease.
 #[test]
 fn e2e_serve_refuses_what_the_policy_denies() {
-    let b = bed("e2e-deny-policy", &["revoked", "active"]);
+    let b = bed("e2e-deny-policy", REVOKED_V1);
     // the client filter allows the request: the refusals below can only be serve's
     ClientRoleFilter::new(KmsClientRole::Storage, &[])
         .unwrap()
@@ -450,15 +489,19 @@ fn e2e_serve_refuses_what_the_policy_denies() {
     // PRESERVE
     let granted = b.acquire_once(b.exact(2)).unwrap();
     assert_eq!(granted.key().version().get(), 2);
-    assert_eq!(granted.stamp().commit_index(), 1, "no lease was recorded");
+    assert_eq!(
+        granted.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
 }
 
 /// DENY: a client pinned to another node's `role/kms` URI, or to another development root, refuses serve's leaf in
 /// the handshake (`NotValidForName`, `BadSignature`), so no frame is sent. Serve recorded no lease: the PRESERVE
-/// session with the right pin acquires at commit index 1.
+/// session with the right pin acquires at the entry after genesis's.
 #[test]
 fn e2e_client_refuses_a_serve_with_the_wrong_identity() {
-    let b = bed("e2e-deny-identity", &["active"]);
+    let b = bed("e2e-deny-identity", DEV);
     let hello = || b.hello(KmsClientRole::Storage);
     // another node's kms identity under the right root
     let other_node = NodeId::from_bytes(random16()).unwrap();
@@ -487,15 +530,19 @@ fn e2e_client_refuses_a_serve_with_the_wrong_identity() {
     }
     // PRESERVE
     let granted = b.acquire_once(KeySelector::CurrentForWrite).unwrap();
-    assert_eq!(granted.stamp().commit_index(), 1, "no lease was recorded");
+    assert_eq!(
+        granted.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
 }
 
 /// DENY: an lb with no ingress purpose (SEAM-15 OD-KEY-04 (a)) never opens a session: `connect` is
 /// `RoleConfig(LbWithoutIngress)` both at serve's socket and at a test-owned listener, which sees no connection. Serve
-/// recorded no lease: the PRESERVE storage session on the same bed acquires at commit index 1.
+/// recorded no lease: the PRESERVE storage session on the same bed acquires at the entry after genesis's.
 #[test]
 fn e2e_lb_without_ingress_never_reaches_serve() {
-    let b = bed("e2e-deny-lb", &["active"]);
+    let b = bed("e2e-deny-lb", DEV);
     let lb = || b.hello(KmsClientRole::Lb);
     let observer_path = b.scratch.0.join("observer.sock");
     let observer = UnixListener::bind(&observer_path).unwrap();
@@ -521,5 +568,9 @@ fn e2e_lb_without_ingress_never_reaches_serve() {
     }
     // PRESERVE
     let granted = b.acquire_once(KeySelector::CurrentForWrite).unwrap();
-    assert_eq!(granted.stamp().commit_index(), 1, "no lease was recorded");
+    assert_eq!(
+        granted.stamp().commit_index(),
+        b.applied + 1,
+        "no lease was recorded"
+    );
 }
