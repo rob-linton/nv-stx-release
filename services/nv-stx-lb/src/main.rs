@@ -63,14 +63,22 @@ const EXIT_USAGE: u8 = 64;
 const EXIT_SOFTWARE: u8 = session::EXIT_SOFTWARE;
 /// Configuration invalid: never restarted (`RestartPreventExitStatus=64 69 78`).
 const EXIT_CONFIG: u8 = 78;
-/// The wait between attempts to re-establish a storage session lost after READY.
+/// The first wait between attempts to re-establish a storage session lost after READY; each later wait doubles, up to
+/// [`SESSION_RETRY_MAX`].
 #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
 const SESSION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
-/// How long a storage session lost after READY may take to re-establish (#830 review MED-1). Past it (a rotated storage
-/// certificate, a storage that stays down) the lb withdraws READY (`STOPPING=1`) and exits 75, so its supervisor
-/// restarts it and READY is earned again, never READY and failing indefinitely. Every attempt is cut at this deadline.
+/// The longest wait between re-establish attempts (q81: a storage that comes back is served again within this).
 #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
-const SESSION_REESTABLISH_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const SESSION_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(8);
+/// One re-establish attempt is cut here, so a storage that accepts and never answers cannot stall the retries.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const SESSION_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a storage session lost after READY may stay down before the lb reports itself degraded (`STATUS=`, one
+/// ERROR). q81 (XO, 9 November 2026) replaced #830 review MED-1's exit 75 at this point: a restart left clients with
+/// refused connections for the outage, where a running lb answers each request a clean 503 with Retry-After and is
+/// served again, with no restart, as soon as the session forms.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const SESSION_DEGRADED_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// The storage sessions that carry META only, beside an exec pool of more than one session. Storage answers META on a
 /// session's own thread, so on a session shared with exec work a lookup waited behind that work (b1, c32 1 MiB PUT:
 /// `ReadPolicyState` 26 ms p50 / 109 ms p90 at the lb against a 5.7 ms serve, authorization 92 / 180 ms; with these,
@@ -203,7 +211,8 @@ fn start_client(_cfg: &config::LbConfig, _start: &Start) -> u8 {
 /// session's inputs, the `lb.s3` inputs and `NOTIFY_SOCKET`; a refusal is 78, before any HELLO or bind), then on the
 /// service runtime: the storage session (75 for no session, 70 for a local failure), the `lb.s3` bind (78 or 70), and
 /// only then `READY=1`. After READY: a stop signal is `STOPPING=1`, GOAWAY on the session, the listener closed, exit 0;
-/// a lost session is exit 75.
+/// with CP-021 a lost session is re-established in its place with no exit (q81), and in the zero-plugin build a lost
+/// session is exit 75.
 #[cfg(feature = "bed-file-identity")]
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let id = match loaded(cfg, start.session.uids) {
@@ -428,11 +437,15 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let (me, ins, params) = (&id, &inputs, &start.session);
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
-            // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place,
-            // retried each second until it forms, a stop arrives or SESSION_REESTABLISH_BUDGET is spent (then READY is
-            // withdrawn and the lb exits 75); its place is passed over meanwhile and the other sessions keep serving.
-            // A stop still ends the lb (exit 0).
+            // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
+            // its place is passed over meanwhile and the other sessions keep serving. q81 (XO, 9 November 2026: during
+            // an outage clients get a clean S3 503 with Retry-After, never a refused connection): the retries never
+            // end and the lb never exits for a storage that stays away. They back off from SESSION_RETRY to
+            // SESSION_RETRY_MAX; past SESSION_DEGRADED_AFTER the lb reports itself degraded (`STATUS=`, one ERROR) and
+            // lb.s3 stays open, answering 503, until the session forms again. A stop still ends the lb (exit 0).
+            let note = &notifier;
             let supervise = async move {
+                let mut degraded = false;
                 loop {
                     let (i, held) = std::future::poll_fn(|cx| {
                         for (i, t) in tasks.iter_mut().enumerate() {
@@ -451,9 +464,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     })
                     .await;
                     let lost = match held {
-                        session::Held::Stopped => break (session::Held::Stopped, false),
+                        session::Held::Stopped => break session::Held::Stopped,
                         session::Held::Lost(e) if *stop_watch.borrow() => {
-                            break (session::Held::Lost(e), false);
+                            break session::Held::Lost(e);
                         }
                         session::Held::Lost(e) => e,
                     };
@@ -471,9 +484,10 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         session = i,
                         "storage session lost after READY: lb.s3 keeps serving and the session is re-established"
                     );
-                    // #830 review MED-1: bounded by SESSION_REESTABLISH_BUDGET; Err(true) is the budget spent,
-                    // Err(false) a stop
-                    let deadline = tokio::time::Instant::now() + SESSION_REESTABLISH_BUDGET;
+                    // q81: retried until it forms or a stop arrives (`None`), never given up; each attempt is cut at
+                    // SESSION_ATTEMPT_BUDGET so a storage that accepts and never answers cannot stall the retries
+                    let lost_at = tokio::time::Instant::now();
+                    let mut wait = SESSION_RETRY;
                     // a session with an exec place is re-formed as an exec session, a META-only one as META-only
                     let kind = if exec_at.is_some() {
                         session::SessionKind::Exec
@@ -482,31 +496,38 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     };
                     let again = loop {
                         tokio::select! {
-                            r = session::establish_as(me, ins, params, kind) => match r {
-                                Ok(r) => break Ok(r),
-                                Err(e) => e.log("re-establish"),
+                            r = tokio::time::timeout(
+                                SESSION_ATTEMPT_BUDGET,
+                                session::establish_as(me, ins, params, kind),
+                            ) => match r {
+                                Ok(Ok(r)) => break Some(r),
+                                Ok(Err(e)) => e.log("re-establish"),
+                                Err(_) => tracing::warn!(
+                                    session = i,
+                                    budget_s = SESSION_ATTEMPT_BUDGET.as_secs(),
+                                    "a storage session re-establish attempt timed out"
+                                ),
                             },
-                            _ = stop_watch.wait_for(|s| *s) => break Err(false),
-                            () = tokio::time::sleep_until(deadline) => break Err(true),
+                            _ = stop_watch.wait_for(|s| *s) => break None,
                         }
-                        tokio::select! {
-                            () = tokio::time::sleep(SESSION_RETRY) => {}
-                            _ = stop_watch.wait_for(|s| *s) => break Err(false),
-                            () = tokio::time::sleep_until(deadline) => break Err(true),
-                        }
-                    };
-                    let r = match again {
-                        Ok(r) => r,
-                        Err(false) => break (session::Held::Stopped, false),
-                        Err(true) => {
+                        if !degraded && lost_at.elapsed() >= SESSION_DEGRADED_AFTER {
+                            degraded = true;
                             tracing::error!(
                                 session = i,
-                                budget_s = SESSION_REESTABLISH_BUDGET.as_secs(),
-                                "storage session not re-established within its budget: READY withdrawn (STOPPING=1), \
-                                 exit 75 for a supervisor restart"
+                                after_s = SESSION_DEGRADED_AFTER.as_secs(),
+                                "storage session not re-established: lb degraded, lb.s3 stays open and answers 503 \
+                                 (Retry-After) while the session is retried"
                             );
-                            break (session::Held::Lost(session::SessionError::Timeout), true);
+                            notify_status(note, "degraded: storage session down, lb.s3 answers 503 while it is re-established");
                         }
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {}
+                            _ = stop_watch.wait_for(|s| *s) => break None,
+                        }
+                        wait = wait.saturating_mul(2).min(SESSION_RETRY_MAX);
+                    };
+                    let Some(r) = again else {
+                        break session::Held::Stopped;
                     };
                     let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                     if let Some(x) = exec_at {
@@ -519,6 +540,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         *slot = tokio::spawn(t);
                     }
                     tracing::info!(session = i, "storage session re-established");
+                    if degraded {
+                        degraded = false;
+                        tracing::info!(session = i, "lb no longer degraded: storage session re-established");
+                        notify_status(note, "serving");
+                    }
                 }
             };
             let stop_all = async move {
@@ -527,18 +553,13 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             tokio::pin!(supervise, serving, stop_all);
             let mut stopping = false;
-            let (h, withdraw) = loop {
+            loop {
                 tokio::select! {
                     h = &mut supervise => break h,
                     never = &mut serving => match never {},
                     () = &mut stop_all, if !stopping => stopping = true,
                 }
-            };
-            if withdraw {
-                // per SEAM-19 §3.12, no READY without a session: STOPPING=1 withdraws it before the exit (75)
-                notify_stopping(&notifier);
             }
-            h
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {
@@ -568,6 +589,14 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
 fn notify_stopping(n: &nv_stx_runtime::notify::Notifier) {
     if let Err(e) = n.stopping() {
         tracing::warn!(error = %e, "STOPPING=1 cannot be sent");
+    }
+}
+
+/// `STATUS=` (SEAM-19 §3.12): the supervisor's view of a running lb (q81: degraded while a storage session is down).
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
+    if let Err(e) = n.status(status) {
+        tracing::warn!(error = %e, "STATUS= cannot be sent");
     }
 }
 
