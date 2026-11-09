@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use nv_stx_extension::rpc::proto::{self, has_unknown_critical};
 use nv_stx_extension::rpc::recv::{self, ReadError};
+use nv_stx_plugin_sdk_rt::proto as wp;
 use prost::Message;
 
 fn fixture_dir() -> PathBuf {
@@ -219,6 +220,56 @@ fn ct_ext_21_message_golden_fixtures() {
                 }
                 (s, c)
             }
+            // WP-D2-02 slice 3: the host-call pair; the worker's mirror encodes the same values to the same bytes
+            "HostCall" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x000B)
+                );
+                let r = proto::LogRecord::decode(m.args.as_slice()).unwrap();
+                assert_eq!((r.level, r.message.as_str()), (3, "row 7 accepted"));
+                assert_eq!(
+                    r.fields
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect::<Vec<_>>(),
+                    [("rows", "7")]
+                );
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::LogRecord {
+                        level: r.level,
+                        message: r.message.clone(),
+                        fields: r.fields.clone(),
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            "HostResult" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                let want = match f.name.as_str() {
+                    "host-result-ok.hex" => "",
+                    "host-result-denied.hex" => "EXT_CAPABILITY_DENIED",
+                    n => panic!("{n}: unexpected HostResult fixture"),
+                };
+                assert_eq!((m.status.as_str(), m.value.len()), (want, 0), "{}", f.name);
+                let w = wp::HostResult {
+                    status: want.to_owned(),
+                    ..Default::default()
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             other => panic!("{}: unknown message {other}", f.name),
         };
         assert_eq!(same, f.expect == "ok", "{}: round trip", f.name);
@@ -314,6 +365,24 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                     (Some(R::Ack(_)), Some(recv::ResultView::Ack)) | (None, None) => {}
                     (p, r) => panic!("{}: prost {p:?}, reader {r:?}", f.name),
                 }
+                read += 1;
+            }
+            // WP-D2-02 slice 3: HOST_CALL, with its args borrowed as the bytes prost decodes
+            "HostCall" => {
+                let m = proto::HostCall::decode(f.bytes.as_slice()).unwrap();
+                let v = recv::read_host_call(&f.bytes).unwrap();
+                assert_eq!(
+                    (v.invocation_id, v.method, v.args),
+                    (m.invocation_id.as_slice(), m.method, m.args.as_slice()),
+                    "{}",
+                    f.name
+                );
+                assert_eq!(
+                    v.unknown_critical,
+                    has_unknown_critical(&m.extensions),
+                    "{}",
+                    f.name
+                );
                 read += 1;
             }
             _ => {}

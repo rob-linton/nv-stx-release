@@ -3,7 +3,8 @@
 //
 // nvwk/1 session and invocation bodies (SEAM-16 §3.12.2-§3.12.3). The 24-byte frame header carries the type; each
 // body below is the protobuf payload of one frame type. WP-M0-15 slice 2 covers the session frames and metadata
-// invocations. HOST_CALL, HOST_RESULT, INVOKE_EVENT, DATA and CREDIT bodies arrive with the dispatcher (WP-D1-07).
+// invocations. WP-D2-02 slice 3 adds HOST_CALL, HOST_RESULT and the `log` arguments; INVOKE_EVENT, DATA and CREDIT
+// bodies arrive with the dispatcher (WP-D1-07).
 //
 // Every frame body carries `extensions` (field 100, INV-EXT-75): an entry the receiver does not know is ignored
 // unless it is critical, and an unknown critical entry is a protocol violation.
@@ -141,5 +142,30 @@ message GoAway {
 message SessionError {
   string status = 1;  // an EXT_* code name
   string detail = 2;  // at most 256 bytes
+  map<string, Extension> extensions = 100;
+}
+
+// 0x18 HOST_CALL, worker -> broker, opens a new even stream that no earlier frame used; references the invocation in
+// flight (WP-D2-02 slice 3). Outside an invocation, with another invocation_id, or on a reused or odd stream it is a
+// protocol violation. The broker checks the method against the invocation's allowlist (SEAM-16 §3.12.4).
+message HostCall {
+  bytes invocation_id = 1;  // equals the in-flight Invoke's InvocationContext.invocation_id
+  uint32 method = 2;        // u16 range, SEAM-16 §3.12.4
+  bytes args = 3;           // the method's argument message, encoded (LogRecord for 0x000B)
+  map<string, Extension> extensions = 100;
+}
+
+// 0x19 HOST_RESULT, broker -> worker, terminal on the call's stream.
+message HostResult {
+  string status = 1;  // "" = OK; otherwise an EXT_* code name (as SessionError.status)
+  bytes value = 2;    // the method's result message, encoded; empty for log
+  map<string, Extension> extensions = 100;
+}
+
+// 0x000B log's args: at most 4 KiB encoded; at most 32 log calls per invocation.
+message LogRecord {
+  uint32 level = 1;                // 1 error, 2 warn, 3 info, 4 debug; anything else is refused
+  string message = 2;              // at most 1024 bytes, no Unicode Cc character (refused, not stripped)
+  map<string, string> fields = 3;  // at most 16 entries; key [a-z][a-z0-9_]{0,31}; value at most 256 bytes, no Cc
   map<string, Extension> extensions = 100;
 }

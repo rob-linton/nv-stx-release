@@ -318,6 +318,78 @@ fn ct_ext_84_a_critical_entry_within_the_cap_is_still_refused() {
     assert!(s.is_closed());
 }
 
+/// WP-D2-02 slice 3: a `HOST_CALL` is a worker message like the others. DENY: 17 entries are refused by the reader and,
+/// during an invocation, as a protocol violation. PRESERVE: 16 entries are read, and the call is answered (here
+/// `EXT_CAPABILITY_DENIED`, the default empty host policy) while the invocation goes on to its result.
+#[test]
+fn ct_ext_84_a_host_call_over_the_cap_is_refused() {
+    let call = |e: &BTreeLike| {
+        let mut m = bp::HostCall {
+            invocation_id: vec![1, 2, 3, 4],
+            method: 0x000B,
+            args: Vec::new(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        m.extend_from_slice(&e.bytes());
+        m
+    };
+    assert_eq!(
+        recv::read_host_call(&call(&ext(CAP + 1, false, None))),
+        Err(ReadError::TooManyExtensions)
+    );
+    assert_eq!(
+        recv::read_host_call(&call(&ext(CAP + 1, true, None))),
+        Err(ReadError::TooManyExtensions)
+    );
+    let at_cap = call(&ext(CAP, false, None));
+    let v = recv::read_host_call(&at_cap).unwrap();
+    assert_eq!(
+        (v.invocation_id, v.method, v.unknown_critical),
+        (&[1u8, 2, 3, 4][..], 0x000B, false)
+    );
+    let ctx = || bp::InvocationContext {
+        invocation_id: vec![1, 2, 3, 4],
+        ..Default::default()
+    };
+    let md = HookId::from_name("put.admit").unwrap();
+    // DENY through the session
+    let (r, sc) = start(vec![
+        frame(FrameType::Hello, 0, &hello(&ext(0, false, None))),
+        frame(FrameType::HostCall, 2, &call(&ext(CAP + 1, false, None))),
+    ]);
+    let mut s = r.unwrap();
+    let got = s.invoke(
+        md,
+        ctx(),
+        bp::MetadataInput::default(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(got, Err(ExtError::WorkerCrashed));
+    assert!(s.is_closed());
+    assert_eq!(sent_types(&sc).last(), Some(&FrameType::SessionError));
+    // PRESERVE: at the cap the call is answered and the invocation's DENY still arrives
+    let (r, sc) = start(vec![
+        frame(FrameType::Hello, 0, &hello(&ext(0, false, None))),
+        frame(FrameType::HostCall, 2, &at_cap),
+        frame(FrameType::InvokeResult, 1, &deny(&ext(0, false, None))),
+    ]);
+    let mut s = r.unwrap();
+    let got = s.invoke(
+        md,
+        ctx(),
+        bp::MetadataInput::default(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        got,
+        Ok(GateOutcome::Deny {
+            reason: BoundedReason::new("dataset-id metadata is required")
+        })
+    );
+    assert!(sent_types(&sc).contains(&FrameType::HostResult));
+}
+
 #[test]
 fn ct_ext_84_the_reader_allocates_nothing() {
     // a positive control first: the counter is live in this binary

@@ -8,6 +8,12 @@
 //! from the receive buffer by `recv` (SEAM-16 0.13): no copy, no `extensions` map, and a body with more than
 //! `recv::MAX_WORKER_EXTENSIONS` entries is a protocol violation (INV-EXT-76).
 //!
+//! While an invocation waits for its result, the worker may make host calls (WP-D2-02 slice 3): `HOST_CALL` on a new
+//! even stream naming the invocation in flight, checked against the session's host policy (`set_host_policy`; the
+//! default, an empty allowlist, denies every call) by a per-session `CallGate`, and answered with `HOST_RESULT`. The
+//! third denied call in a session ends it. Only 0x000B `log` is implemented; an allowed method without an
+//! implementation answers `EXT_UNSUPPORTED`. The invocation's deadline keeps running through its host calls.
+//!
 //! [DESIGN] After a timeout or a violation the session is closed and every later `invoke` fails with
 //! `EXT_WORKER_CRASHED`. The worker is replaced (supervisor, slice 3), so a late result can never be read as the
 //! answer to a later invocation. Peer credentials (`SO_PASSCRED`/`SCM_CREDENTIALS`, §3.12.1 check 2) arrive with
@@ -27,6 +33,7 @@ use super::frame::{
 use super::hello::{Agreed, BrokerOffer, HelloOffer, HelloRefusal, negotiate};
 use super::proto;
 use super::recv::{self, ReadError};
+use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
 use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_creds};
 
 /// Default `max_control_body` (SEAM-16 §3.12.3 step 5).
@@ -101,7 +108,45 @@ pub struct BrokerSession<T: Transport> {
     next_stream: u64,
     closed: bool,
     peer: ExpectedPeer,
+    /// The methods the worker's host calls may use (SEAM-16 §3.12.4); empty by default: every call is denied.
+    host_policy: Allowlist,
+    /// Counts this session's denied host calls; the third ends the session.
+    gate: CallGate,
+    /// The last even (worker) stream a `HOST_CALL` opened.
+    last_worker_stream: u64,
+    /// `log` calls in the invocation in flight.
+    host_logs: u32,
 }
+
+/// What a host call may know of the invocation in flight.
+struct InFlight {
+    hook: HookId,
+    invocation_id: Vec<u8>,
+    binding_set_generation: u64,
+}
+
+/// How a host call that passed the stream and invocation checks is answered.
+enum Answer {
+    /// `HOST_RESULT` with this outcome (`Err` is its status).
+    Reply(Result<(), ExtError>),
+    /// `HOST_RESULT` with this status, then the session ends (the third denial).
+    Terminate(ExtError),
+}
+
+/// Host method 0x000B `log` (SEAM-16 §3.12.4).
+const METHOD_LOG: u16 = 0x000B;
+/// The most an encoded `LogRecord` may be (§3.12.4: record ≤ 4 KiB).
+const LOG_MAX_RECORD: usize = 4096;
+/// The most bytes a log message may have.
+const LOG_MAX_MESSAGE: usize = 1024;
+/// The most fields a log record may carry.
+const LOG_MAX_FIELDS: usize = 16;
+/// The longest field key.
+const LOG_MAX_KEY: usize = 32;
+/// The most bytes a field value may have.
+const LOG_MAX_VALUE: usize = 256;
+/// The most `log` calls served per invocation (§3.12.4 "rate-limited").
+pub const LOG_CALLS_PER_INVOCATION: u32 = 32;
 
 enum Recv {
     /// The header and the message's length; the body is `buf[HEADER_LEN..len]`, read in place (INV-EXT-76).
@@ -134,6 +179,10 @@ impl<T: Transport> BrokerSession<T> {
             next_stream: 1,
             closed: false,
             peer: *peer,
+            host_policy: Allowlist::default(),
+            gate: CallGate::default(),
+            last_worker_stream: 0,
+            host_logs: 0,
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -204,6 +253,13 @@ impl<T: Transport> BrokerSession<T> {
         self.closed
     }
 
+    /// Sets the methods the worker's host calls may use: the allowlist of the `(binding generation, hook)` being
+    /// invoked (`Allowlist::compute`, SEAM-16 §3.12.4). Until it is set the allowlist is empty and every host call is
+    /// answered `EXT_CAPABILITY_DENIED`. The session's denial count is not reset.
+    pub fn set_host_policy(&mut self, allow: Allowlist) {
+        self.host_policy = allow;
+    }
+
     /// Runs one metadata gate with `deadline`. `Err` is a gate failure handled by the subscription's failure
     /// policy (fail closed): `EXT_HOOK_TIMEOUT`, `EXT_HOOK_ERROR` or `EXT_WORKER_CRASHED`.
     pub fn invoke(
@@ -247,6 +303,12 @@ impl<T: Transport> BrokerSession<T> {
         self.next_stream = self.next_stream.saturating_add(2);
         context.hook = u32::from(hook.code());
         context.deadline_ms = u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX);
+        let inflight = InFlight {
+            hook,
+            invocation_id: context.invocation_id.clone(),
+            binding_set_generation: context.binding_set_generation,
+        };
+        self.host_logs = 0;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
@@ -282,6 +344,8 @@ impl<T: Transport> BrokerSession<T> {
                 FrameType::InvokeResult if h.stream_id == stream => {
                     return self.outcome(n, map);
                 }
+                // A host call of the running handler; the invocation's deadline keeps running
+                FrameType::HostCall => self.host_call(h, n, &inflight)?,
                 FrameType::Pong | FrameType::Ping => {
                     // An unsolicited PONG (this session sends no PING yet) is harmless but must be well formed; a PING
                     // travels either way (§3.12.2) and is answered with its nonce while the result is awaited.
@@ -347,6 +411,70 @@ impl<T: Transport> BrokerSession<T> {
                 Err(ExtError::WorkerCrashed)
             }
         }
+    }
+
+    /// Serves one `HOST_CALL` of the invocation in flight: stream and invocation checks, the allowlist, then the
+    /// method. `Err` ends the invocation (the session is closed); a refused call is answered and the invocation goes
+    /// on.
+    fn host_call(&mut self, h: FrameHeader, n: usize, inv: &InFlight) -> Result<(), ExtError> {
+        // §3.12.2: HOST_CALL opens a new even (worker) stream that no earlier frame of the session used
+        if !h.stream_id.is_multiple_of(2) || h.stream_id <= self.last_worker_stream {
+            self.violation("HOST_CALL stream is not a new even stream");
+            return Err(ExtError::WorkerCrashed);
+        }
+        self.last_worker_stream = h.stream_id;
+        let checked = {
+            // SEAM-16 INV-EXT-76: read in place; `args` stays a borrowed slice of the receive buffer
+            let body = self.buf.get(HEADER_LEN..n).unwrap_or(&[]);
+            match read_checked(recv::read_host_call(body), |c| c.unknown_critical) {
+                Err(why) => Err(why),
+                // SEAM-16 INV-EXT-15: a call acts only for the invocation the broker started, never one the worker names
+                Ok(c) if c.invocation_id.is_empty() || c.invocation_id != inv.invocation_id => {
+                    Err("HOST_CALL names no invocation in flight")
+                }
+                Ok(c) => match u16::try_from(c.method) {
+                    Err(_) => Err("HOST_CALL method outside the u16 range"),
+                    // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched
+                    Ok(m) => Ok(match self.gate.check(&self.host_policy, m, None) {
+                        CallDecision::Allow => {
+                            Answer::Reply(dispatch_host(m, c.args, inv, &mut self.host_logs))
+                        }
+                        CallDecision::Deny(e) => Answer::Reply(Err(e)),
+                        CallDecision::Terminate(e) => Answer::Terminate(e),
+                    }),
+                },
+            }
+        };
+        match checked {
+            Err(why) => {
+                self.violation(why);
+                Err(ExtError::WorkerCrashed)
+            }
+            Ok(Answer::Reply(r)) => {
+                let status = r.err().map(ExtError::code_name).unwrap_or_default();
+                if self.host_result(h.stream_id, status).is_err() {
+                    self.closed = true;
+                    return Err(ExtError::WorkerCrashed);
+                }
+                Ok(())
+            }
+            Ok(Answer::Terminate(e)) => {
+                // §3.12.4: the third call outside the allowlist in one session terminates the worker; the gate
+                // fails closed and the worker is replaced
+                let _ = self.host_result(h.stream_id, e.code_name());
+                self.session_error(e.code_name(), "third host call outside the allowlist");
+                Err(ExtError::WorkerCrashed)
+            }
+        }
+    }
+
+    fn host_result(&self, stream: u64, status: &str) -> Result<(), io::ErrorKind> {
+        let r = proto::HostResult {
+            status: status.to_owned(),
+            value: Vec::new(),
+            extensions: Default::default(),
+        };
+        self.send(FrameType::HostResult, stream, &r.encode_to_vec())
     }
 
     /// The body of a received message of length `n`, in the receive buffer.
@@ -509,6 +637,94 @@ fn read_checked<V>(
         Ok(_) | Err(ReadError::Malformed) => Err("undecodable body or unknown critical extension"),
         Err(ReadError::TooManyExtensions) => Err("too many extensions"),
     }
+}
+
+/// Dispatches an allowed host call. Only `log` has an implementation in this slice; any other allowed method answers
+/// `EXT_UNSUPPORTED`, never a fake success.
+fn dispatch_host(method: u16, args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError> {
+    match method {
+        METHOD_LOG => host_log(args, inv, logs),
+        _ => Err(ExtError::Unsupported),
+    }
+}
+
+/// A field key: `[a-z][a-z0-9_]{0,31}`.
+fn log_key_ok(k: &str) -> bool {
+    let mut b = k.bytes();
+    b.next().is_some_and(|c| c.is_ascii_lowercase())
+        && k.len() <= LOG_MAX_KEY
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Whether `s` holds a Unicode Cc (control) character.
+fn has_control(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// Whether a decoded `LogRecord` keeps every bound of 0x000B (as built in WP-D2-02 slice 3). The worker is untrusted,
+/// so the SDK's own check is never relied on.
+fn log_record_ok(r: &proto::LogRecord) -> bool {
+    (1..=4).contains(&r.level)
+        && r.message.len() <= LOG_MAX_MESSAGE
+        && !has_control(&r.message)
+        && r.fields.len() <= LOG_MAX_FIELDS
+        && r.fields
+            .iter()
+            .all(|(k, v)| log_key_ok(k) && v.len() <= LOG_MAX_VALUE && !has_control(v))
+        && r.extensions.len() <= recv::MAX_WORKER_EXTENSIONS
+        && !proto::has_unknown_critical(&r.extensions)
+}
+
+/// Lower-case hex of `b`.
+fn hex(b: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(char::from(DIGITS[usize::from(x >> 4)]));
+        s.push(char::from(DIGITS[usize::from(x & 0x0F)]));
+    }
+    s
+}
+
+/// Host method 0x000B `log`: at most [`LOG_CALLS_PER_INVOCATION`] calls per invocation, a record of at most 4 KiB
+/// that keeps every bound, emitted as one `tracing` event with target `nvstx_plugin` at the record's level. A refused
+/// record or a call past the rate is `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is emitted.
+fn host_log(args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError> {
+    *logs = logs.saturating_add(1);
+    if *logs > LOG_CALLS_PER_INVOCATION || args.len() > LOG_MAX_RECORD {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    // the record is bounded at 4 KiB above, so decoding it with prost allocates a bounded amount
+    let record = match proto::LogRecord::decode(args) {
+        Ok(r) if log_record_ok(&r) => r,
+        Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
+    };
+    let invocation = hex(&inv.invocation_id);
+    let message = record.message.as_str();
+    let fields = &record.fields;
+    // SEAM-16 INV-EXT-62: the record is untrusted plugin data; it is logged as data and acts on nothing.
+    // SEAM-18 INV-TEL-37: plugin text is untrusted and bounded: the message is a field value, never a format string,
+    // and the event is marked `plugin_untrusted`.
+    macro_rules! emit {
+        ($level:ident) => {
+            tracing::$level!(
+                target: "nvstx_plugin",
+                hook = inv.hook.name(),
+                invocation = invocation.as_str(),
+                binding_set_generation = inv.binding_set_generation,
+                plugin_untrusted = true,
+                plugin_fields = ?fields,
+                message = message
+            )
+        };
+    }
+    match record.level {
+        1 => emit!(error),
+        2 => emit!(warn),
+        3 => emit!(info),
+        _ => emit!(debug),
+    }
+    Ok(())
 }
 
 /// The gate outcome of an `INVOKE_RESULT`.

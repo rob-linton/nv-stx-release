@@ -372,6 +372,54 @@ pub struct SessionError {
     pub extensions: BTreeMap<String, Extension>,
 }
 
+/// `0x18 HOST_CALL`, worker → broker, on a new even stream; it references the invocation in flight.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostCall {
+    /// Equals the in-flight `INVOKE`'s `InvocationContext.invocation_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub invocation_id: Vec<u8>,
+    /// SEAM-16 §3.12.4 method ID (u16 range).
+    #[prost(uint32, tag = "2")]
+    pub method: u32,
+    /// The method's argument message, encoded ([`LogRecord`] for 0x000B `log`).
+    #[prost(bytes = "vec", tag = "3")]
+    pub args: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x19 HOST_RESULT`, broker → worker, terminal on the call's stream.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostResult {
+    /// Empty: OK; otherwise an `EXT_*` code name (as `SessionError.status`).
+    #[prost(string, tag = "1")]
+    pub status: String,
+    /// The method's result message, encoded; empty for `log`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x000B `log`: at most 4 KiB encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LogRecord {
+    /// 1 error, 2 warn, 3 info, 4 debug; anything else is refused.
+    #[prost(uint32, tag = "1")]
+    pub level: u32,
+    /// At most 1024 bytes, no Unicode Cc character (refused, not stripped).
+    #[prost(string, tag = "2")]
+    pub message: String,
+    /// At most 16 entries; key `[a-z][a-z0-9_]{0,31}`; value at most 256 bytes, no Cc character.
+    #[prost(btree_map = "string, string", tag = "3")]
+    pub fields: BTreeMap<String, String>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
 /// Whether an `extensions` map holds a critical entry. No extension is defined in 0.3, so every critical entry is
 /// unknown and the frame is a protocol violation (INV-EXT-75, INV-EXT-05).
 pub fn has_unknown_critical(ext: &BTreeMap<String, Extension>) -> bool {

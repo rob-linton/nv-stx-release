@@ -48,8 +48,9 @@ const METHODS: [(u16, Needs); 20] = [
     (0x0042, Needs::Exact("transfer.remote")),      // await_completion
 ];
 
-/// The methods one `(binding generation, hook)` may call, and the targets of its targeted methods.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The methods one `(binding generation, hook)` may call, and the targets of its targeted methods. The default is the
+/// empty allowlist, which denies every call (fail closed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Allowlist {
     methods: BTreeSet<u16>,
     /// Effective capability names that a targeted method can name (`native.op:<op>`, `egress:<profile>`, …).

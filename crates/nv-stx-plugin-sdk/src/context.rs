@@ -4,6 +4,34 @@ use std::collections::BTreeMap;
 
 use nv_stx_plugin_sdk_rt::proto;
 
+use crate::host::{self, HostError, Level};
+
+/// The host methods every context offers (SEAM-16 §3.12.4; WP-D2-02 slice 3: `log`). They reach the host only while
+/// the runtime runs this handler; on a context built with `::new` (a unit-test fixture) they return `Err` with code
+/// `no_invocation` and send nothing.
+macro_rules! host_methods {
+    () => {
+        /// Logs `message` at `level` through the host (method 0x000B, capability `log.emit`). The message is data,
+        /// never a format string, and is shown as untrusted plugin output. `Err` when the binding does not grant
+        /// `log.emit` (`EXT_CAPABILITY_DENIED`), when the record is over a bound or past 32 calls in this invocation
+        /// (`EXT_WORKER_RESOURCE_EXCEEDED`), or outside a running handler (`no_invocation`).
+        pub fn log(&self, level: Level, message: &str) -> Result<(), HostError> {
+            host::log(level, message, &[])
+        }
+
+        /// As [`Self::log`], with up to 16 `(key, value)` fields: key `[a-z][a-z0-9_]{0,31}`, value at most 256
+        /// bytes, no control characters, the whole record at most 4 KiB.
+        pub fn log_fields(
+            &self,
+            level: Level,
+            message: &str,
+            fields: &[(&str, &str)],
+        ) -> Result<(), HostError> {
+            host::log(level, message, fields)
+        }
+    };
+}
+
 /// Read-only request metadata given to a metadata gate. It holds no handle to object bytes.
 ///
 /// [DESIGN] interim: SEAM-16 §3.13 sketches `MetadataContext<Settings>` passed by value with typed configuration.
@@ -53,6 +81,8 @@ impl MetadataContext {
     pub fn content_type(&self) -> &str {
         &self.content_type
     }
+
+    host_methods!();
 }
 
 /// What an `object.pre-publish` gate sees of the exact candidate (SEAM-16 §3.9 0x0006, W5 before the commit
@@ -128,6 +158,8 @@ impl CandidateContext {
     pub fn content_type(&self) -> &str {
         &self.content_type
     }
+
+    host_methods!();
 }
 
 /// What an `object.committed` observer sees of a committed PutObject (SEAM-16 §3.9 0x0008): the object's bucket,
@@ -202,4 +234,6 @@ impl CommittedEvent {
     pub fn content_type(&self) -> &str {
         &self.content_type
     }
+
+    host_methods!();
 }

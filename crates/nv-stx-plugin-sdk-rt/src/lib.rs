@@ -2,7 +2,9 @@
 //! §3.1: "nvwk/1 client, worker main, abort-on-panic hook").
 //!
 //! Skeleton created by WP-M0-02; WP-M0-15 slice 2 adds the worker side of the worker RPC: the frame header, the
-//! protobuf bodies, the session loop, the panic policy and the adoption of fd 3. It works on wire types only. The
+//! protobuf bodies, the session loop, the panic policy and the adoption of fd 3; WP-D2-02 slice 3 adds `host`, the
+//! synchronous host-call link of a running handler (`HOST_CALL`/`HOST_RESULT`, method `log`). It works on wire types
+//! only. The
 //! author-facing contexts and `Decision` live in `nv-stx-plugin-sdk`, whose `#[hook]` expansion adapts them. It
 //! depends on no first-party crate (`layers.toml` L5p). Interim prototype until the Gate B2 freeze (SEAM-16 §9 M0).
 #![deny(unsafe_code)]
@@ -14,6 +16,7 @@ pub const SEAM_VERSION: &str = "1.0";
 pub const RPC_VERSION: u16 = 1;
 
 pub mod frame;
+pub mod host;
 pub mod panic;
 pub mod proto;
 pub mod session;
@@ -69,7 +72,7 @@ pub fn main_with(hooks: &[HookEntry], entry: &str) -> ExitCode {
         features: 0,
         features_required: 0,
     };
-    match session::run(&sock, hooks, &cfg) {
+    match session::run(sock, hooks, &cfg) {
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

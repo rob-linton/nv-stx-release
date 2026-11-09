@@ -1,0 +1,597 @@
+//! Host calls from a running handler (SEAM-16 §3.12.2 `HOST_CALL`/`HOST_RESULT`, §3.12.4; WP-D2-02 slice 3).
+//!
+//! The worker is single-threaded with one invocation in flight, so the facade is synchronous: [`call`] sends
+//! `HOST_CALL` on a new even stream and blocks until its `HOST_RESULT`, and `max_inflight_host_calls` is honoured
+//! trivially (one call in flight). While it waits it answers `PING`. A `CANCEL` of the invocation, `GOAWAY`,
+//! `SESSION_ERROR`, end of file or a violation make the call fail with [`HostError::SessionEnded`], and the session then
+//! ends (or, after a `CANCEL`, drops the invocation's result) exactly as it would between invocations.
+//!
+//! The link to the session is a thread-local installed by the session around the handler call and removed after it,
+//! on every return path. A call outside a handler (a context a unit test built with `::new`) has no link and returns
+//! [`HostError::NoInvocation`]; nothing is sent.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use prost::Message;
+
+use crate::frame::FrameType;
+use crate::proto;
+use crate::session::{Channel, SessionFault, decode};
+
+/// Host method 0x000B `log` (SEAM-16 §3.12.4; capability `log.emit`).
+pub const METHOD_LOG: u16 = 0x000B;
+/// The most an encoded `LogRecord` may be (§3.12.4: record ≤ 4 KiB).
+pub const LOG_MAX_RECORD: usize = 4096;
+/// The most bytes a log message may have.
+pub const LOG_MAX_MESSAGE: usize = 1024;
+/// The most fields a log record may carry.
+pub const LOG_MAX_FIELDS: usize = 16;
+/// The longest field key (`[a-z][a-z0-9_]{0,31}`).
+pub const LOG_MAX_KEY: usize = 32;
+/// The most bytes a field value may have.
+pub const LOG_MAX_VALUE: usize = 256;
+/// The most `log` calls the broker serves per invocation (§3.12.4 "rate-limited"); it refuses the rest.
+pub const LOG_CALLS_PER_INVOCATION: u32 = 32;
+
+/// Why a host call failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    /// Called outside a running handler: nothing was sent.
+    NoInvocation,
+    /// The host answered this status, an `EXT_*` code name (`EXT_CAPABILITY_DENIED` outside the allowlist).
+    Status(String),
+    /// The invocation was cancelled or the session ended before the answer; the session ends as it would without
+    /// host calls.
+    SessionEnded,
+    /// Refused by the runtime before sending, for this bound: nothing was sent.
+    Refused(&'static str),
+}
+
+/// What a host call observed that ends the invocation or the session.
+pub(crate) enum End {
+    /// `CANCEL` of the invocation in flight.
+    Cancelled,
+    /// `GOAWAY`.
+    GoAway,
+    /// End of file.
+    PeerClosed,
+    /// A socket failure, a violation (`SESSION_ERROR` sent) or the broker's `SESSION_ERROR`.
+    Fault(SessionFault),
+}
+
+/// A running handler's link to its session.
+pub(crate) struct Link {
+    ch: Rc<dyn Channel>,
+    invocation_id: Vec<u8>,
+    invoke_stream: u64,
+    end: Option<End>,
+}
+
+impl Link {
+    pub(crate) fn new(ch: Rc<dyn Channel>, invocation_id: Vec<u8>, invoke_stream: u64) -> Link {
+        Link {
+            ch,
+            invocation_id,
+            invoke_stream,
+            end: None,
+        }
+    }
+
+    fn ended(&mut self, e: End) -> Result<Vec<u8>, HostError> {
+        self.end = Some(e);
+        Err(HostError::SessionEnded)
+    }
+
+    fn call(&mut self, method: u16, args: &[u8]) -> Result<Vec<u8>, HostError> {
+        if self.end.is_some() {
+            return Err(HostError::SessionEnded);
+        }
+        // HOST_CALL opens a new even stream that no earlier frame used (§3.12.2)
+        let stream = self.ch.open_host_stream();
+        let body = proto::HostCall {
+            invocation_id: self.invocation_id.clone(),
+            method: u32::from(method),
+            args: args.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        if let Err(f) = self.ch.send(FrameType::HostCall, stream, &body) {
+            return self.ended(End::Fault(f));
+        }
+        loop {
+            let (h, body) = match self.ch.recv() {
+                Ok(Some(m)) => m,
+                Ok(None) => return self.ended(End::PeerClosed),
+                Err(f) => return self.ended(End::Fault(f)),
+            };
+            match h.frame_type {
+                FrameType::HostResult if h.stream_id == stream => {
+                    return match decode::<proto::HostResult>(&*self.ch, &body) {
+                        Ok(r) if r.status.is_empty() => Ok(r.value),
+                        Ok(r) => Err(HostError::Status(r.status)),
+                        Err(f) => self.ended(End::Fault(f)),
+                    };
+                }
+                FrameType::Ping => {
+                    let sent = decode::<proto::Ping>(&*self.ch, &body)
+                        .and_then(|p| self.ch.send(FrameType::Pong, 0, &p.encode_to_vec()));
+                    if let Err(f) = sent {
+                        return self.ended(End::Fault(f));
+                    }
+                }
+                FrameType::Cancel => {
+                    if let Err(f) = decode::<proto::Cancel>(&*self.ch, &body) {
+                        return self.ended(End::Fault(f));
+                    }
+                    // CANCEL travels on the stream it cancels; one naming an earlier, completed invocation needs no
+                    // action (as between invocations)
+                    if h.stream_id == self.invoke_stream {
+                        return self.ended(End::Cancelled);
+                    }
+                }
+                FrameType::GoAway => {
+                    return match decode::<proto::GoAway>(&*self.ch, &body) {
+                        Ok(_) => self.ended(End::GoAway),
+                        Err(f) => self.ended(End::Fault(f)),
+                    };
+                }
+                FrameType::SessionError => {
+                    let e = proto::SessionError::decode(body.as_slice()).unwrap_or_default();
+                    return self.ended(End::Fault(SessionFault::PeerError(e.status)));
+                }
+                // A HOST_RESULT on another stream answers no open call; every other frame is out of place here
+                _ => {
+                    let f = self
+                        .ch
+                        .violation("unexpected frame while a host call is in flight");
+                    return self.ended(End::Fault(f));
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static LINK: RefCell<Option<Link>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` (the handler) with `link` installed, and returns its result and what its host calls observed, if they
+/// ended the invocation or the session. The link is removed on every return path, unwinding included.
+pub(crate) fn with_link<R>(link: Link, f: impl FnOnce() -> R) -> (R, Option<End>) {
+    struct Remove;
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            LINK.with(|l| l.borrow_mut().take());
+        }
+    }
+    LINK.with(|l| *l.borrow_mut() = Some(link));
+    let remove = Remove;
+    let r = f();
+    let end = LINK.with(|l| l.borrow_mut().take()).and_then(|k| k.end);
+    drop(remove);
+    (r, end)
+}
+
+/// Calls host method `method` with its encoded arguments and returns its encoded result. Outside a running handler it
+/// is [`HostError::NoInvocation`] and sends nothing.
+pub fn call(method: u16, args: &[u8]) -> Result<Vec<u8>, HostError> {
+    LINK.with(|l| match l.borrow_mut().as_mut() {
+        Some(link) => link.call(method, args),
+        None => Err(HostError::NoInvocation),
+    })
+}
+
+/// A field key: `[a-z][a-z0-9_]{0,31}`.
+fn key_ok(k: &str) -> bool {
+    let mut b = k.bytes();
+    b.next().is_some_and(|c| c.is_ascii_lowercase())
+        && k.len() <= LOG_MAX_KEY
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Whether `s` holds a Unicode Cc (control) character.
+fn has_control(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// Checks a log record against the bounds of SEAM-16 §3.12.4 0x000B (as built in WP-D2-02 slice 3) and returns its
+/// encoding. The broker checks the same bounds again.
+pub fn log_args(level: u32, message: &str, fields: &[(&str, &str)]) -> Result<Vec<u8>, HostError> {
+    if !(1..=4).contains(&level) {
+        return Err(HostError::Refused(
+            "the level is not error, warn, info or debug",
+        ));
+    }
+    if message.len() > LOG_MAX_MESSAGE {
+        return Err(HostError::Refused("the message is over 1024 bytes"));
+    }
+    if has_control(message) {
+        return Err(HostError::Refused("the message holds a control character"));
+    }
+    if fields.len() > LOG_MAX_FIELDS {
+        return Err(HostError::Refused("more than 16 fields"));
+    }
+    let mut record = proto::LogRecord {
+        level,
+        message: message.to_owned(),
+        ..Default::default()
+    };
+    for (k, v) in fields {
+        if !key_ok(k) {
+            return Err(HostError::Refused(
+                "a field key is not [a-z][a-z0-9_]{0,31}",
+            ));
+        }
+        if v.len() > LOG_MAX_VALUE || has_control(v) {
+            return Err(HostError::Refused(
+                "a field value is over 256 bytes or holds a control character",
+            ));
+        }
+        if record
+            .fields
+            .insert((*k).to_owned(), (*v).to_owned())
+            .is_some()
+        {
+            return Err(HostError::Refused("a field key repeats"));
+        }
+    }
+    let args = record.encode_to_vec();
+    if args.len() > LOG_MAX_RECORD {
+        return Err(HostError::Refused("the encoded record is over 4 KiB"));
+    }
+    Ok(args)
+}
+
+/// Host method 0x000B `log`: checks the record's bounds, then calls the host. A refused bound sends nothing.
+pub fn log(level: u32, message: &str, fields: &[(&str, &str)]) -> Result<(), HostError> {
+    let args = log_args(level, message, fields)?;
+    call(METHOD_LOG, &args).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // unit tests; SEAM-01 §3.11
+
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::rc::Rc;
+
+    use prost::Message;
+
+    use super::*;
+    use crate::frame::{FrameHeader, decode_header, encode_header};
+    use crate::session::{self, Exit, SessionFault, Transport, WorkerConfig};
+    use crate::{Handler, HookEntry};
+
+    /// A fake transport: scripted broker messages in, the worker's messages recorded. A script entry may be produced
+    /// from what the worker has sent so far (to answer on the stream it chose).
+    type Step = Box<dyn Fn(&[Vec<u8>]) -> Vec<u8>>;
+
+    #[derive(Default)]
+    struct Fake {
+        script: RefCell<VecDeque<Step>>,
+        sent: RefCell<Vec<Vec<u8>>>,
+    }
+
+    #[derive(Clone, Default)]
+    struct Tx(Rc<Fake>);
+
+    impl Transport for Tx {
+        fn send_msg(&self, msg: &[u8]) -> io::Result<()> {
+            self.0.sent.borrow_mut().push(msg.to_vec());
+            Ok(())
+        }
+        fn recv_msg(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(step) = self.0.script.borrow_mut().pop_front() else {
+                return Ok(0);
+            };
+            let m = step(&self.0.sent.borrow());
+            buf[..m.len()].copy_from_slice(&m);
+            Ok(m.len())
+        }
+    }
+
+    fn frame(t: FrameType, stream: u64, body: &[u8]) -> Vec<u8> {
+        let mut m = encode_header(&FrameHeader {
+            frame_type: t,
+            flags: 0,
+            stream_id: stream,
+            body_len: u32::try_from(body.len()).unwrap(),
+        })
+        .to_vec();
+        m.extend_from_slice(body);
+        m
+    }
+
+    fn fixed(m: Vec<u8>) -> Step {
+        Box::new(move |_| m.clone())
+    }
+
+    fn launch() -> Step {
+        let l = proto::Launch {
+            spawn_nonce: vec![0x11; 32],
+            release_digest: vec![0x22; 32],
+            extensions: Default::default(),
+        };
+        fixed(frame(FrameType::Launch, 0, &l.encode_to_vec()))
+    }
+
+    fn hello_ack() -> Step {
+        let a = proto::HelloAck {
+            rpc_version: 1,
+            ..Default::default()
+        };
+        fixed(frame(FrameType::HelloAck, 0, &a.encode_to_vec()))
+    }
+
+    fn invoke(stream: u64) -> Step {
+        let inv = proto::Invoke {
+            context: Some(proto::InvocationContext {
+                invocation_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                hook: 1,
+                binding_set_generation: 7,
+                deadline_ms: 50,
+            }),
+            input: Some(proto::HookInput {
+                input: Some(proto::hook_input::Input::Metadata(
+                    proto::MetadataInput::default(),
+                )),
+            }),
+            extensions: Default::default(),
+        };
+        fixed(frame(FrameType::Invoke, stream, &inv.encode_to_vec()))
+    }
+
+    /// The last frame the worker sent, decoded.
+    fn last(sent: &[Vec<u8>]) -> (FrameHeader, Vec<u8>) {
+        let m = sent.last().expect("a sent frame");
+        (decode_header(m, 1 << 20).unwrap(), m[24..].to_vec())
+    }
+
+    /// A `HOST_RESULT` with `status` on the stream of the worker's last `HOST_CALL` (a `PONG` may have followed it).
+    fn answer(status: &'static str) -> Step {
+        Box::new(move |sent| {
+            let h = sent
+                .iter()
+                .rev()
+                .map(|m| decode_header(m, 1 << 20).unwrap())
+                .find(|h| h.frame_type == FrameType::HostCall)
+                .expect("a HOST_CALL to answer");
+            let r = proto::HostResult {
+                status: status.to_owned(),
+                ..Default::default()
+            };
+            frame(FrameType::HostResult, h.stream_id, &r.encode_to_vec())
+        })
+    }
+
+    fn ping(nonce: u64) -> Step {
+        let p = proto::Ping {
+            nonce,
+            extensions: Default::default(),
+        };
+        fixed(frame(FrameType::Ping, 0, &p.encode_to_vec()))
+    }
+
+    thread_local! {
+        static OUTCOMES: RefCell<Vec<Result<(), HostError>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A gate that logs once per call and records what `log` returned.
+    fn logging_gate(_: &proto::MetadataInput) -> proto::Decision {
+        let r = log(3, "row 7 accepted", &[("rows", "7")]);
+        OUTCOMES.with(|o| o.borrow_mut().push(r));
+        proto::Decision {
+            kind: proto::decision::Kind::Continue as i32,
+            reason: String::new(),
+        }
+    }
+
+    fn hooks() -> [HookEntry; 1] {
+        [HookEntry {
+            hook: "put.admit",
+            code: 1,
+            handler: Handler::Gate(logging_gate),
+        }]
+    }
+
+    fn cfg() -> WorkerConfig {
+        WorkerConfig {
+            sdk_version: "0.1.0".to_owned(),
+            entry: "t".to_owned(),
+            features: 0,
+            features_required: 0,
+        }
+    }
+
+    /// How the session ended, what the worker sent, and what each `log` returned.
+    type Ran = (
+        Result<Exit, SessionFault>,
+        Vec<Vec<u8>>,
+        Vec<Result<(), HostError>>,
+    );
+
+    fn run(steps: Vec<Step>) -> Ran {
+        OUTCOMES.with(|o| o.borrow_mut().clear());
+        let tx = Tx::default();
+        tx.0.script.borrow_mut().extend(steps);
+        let r = session::run(tx.clone(), &hooks(), &cfg());
+        let sent = tx.0.sent.borrow().clone();
+        (r, sent, OUTCOMES.with(|o| o.borrow().clone()))
+    }
+
+    fn of_type(sent: &[Vec<u8>], t: FrameType) -> Vec<(FrameHeader, Vec<u8>)> {
+        sent.iter()
+            .map(|m| (decode_header(m, 1 << 20).unwrap(), m[24..].to_vec()))
+            .filter(|(h, _)| h.frame_type == t)
+            .collect()
+    }
+
+    /// ALLOW: the handler's log is `Ok`, sent as HOST_CALL on stream 2 for the in-flight invocation, and the
+    /// invocation's result follows on its own stream; a second invocation's call takes the next even stream, 4.
+    #[test]
+    fn a_logging_handler_gets_ok_on_stream_2() {
+        let (r, sent, outcomes) = run(vec![
+            launch(),
+            hello_ack(),
+            invoke(1),
+            answer(""),
+            invoke(3),
+            answer(""),
+        ]);
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(outcomes, [Ok(()), Ok(())]);
+        let calls = of_type(&sent, FrameType::HostCall);
+        assert_eq!(
+            calls.iter().map(|(h, _)| h.stream_id).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        let c = proto::HostCall::decode(calls[0].1.as_slice()).unwrap();
+        assert_eq!(c.invocation_id, [0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(c.method, u32::from(METHOD_LOG));
+        let rec = proto::LogRecord::decode(c.args.as_slice()).unwrap();
+        assert_eq!((rec.level, rec.message.as_str()), (3, "row 7 accepted"));
+        assert_eq!(rec.fields.get("rows").map(String::as_str), Some("7"));
+        // the HOST_CALL is the golden fixture's bytes (schemas/rpc/fixtures/ext-worker/messages.v1/host-call-log.hex)
+        let golden =
+            include_str!("../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-call-log.hex");
+        let golden: Vec<u8> = golden
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace())
+            .map(|t| u8::from_str_radix(t, 16).unwrap())
+            .collect();
+        assert_eq!(calls[0].1, golden);
+        let results = of_type(&sent, FrameType::InvokeResult);
+        assert_eq!(
+            results.iter().map(|(h, _)| h.stream_id).collect::<Vec<_>>(),
+            [1, 3]
+        );
+    }
+
+    /// A PING while the call waits is answered with its nonce, and the call still gets its answer.
+    #[test]
+    fn a_ping_during_the_wait_is_answered() {
+        let (r, sent, outcomes) = run(vec![launch(), hello_ack(), invoke(1), ping(42), answer("")]);
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(outcomes, [Ok(())]);
+        let pongs = of_type(&sent, FrameType::Pong);
+        assert_eq!(pongs.len(), 1);
+        assert_eq!(
+            proto::Ping::decode(pongs[0].1.as_slice()).unwrap().nonce,
+            42
+        );
+        assert_eq!(of_type(&sent, FrameType::InvokeResult).len(), 1);
+    }
+
+    /// DENY: `EXT_CAPABILITY_DENIED` comes back as `Err` with that code; the handler's result is still sent.
+    #[test]
+    fn a_denied_call_is_err_with_the_code() {
+        let (r, sent, outcomes) = run(vec![
+            launch(),
+            hello_ack(),
+            invoke(1),
+            answer("EXT_CAPABILITY_DENIED"),
+        ]);
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(
+            outcomes,
+            [Err(HostError::Status("EXT_CAPABILITY_DENIED".to_owned()))]
+        );
+        assert_eq!(of_type(&sent, FrameType::InvokeResult).len(), 1);
+    }
+
+    /// A HOST_RESULT on another stream, or an INVOKE while a call waits, is a violation: SESSION_ERROR, and the
+    /// session ends with a protocol fault.
+    #[test]
+    fn a_result_on_another_stream_is_a_violation() {
+        let wrong = Box::new(|sent: &[Vec<u8>]| {
+            let (h, _) = last(sent);
+            frame(
+                FrameType::HostResult,
+                h.stream_id + 2,
+                &proto::HostResult::default().encode_to_vec(),
+            )
+        });
+        for (case, step) in [("wrong stream", wrong as Step), ("INVOKE", invoke(3))] {
+            let (r, sent, outcomes) = run(vec![launch(), hello_ack(), invoke(1), step]);
+            assert!(matches!(r, Err(SessionFault::Protocol(_))), "{case}: {r:?}");
+            assert_eq!(outcomes, [Err(HostError::SessionEnded)], "{case}");
+            assert_eq!(of_type(&sent, FrameType::SessionError).len(), 1, "{case}");
+            assert!(of_type(&sent, FrameType::InvokeResult).is_empty(), "{case}");
+        }
+    }
+
+    /// CANCEL of the invocation while the call waits: `Err`, no result on the cancelled stream, and the session goes
+    /// on; GOAWAY ends the session cleanly.
+    #[test]
+    fn cancel_and_goaway_end_the_call() {
+        let cancel = proto::Cancel {
+            stream: 1,
+            ..Default::default()
+        };
+        let (r, sent, outcomes) = run(vec![
+            launch(),
+            hello_ack(),
+            invoke(1),
+            fixed(frame(FrameType::Cancel, 1, &cancel.encode_to_vec())),
+            invoke(3),
+            answer(""),
+        ]);
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(outcomes, [Err(HostError::SessionEnded), Ok(())]);
+        let results = of_type(&sent, FrameType::InvokeResult);
+        assert_eq!(
+            results.iter().map(|(h, _)| h.stream_id).collect::<Vec<_>>(),
+            [3]
+        );
+        let goaway = proto::GoAway::default();
+        let (r, _, outcomes) = run(vec![
+            launch(),
+            hello_ack(),
+            invoke(1),
+            fixed(frame(FrameType::GoAway, 0, &goaway.encode_to_vec())),
+        ]);
+        assert_eq!(r, Ok(Exit::GoAway));
+        assert_eq!(outcomes, [Err(HostError::SessionEnded)]);
+    }
+
+    /// Outside a handler there is no link: `NoInvocation`, and nothing is sent. A refused bound sends nothing either.
+    #[test]
+    fn no_invocation_and_refused_bounds_send_nothing() {
+        assert_eq!(log(3, "x", &[]), Err(HostError::NoInvocation));
+        assert_eq!(call(METHOD_LOG, &[]), Err(HostError::NoInvocation));
+        let long = "x".repeat(LOG_MAX_MESSAGE + 1);
+        let big = "v".repeat(LOG_MAX_VALUE);
+        let many: Vec<(String, &str)> = (0..=LOG_MAX_FIELDS)
+            .map(|i| (format!("k{i}"), "v"))
+            .collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let full: Vec<(String, &str)> = (0..LOG_MAX_FIELDS)
+            .map(|i| (format!("k{i:02}"), big.as_str()))
+            .collect();
+        let full: Vec<(&str, &str)> = full.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        for (case, level, msg, fields) in [
+            ("level 0", 0, "x", &[][..]),
+            ("level 5", 5, "x", &[][..]),
+            ("long message", 3, long.as_str(), &[][..]),
+            ("control character", 3, "a\nb", &[][..]),
+            ("17 fields", 3, "x", &many[..]),
+            ("bad key", 3, "x", &[("Rows", "1")][..]),
+            ("key with a dash", 3, "x", &[("a-b", "1")][..]),
+            ("control in a value", 3, "x", &[("k", "\u{7}")][..]),
+            ("over 4 KiB", 3, &long[..LOG_MAX_MESSAGE], &full[..]),
+        ] {
+            assert!(
+                matches!(log_args(level, msg, fields), Err(HostError::Refused(_))),
+                "{case}"
+            );
+        }
+        // paired positive: the largest record under every per-field bound, and a 32-byte key
+        let key = format!("a{}", "b".repeat(LOG_MAX_KEY - 1));
+        assert!(log_args(4, "ok", &[(key.as_str(), "v")]).is_ok());
+        assert!(log_args(1, &long[..LOG_MAX_MESSAGE], &[]).is_ok());
+    }
+}

@@ -1,7 +1,8 @@
 //! The broker's allocation-free reader for the bodies a worker sends (SEAM-16 0.13 §3.12.1, §3.12.2; INV-EXT-76).
 //!
-//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG` and `SESSION_ERROR` bodies are read in place: every string and byte field
-//! borrows the receive buffer, and the `extensions` map is counted and evaluated without being materialized. A body
+//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG`, `SESSION_ERROR` and `HOST_CALL` (WP-D2-02 slice 3) bodies are read in
+//! place: every string and byte field borrows the receive buffer, and the `extensions` map is counted and evaluated
+//! without being materialized. A body
 //! with more than [`MAX_WORKER_EXTENSIONS`] `extensions` entries on the wire (duplicates counted) is refused as soon as
 //! the 17th entry is seen, and the critical flag of each entry (INV-EXT-75) is decided on a fixed table of
 //! [`MAX_WORKER_EXTENSIONS`] slots. Reading allocates nothing. Every allocation prost would make for these bodies (a
@@ -149,6 +150,38 @@ pub struct SessionErrorView<'a> {
     pub detail: &'a str,
     /// As [`HelloView::unknown_critical`].
     pub unknown_critical: bool,
+}
+
+/// `HOST_CALL`, read in place (WP-D2-02 slice 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCallView<'a> {
+    /// Field 1.
+    pub invocation_id: &'a [u8],
+    /// Field 2 (u16 range on the wire contract; the low 32 bits of the varint, as prost reads `uint32`).
+    pub method: u32,
+    /// Field 3, the method's encoded arguments, borrowed.
+    pub args: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `HOST_CALL` body.
+pub fn read_host_call(body: &[u8]) -> R<HostCallView<'_>> {
+    let mut v = HostCallView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.invocation_id = c.bytes(wt)?,
+            2 => v.method = c.uint32(wt)?,
+            3 => v.args = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
 }
 
 /// Reads a `HELLO` body.
