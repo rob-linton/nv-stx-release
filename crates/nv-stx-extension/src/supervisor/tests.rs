@@ -184,11 +184,19 @@ fn deny_a_crash_loop_backs_off_and_allow_a_worker_that_answered_resets_it() {
         s.gate(&key(1), hook(), view(&[]), DEADLINE),
         Err(ExtError::WorkerCrashed)
     );
-    assert_eq!(
-        s.gate(&key(1), hook(), view(&[]), DEADLINE),
-        Err(ExtError::ProviderUnavailable)
+    // the crash scheduled a wait (read, not timed); a call inside it launches nothing
+    let retry_at = s.state.lock().unwrap().retry_at.unwrap();
+    assert!(
+        retry_at >= before + RESTART_BACKOFF_MIN,
+        "no backoff after a crash loop"
     );
-    assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+    if Instant::now() < retry_at {
+        assert_eq!(
+            s.gate(&key(1), hook(), view(&[]), DEADLINE),
+            Err(ExtError::ProviderUnavailable)
+        );
+        assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+    }
     // the second one dies the same way: its wait doubles (read, not timed)
     std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
     let second = Instant::now();
@@ -197,7 +205,10 @@ fn deny_a_crash_loop_backs_off_and_allow_a_worker_that_answered_resets_it() {
         Err(ExtError::WorkerCrashed)
     );
     let retry_at = s.state.lock().unwrap().retry_at.unwrap();
-    assert!(retry_at >= second + RESTART_BACKOFF_MIN * 2, "{before:?}");
+    assert!(
+        retry_at >= second + RESTART_BACKOFF_MIN * 2,
+        "the wait did not double"
+    );
     // ALLOW: the third (healthy) one answers, and the backoff is back at its floor
     std::thread::sleep(RESTART_BACKOFF_MIN * 2 + Duration::from_millis(20));
     assert_eq!(

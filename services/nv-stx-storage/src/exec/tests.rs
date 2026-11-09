@@ -4095,9 +4095,6 @@ mod put_admit_gate {
         }
     }
 
-    /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
-    /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
-    /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
     /// WP-D1-07 task 2 t2b: PutObjects through the worker supervisor's gate (the `[dev_worker]` route). On a scripted
     /// launcher whose workers apply the dataset-id rule: ALLOW a PUT with the key, DENY one without (the worker's veto,
     /// same worker), DENY a PUT whose worker crashes (refused, never a pass) and ALLOW the next PUT on a fresh worker.
@@ -4192,6 +4189,9 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
+    /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
+    /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
     #[test]
     fn the_put_arm_reads_its_early_windows_only_after_put_admit_continue() {
         use crate::exec::audit_sealer::run_tests::{Mem, block_on};

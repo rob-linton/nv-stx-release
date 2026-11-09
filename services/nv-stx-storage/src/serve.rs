@@ -594,7 +594,7 @@ async fn start_and_serve(
             #[cfg(feature = "dev-worker")]
             let host = match &cfg.dev_worker {
                 Some(w) => match crate::exec::put_admit::supervised_gate(w) {
-                    Ok(gate) => host.with_gate(gate, w.release_digest),
+                    Ok(gate) => host.with_gate(gate, w.release_digest, None),
                     Err(e) => {
                         rpc.unlink();
                         payload.file.unlink();
