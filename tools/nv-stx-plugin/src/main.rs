@@ -259,7 +259,8 @@ fn new_project(a: &NewArgs) -> Result<PathBuf, Failure> {
     // WP-D2-01 task 2: in a cargo workspace (the first-party plugins/) the project is a member: no own lockfile, pin
     // or git repository; the workspace's members and lockfile take it, or nothing is left behind
     if let scaffold::Placement::Member { workspace, sdk } = &placement {
-        let files = scaffold::as_member(files, &workspace.join(&a.name), sdk)?;
+        let inherit = scaffold::Inherit::of(workspace, sdk)?;
+        let files = scaffold::as_member(files, &workspace.join(&a.name), sdk, inherit)?;
         let out = scaffold::write_project(workspace, &a.name, &files, |_| Ok(()))?;
         if let Err(e) = scaffold::join_workspace(workspace, &a.name, sdk) {
             let _ = std::fs::remove_dir_all(&out); // best effort; the error is what is reported
@@ -271,6 +272,15 @@ fn new_project(a: &NewArgs) -> Result<PathBuf, Failure> {
             out.display(),
             workspace.display()
         );
+        if inherit.first_party {
+            // check-layers places every first-party package in exactly one layer; that row and a CP number are
+            // decisions under SEAM-01 that the tool does not make
+            eprintln!(
+                "nv-stx-plugin new: a first-party plugin also needs its row in schemas/workspace/layers.toml L6 \
+                 (SEAM-01 §3.3) before cargo xtask check-layers passes, and `cp` in its [package.metadata.nv-stx] \
+                 once a CP number is assigned"
+            );
+        }
         return Ok(out);
     }
     let out = scaffold::write_project(&a.dir, &a.name, &files, |tmp| match &sdk {

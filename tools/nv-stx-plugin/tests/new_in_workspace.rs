@@ -18,7 +18,10 @@ const PIN: &str = concat!(
     "/../../plugins/rust-toolchain.toml"
 );
 
-/// A fresh workspace like `plugins/`: the same toolchain pin, no members yet. Harness health: `cargo` answers.
+const PLUGINS_MANIFEST: &str = include_str!("../../../plugins/Cargo.toml");
+
+/// A fresh workspace like `plugins/`: its manifest (`[workspace.package]`, `[workspace.lints]`, the release profile)
+/// with an empty members list, and the same toolchain pin. Harness health: `cargo` answers.
 fn workspace(tag: &str) -> PathBuf {
     let ok = Command::new("cargo")
         .arg("--version")
@@ -28,11 +31,19 @@ fn workspace(tag: &str) -> PathBuf {
     let ws = std::env::temp_dir().join(format!("nvstx-new-ws-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&ws);
     std::fs::create_dir_all(&ws).unwrap();
-    std::fs::write(
-        ws.join("Cargo.toml"),
-        "# a nested plugin workspace\n[workspace]\nresolver = \"3\"\nmembers = [\n]\n",
-    )
-    .unwrap();
+    let open = PLUGINS_MANIFEST.find("members = [").unwrap() + "members = [".len();
+    let close = open + PLUGINS_MANIFEST[open..].find(']').unwrap();
+    let manifest = format!(
+        "{}\n{}",
+        &PLUGINS_MANIFEST[..open],
+        &PLUGINS_MANIFEST[close..]
+    );
+    let shape: toml::Value = toml::from_str(&manifest).unwrap();
+    assert!(
+        shape["workspace"].get("package").is_some() && shape["workspace"].get("lints").is_some(),
+        "harness: plugins/Cargo.toml lost its [workspace.package] or [workspace.lints] (NO DATA)"
+    );
+    std::fs::write(ws.join("Cargo.toml"), manifest).unwrap();
     std::fs::copy(PIN, ws.join("rust-toolchain.toml")).unwrap();
     ws
 }
@@ -74,6 +85,19 @@ fn new_in_a_workspace_makes_a_member_that_pack_check_accepts() {
             assert!(!p.join(own).exists(), "{name} has its own {own}");
         }
         assert_eq!(members(&ws).len(), i + 1);
+        // the workspace's edition, rust-version and lints, never the template's own copies; no first-party
+        // metadata outside the checkout's plugins/
+        let cargo: toml::Value =
+            toml::from_str(&std::fs::read_to_string(p.join("Cargo.toml")).unwrap()).unwrap();
+        for k in ["edition", "rust-version"] {
+            assert_eq!(
+                cargo["package"][k]["workspace"].as_bool(),
+                Some(true),
+                "{k}"
+            );
+        }
+        assert_eq!(cargo["lints"]["workspace"].as_bool(), Some(true));
+        assert!(cargo["lints"].get("rust").is_none() && cargo["package"].get("metadata").is_none());
         assert!(
             std::fs::read_to_string(ws.join("Cargo.lock"))
                 .unwrap()

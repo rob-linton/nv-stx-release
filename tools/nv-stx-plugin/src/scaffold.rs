@@ -612,13 +612,122 @@ fn relative(from: &Path, to: &Path) -> PathBuf {
     out
 }
 
+/// What a member takes from its workspace instead of from the template: each `[workspace.package]` key the template
+/// sets and `[workspace.lints]`, so the workspace's stricter lints are never silently dropped; and, when the
+/// workspace is the SDK checkout's own `plugins/`, the crate metadata every first-party package carries (SEAM-01
+/// §3.8, INV-WS-30: `xtask check-seams` loads the nested workspace and refuses a member without it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Inherit {
+    pub(crate) edition: bool,
+    pub(crate) rust_version: bool,
+    pub(crate) lints: bool,
+    pub(crate) first_party: bool,
+}
+
+impl Inherit {
+    /// Read from the canonical workspace root `ws` (as `placement` returns it).
+    pub(crate) fn of(ws: &Path, sdk: &SdkPath) -> Result<Inherit, Failure> {
+        let p = ws.join("Cargo.toml");
+        let text = std::fs::read_to_string(&p).map_err(|e| Failure::io(&p, &e))?;
+        let v: toml::Value =
+            toml::from_str(&text).map_err(|e| Failure::invalid(format!("{}: {e}", p.display())))?;
+        let w = v.get("workspace");
+        let pkg = |k: &str| {
+            w.and_then(|w| w.get("package"))
+                .and_then(|p| p.get(k))
+                .is_some()
+        };
+        Ok(Inherit {
+            edition: pkg("edition"),
+            rust_version: pkg("rust-version"),
+            lints: w.and_then(|w| w.get("lints")).is_some(),
+            first_party: sdk.root_lock.parent().map(|r| r.join("plugins")).as_deref() == Some(ws),
+        })
+    }
+}
+
+/// The crate metadata of a first-party plugin (SEAM-01 §3.8, `crate-metadata.v1`): the block
+/// `plugins/cp-007-validator` carries, without its `cp` (a new member has no CP number until one is assigned).
+pub(crate) const FIRST_PARTY_METADATA: &str = "
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = [\"SEAM-16\"]
+layer          = \"plugin\"
+role           = \"plugin\"
+unsafe-policy  = \"forbid\"
+unsafe-modules = []
+targets        = [\"card\"]
+owner          = \"framework\"
+link-mode      = \"process\"
+";
+
+/// The member form of the template's `Cargo.toml` text up to (without) `[profile.release]`: the inherited
+/// `[package]` keys become `<key>.workspace = true`, the `[lints.*]` tables become `[lints] workspace = true`, and a
+/// first-party member gains its crate metadata. Each rewrite must find exactly what it replaces, or the template has
+/// changed under the tool and nothing is written.
+fn member_manifest(head: &str, inherit: Inherit) -> Result<String, Failure> {
+    let changed = |what: &str| {
+        Failure::internal(format!(
+            "the Cargo.toml template's {what} is not where expected"
+        ))
+    };
+    let mut out = String::new();
+    let mut section = "";
+    let mut lints_at = None;
+    let (mut edition, mut rust_version) = (false, false);
+    for line in head.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            section = t;
+            if inherit.lints && t.starts_with("[lints") && lints_at.is_none() {
+                lints_at = Some(out.len());
+            }
+        }
+        let key = line.split('=').next().map(str::trim);
+        if section == "[package]" && inherit.edition && key == Some("edition") {
+            out.push_str("edition.workspace = true\n");
+            edition = true;
+        } else if section == "[package]" && inherit.rust_version && key == Some("rust-version") {
+            out.push_str("rust-version.workspace = true\n");
+            rust_version = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if edition != inherit.edition {
+        return Err(changed("[package] edition"));
+    }
+    if rust_version != inherit.rust_version {
+        return Err(changed("[package] rust-version"));
+    }
+    if inherit.lints {
+        let at = lints_at.ok_or_else(|| changed("[lints.*]"))?;
+        // only `[lints.*]` tables may follow: everything from the first one on is replaced
+        if out[at..]
+            .lines()
+            .any(|l| l.trim().starts_with('[') && !l.trim().starts_with("[lints"))
+        {
+            return Err(changed("[lints.*]"));
+        }
+        out.truncate(at);
+        out.push_str("[lints]\nworkspace = true\n");
+    }
+    if inherit.first_party {
+        out.push_str(FIRST_PARTY_METADATA);
+    }
+    Ok(out)
+}
+
 /// A member's files: the standalone render without the toolchain pin (the workspace's is the one, OD-WS-05 (a)) and
 /// without `[profile.release]` (cargo reads profiles only at the workspace root), with the SDK path relative to the
-/// project, so the committed manifest builds from any checkout.
+/// project, so the committed manifest builds from any checkout, and with what `inherit` names taken from the
+/// workspace.
 pub(crate) fn as_member(
     files: Vec<(PathBuf, Vec<u8>)>,
     project: &Path,
     sdk: &SdkPath,
+    inherit: Inherit,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, Failure> {
     let abs = format!("path = \"{}\"", sdk.dir.display());
     let rel = relative(project, &sdk.dir);
@@ -649,7 +758,8 @@ pub(crate) fn as_member(
                     "the Cargo.toml template does not end with [profile.release] or lacks the SDK path",
                 ));
             }
-            let member = text[..=cut].replace(&abs, &format!("path = \"{rel}\""));
+            let member = member_manifest(&text[..=cut], inherit)?
+                .replace(&abs, &format!("path = \"{rel}\""));
             out.push((p, member.into_bytes()));
             continue;
         }
@@ -1214,7 +1324,13 @@ name = \"nv-stx-plugin-sdk\"\nversion = \"0.1.0\"\ndependencies = [\n \"bytes\",
             root_lock: PathBuf::from("/r/Cargo.lock"),
         };
         let standalone = render("probe", TEMPLATE, Some(&sdk)).unwrap();
-        let member = as_member(standalone.clone(), Path::new("/r/plugins/probe"), &sdk).unwrap();
+        let member = as_member(
+            standalone.clone(),
+            Path::new("/r/plugins/probe"),
+            &sdk,
+            Inherit::default(),
+        )
+        .unwrap();
         let names: Vec<_> = member
             .iter()
             .map(|(p, _)| p.to_string_lossy().into_owned())
@@ -1241,5 +1357,88 @@ name = \"nv-stx-plugin-sdk\"\nversion = \"0.1.0\"\ndependencies = [\n \"bytes\",
         for f in ["src/main.rs", "nv-stx-plugin.toml", "config.schema.json"] {
             assert_eq!(file(&member, f), file(&standalone, f));
         }
+    }
+
+    /// A member of the checkout's own `plugins/` takes the workspace's edition, rust-version and lints and carries
+    /// the first-party crate metadata. The oracle is the checked-in `plugins/cp-007-validator/Cargo.toml`, a member
+    /// `xtask check-seams` and `check-layers` pass on every train run: the generated metadata equals its block
+    /// without `cp`, and the inherited keys have its exact shape.
+    #[test]
+    fn a_first_party_member_inherits_the_workspace_and_carries_the_crate_metadata() {
+        let sdk = SdkPath {
+            dir: PathBuf::from("/r/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/r/Cargo.lock"),
+        };
+        let all = Inherit {
+            edition: true,
+            rust_version: true,
+            lints: true,
+            first_party: true,
+        };
+        let member = as_member(
+            render("probe", TEMPLATE, Some(&sdk)).unwrap(),
+            Path::new("/r/plugins/probe"),
+            &sdk,
+            all,
+        )
+        .unwrap();
+        let ours: toml::Value = toml::from_str(file(&member, "Cargo.toml")).unwrap();
+        let cp007: toml::Value =
+            toml::from_str(include_str!("../../../plugins/cp-007-validator/Cargo.toml")).unwrap();
+        let mut want = cp007["package"]["metadata"]["nv-stx"].clone();
+        want.as_table_mut().unwrap().remove("cp");
+        assert_eq!(ours["package"]["metadata"]["nv-stx"], want);
+        for k in ["edition", "rust-version"] {
+            assert_eq!(ours["package"][k], cp007["package"][k], "{k}");
+        }
+        assert_eq!(ours["lints"], cp007["lints"]);
+        assert_eq!(ours["package"]["name"].as_str(), Some("probe"));
+        assert!(
+            ours["dependencies"]["nv-stx-plugin-sdk"]["path"].as_str()
+                == Some("../../crates/nv-stx-plugin-sdk")
+        );
+        // the metadata only in the checkout's own plugins/; each inheritance only where the workspace defines it
+        let sdk_dir = std::env::temp_dir().join(format!("nvstx-inherit-{}", rand_suffix()));
+        let ws = sdk_dir.join("plugins");
+        std::fs::create_dir_all(&ws).unwrap();
+        let other = SdkPath {
+            dir: sdk_dir.join("crates/nv-stx-plugin-sdk"),
+            root_lock: sdk_dir.join("Cargo.lock"),
+        };
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n[workspace.package]\nedition = \"2024\"\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        )
+        .unwrap();
+        let got = Inherit::of(&ws, &other).unwrap();
+        assert_eq!(
+            got,
+            Inherit {
+                edition: true,
+                rust_version: false,
+                lints: true,
+                first_party: true
+            }
+        );
+        let elsewhere = SdkPath {
+            dir: PathBuf::from("/elsewhere/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/elsewhere/Cargo.lock"),
+        };
+        assert!(!Inherit::of(&ws, &elsewhere).unwrap().first_party);
+        let plain = as_member(
+            render("probe", TEMPLATE, Some(&sdk)).unwrap(),
+            Path::new("/r/plugins/probe"),
+            &sdk,
+            Inherit {
+                first_party: false,
+                rust_version: false,
+                ..all
+            },
+        )
+        .unwrap();
+        let plain: toml::Value = toml::from_str(file(&plain, "Cargo.toml")).unwrap();
+        assert!(plain["package"].get("metadata").is_none());
+        assert_eq!(plain["package"]["rust-version"].as_str(), Some("1.98"));
+        std::fs::remove_dir_all(&sdk_dir).unwrap();
     }
 }
