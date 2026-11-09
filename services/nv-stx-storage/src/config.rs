@@ -334,6 +334,27 @@ struct StoreValues {
     service_cert_chain: String,
     key_store: String,
     admission_result: String,
+    /// S1.23 P5b: [`MetaStore`]'s three keys (#1834's names), all or none.
+    #[serde(default)]
+    metadata_trust_bundle: Option<String>,
+    #[serde(default)]
+    metadata_cert_chain: Option<String>,
+    #[serde(default)]
+    metadata_key: Option<String>,
+}
+
+/// S1.23 P5b: CP-019's meta-plane credential in the product store (SEAM-13 §3.15a product form,
+/// `nv_stx_identity::meta_identity`), keys `identity.store.metadata_trust_bundle` (the CA file, exactly the bundle's
+/// `meta` plane), `identity.store.metadata_cert_chain` and `identity.store.metadata_key` (0600). All three or none:
+/// without them storage builds no product META host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetaStore {
+    /// `identity.store.metadata_trust_bundle`.
+    pub(crate) ca: PathBuf,
+    /// `identity.store.metadata_cert_chain`.
+    pub(crate) cert_chain: PathBuf,
+    /// `identity.store.metadata_key`.
+    pub(crate) key: PathBuf,
 }
 
 /// P3a of the product data path (SEAM-13 §3.4; `nv_stx_identity::service_identity`): storage's product identity source.
@@ -356,6 +377,8 @@ pub(crate) struct IdentityStore {
     pub(crate) key_store: PathBuf,
     /// `identity.store.admission_result`: storage's signed admission decision.
     pub(crate) admission_result: PathBuf,
+    /// S1.23 P5b: the meta-plane credential ([`MetaStore`]); `None` builds no product META host.
+    pub(crate) meta: Option<MetaStore>,
 }
 
 #[cfg_attr(
@@ -388,6 +411,25 @@ fn identity_store(v: &StoreValues) -> Result<IdentityStore, StorageConfigError> 
             &v.admission_result,
             "identity.store.admission_result",
         )?,
+        meta: match (
+            v.metadata_trust_bundle.as_deref(),
+            v.metadata_cert_chain.as_deref(),
+            v.metadata_key.as_deref(),
+        ) {
+            (None, None, None) => None,
+            (Some(ca), Some(chain), Some(key)) => Some(MetaStore {
+                ca: normalized_absolute(ca, "identity.store.metadata_trust_bundle")?,
+                cert_chain: normalized_absolute(chain, "identity.store.metadata_cert_chain")?,
+                key: normalized_absolute(key, "identity.store.metadata_key")?,
+            }),
+            _ => {
+                return Err(field(
+                    "identity.store.metadata_trust_bundle",
+                    "identity.store.metadata_trust_bundle, metadata_cert_chain and metadata_key are set together or \
+                     not at all",
+                ));
+            }
+        },
     })
 }
 
@@ -950,6 +992,16 @@ fn parse_inner(
         .transpose()?;
     // S1.23 P6: one stand-in source; a bed source and a signed catalog together are refused, never merged
     let catalog = catalog_config(&v.metadata)?;
+    // S1.23 P5b (#1837 review MED-1): the floor outlives a reboot, so it never sits on the runtime tmpfs (`/run` or
+    // `runtime_dir`), where a reboot would reset it to the configured minimum (SEAM-13 INV-ID-12)
+    if let Some(c) = &catalog
+        && (c.floor.starts_with("/run") || c.floor.starts_with(&runtime_dir))
+    {
+        return Err(field(
+            CATALOG_FLOOR_KEY,
+            "must be on persistent storage, never under /run or runtime_dir",
+        ));
+    }
     #[cfg(feature = "bed-config-source")]
     if catalog.is_some() && bed_source.is_some() {
         return Err(field(

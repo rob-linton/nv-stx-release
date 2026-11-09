@@ -204,6 +204,7 @@ impl World {
             service_cert_chain: self.dir.join("chain.pem"),
             key_store: store_dir,
             admission_result: self.dir.join("decision"),
+            meta: None,
         };
         fs::write(&s.trust_bundle, self.root.sign_bundle(content).unwrap()).unwrap();
         fs::write(&s.service_cert_chain, pki::cert_pem(&leaf)).unwrap();

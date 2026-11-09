@@ -27,6 +27,11 @@ mod broker;
 mod catalog_source;
 mod config;
 mod engines;
+// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
+// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+#[cfg(feature = "provider-cp-019")]
+#[allow(dead_code, reason = "served by the product acceptor at P8")]
+mod product_meta;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
