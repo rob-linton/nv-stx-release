@@ -3324,19 +3324,20 @@ mod bed_rerun {
 
             /// E3a: the product's carrier rewritten into a fresh REAL CP-014 store (`XfsStore` over a temporary root,
             /// with the product's raw registry `BaselineRepr`): the same record ID, payload, staging lease, security
-            /// domain, representation and TLVs the one-sync PUT wrote (its PROFILE_CONTEXT included), with `meta` as
-            /// its OBJECT_META value. The store frames and checksums it, so the record is CRC-valid whatever `meta`
-            /// holds. Returns the pool, the store, its READ scope and the carrier's offset.
+            /// domain, representation and TLVs the one-sync PUT wrote (its PROFILE_CONTEXT included), once per entry of
+            /// `carriers`, in order, each with its own record ID and its value as the OBJECT_META. The store frames and
+            /// checksums each, so every record is CRC-valid whatever its value holds. Returns the pool, the store, its
+            /// READ scope and each carrier's offset.
             #[cfg(feature = "dev-failpoints")]
-            fn real_carrier(
+            fn real_carriers(
                 product: &MemStore,
-                meta: &[u8],
+                carriers: &[(RecordId, &[u8])],
                 tag: &str,
             ) -> (
                 RealPool,
                 nv_stx_cp_014_xfs_store::store::XfsStore,
                 StoreScope,
-                u64,
+                Vec<u64>,
             ) {
                 use nv_stx_cp_014_xfs_store::lane::allocation_dir;
                 use nv_stx_cp_014_xfs_store::store::{BaselineRepr, XfsStore, XfsStoreConfig};
@@ -3349,19 +3350,22 @@ mod bed_rerun {
                 use nv_stx_format::segment::LaneClass;
 
                 let r = product.meta_receipts.lock().unwrap()[0].clone();
-                let tlvs: Vec<Tlv> = product.meta_tlvs.lock().unwrap()[0]
-                    .iter()
-                    .map(|t| {
-                        if t.typ == nv_stx_format::object_meta::TLV_OBJECT_META {
-                            Tlv {
-                                value: meta.to_vec(),
-                                ..t.clone()
+                let product_tlvs = product.meta_tlvs.lock().unwrap()[0].clone();
+                let tlvs_with = |meta: &[u8]| -> Vec<Tlv> {
+                    product_tlvs
+                        .iter()
+                        .map(|t| {
+                            if t.typ == nv_stx_format::object_meta::TLV_OBJECT_META {
+                                Tlv {
+                                    value: meta.to_vec(),
+                                    ..t.clone()
+                                }
+                            } else {
+                                t.clone()
                             }
-                        } else {
-                            t.clone()
-                        }
-                    })
-                    .collect();
+                        })
+                        .collect()
+                };
                 let payload = product
                     .written
                     .lock()
@@ -3424,33 +3428,37 @@ mod bed_rerun {
                     ops: StoreOps::WRITE.union(StoreOps::READ),
                     writer_epoch: Some(r.writer_epoch),
                 };
-                let rec = [RecordWrite {
-                    record_id: r.record_id,
-                    kind: RecordKind::DataChunk,
-                    security_domain: r.security_domain,
-                    representation: r.representation,
-                    logical_length: r.logical_length,
-                    payload: &payload,
-                    tlvs: &tlvs,
-                    staging_lease: r.staging_lease_id,
-                }];
-                let written = block_on(st.write_records(
-                    &write,
-                    WriteBatch {
-                        lane: LaneClass::SmallActiveIngest,
-                        media: MediaClass::Nvme,
-                        records: &rec,
-                        stream: None,
-                    },
-                ))
-                .unwrap();
-                let offset = written[0].locator.offset;
+                let mut offsets = Vec::new();
+                for (record_id, meta) in carriers {
+                    let tlvs = tlvs_with(meta);
+                    let rec = [RecordWrite {
+                        record_id: *record_id,
+                        kind: RecordKind::DataChunk,
+                        security_domain: r.security_domain,
+                        representation: r.representation,
+                        logical_length: r.logical_length,
+                        payload: &payload,
+                        tlvs: &tlvs,
+                        staging_lease: r.staging_lease_id,
+                    }];
+                    let written = block_on(st.write_records(
+                        &write,
+                        WriteBatch {
+                            lane: LaneClass::SmallActiveIngest,
+                            media: MediaClass::Nvme,
+                            records: &rec,
+                            stream: None,
+                        },
+                    ))
+                    .unwrap();
+                    offsets.push(written[0].locator.offset);
+                }
                 let read = StoreScope {
                     ops: StoreOps::READ,
                     writer_epoch: None,
                     ..write
                 };
-                (pool, st, read, offset)
+                (pool, st, read, offsets)
             }
 
             /// E3a: the start's replay of one allocation, the two steps `ExecHost::bench_replay` runs, in its order:
@@ -3500,8 +3508,11 @@ mod bed_rerun {
             /// `PF_FORMAT_UNSUPPORTED` and the record's segment and offset, `scan_replay` logs that report and the
             /// start fails (the existing path for an undecodable OBJECT_META; never skipped, never cut). Zero
             /// versions, markers, E11 and tag rows. Each forged value is the product's own value from a tagged one-sync
-            /// PUT, patched at the field with every length kept consistent, so only the broken bound refuses it.
-            /// PRESERVE: the unpatched value through the same harness is published with its tag set.
+            /// PUT, patched at the field with every length kept consistent, so only the broken bound refuses it. A
+            /// healthy carrier of another key sits before it in the same segment (XO addition); on this base the
+            /// refusal holds the whole allocation, so that key is not published either (asserted as the current
+            /// behaviour, reported). PRESERVE: the neighbour next to the unpatched value, through the same harness:
+            /// both publish, each with its tag set.
             #[cfg(feature = "dev-failpoints")]
             #[test]
             fn e3a_a_carrier_with_an_out_of_bounds_tag_section_fails_the_start_closed() {
@@ -3556,16 +3567,51 @@ mod bed_rerun {
                 count(&mut value257, 1);
                 let truncated = v[..v.len() - 1].to_vec();
 
-                // PRESERVE: the product's own value, through the same real store and start
-                let (_pool, st, read, _) = real_carrier(&crash.store, &v, "ok");
+                // a healthy neighbour in the same namespace replay (XO addition): the product's own value re-encoded
+                // for another key, with its own generation, commit, manifest and T1 IDs and its own record
+                let flip = |mut id: [u8; 16]| {
+                    id[15] ^= 0x5A;
+                    id
+                };
+                let mut n = m.clone();
+                n.key = b"n".to_vec();
+                n.generation = flip(n.generation);
+                n.commit_id = flip(n.commit_id);
+                n.manifest_id = flip(n.manifest_id);
+                n.audit = n.audit.map(|a| nv_stx_format::object_meta::MetaAudit {
+                    request_id: flip(a.request_id),
+                    audit_event_id: flip(a.audit_event_id),
+                });
+                let side = vec![(b"side".to_vec(), b"ok".to_vec())];
+                n.tags = side.clone();
+                let neighbour = n.encode().unwrap();
+                let neighbour_key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"n").unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                let neighbour_id = RecordId::from_bytes(flip(*main_id.as_bytes())).unwrap();
+
+                // PRESERVE: the neighbour next to the product's own value, through the same real store and start: both
+                // keys publish, each with its own tag set
+                let (_pool, st, read, _) = real_carriers(
+                    &crash.store,
+                    &[(neighbour_id, &neighbour[..]), (main_id, &v[..])],
+                    "ok",
+                );
                 let md = Outbox::default();
                 let out = start_replay(&st, &read, &md, &crash.live).unwrap();
                 assert_eq!(
-                    out.published, 1,
-                    "a well-formed tagged carrier is published"
+                    out.published, 2,
+                    "both well-formed tagged carriers are published"
                 );
-                assert_eq!(md.counts(), (1, 1, 1));
+                assert_eq!(
+                    md.counts(),
+                    (2, 2, 2),
+                    "one version, marker and E11 row per key"
+                );
                 assert_eq!(stored_tags(&md, &reader, bucket, &key), Some(tags.clone()));
+                assert_eq!(
+                    stored_tags(&md, &reader, bucket, &neighbour_key),
+                    Some(side.clone())
+                );
 
                 for (name, forged) in [
                     ("tag_count-11", eleven),
@@ -3578,7 +3624,12 @@ mod bed_rerun {
                     // the product's only from the tag section on
                     assert_eq!(forged[..FIXED - 2], v[..FIXED - 2], "harness: {name}");
                     assert_ne!(forged, v, "harness: {name}");
-                    let (_pool, st, read, offset) = real_carrier(&crash.store, &forged, name);
+                    let (_pool, st, read, offsets) = real_carriers(
+                        &crash.store,
+                        &[(neighbour_id, &neighbour[..]), (main_id, &forged[..])],
+                        name,
+                    );
+                    let offset = offsets[1];
                     let md = Outbox::default();
                     let (out, log) = logged(|| start_replay(&st, &read, &md, &crash.live));
                     let e = out.expect_err(name);
@@ -3594,11 +3645,21 @@ mod bed_rerun {
                     );
                     assert!(log.contains(&format!("offset={offset}")), "{name}: {log}");
                     assert!(log.contains("PF_FORMAT_UNSUPPORTED"), "{name}: {log}");
-                    // never published, with or without its tags
+                    // the damaged key: never published, with or without its tags
+                    assert_eq!(stored_tags(&md, &reader, bucket, &key), None, "{name}");
+                    // CURRENT BASE (reported to the coordinator, not changed here): the scan's first undecodable
+                    // carrier fails the whole allocation (`store.rs` `scan_object_meta`, the decode's `?`), and the
+                    // start returns before `replay_namespace` (`serve.rs` `bench_replay`, `scan_replay(..)?`), so the
+                    // healthy neighbour is not published either. The XO's target is one version, marker and E11 row
+                    // for the neighbour; that assertion is the coordinator's after the rebase onto the retrying base.
                     assert_eq!(md.counts(), (0, 0, 0), "{name}: nothing published");
                     assert!(md.mem.rows_of::<ObjectTags>().is_empty(), "{name}");
                     assert!(md.outcomes.lock().unwrap().is_empty(), "{name}");
-                    assert_eq!(stored_tags(&md, &reader, bucket, &key), None, "{name}");
+                    assert_eq!(
+                        stored_tags(&md, &reader, bucket, &neighbour_key),
+                        None,
+                        "{name}: the neighbour waits with the whole allocation (current base)"
+                    );
                 }
             }
 
