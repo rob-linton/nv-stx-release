@@ -85,6 +85,34 @@ pub struct TrustPolicy {
     pub freshness: FreshnessState,
     pub freshness_max_age_s: u32,
     pub anti_rollback: BTreeMap<String, u32>,
+    /// The retired `allowed_kinds`/`allowed_classes` entries the policy named and the parse skipped, as
+    /// `<publisher_id>.<field>: <value>` (operator ruling q78: a policy written before `debug-tool` was retired still
+    /// loads, and the retired form is never allowed). A publisher left with an empty list is dropped and recorded as
+    /// `<publisher_id>: dropped`. The loader logs each one as a WARN.
+    pub retired_skipped: Vec<String>,
+}
+
+/// The allowed entries of one list, in order, with each retired form skipped into `skipped`; any other unknown form
+/// fails the whole policy, as before (fail closed: a retired form can only narrow what is allowed).
+fn allowed<T: serde::de::DeserializeOwned>(
+    publisher_id: &str,
+    field: &str,
+    list: Vec<String>,
+    retired: impl Fn(&str) -> bool,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<T>, PolicyInvalid> {
+    let mut out = Vec::with_capacity(list.len());
+    for s in list {
+        if retired(&s) {
+            skipped.push(format!("{publisher_id}.{field}: {s}"));
+            continue;
+        }
+        out.push(
+            serde_json::from_value(serde_json::Value::String(s))
+                .map_err(|e| PolicyInvalid(format!("publisher {publisher_id:?} {field}: {e}")))?,
+        );
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -101,8 +129,9 @@ struct RawKey {
 struct RawPublisher {
     publisher_id: String,
     keys: Vec<RawKey>,
-    allowed_kinds: Vec<ArtifactKind>,
-    allowed_classes: Vec<ExecutionClass>,
+    // text first: a retired form is skipped, never a parse failure of the whole policy (operator ruling q78)
+    allowed_kinds: Vec<String>,
+    allowed_classes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +239,7 @@ impl TrustPolicy {
                 .collect::<Result<Vec<_>, _>>()
         };
         let mut publishers = Vec::new();
+        let mut retired_skipped = Vec::new();
         for p in raw.publishers {
             if !publisher_id_ok(&p.publisher_id)
                 || p.keys.is_empty()
@@ -218,11 +248,31 @@ impl TrustPolicy {
             {
                 return Err(PolicyInvalid(format!("publisher {:?}", p.publisher_id)));
             }
+            let allowed_kinds: Vec<ArtifactKind> = allowed(
+                &p.publisher_id,
+                "allowed_kinds",
+                p.allowed_kinds,
+                ArtifactKind::is_retired,
+                &mut retired_skipped,
+            )?;
+            let allowed_classes: Vec<ExecutionClass> = allowed(
+                &p.publisher_id,
+                "allowed_classes",
+                p.allowed_classes,
+                |s| crate::manifest::RETIRED_EXECUTION_CLASSES.contains(&s),
+                &mut retired_skipped,
+            )?;
+            let pkeys = keys(p.keys)?;
+            // a publisher that allowed only retired forms can admit nothing: dropped, never a failed policy
+            if allowed_kinds.is_empty() || allowed_classes.is_empty() {
+                retired_skipped.push(format!("{}: dropped", p.publisher_id));
+                continue;
+            }
             publishers.push(PublisherRule {
                 publisher_id: p.publisher_id,
-                keys: keys(p.keys)?,
-                allowed_kinds: p.allowed_kinds,
-                allowed_classes: p.allowed_classes,
+                keys: pkeys,
+                allowed_kinds,
+                allowed_classes,
             });
         }
         let mut builders = Vec::new();
@@ -266,6 +316,7 @@ impl TrustPolicy {
             },
             freshness_max_age_s: raw.freshness_max_age_s,
             anti_rollback: raw.anti_rollback,
+            retired_skipped,
         })
     }
 

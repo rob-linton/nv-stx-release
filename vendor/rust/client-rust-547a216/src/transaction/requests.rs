@@ -763,17 +763,26 @@ impl TransactionStatus {
     //   If l.lockType is prewrite lock type:
     //       - always cache the check txn status result.
     // For prewrite locks, their primary keys should ALWAYS be the correct one and will NOT change.
+    //
+    // nv-stx patch 0007 (review M1): client-go's StatusCacheable = IsStatusDetermined = IsCommitted || IsRolledBack
+    // (lock_resolver.go @ a0d0bf6), so a Locked status is never cached and a rollback only when it is final.
     pub fn is_cacheable(&self) -> bool {
-        match &self.kind {
-            TransactionStatusKind::RolledBack | TransactionStatusKind::Committed(..) => true,
-            TransactionStatusKind::Locked(..) if self.is_expired => matches!(
+        matches!(self.kind, TransactionStatusKind::Committed(..)) || self.is_rolled_back()
+    }
+
+    // nv-stx patch 0007 (review M1): client-go's IsRolledBack (lock_resolver.go @ a0d0bf6): ttl 0, commit_ts 0 and an
+    // action of NoAction, LockNotExistRollback or TtlExpireRollback. A pessimistic lock's check can also answer
+    // LockNotExistDoNothing (the primary has no lock and no record, and TiKV writes no rollback record) or
+    // TtlExpirePessimisticRollback (the primary's pessimistic lock is removed, again with no record): those settle only
+    // that pessimistic lock, never the transaction, whose primary can still be prewritten and committed.
+    pub fn is_rolled_back(&self) -> bool {
+        matches!(self.kind, TransactionStatusKind::RolledBack)
+            && matches!(
                 self.action,
                 kvrpcpb::Action::NoAction
                     | kvrpcpb::Action::LockNotExistRollback
                     | kvrpcpb::Action::TtlExpireRollback
-            ),
-            _ => false,
-        }
+            )
     }
 }
 

@@ -87,6 +87,37 @@ fn protocol(stream: &mut UnixStream, why: &str) -> ServeError {
     ServeError::Protocol(why.to_owned())
 }
 
+/// Sends `HELLO` with this process's own credentials attached (`SCM_CREDENTIALS`: pid, effective uid and gid), which
+/// the kernel checks against the sender, on its first bytes. The host proves the provider's account from them: under
+/// socket activation the socket's `SO_PEERCRED` names systemd, which called `listen()`, not this process.
+fn send_hello(stream: &mut UnixStream, h: &Hello) -> io::Result<()> {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, UCred};
+    use std::io::Write;
+    let mut frame = Vec::new();
+    write_frame(&mut frame, FrameType::Hello, 0, 0, &h.encode_to_vec())?;
+    let cred = UCred {
+        pid: rustix::process::getpid(),
+        uid: rustix::process::geteuid(),
+        gid: rustix::process::getegid(),
+    };
+    let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !control.push(SendAncillaryMessage::ScmCredentials(cred)) {
+        return Err(io::Error::other("no room for SCM_CREDENTIALS"));
+    }
+    // SEAM-16 INV-EXT-80: the credentials travel with the HELLO's first bytes; the rest of the frame follows plainly
+    let sent = rustix::net::sendmsg(
+        &*stream,
+        &[io::IoSlice::new(&frame)],
+        &mut control,
+        SendFlags::NOSIGNAL,
+    )?;
+    let rest = frame
+        .get(sent..)
+        .ok_or_else(|| io::Error::other("sendmsg reported more bytes than were given"))?;
+    stream.write_all(rest)
+}
+
 /// Serves one host session on `stream`.
 ///
 /// `host_uid` is the account the host must run as (`None` skips the check; production always sets it). The check
@@ -157,7 +188,7 @@ fn serve_with_ns(
         features_optional: 0,
         extensions: Default::default(),
     };
-    write_frame(stream, FrameType::Hello, 0, 0, &h.encode_to_vec()).map_err(ServeError::Io)?;
+    send_hello(stream, &h).map_err(ServeError::Io)?;
     // HELLO_ACK
     let (hdr, body) = match read_frame(stream, frame::HELLO_MAX) {
         Ok(x) => x,

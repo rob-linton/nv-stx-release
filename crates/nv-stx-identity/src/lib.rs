@@ -24,5 +24,9 @@ pub mod peer_binding;
 pub mod policy;
 #[cfg(test)]
 mod registry_check;
+pub mod revocation;
+pub mod service_peer;
+// WP-D3-17 B3 (q74 (c)): the agent.svcadmit.local codec, shared by nv-stx-agent and its supervised services
+pub mod svcadmit;
 pub mod tls;
 pub mod verifier_rpc;

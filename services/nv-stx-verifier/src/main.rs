@@ -2,9 +2,21 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //!
-//! Subcommands (S4.17, WP-D3-17 slice 1): `serve` (`verifier.api` for a development trust domain, [`serve`]) and
+//! Subcommands (S4.17, WP-D3-17 slice 1): `serve` (`verifier.api` for a development trust domain, module `serve`, feature `dev-host-verifier` only) and
 //! `worker` (the keyless verification child the server starts, [`worker`]; never started by a caller). With no
 //! subcommand it links the providers and exits, as before.
+//!
+//! **The host development verifier is feature-gated (operator ruling q74 (c), 9 November 2026: "The DEV identity
+//! root's private key stays on the card only; no copy is ever placed on the fsp01 host or anywhere else").** `serve`
+//! loads a WP-D0-08 development root from `--dir`, issues its own leaf and service leaves from it, and its self-approval
+//! guard refuses its own node, so it can admit a card only when it runs off that card with a copy of the card's root:
+//! exactly what q74 (c) forbids. The `serve` module is therefore compiled only under the cargo feature
+//! `dev-host-verifier`, which is not in `default` or `generic`, is enabled by no other feature and no dependency edge,
+//! and is a `nv_stx_build::graph::forbidden_feature`, so `xtask dist` refuses it in every artifact (SEAM-01
+//! INV-WS-15). A build without it has no code path that reads a development root or issues a leaf from one: `serve`
+//! refuses at start, before reading any argument, with exit 78 (`CONFIG`) and `ID_DEVELOPMENT_MODE_FORBIDDEN`. The
+//! keyless `worker` and the provider registration are in every build. The on-card agent's own development root
+//! (`nv-stx-agent` `devmode`) stays on its card and is not affected.
 //!
 //! **Attestation providers (SEAM-13 0.25; SEAM-16 §3.19.6).** At start the verifier links the attestation providers
 //! its features select and registers each against SEAM-13's static format table. A refused registration stops it
@@ -14,6 +26,12 @@
 
 use std::process::ExitCode;
 
+// q74 (c): the revocation feed is published only by the feature-gated `serve`; its unit tests run in every test build
+#[cfg(any(test, feature = "dev-host-verifier"))]
+#[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
+mod feed;
+// q74 (c): the development-root path (`DevRoot::load`, `DevRoot::issue_admitted`) exists only in this module
+#[cfg(feature = "dev-host-verifier")]
 mod serve;
 mod types;
 mod worker;
@@ -56,6 +74,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// `serve` in a build without `dev-host-verifier`: refused at start, before any argument is read, so `--dir` is never
+/// opened (operator ruling q74 (c): the development root stays on its card).
+#[cfg(not(feature = "dev-host-verifier"))]
+fn serve_main(_args: &[String]) -> ExitCode {
+    use nv_stx_identity::evidence::IdCode;
+    use nv_stx_runtime::exit;
+    use std::io::Write as _;
+    const REASON: &str =
+        "this build has no host development verifier (cargo feature dev-host-verifier is off)";
+    let code = IdCode::DevelopmentModeForbidden.as_str();
+    tracing::error!(
+        code,
+        reason = REASON,
+        "nv-stx-verifier serve refused: q74: the development root stays on its card"
+    );
+    // the binary installs no tracing subscriber and nv-stx-runtime has no stderr helper, so the operator sees the
+    // code here: one line on stderr, nothing on stdout; a failed write changes nothing (the exit code still refuses)
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "nv-stx-verifier serve: {code}: q74: the development root stays on its card; {REASON}"
+    );
+    ExitCode::from(exit::CONFIG)
+}
+
+#[cfg(feature = "dev-host-verifier")]
 fn serve_main(args: &[String]) -> ExitCode {
     use nv_stx_runtime::exit;
     let args = match serve::parse_args(args) {

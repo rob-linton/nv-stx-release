@@ -11,7 +11,10 @@
 //! SEAM-18 0.10, `audit-kinds` (SEAM-18 §3.6, `schemas/telemetry/audit-kinds.v1.toml` →
 //! `crates/nv-stx-telemetry/src/generated/`); since SEAM-17 S6a, `route-registry` (SEAM-17 §3.2, §3.25,
 //! `schemas/openapi/route-registry.v1.json` + `components.v1.json` → `crates/nv-stx-mgmt-api/src/generated/` and the
-//! extra output `schemas/openapi/nv-stx-management.v1.openapi.json`).
+//! extra output `schemas/openapi/nv-stx-management.v1.openapi.json`); since S4.22 step 1, `metrics-registry` (SEAM-18
+//! §3.11-§3.12, `schemas/telemetry/metrics.v1.toml` + `histogram-buckets.v1.toml` →
+//! `crates/nv-stx-telemetry/src/metric/generated/`), after which every run also scans the Rust sources for
+//! unregistered metric names (CT-TEL-20).
 
 use crate::util::{Findings, read, rel, sha256_file, sha256_hex, walk};
 use anyhow::Result;
@@ -66,6 +69,20 @@ pub const GENERATORS: &[Generator] = &[
         out_dir: crate::route_registry::OUT_DIR,
         extra_outputs: crate::route_registry::EXTRA_OUTPUTS,
         generate: crate::route_registry::generate,
+    },
+    Generator {
+        name: crate::net_registry::NAME,
+        version: crate::net_registry::VERSION,
+        out_dir: crate::net_registry::OUT_DIR,
+        extra_outputs: &[],
+        generate: crate::net_registry::generate,
+    },
+    Generator {
+        name: crate::metrics_registry::NAME,
+        version: crate::metrics_registry::VERSION,
+        out_dir: crate::metrics_registry::OUT_DIR,
+        extra_outputs: &[],
+        generate: crate::metrics_registry::generate,
     },
 ];
 
@@ -195,6 +212,20 @@ pub fn run(root: &Path, check: bool) -> Result<bool> {
     }
     if !check {
         println!("codegen: {} generator(s) registered", GENERATORS.len());
+    }
+    // CT-TEL-20, emission half: every metric-shaped token in the Rust sources is a registered name.
+    match crate::metrics_registry::registered_names(root) {
+        Ok(names) => {
+            let found = crate::metrics_registry::scan_sources(root, &names);
+            println!(
+                "codegen: metric-name scan: {} unregistered token(s)",
+                found.len()
+            );
+            for e in found {
+                f.err(e);
+            }
+        }
+        Err(e) => f.err(format!("CT-TEL-20: metric-name scan: {e:#}")),
     }
     let mut n = 0;
     for dir in [

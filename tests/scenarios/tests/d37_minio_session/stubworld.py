@@ -145,6 +145,33 @@ def disk_add(read_b=0, write_b=0):
         f.write("  " + " ".join(cols) + "\n")
 
 
+def proc_io_path(role):
+    """The card's /proc/<pid>/io of an nv-stx arm role (the stub wrapper writes them), or None without an arm."""
+    try:
+        with open(os.path.join(shared(), "proc-io-pids.json")) as f:
+            pid = json.load(f)[role]
+    except (OSError, ValueError, KeyError):
+        return None
+    return os.path.join(shared(), "..", "card", "root", "proc", str(pid), "io")
+
+
+def proc_io_write(role, read_b, write_b):
+    p = proc_io_path(role)
+    if p:
+        write(p, f"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: {int(read_b)}\nwrite_bytes: {int(write_b)}\n"
+              "cancelled_write_bytes: 0\n")
+
+
+def proc_io_add(role, read_b=0, write_b=0):
+    """R4: what a stub client's window moved through an arm process's /proc/<pid>/io (a role without the file: none)."""
+    p = proc_io_path(role)
+    if not p or not os.path.exists(p):
+        return
+    with open(p) as f:
+        v = dict(ln.split(": ", 1) for ln in f.read().splitlines() if ": " in ln)
+    proc_io_write(role, int(v["read_bytes"]) + int(read_b), int(v["write_bytes"]) + int(write_b))
+
+
 def bump(name):
     """A shared counter (how many times the stub glue ran): returns the new value."""
     p = os.path.join(shared(), name)
@@ -190,13 +217,18 @@ def build(d, opts):
     if o.get("known_file", True):
         write(os.path.join(mnt, ".nvmeof-write-test"), "known\n")
     cr = os.path.join(stub, "card", "root")
-    write(os.path.join(cr, "proc", "cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 nr_cpus=8 quiet\n")
-    write(os.path.join(cr, "etc", "default", "grub"), 'GRUB_CMDLINE_LINUX="nr_cpus=8"\n')
-    write(os.path.join(cr, "boot", "grub", "grub.cfg"), "linux /vmlinuz nr_cpus=8\n")
+    # `ramp_cores` n: the operator's core-count ramp (9 Nov 2026): nr_cpus gone from the boot line and grub, all 16
+    # cores present, cpu0..cpu<n-1> online (bf3-cpu-limit still boots at 8)
+    ramp = o.get("ramp_cores")
+    lim = "" if ramp else " nr_cpus=8"
+    write(os.path.join(cr, "proc", "cmdline"), f"BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2{lim} quiet\n")
+    write(os.path.join(cr, "etc", "default", "grub"), f'GRUB_CMDLINE_LINUX="{lim.strip()}"\n')
+    write(os.path.join(cr, "boot", "grub", "grub.cfg"), f"linux /vmlinuz{lim}\n")
     # root 0600 on the card: a plain read is refused, only the stub sudo below reads it
     os.chmod(os.path.join(cr, "boot", "grub", "grub.cfg"), 0)
     for k in ("possible", "present", "online"):
-        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), "0-7\n")
+        cpus = "0-7" if not ramp else (f"0-{ramp - 1}" if k == "online" else "0-15")
+        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), cpus + "\n")
     write(os.path.join(cr, "etc", "default", "bf3-cpu-limit"), "BF3_ONLINE_CPUS=8\n")
     write(os.path.join(cr, "proc", "sys", "kernel", "random", "boot_id"), "3f1e0c56-0000-4000-8000-000000000001\n")
     write(os.path.join(cr, "proc", "net", "dev"), "Inter-|   Receive |  Transmit\n face |bytes packets\n"
@@ -793,6 +825,9 @@ def glue(argv):
         disk_add(write_b=moved)
     elif "--list-existing" in rest and not m.get("cached_get"):
         disk_add(read_b=moved)
+        # R4: on the nv-stx arm storage read the bytes and TiKV a little metadata (no pd file: unreadable)
+        proc_io_add("storage", read_b=moved)
+        proc_io_add("tikv", read_b=4096, write_b=512)
     log("fsp01", "warp_flags", [op] + [x for x in rest if x in ("--list-existing", "--noclear", "--objects")])
     bump("glue-count")
     report = (f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
@@ -918,6 +953,10 @@ def nvstx_wrapper(argv):
     write(os.path.join(bed, "creds"), f"access_key_id={NVSTX_KEY_ID}\nsecret_access_key="
           f"{NVSTX_SECRET_VALUES['s3-test-secret-1']}\n", 0o600)
     write(os.path.join(run, "nvstx.pids"), "".join(f"{r}={p}\n" for r, p in pids.items()))
+    # R4: the card's /proc/<pid>/io of the lb, storage and TiKV (PD's is left unreadable: no file)
+    write(os.path.join(shared(), "proc-io-pids.json"), json.dumps(pids))
+    for role in ("lb", "storage", "tikv"):
+        proc_io_write(role, 1000, 2000)
     port = listen.rsplit(":", 1)[1]
     bind = f"0.0.0.0:{port}" if m.get("nvstx_wildcard") else listen
     rows = [f"LISTEN 0 1024 {bind} 0.0.0.0:* users:((\"nv-stx-lb\",pid={pids['lb']},fd=41))"]

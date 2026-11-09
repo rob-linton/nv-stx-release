@@ -53,6 +53,7 @@ use super::bed_authority::ExecReads;
 use super::committed_feed::CommittedFeed;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
+use super::index_feed::IndexFeed;
 use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
@@ -111,6 +112,11 @@ pub(crate) trait StreamIo {
                 crc32c,
             })),
         })
+    }
+    /// (D36 (c)) The sequences of the PUT windows this stream has already read and holds for [`StreamIo::recv_event`]:
+    /// before `Accepted`, the early windows the session read meanwhile. The default (test doubles) holds none.
+    fn held_windows(&self) -> Vec<u32> {
+        Vec::new()
     }
     /// (operator q44 R-E) The session's bound GET relay pool, if any. The default (test doubles) has none.
     fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
@@ -179,13 +185,15 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// [`AuditSealer`], a committed publication queues the outbox partition of its T1 event for sealing (WP-D0-11 (e)
 /// slice 2c-2; nothing is added to the commit). With a [`CommittedFeed`] (WP-D1-07 task 5 slice 2), the publication
 /// also writes its `object.committed` outbox event (one more key in the same emit), and its partition is queued for
-/// delivery after the commit.
+/// delivery after the commit. With an [`IndexFeed`] (S4.2 slice (d)), the publication writes the same one event
+/// (whichever consumer is present), and its partition is queued for the content-type index after the commit.
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
     pub(crate) Option<&'a Failpoints>,
     pub(crate) Option<&'a AuditSealer>,
     pub(crate) Option<&'a CommittedFeed>,
+    pub(crate) Option<&'a IndexFeed>,
 );
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
@@ -195,11 +203,16 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
         // WP-D1-07 task 5 slice 2: with a feed, the version's object.committed event commits with it (its ID drawn
-        // here, before the transaction; no ID refuses the PUT rather than publish it without its event)
+        // here, before the transaction; no ID refuses the PUT rather than publish it without its event). S4.2 (d): the
+        // content-type index consumes the same event, so an enabled index also names it
         let with_event;
-        let req = match self.4 {
-            Some(feed) => {
-                let Some(id) = feed.event_id() else {
+        let minted = self
+            .4
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.5.map(IndexFeed::event_id));
+        let req = match minted {
+            Some(id) => {
+                let Some(id) = id else {
                     return Err(NvStxError::builder(err::ERR_INTERNAL).build());
                 };
                 with_event = PublishRequest {
@@ -219,11 +232,17 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         if let (Some(feed), Err(e)) = (self.4, &out) {
             feed.publish_failed(req.ctx, req.put.bucket, e);
         }
+        if let (Some(index), Err(e)) = (self.5, &out) {
+            index.publish_failed(req.ctx, req.put.bucket, e);
+        }
         let out = out?;
         if let (Some(feed), Some(at)) = (self.4, out.audit) {
             // the event is in the audit event's partition; queued before the W6 failpoint, as a lost reply still
             // committed it
             feed.committed(req.ctx, req.put.bucket, at.partition);
+        }
+        if let (Some(index), Some(at)) = (self.5, out.audit) {
+            index.committed(req.ctx, req.put.bucket, at.partition);
         }
         if let Some(p @ W6::AfterCommitBeforeReply) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
@@ -270,6 +289,9 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                     if let Some(feed) = self.4 {
                         feed.committed_somewhere(ctx, put.bucket);
                     }
+                    if let Some(index) = self.5 {
+                        index.committed_somewhere(ctx, put.bucket);
+                    }
                     // WP-D0-13 task 6: a lost answer loses no handoff (it committed with the overwrite); the namespace
                     // is noted so CP-017's consumer reads it
                     if let Some((reclaimer, cap)) = self.1 {
@@ -286,6 +308,74 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                 Resolution::Withdrawn => Reconciled::Withdrawn,
             },
         )
+    }
+    #[cfg(feature = "bed-config-source")]
+    async fn marker(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let target = CommitTarget {
+            bucket: put.bucket,
+            key: &put.key,
+            generation: put.generation,
+        };
+        reconcile::marker_state(self.0, ctx, commit_id, &target).await
+    }
+}
+
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
+/// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
+/// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct MdBackground {
+    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) reclaim: Arc<Reclaimer>,
+    pub(crate) cap: [u8; 16],
+    pub(crate) sealer: Arc<AuditSealer>,
+    pub(crate) feed: Option<Arc<CommittedFeed>>,
+    /// S4.2 slice (d): the content-type index feed, as the normal path's publisher carries it, so a background
+    /// publication writes the same outbox event and queues the same partition.
+    pub(crate) index: Option<Arc<IndexFeed>>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl MdBackground {
+    fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
+        MdPublisher(
+            self.meta.authority(),
+            Some((&*self.reclaim, self.cap)),
+            None,
+            Some(&*self.sealer),
+            self.feed.as_deref(),
+            self.index.as_deref(),
+        )
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl Publish for MdBackground {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        self.port().publish(req).await
+    }
+
+    async fn reconcile(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        self.port().reconcile(ctx, put, commit_id).await
+    }
+    #[cfg(feature = "bed-config-source")]
+    async fn marker(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        self.port().marker(ctx, put, commit_id).await
     }
 }
 
@@ -322,6 +412,13 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
     /// body as records).
     pub(crate) limits: EngineLimits,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
+    /// answered before its publication ([`bench_permit`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bench: Option<super::bench_ack::BenchPut>,
+    /// (D36 (c), feature bit 20) The Dispatch's `early_windows` k: windows 0..k the lb posts before `Accepted`, which
+    /// this arm reads only after it (admission and the W1 pin first); 0 for every other Dispatch.
+    pub(crate) early_windows: u32,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -383,6 +480,12 @@ where
         entropy,
         Instant::now(),
     )?;
+    // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
+    // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
+    #[cfg(feature = "bed-config-source")]
+    if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
+        put.defer_for_bench();
+    }
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));
@@ -393,6 +496,9 @@ where
         publisher: a.publisher,
         rt: a.rt,
         meters: a.meters,
+        #[cfg(feature = "bed-config-source")]
+        bench: a.bench.as_ref(),
+        early: a.early_windows,
     };
     let out = serve_put(&mut put, &drive, io);
     release_stream(
@@ -456,6 +562,102 @@ struct Drive<'a, S, G, Pb> {
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
     meters: &'a PutMeters,
+    #[cfg(feature = "bed-config-source")]
+    bench: Option<&'a super::bench_ack::BenchPut>,
+    early: u32,
+}
+
+/// BENCH CEILING ONLY: what the bench path did with a permit.
+#[cfg(feature = "bed-config-source")]
+enum BenchStep {
+    /// Not eligible (or no room): the normal path serves it.
+    Normal,
+    /// The permit arrived after the outcome resolved: nothing to send.
+    Ignored,
+    /// The PUT's answer.
+    Done(Result<px::Completed, PutFailure>),
+}
+
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
+/// eligible PUT takes its key's next place, starts its background publication (which holds the staging lease live),
+/// runs steps 1-4 ([`PutExec::permit_early`]) and is answered before its publication commits. Any other PUT first
+/// waits for the key's earlier answered publications, then takes the normal path.
+#[cfg(feature = "bed-config-source")]
+fn bench_permit<St, S, G, Pb, E>(
+    put: &mut PutExec<'_, St, E>,
+    a: &Drive<'_, S, G, Pb>,
+    bench: &super::bench_ack::BenchPut,
+    p: &px::FinalValidationPermit,
+    audit: px::AuditEvidence,
+) -> BenchStep
+where
+    St: EncodedStore,
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    Pb: Publish,
+    E: IdEntropy + Send,
+{
+    use super::bench_ack::READ_BARRIER;
+    use super::put::Early;
+    let (_, bucket) = put.read_scope();
+    // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
+    #[cfg(feature = "bed-config-source")]
+    put.set_object_meta(bench.ack.object_meta());
+    let eligible = put.early_eligible();
+    let slot = if eligible {
+        bench.start(bucket, put.key_bytes(), put.staging_lease())
+    } else {
+        None
+    };
+    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+    if eligible && slot.is_none() {
+        bench.ack.fell_back();
+    }
+    let Some(slot) = slot else {
+        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key)
+        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
+            return BenchStep::Normal;
+        }
+        return BenchStep::Done(Err(failure(
+            RpcStatus::AuthorityUnavailable,
+            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+        )));
+    };
+    // S6.22 slice A: the PUT registered its place above (`bench.start`) before its permit view's TSO, which is its
+    // order stamp: every guard is decided at that timestamp, and its commit time is that TSO's
+    match a.rt.block_on(put.permit_early(
+        a.session,
+        a.reads,
+        a.lb_admission,
+        p,
+        audit,
+        Instant::now(),
+    )) {
+        Early::Acked(c, job) => {
+            // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
+            #[cfg(feature = "dev-failpoints")]
+            let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
+                return BenchStep::Done(Ok(*c));
+            };
+            if let Err(job) = slot.send(job) {
+                // the thread is gone (a panic): publish here, before the answer, which then stays truthful
+                tracing::error!(
+                    "BENCH CEILING: the background publication thread is gone; publishing inline"
+                );
+                if let Err(e) = super::bench_ack::publish_job(&*bench.publisher, a.rt, &job) {
+                    return BenchStep::Done(Err(PutFailure {
+                        status: super::put::engine_status(&e),
+                        error: e,
+                    }));
+                }
+            }
+            BenchStep::Done(Ok(*c))
+        }
+        // dropping the slot ends its thread with nothing published
+        Early::Answer(PutAnswer::Completed(c)) => BenchStep::Done(Ok(*c)),
+        Early::Answer(PutAnswer::Refused(r)) => BenchStep::Done(Err(r.into())),
+        Early::Answer(PutAnswer::Ignored) => BenchStep::Ignored,
+    }
 }
 
 /// The accepted PUT's events, from `Accepted` to `Completed` or a failure (module doc).
@@ -484,7 +686,21 @@ where
         token: token.to_vec(),
         ttl_ms: PAYLOAD_TOKEN_TTL_MS,
     });
-    accepted.windows = (0..CREDITS)
+    // D36 (c), nv-stx8 C1/C6: windows the session already read before Accepted are early windows; there are at most k
+    // of them, each with a sequence below k, and none at all on a Dispatch that declared none
+    let held = io.held_windows();
+    if u32::try_from(held.len()).map_or(true, |n| n > a.early) || held.iter().any(|s| *s >= a.early)
+    {
+        put.session_lost();
+        return Err(failure(
+            RpcStatus::ProtocolViolation,
+            err::ERR_MALFORMED_MESSAGE,
+        ));
+    }
+    // the k early windows hold the first k of the CREDITS window credits (nv-stx8: out of the initial credit, never
+    // on top of it); Accepted grants the rest, from k (nv-stx's item 4)
+    accepted.first_granted_seq = a.early;
+    accepted.windows = (a.early..CREDITS)
         .map(|window_seq| px::WindowGrantEntry {
             window_seq,
             remote_window: Vec::new(),
@@ -545,13 +761,39 @@ where
                     persisted: Vec::new(),
                 };
                 let permit_at = Instant::now();
+                // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
+                #[cfg(feature = "bed-config-source")]
+                if let Some(bench) = a.bench {
+                    match bench_permit(put, a, bench, &p, audit.clone()) {
+                        BenchStep::Normal => {}
+                        BenchStep::Ignored => continue,
+                        BenchStep::Done(r) => {
+                            if r.is_ok() {
+                                a.meters.publish.record(body_bytes, permit_at.elapsed());
+                            }
+                            return r;
+                        }
+                    }
+                }
+                // S6.22 slice A: with option (A) configured a two-sync PUT is ordered by a TSO taken after its permit,
+                // as a one-sync PUT is by its view's, so the two paths' commit times share one clock (PD's)
+                #[cfg(feature = "bed-config-source")]
+                let ordered = a.bench.is_some_and(|b| b.ack.object_meta());
+                #[cfg(not(feature = "bed-config-source"))]
+                let ordered = false;
+                let Some(at_ns) = commit_time(a.reads, a.rt, &put.read_scope().0, ordered) else {
+                    return Err(failure(
+                        RpcStatus::AuthorityUnavailable,
+                        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                    ));
+                };
                 match a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
                     a.lb_admission,
                     &p,
                     audit,
-                    committed_at_ns(),
+                    at_ns,
                     a.publisher,
                     Instant::now(),
                 )) {
@@ -717,11 +959,128 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     }
 }
 
-/// `Last-Modified`: informational only (SEAM-06 INV-LK-31), from the bed's system clock (this module exists only in a
-/// bed build; a production build reads SEAM-06 `TrustedTime`).
-fn committed_at_ns() -> i64 {
+/// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: the bed's system clock (this
+/// module exists only in a bed build; a production build reads SEAM-06 `TrustedTime`) through the process's
+/// [`COMMIT_CLOCK`], so it never goes backwards. With option (A) configured every commit time is [`ordered_at_ns`]
+/// instead ([`commit_time`]).
+pub(crate) fn committed_at_ns() -> i64 {
     let (unix_ms, _) = crate::acceptor::bed_system_clock();
-    i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+    COMMIT_CLOCK.issue(i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000)))
+}
+
+/// S6.22 slice A: PD TSO `ts` as a commit time in ns: its physical milliseconds × 10⁶ plus its logical count (18 bits,
+/// below 10⁶). Strictly increasing with the TSO, and its milliseconds are the TSO's physical time, so `Last-Modified`
+/// (`committed_at_ns / 10⁶`) is PD's time, never this host's clock (SEAM-06 INV-LK-31: nv-stx orders by no node clock).
+pub(crate) fn tso_ns(ts: u64) -> i64 {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{physical_ms, ts_at_ms};
+    let ms = physical_ms(ts);
+    let logical = ts.saturating_sub(ts_at_ms(ms));
+    i64::try_from(ms)
+        .ok()
+        .and_then(|ms| ms.checked_mul(1_000_000))
+        .zip(i64::try_from(logical).ok())
+        .and_then(|(ns, l)| ns.checked_add(l))
+        .unwrap_or(i64::MAX)
+}
+
+/// S6.22 slice A: the commit time of a write ordered at TSO `ts` (its `order_ts`), taken after the write registered:
+/// [`tso_ns`] through the process's [`COMMIT_CLOCK`] (strictly past every time it issued or observed).
+pub(crate) fn ordered_at_ns(ts: u64) -> i64 {
+    COMMIT_CLOCK.issue(tso_ns(ts))
+}
+
+/// The commit time of a write with no view TSO of its own (a two-sync PUT, whose view is folded into its publication):
+/// with option (A) configured (`ordered`), one fresh TSO from `reads` ([`ordered_at_ns`]); otherwise
+/// [`committed_at_ns`]. `None` when option (A) is configured and no TSO was read: the write is refused retryable (no
+/// TSO means no publication either), never stamped from the wall clock.
+pub(crate) fn commit_time<S, G>(
+    reads: &ExecReads<S, G>,
+    rt: &tokio::runtime::Handle,
+    scope: &nv_stx_types::scope::NamespaceScope,
+    ordered: bool,
+) -> Option<i64>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    if !ordered {
+        return Some(committed_at_ns());
+    }
+    match rt.block_on(reads.fresh_ts(scope)) {
+        Ok(Some(ts)) => Some(ordered_at_ns(ts)),
+        Ok(None) | Err(_) => {
+            tracing::warn!(
+                "OPTION (A): no TSO for a write's commit time; the write is refused (retryable)"
+            );
+            None
+        }
+    }
+}
+
+/// E3 (option (A) promotion, XO HIGH): the process's one commit clock. Option (A) orders the answered writes of a key by
+/// commit time: the background publication's head-age guard (`PutCondition::HeadOlderThan`, a strict `<`) and the crash
+/// replay's §3 rule both compare `committed_at_ns`, which the OBJECT_META a 1-sync record carries holds. Raw wall time
+/// at millisecond resolution let a backward clock step (or two PUTs in one millisecond) drop a later answered overwrite.
+/// So every commit time is `max(wall, last + 1 ns)`: strictly increasing within the process, equal to the wall clock
+/// whenever that is ahead of everything issued (S3 `Last-Modified` stays wall time, and drifts ahead of it only by 1 ns
+/// per write while the wall clock is behind). Across a restart the start's replay scan seeds it ([`Self::observe`])
+/// with the newest commit time any OBJECT_META in the pool carries, before anything is served.
+#[derive(Debug)]
+pub(crate) struct CommitClock {
+    last: std::sync::atomic::AtomicI64,
+}
+
+/// Residual (a) (option (A) promotion, XO ruling): the commit-clock seed of the fresh TSO the start takes before its
+/// replay (`ExecHost::hosted`'s `upto`): the TSO's physical time plus [`super::bench_ack::TSO_SKEW_MARGIN`], in ns. PD's
+/// TSO never goes back (across a PD restart or a host clock step), and every head of every path (inline, chunked,
+/// multipart, fallback, 1-sync) committed at a TSO before it. S6.22 slice A: with option (A) configured each of those
+/// heads' commit times is a TSO's ([`ordered_at_ns`]), so it is below this seed; the margin covers only heads a run
+/// with option (A) off stamped from a wall clock ahead of PD's. A commit time issued after the seed is later than
+/// every existing head's, with no scan and no new durable state (Last-Modified may lead PD's time by up to the margin
+/// right after a start, while TSOs are behind the seed).
+pub(crate) fn tso_seed_ns(tso: u64) -> i64 {
+    let ms = nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(tso);
+    let margin = u64::try_from(super::bench_ack::TSO_SKEW_MARGIN.as_millis()).unwrap_or(u64::MAX);
+    i64::try_from(ms.saturating_add(margin)).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+}
+
+/// The process's commit clock ([`committed_at_ns`]).
+pub(crate) static COMMIT_CLOCK: CommitClock = CommitClock::new();
+
+impl CommitClock {
+    /// A clock that has issued nothing.
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: std::sync::atomic::AtomicI64::new(i64::MIN),
+        }
+    }
+
+    /// The commit time of a write read at wall time `wall_ns`: `wall_ns`, or 1 ns past the latest time this clock issued
+    /// or observed when that is not before it.
+    pub(crate) fn issue(&self, wall_ns: i64) -> i64 {
+        use std::sync::atomic::Ordering;
+        let mut next = wall_ns;
+        // the closure always answers Some, so the update always lands; `next` is the value it stored
+        let _ = self
+            .last
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                next = wall_ns.max(last.saturating_add(1));
+                Some(next)
+            });
+        next
+    }
+
+    /// A commit time written before this process (the replay scan's): every later [`Self::issue`] is past it.
+    pub(crate) fn observe(&self, at: i64) {
+        self.last.fetch_max(at, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Option (A), S6.20 E5: the latest time this clock issued or observed (`i64::MIN` before any): at least the commit
+    /// time of every OBJECT_META this process wrote or its start's scan read, the replay floor's bound for the
+    /// segments it lists.
+    pub(crate) fn latest(&self) -> i64 {
+        self.last.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]

@@ -10,12 +10,20 @@
 //! in M0 and no service uses this module yet. Constant-time design: no lookup tables; multiplication is a fixed
 //! eight-round shift-and-xor with masks derived from operand bits (no secret-dependent branch or index); inversion is
 //! a fixed exponentiation `a^254` (only of the public x values); Lagrange coefficients depend only on the public x
-//! values. Secret-bearing buffers (`y`, coefficients, the result) are zeroized on drop.
+//! values. Secret-bearing buffers (`y`, coefficients, [`combine`]'s result) are zeroized on drop.
+//!
+//! Memory (SEAM-22 INV-KMS-31): [`combine_verified`], the unseal path, reconstructs the secret straight into a
+//! caller's locked [`SecretSlot`]: the Lagrange sum is accumulated byte by byte inside the slot, the check reads the
+//! candidate there, and no secret value is returned or moved. What stays outside the slot: the shares (inputs, each
+//! zeroized on drop) and the per-byte products `l_i(0)·y_i[b]` of one share, which live in registers for one
+//! instruction; with k = 1 (development) such a product is the secret byte.
 
 use core::fmt;
 
 use aws_lc_rs::rand::SecureRandom;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::secret_memory::SecretSlot;
 
 /// Secret length (the ARR is 32 bytes).
 pub const SECRET_LEN: usize = 32;
@@ -130,6 +138,9 @@ impl fmt::Debug for Share {
     }
 }
 
+// SEAM-18 INV-TEL-07: an officer share has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for Share {}
+
 /// Errors. None carries share or secret bytes; attributions carry only public x values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -152,6 +163,8 @@ pub enum ShamirError {
     CommitmentMismatch,
     /// The random generator failed.
     Rng,
+    /// The output slot of [`combine_verified`] is not exactly [`SECRET_LEN`] bytes, or cannot be accessed.
+    Slot,
 }
 
 impl fmt::Display for ShamirError {
@@ -172,6 +185,9 @@ impl fmt::Display for ShamirError {
                 f.write_str("shamir-gf256-v1: reconstruction does not match the commitment")
             }
             ShamirError::Rng => f.write_str("shamir-gf256-v1: random generator failure"),
+            ShamirError::Slot => {
+                f.write_str("shamir-gf256-v1: the output slot is not one secret long")
+            }
         }
     }
 }
@@ -225,9 +241,10 @@ fn distinct(shares: &[Share]) -> Result<Vec<&Share>, ShamirError> {
     Ok(out)
 }
 
-/// Lagrange interpolation at 0 over exactly the given shares.
-fn interpolate(shares: &[&Share]) -> Zeroizing<[u8; SECRET_LEN]> {
-    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+/// Lagrange interpolation at 0 over exactly the given shares, accumulated in place in `out` (zeroed first). Every
+/// partial sum lives in `out`; only one share's per-byte product is outside it, in a register.
+fn interpolate_into(shares: &[&Share], out: &mut [u8]) {
+    out.zeroize();
     for (i, si) in shares.iter().enumerate() {
         // l_i(0) = prod_{j != i} x_j / (x_i - x_j); subtraction is xor in GF(2^8). x values are public.
         let mut li = 1u8;
@@ -236,44 +253,89 @@ fn interpolate(shares: &[&Share]) -> Zeroizing<[u8; SECRET_LEN]> {
                 li = gf_mul(li, gf_mul(sj.x, gf_inv(si.x ^ sj.x)));
             }
         }
-        for (out, y) in secret.iter_mut().zip(si.y.iter()) {
-            *out ^= gf_mul(li, *y);
+        for (acc, y) in out.iter_mut().zip(si.y.iter()) {
+            *acc ^= gf_mul(li, *y);
         }
     }
-    secret
 }
 
-/// Reconstructs the secret from the first `k` distinct shares. Exact duplicates are ignored; the same x with a
-/// different y is [`ShamirError::ConflictingShare`]; fewer than `k` distinct shares is
-/// [`ShamirError::Insufficient`]. The result is not checked: use [`combine_verified`] with the commitment.
-pub fn combine(shares: &[Share], k: u8) -> Result<Zeroizing<[u8; SECRET_LEN]>, ShamirError> {
+/// The distinct shares, after the parameter, conflict and threshold checks [`combine`] and [`combine_verified`]
+/// share.
+fn distinct_at_least(shares: &[Share], k: u8) -> Result<Vec<&Share>, ShamirError> {
     if k == 0 || k > MAX_SHARES {
         return Err(ShamirError::BadParameters);
     }
     let d = distinct(shares)?;
-    let need = usize::from(k);
-    let first = d.get(..need).ok_or(ShamirError::Insufficient {
-        distinct: d.len(),
-        k,
-    })?;
-    Ok(interpolate(first))
-}
-
-/// A verified reconstruction.
-pub struct Combined {
-    /// The secret, zeroized on drop.
-    pub secret: Zeroizing<[u8; SECRET_LEN]>,
-    /// x values of submitted shares that took part in no passing subset (attributed as wrong).
-    pub rejected: Vec<u8>,
-}
-
-impl fmt::Debug for Combined {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Combined")
-            .field("secret", &"<redacted>")
-            .field("rejected", &self.rejected)
-            .finish()
+    if d.len() < usize::from(k) {
+        return Err(ShamirError::Insufficient {
+            distinct: d.len(),
+            k,
+        });
     }
+    Ok(d)
+}
+
+/// Reconstructs the secret from the first `k` distinct shares. Exact duplicates are ignored; the same x with a
+/// different y is [`ShamirError::ConflictingShare`]; fewer than `k` distinct shares is
+/// [`ShamirError::Insufficient`]. The result is not checked, and it is a value the caller moves (each move may leave a
+/// stack copy): unseal uses [`combine_verified`], which reconstructs into a locked slot and checks it there.
+pub fn combine(shares: &[Share], k: u8) -> Result<Zeroizing<[u8; SECRET_LEN]>, ShamirError> {
+    let d = distinct_at_least(shares, k)?;
+    let first = d.get(..usize::from(k)).ok_or(ShamirError::BadParameters)?;
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    interpolate_into(first, secret.as_mut_slice());
+    Ok(secret)
+}
+
+/// Test-only probe fired inside [`combine_verified`] once a candidate is complete in the slot (`candidate`, before the
+/// check; `checked`, after it, before the slot is released; `final`, after the first passing subset is reconstructed
+/// again on the attribution path) and by unseal right after [`combine_verified`] returns; with the slot's address, so
+/// a test can look at this process's memory mid-reconstruction (SEAM-22 INV-KMS-31 scan).
+#[cfg(test)]
+pub(crate) mod combine_probe {
+    use core::cell::RefCell;
+
+    /// The probe: called with the site's name, the phase and the slot's address.
+    pub(crate) type Probe = Box<dyn FnMut(&'static str, &'static str, usize)>;
+
+    std::thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Installs (or with `None` removes) this thread's probe; returns the previous one.
+    pub(crate) fn set(probe: Option<Probe>) -> Option<Probe> {
+        PROBE.with(|p| p.replace(probe))
+    }
+
+    pub(crate) fn fire(site: &'static str, phase: &'static str, slot: &[u8]) {
+        PROBE.with(|p| {
+            if let Some(f) = p.borrow_mut().as_mut() {
+                f(site, phase, slot.as_ptr() as usize);
+            }
+        });
+    }
+}
+
+/// Reconstructs `pick` into `out` and runs `check` on the candidate where it lies, in the slot.
+fn candidate_passes(
+    pick: &[&Share],
+    out: &mut SecretSlot,
+    check: &impl Fn(&[u8; SECRET_LEN]) -> bool,
+) -> Result<bool, ShamirError> {
+    // SEAM-22 INV-KMS-31: the Lagrange sum is accumulated inside the locked slot, never in a stack value
+    out.fill(|b| interpolate_into(pick, b))
+        .ok_or(ShamirError::Slot)?;
+    out.expose(|b| {
+        let candidate = <&[u8; SECRET_LEN]>::try_from(b).ok()?;
+        #[cfg(test)]
+        combine_probe::fire("combine_verified", "candidate", b);
+        let ok = check(candidate);
+        #[cfg(test)]
+        combine_probe::fire("combine_verified", "checked", b);
+        Some(ok)
+    })
+    .flatten()
+    .ok_or(ShamirError::Slot)
 }
 
 /// Every k-subset of `0..m` as index vectors (m ≤ 16, so at most C(16, 8) = 12870 subsets).
@@ -307,54 +369,77 @@ fn subsets(m: usize, k: usize) -> Vec<Vec<usize>> {
     }
 }
 
-/// Reconstructs and checks the result with `check` (the commitment comparison). On a mismatch with more than `k`
-/// distinct shares, tries every k-subset (SEAM-22 §3.14 "try subsets to name the bad share"): a passing subset gives
-/// the secret, and shares that appear in no passing subset are returned in [`Combined::rejected`]. With exactly `k`
-/// shares a mismatch is [`ShamirError::CommitmentMismatch`], with no attribution.
+/// Reconstructs the secret into `out` (a locked arena slot of exactly [`SECRET_LEN`] bytes) and checks it there with
+/// `check` (the commitment comparison), which receives the slot's bytes. On a mismatch with more than `k` distinct
+/// shares, tries every k-subset (SEAM-22 §3.14 "try subsets to name the bad share"): the first passing subset (in
+/// lexicographic order) gives the secret, and the x values of shares that appear in no passing subset are returned
+/// (attributed as wrong; empty when the first `k` distinct shares pass). With exactly `k` shares a mismatch is
+/// [`ShamirError::CommitmentMismatch`], with no attribution. On every error the slot is zeroized: a refused candidate
+/// never stays in it.
+///
+/// # Errors
+/// [`ShamirError::BadParameters`], [`ShamirError::ConflictingShare`], [`ShamirError::Insufficient`],
+/// [`ShamirError::CommitmentMismatch`], and [`ShamirError::Slot`] when `out` is not one secret long.
 pub fn combine_verified(
     shares: &[Share],
     k: u8,
+    out: &mut SecretSlot,
     check: impl Fn(&[u8; SECRET_LEN]) -> bool,
-) -> Result<Combined, ShamirError> {
-    let first = combine(shares, k)?;
-    let d = distinct(shares)?;
-    if check(&first) {
-        return Ok(Combined {
-            secret: first,
-            rejected: Vec::new(),
-        });
+) -> Result<Vec<u8>, ShamirError> {
+    let result = combine_verified_in(shares, k, out, &check);
+    if result.is_err() {
+        // SEAM-22 INV-KMS-31: no unverified candidate stays in the slot
+        let _ = out.fill(|b| b.zeroize());
     }
-    drop(first);
+    result
+}
+
+fn combine_verified_in(
+    shares: &[Share],
+    k: u8,
+    out: &mut SecretSlot,
+    check: &impl Fn(&[u8; SECRET_LEN]) -> bool,
+) -> Result<Vec<u8>, ShamirError> {
+    let d = distinct_at_least(shares, k)?;
+    if out.expose(<[u8]>::len) != Some(SECRET_LEN) {
+        return Err(ShamirError::Slot);
+    }
     let need = usize::from(k);
+    let first = d.get(..need).ok_or(ShamirError::BadParameters)?;
+    if candidate_passes(first, out, check)? {
+        return Ok(Vec::new());
+    }
     if d.len() <= need {
         return Err(ShamirError::CommitmentMismatch);
     }
-    let mut good: Option<Zeroizing<[u8; SECRET_LEN]>> = None;
+    let mut good: Option<Vec<usize>> = None;
     let mut used = vec![false; d.len()];
     for subset in subsets(d.len(), need) {
         let pick: Vec<&Share> = subset.iter().filter_map(|&i| d.get(i).copied()).collect();
-        let mut candidate = interpolate(&pick);
-        if check(&candidate) {
+        if candidate_passes(&pick, out, check)? {
             for &i in &subset {
                 if let Some(u) = used.get_mut(i) {
                     *u = true;
                 }
             }
             if good.is_none() {
-                good = Some(candidate);
-            } else {
-                candidate.zeroize();
+                good = Some(subset);
             }
         }
     }
-    let secret = good.ok_or(ShamirError::CommitmentMismatch)?;
-    let rejected = d
-        .iter()
+    let good = good.ok_or(ShamirError::CommitmentMismatch)?;
+    // the loop left its last candidate in the slot: the first passing subset is reconstructed there again (the same
+    // bytes the check passed; interpolation is deterministic)
+    let pick: Vec<&Share> = good.iter().filter_map(|&i| d.get(i).copied()).collect();
+    out.fill(|b| interpolate_into(&pick, b))
+        .ok_or(ShamirError::Slot)?;
+    #[cfg(test)]
+    out.expose(|b| combine_probe::fire("combine_verified", "final", b));
+    Ok(d.iter()
         .zip(&used)
         .filter(|(_, u)| !**u)
         .map(|(s, _)| s.x)
-        .collect();
-    Ok(Combined { secret, rejected })
+        .collect())
 }
 
 #[cfg(test)]

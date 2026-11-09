@@ -31,16 +31,21 @@ use nv_stx_auth::decision::{
 use nv_stx_auth::s3cred::Clock;
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
-    BucketNameKey, MdError, NamespaceKey as _, PolicyStripeKey, StripeScope,
+    BucketNameKey, IndexDefinitionKey, MdError, NamespaceKey as _, ObjectHeadKey, PolicyStripeKey,
+    StripeScope,
 };
 use nv_stx_metadata::broker::{
-    self, BrokerAnswer, BrokerOp, BrokerRequest, SearchHit, SearchKeyPrefix, SearchPage,
+    self, BrokerAnswer, BrokerOp, BrokerRequest, SearchHit, SearchKeyPrefix, SearchPage, Watermark,
 };
 use nv_stx_metadata::lb_adapter::MembershipFact;
-use nv_stx_metadata::list::{self, HeadScan, Page, PageBuilder, Step};
+use nv_stx_metadata::list::{self, HeadScan, IndexScan, Page, PageBuilder, Step};
+use nv_stx_metadata::records::index::{
+    FIELD_CONTENT_TYPE, IndexDefinition, IndexEntry, IndexState,
+};
 use nv_stx_metadata::records::publication::ObjectHead;
 use nv_stx_metadata::token::{self as md_token, ContinuationPayload, Expected, ResumeFlags};
 use nv_stx_types::id::{BucketId, PrincipalId};
+use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{AuthorityScope, PrincipalHome};
 use nv_stx_types::token::{TokenHeader, TokenKind};
 use nv_stx_types::topology::ServiceRole;
@@ -132,7 +137,11 @@ where
         .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
         let binding = Binding {
             principal_hash: sha256(req.principal.as_bytes()),
-            query_fingerprint: sha256(&list::search_fingerprint_input(&s.key_prefix)),
+            // S4.2 (d): a cursor of a prefix-only search never opens an indexed one, or the reverse
+            query_fingerprint: sha256(&match &s.content_type {
+                Some(ct) => list::index_search_fingerprint_input(&s.key_prefix, ct),
+                None => list::search_fingerprint_input(&s.key_prefix),
+            }),
         };
         let mut snap = self.ports.store.snapshot().await?;
         let admitted = self
@@ -144,6 +153,16 @@ where
                     tracing::error!(code = ?e.code(), "md.broker: search refused on malformed stored state");
                 }
             })?;
+        if let Some(ct) = &s.content_type {
+            return self
+                .indexed_search(&mut snap, &scope, &admitted, s, ct, now, &binding)
+                .await
+                .inspect_err(|e| {
+                    if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH {
+                        tracing::error!(code = ?e.code(), "md.broker: indexed search refused on malformed stored state");
+                    }
+                });
+        }
         // SEAM-03 INV-MD-07: every bound extends the admitted bucket's head header under the admitted namespace
         let scan = HeadScan::new(&scope, &admitted.bucket)?;
         let range = scan.range(&s.key_prefix)?;
@@ -180,6 +199,146 @@ where
                 })
                 .collect(),
             next,
+            watermark: None,
+        })
+    }
+
+    /// S4.2 (d): the search with a `content_type` filter, answered through the bucket's built-in `content_type`
+    /// index in the admitted snapshot. The definition must be `Ready` (absent, `Building`, `Failed` or `Dropping`:
+    /// `MD_INDEX_NOT_READY`, never a false-complete page; INV-MD-28). The entries of the value are scanned in key order
+    /// (narrowed by the prefix); each entry is a hit only when its object's head names its generation as the current,
+    /// listable version (an entry of an overwritten or deleted version is skipped, so a hit is never stale at the
+    /// snapshot). The page carries the definition's watermark. Budget as the prefix search: [`list::SEARCH_SCAN_BUDGET`]
+    /// examined entries or [`list::SEARCH_TIME_BUDGET_MS`].
+    #[allow(clippy::too_many_arguments)]
+    async fn indexed_search<Q: PolicySnapshot>(
+        &self,
+        snap: &mut Q,
+        scope: &NamespaceScope,
+        admitted: &Admitted,
+        s: &SearchKeyPrefix,
+        content_type: &str,
+        now: u64,
+        binding: &Binding,
+    ) -> Result<SearchPage, NvStxError> {
+        let dk = IndexDefinitionKey {
+            bucket: admitted.bucket,
+            field_id: FIELD_CONTENT_TYPE,
+        }
+        .encode_in(scope)?;
+        let def = match snap.get(dk.clone()).await? {
+            Some(v) => Some(crate::authority::decode_record::<IndexDefinition>(&dk, &v)?.record),
+            None => None,
+        };
+        // SEAM-03 INV-MD-28: only a Ready index answers; every other state is refused, never a partial page
+        let Some(def) = def.filter(|d| d.state == IndexState::Ready as u32) else {
+            return Err(error(md::MD_INDEX_NOT_READY));
+        };
+        let Some(wm) = def.watermark else {
+            // a Ready definition always carries its watermark (the body rules): a store fault
+            return Err(error(md::MD_VALUE_MALFORMED));
+        };
+        // SEAM-03 INV-MD-07: every bound extends the admitted bucket's entry header for this value
+        let scan = IndexScan::content_type(scope, &admitted.bucket, content_type)?;
+        let range = scan.range(&s.key_prefix)?;
+        let mut start = match &s.cursor {
+            Some(t) => {
+                let p = self.open_search_token(scope, admitted, t, now, binding)?;
+                scan.resume_start(&p.resume, p.resume_flags)?
+            }
+            None => range.start.clone(),
+        };
+        if start < range.start {
+            start = range.start.clone();
+        }
+        let began = Instant::now();
+        let want = usize::from(s.page_size.get());
+        let mut hits = Vec::new();
+        let mut examined: u32 = 0;
+        // the last examined entry, and whether the page stopped before the range's end (then it has a cursor)
+        let mut resume: Option<Vec<u8>> = None;
+        let mut stopped = false;
+        'scan: loop {
+            if start >= range.end {
+                break;
+            }
+            // SEAM-03 INV-MD-08: the budget ends the page truncated (with a cursor), never an error
+            if examined > 0
+                && began.elapsed().as_millis() >= u128::from(list::SEARCH_TIME_BUDGET_MS)
+            {
+                stopped = true;
+                break;
+            }
+            let batch = snap
+                .scan(start.clone(), range.end.clone(), list::SCAN_BATCH)
+                .await?;
+            let full_batch = u32::try_from(batch.len()).unwrap_or(u32::MAX) >= list::SCAN_BATCH;
+            for (k, v) in &batch {
+                // SEAM-03 INV-MD-05: every scanned value passes the §3.5 owner check
+                crate::authority::decode_record::<IndexEntry>(k, v)?;
+                let (key, generation) = scan.entry_of(k)?;
+                examined = examined.saturating_add(1);
+                let object =
+                    ObjectKey::from_wire_bytes(&key).map_err(|_| error(md::MD_VALUE_MALFORMED))?;
+                let hk = ObjectHeadKey {
+                    bucket: admitted.bucket,
+                    key: object,
+                }
+                .encode_in(scope)?;
+                if let Some(hv) = snap.get(hk.clone()).await? {
+                    let head = crate::authority::decode_record::<ObjectHead>(&hk, &hv)?.record;
+                    if head.current.as_slice() == generation.as_bytes().as_slice()
+                        && let Some((logical_length, etag, last_modified_ms)) =
+                            list::visible(&head)?
+                    {
+                        hits.push(SearchHit {
+                            key,
+                            logical_length,
+                            etag,
+                            last_modified_ms,
+                        });
+                    }
+                }
+                if hits.len() >= want || examined >= list::SEARCH_SCAN_BUDGET {
+                    resume = Some(scan.resume_of(k)?);
+                    stopped = true;
+                    break 'scan;
+                }
+            }
+            match batch.last() {
+                Some((k, _)) if full_batch => {
+                    let mut n = k.clone();
+                    n.push(0x00);
+                    // the time budget may stop the next turn: resume after the last examined entry
+                    resume = Some(scan.resume_of(k)?);
+                    start = n;
+                }
+                _ => break,
+            }
+        }
+        // a page stopped by its size or budget resumes after its last examined entry; a page that reached the end has
+        // no cursor (when a full page ends exactly at the range's end, the next page is empty)
+        let next = match resume {
+            Some(r) if stopped => Some(self.seal_search_token(
+                scope,
+                admitted,
+                now,
+                r,
+                ResumeFlags {
+                    exclusive: true,
+                    after_common_prefix: false,
+                },
+                binding,
+            )?),
+            _ => None,
+        };
+        Ok(SearchPage {
+            hits,
+            next,
+            watermark: Some(Watermark {
+                snapshot_ts: wm.snapshot_ts,
+                frontier: wm.frontier,
+            }),
         })
     }
 

@@ -119,7 +119,8 @@
 
 use nv_stx_auth::capability::{
     BucketAdminBinding, BucketAdminTarget, BucketMintRequest, CapKind, CapOps, DEFAULT_TTL_MS,
-    HolderBinding, MAX_TTL_MS, MintRequest, SessionCapKey, mint, mint_bucket_admin,
+    HolderBinding, MAX_TTL_MS, MintRequest, SessionCapKey, WriterLockBinding,
+    WriterLockMintRequest, mint, mint_bucket_admin, mint_writer_lock,
 };
 use nv_stx_auth::decision::{AuthzTarget, target_digest};
 use nv_stx_auth::error::AuthError;
@@ -168,7 +169,7 @@ pub struct IssueRow {
 /// three multipart steps (UploadPart, Create, Abort), `ObjectPublish` only CompleteMultipartUpload. A (kind, operation)
 /// pair without a row is refused, and LIST has none (OD-AUZ-33).
 // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST has no row in v1 (no prefix binding in CapabilityBinding); MetadataRead is HEAD only
-pub const ISSUE_TABLE: [IssueRow; 8] = [
+pub const ISSUE_TABLE: [IssueRow; 10] = [
     IssueRow {
         kind: CapKind::ObjectRead,
         operation: op::GET_OBJECT,
@@ -229,6 +230,22 @@ pub const ISSUE_TABLE: [IssueRow; 8] = [
         ops: CapOps::PUBLISH,
         access: AccessClass::Write,
         target: TargetForm::Unresolved,
+    },
+    // S4.6 tagging slice 2 (the SEAM-14 owner's OK of 8 November 2026): PutObjectTagging and DeleteObjectTagging bind
+    // the current version the caller resolved, exactly `TAG`; a named version is refused in K1 (read_from_unresolved)
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::PUT_OBJECT_TAGGING,
+        ops: CapOps::TAG,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::DELETE_OBJECT_TAGGING,
+        ops: CapOps::TAG,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
     },
 ];
 
@@ -554,6 +571,10 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         op::DELETE_BUCKET => (true, "s3:DeleteBucket"),
         op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
         op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
+        op::PUT_BUCKET_VERSIONING => (true, "s3:PutBucketVersioning"),
+        // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): a destination grant acts on its bucket, owner only
+        op::CREATE_DESTINATION_GRANT => (true, "nvstx:CreateDestinationGrant"),
+        op::REVOKE_DESTINATION_GRANT => (true, "nvstx:RevokeDestinationGrant"),
         _ => {
             return Err(refused(
                 "K2",
@@ -681,6 +702,164 @@ pub fn issue_bucket_admin(
     }
 }
 
+/// One `WriterLock` (kind 15) issuance (S4.6 writer locks): as [`IssueRequest`], with no range, generation, provider
+/// profile or plugin binding (the lock record is read by storage in its own transaction). The scope, bucket, key,
+/// operation, principal and policy come from `ctx`.
+#[derive(Debug)]
+pub struct WriterLockIssue<'a> {
+    /// The kernel-minted context the decision allowed: the bucket and an unresolved `Current` object (the exact key).
+    pub ctx: &'a RequestContext,
+    /// The kernel's acceptance of that decision: the only source of the guard set and its digest.
+    pub accepted: &'a AcceptedDecision,
+    /// The authority the context was minted from.
+    pub authority: &'a AuthenticatedNamespaceAuthority,
+    /// `nv_stx_locks::token::lock_token_fp` over the client's lock token bytes: `Some` for heartbeat and release,
+    /// `None` for acquire (the SEAM-14 owner's condition (b)). The fingerprint confers nothing: storage compares it
+    /// with the token it receives before opening it.
+    pub token_fp: Option<[u8; 32]>,
+    /// The holder (K3).
+    pub holder: HolderFacts,
+    /// This lb kernel's SEAM-11 instance.
+    pub issuer: InstanceRef,
+    /// The caller's SEAM-06 trusted time, else 0 (OD-AUZ-05).
+    pub issued_at_ms: u64,
+    /// The lifetime; `None` is the default 30 s (K4).
+    pub ttl_ms: Option<u32>,
+}
+
+/// The checks of [`issue_writer_lock`], in order; the first failure refuses. Returns the lifetime, the bucket and the
+/// exact key, all from the context.
+fn check_writer_lock(
+    req: &WriterLockIssue<'_>,
+) -> Result<(u32, nv_stx_types::id::BucketId, Vec<u8>), Refused> {
+    let ctx = req.ctx;
+    accepted_for(ctx, req.accepted, req.authority)?;
+    // The SEAM-14 §3.13 action of each lock operation, the kernel's own table (never the caller's mapping); the
+    // fingerprint's presence follows the operation
+    let (action, needs_fp) = match ctx.operation() {
+        op::WRITER_LOCK_ACQUIRE => ("nvstx:WriterLockAcquire", false),
+        op::WRITER_LOCK_HEARTBEAT => ("nvstx:WriterLockHeartbeat", true),
+        op::WRITER_LOCK_RELEASE => ("nvstx:WriterLockRelease", true),
+        _ => {
+            return Err(refused(
+                "K2",
+                "the context's operation is not a writer-lock operation",
+            ));
+        }
+    };
+    // SEAM-14 INV-AUZ-21: the three operations share the object target, so the action keeps an acceptance for one
+    // from issuing a token for another
+    if req.accepted.action().as_str() != action {
+        return Err(refused(
+            "acceptance",
+            "the accepted decision is for another action than the context's operation",
+        ));
+    }
+    if req.token_fp.is_some() != needs_fp {
+        return Err(refused(
+            "K1",
+            "the token fingerprint's presence does not match the lock operation",
+        ));
+    }
+    if ctx.access() != AccessClass::Write {
+        return Err(refused("K8", "the context's access class is not Write"));
+    }
+    let Some(bucket) = ctx.bucket() else {
+        return Err(refused("K1", "a writer-lock context names no bucket"));
+    };
+    // SEAM-06 INV-LK-01: the lock identity is the exact key of the request, never a resolved version
+    let key = match ctx.object() {
+        Some(ObjectTarget::Unresolved {
+            key,
+            selector: PublicVersionSelector::Current,
+        }) => key.as_bytes().to_vec(),
+        _ => {
+            return Err(refused(
+                "K1",
+                "a writer-lock context does not name one unresolved current key",
+            ));
+        }
+    };
+    if ctx.issuer().role != ServiceRole::Lb {
+        return Err(refused("K8", "the context was not minted by an lb kernel"));
+    }
+    check_holder(&req.holder)?;
+    Ok((check_ttl(req.ttl_ms)?, bucket.bucket, key))
+}
+
+/// Issues one `WriterLock` token (kind 15, ops exactly `LOCK`) for `WriterLockAcquire`, `WriterLockHeartbeat` or
+/// `WriterLockRelease`. The rules, in order: the acceptance is this request's and for the operation's action; K2 the
+/// operation is one of the three; K1 the fingerprint is present exactly for heartbeat and release; K8 the access
+/// class is `Write`; K1 the context names a bucket and one unresolved current key; K8 it was minted by an lb kernel;
+/// K3 the holder; K4 the lifetime.
+///
+/// # Errors
+/// `AUZ_CAPABILITY_INVALID`, with nothing minted, when a rule refuses or a field is outside `mint_writer_lock`'s
+/// bounds.
+// SEAM-14 INV-AUZ-68: a capability is issued only by the kernel, from a kernel-minted context
+pub fn issue_writer_lock(
+    req: &WriterLockIssue<'_>,
+    capability_id: ScopedCapabilityId,
+    key: &SessionCapKey,
+) -> Result<IssuedCapability, AuthError> {
+    let (ttl_ms, bucket, object_key) = match check_writer_lock(req) {
+        Ok(t) => t,
+        Err(r) => {
+            tracing::warn!(
+                rule = r.rule,
+                reason = r.reason,
+                request_id = %req.ctx.request_id(),
+                "SEAM-14 capability issuance refused"
+            );
+            return Err(AuthError::CapabilityInvalid);
+        }
+    };
+    let ctx = req.ctx;
+    // K6: every scope field from the context, the worker from the holder, the fingerprint from the request
+    let binding = WriterLockBinding {
+        scope: *ctx.scope(),
+        bucket,
+        key: object_key,
+        operation: ctx.operation(),
+        token_fp: req.token_fp,
+        worker: req.holder.service,
+        policy: ctx.policy_generation(),
+    };
+    let minted = mint_writer_lock(
+        &WriterLockMintRequest {
+            capability_id,
+            issuer: req.issuer,
+            holder: HolderBinding {
+                instance: req.holder.instance,
+                device_context_digest: req.holder.device_context_digest,
+            },
+            issued_at_ms: req.issued_at_ms,
+            ttl_ms,
+            binding: &binding,
+            principal: ctx.principal().principal,
+            // SEAM-14 INV-AUZ-21: the digest computed once at acceptance, never recomputed or taken from a caller
+            guard_digest: req.accepted.guard_digest(),
+            admission: req.holder.admission,
+        },
+        key,
+    );
+    match minted {
+        Ok(token) => Ok(IssuedCapability {
+            id: capability_id,
+            token,
+        }),
+        Err(e) => {
+            tracing::warn!(
+                rule = "mint",
+                reason = "a field is outside the token's bounds",
+                request_id = %ctx.request_id(),
+                "SEAM-14 capability issuance refused"
+            );
+            Err(e)
+        }
+    }
+}
+
 /// The acceptance is this request's (SEAM-14 §3.11, R4-M2): the accepted principal and namespace are the authority's
 /// and the context's, and the accepted target digest is the one recomputed from the context.
 fn accepted_for(
@@ -755,6 +934,23 @@ fn object_version(req: &IssueRequest<'_>, row: &IssueRow) -> Result<Bound, Refus
             if req.read_generation.is_some() {
                 return Err(refused("K1", "a read generation with a resolved context"));
             }
+            // SEAM-14 INV-AUZ-68: an `ObjectMetadata` token binds only the current version (the SEAM-14 owner's
+            // condition 2), so a resolved context whose selector names a version is refused here with nothing minted,
+            // as the unresolved path refuses it
+            if row.kind == CapKind::ObjectMetadata
+                && !matches!(
+                    target,
+                    ObjectTarget::Resolved {
+                        selector: PublicVersionSelector::Current,
+                        ..
+                    }
+                )
+            {
+                return Err(refused(
+                    "K1",
+                    "an object-metadata token for a named version",
+                ));
+            }
             // SEAM-14 INV-AUZ-68 OD-AUZ-34: (XO ruling R2, 6 November 2026) a DELETE token binds the resolved version,
             // whatever the selector: `versionId` = a token or `null` (SEAM-05 §3.19 "Permanent version deletion"), or
             // none (`Current`, resolved to the current version). The holder keeps a `Current` DELETE from creating a
@@ -810,11 +1006,16 @@ fn read_from_unresolved(
         return unresolved_current_read(req, row, target);
     };
     // SEAM-14 OD-AUZ-34: (XO ruling R2) a `Current` DELETE binds the resolved generation as a GET does; storage commits
-    // it only while the head's current generation is that one, on an unversioned bucket
-    if !matches!(row.kind, CapKind::ObjectRead | CapKind::ObjectDelete) {
+    // it only while the head's current generation is that one, on an unversioned bucket. S4.6 tagging slice 2: an
+    // `ObjectMetadata` (PutObjectTagging, DeleteObjectTagging) token likewise binds the resolved current version, and
+    // only at `Current` (below): a named version is refused here with nothing minted (the SEAM-14 owner's condition 2)
+    if !matches!(
+        row.kind,
+        CapKind::ObjectRead | CapKind::ObjectDelete | CapKind::ObjectMetadata
+    ) {
         return Err(refused(
             "K1",
-            "a resolved generation for a kind other than ObjectRead or ObjectDelete",
+            "a resolved generation for a kind other than ObjectRead, ObjectDelete or ObjectMetadata",
         ));
     }
     let ObjectTarget::Unresolved {

@@ -42,18 +42,25 @@
 # prewrite when every region answers a non-zero min_commit_ts, else falls back to 2PC (never a commit at timestamp 0);
 # min/max_commit_ts set (max = start + 2 s), a 256-mutation / 4 KiB-of-keys gate, and the read path resolves an expired
 # async-commit lock through its secondaries; feature `nvstx-test-hooks` (CP-019 test-doubles only) adds crash-case
-# switches. tree-sha256 is the tree with all six patches applied.
+# switches. Patch 0007 (#1521 kind 2, 9 Nov 2026): lock resolution as client-go's (lock_resolver.go @ a0d0bf6):
+# check_txn_status maps txn_not_found from every error shape (TiKV answers MultipleKeyErrors), so an expired lock of a
+# transaction whose primary was never locked is rolled back and an unexpired pessimistic one is waited on; pessimistic
+# locks are removed with PessimisticRollback (never ResolveLock) on the read path and in cleanup_locks (GC semantics);
+# cleanup_locks counts only the locks it removed; a status is cached or reused for the transaction's other locks only
+# when final (client-go StatusCacheable/IsRolledBack: never a pessimistic lock's LockNotExistDoNothing or
+# TtlExpirePessimisticRollback). tree-sha256 is the tree with all seven patches applied.
 [[tree]]
 path        = "vendor/rust/client-rust-547a216"
 upstream    = "https://github.com/tikv/client-rust"
 commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
 commit-date = "2026-10-13"
 license     = "Apache-2.0"
-tree-sha256 = "bcde41fa866ca02d0acf3f90c867e2ebc7f5bdcd0abe8c17b2b11e10d0fb0fe0"
+tree-sha256 = "45c3b15b1dd055a3a3a7eb9fac8527a8549c845c07bbdf295b28807dda0340eb"
 crates      = ["tikv-client"]
 consumers   = ["nv-stx-cp-019-tikv-metadata"]
 native      = false
 reason      = "SEAM-03 OD-MD-02 (a): pin the upstream Rust client and maintain a vendored copy; WP-M0-11 task 1"
 patches     = ["0001-kv-connections-per-store.patch", "0002-plaintext-loopback-only.patch",
                "0003-skip-relock-of-held-keys.patch", "0004-insert-constraint-check.patch",
-               "0005-first-lock-at-start-ts.patch", "0006-async-commit.patch"]
+               "0005-first-lock-at-start-ts.patch", "0006-async-commit.patch",
+               "0007-lock-resolution-as-client-go.patch"]

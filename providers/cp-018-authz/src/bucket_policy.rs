@@ -305,11 +305,17 @@ fn statement_applies(s: &Statement, req: &AuthzRequest) -> bool {
     }
 }
 
-/// The bucket-policy management actions (WP-D0-17 PR-2): decided by bucket ownership alone, never by the document.
+/// The bucket-owner-pinned actions: decided by bucket ownership alone, never by the document. The bucket-policy
+/// management actions (WP-D0-17 PR-2), and (WP-D2-05 task 2, the XO's ruling (A): owner-only) the destination-grant
+/// writes, so a stored `nvstx:*` or exact allow statement never hands another principal the right to grant or revoke
+/// derived-output authority on the bucket.
+// SEAM-14 INV-AUZ-36: a destination grant is the bucket owner's to give, never a policy document's
 pub const POLICY_ACTIONS: &[&str] = &[
     "s3:PutBucketPolicy",
     "s3:GetBucketPolicy",
     "s3:DeleteBucketPolicy",
+    "nvstx:CreateDestinationGrant",
+    "nvstx:RevokeDestinationGrant",
 ];
 
 /// CP-018's product evaluator: the bucket policy over the owner-only base (module docs).

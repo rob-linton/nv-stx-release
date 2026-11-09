@@ -63,6 +63,12 @@ pub enum FrameType {
     ServiceAdmission = 0x05,
     /// `ServiceAdmissionResponse`.
     ServiceDecision = 0x06,
+    /// `GetRevocationSnapshotRequest` (WP-D3-17 task 2).
+    GetRevocationSnapshot = 0x07,
+    /// `RevocationFeedMessage`: a snapshot, a delta or a heartbeat (the answer to 0x07 and the stream of 0x09).
+    RevocationFeed = 0x08,
+    /// `WatchRevocationsRequest`.
+    WatchRevocations = 0x09,
     /// `Refusal`.
     Refusal = 0x7F,
 }
@@ -82,6 +88,9 @@ impl FrameType {
             0x04 => Some(FrameType::Decision),
             0x05 => Some(FrameType::ServiceAdmission),
             0x06 => Some(FrameType::ServiceDecision),
+            0x07 => Some(FrameType::GetRevocationSnapshot),
+            0x08 => Some(FrameType::RevocationFeed),
+            0x09 => Some(FrameType::WatchRevocations),
             0x7F => Some(FrameType::Refusal),
             _ => None,
         }
@@ -91,7 +100,11 @@ impl FrameType {
     pub const fn is_request(self) -> bool {
         matches!(
             self,
-            FrameType::OpenChallenge | FrameType::SubmitEvidence | FrameType::ServiceAdmission
+            FrameType::OpenChallenge
+                | FrameType::SubmitEvidence
+                | FrameType::ServiceAdmission
+                | FrameType::GetRevocationSnapshot
+                | FrameType::WatchRevocations
         )
     }
 }
@@ -314,6 +327,26 @@ pub struct ServiceAdmissionResponse {
     pub chain: Vec<Vec<u8>>,
 }
 
+/// `GetRevocationSnapshotRequest` (frame type 0x07; WP-D3-17 task 2): no fields.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct GetRevocationSnapshotRequest {}
+
+/// `RevocationFeedMessage` (frame type 0x08): one signed feed message (`revocation-feed.v1.cddl`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RevocationFeedMessage {
+    /// The COSE_Sign1 feed bytes, at most [`crate::revocation::FEED_CAP`].
+    #[prost(bytes = "vec", tag = "1")]
+    pub feed: Vec<u8>,
+}
+
+/// `WatchRevocationsRequest` (frame type 0x09): deltas from `from_generation`, then heartbeats.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct WatchRevocationsRequest {
+    /// The generation the consumer holds; 0 when it holds none (a snapshot comes first).
+    #[prost(uint64, tag = "1")]
+    pub from_generation: u64,
+}
+
 /// `Refusal` (frame type 0x7F).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Refusal {
@@ -337,6 +370,12 @@ pub enum Message {
     ServiceAdmission(ServiceAdmissionRequest),
     /// 0x06.
     ServiceDecision(ServiceAdmissionResponse),
+    /// 0x07.
+    GetRevocationSnapshot(GetRevocationSnapshotRequest),
+    /// 0x08.
+    RevocationFeed(RevocationFeedMessage),
+    /// 0x09.
+    WatchRevocations(WatchRevocationsRequest),
     /// 0x7F.
     Refusal(Refusal),
 }
@@ -351,6 +390,9 @@ impl Message {
             Message::Decision(_) => FrameType::Decision,
             Message::ServiceAdmission(_) => FrameType::ServiceAdmission,
             Message::ServiceDecision(_) => FrameType::ServiceDecision,
+            Message::GetRevocationSnapshot(_) => FrameType::GetRevocationSnapshot,
+            Message::RevocationFeed(_) => FrameType::RevocationFeed,
+            Message::WatchRevocations(_) => FrameType::WatchRevocations,
             Message::Refusal(_) => FrameType::Refusal,
         }
     }
@@ -434,6 +476,12 @@ impl Message {
                     return Err(FrameError::Field("chain"));
                 }
             }
+            Message::GetRevocationSnapshot(_) | Message::WatchRevocations(_) => {}
+            Message::RevocationFeed(m) => {
+                if m.feed.is_empty() || m.feed.len() > crate::revocation::FEED_CAP {
+                    return Err(FrameError::Field("feed"));
+                }
+            }
             Message::Refusal(m) => {
                 if m.code.is_empty()
                     || m.code.len() > MAX_CODE_LEN
@@ -457,6 +505,9 @@ impl Message {
             Message::Decision(m) => m.encode_to_vec(),
             Message::ServiceAdmission(m) => m.encode_to_vec(),
             Message::ServiceDecision(m) => m.encode_to_vec(),
+            Message::GetRevocationSnapshot(m) => m.encode_to_vec(),
+            Message::RevocationFeed(m) => m.encode_to_vec(),
+            Message::WatchRevocations(m) => m.encode_to_vec(),
             Message::Refusal(m) => m.encode_to_vec(),
         }
     }
@@ -505,6 +556,15 @@ pub fn decode_body(header: &FrameHeader, body: &[u8]) -> Result<Message, FrameEr
         ),
         FrameType::ServiceDecision => Message::ServiceDecision(
             ServiceAdmissionResponse::decode(body).map_err(|_| FrameError::Body)?,
+        ),
+        FrameType::GetRevocationSnapshot => Message::GetRevocationSnapshot(
+            GetRevocationSnapshotRequest::decode(body).map_err(|_| FrameError::Body)?,
+        ),
+        FrameType::RevocationFeed => Message::RevocationFeed(
+            RevocationFeedMessage::decode(body).map_err(|_| FrameError::Body)?,
+        ),
+        FrameType::WatchRevocations => Message::WatchRevocations(
+            WatchRevocationsRequest::decode(body).map_err(|_| FrameError::Body)?,
         ),
         FrameType::Refusal => {
             Message::Refusal(Refusal::decode(body).map_err(|_| FrameError::Body)?)
@@ -564,6 +624,13 @@ mod tests {
                 decision: vec![0xD2, 0x84],
                 chain: vec![vec![0x30, 0x00]],
             }),
+            Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {}),
+            Message::RevocationFeed(RevocationFeedMessage {
+                feed: vec![0x84, 0x40],
+            }),
+            Message::WatchRevocations(WatchRevocationsRequest {
+                from_generation: 1_700_000_000_000,
+            }),
             Message::refusal("ID_SELF_APPROVAL_FORBIDDEN"),
         ];
         for (i, m) in msgs.iter().enumerate() {
@@ -605,6 +672,45 @@ mod tests {
         assert_eq!(&f[HEADER_LEN..], &want[..]);
         let r = encode_frame(1, &Message::refusal("ID_X")).unwrap();
         assert_eq!(&r[HEADER_LEN..], &[0x0A, 4, b'I', b'D', b'_', b'X']);
+    }
+
+    // Golden (task 2): hand-encoded from verifier.proto: 0x07 has an empty body; 0x08 field 1 bytes (0x0A len);
+    // 0x09 field 1 varint (0x08, 300 = 0xAC 0x02). An empty feed is refused on both sides.
+    #[test]
+    fn golden_revocation_frames_match_the_proto() {
+        let s = encode_frame(
+            3,
+            &Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {}),
+        )
+        .unwrap();
+        assert_eq!(
+            (s[5], &s[16..20], s.len()),
+            (0x07, &[0u8, 0, 0, 0][..], HEADER_LEN)
+        );
+        let f = encode_frame(
+            3,
+            &Message::RevocationFeed(RevocationFeedMessage {
+                feed: vec![0x84, 0x40],
+            }),
+        )
+        .unwrap();
+        assert_eq!((f[5], &f[HEADER_LEN..]), (0x08, &[0x0A, 2, 0x84, 0x40][..]));
+        let w = encode_frame(
+            3,
+            &Message::WatchRevocations(WatchRevocationsRequest {
+                from_generation: 300,
+            }),
+        )
+        .unwrap();
+        assert_eq!((w[5], &w[HEADER_LEN..]), (0x09, &[0x08, 0xAC, 0x02][..]));
+        let empty = Message::RevocationFeed(RevocationFeedMessage { feed: vec![] });
+        assert_eq!(encode_frame(3, &empty), Err(FrameError::Field("feed")));
+        let h = FrameHeader {
+            frame_type: FrameType::RevocationFeed,
+            request_id: 3,
+            body_len: 0,
+        };
+        assert_eq!(decode_body(&h, &[]), Err(FrameError::Field("feed")));
     }
 
     fn service_request() -> ServiceAdmissionRequest {
@@ -687,7 +793,7 @@ mod tests {
         };
         assert_eq!(head(&|h| h[0] = b'X'), Err(FrameError::BadMagic));
         assert_eq!(head(&|h| h[4] = 2), Err(FrameError::BadVersion(2)));
-        assert_eq!(head(&|h| h[5] = 0x07), Err(FrameError::UnknownType(0x07)));
+        assert_eq!(head(&|h| h[5] = 0x0A), Err(FrameError::UnknownType(0x0A)));
         assert_eq!(head(&|h| h[7] = 1), Err(FrameError::FlagsSet(1)));
         assert_eq!(head(&|h| h[23] = 1), Err(FrameError::ReservedSet));
         let over = MAX_BODY + 1;

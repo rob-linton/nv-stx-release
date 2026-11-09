@@ -1,0 +1,34 @@
+x-nv-stx-seam = "SEAM-18"
+x-nv-stx-seam-version = "1.0"
+
+# The registered histogram sets of SEAM-18 §3.11 (`histogram-buckets.v1.yaml` in the seam document means this file;
+# TOML, owner ruling S422-R1: the workspace has no YAML parser and audit-kinds.v1.toml set the registry convention).
+#
+# Rules (`cargo xtask codegen`, generator `metrics-registry`, refuses a violation; it reads this file together with
+# schemas/telemetry/metrics.v1.toml and writes crates/nv-stx-telemetry/src/metric/generated/metrics.rs):
+# - `name` is `<word>_v<N>` and unique; a set is never changed in place, a new boundary list is a new set name.
+# - `unit` is seconds | bytes | count, the unit every histogram that names the set must have.
+# - `bounds` are the explicit upper bounds, strictly increasing, the last one `inf` (+Inf).
+
+[[set]]
+name = "latency_v1"
+unit = "seconds"
+bounds = [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, inf]
+
+# 4 KiB, 64 KiB, 1 MiB, 16 MiB, 128 MiB, 1 GiB, 16 GiB (the CONF §13.4 L511 benchmark sizes)
+[[set]]
+name = "size_v1"
+unit = "bytes"
+bounds = [4096.0, 65536.0, 1048576.0, 16777216.0, 134217728.0, 1073741824.0, 17179869184.0, inf]
+
+# telemetry and backlog age
+[[set]]
+name = "age_v1"
+unit = "seconds"
+bounds = [0.033, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0, inf]
+
+# retries, fan-out, queue depth snapshots
+[[set]]
+name = "count_v1"
+unit = "count"
+bounds = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 1024.0, inf]

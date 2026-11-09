@@ -26,13 +26,39 @@ nv-stx-kernel = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
 nv-stx-cp-022-kms-adapters = { workspace = true, optional = true }
+# WP-D3-14 PR-B (`serve`): decide_lease's time types (QualifiedNow, UnixMillis; SEAM-06), named by kms-core's API
+nv-stx-locks = { workspace = true }
+# `serve`: the kms.local TLS session (rustls on nv-stx-identity's kms_server_config; PEM inputs through pki-types),
+# SHA-256 body digests and random lease IDs (aws-lc-rs), wiped key-file buffers (zeroize), service events (tracing)
+rustls = { workspace = true }
+aws-lc-rs = { workspace = true }
+zeroize = { workspace = true }
+tracing = { workspace = true }
+# `serve --config`: the role's SEAM-19 §3.10 effective config (`nv_stx_config::effective`), its `values` struct
+# (serde, deny_unknown_fields) and the pre-parse share/secret scan of the raw JSON (serde_json)
+serde = { workspace = true }
+serde_json = { workspace = true }
+# the supervisor socket (SEAM-19 §3.7): AF_UNIX SOCK_SEQPACKET bind/listen/accept/recv/send and SO_PEERCRED through
+# rustix's safe `net` wrappers (std has no SEQPACKET; nv-stx-net's bind_unix refuses UnixSeqpacket rows)
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+# tests/client_e2e.rs: the real lease client (SEAM-15) against the real `serve` binary; a test edge only, so the
+# SEAM-15 rule "the KMS links the proto, not the client" holds for every artifact (check-layers ignores dev edges)
+nv-stx-kms-client = { workspace = true }
+# src/tests.rs only: empties a genesis-created state store in place (every table dropped), the refusal serve's startup
+# must report as KMS_STATE_CORRUPT; the store's own format stays kms-core's
+redb = { workspace = true }
+# src/tests.rs only: lowers the soft RLIMIT_MEMLOCK in a child test process (and reads the page size), so startup's
+# fail-closed refusal of an unlockable SEK arena runs for real (SEAM-22 INV-KMS-31); safe syscall wrappers, no unsafe
+rustix = { workspace = true, features = ["process", "param", "net"] }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-12", "SEAM-13", "SEAM-15", "SEAM-19", "SEAM-20", "SEAM-22"]
+seams-consumed = ["SEAM-06", "SEAM-12", "SEAM-13", "SEAM-15", "SEAM-19", "SEAM-20", "SEAM-22"]
 layer          = "service"
 role           = "service"
 unsafe-policy  = "forbid"
