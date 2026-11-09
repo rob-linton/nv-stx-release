@@ -358,6 +358,7 @@ pub(crate) fn load_trust_with_source(
 ) -> (TrustSource, Option<TrustPolicy>) {
     match journal {
         JournalTrust::Policy { policy, .. } if admissible_policy(policy) => {
+            warn_retired(policy, TrustSource::Journal);
             return (TrustSource::Journal, Some(policy.clone()));
         }
         // SEAM-19 INV-DEP-52: a corrupt or inadmissible latest 0x8011 record fails closed (S6-R23)
@@ -377,8 +378,23 @@ pub(crate) fn load_trust_with_source(
         Err(_) => (TrustSource::None, None),
     };
     match policy {
-        Some(p) => (source, Some(p)),
+        Some(p) => {
+            warn_retired(&p, source);
+            (source, Some(p))
+        }
         None => (TrustSource::None, None),
+    }
+}
+
+/// One WARN per retired `allowed_kinds`/`allowed_classes` entry the effective policy named (operator ruling q78): the
+/// entry was skipped and is never allowed, and the rest of the policy is in force, so no reprovision is needed.
+fn warn_retired(policy: &TrustPolicy, source: TrustSource) {
+    for entry in &policy.retired_skipped {
+        tracing::warn!(
+            entry = %entry,
+            source = ?source,
+            "trust policy names a retired kind or class (operator ruling q78): skipped, never allowed"
+        );
     }
 }
 

@@ -41,6 +41,10 @@ pub enum ExecutionClass {
     Profile,
 }
 
+/// `execution_class` text forms that were once valid and are retired (operator ruling q78; never reused). A manifest
+/// naming one is refused; a trust policy naming one skips it ([`crate::trust::TrustPolicy::from_json`]).
+pub const RETIRED_EXECUTION_CLASSES: [&str; 1] = ["debug-tool"];
+
 /// File mode, taken only from the manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileMode {
