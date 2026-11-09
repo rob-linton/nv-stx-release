@@ -1472,6 +1472,18 @@ pub(crate) fn problem_body_reconciled(
                         "reason" | "disposable_data_area" => {
                             "1-256 bytes of printable ASCII".to_owned()
                         }
+                        // WP-D1-03 T6a: the core-upgrade plan (SEAM-17 §3.15; XO ruling, 9 November 2026)
+                        "expected_config_generation" => {
+                            "required: a canonical decimal string; \"0\" when no config is applied".to_owned()
+                        }
+                        "staged_artifact_digest" => {
+                            "the digest of a verified core artifact staged on this node".to_owned()
+                        }
+                        "artifact_kind" => "\"core\"".to_owned(),
+                        "drain" => {
+                            "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
+                                .to_owned()
+                        }
                         _ => {
                             "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
                         }

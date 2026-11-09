@@ -502,6 +502,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
         )])
         .expect("one pair")
         .to_cbe_vec(),
+        early_windows: 0,
     }
 }
 
@@ -1209,7 +1210,7 @@ struct Capture;
 
 /// Runs `f` with [`Capture`] installed as the global default, and returns its result and the events this thread
 /// emitted meanwhile. Each libtest test runs on its own thread, so another test's events never appear here.
-fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
+pub(crate) fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let installed =
         *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Capture).is_ok());
@@ -3942,5 +3943,43 @@ mod put_admit_gate {
             ))
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
+    /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
+    /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
+    #[test]
+    fn the_put_arm_reads_its_early_windows_only_after_put_admit_continue() {
+        let ctx = put_ctx();
+        for (gate, want) in [
+            (
+                fixed(Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("dataset-id metadata is required"),
+                })),
+                nv_stx_errors::ext::EXT_HOOK_DENIED,
+            ),
+            (
+                fixed(Err(ExtError::HookTimeout)),
+                nv_stx_errors::ext::EXT_HOOK_TIMEOUT,
+            ),
+            (
+                fixed(Err(ExtError::ProviderUnavailable)),
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+        ] {
+            let read = std::cell::Cell::new(0);
+            let r = crate::exec::put_admit::then_put(&gate, None, &ctx, &target(false), || {
+                read.set(read.get() + 1)
+            });
+            assert_eq!(r, Err((RpcStatus::Failed, want)));
+            assert_eq!(read.get(), 0, "no window read before Continue");
+        }
+        let read = std::cell::Cell::new(0);
+        let allow = fixed(Ok(GateOutcome::Continue));
+        let r = crate::exec::put_admit::then_put(&allow, None, &ctx, &target(true), || {
+            read.set(read.get() + 1)
+        });
+        assert_eq!(r, Ok(()));
+        assert_eq!(read.get(), 1);
     }
 }

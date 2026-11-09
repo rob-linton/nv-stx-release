@@ -73,6 +73,13 @@ fn me(authorization: Option<&str>) -> String {
     format!("GET /v1/me HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n")
 }
 
+fn logout(bearer: &str) -> String {
+    format!(
+        "DELETE /v1/auth/sessions/current HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {bearer}\r\n\
+         content-length: 0\r\n\r\n"
+    )
+}
+
 fn code(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body).unwrap()["detail_code"]
         .as_str()
@@ -152,6 +159,23 @@ fn console_api_issues_console_sessions_and_refuses_a_node_token() {
         assert_eq!(m["login"], "root-admin");
         assert_eq!(m["audience"], audience.as_str());
         assert_eq!(m["roles"], serde_json::json!(["console.admin"]));
+
+        // ALLOW then DENY (WP-D1-14 task 2): logout revokes only the presented session, which is refused from then on,
+        // and a second session of the same administrator stays live
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let other = v["access_token"].as_str().unwrap().to_owned();
+        let (st, body) = ask(&c, addr, logout(&other)).await.unwrap();
+        assert_eq!((st, body.as_str()), (204, ""));
+        for req in [me(Some(&format!("Bearer {other}"))), logout(&other)] {
+            let (st, body) = ask(&c, addr, req).await.unwrap();
+            assert_eq!(st, 401, "{body}");
+            assert_eq!(code(&body), "AUZ_SESSION_REVOKED");
+        }
+        let (st, body) = ask(&c, addr, me(Some(&format!("Bearer {access}"))))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
 
         // DENY: a node's NodeMgmt token is no console credential (SEAM-14 INV-AUZ-49)
         let (st, body) = ask(&c, addr, me(Some(&format!("Bearer {}", node_token()))))
@@ -297,6 +321,7 @@ mod local;
 mod password;
 mod registry;
 mod restart;
+mod role;
 mod roles;
 mod signin;
 mod signout;

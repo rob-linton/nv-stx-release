@@ -93,6 +93,10 @@ serde = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
+# WP-D3-17 B3 (operator ruling q74 (c)): the protobuf bodies of agent.svcadmit.local's local leaf issuance (nonce and
+# issue messages), as nv-stx-identity's nvid/1 codec writes them. Already [library] in dependency-policy.toml and in the
+# agent's graph through nv-stx-identity; no crate enters the lock file
+prost = { workspace = true }
 
 [dev-dependencies]
 # S1.18 slice 1: the supervisor's tests drive CP-023's own nvpv/1 serve loop on a thread as the provider. A dev edge

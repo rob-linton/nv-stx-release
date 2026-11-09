@@ -12,12 +12,16 @@ use crate::error::MdCodecError;
 pub const JOB_SCHEMA_ID: u16 = 0x031E;
 /// `schema_id` of the JobQueueIndex entry body.
 pub const JOB_QUEUE_ENTRY_SCHEMA_ID: u16 = 0x031F;
+/// (Slice 5) `schema_id` of the JobIdempotencyIndex entry body.
+pub const JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID: u16 = 0x0321;
 /// `schema_version` of the job bodies.
 pub const JOB_SCHEMA_VERSION: u16 = 1;
 /// `job.v1.proto`: a checkpoint is at most 4 KiB (SEAM-16 §3.18.1 `progress`).
 pub const MAX_JOB_PROGRESS_LEN: usize = 4096;
 /// `job.v1.proto`: a HookDelivery hook name is 1..=64 bytes.
 pub const MAX_JOB_HOOK_LEN: usize = 64;
+/// `job.v1.proto`: an outcome code is at most 64 bytes.
+pub const MAX_JOB_OUTCOME_LEN: usize = 64;
 /// `job.v1.proto` `kind` 1: HookDelivery (SEAM-16 §3.18.1 `JobKind`), the only kind v1 holds.
 pub const JOB_KIND_HOOK_DELIVERY: u32 = 1;
 
@@ -114,6 +118,20 @@ pub struct Job {
     pub input_commit_id: Vec<u8>,
     #[prost(int64, tag = "14")]
     pub updated_ns: i64,
+    /// (Slice 4) The registered code of the last failed attempt, or of the refusal that ended the job; at most
+    /// [`MAX_JOB_OUTCOME_LEN`] bytes of `[A-Z0-9_]`, empty when none.
+    #[prost(string, tag = "15")]
+    pub outcome: String,
+    /// (Slice 5) SEAM-16 §3.18.3 `IdempotencyKey`: 32 B, or empty for a job written before slice 5.
+    #[prost(bytes = "vec", tag = "16")]
+    pub idempotency_key: Vec<u8>,
+    /// (Slice 5) Dead-lettered because its attempts were spent, never for a refusal; only such a job is replayed
+    /// automatically.
+    #[prost(bool, tag = "17")]
+    pub exhausted: bool,
+    /// (Slice 5) Dead-letter replays so far.
+    #[prost(uint32, tag = "18")]
+    pub replays: u32,
 }
 
 impl Job {
@@ -156,6 +174,21 @@ impl Body for Job {
         if self.input_partition > u32::from(u16::MAX) {
             return Err(bad("job input_partition exceeds u16"));
         }
+        if self.outcome.len() > MAX_JOB_OUTCOME_LEN
+            || !self
+                .outcome
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        {
+            return Err(bad("job outcome is not a registered code name"));
+        }
+        if !self.idempotency_key.is_empty() && self.idempotency_key.len() != 32 {
+            return Err(bad("job idempotency_key is not 32 bytes"));
+        }
+        // only a dead-letter job is exhausted
+        if self.exhausted && self.state != u32::from(JobState::DeadLetter.code()) {
+            return Err(bad("job is exhausted but not dead-letter"));
+        }
         opt_id(
             &self.input_commit_id,
             "job input_commit_id is not a 16-byte non-zero id",
@@ -174,6 +207,24 @@ impl Body for JobQueueEntry {
     const SCHEMA_ID: u16 = JOB_QUEUE_ENTRY_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
         Ok(())
+    }
+}
+
+/// (Slice 5) JobIdempotencyIndex entry body, family `0x86`, keyed `(idem_key:digest)`: the job holding the key.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct JobIdempotencyEntry {
+    /// JobId, 16 B.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+}
+
+impl Body for JobIdempotencyEntry {
+    const SCHEMA_ID: u16 = JOB_IDEMPOTENCY_ENTRY_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        id(
+            &self.job_id,
+            "job idempotency entry job_id is not a 16-byte non-zero id",
+        )
     }
 }
 
@@ -199,6 +250,10 @@ mod tests {
             input_order: 3,
             input_commit_id: vec![0x21; 16],
             updated_ns: 1,
+            outcome: "EXT_PROVIDER_UNAVAILABLE".into(),
+            idempotency_key: vec![0x1D; 32],
+            exhausted: false,
+            replays: 0,
         }
     }
 
@@ -207,7 +262,11 @@ mod tests {
     fn a_job_body_round_trips_and_each_rule_break_is_refused() {
         let j = leased();
         assert_eq!(decode_body::<Job>(&encode_body(&j).unwrap()).unwrap(), j);
-        let breaks: [fn(&mut Job); 8] = [
+        let breaks: [fn(&mut Job); 12] = [
+            |j| j.idempotency_key = vec![1; 31],
+            |j| j.exhausted = true,
+            |j| j.outcome = "ext_provider".into(),
+            |j| j.outcome = "A".repeat(MAX_JOB_OUTCOME_LEN + 1),
             |j| j.job_id = vec![0; 16],
             |j| j.kind = 2,
             |j| j.hook = String::new(),

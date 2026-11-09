@@ -1080,7 +1080,7 @@ fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
                 && h.record.summary.as_ref().is_some_and(|s| s.etag == *etag)
         }),
         // BENCH ARM (A): a current version of unknown age is never replaced
-        #[cfg(feature = "bench-object-meta")]
+        #[cfg(feature = "object-meta")]
         PutCondition::HeadOlderThan(at) => head.is_none_or(|h| {
             h.record.current.is_empty()
                 || h.record

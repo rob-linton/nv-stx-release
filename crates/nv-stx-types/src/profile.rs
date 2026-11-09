@@ -20,6 +20,11 @@ pub use namespace::{
     NamespaceSecurityProfile, ProviderAdmissions, REGISTERED_CAPABILITIES, SchemaVersion,
     TransportCapabilities, TransportCapabilityId,
 };
+mod bucket;
+pub use bucket::{
+    BucketEncryptionProfile, BucketTransformConfig, CanonicalSettings, CreateTransforms,
+    EncryptedProfile, EncryptionMode, KeyAuthorityRef, ResolvedTransforms, reuse_compatible,
+};
 
 /// A profile identifier such as `trusted-infrastructure` or `kms-custody-dedicated-dpu`.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

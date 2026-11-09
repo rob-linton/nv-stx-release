@@ -1345,9 +1345,9 @@ fn object_meta_tlv(value: Vec<u8>) -> Tlv {
     }
 }
 
-/// BENCH ARM (option (A)), DENY half: a build without `bench-object-meta` refuses a record carrying the OBJECT_META
-/// TLV before any byte is written, as an unknown critical TLV (INV-PF-04), so no product writer or reader takes one.
-#[cfg(not(feature = "bench-object-meta"))]
+/// Option (A), DENY half: a build without `object-meta` refuses a record carrying the OBJECT_META TLV before any byte
+/// is written, as an unknown critical TLV (INV-PF-04), so no writer or reader outside the data path takes one.
+#[cfg(not(feature = "object-meta"))]
 #[test]
 fn without_the_bench_feature_an_object_meta_record_is_refused_before_any_write() {
     let pool = pool_with(AllocationState::Active);
@@ -1376,7 +1376,7 @@ fn without_the_bench_feature_an_object_meta_record_is_refused_before_any_write()
 /// (empty payload, the commit mark), both durable; a fresh store over the same pool (as after a crash) scans the
 /// allocation and returns exactly that object's metadata, naming the data record by its ID and locator. The paired
 /// negative: a data record with no OBJECT_META record (a PUT whose verdict never passed) lists nothing.
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 #[test]
 fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
     use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};
@@ -1407,11 +1407,15 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             content_type: b"text/plain".to_vec(),
             principal: vec![0x16; 59],
             user_metadata: vec![(b"k".to_vec(), b"v".to_vec())],
+            // a v1 value has no tag section
+            tags: Vec::new(),
             records: vec![MetaRecordRef {
                 record_id: *first[0].record_id.as_bytes(),
                 locator: first[0].locator,
             }],
             carrier_is_object: false,
+            // a v1 value (no audit fields): still listed after E3
+            audit: None,
         };
         let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
         let commit = block_on(st.write_records(
@@ -1427,12 +1431,21 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             batch(&[record(2, OWNER.security_domain_id, &data, &tlvs)]),
         ))
         .unwrap();
-        // the 1-sync form: one data record carrying its own OBJECT_META (the carrier is the object)
+        // the 1-sync form: one data record carrying its own OBJECT_META (the carrier is the object), as E3 writes it
+        // (v2: with the T1 event's request and event IDs, and since E3a the PUT's tag set, read back from the blocks)
         let one = ObjectMetaV1 {
             key: b"obj-2".to_vec(),
             generation: [0x22; 16],
+            tags: vec![
+                (b"env".to_vec(), b"prod".to_vec()),
+                (b"team".to_vec(), Vec::new()),
+            ],
             records: Vec::new(),
             carrier_is_object: true,
+            audit: Some(nv_stx_format::object_meta::MetaAudit {
+                request_id: [0x23; 16],
+                audit_event_id: [0x24; 16],
+            }),
             ..meta.clone()
         };
         let otlvs = [profile_context(), object_meta_tlv(one.encode().unwrap())];

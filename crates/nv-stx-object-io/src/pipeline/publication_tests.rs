@@ -357,13 +357,14 @@ impl GuardedTxn for MemTxn {
                 self.store.lock().unwrap().separate_fence_reads += 1;
                 self.fence_check(expected)
             }
-            // as CP-019: a present writer-lock record refuses (no lock can be honoured yet)
+            // as CP-019: a present writer-lock record is decoded and answered by its state (released admits)
             Guard::NoWriterLock { bucket, key } => {
-                let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
-                if self.store.lock().unwrap().rows.contains_key(&k) {
-                    Err(refuse(err::ERR_FEATURE_DISABLED))
-                } else {
-                    Ok(())
+                let lock = self.read::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                    &WriterLockKey { bucket, key },
+                )?;
+                match lock.and_then(|l| l.record.publish_refusal()) {
+                    Some(code) => Err(refuse(code)),
+                    None => Ok(()),
                 }
             }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
@@ -1009,31 +1010,65 @@ fn a_put_is_refused_by_an_absent_stale_or_inactive_fence() {
     }
 }
 
-/// DENY: a writer-lock record for the key refuses the PUT (`ERR_FEATURE_DISABLED`), never read as "no lock"; the
-/// same lock on another key does not.
+/// S4.6 writer locks (SEAM-06 §3.9 rows 9-13; nv-stx5's DENY/PRESERVE pair plus Orphaned). DENY: an active lock on
+/// the key refuses the PUT with `LK_LOCK_HELD`, an orphaned one with `LK_LOCK_ORPHANED`, a recovery-blocked one with
+/// `LK_LOCK_RECOVERY_BLOCKED`, one of an unknown state with `LK_UNSUPPORTED_RECORD`, each with nothing committed.
+/// PRESERVE: a released lock on the key, and an active lock on another key, let the PUT through. Interim until slice
+/// 3: the lock's own owner is refused too (no token rides a PUT yet).
 #[test]
-fn a_writer_lock_record_refuses_the_put_of_its_key_only() {
+fn a_writer_lock_refuses_the_put_of_its_key_by_state_and_a_released_one_admits_it() {
+    use nv_stx_metadata::records::writer_lock::WriterLock;
     let ctx = context();
     let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
-    let lock_on = |md: &Mem, key: ObjectKey| {
+    let lock_on = |md: &Mem, key: ObjectKey, state: u32| {
         let k = WriterLockKey {
             bucket: head_key().bucket,
             key,
         }
         .encode(&scope)
         .unwrap();
-        md.0.lock().unwrap().rows.insert(k, (vec![1], 1));
+        let lock = WriterLock {
+            format_version: 1,
+            kind: 1,
+            state,
+            owner_principal: vec![8; 16],
+            owner_session: vec![9; 16],
+            fencing_counter: 1,
+            acquired_epoch: 1,
+            lock_policy_generation: 1,
+            token_key_generation: 1,
+            ..WriterLock::default()
+        };
+        let mut body = Vec::new();
+        lock.encode_body(&mut body).unwrap();
+        md.0.lock().unwrap().rows.insert(k, (body, 1));
     };
-    let md = Mem::default();
-    seed_fence(&md, &ctx, &NamespaceFence::active(1));
-    lock_on(&md, ObjectKey::from_wire_bytes(b"another-key").unwrap());
+    let fresh = || {
+        let md = Mem::default();
+        seed_fence(&md, &ctx, &NamespaceFence::active(1));
+        md
+    };
+    // PRESERVE: an active lock on another key
+    let md = fresh();
+    lock_on(&md, ObjectKey::from_wire_bytes(b"another-key").unwrap(), 1);
     run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
-    let md = Mem::default();
-    seed_fence(&md, &ctx, &NamespaceFence::active(1));
-    lock_on(&md, head_key().key);
-    let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
-    assert_eq!(e.code(), err::ERR_FEATURE_DISABLED);
-    assert_eq!(counts(&md).1, 0);
+    // PRESERVE: a released lock (the tombstone) on this key
+    let md = fresh();
+    lock_on(&md, head_key().key, 4);
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    // DENY: each holding state, by its own code
+    for (state, code) in [
+        (1, nv_stx_errors::lk::LK_LOCK_HELD),
+        (2, nv_stx_errors::lk::LK_LOCK_ORPHANED),
+        (3, nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED),
+        (9, nv_stx_errors::lk::LK_UNSUPPORTED_RECORD),
+    ] {
+        let md = fresh();
+        lock_on(&md, head_key().key, state);
+        let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+        assert_eq!(e.code(), code, "state {state}");
+        assert_eq!(counts(&md).1, 0, "state {state}: nothing committed");
+    }
 }
 
 // ---------------------------------------------------------------- PRESERVE
@@ -1474,7 +1509,7 @@ fn ct_io_03_g3_holds() {
 /// BENCH ARM (A): the head-age guard on the locked head. Every case here is committed at the same time `T`
 /// (`Case::req`): over no head it holds; over a current version committed at `T`, an older answer (`T`) and an equal one
 /// are refused as G3 and write nothing, so the newer version stays current; a later answer (`T + 1`) replaces it.
-#[cfg(feature = "bench-object-meta")]
+#[cfg(feature = "object-meta")]
 #[test]
 fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
     const T: i64 = 1_762_000_000_000_000_000;

@@ -7,7 +7,7 @@ own stdlib hand-encoder (RFC 8949 §4.2.1, the same rules as dcbor_ref.py), neve
   console_identity (tstr), 4 console-pin {1: trust-ref (0 | {1: bstr 32}), ? 2: bstr 32}, ? 5 console_id (bstr 16),
   6 binding_generation (uint), ? 7 credential_generation, ? 8 key_epoch, ? 9 [+ bstr], ? 10 credential_not_after,
   ? 11 [* action-group], 12 [* action-group], ? 13 delegation_revision, 14 state (0..4), 15 channel (0 | 1),
-  ? 16 console-role (0 | 1), ? 17 bstr, ? 18 established_at, ? 19 uint, ? 20 transfer-pending, ? 21 uint,
+  ? 16 console-role (0 | 1), ? 17 bstr, ? 18 established_at, ? 19 [revision, bstr 32], ? 20 transfer-pending, ? 21 uint,
   ? 22 binding_floor, ? 23 revocation-clamps {* [bstr 16, bstr 16] => [uint, uint]}.
   The rules beyond the CDDL that the decoder enforces (class Rule):
   - key 6 in every frame and >= 1;
@@ -17,6 +17,8 @@ own stdlib hand-encoder (RFC 8949 §4.2.1, the same rules as dcbor_ref.py), neve
   - key 2 starts with "https://" and is 1..2048 bytes; key 3 is 1..253 bytes;
   - keys 11 and 12: action-group codes 1..8, strictly ascending;
   - key 20 (transfer-pending) is refused: it has no CDDL before the transfer slice;
+  - key 19 (WP-D1-01 T5 desired-state receipts, code first) is [revision uint >= 1, digest bstr .size 32], the
+    last accepted receipt (SEAM-23 §3.15.3 "journals the revision number and digest ... (key 19)");
   - 16-byte IDs (keys 1, 5, a clamp's id and subject) are never all-zero.
 - record_type 0x8023 EnrollmentClaim with a console body (SEAM-17 §3.13.1 envelope {1: kind, 2: body}; nv-stx3's
   ruling R1): kind 1, 2 or 3 (any other kind is UnknownKind), body console-claim-v1 {1 claim_id, 2 binding_id,
@@ -40,7 +42,7 @@ Lines (record is 8020, 8021 or 8023):
   refuse-version <record> <label> <payload_version> <bytes>   refused as UnknownPayloadVersion
 <expect> is ";"-joined name=value fields (split at the first "="); no test URL or identity holds ";" or a space:
   8021: id=<hex>;url=<text>;ident=<text>;trust=0|<hex>;spki=<hex>|-;g=<n>;est=<est>|-;ceiling=<c,..>|-;state=<n>;
-        ch=0|1;dr=<n>|-;rf=<n>|-;floor=<n>|-;clamps=<clamps>|-
+        ch=0|1;dr=<n>/<digest hex>|-;rf=<n>|-;floor=<n>|-;clamps=<clamps>|-
         <est> = <console_id hex>/<cgen>/<key_epoch>/<chain length>/<not_after>/<delegated c+c..|->/<drev>/<role>/
                 <desired key hex>/<established_at>
         <clamps> = the entries <id>/<subject>/<bound>/<clamp> in key order, ","-joined when at most 4, else
@@ -123,6 +125,7 @@ REQUEST = id16(0x16)
 NODE = id16(0x10)
 CA = hashlib.sha256(b"console CA file").digest()
 SPKI = hashlib.sha256(b"console SPKI").digest()
+DIGEST = hashlib.sha256(b"a DeviceDesiredState").digest()
 URL = "https://c.test/e"
 IDENT = "c.test"
 DEFAULT_CEILING = [1, 2, 3, 4, 5, 6, 7]
@@ -194,7 +197,7 @@ def binding_expect(b) -> str:
         f"ceiling={','.join(str(c) for c in b[12]) or '-'}",
         f"state={b[14]}",
         f"ch={b[15]}",
-        f"dr={b[19] if 19 in b else '-'}",
+        f"dr={str(b[19][0]) + '/' + b[19][1].hex() if 19 in b else '-'}",
         f"rf={b[21] if 21 in b else '-'}",
         f"floor={b[22] if 22 in b else '-'}",
         f"clamps={clamps_s}",
@@ -219,11 +222,12 @@ BINDING_ACCEPT = [
     ("pending-with-clamps", pending({6: 8, 22: 7, 23: Pairs([clamp(2, 9, 9), clamp(1, 9, 8)])})),
     ("pending-longest-identity", pending({3: LONG_HOST})),
     ("pending-largest-reservation", pending({6: U64_MAX, 22: U64_MAX - 1})),
-    ("pending-with-keys-19-and-21", pending({19: 3, 21: 2})),
+    ("pending-with-keys-19-and-21", pending({19: [3, DIGEST], 21: 2})),
     ("active", active()),
     ("active-pdk-role", active({16: 1, 11: []})),
     ("transferring", active({14: 2})),
-    ("revoked-with-floor", active({14: 3, 21: 1, 19: 4})),
+    ("revoked-with-floor", active({14: 3, 21: 1, 19: [4, DIGEST]})),
+    ("active-largest-desired-revision", active({19: [U64_MAX, DIGEST]})),
     ("removed-from-active", active({14: 4})),
     ("removed-from-pending", removed_from_pending()),
 ]
@@ -265,6 +269,12 @@ BINDING_REFUSE = [
     ("active-role-2", "Rule", active({16: 2})),
     ("active-delegated-unsorted", "Rule", active({11: [2, 1]})),
     ("key-20-transfer-pending", "Rule", active({14: 2, 20: {1: CLAIM}})),
+    ("key-19-a-bare-uint", "Rule", active({19: 4})),
+    ("key-19-revision-0", "Rule", active({19: [0, DIGEST]})),
+    ("key-19-digest-31-bytes", "Rule", active({19: [4, DIGEST[:31]]})),
+    ("key-19-digest-33-bytes", "Rule", active({19: [4, DIGEST + b"\x00"]})),
+    ("key-19-three-items", "Rule", active({19: [4, DIGEST, 1]})),
+    ("key-19-digest-as-text", "Rule", active({19: [4, DIGEST.hex()]})),
     ("binding-id-all-zero", "Rule", pending({1: bytes(16)})),
     ("binding-id-15-bytes", "Rule", pending({1: BINDING[:15]})),
     ("binding-id-as-text", "Rule", pending({1: "cb_x"})),

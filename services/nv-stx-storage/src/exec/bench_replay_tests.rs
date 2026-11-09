@@ -17,7 +17,7 @@ use nv_stx_encoded_store::store::Representation;
 use nv_stx_errors::{Deadline, NvStxError, io, md};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
-use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
 use nv_stx_kernel::authority::{LiveNamespace, LocalService};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
@@ -149,8 +149,14 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
         content_type: b"application/octet-stream".to_vec(),
         principal: principal().to_cbe_vec(),
         user_metadata: Vec::new(),
+        tags: Vec::new(),
         records: Vec::new(),
         carrier_is_object: true,
+        // E3: v2, the T1 event's request and event IDs (the PUT's own, drawn before its answer)
+        audit: Some(MetaAudit {
+            request_id: carried_request(g),
+            audit_event_id: carried_event(g),
+        }),
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -192,6 +198,20 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
     (m, r)
 }
 
+/// The request ID a v2 meta of generation `g` carries.
+fn carried_request(g: u8) -> [u8; 16] {
+    let mut b = [0x52u8; 16];
+    b[15] = g;
+    b
+}
+
+/// The T1 event ID a v2 meta of generation `g` carries.
+fn carried_event(g: u8) -> [u8; 16] {
+    let mut b = [0xA3u8; 16];
+    b[15] = g;
+    b
+}
+
 /// One recorded publication: key, generation, commit and the first half of the verdict digest.
 type Published = (Vec<u8>, [u8; 16], [u8; 16], [u8; 16]);
 
@@ -203,6 +223,8 @@ struct Md {
     /// Commits withdrawn earlier (an `Abandoned` marker).
     abandoned: RefCell<BTreeSet<[u8; 16]>>,
     published: RefCell<Vec<Published>>,
+    /// E3: each publication's T1 event inputs, `(event_id, request_id)`, as the publication's event takes them.
+    audit: RefCell<Vec<([u8; 16], [u8; 16])>>,
     contexts: RefCell<Vec<(NamespaceScope, BucketId, PrincipalContext)>>,
     /// The batched head read: `None` answers an error (the default, as a port without one), `Some(true)` answers from
     /// `heads`, `Some(false)` answers one entry short.
@@ -213,6 +235,10 @@ struct Md {
     events: RefCell<Vec<&'static str>>,
     /// The lock settle fails.
     settle_fails: Cell<bool>,
+    /// Per-object head reads still to fail (a TiKV or PD blip at start).
+    head_fails: Cell<u32>,
+    /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
+    publish_fails: Cell<u32>,
 }
 
 impl ReplayPort for Md {
@@ -263,6 +289,10 @@ impl ReplayPort for Md {
     ) -> Result<Option<Head>, NvStxError> {
         self.head_reads.set(self.head_reads.get() + 1);
         self.events.borrow_mut().push("head");
+        if self.head_fails.get() > 0 {
+            self.head_fails.set(self.head_fails.get() - 1);
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         Ok(self
             .heads
             .borrow()
@@ -271,6 +301,10 @@ impl ReplayPort for Md {
     }
 
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        if self.publish_fails.get() > 0 {
+            self.publish_fails.set(self.publish_fails.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
         // the marker is written expected absent: an existing one refuses the publication
         if !self.markers.borrow_mut().insert(*job.commit_id.as_bytes()) {
             return Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build());
@@ -287,6 +321,10 @@ impl ReplayPort for Md {
             *job.put.generation.as_bytes(),
             *job.commit_id.as_bytes(),
             *job.verdict.digest().first_chunk::<16>().unwrap(),
+        ));
+        self.audit.borrow_mut().push((
+            *job.audit_event_id.as_bytes(),
+            *job.ctx.request_id().as_bytes(),
         ));
         self.contexts
             .borrow_mut()
@@ -511,14 +549,106 @@ fn t2_replay_is_idempotent() {
     let md = Md::default();
     let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
     assert_eq!(run(&md, metas.clone()).unwrap().published, 2);
+    assert_eq!(md.audit.borrow().len(), 2, "one T1 event per publication");
     let again = run(&md, metas.clone()).unwrap();
     assert_eq!((again.published, again.current), (0, 2));
     assert_eq!(md.published.borrow().len(), 2);
-    // k2 deleted since (its head gone, its marker stays): settled by the marker
+    // E3: the publication already landed (Current): no second event
+    assert_eq!(md.audit.borrow().len(), 2);
+    // k2 deleted since (its head gone, its marker stays, as after io.w6.after_commit_before_reply's lost reply):
+    // settled by the marker, no second event
     md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
     let third = run(&md, metas).unwrap();
     assert_eq!((third.published, third.current, third.settled), (0, 1, 1));
     assert_eq!(md.published.borrow().len(), 2);
+    assert_eq!(md.audit.borrow().len(), 2);
+}
+
+/// S6.20 E3 (SEAM-18 INV-TEL-02), the replay half: a v2 meta is published with the T1 event ID and request ID it
+/// carries, never the fresh IDs the start drew (`run`'s `ids` answers event IDs 1, 2, ...), and nothing is counted as
+/// reminted. Red on the pre-E3 replay (a fresh event ID; the request ID made from the CommitId).
+#[test]
+fn e3_a_v2_meta_replays_the_event_and_request_it_carries() {
+    let md = Md::default();
+    let n = run(
+        &md,
+        vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)],
+    )
+    .unwrap();
+    assert_eq!((n.published, n.v1_audit_ids_reminted), (2, 0));
+    assert_eq!(
+        *md.audit.borrow(),
+        vec![
+            (carried_event(1), carried_request(1)),
+            (carried_event(2), carried_request(2)),
+        ]
+    );
+}
+
+/// A writer for [`logged`]: every line a subscriber writes, kept.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `f`'s result and every line it logged at WARN or above, as plain text (no colour).
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let out = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// S6.20 E3, a v1 meta (written before E3: no audit IDs; owner addendum, ruling A3 replaced): the start does not fail.
+/// The meta is published as before, with a fresh event ID (the start's) and the CommitId-derived request ID, and is
+/// named: one WARN per such meta (no key, no bucket) and the `v1_audit_ids_reminted` count. SEAM-18's envelope has no
+/// replayed-event marker (`source` is live or an SSH/OS/console reconciliation; origin bit1 is the actor's recovery
+/// role), so the marker is an owed SEAM-18 row. PRESERVE: a v2 meta in the same replay keeps its own IDs and is not
+/// counted; a v1 meta whose publication already landed is not counted again.
+#[test]
+fn e3_a_v1_meta_is_replayed_with_a_reminted_event_named_and_counted() {
+    let md = Md::default();
+    let (mut old, r) = meta(BUCKET, b"OLD-KEY", 1, 100);
+    old.audit = None;
+    let commit = old.commit_id;
+    let (n, log) = logged(|| {
+        run(
+            &md,
+            vec![(old.clone(), r.clone()), meta(BUCKET, b"new", 2, 101)],
+        )
+    });
+    let n = n.unwrap();
+    assert_eq!((n.published, n.v1_audit_ids_reminted), (2, 1));
+    let audit = md.audit.borrow().clone();
+    // the v1 meta (first in answer order): the start's first fresh ID, the CommitId as its request ID
+    assert_eq!(audit[0], (*tid::<AuditEventKind>(1).as_bytes(), commit));
+    // the v2 meta keeps its own
+    assert_eq!(audit[1], (carried_event(2), carried_request(2)));
+    let warns: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("a v1 OBJECT_META carries no audit IDs"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{log}");
+    assert!(warns[0].contains("WARN"), "{log}");
+    assert!(!warns[0].contains("OLD-KEY"), "no key in the line: {log}");
+    // the v1 meta's publication landed: a second start counts and warns nothing
+    let (again, log) = logged(|| run(&md, vec![(old, r)]));
+    assert_eq!(again.unwrap().v1_audit_ids_reminted, 0);
+    assert!(!log.contains("a v1 OBJECT_META"), "{log}");
 }
 
 /// T3 (R2): an older answered PUT never replaces a newer current version, and two pending PUTs of one key end with
@@ -780,6 +910,14 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
 struct Guarded {
     head: std::sync::Mutex<Option<([u8; 16], i64)>>,
     commits: std::sync::Mutex<Vec<[u8; 16]>>,
+    /// Transient failures still to answer: each publication fails (and takes one), and the marker read fails while
+    /// any is left (a TiKV leader election).
+    flaky: std::sync::atomic::AtomicU32,
+    /// Every publication fails with a failure retrying cannot fix (`IO_GENERATION_EXISTS`, retry class `no`).
+    fatal: std::sync::atomic::AtomicBool,
+    /// Publications still to refuse with `MD_LEASE_FENCED` (the broker's lapsed MVCC lease after a long quorum loss,
+    /// until its renewal re-registers it).
+    fenced: std::sync::atomic::AtomicU32,
 }
 
 impl super::put::Publish for Guarded {
@@ -788,6 +926,24 @@ impl super::put::Publish for Guarded {
         req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
+        use std::sync::atomic::Ordering;
+        if self.fatal.load(Ordering::SeqCst) {
+            return Err(NvStxError::builder(io::IO_GENERATION_EXISTS).build());
+        }
+        if self
+            .fenced
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(NvStxError::builder(md::MD_LEASE_FENCED).build());
+        }
+        if self
+            .flaky
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         let mut head = self.head.lock().unwrap();
         let PutCondition::HeadOlderThan(at) = req.put.conditional else {
             panic!("the arm publishes under the head-age guard");
@@ -822,7 +978,107 @@ impl super::put::Publish for Guarded {
         _: &nv_stx_object_io::pipeline::engine::PutRequest,
         _: nv_stx_types::id::CommitId,
     ) -> Result<MarkerState, NvStxError> {
+        if self.flaky.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         Ok(MarkerState::Absent)
+    }
+}
+
+/// Review H1 (promotion): an answered PUT's publication outlasts a few seconds of a metadata store that fails every
+/// publication and marker read (past the old three tries) and then commits; it is never given up early.
+#[test]
+fn an_answered_puts_publication_outlasts_a_short_metadata_outage() {
+    use super::bench_ack::publish_settled;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    let md = Guarded::default();
+    md.flaky.store(5, std::sync::atomic::Ordering::SeqCst);
+    publish_settled(&md, rt.handle(), &job).unwrap();
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1);
+}
+
+/// S6.22 (XO ruling under q79/q82): a metadata outage far longer than the settle budget never ends an answered PUT's
+/// publication (the process would have exited before): it is retried until the store is back, then commits exactly
+/// once. DENY (the old exit): with a 5 ms budget and 400 failed rounds, `publish_settled_with` still answers `Ok` with
+/// one commit. PRESERVE: a failure that retrying cannot fix still ends it once the budget has passed (the caller then
+/// stops the process for the replay, as before), and the classifier tells the two apart.
+#[test]
+fn a_long_quorum_loss_stalls_the_publication_and_never_ends_it() {
+    use super::bench_ack::{publish_settled_with, transient};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    let md = Guarded::default();
+    md.flaky.store(400, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    publish_settled_with(&md, rt.handle(), &job, Duration::from_millis(5), |_| {
+        Duration::from_micros(50)
+    })
+    .expect("a transient outage is waited out, never given up");
+    assert!(
+        started.elapsed() > Duration::from_millis(5),
+        "outlasted the budget"
+    );
+    assert_eq!(
+        md.flaky.load(Ordering::SeqCst),
+        0,
+        "every failure was retried"
+    );
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "exactly once");
+    // PRESERVE: a failure retrying cannot fix ends the publication after the budget
+    let md = Guarded::default();
+    md.fatal.store(true, Ordering::SeqCst);
+    let e = publish_settled_with(&md, rt.handle(), &job, Duration::from_millis(5), |_| {
+        Duration::from_micros(50)
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_GENERATION_EXISTS);
+    assert!(md.commits.lock().unwrap().is_empty());
+    assert!(transient(
+        &NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()
+    ));
+    assert!(!transient(
+        &NvStxError::builder(io::IO_GENERATION_EXISTS).build()
+    ));
+}
+
+/// Promotion review H1: after a quorum loss long enough to lapse the broker's MVCC lease, the coordinator fences it
+/// and publications answer `MD_LEASE_FENCED` (retry class `after_change`) until the broker's renewal re-registers it.
+/// That window, reached well past the settle budget, never ends the publication (the process would have aborted):
+/// 400 fenced rounds over a 5 ms budget still commit exactly once.
+#[test]
+fn a_fenced_broker_lease_after_the_budget_never_ends_the_publication() {
+    use super::bench_ack::{publish_settled_with, transient};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    let md = Guarded::default();
+    md.fenced.store(400, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    publish_settled_with(&md, rt.handle(), &job, Duration::from_millis(5), |_| {
+        Duration::from_micros(50)
+    })
+    .expect("a fenced lease is waited out, never given up");
+    assert!(
+        started.elapsed() > Duration::from_millis(5),
+        "outlasted the budget"
+    );
+    assert_eq!(md.fenced.load(Ordering::SeqCst), 0, "every refusal retried");
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "exactly once");
+    for code in [md::MD_LEASE_FENCED, md::MD_SNAPSHOT_TOO_OLD] {
+        assert!(transient(&NvStxError::builder(code).build()));
     }
 }
 
@@ -891,4 +1147,569 @@ fn the_settle_loop_is_bounded_and_a_failed_sweep_ends_it() {
     .unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
     assert_eq!(calls, 2);
+}
+
+/// [`run`] under the live view `live` (a bucket a DeleteBucket removed is absent from it).
+fn run_in(
+    md: &Md,
+    live: &RecoveryLive,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+) -> Result<Replayed, NvStxError> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    replay_namespace(md, live, metas, &dl, &mut ids, &mut |_| false)
+}
+
+/// E1 (XO HIGH, promotion): a PUT answered, then an immediate DeleteBucket of its bucket. DENY: while the answered
+/// PUT's publication is pending the DeleteBucket is refused `MD_BUCKET_NOT_EMPTY` before CP-019 is asked (whose
+/// emptiness probe reads only published heads and would call the bucket empty), so the bucket stays `Active` and a
+/// crash before the publication still leaves the replay a live bucket: the answered PUT is published, never refused.
+/// PRESERVE: once the publication finished, the DeleteBucket goes on to CP-019 (whose probe then sees the object);
+/// with no background publication at all (switch off) only the replay gate applies; before the start's replay
+/// finished every DeleteBucket is refused as unavailable (retryable).
+#[test]
+fn e1_a_delete_bucket_right_after_an_answered_put_never_loses_it() {
+    use super::bench_ack::{BenchAck, delete_bucket_gate};
+    let bucket: BucketId = tid(BUCKET);
+    let ack = std::sync::Arc::new(BenchAck::default());
+    // the PUT is answered: its place is taken before the answer, its publication still pending
+    let ticket = ack.admit(bucket, b"k").expect("an early place");
+    let mut live = live();
+    // the DeleteBucket right after the answer: a pass hands it to CP-019, whose probe sees no head and commits
+    let gate = delete_bucket_gate(Some(&ack), true, bucket);
+    let refused = match gate {
+        Ok(fence) => {
+            live.buckets.remove(&bucket);
+            drop(fence);
+            None
+        }
+        Err(e) => Some(e.code()),
+    };
+    // a crash before the publication: the next start's replay
+    let md = Md::default();
+    let n = run_in(&md, &live, vec![meta(BUCKET, b"k", 1, 100)]).unwrap();
+    assert_eq!(
+        (n.published, n.refused),
+        (1, 0),
+        "the answered PUT must be published by the replay, never dropped with its deleted bucket"
+    );
+    assert_eq!(
+        md.heads.borrow()[&(bucket, b"k".to_vec())].generation,
+        gen_id(1)
+    );
+    assert_eq!(refused, Some(md::MD_BUCKET_NOT_EMPTY));
+    // PRESERVE: the publication finished (committed live): the DeleteBucket goes on to CP-019
+    ack.finish(&ticket);
+    assert!(
+        delete_bucket_gate(Some(&ack), true, bucket)
+            .unwrap()
+            .is_some()
+    );
+    assert!(delete_bucket_gate(None, true, bucket).unwrap().is_none());
+    // the start's replay has not finished: refused as unavailable, with or without the switch
+    for a in [Some(&ack), None] {
+        assert_eq!(
+            delete_bucket_gate(a, false, bucket).unwrap_err().code(),
+            md::MD_AUTHORITY_UNAVAILABLE
+        );
+    }
+}
+
+/// E3 (XO HIGH, promotion): the wall clock steps back between two answered PUTs of one key (an NTP step). The later
+/// answered PUT wins, live (the background publications in answer order, each under the head-age guard) and after a
+/// crash before either publication (the replay orders by the commit time the records carry). After a restart the
+/// scan's newest commit time seeds the clock, so a clock still behind it issues later times.
+#[test]
+fn e3_a_backward_clock_step_never_drops_the_later_answered_put() {
+    use super::bench_ack::publish_settled;
+    use super::route_put::CommitClock;
+    const WALL: i64 = 1_762_646_400_000_000_000;
+    let clock = CommitClock::new();
+    let first = clock.issue(WALL + 200_000_000);
+    // the clock steps back 100 ms before the second PUT of the key is answered
+    let second = clock.issue(WALL + 100_000_000);
+    // live: publications in answer order
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &job_of(meta(BUCKET, b"k", 1, first))).unwrap();
+    publish_settled(&md, rt.handle(), &job_of(meta(BUCKET, b"k", 2, second))).unwrap();
+    assert_eq!(
+        md.head.lock().unwrap().map(|(g, _)| g),
+        Some(gen_id(2)),
+        "live: the later answered PUT must be current"
+    );
+    // a crash before either publication: the replay, whatever the scan order
+    for metas in [
+        vec![meta(BUCKET, b"k", 1, first), meta(BUCKET, b"k", 2, second)],
+        vec![meta(BUCKET, b"k", 2, second), meta(BUCKET, b"k", 1, first)],
+    ] {
+        let md = Md::default();
+        run(&md, metas).unwrap();
+        assert_eq!(
+            md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+            gen_id(2),
+            "replay: the later answered PUT must be current"
+        );
+    }
+    assert!(second > first && first >= WALL + 200_000_000);
+    // a restart with the clock still behind the pool's newest mark
+    let restarted = CommitClock::new();
+    restarted.observe(second);
+    assert!(restarted.issue(WALL) > second);
+    // wall time is kept whenever the clock is ahead of everything issued (Last-Modified stays the wall clock)
+    assert_eq!(restarted.issue(WALL + 1_000_000_000), WALL + 1_000_000_000);
+}
+
+/// Residual (b) (XO HIGH, promotion): a write that an exec session serves while the start's crash replay still runs
+/// would read heads the replay has not published yet, and take a commit time the replay's scan has not seeded: a
+/// multipart Complete of a key whose answered 1-sync PUT is still unpublished, with the clock stepped back, would be
+/// replaced by the replay's publication of that older PUT, and a DELETE would be undone by it. DENY: until the replay
+/// ends, every write kind (PUT, UploadPart, Complete, Create/Abort upload, DELETE, bucket ops, CreatePrincipal) is
+/// refused with the retryable `MD_AUTHORITY_UNAVAILABLE`. PRESERVE: a GET is not held here (it has no data path
+/// before the replay); after the replay every kind passes, and the Complete sent again then, under the clock the scan
+/// seeded, is current: nothing is lost.
+#[test]
+fn b_writes_sent_while_the_replay_runs_are_refused_and_nothing_is_lost_after_it() {
+    use super::bench_ack::replay_write_gate;
+    use super::route_put::CommitClock;
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    const WALL: i64 = 1_762_646_400_000_000_000;
+    let writes = [
+        Kind::Put(px::PutTarget::default()),
+        Kind::Part(px::PartTarget::default()),
+        Kind::Complete(px::CompleteTarget::default()),
+        Kind::Upload(px::UploadTarget::default()),
+        Kind::Delete(px::DeleteTarget::default()),
+        Kind::Bucket(px::BucketTarget::default()),
+        Kind::Principal(px::PrincipalTarget::default()),
+    ];
+    // the replay is running: the crashed process's answered 1-sync PUT of k (at WALL + 5 s) is not yet published
+    for w in &writes {
+        let e = replay_write_gate(Some(w), false).expect_err("held until the replay ends");
+        assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE, "{w:?}");
+    }
+    assert!(replay_write_gate(Some(&Kind::Read(px::ReadTarget::default())), false).is_ok());
+    // the replay: its scan seeds the clock, then it publishes the answered PUT
+    let clock = CommitClock::new();
+    let md = Md::default();
+    let pending = meta(BUCKET, b"k", 1, WALL + 5_000_000_000);
+    clock.observe(pending.0.committed_at_ns);
+    assert_eq!(run(&md, vec![pending]).unwrap().published, 1);
+    // after it every write passes; the Complete sent again (the wall clock still 5 s behind) is current
+    for w in &writes {
+        assert!(replay_write_gate(Some(w), true).is_ok(), "{w:?}");
+    }
+    let complete_at = clock.issue(WALL);
+    md.heads.borrow_mut().insert(
+        (tid(BUCKET), b"k".to_vec()),
+        Head {
+            generation: gen_id(2),
+            committed_at_ns: Some(complete_at),
+        },
+    );
+    // a later start's replay over the same pool keeps the Complete current (the older PUT is never republished)
+    let n = run(&md, vec![meta(BUCKET, b"k", 1, WALL + 5_000_000_000)]).unwrap();
+    assert_eq!((n.superseded, n.published), (1, 0));
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(2)
+    );
+}
+
+/// Residual (a) (XO HIGH, promotion): the host clock steps back across a restart by more than the downtime, and the
+/// key's current head was written on the NORMAL path (an inline PUT: no OBJECT_META, so the pool scan never sees its
+/// time). PD's TSO never goes back, so the start's seed from the TSO it already takes (physical time + the margin)
+/// puts every later commit time past that head: the later answered 1-sync overwrite wins, live (the head-age guard)
+/// and after a crash before its publication (the replay).
+#[test]
+fn a_a_backward_step_across_a_restart_never_loses_to_an_older_normal_path_head() {
+    use super::bench_ack::publish_settled;
+    use super::route_put::{CommitClock, tso_seed_ns};
+    const WALL: i64 = 1_762_646_400_000_000_000;
+    // the previous process: an inline PUT of k committed at WALL + 10 s (its TiKV commit TSO then)
+    let head_at = WALL + 10_000_000_000;
+    let head_ms = u64::try_from(head_at / 1_000_000).unwrap();
+    // restarted 1 s later with the host clock stepped back 11 s: wall = WALL; the TSO is past the head's commit
+    let tso = ((head_ms + 1_000) << 18) | 7;
+    let clock = CommitClock::new();
+    // no OBJECT_META in the pool: the TSO alone seeds the clock
+    clock.observe(tso_seed_ns(tso));
+    let at = clock.issue(WALL);
+    // live: the answered overwrite's background publication under the head-age guard
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let md = Guarded::default();
+    *md.head.lock().unwrap() = Some((gen_id(9), head_at));
+    publish_settled(&md, rt.handle(), &job_of(meta(BUCKET, b"k", 1, at))).unwrap();
+    assert_eq!(
+        md.head.lock().unwrap().map(|(g, _)| g),
+        Some(gen_id(1)),
+        "live: the later answered 1-sync overwrite must win over the older normal-path head"
+    );
+    // a crash before it published: the replay
+    let md = Md::default();
+    md.heads.borrow_mut().insert(
+        (tid(BUCKET), b"k".to_vec()),
+        Head {
+            generation: gen_id(9),
+            committed_at_ns: Some(head_at),
+        },
+    );
+    let n = run(&md, vec![meta(BUCKET, b"k", 1, at)]).unwrap();
+    assert_eq!(
+        (n.published, n.superseded),
+        (1, 0),
+        "replay: the later answered 1-sync overwrite must win"
+    );
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(1)
+    );
+}
+
+/// Promotion review M2 (raised to HIGH by the XO): an answered PUT the start refused (the namespace's stand-in missing
+/// for that one start) keeps its segment off the replay floor. DENY: start 1 refuses it, and the floor stays empty.
+/// ALLOW: start 2, with the stand-in back, reads the segment again and publishes the PUT (its head is the answered
+/// generation), and only then does the segment join the floor.
+#[test]
+fn a_meta_refused_at_one_start_stays_off_the_floor_and_the_next_start_publishes_it() {
+    use super::bench_replay::floor_may_advance;
+    const SEGMENT: u8 = 7;
+    let pool = [(SEGMENT, meta(BUCKET, b"k", 1, 100))];
+    let md = Md::default();
+    // the floor holds the segments a start skips; a start replays every other segment's metas
+    let mut floor: BTreeSet<u8> = BTreeSet::new();
+    let start = |live: &RecoveryLive, floor: &mut BTreeSet<u8>| -> Replayed {
+        let metas = pool
+            .iter()
+            .filter(|(s, _)| !floor.contains(s))
+            .map(|(_, m)| m.clone())
+            .collect();
+        let n = run_in(&md, live, metas).unwrap();
+        if floor_may_advance(&n) {
+            floor.extend(pool.iter().map(|(s, _)| *s));
+        }
+        n
+    };
+    let mut no_stand_in = live();
+    no_stand_in.namespace = None;
+    let n1 = start(&no_stand_in, &mut floor);
+    assert_eq!((n1.refused, n1.published), (1, 0));
+    assert!(
+        floor.is_empty(),
+        "a refused answered PUT never joins the floor"
+    );
+    let n2 = start(&live(), &mut floor);
+    assert_eq!((n2.refused, n2.published), (0, 1));
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(1)
+    );
+    assert!(floor.contains(&SEGMENT), "settled once published");
+}
+
+/// Promotion review M3 (raised to HIGH by the XO): a start replay that fails (a metadata blip on its first head read)
+/// is retried, never given up, and the second attempt publishes every answered PUT. Writes stay refused with the
+/// retryable `MD_AUTHORITY_UNAVAILABLE` while any attempt is outstanding, and pass only once it succeeded (the gate's
+/// flag is the one `hosted` sets after `replay_until_done` answers).
+#[test]
+fn a_failed_start_replay_is_retried_and_writes_open_only_after_it_publishes_everything() {
+    use super::bench_ack::{replay_until_done, replay_write_gate, start_replay_pause};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    md.head_fails.set(1);
+    let mut attempts = 0u32;
+    let n = replay_until_done(
+        |_| {
+            attempts += 1;
+            let e = replay_write_gate(Some(&put), false).expect_err("no write while replaying");
+            assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+            run(
+                &md,
+                vec![meta(BUCKET, b"a", 1, 100), meta(BUCKET, b"b", 2, 101)],
+            )
+            .map_err(Into::into)
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(attempts, 2, "the failed attempt was retried once");
+    assert_eq!(n.published, 2);
+    assert_eq!(md.published.borrow().len(), 2);
+    assert!(replay_write_gate(Some(&put), true).is_ok());
+    // the start's backoff: 1 s doubling, capped at 30 s
+    assert_eq!(start_replay_pause(1), Duration::from_secs(1));
+    assert_eq!(start_replay_pause(3), Duration::from_secs(4));
+    assert_eq!(start_replay_pause(40), Duration::from_secs(30));
+}
+
+fn run_quarantining(
+    md: &Md,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &BTreeSet<super::bench_replay::RecordAt>,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    run_quarantining_ids(md, metas, quarantine, &Cell::new(0))
+}
+
+/// [`run_quarantining`] whose ID draws fail with `ERR_INTERNAL` (an RNG failure) while `rng_fails` is above 0.
+fn run_quarantining_ids(
+    md: &Md,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &BTreeSet<super::bench_replay::RecordAt>,
+    rng_fails: &Cell<u32>,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        if rng_fails.get() > 0 {
+            rng_fails.set(rng_fails.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    super::bench_replay::replay_namespace_quarantining(
+        md,
+        &live(),
+        metas,
+        &dl,
+        &mut ids,
+        &mut |_| false,
+        quarantine,
+    )
+}
+
+/// XO follow-up to the promotion's review M3: one record the replay can never accept (its principal does not decode,
+/// `IO_INTEGRITY_FAILURE`, retry class `after_change`) fails three start attempts in a row, is then quarantined, and
+/// the fourth attempt publishes every other answered PUT and ends: writes open. Its segment stays off the replay floor
+/// (so every later start reports it again), and nothing of it is published.
+#[test]
+fn a_poison_record_is_quarantined_after_three_attempts_and_everything_else_publishes() {
+    use super::bench_ack::{POISON_ATTEMPTS, replay_until_done, replay_write_gate};
+    use super::bench_replay::floor_may_advance;
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    let (mut poison, poison_receipt) = meta(BUCKET, b"b", 2, 101);
+    poison.principal = vec![0xFF; 8];
+    let poison_at = (
+        poison_receipt.locator.segment_id,
+        poison_receipt.locator.offset,
+    );
+    let metas = vec![
+        meta(BUCKET, b"a", 1, 100),
+        (poison, poison_receipt),
+        meta(BUCKET, b"c", 3, 102),
+    ];
+    let mut attempts = 0u32;
+    let mut seen: Vec<usize> = Vec::new();
+    let n = replay_until_done(
+        |q| {
+            attempts += 1;
+            seen.push(q.len());
+            assert!(replay_write_gate(Some(&put), false).is_err());
+            let r = run_quarantining(&md, metas.clone(), q);
+            if let Err(f) = &r {
+                assert_eq!(f.error.code(), io::IO_INTEGRITY_FAILURE);
+                assert_eq!(f.record, Some(poison_at), "the failure names its record");
+            }
+            r
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(attempts, POISON_ATTEMPTS + 1);
+    assert_eq!(
+        seen,
+        vec![0, 0, 0, 1],
+        "quarantined after three refusals in a row"
+    );
+    assert_eq!((n.quarantined, n.published, n.current), (1, 1, 1));
+    let keys: Vec<Vec<u8>> = md.published.borrow().iter().map(|p| p.0.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![b"a".to_vec(), b"c".to_vec()],
+        "the poison is never published"
+    );
+    assert!(!floor_may_advance(&n), "its segment stays off the floor");
+    assert!(replay_write_gate(Some(&put), true).is_ok(), "writes open");
+}
+
+/// The other half: a record whose step fails only transiently (a metadata blip on its head read, five attempts in a
+/// row) is retried with the backoff and never quarantined; it publishes once the store answers.
+#[test]
+fn a_transient_fault_on_a_record_never_quarantines_it() {
+    use super::bench_ack::replay_until_done;
+    let md = Md::default();
+    md.head_fails.set(5);
+    let mut seen: Vec<usize> = Vec::new();
+    let n = replay_until_done(
+        |q| {
+            seen.push(q.len());
+            let r = run_quarantining(&md, vec![meta(BUCKET, b"k", 1, 100)], q);
+            if let Err(f) = &r {
+                assert_eq!(f.record, None, "a transient failure names no record");
+            }
+            r
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(seen, vec![0; 6], "retried five times, nothing quarantined");
+    assert_eq!((n.quarantined, n.published), (0, 1));
+}
+
+/// Review H2 on 78bda90b7: a segment the start's replay holds (a quarantined, refused or damaged answered PUT, whose
+/// records have no metadata row) is kept by the reclaimer, which would otherwise take its row-less records as orphans
+/// and unlink it once every other record retired. DENY: a held segment is kept. ALLOW: any other segment is not held.
+#[test]
+fn a_segment_the_replay_holds_is_never_reclaimed() {
+    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1));
+    let (_, poison) = meta(BUCKET, b"b", 2, 101);
+    let held = poison.locator.segment_id;
+    reclaim.hold([held]);
+    assert!(reclaim.is_held(&held));
+    assert!(!reclaim.is_held(&[0x34; 16]));
+}
+
+/// XO HIGH (M1 on 35393c40c): a fault of the node, not of the record (an RNG failure drawing the replay's event IDs,
+/// then one inside the publication), hits the first record on six attempts in a row. Only record-intrinsic refusals
+/// count toward the quarantine, so nothing is quarantined: writes stay at 503 and the replay retries with the backoff,
+/// and once the fault clears every answered PUT publishes.
+#[test]
+fn a_node_fault_on_a_record_never_quarantines_it_and_writes_wait_for_it() {
+    use super::bench_ack::{replay_until_done, replay_write_gate};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    md.publish_fails.set(3);
+    let rng_fails = Cell::new(3);
+    let metas = vec![meta(BUCKET, b"a", 1, 100), meta(BUCKET, b"b", 2, 101)];
+    let mut seen: Vec<usize> = Vec::new();
+    let n = replay_until_done(
+        |q| {
+            seen.push(q.len());
+            assert!(replay_write_gate(Some(&put), false).is_err(), "writes wait");
+            let r = run_quarantining_ids(&md, metas.clone(), q, &rng_fails);
+            if let Err(f) = &r {
+                assert_eq!(f.error.code(), nv_stx_errors::err::ERR_INTERNAL);
+                assert_eq!(f.record, None, "a node fault names no record");
+            }
+            r
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(seen, vec![0; 7], "six failed attempts, nothing quarantined");
+    assert_eq!((n.quarantined, n.published), (0, 2));
+    assert!(replay_write_gate(Some(&put), true).is_ok());
+}
+
+/// XO check on #1651 (014f65d3e): the ordinary crash after a publication and before the floor advanced. The restart's
+/// replay finds the record's own commit already landed and takes it as done: its head is its own generation
+/// (`current`), or, once a DELETE removed that head, its PublicationMarker under its commit ID is `Committed`
+/// (`settled`); both are read before any publication, so `IO_GENERATION_EXISTS` is never reached for its own commit.
+/// No strike, nothing quarantined, and the floor advances.
+#[test]
+fn published_then_crash_before_the_floor_advance_restarts_with_no_quarantine_and_the_floor_advances()
+ {
+    use super::bench_ack::replay_until_done;
+    use super::bench_replay::floor_may_advance;
+    let md = Md::default();
+    let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
+    let start = |md: &Md| {
+        let mut attempts = 0u32;
+        let n = replay_until_done(
+            |q| {
+                attempts += 1;
+                assert!(q.is_empty(), "never a strike");
+                run_quarantining(md, metas.clone(), q)
+            },
+            |_| Duration::from_micros(50),
+        );
+        (n, attempts)
+    };
+    // the crashed process's first start publishes both; the crash comes before its floor advance
+    let (first, _) = start(&md);
+    assert_eq!(first.published, 2);
+    // restart: both commits landed, the heads are their own generations
+    let (again, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (again.published, again.current, again.quarantined),
+        (0, 2, 0)
+    );
+    assert!(floor_may_advance(&again));
+    // k2 deleted since: its marker says its own commit landed
+    md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
+    let (third, attempts) = start(&md);
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        (
+            third.published,
+            third.current,
+            third.settled,
+            third.quarantined
+        ),
+        (0, 1, 1, 0)
+    );
+    assert!(floor_may_advance(&third));
+    assert_eq!(md.published.borrow().len(), 2, "never published twice");
+}
+
+/// Slice A review MED-1: with the skew guard retired, a start whose TSO read fails is a failed attempt naming no
+/// record, retried with writes at 503, never served with an unseeded commit clock. DENY: the first attempt has no TSO,
+/// so nothing is replayed and no write passes. ALLOW: the second reads one, seeds the clock past it (+ the margin) and
+/// the replay runs.
+#[test]
+fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
+    use super::bench_ack::{replay_until_done, replay_write_gate, seed_commit_clock};
+    use super::route_put::{COMMIT_CLOCK, tso_seed_ns};
+    use nv_stx_rpc::proto::exec as px;
+    use px::target_identity::Kind;
+    let put = Kind::Put(px::PutTarget::default());
+    let md = Md::default();
+    let ts: u64 = (1_794_182_400_000 << 18) + 7;
+    let mut reads = 0u32;
+    let mut replays = 0u32;
+    let n = replay_until_done(
+        |q| {
+            reads += 1;
+            assert!(replay_write_gate(Some(&put), false).is_err(), "writes wait");
+            let read = if reads == 1 {
+                Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+            } else {
+                Ok(ts)
+            };
+            let seeded = seed_commit_clock(read).inspect_err(|f| {
+                assert_eq!(f.record, None, "no TSO names no record");
+            })?;
+            assert_eq!(seeded, ts);
+            assert!(
+                COMMIT_CLOCK.latest() >= tso_seed_ns(ts),
+                "seeded before the replay"
+            );
+            replays += 1;
+            run_quarantining(&md, vec![meta(BUCKET, b"k", 1, 100)], q)
+        },
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!((reads, replays), (2, 1));
+    assert_eq!(n.published, 1);
 }

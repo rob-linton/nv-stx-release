@@ -1,9 +1,11 @@
 //! The agent's supervisor of hosted provider processes (S1.18 slice 1; WP-D3-21 slice 3), one small table entry per
 //! instance ([`ProviderSpec`], [`HOSTED`]). When node.toml's interim `[providers]` names an instance, a dedicated
-//! thread measures the provider's executable, connects to the instance's socket (SEAM-19 §3.9), runs the host
-//! handshake against that digest, the family and the provider account (SEAM-16 §3.19.5), and keeps the state the
-//! services list and health report (SEAM-17 node `/services`). Nothing hosted: no thread, the socket path is never
-//! touched, and the state is `not_installed`.
+//! thread derives the instance's admitted release `<d>` (S1.18 slice 2a, R-D: the name of the `releases/<d>`
+//! directory `installations/<instance>/active` resolves to, by the one rule shared with the helper,
+//! `bin/nv-stx-helper/release.rs`; the executable is never hashed), connects to the instance's socket (SEAM-19 §3.9),
+//! runs the host handshake against that digest, the family and the provider account (SEAM-16 §3.19.5), and keeps the
+//! state the services list and health report (SEAM-17 node `/services`). Nothing hosted: no thread, the socket path is
+//! never touched, and the state is `not_installed`.
 //!
 //! - [`CP023`]: the agent is CP-023's host, on `providers/cp-023/nvpv.sock`.
 //! - [`CP020`]: nv-stx-lb is CP-020's data host (SEAM-19 §3.2), and the agent is refused on its `nvpv.sock`
@@ -11,6 +13,10 @@
 //!   (SEAM-12 0x0063), where the provider's `HELLO` may list only `nv-stx.mgmt-handler.v1`
 //!   ([`HostSession::handshake_exclusive`]). "Hosted" in `[providers]` means, for CP-020, that the agent supervises
 //!   that session. CP-020 feeds no discovery fact (`session::host_facts` reads only CP-023's status).
+//!
+//! Both instances' admitted releases come from the same rule and the same layout (SEAM-19 §3.9
+//! `installations/<installation-id>/active -> ../../releases/<d>`); only the `(instance, entrypoint)` key differs
+//! ([`ProviderSpec::release`]). There is no second digest mechanism.
 //!
 //! The supervisor dispatches nothing yet, and never runs on the async runtime.
 
@@ -29,7 +35,7 @@ use nv_stx_extension_api::provider_channel::host::{
     FamilyRef, HostSession, ProviderExpectation, Timeouts,
 };
 
-/// One hosted provider instance: everything the supervisor dials, measures and expects of it.
+/// One hosted provider instance: everything the supervisor dials, derives and expects of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ProviderSpec {
     /// The instance name, as `[providers] hosted` names it and the log field carries it.
@@ -38,10 +44,10 @@ pub(crate) struct ProviderSpec {
     pub(crate) account: &'static str,
     /// The one family the agent expects of it: `(id, major)`.
     pub(crate) family: (&'static str, u32),
-    /// The provider's executable below the state root (`/var/lib/nv-stx`, or a bed's state root). Interim: the
-    /// instance stands in for the installation ID until installation records exist; the path is still owed by the
-    /// SEAM-19 owner (nv-stx-59's ruling). It is measured through the resolved target of `active`, never the link.
-    pub(crate) executable: &'static str,
+    /// The `(instance, entrypoint)` key of the admitted-release rule (`crate::release`): the release is the
+    /// `releases/<d>` directory `installations/<instance>/active` resolves to, with `bin/<entrypoint>` a regular file
+    /// in it. Interim: the instance stands in for the installation ID until installation records exist.
+    pub(crate) release: (&'static str, &'static str),
     /// The socket the agent connects to, below the runtime directory (`/run/nv-stx`, or `<bed state>/run`).
     pub(crate) socket: &'static str,
     /// Whether the provider's `HELLO` may list only [`ProviderSpec::family`]: true on a data-service-hosted
@@ -56,20 +62,23 @@ pub(crate) const CP023: ProviderSpec = ProviderSpec {
     instance: "cp-023",
     account: "nvstx-cp023",
     family: ("nv-stx.mgmt-handler.v1", 1),
-    executable: "installations/cp-023/active/bin/nv-stx-cp-023-admin",
+    release: crate::release::CP023,
     socket: "providers/cp-023/nvpv.sock",
     exclusive: false,
     thread: "nvstx-cp023-supervisor",
 };
 
 /// CP-020's management session (WP-D3-21 slice 3): nv-stx-lb is its data host; the agent connects only to
-/// `provider-mgmt/cp-020/mgmt.sock` (SEAM-12 0x0063, SEAM-19 §3.9) and never to `providers/cp-020/nvpv.sock`.
-// SEAM-19 INV-DEP-06: the agent measures and handshakes only; no cp-020 code runs in it
+/// `provider-mgmt/cp-020/mgmt.sock` (SEAM-12 0x0063, SEAM-19 §3.9) and never to `providers/cp-020/nvpv.sock`. Its
+/// admitted release follows CP-023's rule: `installations/cp-020/active -> ../../releases/<d>`, with
+/// `bin/nv-stx-cp-020-rack-telemetry` in it (SEAM-19 §3.9's generic `installations/<installation-id>/active`; no
+/// interim CP-020 constant exists in `nv_stx_config::bootstrap` yet).
+// SEAM-19 INV-DEP-06: the agent derives the release and handshakes only; no cp-020 code runs in it
 pub(crate) const CP020: ProviderSpec = ProviderSpec {
     instance: "cp-020",
     account: "nvstx-cp020",
     family: ("nv-stx.mgmt-handler.v1", 1),
-    executable: "installations/cp-020/active/bin/nv-stx-cp-020-rack-telemetry",
+    release: ("cp-020", "nv-stx-cp-020-rack-telemetry"),
     socket: "provider-mgmt/cp-020/mgmt.sock",
     exclusive: true,
     thread: "nvstx-cp020-supervisor",
@@ -82,16 +91,12 @@ pub(crate) const HOSTED: [&ProviderSpec; 2] = [&CP023, &CP020];
 #[cfg(test)]
 pub(crate) const FAMILY: (&str, u32) = CP023.family;
 
-/// CP-023's executable below the state root (the slice 1 name, kept for its tests).
-#[cfg(test)]
-pub(crate) const CP023_EXECUTABLE: &str = CP023.executable;
-
-/// The production state root.
-pub(crate) const PRODUCTION_STATE_ROOT: &str = "/var/lib/nv-stx";
-
 /// CP-023's `nvpv/1` socket below the runtime directory (the slice 1 name, kept for its tests).
 #[cfg(test)]
 pub(crate) const SOCKET: &str = CP023.socket;
+
+/// The root a card's admitted-release walk starts at (`release.rs`; its state directory is `var/lib/nv-stx`).
+pub(crate) const PRODUCTION_ROOT: &str = "/";
 
 /// Where the provider account is looked up in production.
 pub(crate) const PASSWD: &str = "/etc/passwd";
@@ -192,37 +197,47 @@ impl Backoff {
     }
 }
 
-/// What the supervisor dials, measures and expects.
+/// What the supervisor dials, derives and expects.
 #[derive(Clone, Debug)]
 pub(crate) struct SupervisorConfig {
     pub(crate) spec: &'static ProviderSpec,
     pub(crate) socket: PathBuf,
-    pub(crate) executable: PathBuf,
+    /// Where the admitted-release walk starts: `/` on a card, the state root on a bed.
+    pub(crate) release_root: PathBuf,
+    /// The directories from `release_root` to the state directory: `var/lib/nv-stx` on a card, none on a bed.
+    pub(crate) release_state: &'static [&'static str],
+    /// The owner every component of the release layout must have: 0 on a card; only a bed injects another.
+    pub(crate) release_owner: u32,
     pub(crate) uid: ProviderUid,
     pub(crate) backoff: Backoff,
 }
 
 impl SupervisorConfig {
     /// A card: the instance's socket below `/run/nv-stx` (CP-023 `providers/cp-023/nvpv.sock`, CP-020
-    /// `provider-mgmt/cp-020/mgmt.sock`), the executable below `/var/lib/nv-stx`, and the instance's account from
-    /// `/etc/passwd`.
+    /// `provider-mgmt/cp-020/mgmt.sock`), the release layout below `/var/lib/nv-stx` owned by root, and the
+    /// instance's account from `/etc/passwd`.
     pub(crate) fn production(runtime_dir: &Path, spec: &'static ProviderSpec) -> Self {
         Self {
             spec,
             socket: runtime_dir.join(spec.socket),
-            executable: Path::new(PRODUCTION_STATE_ROOT).join(spec.executable),
+            release_root: PathBuf::from(PRODUCTION_ROOT),
+            release_state: &crate::release::CARD_STATE,
+            release_owner: 0,
             uid: ProviderUid::Account(PathBuf::from(PASSWD)),
             backoff: Backoff::PRODUCTION,
         }
     }
 
-    /// A bed: the instance's socket below `<state>/run`, `<state>/installations/…`, and an injected uid.
+    /// A bed: the instance's socket below `<state>/run`, `<state>/installations/…` and `<state>/releases/…` owned by
+    /// `uid` (the bed's owner), and `uid` as the provider account.
     #[cfg(any(test, feature = "bed-probe-root"))]
     pub(crate) fn bed(state_root: &Path, uid: u32, spec: &'static ProviderSpec) -> Self {
         Self {
             spec,
             socket: state_root.join("run").join(spec.socket),
-            executable: state_root.join(spec.executable),
+            release_root: state_root.to_path_buf(),
+            release_state: &[],
+            release_owner: uid,
             uid: ProviderUid::Fixed(uid),
             backoff: Backoff::PRODUCTION,
         }
@@ -378,18 +393,18 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
     }
 }
 
-/// Measure, resolve the account, connect and run the handshake. Nothing is dialled unless the executable measures
-/// and the account resolves.
+/// Derive the admitted release, resolve the account, connect and run the handshake. Nothing is dialled unless the
+/// release is admitted and the account resolves.
 fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), String> {
     let spec = cfg.spec;
-    let digest = measure(&cfg.executable)?;
+    let digest = admitted(cfg)?;
     let uid = provider_uid(&cfg.uid, spec.account)?;
     // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
     let stream = HostSession::dial(&cfg.socket).map_err(|e| format!("{e:?}"))?;
     let watch = stream
         .try_clone_stream()
         .map_err(|e| format!("socket clone failed: {}", e.kind()))?;
-    // SEAM-16 INV-EXT-42: the session is admitted only for the measured release, the expected family and account
+    // SEAM-16 INV-EXT-42: the session is admitted only for the admitted release, the expected family and account
     let expect = ProviderExpectation {
         admitted_digest: digest,
         families: vec![FamilyRef {
@@ -429,49 +444,31 @@ fn liveness(mut watch: UnixStream) -> String {
     }
 }
 
-/// SHA-256 of the regular file `executable` resolves to. The `active` link is resolved first, then the resolved
-/// path is opened without following a link and checked to be a regular file: the link alone is never trusted.
-pub(crate) fn measure(executable: &Path) -> Result<[u8; 32], String> {
-    let what = |e: std::io::Error| {
-        format!(
-            "executable {} unavailable: {}",
-            executable.display(),
-            e.kind()
-        )
-    };
-    let real = std::fs::canonicalize(executable).map_err(what)?;
-    let fd = rustix::fs::open(
-        real.as_path(),
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+/// The admitted release digest `<d>` of the instance `cfg.spec` names (R-D): the one rule shared with the helper's
+/// `UnitControl` (`crate::release`, walked from `release_root` with `O_NOFOLLOW` at every step), keyed by
+/// [`ProviderSpec::release`]. The executable is never hashed.
+pub(crate) fn admitted(cfg: &SupervisorConfig) -> Result<[u8; 32], String> {
+    let root = rustix::fs::open(
+        cfg.release_root.as_path(),
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
-    .map_err(|e| what(e.into()))?;
-    let mut f = File::from(fd);
-    if !f.metadata().map_err(what)?.is_file() {
-        return Err(format!(
-            "executable {} is not a regular file",
-            real.display()
-        ));
-    }
-    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf).map_err(what)?;
-        if n == 0 {
-            break;
-        }
-        ctx.update(buf.get(..n).unwrap_or_default());
-    }
-    let digest: [u8; 32] = ctx
-        .finish()
-        .as_ref()
-        .try_into()
-        .map_err(|_| "the executable's digest is not 32 bytes".to_owned())?;
-    // SEAM-16 INV-EXT-42: a zero digest names no admitted release; impossible from a measurement, refused anyway
-    if digest == [0u8; 32] {
-        return Err("the executable measured to an all-zero digest".to_owned());
-    }
-    Ok(digest)
+    .map_err(|e| format!("{}: {e}", cfg.release_root.display()))?;
+    // SEAM-16 INV-EXT-42: every hosted instance's session belongs to its own admitted release, by the one rule
+    crate::release::admitted_release(
+        &crate::release::ReleaseRoot {
+            root: &root,
+            root_path: &cfg.release_root,
+            state: cfg.release_state,
+            owner_uid: cfg.release_owner,
+        },
+        cfg.spec.release,
+    )
+    .map(|d| d.0)
+    .map_err(|e| format!("{} has no admitted release: {e}", cfg.spec.instance))
 }
 
 /// The uid of the provider account `account` (the instance's [`ProviderSpec::account`]).

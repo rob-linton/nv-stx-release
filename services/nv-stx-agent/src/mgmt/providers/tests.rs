@@ -1,18 +1,21 @@
 //! S1.18 slice 1 (R3), the supervisor over a real Unix socket in a temporary bed, with CP-023's own serve loop
 //! (`nv_stx_cp_023_admin::provider`) on a thread as the provider. ALLOW: hosted and up is `running`; a provider that
 //! goes away is `unavailable`, and `running` again within the backoff once it is back. DENY: nothing hosted never
-//! dials (a counting listener sees no connection); a HELLO digest other than the measured executable's, another
-//! provider account, and a missing executable are each `unavailable`, never `running`.
+//! dials (a counting listener sees no connection); a HELLO digest other than the admitted release `<d>` (S1.18 slice
+//! 2a, R-D: the `releases/<d>` directory name, never an executable hash), another provider account, and a missing or
+//! unadmitted release are each `unavailable`, never `running`.
 //!
 //! WP-D3-21 slice 3: the same for CP-020's management session, with CP-020's own management session function
 //! (`nv_stx_cp_020_rack_telemetry::provider::serve_mgmt_one`, which its main's loop runs for every session on
-//! `mgmt.sock`) as the provider and the independent oracle of the family and the account. The agent dials only `provider-mgmt/cp-020/mgmt.sock`
-//! (a counting listener on `providers/cp-020/nvpv.sock` sees nothing); a provider of another family there, or one
-//! whose HELLO adds another family, is never `running`; the two instances are independent.
+//! `mgmt.sock`) as the provider and the independent oracle of the family and the account. CP-020's admitted release
+//! comes from the same rule as CP-023's (its own `installations/cp-020/active -> ../../releases/<d20>`); without one
+//! nothing is dialled. The agent dials only `provider-mgmt/cp-020/mgmt.sock` (a counting listener on
+//! `providers/cp-020/nvpv.sock` sees nothing); a provider of another family there, or one whose HELLO adds another
+//! family, is never `running`; the two instances are independent.
 
 use super::*;
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Instant;
@@ -20,19 +23,24 @@ use std::time::Instant;
 use nv_stx_cp_020_rack_telemetry::provider as cp020;
 use nv_stx_cp_023_admin::provider::{self as cp023, ProviderConfig};
 
-/// The test executable's bytes; its digest is computed here, over these bytes, not through `measure`.
-const EXE: &[u8] = b"\x7fELF cp-023 test executable, release one";
+use crate::release::tests::{D, lay_out};
 
-/// The CP-020 test executable's bytes (another release, so another digest).
-const EXE020: &[u8] = b"\x7fELF cp-020 test executable, release two";
+/// CP-020's release name in the bed: a digest the test chose (another release than CP-023's [`D`]), so the oracle is
+/// this constant, not the walker.
+const D20: &str = "2fcfed6f65261bf3d79f5cde883e79f97e4e2e5e74fded5812dea42551ebd3e9";
+
+/// CP-020's entrypoint, written here independently of the table.
+const CP020_ENTRYPOINT: &str = "nv-stx-cp-020-rack-telemetry";
 
 /// CP-020's nvpv socket below the run directory: the agent must never dial it.
 const CP020_NVPV: &str = "providers/cp-020/nvpv.sock";
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// A temporary bed: `releases/r1/bin/nv-stx-cp-023-admin`, `installations/cp-023/active -> ../../releases/r1`, and
-/// the run directory of the provider socket. Removed on drop.
+/// A temporary bed: `releases/<D>/bin/nv-stx-cp-023-admin`, `installations/cp-023/active -> ../../releases/<D>`
+/// (the shared layout of `release.rs`'s tests), CP-020's `releases/<D20>/bin/nv-stx-cp-020-rack-telemetry` and
+/// `installations/cp-020/active -> ../../releases/<D20>`, and the run directories of the provider sockets. Removed on
+/// drop.
 struct Bed(PathBuf);
 
 impl Drop for Bed {
@@ -48,21 +56,31 @@ fn bed(tag: &str) -> Bed {
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(d.join("releases/r1/bin")).unwrap();
-    std::fs::write(d.join("releases/r1/bin/nv-stx-cp-023-admin"), EXE).unwrap();
-    std::fs::create_dir_all(d.join("installations/cp-023")).unwrap();
-    std::os::unix::fs::symlink("../../releases/r1", d.join("installations/cp-023/active")).unwrap();
-    std::fs::create_dir_all(d.join("run/providers/cp-023")).unwrap();
-    // WP-D3-21 slice 3: `releases/r2/bin/nv-stx-cp-020-rack-telemetry`, `installations/cp-020/active ->
-    // ../../releases/r2`, and both of CP-020's socket directories
-    std::fs::create_dir_all(d.join("releases/r2/bin")).unwrap();
-    std::fs::write(
-        d.join("releases/r2/bin/nv-stx-cp-020-rack-telemetry"),
-        EXE020,
+    std::fs::create_dir_all(&d).unwrap();
+    lay_out(&d, &[]);
+    // WP-D3-21 slice 3: CP-020's own release, laid out by the same rule (umask-proof: 0555 entrypoint, 0755 dirs)
+    let bin = d.join(format!("releases/{D20}/bin"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join(CP020_ENTRYPOINT), b"exe").unwrap();
+    std::fs::set_permissions(
+        bin.join(CP020_ENTRYPOINT),
+        std::fs::Permissions::from_mode(0o555),
     )
     .unwrap();
     std::fs::create_dir_all(d.join("installations/cp-020")).unwrap();
-    std::os::unix::fs::symlink("../../releases/r2", d.join("installations/cp-020/active")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../../releases/{D20}"),
+        d.join("installations/cp-020/active"),
+    )
+    .unwrap();
+    for p in [
+        bin,
+        d.join(format!("releases/{D20}")),
+        d.join("installations/cp-020"),
+    ] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir_all(d.join("run/providers/cp-023")).unwrap();
     std::fs::create_dir_all(d.join("run/providers/cp-020")).unwrap();
     std::fs::create_dir_all(d.join("run/provider-mgmt/cp-020")).unwrap();
     Bed(d)
@@ -72,19 +90,23 @@ fn own_uid(b: &Bed) -> u32 {
     std::fs::metadata(&b.0).unwrap().uid()
 }
 
-/// The independent oracle: SHA-256 of the bytes the bed wrote.
-fn exe_digest() -> [u8; 32] {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, EXE)
-        .as_ref()
-        .try_into()
-        .unwrap()
+/// The independent oracle: the bytes of a hex name the bed chose, decoded here, not through `release.rs`.
+fn decode(name: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&name[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
 }
 
+/// CP-023's admitted release in the bed.
+fn exe_digest() -> [u8; 32] {
+    decode(D)
+}
+
+/// CP-020's admitted release in the bed.
 fn exe020_digest() -> [u8; 32] {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, EXE020)
-        .as_ref()
-        .try_into()
-        .unwrap()
+    decode(D20)
 }
 
 fn fast(b: &Bed, uid: u32) -> SupervisorConfig {
@@ -161,19 +183,35 @@ fn never_running(status: &ProviderStatus, window: Duration) -> bool {
 }
 
 #[test]
-fn the_executable_is_measured_through_the_resolved_active_link() {
-    let b = bed("measure");
-    // ALLOW: the digest of the regular file the link resolves to, equal to the oracle's
-    assert_eq!(measure(&b.0.join(CP023_EXECUTABLE)).unwrap(), exe_digest());
-    // DENY: a dangling link, and a link to a directory, are refused
-    std::fs::remove_file(b.0.join("releases/r1/bin/nv-stx-cp-023-admin")).unwrap();
-    assert!(measure(&b.0.join(CP023_EXECUTABLE)).is_err());
-    std::fs::create_dir(b.0.join("releases/r1/bin/nv-stx-cp-023-admin")).unwrap();
-    assert!(
-        measure(&b.0.join(CP023_EXECUTABLE))
-            .unwrap_err()
-            .contains("not a regular file")
+fn the_admitted_release_is_the_name_of_the_release_dir_active_resolves_to() {
+    let b = bed("admit");
+    let cfg = SupervisorConfig::bed(&b.0, own_uid(&b), &CP023);
+    // ALLOW: the release directory's name, equal to the oracle's decoding of it
+    assert_eq!(admitted(&cfg).unwrap(), exe_digest());
+    // the card configuration walks / with root as the owner
+    let card = SupervisorConfig::production(Path::new("/run/nv-stx"), &CP023);
+    assert_eq!(
+        (
+            card.release_root.as_path(),
+            card.release_state,
+            card.release_owner
+        ),
+        (Path::new("/"), &["var", "lib", "nv-stx"][..], 0)
     );
+    // DENY: another owner, a group-writable release directory, an entrypoint that is a directory, a missing one
+    let mut other = SupervisorConfig::bed(&b.0, own_uid(&b), &CP023);
+    other.release_owner = own_uid(&b).wrapping_add(1);
+    assert!(admitted(&other).is_err());
+    let rel = b.0.join(format!("releases/{D}"));
+    std::fs::set_permissions(&rel, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(admitted(&cfg).unwrap_err().contains("writable"));
+    std::fs::set_permissions(&rel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(admitted(&cfg).is_ok());
+    let exe = rel.join("bin/nv-stx-cp-023-admin");
+    std::fs::remove_file(&exe).unwrap();
+    assert!(admitted(&cfg).is_err());
+    std::fs::create_dir(&exe).unwrap();
+    assert!(admitted(&cfg).is_err());
 }
 
 #[test]
@@ -299,7 +337,7 @@ fn hosted_and_up_is_running_lost_is_unavailable_and_it_comes_back() {
 }
 
 #[test]
-fn a_hello_digest_other_than_the_measured_executable_is_never_running() {
+fn a_hello_digest_other_than_the_admitted_release_is_never_running() {
     let b = bed("digest");
     let uid = own_uid(&b);
     let mut other = exe_digest();
@@ -318,8 +356,11 @@ fn another_provider_account_is_never_running() {
     let b = bed("uid");
     let uid = own_uid(&b);
     let p = Provider::start(&b, exe_digest(), uid);
-    // DENY: the expected provider account is another uid than the one serving the socket
-    let (status, sup) = Supervisor::start(true, fast(&b, uid.wrapping_add(1)));
+    // DENY: the expected provider account is another uid than the one serving the socket (the release layout's owner
+    // stays the bed's, so the release is admitted and the provider is reached)
+    let mut cfg = fast(&b, uid.wrapping_add(1));
+    cfg.release_owner = uid;
+    let (status, sup) = Supervisor::start(true, cfg);
     assert!(never_running(&status, Duration::from_millis(1500)));
     assert_eq!(status.get(), ProviderState::Unavailable);
     sup.unwrap().stop();
@@ -338,7 +379,7 @@ fn a_missing_executable_is_unavailable_and_nothing_is_dialled() {
     assert_eq!(status.get(), ProviderState::Unavailable);
     assert!(
         counter.accept().is_err(),
-        "nothing is dialled without a measurement"
+        "nothing is dialled without an admitted release"
     );
     sup.unwrap().stop();
 }
@@ -472,9 +513,9 @@ fn nvpv_counter(b: &Bed) -> UnixListener {
     l
 }
 
-/// The table: CP-020's session is the management socket, never `nvpv.sock`; its account, family and executable are
-/// its own; and the supervisable instances are exactly node.toml's closed list, in its order (an independent source:
-/// `nv_stx_config::bootstrap::HOSTABLE_PROVIDERS`).
+/// The table: CP-020's session is the management socket, never `nvpv.sock`; its account, family and release key are
+/// its own; its release is walked from the same card root as CP-023's; and the supervisable instances are exactly
+/// node.toml's closed list, in its order (an independent source: `nv_stx_config::bootstrap::HOSTABLE_PROVIDERS`).
 #[test]
 fn the_cp020_entry_dials_only_its_management_socket() {
     assert_eq!(CP020.instance, "cp-020");
@@ -486,32 +527,135 @@ fn the_cp020_entry_dials_only_its_management_socket() {
         ("provider-mgmt/cp-020/mgmt.sock", true)
     );
     assert!(!CP020.socket.contains("nvpv"));
-    assert_eq!(
-        CP020.executable,
-        "installations/cp-020/active/bin/nv-stx-cp-020-rack-telemetry"
-    );
+    // its admitted release is `installations/cp-020/active -> releases/<d>` with its own entrypoint
+    assert_eq!(CP020.release, ("cp-020", CP020_ENTRYPOINT));
     let prod = SupervisorConfig::production(Path::new("/run/nv-stx"), &CP020);
     assert_eq!(
         prod.socket,
         Path::new("/run/nv-stx/provider-mgmt/cp-020/mgmt.sock")
     );
     assert_eq!(
-        prod.executable,
-        Path::new("/var/lib/nv-stx/installations/cp-020/active/bin/nv-stx-cp-020-rack-telemetry")
+        (
+            prod.release_root.as_path(),
+            prod.release_state,
+            prod.release_owner
+        ),
+        (Path::new("/"), &["var", "lib", "nv-stx"][..], 0)
     );
-    // CP-023 is unchanged
+    // CP-023 is unchanged, and its release key is the helper's (one rule, one constant)
     assert_eq!(
         (CP023.instance, CP023.account, CP023.socket, CP023.exclusive),
         ("cp-023", "nvstx-cp023", "providers/cp-023/nvpv.sock", false)
+    );
+    assert_eq!(CP023.release, ("cp-023", "nv-stx-cp-023-admin"));
+    assert_eq!(
+        format!("bin/{}", CP023.release.1),
+        nv_stx_config::bootstrap::INTERIM_CP023_ENTRYPOINT
     );
     assert_eq!(
         SupervisorConfig::production(Path::new("/run/nv-stx"), &CP023).socket,
         Path::new("/run/nv-stx/providers/cp-023/nvpv.sock")
     );
+    // every entry's release key names its own instance
+    for s in HOSTED {
+        assert_eq!(s.release.0, s.instance);
+    }
     assert_eq!(
         HOSTED.map(|s| s.instance),
         nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
     );
+}
+
+/// CP-020's admitted release by the shared rule. ALLOW: its own `releases/<D20>` name, equal to the oracle's
+/// decoding, and not CP-023's. DENY, each against an otherwise intact bed: another owner, a group-writable release
+/// directory, its entrypoint missing, `active` pointing at CP-023's release (no CP-020 entrypoint there), `active`
+/// dangling (its release directory gone, so `releases/` holds only CP-023's), and no `active` at all.
+#[test]
+fn cp020_admitted_release_is_its_own_release_dir() {
+    let b = bed("c20admit");
+    let uid = own_uid(&b);
+    let cfg = SupervisorConfig::bed(&b.0, uid, &CP020);
+    assert_eq!(admitted(&cfg).unwrap(), exe020_digest());
+    assert_ne!(admitted(&cfg).unwrap(), exe_digest());
+    let mut other = SupervisorConfig::bed(&b.0, uid, &CP020);
+    other.release_owner = uid.wrapping_add(1);
+    assert!(admitted(&other).is_err());
+    let rel = b.0.join(format!("releases/{D20}"));
+    std::fs::set_permissions(&rel, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(admitted(&cfg).unwrap_err().contains("writable"));
+    std::fs::set_permissions(&rel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(admitted(&cfg).is_ok(), "harness: restored, it is admitted");
+    let exe = rel.join(format!("bin/{CP020_ENTRYPOINT}"));
+    std::fs::rename(&exe, rel.join("bin/moved")).unwrap();
+    assert!(admitted(&cfg).is_err(), "no CP-020 entrypoint was admitted");
+    std::fs::rename(rel.join("bin/moved"), &exe).unwrap();
+    let link = b.0.join("installations/cp-020/active");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), &link).unwrap();
+    assert!(
+        admitted(&cfg).is_err(),
+        "CP-023's release was admitted as CP-020's"
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(format!("../../releases/{D20}"), &link).unwrap();
+    assert!(admitted(&cfg).is_ok(), "harness: relinked, it is admitted");
+    std::fs::remove_dir_all(&rel).unwrap();
+    assert!(admitted(&cfg).is_err(), "a dangling active was admitted");
+    std::fs::remove_file(&link).unwrap();
+    assert!(admitted(&cfg).is_err(), "no active was admitted");
+    // CP-023's release is untouched by all of it
+    assert_eq!(
+        admitted(&SupervisorConfig::bed(&b.0, uid, &CP023)).unwrap(),
+        exe_digest()
+    );
+}
+
+/// DENY, at the supervisor (CP-023's `a_missing_executable_is_unavailable_and_nothing_is_dialled` for CP-020):
+/// without an admitted CP-020 release (no `active`; `active` dangling; `active` pointing at CP-023's release) CP-020
+/// is `unavailable`, never `running`, and its `mgmt.sock` is never dialled (zero accepts on a counting listener; the
+/// paired positive shows the listener counts a dial). The paired ALLOW is
+/// `cp020_hosted_with_its_mgmt_loop_is_running_and_nvpv_is_never_dialled`, on the same bed shape.
+#[test]
+fn cp020_without_an_admitted_release_is_unavailable_and_nothing_is_dialled() {
+    type Breaker = (&'static str, fn(&Bed));
+    let cases: [Breaker; 3] = [
+        ("no active", |b| {
+            std::fs::remove_file(b.0.join("installations/cp-020/active")).unwrap();
+        }),
+        ("dangling active", |b| {
+            std::fs::remove_dir_all(b.0.join(format!("releases/{D20}"))).unwrap();
+        }),
+        ("active at cp-023's release", |b| {
+            let link = b.0.join("installations/cp-020/active");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(format!("../../releases/{D}"), &link).unwrap();
+        }),
+    ];
+    for (what, break_it) in cases {
+        let b = bed("c20norel");
+        break_it(&b);
+        let path = b.0.join("run").join(CP020.socket);
+        let counter = UnixListener::bind(&path).unwrap();
+        counter.set_nonblocking(true).unwrap();
+        let nvpv = nvpv_counter(&b);
+        let (status, sup) = Supervisor::start(true, fast_for(&b, own_uid(&b), &CP020));
+        assert!(
+            never_running(&status, Duration::from_millis(500)),
+            "{what}: running"
+        );
+        assert_eq!(status.get(), ProviderState::Unavailable, "{what}");
+        assert!(
+            counter.accept().is_err(),
+            "{what}: CP-020's mgmt.sock was dialled without an admitted release"
+        );
+        assert!(nvpv.accept().is_err(), "{what}: nvpv.sock was dialled");
+        sup.unwrap().stop();
+        let _c = UnixStream::connect(&path).unwrap();
+        assert!(
+            counter.accept().is_ok(),
+            "{what}: harness: the counter counts a dial"
+        );
+    }
 }
 
 /// ALLOW: hosted, with CP-020's own management loop up, is `running`; the provider gone is `unavailable`; back, it is
@@ -698,8 +842,8 @@ fn cp020_a_mgmt_hello_with_an_extra_family_is_refused() {
     assert_eq!(p.finish().first(), Some(&(FrameType::HelloAck as u8)));
 }
 
-/// DENY: a HELLO digest other than the measured CP-020 executable's, and another provider account, are never
-/// `running` on `mgmt.sock`; the provider was reached each time.
+/// DENY: a HELLO digest other than CP-020's admitted release, and another provider account, are never `running` on
+/// `mgmt.sock`; the provider was reached each time.
 #[test]
 fn cp020_another_digest_or_account_is_never_running() {
     let b = bed("c20deny");
@@ -711,14 +855,18 @@ fn cp020_another_digest_or_account_is_never_running() {
     assert!(never_running(&status, Duration::from_millis(1200)));
     sup.unwrap().stop();
     assert!(p.finish() >= 1);
-    // CP-023's digest is not CP-020's release either
+    // CP-023's release is not CP-020's either
     let p = Cp020::start(&b, exe_digest(), uid);
     let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP020));
     assert!(never_running(&status, Duration::from_millis(1200)));
     sup.unwrap().stop();
     assert!(p.finish() >= 1);
+    // another account (the release layout's owner stays the bed's, so the release is admitted and the provider is
+    // reached)
     let p = Cp020::start(&b, exe020_digest(), uid);
-    let (status, sup) = Supervisor::start(true, fast_for(&b, uid.wrapping_add(1), &CP020));
+    let mut cfg = fast_for(&b, uid.wrapping_add(1), &CP020);
+    cfg.release_owner = uid;
+    let (status, sup) = Supervisor::start(true, cfg);
     assert!(never_running(&status, Duration::from_millis(1200)));
     sup.unwrap().stop();
     assert!(p.finish() >= 1);
