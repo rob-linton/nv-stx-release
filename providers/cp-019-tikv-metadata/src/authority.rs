@@ -1599,9 +1599,18 @@ impl TikvAuthority {
     /// # Errors
     /// As `BrokerLease::renew`.
     pub async fn renew_gc_lease(&self) -> Option<Result<crate::gc_safepoint::Renewed, MdError>> {
-        match &self.gc {
-            Some(l) => Some(l.renew(&self.client).await),
-            None => None,
+        let l = self.gc.as_ref()?;
+        match l.renew(&self.client).await {
+            // SEAM-03 INV-MD-24: the fenced lease is rotated away; the fresh one registers at once (the same SafePoint
+            // check), not at the next renewal period, so new transactions wait (retryably) for one registration, not
+            // up to `broker_renew_every` (XO defect, nv-stx8's M1 c32-major, 9 November 2026)
+            Err(e) if e.code() == nv_stx_errors::md::MD_LEASE_FENCED => {
+                tracing::warn!(
+                    "cp-019: the fenced MVCC lease was rotated; registering the fresh lease now"
+                );
+                Some(l.renew(&self.client).await)
+            }
+            other => Some(other),
         }
     }
 
