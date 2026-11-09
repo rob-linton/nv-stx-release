@@ -27,6 +27,9 @@ use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     create_bucket, create_destination_grant, delete_bucket, put_bucket_policy,
     put_bucket_versioning, revoke_destination_grant,
 };
+use nv_stx_cp_019_tikv_metadata::bucket_limits::{
+    PutBucketLimitsRequest, ReadBucketLimitsRequest, put_bucket_limits, read_bucket_limits,
+};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
     CreatePrincipalRequest, CreatedPrincipal, create_principal,
@@ -2155,6 +2158,19 @@ impl SessionExec {
                     nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
                         self.revoke_destination_grant(&md_scope, *bucket, t)
                     }
+                    // SEAM-21 slice 1: the limits read and write act on the verified token's bucket, under the
+                    // production registry (nothing enforced: every write is 501 ADM_DIMENSION_UNSUPPORTED)
+                    nv_stx_kernel::authority::op::GET_BUCKET_LIMITS => self.get_bucket_limits(
+                        &md_scope,
+                        *bucket,
+                        &super::bucket_limits::PRODUCTION,
+                    ),
+                    nv_stx_kernel::authority::op::PUT_BUCKET_LIMITS => self.put_bucket_limits(
+                        &md_scope,
+                        *bucket,
+                        t,
+                        &super::bucket_limits::PRODUCTION,
+                    ),
                     _ => self.delete_bucket(&md_scope, *bucket),
                 };
             }
@@ -2194,6 +2210,8 @@ impl SessionExec {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2297,6 +2315,8 @@ impl SessionExec {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2345,6 +2365,8 @@ impl SessionExec {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2407,6 +2429,79 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: destination grant create refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// SEAM-21 slice 1: the unary GetBucketLimits of the admitted bucket: CP-019 reads the bucket's limits document in
+    /// one transaction that writes nothing, and storage renders the view against `registry` (the `enforced` flags it
+    /// shows are the ones this binary applies). Nothing is minted: a read has no commit.
+    fn get_bucket_limits(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        registry: &nv_stx_admission::DimensionRegistry,
+    ) -> proto::ResponseEnvelope {
+        let req = ReadBucketLimitsRequest {
+            scope: md_scope,
+            bucket,
+        };
+        let read = self
+            .host
+            .rt
+            .block_on(read_bucket_limits(self.host.meta.authority(), &req));
+        match read.and_then(|l| {
+            super::bucket_limits::view_completed(bucket, registry, l.generation, &l.configured)
+        }) {
+            Ok(c) => ok_with(proto::response_envelope::Body::Completed(c)),
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket limits read refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// SEAM-21 slice 1: the unary PutBucketLimits of the admitted bucket. Storage parses the change itself (the
+    /// authority; the lb's parse is advisory), mints the `CommitId`, and CP-019's one guarded transaction checks the
+    /// change against `registry` before any read, then compares the `If-Match` generation and writes the next one.
+    fn put_bucket_limits(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        t: &px::BucketTarget,
+        registry: &nv_stx_admission::DimensionRegistry,
+    ) -> proto::ResponseEnvelope {
+        let patch = match super::bucket_limits::patch_of(t) {
+            Ok(p) => p,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = PutBucketLimitsRequest {
+            scope: md_scope,
+            bucket,
+            expected_generation: t.expected_generation,
+            patch: &patch,
+            registry,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(put_bucket_limits(self.host.meta.authority(), &req))
+        {
+            Ok(w) => {
+                tracing::info!(generation = w.generation, "exec: bucket limits written");
+                ok_with(proto::response_envelope::Body::Completed(
+                    super::bucket_limits::written_completed(bucket, commit_id, w.generation),
+                ))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket limits write refused");
                 failure(status, &e)
             }
         }
@@ -2508,6 +2603,8 @@ impl SessionExec {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {

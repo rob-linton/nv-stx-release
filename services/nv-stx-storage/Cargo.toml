@@ -74,7 +74,8 @@ nv-stx-metadata = { workspace = true }
 nv-stx-encoded-store = { workspace = true }
 nv-stx-locks = { workspace = true }
 nv-stx-topology = { workspace = true }
-nv-stx-admission = { workspace = true }
+# SEAM-21 slice 1: `json` parses a PutBucketLimits change and renders the GetBucketLimits view (serde_json, [library])
+nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
 nv-stx-backup = { workspace = true }
 nv-stx-billing = { workspace = true }

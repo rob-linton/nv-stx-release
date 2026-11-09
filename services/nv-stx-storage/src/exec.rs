@@ -105,6 +105,9 @@ pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
 #[cfg(any(test, feature = "bed-config-source"))]
 pub(crate) mod destination_grant;
+// SEAM-21 slice 1: the bucket-limits read and write's change and answers (owner-only bucket-admin ops 63/64)
+#[cfg(any(test, feature = "bed-config-source"))]
+pub(crate) mod bucket_limits;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spans;

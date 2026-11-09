@@ -108,7 +108,10 @@ pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refus
         | px::BUCKET_OP_DELETE_POLICY
         | px::BUCKET_OP_PUT_VERSIONING
         | px::BUCKET_OP_CREATE_GRANT
-        | px::BUCKET_OP_REVOKE_GRANT => {
+        | px::BUCKET_OP_REVOKE_GRANT
+        // SEAM-21 slice 1: and the bucket-limits read and write
+        | px::BUCKET_OP_GET_LIMITS
+        | px::BUCKET_OP_PUT_LIMITS => {
             let bucket = id16(&t.bucket)
                 .and_then(|b| BucketId::from_bytes(b).ok())
                 .ok_or_else(structure)?;
@@ -130,6 +133,8 @@ pub(crate) fn operation_of(
         px::BUCKET_OP_PUT_VERSIONING => Ok(authority::op::PUT_BUCKET_VERSIONING),
         px::BUCKET_OP_CREATE_GRANT => Ok(authority::op::CREATE_DESTINATION_GRANT),
         px::BUCKET_OP_REVOKE_GRANT => Ok(authority::op::REVOKE_DESTINATION_GRANT),
+        px::BUCKET_OP_GET_LIMITS => Ok(authority::op::GET_BUCKET_LIMITS),
+        px::BUCKET_OP_PUT_LIMITS => Ok(authority::op::PUT_BUCKET_LIMITS),
         _ => Err(structure()),
     }
 }
