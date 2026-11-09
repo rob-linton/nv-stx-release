@@ -820,11 +820,12 @@ fn the_trust_update_verb() {
         Ok(Command::TrustUpdate {
             file: PathBuf::from("/p.json"),
             if_match: 7,
-            key: key.to_owned()
+            key: Some(key.to_owned())
         })
     );
+    // WP-D1-14: the key is optional (generated at run time), so USAGE brackets it
     assert!(USAGE.contains(
-        "trust update --file <policy.json> --if-match <generation> --idempotency-key <key>"
+        "trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]"
     ));
     for bad in [
         &["trust", "update", f, "/p.json", m, "\"7\"", k, key][..],
@@ -851,8 +852,8 @@ fn the_trust_update_verb() {
             k,
             "trust-update-key/0000001",
         ],
-        &["trust", "update", f, "/p.json", m, "7"],
         &["trust", "update", m, "7", k, key],
+        &["trust", "update", f, "/p.json", k, key],
         &["trust", "update", f, "/p.json", m, "7", k, key, "x"],
         &["trust", "show", f, "/p.json"],
         &["operations", "list", k, key],
@@ -905,7 +906,7 @@ fn the_trust_update_verb() {
     r.command = Command::TrustUpdate {
         file: file.clone(),
         if_match: 7,
-        key: key.to_owned(),
+        key: Some(key.to_owned()),
     };
     r.output = Output::Json;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -941,12 +942,281 @@ fn the_trust_update_verb() {
     r.command = Command::TrustUpdate {
         file: d.join("absent.json"),
         if_match: 7,
-        key: key.to_owned(),
+        key: Some(key.to_owned()),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     assert_eq!(run(&r, &mut out, &mut err), 2);
     assert!(out.is_empty());
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// Whether `k` has the shape of a generated key: `ik_`, 26 digits of the Crockford alphabet, the first `0`-`7`.
+fn generated_shape(k: &str) -> bool {
+    k.strip_prefix(idem::PREFIX).is_some_and(|d| {
+        d.len() == 26
+            && d.bytes().all(|b| idem::ALPHABET.contains(&b))
+            && d.bytes().next().is_some_and(|b| (b'0'..=b'7').contains(&b))
+    })
+}
+
+/// The generator (WP-D1-14, SEAM-17 §3.24.1): each key is `ik_` + 26 lowercase Crockford digits whose first digit is
+/// `0`-`7` (2 zero pad bits), and passes the SEAM-20 §3.14 validator `nv_stx_mgmt_api::package::idempotency`.
+#[test]
+fn a_generated_key_has_the_ik_crockford_shape_and_passes_the_validator() {
+    for _ in 0..64 {
+        let k = idem::generate().unwrap();
+        assert!(generated_shape(&k), "{k}");
+        assert_eq!(k.len(), 29, "{k}");
+        assert_eq!(nv_stx_mgmt_api::package::idempotency(&k), Ok(k.as_str()));
+    }
+}
+
+/// Two generated keys differ (16 bytes from the OS CSPRNG each; a constant or reused source would repeat).
+#[test]
+fn two_generated_keys_differ() {
+    let (a, b) = (idem::generate().unwrap(), idem::generate().unwrap());
+    assert_ne!(a, b);
+    let many: std::collections::BTreeSet<String> =
+        (0..256).map(|_| idem::generate().unwrap()).collect();
+    assert_eq!(many.len(), 256);
+}
+
+/// Known answers of the encoder over fixed bytes: all-zero, all-0xff and a lone low bit. Cross-checked against an
+/// independent encoder, SEAM-02's `TypedId` text (`op_` + the same 26 digits), for every non-zero input.
+#[test]
+fn the_key_encoder_known_answers() {
+    assert_eq!(idem::encode([0; 16]), format!("ik_{}", "0".repeat(26)));
+    assert_eq!(idem::encode([0xff; 16]), format!("ik_7{}", "z".repeat(25)));
+    let mut one = [0u8; 16];
+    one[15] = 1;
+    assert_eq!(idem::encode(one), format!("ik_{}1", "0".repeat(25)));
+    let mut top = [0u8; 16];
+    top[0] = 0x80;
+    assert_eq!(idem::encode(top), format!("ik_4{}", "0".repeat(25)));
+    let walk: [u8; 16] =
+        core::array::from_fn(|i| u8::try_from(i).unwrap().wrapping_mul(17).wrapping_add(3));
+    for b in [[0xff; 16], one, top, walk] {
+        let op = OperationId::from_bytes(b).unwrap().to_text();
+        assert_eq!(
+            idem::encode(b).strip_prefix("ik_"),
+            op.strip_prefix("op_"),
+            "{b:?}"
+        );
+    }
+}
+
+/// A failed random source makes no key (run_with then exits 1 with nothing sent).
+#[test]
+fn a_failed_random_source_makes_no_key() {
+    let e = idem::generate_with(|_| Err(())).unwrap_err();
+    assert!(e.contains("random source failed"), "{e}");
+    assert_eq!(
+        idem::generate_with(|b| {
+            *b = [0xff; 16];
+            Ok(())
+        }),
+        Ok(idem::encode([0xff; 16]))
+    );
+}
+
+/// Parse (WP-D1-14). ALLOW: `trust update` without `--idempotency-key` is accepted, with no key yet. DENY: a supplied
+/// key that fails the validator is still a usage error (exit 2 in main), and so is a missing `--file` or `--if-match`.
+#[test]
+fn trust_update_parses_without_a_key_and_still_refuses_a_bad_one() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["trust", "update", "--file", "/p.json", "--if-match", "7"]),
+        Ok(Command::TrustUpdate {
+            file: PathBuf::from("/p.json"),
+            if_match: 7,
+            key: None
+        })
+    );
+    let long = "k".repeat(129);
+    for bad in [
+        "short",
+        "has space in it 0001",
+        "trust-update-key/0000001",
+        long.as_str(),
+    ] {
+        let e = parse(&[
+            "trust",
+            "update",
+            "--file",
+            "/p.json",
+            "--if-match",
+            "7",
+            "--idempotency-key",
+            bad,
+        ])
+        .unwrap_err();
+        assert!(e.contains("not a valid Idempotency-Key"), "{bad}: {e}");
+    }
+    assert!(parse(&["trust", "update", "--if-match", "7"]).is_err());
+    assert!(parse(&["trust", "update", "--file", "/p.json"]).is_err());
+}
+
+/// Serves one `trust update`: reads the head and its `Content-Length` body, hands the request bytes over, then answers
+/// `(status, body)`, or with `None` drops the connection without a byte of answer.
+fn serve_trust(
+    cfg: Arc<ServerConfig>,
+    answer: Option<(u16, String)>,
+) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while tls.read(&mut b).unwrap_or(0) != 0 {
+            req.push(b[0]);
+            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(req.get(..at).unwrap()).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if req.len() >= at.saturating_add(4).saturating_add(len) {
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(req);
+        let Some((status, body)) = answer else {
+            // the request was read in full; the answer is lost
+            drop(tls);
+            return;
+        };
+        let kind = if status < 300 {
+            "application/json"
+        } else {
+            "application/problem+json"
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    (port, rx)
+}
+
+/// One `trust update --if-match 7` run with `key` against [`serve_trust`]: exit, stdout, stderr and the request's
+/// `Idempotency-Key` value (`None` when no request arrived).
+fn run_trust(
+    key: Option<&str>,
+    answer: Option<(u16, String)>,
+    tag: &str,
+) -> (u8, Vec<u8>, String, Option<String>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let file = d.join("policy.json");
+    std::fs::write(&file, br#"{"generation":8}"#).unwrap();
+    let (port, rx) = serve_trust(cfg, answer);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = Command::TrustUpdate {
+        file,
+        if_match: 7,
+        key: key.map(str::to_owned),
+    };
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let sent = rx
+        .recv_timeout(Duration::from_secs(5))
+        .ok()
+        .and_then(|req| {
+            let at = req.windows(4).position(|w| w == b"\r\n\r\n")?;
+            let head = String::from_utf8(req.get(..at)?.to_vec()).ok()?;
+            head.lines()
+                .find_map(|l| l.strip_prefix("Idempotency-Key: "))
+                .map(str::to_owned)
+        });
+    let _ = std::fs::remove_dir_all(d);
+    (code, out, String::from_utf8(err).unwrap(), sent)
+}
+
+const TRUST_OK: &str = r#"{"source":"journal","generation":"8"}"#;
+
+/// The stderr key lines of `err`.
+fn key_lines(err: &str) -> Vec<&str> {
+    err.lines()
+        .filter(|l| l.starts_with("idempotency key: "))
+        .collect()
+}
+
+/// ALLOW (WP-D1-14): without `--idempotency-key` the run sends a generated `Idempotency-Key: ik_…` that passes the
+/// validator; the 2xx exits 0, stdout is the body exactly and stderr has no key line.
+#[test]
+fn trust_update_sends_a_generated_key_and_a_2xx_prints_no_key_line() {
+    let (code, out, err, sent) = run_trust(None, Some((200, TRUST_OK.to_owned())), "idemgen");
+    assert_eq!(code, 0, "{err}");
+    let k = sent.expect("a request arrived");
+    assert!(generated_shape(&k), "{k}");
+    assert!(nv_stx_mgmt_api::package::idempotency(&k).is_ok(), "{k}");
+    assert_eq!(out, TRUST_OK.as_bytes());
+    assert!(key_lines(&err).is_empty(), "{err}");
+    assert!(!err.contains(&k), "a success never prints the key: {err}");
+}
+
+/// ALLOW: a supplied key is sent unchanged (never replaced by a generated one); a 2xx prints no key line.
+#[test]
+fn trust_update_sends_a_supplied_key_unchanged() {
+    let key = "Caller.Key_0001~-x";
+    let (code, out, err, sent) = run_trust(Some(key), Some((200, TRUST_OK.to_owned())), "idemsup");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(sent.as_deref(), Some(key));
+    assert_eq!(out, TRUST_OK.as_bytes());
+    assert!(key_lines(&err).is_empty(), "{err}");
+}
+
+/// DENY: a 409 problem exits 6 (conflict) and stderr ends with one key line naming the key that was sent and the
+/// replay under that same key; the policy bytes are never echoed.
+#[test]
+fn trust_update_409_prints_the_key_line_and_exits_6() {
+    let problem = "{\"type\":\"urn:nv-stx:problem:idempotency_conflict\",\"title\":\"Idempotency conflict\",\
+\"status\":409,\"code\":\"idempotency_conflict\",\"detail_code\":\"ERR_IDEMPOTENCY_KEY_REUSED\",\
+\"detail\":\"The key was used with another request.\",\"request_id\":\"rq_00000000000000000000000000\",\
+\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, _, err, sent) = run_trust(None, Some((409, problem.to_owned())), "idem409");
+    assert_eq!(code, 6, "{err}");
+    let k = sent.expect("a request arrived");
+    assert_eq!(
+        key_lines(&err),
+        [replay_line(&k, 7).as_str()],
+        "one key line: {err}"
+    );
+    assert!(
+        replay_line(&k, 7).contains(&format!("--idempotency-key {k})")),
+        "{err}"
+    );
+    assert_eq!(err.lines().last(), Some(replay_line(&k, 7).as_str()));
+    assert!(!err.contains("\"generation\":8"), "no file contents: {err}");
+}
+
+/// DENY: the server reads the whole request and drops the connection: the answer is lost, so the run exits 12
+/// (`outcome_unknown`, never 0 or 13) and prints the key line with the key that was sent, generated or supplied.
+#[test]
+fn trust_update_lost_answer_exits_12_with_the_key_line() {
+    let (code, out, err, sent) = run_trust(None, None, "idemlost");
+    assert_eq!(code, 12, "{err}");
+    assert!(out.is_empty());
+    let k = sent.expect("the request arrived");
+    assert!(err.contains("no response"), "{err}");
+    assert_eq!(key_lines(&err), [replay_line(&k, 7).as_str()], "{err}");
+    let key = "supplied-key-00000001";
+    let (code, _, err, sent) = run_trust(Some(key), None, "idemlost2");
+    assert_eq!(code, 12, "{err}");
+    assert_eq!(sent.as_deref(), Some(key));
+    assert_eq!(key_lines(&err), [replay_line(key, 7).as_str()], "{err}");
 }
 
 /// `node ownership list [--node <node_id>]` parses, `--node` belongs to it only, and the table renders the view v1.
