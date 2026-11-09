@@ -1622,7 +1622,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         self.outcome == Outcome::Pending
             && self.part.is_none()
             && matches!(self.req.conditional, PutCondition::None)
-            && ready.inline().is_none()
+            && (ready.inline().is_none() || self.holds_deferred())
             && chunk_count(ready.receipts().len()) == 0
             && raw
             && meta_ok
@@ -1713,6 +1713,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let Some(held) = self.deferred.take() else {
             return Err(internal(PutCheck::Order));
         };
+        // S6.21 (q79): an inline body is published inline, so its record is only the commit mark (and the replay's
+        // copy): written with the mark on the early path, not at all on the synchronous one (inline is durable with
+        // its publication), and never a receipt of the body
+        let inline = self.ready.as_ref().is_some_and(|r| r.inline().is_some());
+        if inline && meta.is_none() {
+            return self
+                .worker
+                .manifest_staged()
+                .map_err(|_| internal(PutCheck::Order));
+        }
         let id = Minted(&mut self.entropy)
             .record_id()
             .map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))?;
@@ -1732,9 +1742,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let Some(ready) = self.ready.as_mut() else {
             return Err(internal(PutCheck::Order));
         };
-        ready
-            .push_deferred_receipt(receipt)
-            .map_err(|_| internal(PutCheck::Order))?;
+        if !inline {
+            ready
+                .push_deferred_receipt(receipt)
+                .map_err(|_| internal(PutCheck::Order))?;
+        }
         // MVP §9 step 4: the one record is durable now; the matched, persisted verdict makes the worker ready
         self.worker
             .manifest_staged()
