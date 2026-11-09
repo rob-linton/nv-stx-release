@@ -1123,6 +1123,7 @@ fn console_login_writes_the_token_the_next_verb_sends_it_and_logout_removes_it()
 }
 
 mod admins;
+mod grant_writes;
 mod groups;
 
 const EG: &str = "eg_00000000000000000000000001";

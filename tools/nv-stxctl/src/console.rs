@@ -46,6 +46,9 @@
 //!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file; it is never on
 //!   argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
 //!   answer to either write is 12.
+//! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
+//!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
+//!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -180,6 +183,8 @@ pub(crate) enum ConsoleCommand {
     Logout,
     /// `console administrators create|set-role …` (WP-D1-14; [`admins`]).
     Administrators(admins::AdministratorsCommand),
+    /// `console grants create|revoke …` ([`grant_writes`]).
+    Grants(grant_writes::GrantsCommand),
 }
 
 impl ConsoleCommand {
@@ -292,7 +297,7 @@ pub(crate) fn parse_argv_with(
 ) -> Result<ConsoleRemote, String> {
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
-    let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
+    let (mut code_flag, mut actions_flag, mut reason) = (None, None, None);
     // slice 7: `packages upload`'s own option
     let mut resume = None;
     let mut if_match = None;
@@ -301,6 +306,8 @@ pub(crate) fn parse_argv_with(
     // WP-D1-14 task 2: `login`'s own options; `--password-file` is also `administrators create`'s, and `--role` is
     // that verb's alone. The password itself never comes from argv
     let (mut username, mut password_file, mut role_flag) = (None, None, None);
+    // `--fingerprint` repeats for `grants create`; `--ttl` and `--out` are its own
+    let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -314,6 +321,11 @@ pub(crate) fn parse_argv_with(
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("{a} needs a value"))?;
             set_flags.push((a, Some(*v)));
+            continue;
+        }
+        if a == "--fingerprint" {
+            let v = it.next().filter(|v| !v.is_empty());
+            fingerprints.push(*v.ok_or("--fingerprint needs a value")?);
             continue;
         }
         let slot = match a {
@@ -335,8 +347,9 @@ pub(crate) fn parse_argv_with(
             "--token-file" => &mut token_file,
             "--output" => &mut output_flag,
             "--user-code" => &mut code_flag,
-            "--fingerprint" => &mut fingerprint,
             "--actions" => &mut actions_flag,
+            "--ttl" => &mut ttl,
+            "--out" => &mut out_file,
             "--reason" => &mut reason,
             "--resume" => &mut resume,
             "--if-match" => &mut if_match,
@@ -417,7 +430,11 @@ pub(crate) fn parse_argv_with(
             user_code: code_flag.map(user_code).transpose()?,
         },
         ["console", "authorizations", "approve", code] => {
-            let fp = fingerprint.ok_or("authorizations approve needs --fingerprint nvfp1:…")?;
+            let fp = match fingerprints.as_slice() {
+                [fp] => *fp,
+                [] => return Err("authorizations approve needs --fingerprint nvfp1:…".to_owned()),
+                _ => return Err("--fingerprint given twice".to_owned()),
+            };
             // the canonical display form, so the console compares like with like
             let fingerprint = NodeFingerprint::parse_display(fp)
                 .map_err(|_| "--fingerprint is not a card fingerprint (nvfp1:…)".to_owned())?
@@ -449,6 +466,17 @@ pub(crate) fn parse_argv_with(
                 .map(|_| (*id).to_owned())
                 .map_err(|_| format!("{id} is not an enrollment grant ID (eg_…)"))?,
         ),
+        // after `grants list` and `grants show`: every other `grants` verb is `create` or `revoke` (#1576)
+        ["console", "grants", rest @ ..] => {
+            let flags = grant_writes::GrantFlags {
+                fingerprints: std::mem::take(&mut fingerprints),
+                actions: actions_flag.take(),
+                ttl: ttl.take(),
+                out: out_file.take(),
+                reason: reason.take(),
+            };
+            ConsoleCommand::Grants(grant_writes::parse(rest, flags)?)
+        }
         _ => {
             return Err(
                 "console authority serves `console devices list|show|remove <node_id>`, `console devices set <node_id> \
@@ -457,7 +485,8 @@ pub(crate) fn parse_argv_with(
                  <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
-                 <text>]`, `console grants list|show <eg_id>`, `console administrators create|set-role …`, \
+                 <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
+                 administrators create|set-role …`, \
                  `login --username <name> [--password-file <path>]` and `logout`; node verbs need node authority"
                     .to_owned(),
             );
@@ -490,7 +519,10 @@ pub(crate) fn parse_argv_with(
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
     }
     let deny = matches!(command, ConsoleCommand::AuthorizationsDeny { .. });
-    if !approve && (fingerprint.is_some() || actions_flag.is_some()) {
+    if ttl.is_some() || out_file.is_some() {
+        return Err("--ttl and --out belong to `console grants create` only".to_owned());
+    }
+    if !approve && (!fingerprints.is_empty() || actions_flag.is_some()) {
         return Err(
             "--fingerprint belongs to `console authorizations approve` only, --actions to it and `console \
              devices set`"
@@ -862,6 +894,9 @@ pub(crate) fn run(
         ConsoleCommand::Administrators(a) => {
             return admins::run(c, a, &host, token.as_deref(), owned, out, err);
         }
+        ConsoleCommand::Grants(g) => {
+            return grant_writes::run(c, g, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -951,6 +986,7 @@ pub(crate) fn run(
 
 mod admins;
 mod devices_set;
+mod grant_writes;
 mod groups;
 
 /// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
