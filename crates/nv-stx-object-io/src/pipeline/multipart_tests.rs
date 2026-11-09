@@ -498,7 +498,7 @@ fn part_deny_number_out_of_range() {
 // ---------------------------------------------------------------- CompleteMultipartUpload (S2)
 
 pub(crate) const E1: &[u8] = b"\"0123456789abcdef0123456789abcdef\"";
-const E2: &[u8] = b"\"fedcba9876543210fedcba9876543210\"";
+pub(crate) const E2: &[u8] = b"\"fedcba9876543210fedcba9876543210\"";
 const COMPLETE_GEN: u8 = 0xA7;
 const COMPLETE_MANIFEST: u8 = 0xA8;
 /// The multipart ETag of [E1, E2]. Oracle (Python hashlib, independent of the md-5 crate):
@@ -611,7 +611,7 @@ fn complete_event(
 }
 
 /// An `Initiated` upload of KEY with part 1 (5 MiB, E1, manifest 0x81) and part 2 (7 bytes, E2, manifest 0x82).
-fn two_parts(md: &Mem, ctx: &RequestContext) {
+pub(crate) fn two_parts(md: &Mem, ctx: &RequestContext) {
     seed_bucket(md, ctx, Versioning::Unversioned);
     create(md, ctx, KEY).unwrap();
     part_with(md, ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).unwrap();
@@ -1601,7 +1601,7 @@ fn abort_commits_its_gc_handoff_and_a_refused_abort_writes_none() {
 // q87 MP2a: the one-sync Complete's read-only plan, its ordered publication, holds (design v2 H1-H3)
 // =====================================================================================================================
 
-const T0: i64 = 1_762_000_000_000_000_000;
+pub(crate) const T0: i64 = 1_762_000_000_000_000_000;
 
 fn complete_req<'a>(
     ctx: &'a RequestContext,
@@ -1638,7 +1638,7 @@ fn listed_of<'a>(parts: &[(u32, &'a [u8])]) -> Vec<ListedPart<'a>> {
 }
 
 /// The plan of KEY's upload for `parts`.
-fn plan(
+pub(crate) fn plan(
     md: &Mem,
     ctx: &RequestContext,
     parts: &[(u32, &[u8])],
@@ -1650,7 +1650,7 @@ fn plan(
 
 /// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, manifest `commit ^ 0x60`) at
 /// order `T0 + at`.
-fn ordered(
+pub(crate) fn ordered(
     md: &Mem,
     ctx: &RequestContext,
     plan: &CompletePlan,
@@ -1694,7 +1694,7 @@ fn upload_row(md: &Mem, ctx: &RequestContext) -> MultipartUpload {
         .record
 }
 
-fn head_current(md: &Mem, ctx: &RequestContext) -> Vec<u8> {
+pub(crate) fn head_current(md: &Mem, ctx: &RequestContext) -> Vec<u8> {
     read::<ObjectHead>(
         md,
         ctx,
@@ -1781,11 +1781,13 @@ fn mp2a_h1_a_second_complete_of_the_same_list_commits_its_marker_only() {
 }
 
 /// q87 MP2a DENY (design v2 H1, another list): a later-ordered Complete of another list of the same upload publishes
-/// over the first, records its completion, and hands the superseded completion to nobody: no `gc.handoff` names it,
-/// so retire never walks into the parts the two share (the upload-level gate reclaims what the head no longer names).
-/// PRESERVE: superseding another write of the key (not a completion of this upload) still hands it off.
+/// over the first and records its completion. The superseded completion is handed off as any overwrite's, but its
+/// version carries its upload (ObjectVersion field 23), so retire walks none of the parts the two share (the
+/// upload-level gate reclaims them; `reclaim_tests::mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts`
+/// runs the retire). PRESERVE: superseding another write of the key (not a completion) hands it off too, unlinked.
 #[test]
-fn mp2a_h1_a_later_complete_of_another_list_never_hands_off_its_sibling() {
+fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
+    use nv_stx_metadata::records::publication::ObjectVersion;
     let ctx = context();
     let md = Mem::default();
     two_parts(&md, &ctx);
@@ -1799,10 +1801,22 @@ fn mp2a_h1_a_later_complete_of_another_list_never_hands_off_its_sibling() {
     );
     assert_eq!(head_current(&md, &ctx), vec![0xD2 ^ 0x0F; 16]);
     assert_eq!(upload_row(&md, &ctx).completions.len(), 2);
-    assert!(
-        crate::pipeline::publication::tests::handoffs(&md, &ctx).is_empty(),
-        "a sibling completion is never handed to retire"
-    );
+    let handed = crate::pipeline::publication::tests::handoffs(&md, &ctx);
+    assert_eq!(handed.len(), 1, "the sibling is handed off");
+    for g in [0xD1 ^ 0x0F, 0xD2 ^ 0x0F] {
+        let v = read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                generation: InternalGenerationId::from_bytes([g; 16]).unwrap(),
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(v.upload_link(), Some(*upload_id().as_bytes()), "{g:#x}");
+    }
     // PRESERVE: a Complete over the key's current version written by a PUT (not a completion of this upload) still
     // hands that version off
     let md = Mem::default();
