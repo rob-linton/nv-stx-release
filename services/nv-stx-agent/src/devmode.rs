@@ -23,8 +23,7 @@
 //!   an interrupted disable never reports `Production`. `ProductionIneligible` is requalification pending: management
 //!   and recovery only, never production-eligible (DEV-4 requalifies).
 //! - **The steps today** (ruling R4): this build has no role service or supervisor channel (no `FenceEpoch` to send), no
-//!   debugger, `debug-tool` installation or test job, no development session, `DevBinding`, `DebugGrant` or console
-//!   channel, no transfer and no attached disposable data or key context, so each of those steps is a logged no-op
+//!   test job, no development session, `DevBinding` or console channel, no transfer and no attached disposable data or key context, so each of those steps is a logged no-op
 //!   naming that build fact; "mark unsigned installations ineligible" is derived, never written (ruling R2,
 //!   [`crate::mgmt::package`]). `revoke_development_capabilities` has one real effect, the destruction of the
 //!   development root (S1.8 task 5, below). No step claims a revocation that did not happen.
@@ -42,6 +41,10 @@
 //! - **Lock order.** The state's lock, then the floors' (then the journal). A package verification takes the state's
 //!   read lock after its own lock and holds it across its stale-epoch check and its append, so a transition can never
 //!   land between the two.
+//! - **Armed failpoints** (WP-D1-11): the state holds the card's in-memory failpoint registry
+//!   ([`crate::mgmt::console::faults`]). Every durable transition clears it under the write lock, and
+//!   `dev.faults.arm` arms only under the read lock after checking `Development` at the request's epoch, so no fault
+//!   outlives the mode or epoch it was armed in. The registry's own lock is taken after the state's.
 //!
 //! **Preconditions** (SEAM-17 §3.18.2's eight names). Only `dedicated_card` has a live source in this build (the
 //! node.toml declaration read at start). Each other check rests on a stated build fact, given beside it:
@@ -71,14 +74,16 @@ use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::devmode_record::DevelopmentModeRecord;
 use nv_stx_errors::{ErrorCode, err, id, mgt};
 use nv_stx_identity::cert::IssueTime;
-use nv_stx_identity::cert::dev_root::{DevRoot, DevRootError};
+use nv_stx_identity::cert::dev_root::{AgentIdentity, DevRoot, DevRootError};
 use nv_stx_identity::floors::{FloorError, FloorStore};
 use nv_stx_package::verify::AdmissionMode;
 use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_types::id::NodeId;
 use serde::Serialize;
 
 use crate::bootstrap_store::Journal;
 use crate::identity_floors::{JournalFloorStore, ModeWriteError, mode_records, persisted_mode};
+use crate::mgmt::console::faults::FaultRegistry;
 
 pub(crate) use audit::Peer;
 use audit::{ACTION_DISABLE, ACTION_ENABLE, DevEvent};
@@ -108,14 +113,11 @@ pub(crate) const DISABLE_STEPS: [(&str, &str); 6] = [
         "fence_roles",
         "no-op: no role service and no supervisor channel under this agent, so no FenceEpoch to send",
     ),
-    (
-        "stop_debug_attachments",
-        "no-op: no debugger, no installed debug-tool artifact and no test job in this build",
-    ),
+    ("stop_debug_attachments", "no-op: no test job in this build"),
     (
         "revoke_development_capabilities",
         "destroys the development root (SEAM-13 OD-ID-17: unlink its files, then fsync the directory); no development \
-         session, DevBinding, DebugGrant or console channel exists in this build",
+         session, DevBinding or console channel exists in this build",
     ),
     (
         "drain_transfers",
@@ -285,8 +287,6 @@ pub(crate) struct DevelopmentModeView {
     pub(crate) reentry_requirements: Vec<ReentryRequirement>,
     /// `production_signed` or `development_unsigned_allowed`.
     pub(crate) verification_policy: &'static str,
-    /// Debug grants (none exist in this build).
-    pub(crate) active_debug_grants: u32,
     /// The last `0x8050` records, oldest first.
     pub(crate) history: Vec<TransitionRecordView>,
     /// The eight checks as an enable would evaluate them now.
@@ -304,6 +304,14 @@ pub(crate) struct DevMode {
     wall_origin_ms: u64,
     dev_identity: PathBuf,
     root: Mutex<RootSlot>,
+    /// The card agent's `agent` leaf and key of the current entry (WP-D3-17, XO ruling (i)): issued from the root when
+    /// it is created or reloaded, held in memory only (a restart in `Development` issues a new one), dropped with the
+    /// root. Taken after `root` when both are held.
+    agent: Mutex<Option<Arc<AgentIdentity>>>,
+    /// The armed failpoints (WP-D1-11; per SEAM-17 §3.18.6 "disarmed on … mode change or core restart"): process
+    /// memory, so a restart starts empty; every transition clears it under the state's write lock, and
+    /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`.
+    faults: FaultRegistry,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -371,6 +379,8 @@ impl DevMode {
             wall_origin_ms,
             dev_identity,
             root: Mutex::new(RootSlot::Absent),
+            agent: Mutex::new(None),
+            faults: FaultRegistry::default(),
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -418,7 +428,47 @@ impl DevMode {
             f.how = how,
             "development mode: development root held (SEAM-13 OD-ID-17)"
         );
+        let identity = self.issue_agent_identity(&root, how);
         *self.root_slot() = RootSlot::Ready(Arc::new(root));
+        *self.agent_slot() = identity;
+    }
+
+    fn agent_slot(&self) -> MutexGuard<'_, Option<Arc<AgentIdentity>>> {
+        // replaced whole, like the root's slot
+        self.agent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The card agent's `agent` leaf at mode entry (WP-D3-17, XO ruling (i)), from the root just held. A failure is
+    /// logged and leaves no identity: [`DevMode::agent_identity`] then refuses, and the root stays usable.
+    fn issue_agent_identity(
+        &self,
+        root: &DevRoot,
+        how: &'static str,
+    ) -> Option<Arc<AgentIdentity>> {
+        let issued = NodeId::from_bytes(self.node)
+            .map_err(|_| DevRootError::Corrupt("node id"))
+            .and_then(|node| root.issue_agent_identity(&node, IssueTime(self.now_s())));
+        match issued {
+            Ok(a) => {
+                tracing::info!(
+                    f.leaf_sha256 = a.fingerprint_hex().as_str(),
+                    f.uri = a.leaf().uri.as_str(),
+                    f.not_after = a.leaf().not_after,
+                    f.how = how,
+                    "development mode: agent identity issued from the development root (SEAM-13 OD-ID-17)"
+                );
+                Some(Arc::new(a))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    f.how = how,
+                    error = %e,
+                    "development mode: the agent identity could not be issued; service admission requests are refused \
+                     until the next entry or restart"
+                );
+                None
+            }
+        }
     }
 
     /// Records a root fault in `Development`: logged, issuance refused, the node stays in `Development`.
@@ -432,6 +482,7 @@ impl DevMode {
              until the next entry"
         );
         *self.root_slot() = RootSlot::Faulted(fault);
+        *self.agent_slot() = None;
     }
 
     /// An agent starting in `Development` reloads the root of the current entry from its store.
@@ -469,10 +520,33 @@ impl DevMode {
         }
     }
 
+    /// The card agent's `agent` identity of the current entry (WP-D3-17, XO ruling (i)): the TLS client identity the
+    /// development verifier accepts for `RequestServiceAdmission`. Refused exactly as [`DevMode::dev_root`], and with
+    /// [`RootFault::Unavailable`] when the root is held but the identity could not be issued.
+    ///
+    /// # Errors
+    /// As [`DevMode::dev_root`].
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "WP-D3-17: the agent's verifier client (RequestServiceAdmission relay) is the next slice"
+        )
+    )]
+    pub(crate) fn agent_identity(&self) -> Result<Arc<AgentIdentity>, RootRefusal> {
+        // SEAM-13 INV-ID-17: the agent's dev-* identity exists only in Development, with the root that issued it
+        let _root = self.dev_root()?;
+        self.agent_slot()
+            .clone()
+            .ok_or(RootRefusal::Fault(RootFault::Unavailable))
+    }
+
     /// The disable step's effect: the development root's files are unlinked and the directory `fsync`ed (SEAM-13
     /// OD-ID-17 ruling Q1), before `ProductionIneligible`. Idempotent, so a resumed disable runs it again.
     fn destroy_root(&self) -> Result<(), ErrorCode> {
         *self.root_slot() = RootSlot::Absent;
+        // the agent identity goes with the root that issued it
+        *self.agent_slot() = None;
         match DevRoot::destroy(&self.dev_identity) {
             Ok(removed) => {
                 tracing::info!(
@@ -525,8 +599,7 @@ impl DevMode {
     ///
     /// # Errors
     /// The code a failed effect renders; the node then stays in `Disabling`. In this build only the destruction of the
-    /// development root can fail (`MGT_LOCAL_PERSIST_FAILED`); the next PRs' effects, fencing and the debugger stop,
-    /// can too.
+    /// development root can fail (`MGT_LOCAL_PERSIST_FAILED`); the next PRs' effects, fencing for one, can too.
     fn disable_step(&self, step: &str, effect: &str) -> Result<(), ErrorCode> {
         tracing::info!(
             f.step = step,
@@ -580,6 +653,26 @@ impl DevMode {
     /// The current state.
     pub(crate) fn state(&self) -> ModeState {
         *self.read()
+    }
+
+    /// The armed failpoints (WP-D1-11): `dev.faults.arm` arms into it holding [`Self::read`].
+    #[cfg(any(test, feature = "dev-failpoints"))]
+    pub(crate) fn faults(&self) -> &FaultRegistry {
+        &self.faults
+    }
+
+    /// Per SEAM-17 §3.18.6: a mode transition disarms every armed failpoint. Called under the write lock once the
+    /// transition's batch is durable.
+    fn disarm_faults(&self, to: ModeState) {
+        let n = self.faults.clear();
+        if n > 0 {
+            tracing::info!(
+                f.mode = to.mode.as_str(),
+                f.development_epoch = to.epoch.get(),
+                f.disarmed = n,
+                "development mode: armed failpoints disarmed at the transition"
+            );
+        }
     }
 
     fn now_ns(&self) -> i64 {
@@ -694,6 +787,50 @@ impl DevMode {
         self.audit_refusal(peer, action, mgt::MGT_LOCAL_ONLY_OPERATION, *state);
     }
 
+    /// The refusal of a development route (`action` 5 or 6) asked for on `agent.mgmt` by the verified session
+    /// `session_id` of `principal` (WP-D1-04 task 6): the routes are `LocalOnly`, so the caller gets the concealed
+    /// not_found, and the attempt is audited `dev.mode.refused` (`Denied`, `MGT_LOCAL_ONLY_OPERATION`, actor the
+    /// principal, stamped with the mode in force) through the audit-only door. Returns whether the record was written;
+    /// one that was not is logged, and the refusal stands. Blocking: one `fdatasync`.
+    pub(crate) fn refuse_session(
+        &self,
+        principal: [u8; 16],
+        session_id: [u8; 16],
+        action: u32,
+    ) -> bool {
+        let state = *self.read();
+        let development = (state.mode == NodeMode::Development).then_some(state.epoch);
+        let name =
+            nv_stx_errors::registry::lookup(mgt::MGT_LOCAL_ONLY_OPERATION).map_or("", |e| e.name());
+        let written = audit::decoded_by_session(
+            self.node,
+            self.now_ns(),
+            principal,
+            session_id,
+            DevEvent::Refused {
+                action,
+                reason: name,
+                development,
+            },
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|ev| match self.journal.lock() {
+            Ok(mut j) => j
+                .append_audit_event(&ev)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(_) => Err(crate::journal::store::PersistError::Locked.to_string()),
+        });
+        if let Err(e) = &written {
+            tracing::warn!(
+                f.action = action,
+                error = %e,
+                "agent.mgmt: the dev.mode.refused record of a development route was not written; the refusal stands"
+            );
+        }
+        written.is_ok()
+    }
+
     fn refuse(&self, peer: Peer, action: u32, state: ModeState, why: Refused) -> Refused {
         let code = match &why {
             Refused::Entry { .. } => mgt::MGT_MODE_ENTRY_REJECTED,
@@ -729,6 +866,8 @@ impl DevMode {
                     mode: rec.mode,
                     epoch: rec.development_epoch,
                 };
+                // every transition is durable here, under the write lock
+                self.disarm_faults(*cell);
                 Ok(*cell)
             }
             Err(e) => {
@@ -928,7 +1067,6 @@ impl DevMode {
                 AdmissionMode::Development { .. } => "development_unsigned_allowed",
                 AdmissionMode::Production => "production_signed",
             },
-            active_debug_grants: 0,
             history,
             preconditions: self.evaluate(None),
         })

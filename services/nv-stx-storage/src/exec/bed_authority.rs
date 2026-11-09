@@ -87,6 +87,44 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             facts,
         ))
     }
+
+    /// BENCH ARM (A) crash replay ONLY: the live view one namespace's replay mints under (`super::bench_replay`): the
+    /// namespace's current values and the context of each of `buckets` it owns (absent when not this namespace's or
+    /// not `Active`), each read as a `Dispatch`'s view is, with this storage instance's own admission (`local`).
+    ///
+    /// # Errors
+    /// `ReadFailed` when a read fails (the replay fails closed).
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) async fn recovery_live(
+        &self,
+        local: nv_stx_kernel::authority::LocalService,
+        scope: NamespaceScope,
+        buckets: &[BucketId],
+    ) -> Result<super::bench_replay::RecoveryLive, ReadFailed> {
+        let mut live = super::bench_replay::RecoveryLive {
+            local,
+            scope,
+            namespace: None,
+            buckets: std::collections::HashMap::new(),
+        };
+        // a namespace with no bucket named still needs its values (none are asked then)
+        for b in buckets
+            .iter()
+            .map(Some)
+            .chain(buckets.is_empty().then_some(None))
+        {
+            let facts = read_exec_facts(&self.store, &self.stand_ins, &scope, b.copied())
+                .await
+                .map_err(|e| read_failed(&e, &scope))?;
+            live.namespace = live
+                .namespace
+                .or_else(|| facts.namespace.as_ref().map(live_namespace));
+            if let (Some(id), Some(ctx)) = (b, facts.bucket) {
+                live.buckets.insert(*id, ctx);
+            }
+        }
+        Ok(live)
+    }
 }
 
 impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
@@ -207,16 +245,7 @@ impl ExecView {
         facts: ExecFacts,
     ) -> Self {
         let read_audit = facts.namespace.as_ref().map(|v| v.read_audit);
-        let namespace = facts.namespace.map(|v| LiveNamespace {
-            profile: NamespaceProfileRef {
-                profile_id: v.profile_id,
-                profile_version: v.profile_version,
-                trust_class: v.trust_class,
-            },
-            policy_generation: v.policy_generation,
-            storage_format: StorageFormatVersion(v.storage_format_version.get()),
-            namespace_epoch: v.namespace_epoch,
-        });
+        let namespace = facts.namespace.as_ref().map(live_namespace);
         Self {
             scope,
             peer: peer.instance(),
@@ -226,6 +255,20 @@ impl ExecView {
             bucket: bucket.zip(facts.bucket),
             endpoints: facts.endpoints,
         }
+    }
+}
+
+/// The kernel's live values of a namespace, from its SEAM-03 authority view.
+fn live_namespace(v: &nv_stx_metadata::lb_adapter::NamespaceAuthorityView) -> LiveNamespace {
+    LiveNamespace {
+        profile: NamespaceProfileRef {
+            profile_id: v.profile_id,
+            profile_version: v.profile_version,
+            trust_class: v.trust_class,
+        },
+        policy_generation: v.policy_generation,
+        storage_format: StorageFormatVersion(v.storage_format_version.get()),
+        namespace_epoch: v.namespace_epoch,
     }
 }
 

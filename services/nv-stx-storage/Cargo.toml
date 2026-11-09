@@ -45,6 +45,20 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
 dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
+# BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026; small-put-parity proposal §4 item 1): an eligible whole
+# PutObject is answered once its records are durable and its permit verdict (with the SEAM-14 re-run) passed, and its
+# unchanged publication then runs in the background. Implies bed-config-source. In neither `default` nor `generic`, and
+# no other feature names it (`bench_ack_feature_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by
+# name in every artifact graph (`nv_stx_build::graph::forbidden_feature`). Even when compiled in it does nothing unless
+# the config sets `bench_ack_before_publish = true` AND the environment carries
+# NV_STX_BENCH_MARKER=ceiling-not-crash-safe; the key without the marker refuses the start (exit 78).
+bench-ack-before-publish = ["bed-config-source"]
+# BENCH ARM ONLY (XO 8 November 2026; small-put-parity proposal option (A) = F2): on top of the ceiling, an
+# early-answered PUT first writes one OBJECT_META record (its object metadata and the commit mark) into the data
+# segment after its verdict, durable before the answer, so the blocks hold what the index is rebuilt from. Gated
+# like the ceiling: in no default or generic set, refused by name in every dist graph, and on only with the config
+# keys `bench_ack_before_publish` and `bench_object_meta` and the bench marker (the key without them: exit 78).
+bench-object-meta = ["bench-ack-before-publish", "nv-stx-kernel/bench-recovery-mint", "nv-stx-object-io/bench-object-meta", "nv-stx-format/bench-object-meta", "nv-stx-cp-014-xfs-store?/bench-object-meta"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -128,6 +142,10 @@ nv-stx-alloc-count = { workspace = true }
 # "nv-stx-cp-019-tikv-metadata/test-doubles" grants this crate's dev edge only (INV-WS-40), and `xtask dist` refuses the
 # feature in every artifact (INV-WS-15)
 nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
+# S4.17 (a1): tests/storage_revocation_feed.rs provisions the bed from a live `nv-stx-verifier serve` over verifier.api
+# (the MK and agent sessions, a blocking rustls client) before storage reads its feed; dev edge only, [library], the
+# TLS stack nv-stx-identity already carries
+rustls = { workspace = true }
 
 [lints]
 workspace = true

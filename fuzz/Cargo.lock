@@ -401,7 +401,9 @@ dependencies = [
 name = "nv-stx-metadata"
 version = "0.1.0"
 dependencies = [
+ "crc-fast",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost",
  "zeroize",
@@ -441,6 +443,14 @@ dependencies = [
  "nv-stx-locks",
  "nv-stx-types",
  "zeroize",
+]
+
+[[package]]
+name = "nv-stx-telemetry"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "tracing",
 ]
 
 [[package]]

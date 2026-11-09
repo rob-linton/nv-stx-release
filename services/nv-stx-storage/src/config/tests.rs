@@ -794,6 +794,30 @@ fn pilot_the_bed_build_takes_the_inline_threshold() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
 }
 
+/// S4.2 slice (d): a `bed-config-source` build takes `namespace_profiles.content_type_index`; absent is off (no path
+/// changes). DENY: a value that is not a boolean is refused (exit 78), never read as off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s42d_the_bed_build_takes_the_content_type_index_switch() {
+    assert!(
+        !parse_t(&file(values("ct-index-absent"), ROLE))
+            .expect("valid")
+            .content_type_index,
+        "absent: off"
+    );
+    for on in [true, false] {
+        let mut v = values("ct-index");
+        v["namespace_profiles"] = json!({ "content_type_index": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").content_type_index,
+            on
+        );
+    }
+    let mut v = values("ct-index-bad");
+    v["namespace_profiles"] = json!({"content_type_index": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
+}
+
 /// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
 /// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
 /// refused (exit 78), never clamped.
@@ -894,4 +918,72 @@ fn a_production_build_refuses_the_metadata_trust_bundle() {
     let mut v = values("prod-mtb");
     v["identity"] = json!({ "files": { "metadata_trust_bundle": "/etc/nvstx-bed/meta-ca.pem" } });
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// BENCH CEILING, the hard gate's config half (a): every build without `bench-ack-before-publish` (default, generic,
+/// the bed builds) refuses `bench_ack_before_publish` as an unknown key (exit 78), true or false, so no product config
+/// can ask for an answer before publication. PRESERVE pair: the same values without the key load.
+#[cfg(not(feature = "bench-ack-before-publish"))]
+#[test]
+fn the_bench_ceiling_key_is_an_unknown_key_without_the_feature() {
+    for on in [true, false] {
+        let mut v = values("no-bench");
+        v["bench_ack_before_publish"] = json!(on);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    }
+    assert!(parse_t(&file(values("no-bench-ok"), ROLE)).is_ok());
+}
+
+/// BENCH CEILING: a `bench-ack-before-publish` build takes the key (the environment marker is checked at start,
+/// `exec::bench_ack::gate`); absent is off. DENY: a value that is not a boolean is refused.
+#[cfg(feature = "bench-ack-before-publish")]
+#[test]
+fn the_bench_build_takes_the_bench_ceiling_key() {
+    let mut v = values("bench");
+    v[BENCH_ACK_KEY] = json!(true);
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    assert!(
+        !parse_t(&file(values("bench-absent"), ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    let mut v = values("bench-bad");
+    v[BENCH_ACK_KEY] = json!("yes");
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// BENCH ARM (A), config half: every build without `bench-object-meta` refuses `bench_object_meta` as an unknown key
+/// (exit 78), true or false. PRESERVE pair: the same values without the key load.
+#[cfg(not(feature = "bench-object-meta"))]
+#[test]
+fn the_object_meta_key_is_an_unknown_key_without_the_feature() {
+    for on in [true, false] {
+        for key in ["bench_object_meta", "bench_object_meta_one_sync"] {
+            let mut v = values("no-ometa");
+            v[key] = json!(on);
+            assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+        }
+    }
+    assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
+}
+
+/// BENCH ARM (A): a `bench-object-meta` build takes the key (the active ceiling it needs is checked at start,
+/// `exec::bench_ack::object_meta_gate`); absent is off.
+#[cfg(feature = "bench-object-meta")]
+#[test]
+fn the_bench_arm_build_takes_the_object_meta_key() {
+    let mut v = values("ometa");
+    v[BENCH_OBJECT_META_KEY] = json!(true);
+    v[BENCH_OBJECT_META_ONE_SYNC_KEY] = json!(true);
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert!(c.bench_object_meta && c.bench_object_meta_one_sync);
+    assert!(
+        !parse_t(&file(values("ometa-absent"), ROLE))
+            .expect("valid")
+            .bench_object_meta
+    );
 }

@@ -5,8 +5,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_build::deb::{self, Control, DebSpec, EXEC_MODE, Entry, FILE_MODE};
-use nv_stx_package::core_deb::{CORE_BIN_DIR, check_core_deb};
+use nv_stx_package::core_deb::{CORE_BIN_DIR, check_core_deb, check_core_deb_pinned};
 use nv_stx_package::digest::hex;
+use nv_stx_package::json::jcs;
 use nv_stx_package::{
     AdmissionMode, ArtifactManifest, DepCode, ProvenanceStatus, SignatureStatus, Verified,
     artifact_digest, sha256,
@@ -68,8 +69,8 @@ fn good_deb() -> Vec<u8> {
     core_deb(&bins, vec![])
 }
 
-/// A verified core artifact whose entrypoints are `BINS` and whose payload is `payload`.
-fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
+/// The manifest of a core artifact whose entrypoints are `BINS` and whose payload is `payload`.
+fn manifest_json(payload: &[u8], kind: &str) -> serde_json::Value {
     let mut files: Vec<_> = BINS
         .iter()
         .map(|n| {
@@ -81,7 +82,10 @@ fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
         json!({"path": format!("payload/{DEB_NAME}"), "size": payload.len(),
                       "sha256": hex(&sha256(payload)), "mode": "0444", "encoding": "none"}),
     );
-    let manifest: ArtifactManifest = serde_json::from_value(json!({
+    for p in ["share/config.json", "share/sbom.json"] {
+        files.push(json!({"path": p, "size": 2, "sha256": hex(&sha256(b"{}")), "mode": "0444", "encoding": "none"}));
+    }
+    json!({
         "schema": "nv-stx.artifact.v1", "artifact_kind": kind, "name": "nv-stx-core", "version": "0.1.0",
         "release_id": "nv-stx-core-0.1.0", "publisher": {"id": "nv-stx", "display": "nv-stx"},
         "execution_class": "core",
@@ -99,11 +103,22 @@ fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
         "sbom": {"path": "share/sbom.json", "format": "cyclonedx-json"},
         "license": {"spdx": "LicenseRef-test", "redistribution": false},
         "development_only": false, "security_version": 1, "total_size_bytes": 0
-    }))
-    .unwrap();
+    })
+}
+
+/// The manifest's exact bytes, as the container carries them (JCS-canonical).
+fn manifest_bytes(payload: &[u8]) -> Vec<u8> {
+    jcs(&manifest_json(payload, "core")).unwrap()
+}
+
+/// A verified core artifact whose entrypoints are `BINS` and whose payload is `payload`.
+fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
+    let manifest: ArtifactManifest = serde_json::from_value(manifest_json(payload, kind)).unwrap();
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     Verified {
-        artifact_digest: artifact_digest(&serde_json::to_vec(&manifest).unwrap()),
+        artifact_digest: artifact_digest(&manifest_bytes),
         manifest,
+        manifest_bytes,
         mode,
         signature_status: SignatureStatus::Verified,
         provenance_status: ProvenanceStatus::Verified,
@@ -388,6 +403,69 @@ fn deny_non_canonical_paths() {
         let (code, detail) = code_and_detail(append_data_entry(&good, name, b'0', 0o444, b"{}"));
         assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{name}");
         assert!(detail.contains("not canonical"), "{name}: {detail}");
+    }
+}
+
+/// The root updater's form: ALLOW the manifest the agent verified with the payload it names; DENY a manifest that is
+/// not the pinned one, a swapped payload under the pinned manifest, and a non-canonical copy of the pinned manifest.
+#[test]
+fn pinned_manifest_checks_like_the_verified_one() {
+    let good = good_deb();
+    let mb = manifest_bytes(&good);
+    let pin = artifact_digest(&mb);
+    let c = check_core_deb_pinned(&mb, &pin, good.clone()).unwrap();
+    assert_eq!(c.bytes(), good.as_slice());
+    assert_eq!(c.artifact_digest(), pin.to_string());
+    // a manifest that is not the one the agent verified (here: one naming another payload)
+    let bins: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
+    let other = core_deb(
+        &bins,
+        vec![Entry::File {
+            path: "/usr/lib/nv-stx/core/share/x.json".into(),
+            mode: FILE_MODE,
+            bytes: b"{}".to_vec(),
+        }],
+    );
+    let r = check_core_deb_pinned(&manifest_bytes(&other), &pin, other.clone()).unwrap_err();
+    assert_eq!(r.code, DepCode::ArtifactDigestMismatch, "{}", r.detail);
+    // the staged payload swapped after verification: refused under the pinned manifest
+    let r = check_core_deb_pinned(&mb, &pin, other).unwrap_err();
+    assert_eq!(r.code, DepCode::ArtifactDigestMismatch, "{}", r.detail);
+    // the same manifest re-serialised (pretty): another digest, so refused before it is parsed
+    let pretty = serde_json::to_vec_pretty(&manifest_json(&good, "core")).unwrap();
+    let r = check_core_deb_pinned(&pretty, &pin, good).unwrap_err();
+    assert_eq!(r.code, DepCode::ArtifactDigestMismatch, "{}", r.detail);
+}
+
+/// SEAM-19 §3.16 and INV-DEP-49 (XO ruling on #1318 M1): in /usr/lib/systemd/system/ only the producer's unit types.
+#[test]
+fn only_service_path_and_slice_units_are_installed() {
+    let base: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
+    let unit = |name: &str| Entry::File {
+        path: format!("/usr/lib/systemd/system/{name}"),
+        mode: FILE_MODE,
+        bytes: b"[Unit]\n".to_vec(),
+    };
+    for name in [
+        "nv-stx-agent.service",
+        "nv-stx-helper.path",
+        "nvstx-core.slice",
+        "nv-stx-provider@.service",
+    ] {
+        let ok = core_deb(&base, vec![unit(name)]);
+        let v = verified(&ok, "core", AdmissionMode::Production);
+        assert!(check_core_deb(&v, ok).is_ok(), "{name}");
+    }
+    for name in [
+        "nv-stx-x.timer",
+        "nv-stx-x.socket",
+        "nv-stx-x.mount",
+        "x.service.d",
+        ".service",
+        "nv-stx-x",
+    ] {
+        let (code, detail) = code_and_detail(core_deb(&base, vec![unit(name)]));
+        assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{name}: {detail}");
     }
 }
 

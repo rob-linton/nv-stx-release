@@ -3,4 +3,5 @@
 //! trusted on the `fstat` of the opened descriptors). Nothing calls this module yet; the service wires it in with the
 //! upgrade path.
 
+pub(crate) mod request;
 pub(crate) mod updater_journal;

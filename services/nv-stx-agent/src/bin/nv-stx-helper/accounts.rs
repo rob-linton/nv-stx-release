@@ -249,8 +249,8 @@ pub(crate) fn cross_check_passwd(files: &[PasswdEntry], stdout: &[u8]) -> Result
     Ok(())
 }
 
-/// `getent group nvstx-agent nvstx-admin nvstx-recovery nvstx-mdadmin` must give exactly the files' four entries
-/// (gid and member set).
+/// `getent group nvstx-agent nvstx-admin nvstx-recovery nvstx-mdadmin nvstx-svcadmit` must give exactly the files'
+/// five entries (gid and member set).
 pub(crate) fn cross_check_group(files: &[GroupEntry], stdout: &[u8]) -> Result<(), AccountError> {
     let text = std::str::from_utf8(stdout).map_err(|_| mismatch(AGENT_ACCOUNT))?;
     let nss = parse_group(text).map_err(|_| mismatch(AGENT_ACCOUNT))?;

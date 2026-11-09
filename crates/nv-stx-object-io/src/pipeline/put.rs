@@ -363,6 +363,10 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// B4: `Some` for an inline body ([`PutSession::begin_object`]): the bytes received so far; no record is written.
     inline: Option<Vec<u8>>,
     failed: bool,
+    /// BENCH ARM (A) 1-sync ONLY ([`PutSession::defer_single_record`]): the body's one record is gathered, never
+    /// written here; [`PutSession::finish_deferred`] hands it to the caller, which writes it after the verdict.
+    #[cfg(feature = "bench-object-meta")]
+    defer: bool,
 }
 
 impl<St: EncodedStore> core::fmt::Debug for PutSession<'_, St> {
@@ -507,6 +511,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             staging_lease,
             inline: None,
             failed: false,
+            #[cfg(feature = "bench-object-meta")]
+            defer: false,
         })
     }
 
@@ -562,8 +568,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         for payload in done {
             self.pending.push(payload);
             let cut = self.receipts.len().saturating_add(self.pending.len());
-            // SEAM-05 INV-IO-01: the body's last record is never left gathered (no StreamEnd finds it undurable)
+            // SEAM-05 INV-IO-01: the body's last record is never left gathered (no StreamEnd finds it undurable),
+            // except under the 1-sync bench arm, whose caller writes it after the verdict (`finish_deferred`)
             if (self.pending.len() >= self.batch || cut >= self.planned)
+                && !self.holds_record()
                 && let Err(e) = self.write_pending(ids).await
             {
                 self.failed = true;
@@ -571,6 +579,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the body's record is held for the caller (BENCH ARM (A) 1-sync only; always `false` otherwise).
+    fn holds_record(&self) -> bool {
+        #[cfg(feature = "bench-object-meta")]
+        return self.defer;
+        #[cfg(not(feature = "bench-object-meta"))]
+        false
     }
 
     /// Writes every gathered record in one `write_records` call (one `fdatasync`).
@@ -655,6 +671,279 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             receipts: self.receipts,
             inline: None,
         })
+    }
+}
+
+/// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): what writes a PUT's
+/// OBJECT_META record after its verdict, on the shared lane class its data records took (same store, scope,
+/// PROFILE_CONTEXT, security domain and staging lease; CP-014's small-record fan-out may pick another lane of it). The record's durability is the commit mark: a PUT whose verdict never passed
+/// has none, so recovery never replays it (INV-IO-02).
+#[cfg(feature = "bench-object-meta")]
+pub struct CommitLane<'s, St: EncodedStore> {
+    store: &'s St,
+    scope: StoreScope,
+    profile_context: Tlv,
+    security_domain: SecurityDomainId,
+    staging_lease: StagingLeaseId,
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<St: EncodedStore> core::fmt::Debug for CommitLane<'_, St> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CommitLane").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<'s, St: EncodedStore> PutSession<'s, St> {
+    /// [`Self::finish`], keeping the [`CommitLane`] of a body written as records on the shared lane (`None` for an
+    /// inline body or a stream-lane PUT, which keep the synchronous publication).
+    ///
+    /// # Errors
+    /// [`Self::finish`]'s.
+    pub fn finish_keeping_lane(self) -> Result<(PutReady, Option<CommitLane<'s, St>>), NvStxError> {
+        let lane = (self.inline.is_none() && self.stream.is_none()).then(|| CommitLane {
+            store: self.store,
+            scope: self.scope.clone(),
+            profile_context: self.profile_context.clone(),
+            security_domain: self.security_domain,
+            staging_lease: self.staging_lease,
+        });
+        Ok((self.finish()?, lane))
+    }
+
+    /// BENCH ARM (A) 1-sync ONLY: holds the body's record for the caller when the body is exactly one record on the
+    /// shared lane (not inline, no stream lane) and nothing is gathered or written yet. Returns whether it holds.
+    pub fn defer_single_record(&mut self) -> bool {
+        if self.inline.is_none()
+            && self.stream.is_none()
+            && self.planned == 1
+            && self.receipts.is_empty()
+            && self.pending.is_empty()
+        {
+            self.defer = true;
+        }
+        self.defer
+    }
+
+    /// BENCH ARM (A) 1-sync ONLY: [`Self::finish`] for a held record: the [`PutReady`] (no receipt yet) and the
+    /// [`DeferredRecord`] that writes it. `None` for the second when the session holds nothing (then this is
+    /// [`Self::finish_keeping_lane`]'s ready body).
+    ///
+    /// # Errors
+    /// [`Self::finish`]'s; `ERR_INTERNAL` when a held body is not exactly its one gathered record.
+    pub fn finish_deferred(
+        mut self,
+    ) -> Result<(PutReady, Option<DeferredRecord<'s, St>>), NvStxError> {
+        if !self.defer {
+            return self.finish().map(|r| (r, None));
+        }
+        if self.failed {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        let logical_length = self.cutter.finish()?;
+        let d = self.sha.finish();
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(d.as_ref());
+        let payload = self.pending.pop();
+        // SEAM-05 INV-IO-01: the one record is still in hand, so no receipt may exist yet
+        let (Some(payload), true, true) =
+            (payload, self.pending.is_empty(), self.receipts.is_empty())
+        else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        if u64::try_from(payload.len()).ok() != Some(logical_length) {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        Ok((
+            PutReady {
+                logical_length,
+                sha256,
+                receipts: Vec::new(),
+                inline: None,
+            },
+            Some(DeferredRecord {
+                lane: CommitLane {
+                    store: self.store,
+                    scope: self.scope,
+                    profile_context: self.profile_context,
+                    security_domain: self.security_domain,
+                    staging_lease: self.staging_lease,
+                },
+                payload,
+            }),
+        ))
+    }
+}
+
+/// BENCH ARM (A) 1-sync ONLY: a PUT's one record, held past its verdict ([`PutSession::finish_deferred`]).
+#[cfg(feature = "bench-object-meta")]
+pub struct DeferredRecord<'s, St: EncodedStore> {
+    lane: CommitLane<'s, St>,
+    payload: Vec<u8>,
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<St: EncodedStore> core::fmt::Debug for DeferredRecord<'_, St> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DeferredRecord")
+            .field("len", &self.payload.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<St: EncodedStore> DeferredRecord<'_, St> {
+    /// Writes the record, with `meta` (an encoded `ObjectMetaV1` whose carrier is this record) as its critical,
+    /// IN_AAD OBJECT_META TLV when `Some` (the early path: the commit mark rides the data's own `fdatasync`), or as a
+    /// plain data record when `None` (a fallback to the synchronous publication, which carries no mark). The receipt
+    /// comes after the `fdatasync` (INV-PF-11); [`PutReady::push_deferred_receipt`] adds it to the body.
+    ///
+    /// # Errors
+    /// The store's; `ERR_INTERNAL` for anything but exactly one receipt.
+    pub async fn write(
+        &self,
+        record_id: RecordId,
+        meta: Option<Vec<u8>>,
+    ) -> Result<DurabilityReceipt, NvStxError> {
+        let mut tlvs = vec![self.lane.profile_context.clone()];
+        if let Some(value) = meta {
+            tlvs.push(Tlv {
+                typ: nv_stx_format::object_meta::TLV_OBJECT_META,
+                flags: TLV_CRITICAL | TLV_IN_AAD,
+                value,
+            });
+        }
+        let records = [RecordWrite {
+            record_id,
+            kind: RecordKind::DataChunk,
+            security_domain: self.lane.security_domain,
+            representation: RAW,
+            logical_length: u64::try_from(self.payload.len())
+                .map_err(|_| refuse(err::ERR_INTERNAL))?,
+            payload: &self.payload,
+            tlvs: &tlvs,
+            staging_lease: self.lane.staging_lease,
+        }];
+        let mut receipts = self
+            .lane
+            .store
+            .write_records(
+                &self.lane.scope,
+                WriteBatch {
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: &records,
+                    stream: None,
+                },
+            )
+            .await?;
+        // SEAM-04 INV-PF-11: one receipt for the one record, after its fdatasync
+        match (receipts.pop(), receipts.is_empty()) {
+            (Some(r), true) if r.record_id == record_id => Ok(r),
+            _ => Err(refuse(err::ERR_INTERNAL)),
+        }
+    }
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl PutReady {
+    /// BENCH ARM (A) 1-sync ONLY: adds the held record's receipt once [`DeferredRecord::write`] returned it.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the body already has a receipt or is inline, or the receipt's length is not the body's.
+    pub fn push_deferred_receipt(&mut self, r: DurabilityReceipt) -> Result<(), NvStxError> {
+        if !self.receipts.is_empty()
+            || self.inline.is_some()
+            || r.logical_length != self.logical_length
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        self.receipts.push(r);
+        Ok(())
+    }
+
+    /// BENCH ARM (A) crash replay ONLY (`small-put-parity-replay.md` §5): the body of an answered 1-sync PUT rebuilt
+    /// from its blocks, with its verdict. `receipt` is the one record's, which CP-014 rebuilt from the verified record
+    /// (`XfsStore::scan_object_meta_blocking`); `logical_length` and `sha256` are what the record's OBJECT_META
+    /// recorded, the engine's own values at the PUT (INV-IO-19). The PUT's permit check (G12) ran before its answer, so
+    /// the verdict names no permit (zero; the publication reads only its commit, length and digest).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the receipt's length is not `logical_length`.
+    pub fn recovered(
+        commit_id: CommitId,
+        logical_length: u64,
+        sha256: [u8; 32],
+        receipt: DurabilityReceipt,
+    ) -> Result<(Self, PermitVerdict), NvStxError> {
+        if receipt.logical_length != logical_length {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        Ok((
+            Self {
+                logical_length,
+                sha256,
+                receipts: vec![receipt],
+                inline: None,
+            },
+            PermitVerdict {
+                commit_id,
+                permit_id: [0; 16],
+                actual_len: logical_length,
+                digest: sha256,
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<St: EncodedStore> CommitLane<'_, St> {
+    /// Writes one empty data record carrying `meta` (an encoded `nv_stx_format::object_meta::ObjectMetaV1`) as its
+    /// critical, IN_AAD `OBJECT_META` TLV, and returns its receipt once its `fdatasync` returned (INV-PF-11).
+    ///
+    /// # Errors
+    /// The store's; `ERR_INTERNAL` for anything but exactly one receipt.
+    pub async fn write_commit(
+        &self,
+        record_id: RecordId,
+        meta: Vec<u8>,
+    ) -> Result<DurabilityReceipt, NvStxError> {
+        let tlvs = [
+            self.profile_context.clone(),
+            Tlv {
+                typ: nv_stx_format::object_meta::TLV_OBJECT_META,
+                flags: TLV_CRITICAL | TLV_IN_AAD,
+                value: meta,
+            },
+        ];
+        let records = [RecordWrite {
+            record_id,
+            kind: RecordKind::DataChunk,
+            security_domain: self.security_domain,
+            representation: RAW,
+            logical_length: 0,
+            payload: &[],
+            tlvs: &tlvs,
+            staging_lease: self.staging_lease,
+        }];
+        let mut receipts = self
+            .store
+            .write_records(
+                &self.scope,
+                WriteBatch {
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: &records,
+                    stream: None,
+                },
+            )
+            .await?;
+        // SEAM-04 INV-PF-11: one receipt for the one record, after its fdatasync, or the commit mark is not durable
+        match (receipts.pop(), receipts.is_empty()) {
+            (Some(r), true) if r.record_id == record_id => Ok(r),
+            _ => Err(refuse(err::ERR_INTERNAL)),
+        }
     }
 }
 

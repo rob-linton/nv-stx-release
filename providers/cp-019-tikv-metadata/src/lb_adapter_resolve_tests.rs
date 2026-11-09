@@ -434,6 +434,8 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 &mut m,
                 &s,
                 ManifestPageKey {
+                    bucket: o.bucket,
+                    key: key.clone(),
                     manifest: ManifestId::from_bytes(MANIFEST).unwrap(),
                     page: 0,
                 }
@@ -448,6 +450,8 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 &mut m,
                 &s,
                 RecordDirectoryKey {
+                    bucket: o.bucket,
+                    key: key.clone(),
                     record: RecordId::from_bytes(id).unwrap(),
                 }
                 .encode_in(&s)
@@ -540,6 +544,71 @@ fn lb() -> ServiceInstanceRef {
         node: node(0x4C),
         role: ServiceRole::Lb,
     }
+}
+
+/// S4.6: ALLOW, the version's ObjectTags `0x15` row comes back as `LbReadPlan` field 16, in stored order, and an
+/// untagged version answers none. DENY: a row whose body names another version (another generation) under this
+/// version's key is refused malformed, never answered as this version's tags.
+#[test]
+fn a_versions_stored_tags_are_its_plans_field_16() {
+    use nv_stx_metadata::records::object_tags::{ObjectTags, Tag};
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let tags_key = ObjectTagsKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let body = |generation: u8| ObjectTags {
+        bucket: bucket().as_bytes().to_vec(),
+        key: KEY.to_vec(),
+        generation: vec![generation; 16],
+        tags: vec![
+            Tag {
+                key: b"env".to_vec(),
+                value: b"prod".to_vec(),
+            },
+            Tag {
+                key: b"team".to_vec(),
+                value: Vec::new(),
+            },
+        ],
+    };
+    let fx = fixture();
+    let untagged = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&untagged, &lb(), &req()).unwrap().tags.is_empty());
+
+    let mut m = store_with(&[object(a())]);
+    put(&mut m, &a(), tags_key.clone(), &body(0x77));
+    let ad = adapter(&fx, m);
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    let got: Vec<_> = p
+        .tags
+        .iter()
+        .map(|t| (t.key.as_slice(), t.value.as_slice()))
+        .collect();
+    assert_eq!(got, [(&b"env"[..], &b"prod"[..]), (&b"team"[..], &b""[..])]);
+
+    // the writer refuses such a row (its own key check), so it is laid down as stored bytes: generation 0x78's body
+    // under 0x77's key
+    let other_key = ObjectTagsKey {
+        bucket: bucket(),
+        key,
+        generation: gen_(0x78),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let mut m = store_with(&[object(a())]);
+    m.insert(
+        tags_key,
+        encode_owned(&a(), &other_key, &body(0x78)).unwrap(),
+    );
+    let ad = adapter(&fx, m);
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap_err(),
+        nv_stx_errors::md::MD_VALUE_MALFORMED
+    );
 }
 
 #[test]
@@ -1363,14 +1432,21 @@ fn assembled(
 
 /// The store holding `o` and the part pages `parts` under namespace A.
 fn store_with_parts(o: Obj, parts: Vec<(ManifestId, Vec<u8>)>) -> MemPolicyStore {
+    // D37 K2: the part pages sit in the assembled object's group
+    let bucket = o.bucket;
     let mut m = store_with(&[o]);
     for (manifest, bytes) in parts {
         put(
             &mut m,
             &a(),
-            ManifestPageKey { manifest, page: 0 }
-                .encode_in(&a())
-                .unwrap(),
+            ManifestPageKey {
+                bucket,
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                manifest,
+                page: 0,
+            }
+            .encode_in(&a())
+            .unwrap(),
             &ManifestPageBody::new(bytes).unwrap(),
         );
     }
@@ -1918,6 +1994,14 @@ fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
     }
     .encode_in(&a())
     .unwrap();
+    // S4.6: the version's ObjectTags row, which the GET's plan reads (absent here: an untagged version)
+    let tags = ObjectTagsKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
     let later = PolicyStripeKey {
         scope: StripeScope::Namespace,
         stripe: 5,
@@ -1949,13 +2033,16 @@ fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
         8,
         Box::new(move |reads| *sink.lock().unwrap() = Some(keys_of(reads))),
     );
-    for k in [version.clone(), row.clone(), later.clone()] {
+    for k in [version.clone(), row.clone(), tags.clone(), later.clone()] {
         run(pf.get(k)).unwrap();
     }
     assert_eq!(m.trips(), 3, "two rounds and one serial read");
     drop(pf);
     let recorded = log.lock().unwrap().clone().unwrap().unwrap();
-    assert_eq!(recorded, vec![version.clone(), row.clone(), later.clone()]);
+    assert_eq!(
+        recorded,
+        vec![version.clone(), row.clone(), tags.clone(), later.clone()]
+    );
 
     // the repeat GET: the recorded keys join round 1, and nothing else is read
     let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
@@ -1970,7 +2057,7 @@ fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
     ))
     .unwrap();
     assert_eq!(m.trips(), 4, "one round");
-    for k in [version, row, later] {
+    for k in [version, row, tags, later] {
         run(pf.get(k)).unwrap();
     }
     assert_eq!(m.trips(), 4, "every read is a cache hit");

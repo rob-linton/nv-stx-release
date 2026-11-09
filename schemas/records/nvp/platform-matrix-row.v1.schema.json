@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/records/nvp/platform-matrix-row.v1.schema.json",
+  "title": "nv-stx platform matrix row v1, JSON instance form (SEAM-26 §3.13)",
+  "x-nv-stx-seam": "SEAM-26",
+  "x-nv-stx-seam-version": "1.0",
+  "description": "One row of the platform compatibility and qualification matrix. Shape only; the rules are crates/nv-stx-platform/src/matrix.rs PlatformMatrixRow::check: row_id is the SHA-256 over the canonical CBOR of `dimensions` (integer keys 1..=31 in field order, INV-NVP-11); Qualified needs a physical evidence link per claim and an approval, and a development row never satisfies a production claim (INV-NVP-10). Golden vectors: fixtures/platform-matrix-row/v1 (tools/fixture-ref/nvp_matrix_row.py).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "row_id", "slug", "version", "class", "dimensions", "claims", "status", "evidence", "limitations", "approved_by"],
+  "properties": {
+    "schema": {"const": "nv-stx.platform.matrix-row/1"},
+    "row_id": {"$ref": "#/$defs/hex64"},
+    "slug": {"type": "string", "pattern": "^[a-z0-9.-]{1,64}$"},
+    "version": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+    "class": {"enum": ["development", "production"]},
+    "dimensions": {"$ref": "#/$defs/dimensions"},
+    "claims": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+    "status": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["state"], "properties": {"state": {"enum": ["draft", "measured", "qualified"]}}},
+        {"type": "object", "additionalProperties": false, "required": ["state", "by"], "properties": {"state": {"const": "superseded"}, "by": {"$ref": "#/$defs/hex64"}}},
+        {"type": "object", "additionalProperties": false, "required": ["state", "reason"], "properties": {"state": {"const": "withdrawn"}, "reason": {"type": "string", "minLength": 1, "maxLength": 256}}}
+      ]
+    },
+    "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence_link"}},
+    "limitations": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+    "approved_by": {
+      "type": "array",
+      "items": {"type": "object", "additionalProperties": false, "required": ["by", "date"],
+                "properties": {"by": {"type": "string", "minLength": 1, "maxLength": 128}, "date": {"$ref": "#/$defs/date"}}}
+    }
+  },
+  "$defs": {
+    "hex64": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+    "text": {"type": "string", "minLength": 1, "maxLength": 256},
+    "opt_text": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/text"}]},
+    "artifact_digest": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}]},
+    "evidence_link": {
+      "type": "object", "additionalProperties": false,
+      "required": ["claim", "run_record", "scenarios", "uri", "date", "physical"],
+      "properties": {
+        "claim": {"type": "string", "minLength": 1, "maxLength": 128},
+        "run_record": {"$ref": "#/$defs/hex64"},
+        "scenarios": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "uri": {"oneOf": [{"type": "null"}, {"type": "string", "minLength": 1, "maxLength": 512}]},
+        "date": {"$ref": "#/$defs/date"},
+        "physical": {"type": "boolean"}
+      }
+    },
+    "dimensions": {
+      "type": "object", "additionalProperties": false,
+      "required": ["client_system", "gpu", "client_nic", "cuda", "cuobject_client", "cuobject_server", "nixl", "ucx",
+                   "bf_generation", "bf_sku", "execution_mode", "firmware", "bfb", "bf_release", "doca", "os", "kernel",
+                   "glibc", "xfs", "metadata", "crypto_providers", "switch_config", "fabric", "placement_profile",
+                   "storage_topology", "deployment_mode", "nv_stx_release", "plugin_bundle", "integrations",
+                   "vendor_pins_profile", "resource_preset"],
+      "properties": {
+        "client_system": {"oneOf": [{"type": "null"}, {"type": "object", "additionalProperties": false, "required": ["system", "cpu", "os"],
+                          "properties": {"system": {"$ref": "#/$defs/text"}, "cpu": {"$ref": "#/$defs/text"}, "os": {"$ref": "#/$defs/text"}}}]},
+        "gpu": {"$ref": "#/$defs/opt_text"},
+        "client_nic": {"$ref": "#/$defs/opt_text"},
+        "cuda": {"$ref": "#/$defs/opt_text"},
+        "cuobject_client": {"$ref": "#/$defs/opt_text"},
+        "cuobject_server": {"$ref": "#/$defs/opt_text"},
+        "nixl": {"$ref": "#/$defs/opt_text"},
+        "ucx": {"$ref": "#/$defs/opt_text"},
+        "bf_generation": {"enum": ["bf3", "bf4", "bf4_stx"]},
+        "bf_sku": {"type": "object", "additionalProperties": false, "required": ["part_number", "psid"],
+                   "properties": {"part_number": {"$ref": "#/$defs/text"}, "psid": {"$ref": "#/$defs/text"}}},
+        "execution_mode": {"oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"enum": ["dpu", "nic_mode"]}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "name"], "properties": {"kind": {"const": "other"}, "name": {"type": "string", "pattern": "^[ -~]{1,32}$"}}}
+        ]},
+        "firmware": {"$ref": "#/$defs/text"},
+        "bfb": {"$ref": "#/$defs/text"},
+        "bf_release": {"$ref": "#/$defs/text"},
+        "doca": {"$ref": "#/$defs/text"},
+        "os": {"$ref": "#/$defs/text"},
+        "kernel": {"$ref": "#/$defs/text"},
+        "glibc": {"$ref": "#/$defs/text"},
+        "xfs": {"$ref": "#/$defs/text"},
+        "metadata": {"type": "object", "additionalProperties": false, "required": ["tikv", "pd", "client"],
+                     "properties": {"tikv": {"$ref": "#/$defs/text"}, "pd": {"$ref": "#/$defs/text"}, "client": {"$ref": "#/$defs/text"}}},
+        "crypto_providers": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+        "switch_config": {"oneOf": [{"type": "null"}, {"type": "object", "additionalProperties": false, "required": ["model", "os", "fabric_profile"],
+                          "properties": {"model": {"$ref": "#/$defs/text"}, "os": {"$ref": "#/$defs/text"}, "fabric_profile": {"$ref": "#/$defs/text"}}}]},
+        "fabric": {"enum": ["rocev2", "infiniband", "none"]},
+        "placement_profile": {"$ref": "#/$defs/text"},
+        "storage_topology": {"oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["kind", "model", "count"],
+           "properties": {"kind": {"const": "dpu_owned_nvme"}, "model": {"$ref": "#/$defs/text"}, "count": {"type": "integer", "minimum": 0, "maximum": 4294967295}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "transport", "capacity"],
+           "properties": {"kind": {"const": "host_exported_dev_only"}, "transport": {"$ref": "#/$defs/text"}, "capacity": {"$ref": "#/$defs/text"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "none"}}}
+        ]},
+        "deployment_mode": {"oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "systemd"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "version"], "properties": {"kind": {"const": "dpf"}, "version": {"$ref": "#/$defs/text"}}}
+        ]},
+        "nv_stx_release": {"$ref": "#/$defs/artifact_digest"},
+        "plugin_bundle": {"$ref": "#/$defs/artifact_digest"},
+        "integrations": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["id", "descriptor_version"],
+                         "properties": {"id": {"$ref": "#/$defs/text"}, "descriptor_version": {"$ref": "#/$defs/text"}}}},
+        "vendor_pins_profile": {"$ref": "#/$defs/text"},
+        "resource_preset": {"$ref": "#/$defs/text"}
+      }
+    }
+  }
+}

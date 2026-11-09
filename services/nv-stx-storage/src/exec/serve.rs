@@ -23,7 +23,8 @@ use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
-    create_bucket, delete_bucket, put_bucket_policy,
+    PutBucketVersioningRequest, create_bucket, delete_bucket, put_bucket_policy,
+    put_bucket_versioning,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
@@ -46,6 +47,7 @@ use nv_stx_object_io::pipeline::multipart::{
 };
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
+use nv_stx_object_io::pipeline::tagging::{TagsRequest, write_tags};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -69,6 +71,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
+use super::index_feed::{INDEX_TICK, IndexFeed};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -118,6 +121,17 @@ fn relay_band(relay: bool, served: u64) -> Egress {
     }
 }
 
+/// R-E read-into-slot: whether a GET the band relays (`relay`) stays relayed on a session with a slot ledger
+/// (`ledger`). With a ledger only slot mode relays (a handed-off slot refuses the copy path's write until the ledger
+/// takes it back); any other GET there is served inline and announced (`(false, true)`). Without a ledger nothing
+/// changes.
+fn ledger_egress(relay: bool, ledger: bool, slot_mode: bool) -> (bool, bool) {
+    match (relay, ledger, slot_mode) {
+        (true, true, false) => (false, true),
+        _ => (relay, false),
+    }
+}
+
 /// (operator q44 R-E) One GET window over the session's relay pool: waits for the lb's grant of window `seq` (its
 /// `WindowGrant` entries arrive in window order, ahead of the windows they open), copies `chunk` into that slot, then
 /// posts `WindowPosted` naming the slot. Storage never writes a slot it was not granted for this window (SEAM-09
@@ -134,9 +148,14 @@ fn relay_window(
     chunk: &[u8],
     crc32c: u32,
 ) -> Result<(), &'static str> {
+    // the slot-size knob: the session's pool bounds every window and post
+    let slot_size = io
+        .relay()
+        .and_then(|p| u32::try_from(p.slot_size()).ok())
+        .ok_or("no relay pool")?;
     while grants.is_empty() {
         let ev = io.recv_event().map_err(|_| "the stream ended")?;
-        nv_stx_rpc::exec::validate_relay_event(&ev)
+        nv_stx_rpc::exec::validate_relay_event(&ev, slot_size)
             .map_err(|_| "a relay event outside its shape")?;
         match ev.event {
             Some(px::stream_event::Event::WindowGrant(g)) => {
@@ -176,11 +195,81 @@ fn relay_window(
     }
 }
 
+/// (R-E) Whether each read-into-slot GET logs its probe line (read wait, grant wait, peak reads in flight) at INFO:
+/// `NVSTX_GET_PROBE=1`, read once per process. Off, nothing is logged per GET (D36: no per-GET INFO).
+fn get_probe() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("NVSTX_GET_PROBE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// (R-E read-into-slot) Takes one relay event of a slot-mode GET: every entry of a `WindowGrant` names the next window
+/// in order and a slot of the session's pool; its slot goes to the GET, and its reference is kept for that window's
+/// post. Storage writes a slot only through a lease of a slot granted here (SEAM-09 INV-TR-05).
+///
+/// # Errors
+/// The rule broken: the event's shape, another event, a grant out of window order, a malformed reference, a slot the
+/// pool does not have.
+fn take_grants(
+    ev: px::StreamEvent,
+    slot_size: u32,
+    slots: usize,
+    next_grant: &mut u32,
+    refs: &mut std::collections::VecDeque<Vec<u8>>,
+    get: &mut nv_stx_object_io::pipeline::get::GetSession,
+) -> Result<(), &'static str> {
+    nv_stx_rpc::exec::validate_relay_event(&ev, slot_size)
+        .map_err(|_| "a relay event outside its shape")?;
+    let Some(px::stream_event::Event::WindowGrant(g)) = ev.event else {
+        return Err("an event other than a WindowGrant on a LocalRelay GET");
+    };
+    for e in g.grants {
+        if e.window_seq != *next_grant {
+            return Err("a grant out of window order");
+        }
+        let r = nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&e.remote_window)
+            .ok_or("a slot reference")?;
+        if usize::try_from(r.slot).map_or(true, |s| s >= slots) {
+            return Err("a slot outside the pool");
+        }
+        get.grant_slot(r.slot);
+        refs.push_back(e.remote_window);
+        *next_grant = next_grant.wrapping_add(1);
+    }
+    Ok(())
+}
+
 fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
-    plan.and_then(|p| usize::try_from(p.window_size).ok())
-        .unwrap_or(WINDOW_BYTES)
-        .min(io.max_window())
-        .max(1)
+    inline_window(
+        plan.and_then(|p| usize::try_from(p.window_size).ok()),
+        io.max_window(),
+        pow2_window(),
+    )
+}
+
+/// (D36) Whether a GET's inline window is rounded down to a power of two ([`inline_window`]): on by default (XO GO,
+/// 9 November 2026, after the x86 A/B); `NVSTX_GET_POW2_WINDOW=0`, read once per process, turns it off.
+fn pow2_window() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("NVSTX_GET_POW2_WINDOW").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+/// The inline window of a GET: the plan's `window_size` (else [`WINDOW_BYTES`]) at most the session's window cap
+/// (`cap`), never 0, and with `pow2` rounded down to a power of two. A record read is a power-of-two lease and every
+/// `check_block_size` is a power of two (SEAM-04 §3.22, 4 KiB..=1 MiB), so a power-of-two window at least the check
+/// block starts and ends each piece of a lease on its check blocks, and the piece's CRC-32C is derived from the
+/// record's table CRCs (`wire_crc32c`) with no second pass over the bytes. The cap is min(agreed body bound, packet
+/// cap) − 64 (425 864 B on a stock host's 212 992 `wmem_max`), so a relay GET outside the band, served inline at its
+/// 1 MiB plan, took that second pass on every piece, and each window waited on more than one packet.
+fn inline_window(plan: Option<usize>, cap: usize, pow2: bool) -> usize {
+    let w = plan.unwrap_or(WINDOW_BYTES).min(cap).max(1);
+    if pow2 {
+        1usize << (usize::BITS - 1 - w.leading_zeros())
+    } else {
+        w
+    }
 }
 /// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
 const PAYLOAD_TTL_MS: u32 = 10_000;
@@ -348,6 +437,13 @@ pub(crate) struct ExecHost {
     committed: Option<Arc<CommittedFeed>>,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
     gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
+    /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
+    /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
+    index: Option<Arc<IndexFeed>>,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
+    /// ([`ExecHost::with_bench`]); `None` in every other start.
+    #[cfg(feature = "bench-ack-before-publish")]
+    bench: Option<Arc<super::bench_ack::BenchAck>>,
 }
 
 impl ExecHost {
@@ -410,7 +506,23 @@ impl ExecHost {
             gate_package: None,
             committed: None,
             gate_buckets: None,
+            index: None,
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: None,
         }
+    }
+
+    /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
+    /// `object.committed` event with its version, and a background thread writes the built-in content-type index's
+    /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
+    pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
+        if enabled {
+            let index = Arc::new(IndexFeed::default());
+            spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
+            self.index = Some(index);
+            tracing::info!("exec: the content_type index consumer runs");
+        }
+        self
     }
 
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
@@ -448,6 +560,122 @@ impl ExecHost {
         self.gate_package = Some(package);
         self.gate_buckets = buckets;
         self
+    }
+
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `bench` is the start's `bench_ack::gate` outcome; `Some` answers eligible PUTs
+    /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
+        self.bench = bench;
+        self
+    }
+
+    /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
+    /// another, on the calling thread (it blocks on the runtime).
+    ///
+    /// Answers the namespaces of the pool (the lock sweep's scopes).
+    ///
+    /// # Errors
+    /// A scan, read or replay failure (the data path is then never served).
+    #[cfg(feature = "bench-object-meta")]
+    fn bench_replay(
+        &self,
+        store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+        allocations: &[Allocation],
+        upto: Option<u64>,
+    ) -> Result<Vec<NamespaceScope>, NvStxError> {
+        use super::bench_replay::{MdReplay, deadline, replay_namespace};
+        use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+        use nv_stx_kernel::ids::{self, Storage};
+        use nv_stx_types::id::{
+            AuditEventKind, BucketId, IdEntropy, NamespaceId, OutboxEventKind, ScopedCapabilityId,
+            TenantId,
+        };
+        let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
+        let mut entropy = super::entropy::OsEntropy::new();
+        // the scan's READ scope and the publication's CP-017 handoff name one capability of this replay
+        let mut cap = [0u8; 16];
+        entropy.fill(&mut cap).map_err(internal)?;
+        let mut scopes: Vec<NamespaceScope> = Vec::new();
+        for a in allocations {
+            let scope = NamespaceScope {
+                tenant: TenantId::from_bytes(a.tenant).map_err(internal)?,
+                namespace: NamespaceId::from_bytes(a.namespace).map_err(internal)?,
+            };
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+            let read = StoreScope {
+                capability: ScopedCapabilityId::from_bytes(cap).map_err(internal)?,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                allocation: AllocationId::from_bytes(a.id).map_err(internal)?,
+                allocation_generation: a.generation,
+                ops: StoreOps::READ,
+                writer_epoch: None,
+            };
+            let scan_started = std::time::Instant::now();
+            let metas = store.scan_object_meta_blocking(&read)?;
+            let scan_ms = scan_started.elapsed().as_millis();
+            if metas.is_empty() {
+                continue;
+            }
+            let mut buckets: Vec<BucketId> = metas
+                .iter()
+                .filter_map(|(m, _)| BucketId::from_bytes(m.bucket).ok())
+                .collect();
+            buckets.sort_unstable();
+            buckets.dedup();
+            let live = self
+                .rt
+                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
+            let port = MdReplay {
+                meta: self.meta.clone(),
+                publisher: super::route_put::MdBackground {
+                    meta: self.meta.clone(),
+                    reclaim: Arc::clone(&self.reclaim),
+                    cap,
+                    sealer: Arc::clone(&self.sealer),
+                    feed: self.committed.clone(),
+                    index: self.index.clone(),
+                },
+                rt: self.rt.clone(),
+                upto,
+            };
+            let found = metas.len();
+            let replay_started = std::time::Instant::now();
+            let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
+            let n = replay_namespace(
+                &port,
+                &live,
+                metas,
+                &deadline,
+                &mut || {
+                    Ok((
+                        ids::mint::<Storage, AuditEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                    ))
+                },
+                &mut wait,
+            )?;
+            tracing::warn!(
+                namespace = %scope.namespace,
+                found,
+                scan_ms,
+                replay_ms = replay_started.elapsed().as_millis(),
+                published = n.published,
+                current = n.current,
+                fast = n.fast,
+                superseded = n.superseded,
+                settled = n.settled,
+                refused = n.refused,
+                withdrawn = n.withdrawn,
+                "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+            );
+        }
+        Ok(scopes)
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -529,6 +757,65 @@ impl DataSink for ExecHost {
             }
             _ => (None, Vec::new()),
         };
+        // BENCH ARM (A) ONLY: the crash replay of answered PUTs whose publication never committed, before the data
+        // path serves anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed)
+        #[cfg(feature = "bench-object-meta")]
+        if self.bench.as_ref().is_some_and(|b| b.object_meta()) {
+            // both run on their own thread: this one is inside the runtime, where `block_on` panics
+            let replayed = std::thread::scope(|s| {
+                s.spawn(|| {
+                    // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
+                    // see locks of transactions begun before this start (a crashed process's); the replay settles
+                    // them first (#94 lockwait run), the sweep thread below reports what is left
+                    let upto = self
+                        .rt
+                        .block_on(self.meta.authority().bed_timestamp())
+                        .map_err(|e| {
+                            tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
+                        })
+                        .ok();
+                    let scopes = self.bench_replay(pool.store(), &allocations, upto)?;
+                    Ok::<_, NvStxError>((scopes, upto))
+                })
+                .join()
+                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
+            });
+            let (scopes, upto) = match replayed {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(
+                        code = %e.code(),
+                        "BENCH REPLAY: the crash replay failed; no Dispatch or META read is served (fail closed)"
+                    );
+                    return;
+                }
+            };
+            // R4: only now do META reads (LIST, ResolveRead) stop refusing
+            if let Some(b) = self.bench.as_ref() {
+                b.mark_replayed();
+            }
+            // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
+            // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
+            // what is left (live, unexpired locks only, never rolled back)
+            if let Some(upto) = upto {
+                let (meta, rt) = (self.meta.clone(), self.rt.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("bench-lock-sweep".into())
+                    .spawn(move || {
+                        use super::bench_replay::{SWEEP_SETTLE, lock_sweep};
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "start");
+                        }
+                        std::thread::sleep(SWEEP_SETTLE);
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "settled");
+                        }
+                    });
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "BENCH REPLAY: no lock sweep (thread)");
+                }
+            }
+        }
         tracing::info!(
             allocations = allocations.len(),
             "exec: data path ready (pilot)"
@@ -665,6 +952,24 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
     }
 }
 
+/// S4.2 slice (d): the content-type index consumer's thread, one pass every [`INDEX_TICK`] for the life of the process.
+/// It blocks this thread only, never a request.
+fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
+    let spawned = std::thread::Builder::new()
+        .name("md-index-ct".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(INDEX_TICK);
+                rt.block_on(index.run_once(meta.authority()));
+                // S4.2 (d): then the backfill of the buckets the consumer left Building (INV-MD-28)
+                rt.block_on(index.backfill_once(meta.authority()));
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!("exec: the content_type index thread did not start; no entry is written");
+    }
+}
+
 /// WP-D0-13 task 6: the reclaimer's thread, one pass every [`Reclaimer::tick`] for the life of the process (bed only).
 fn spawn_reclaimer(
     reclaim: Arc<Reclaimer>,
@@ -772,6 +1077,10 @@ fn authorized_peer(
 }
 
 impl ExecServe for ExecHost {
+    fn spans(&self) -> Option<Arc<super::spans::ExecSpans>> {
+        Some(Arc::clone(&self.spans))
+    }
+
     fn open(
         self: Arc<Self>,
         lb: LbExecPeer,
@@ -1121,14 +1430,19 @@ impl SessionExec {
         // operator q44 R-E, the size band (XO ruling (ii), 8 November 2026): a LocalRelay GET is relayed only for a
         // served length in RELAY_BAND, where the relay wins; any other length is served inline, announced in
         // `Accepted.served_inline` before any window (INV-RPC-04)
+        let inline_window = window;
         let (relay, window, served_inline) = match relay_band(relay, meta.range.len()) {
-            Egress::Relay => (true, nv_stx_transport::local_ipc::relay::SLOT_SIZE, false),
+            // one window per slot of the session's bound pool (the slot-size knob)
+            Egress::Relay => match io.relay().map(|p| p.slot_size()) {
+                Some(size) => (true, size, false),
+                None => (false, window, false),
+            },
             Egress::Inline { declined } => (false, window, declined),
         };
         let Some(token) = payload_token() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
-        let accepted = px::Accepted {
+        let mut accepted = px::Accepted {
             exec: Some(self.execution_ref(a)),
             commit_id: Vec::new(),
             windows: Vec::new(),
@@ -1158,6 +1472,9 @@ impl SessionExec {
                         value: value.clone(),
                     })
                     .collect(),
+                // S4.6: the version's stored tag count (ObjectTags 0x15), from the same snapshot; the lb renders
+                // x-amz-tagging-count when above 0
+                tag_count: head.tag_count,
                 served: (!whole).then(|| px::ByteRange {
                     start: meta.range.start(),
                     end_exclusive: meta.range.end_exclusive(),
@@ -1170,6 +1487,16 @@ impl SessionExec {
             }),
             served_inline,
         };
+        // (after the head's last borrow of `get`: binding the slots needs it mutably)
+        // R-E read-into-slot (XO, 8 November 2026; SEAM-09 :345 ownership handoff): a relayed whole-object GET whose every
+        // read fits one slot of the session's ledger is read straight into the slots the lb grants, verified there, and
+        // handed off. A session with a ledger never copies into a slot (a slot it handed off refuses
+        // `RelayPool::write` until the ledger takes it back), so any other relayed GET on it is served inline, announced
+        // in `Accepted.served_inline`; a session without one copies its verified leases into the slots as before
+        let slot_mode = relay && whole && io.relay_slots().is_some_and(|p| get.bind_slots(p));
+        let (relay, declined) = ledger_egress(relay, io.relay_slots().is_some(), slot_mode);
+        accepted.served_inline |= declined;
+        let window = if relay { window } else { inline_window };
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
@@ -1178,39 +1505,165 @@ impl SessionExec {
         let mut sent: u64 = 0;
         // operator q44 R-E: the slots the lb granted this stream and storage has not yet written, in window order
         let mut grants = std::collections::VecDeque::new();
-        loop {
-            let t = super::spans::Timer::start();
-            let next = rt.block_on(get.next());
-            if let Some(r) = &next {
-                t.end("cp014.read", r.is_ok());
-            }
-            let lease = match next {
-                None => break,
-                Some(Ok(l)) => l,
-                Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
-            };
-            for (i, chunk) in lease.view().chunks(window).enumerate() {
-                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
-                // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
-                let crc32c = get
-                    .wire_crc32c(i.saturating_mul(window), chunk.len())
-                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
-                if relay {
-                    // operator q44 R-E: copied once, from the lease into the slot granted for this window
-                    if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
-                        tracing::warn!(rule = r, seq, "exec: a LocalRelay GET window refused");
+        if slot_mode {
+            let probe = get_probe();
+            let started = std::time::Instant::now();
+            let (mut read_wait, mut grant_wait, mut peak) =
+                (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
+            let slot_size = io
+                .relay()
+                .and_then(|p| u32::try_from(p.slot_size()).ok())
+                .unwrap_or(0);
+            let slots = io.relay().map_or(0, |p| p.slots());
+            // the slot references granted, in window order, and the next window a grant must name
+            let mut refs: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+            let mut next_grant: u32 = 0;
+            loop {
+                // every grant that has arrived, without waiting
+                loop {
+                    match io.try_recv_event() {
+                        Ok(Some(ev)) => {
+                            if let Err(r) = take_grants(
+                                ev,
+                                slot_size,
+                                slots,
+                                &mut next_grant,
+                                &mut refs,
+                                &mut get,
+                            ) {
+                                tracing::warn!(
+                                    rule = r,
+                                    seq,
+                                    "exec: a LocalRelay GET grant refused"
+                                );
+                                return code(
+                                    RpcStatus::ProtocolViolation,
+                                    err::ERR_MALFORMED_MESSAGE,
+                                );
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST),
+                    }
+                }
+                // nothing can be read until the lb grants another slot: wait for its grant
+                if get.starved() {
+                    let waited = std::time::Instant::now();
+                    let ev = match io.recv_event() {
+                        Ok(ev) => ev,
+                        Err(_) => return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST),
+                    };
+                    grant_wait += waited.elapsed();
+                    if let Err(r) =
+                        take_grants(ev, slot_size, slots, &mut next_grant, &mut refs, &mut get)
+                    {
+                        tracing::warn!(rule = r, seq, "exec: a LocalRelay GET grant refused");
                         return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
                     }
-                } else if !io.send_window(seq, offset, chunk, crc32c) {
-                    // sent from the lease's bytes, with no copy (StreamIo::send_window)
+                    continue;
+                }
+                peak = peak.max(get.in_flight());
+                let t = super::spans::Timer::start();
+                let reading = std::time::Instant::now();
+                let next = rt.block_on(get.next());
+                read_wait += reading.elapsed();
+                if let Some(r) = &next {
+                    t.end("cp014.read", r.is_ok());
+                }
+                let lease = match next {
+                    None => break,
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                };
+                // a whole-object window is a whole record or a whole-record piece: its bytes start at the slot's start
+                let view_len = lease.view().len();
+                let (Ok(len), Some(slot_ref)) = (u32::try_from(view_len), refs.pop_front()) else {
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                };
+                if lease.buf().offset() != 0 || len == 0 || len > slot_size {
+                    tracing::warn!(
+                        offset = lease.buf().offset(),
+                        len,
+                        "exec: a read-into-slot window does not start its slot"
+                    );
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                }
+                // S6.9 / q44 R-D: the window's CRC-32C from the table CRCs its bytes were just verified against in the slot,
+                // or the hardware CRC of those verified bytes; checked before the post, never by the lb on this hop
+                let crc32c = get
+                    .wire_crc32c(0, view_len)
+                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(lease.view()));
+                // SEAM-09 INV-TR-05: :345 ownership handoff (XO ruling 8 Nov): the verified slot becomes the lb's
+                // before it is posted; storage holds no lease of it and cannot write it until the lb grants it again
+                let index = lease.hand_off();
+                if nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&slot_ref)
+                    .is_none_or(|r| r.slot != index)
+                {
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                }
+                let posted = px::StreamEvent {
+                    event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                        seq,
+                        logical_offset: offset,
+                        len,
+                        window: slot_ref,
+                        crc32c,
+                    })),
+                };
+                if !io.send_event(posted) {
                     return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
                 }
                 seq = seq.wrapping_add(1);
                 offset = offset.saturating_add(u64::from(len));
                 sent = sent.saturating_add(u64::from(len));
             }
-            lease.release();
+            if probe {
+                tracing::info!(
+                    bytes = sent,
+                    windows = seq,
+                    total_us = started.elapsed().as_micros() as u64,
+                    read_wait_us = read_wait.as_micros() as u64,
+                    grant_wait_us = grant_wait.as_micros() as u64,
+                    in_flight_peak = peak,
+                    "exec: read-into-slot GET (probe)"
+                );
+            }
+        }
+        if !slot_mode {
+            loop {
+                let t = super::spans::Timer::start();
+                let next = rt.block_on(get.next());
+                if let Some(r) = &next {
+                    t.end("cp014.read", r.is_ok());
+                }
+                let lease = match next {
+                    None => break,
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                };
+                for (i, chunk) in lease.view().chunks(window).enumerate() {
+                    let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                    // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
+                    // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
+                    let crc32c = get
+                        .wire_crc32c(i.saturating_mul(window), chunk.len())
+                        .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
+                    if relay {
+                        // operator q44 R-E: copied once, from the lease into the slot granted for this window
+                        if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
+                            tracing::warn!(rule = r, seq, "exec: a LocalRelay GET window refused");
+                            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+                        }
+                    } else if !io.send_window(seq, offset, chunk, crc32c) {
+                        // sent from the lease's bytes, with no copy (StreamIo::send_window)
+                        return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+                    }
+                    seq = seq.wrapping_add(1);
+                    offset = offset.saturating_add(u64::from(len));
+                    sent = sent.saturating_add(u64::from(len));
+                }
+                lease.release();
+            }
         }
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
@@ -1259,6 +1712,7 @@ impl SessionExec {
             Some(&self.host.failpoints),
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
+            self.host.index.as_deref(),
         );
         let args = PutArgs {
             session: &self.session,
@@ -1275,6 +1729,25 @@ impl SessionExec {
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
+            // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: self
+                .host
+                .bench
+                .as_ref()
+                .map(|ack| super::bench_ack::BenchPut {
+                    ack: Arc::clone(ack),
+                    publisher: Arc::new(super::route_put::MdBackground {
+                        meta: self.host.meta.clone(),
+                        reclaim: Arc::clone(&self.host.reclaim),
+                        cap,
+                        sealer: Arc::clone(&self.host.sealer),
+                        feed: self.host.committed.clone(),
+                        index: self.host.index.clone(),
+                    }),
+                    live: Some(Arc::clone(&self.host.reclaim)),
+                    rt: self.host.rt.clone(),
+                }),
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -1350,6 +1823,13 @@ impl SessionExec {
                     nv_stx_kernel::authority::op::DELETE_BUCKET_POLICY => {
                         self.put_bucket_policy(&md_scope, *bucket, OWNER_ONLY_POLICY)
                     }
+                    nv_stx_kernel::authority::op::PUT_BUCKET_VERSIONING => self
+                        .put_bucket_versioning(
+                            &md_scope,
+                            *bucket,
+                            &t.document,
+                            super::versioning::installed(),
+                        ),
                     _ => self.delete_bucket(&md_scope, *bucket),
                 };
             }
@@ -1534,6 +2014,71 @@ impl SessionExec {
         }
     }
 
+    /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
+    /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
+    /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
+    /// stores the state the provider admitted against the record read for update. No build installs one yet.
+    fn put_bucket_versioning(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        document: &[u8],
+        provider: Option<&dyn nv_stx_extension_api::version_lifecycle::VersionLifecycleProvider>,
+    ) -> proto::ResponseEnvelope {
+        let decider = match super::versioning::decider(provider) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(code = %e.code(), "exec: bucket versioning refused (provider)");
+                return failure(RpcStatus::Failed, &e);
+            }
+        };
+        // `validate_target` admitted only the two states; anything else here is a structure fault
+        let Some(to) = super::versioning::requested(document) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = PutBucketVersioningRequest {
+            scope: md_scope,
+            bucket,
+            to,
+            commit_id,
+        };
+        let admit = |from, to| {
+            decider.admit_change(
+                super::versioning::state_of(from),
+                super::versioning::state_of(to),
+            )
+        };
+        match self.host.rt.block_on(put_bucket_versioning(
+            self.host.meta.authority(),
+            &req,
+            &admit,
+        )) {
+            Ok(_) => {
+                tracing::info!("exec: bucket versioning committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                            bucket: bucket.as_bytes().to_vec(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused");
+                failure(status, &e)
+            }
+        }
+    }
+
     /// PILOT (XO ruling R2): the unary key DELETE. object-io's `delete_current` removes the head and its version rows in
     /// one transaction, only on an unversioned bucket and only while the head still names `generation`, under a fresh
     /// storage-minted `CommitId`. Refusals: a versioned bucket `ERR_UNSUPPORTED` (8); another generation current
@@ -1653,6 +2198,79 @@ impl SessionExec {
             }
         }
     }
+
+    /// S4.6 tagging slice 2: the unary PutObjectTagging or DeleteObjectTagging. object-io's `write_tags` replaces or
+    /// removes the tag set of `generation` in one transaction, only while the head still names it, under a fresh
+    /// storage-minted `CommitId`; it is answered `Committed` as a DELETE is (no etag, no version ID). Refusals: another
+    /// generation current `IO_PUBLISH_CONFLICT` (the lb re-resolves); no head, or a delete marker, `IO_NOT_FOUND`. An
+    /// undetermined commit is answered as it failed (no reconcile in the pilot; a retried tag write is idempotent).
+    fn tag_write(
+        &mut self,
+        a: &Admitted,
+        t: &px::MetadataTarget,
+        generation: InternalGenerationId,
+    ) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // validate_target ran the tag-set rule on a PUT's tags and refused tags on a DELETE; the ObjectTags body codec
+        // applies the rule once more at encode
+        let tags: Vec<(Vec<u8>, Vec<u8>)> = if t.op == px::METADATA_OP_PUT_TAGGING {
+            t.tags
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = TagsRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            generation,
+            commit_id,
+            tags: &tags,
+        };
+        match self
+            .host
+            .rt
+            .block_on(write_tags(self.host.meta.authority(), &req))
+        {
+            Ok(done) => {
+                tracing::info!(tags = tags.len(), "exec: tag write committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                            internal_generation: done.generation.as_bytes().to_vec(),
+                            // PutObjectTagging answers no version ID on the current version (no `versionId` in the
+                            // pilot)
+                            public_version_id: Vec::new(),
+                            etag: Vec::new(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: tag write refused");
+                failure(status, &e)
+            }
+        }
+    }
 }
 
 impl SessionExec {
@@ -1753,11 +2371,16 @@ impl SessionExec {
             .collect();
         let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
-        let committed_event_id = match self.host.committed.as_deref() {
-            Some(feed) => match feed.event_id() {
-                Some(id) => Some(id),
-                None => return code(RpcStatus::Internal, err::ERR_INTERNAL),
-            },
+        // (S4.2 (d): an enabled content-type index consumes the same event)
+        let minted = self
+            .host
+            .committed
+            .as_deref()
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.host.index.as_deref().map(IndexFeed::event_id));
+        let committed_event_id = match minted {
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
             None => None,
         };
         let req = CompleteRequest {
@@ -1800,6 +2423,16 @@ impl SessionExec {
                             nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
                         ),
                         Err(e) => feed.publish_failed(&a.ctx, bucket, e),
+                    }
+                }
+                if let Some(index) = self.host.index.as_deref() {
+                    match &done {
+                        Ok(_) => index.committed(
+                            &a.ctx,
+                            bucket,
+                            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                        ),
+                        Err(e) => index.publish_failed(&a.ctx, bucket, e),
                     }
                 }
                 complete_answer(done)
@@ -2016,6 +2649,7 @@ impl SessionExec {
             Some(px::target_identity::Kind::Part(t)) => &t.bucket,
             Some(px::target_identity::Kind::Upload(t)) => &t.bucket,
             Some(px::target_identity::Kind::Complete(t)) => &t.bucket,
+            Some(px::target_identity::Kind::Metadata(t)) => &t.bucket,
             // answered above
             Some(
                 px::target_identity::Kind::Bucket(_) | px::target_identity::Kind::Principal(_),
@@ -2027,6 +2661,20 @@ impl SessionExec {
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
+        // BENCH CEILING ONLY: a GET, DELETE or Complete waits for the bucket's background publications before its view
+        // (and the snapshot it reads at) is taken; refused as unavailable (retryable) when they do not end in time
+        #[cfg(feature = "bench-ack-before-publish")]
+        if let Some(ack) = self.host.bench.as_deref()
+            && !super::bench_ack::read_barrier(ack, target, bucket)
+        {
+            tracing::warn!(
+                "BENCH CEILING: a read waited out the read barrier; refused as unavailable"
+            );
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        }
         let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
         // S6 B1: this GET's own success flag; its read log carries it to the lease keeper
@@ -2057,10 +2705,14 @@ impl SessionExec {
                 served: Some(&served),
             });
             self.view_held(scope, bucket, object, None)
-        } else if let Some(px::target_identity::Kind::Put(_)) = target {
+        } else if let Some(
+            px::target_identity::Kind::Put(_) | px::target_identity::Kind::Metadata(_),
+        ) = target
+        {
             // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below. The PUT
             // guard fold: the carried set (`carried`, the one decode the re-read uses too) is fetched in the view's
-            // round, so that re-read is answered from this snapshot's cache with no round of its own
+            // round, so that re-read is answered from this snapshot's cache with no round of its own. A tag write
+            // holds one for the same re-read (S4.6 slice 2)
             self.view_held(scope, bucket, None, carried.as_ref().ok())
         } else {
             (self.view(scope, bucket), None)
@@ -2177,6 +2829,10 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
             }
+            (
+                Some(px::target_identity::Kind::Metadata(t)),
+                AdmittedTarget::Metadata { generation },
+            ) => self.tag_write(&admitted, t, generation),
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
                 self.put(admitted, scope, io)
@@ -2206,11 +2862,13 @@ impl SessionExec {
 
 /// Whether this worker re-reads a `Dispatch`'s carried guard pairs in its view's snapshot before step 6 (B3): an
 /// unresolved GET (the lb made no ResolveRead) and, D37 item C (b) step 1, a PutObject (nothing later in a PUT rereads
-/// them until SEAM-05 G2 lands at publication). Every other kind holds no snapshot and is not re-read here.
+/// them until SEAM-05 G2 lands at publication). S4.6 tagging slice 2: a tag write (`Metadata`) too, for the same
+/// reason: its transaction checks no policy guard, so a revocation after the lb's decision is refused here, fail
+/// closed. Every other kind holds no snapshot and is not re-read here.
 pub(crate) fn rereads_carried_guards(target: Option<&px::target_identity::Kind>) -> bool {
     match target {
         Some(px::target_identity::Kind::Read(t)) => t.generation.is_empty(),
-        Some(px::target_identity::Kind::Put(_)) => true,
+        Some(px::target_identity::Kind::Put(_) | px::target_identity::Kind::Metadata(_)) => true,
         _ => false,
     }
 }
@@ -2581,6 +3239,51 @@ mod tests {
         }
     }
 
+    /// With `pow2`, the inline window is a power of two at most the plan and the cap, so every piece of a power-of-two
+    /// lease starts and ends on a check block at least as small (the table CRCs derive its CRC-32C). DENY: the stock
+    /// host's cap (425 864 B) and the hard cap's 1 048 512 B are never sent as such; PRESERVE: the inline plan's
+    /// 256 KiB and a power-of-two cap pass through unchanged, and off (the default) the window is unchanged.
+    #[test]
+    fn an_inline_window_is_a_power_of_two_that_tiles_every_lease_on_its_check_blocks() {
+        const KIB: usize = 1024;
+        let p2 = |plan: Option<usize>, cap: usize| inline_window(plan, cap, true);
+        // a declined relay GET's 1 MiB plan on a stock host, and on one whose packet cap admits the hard cap
+        assert_eq!(p2(Some(1024 * KIB), 425_864), 256 * KIB);
+        assert_eq!(p2(Some(1024 * KIB), 1024 * KIB - 64), 512 * KIB);
+        // the inline plan's own window, and a power-of-two cap, unchanged; the plan-less 60 KiB window floors to 32 KiB
+        assert_eq!(p2(Some(256 * KIB), 425_864), 256 * KIB);
+        assert_eq!(p2(Some(1024 * KIB), 1024 * KIB), 1024 * KIB);
+        assert_eq!(p2(None, usize::MAX), 32 * KIB);
+        assert_eq!(p2(Some(0), 425_864), 1);
+        // off: the clamped window as before
+        assert_eq!(inline_window(Some(1024 * KIB), 425_864, false), 425_864);
+        assert_eq!(inline_window(None, usize::MAX, false), WINDOW_BYTES);
+        assert_eq!(inline_window(Some(0), 425_864, false), 1);
+        // every lease (4 KiB..=1 MiB) cut at the window: each piece starts on, and ends on or at the lease's end of,
+        // every check block size up to the window
+        for cap in [425_864, 1024 * KIB - 64, 300 * KIB, 64 * KIB + 1] {
+            let w = p2(Some(1024 * KIB), cap);
+            assert!(w.is_power_of_two() && w <= cap, "{cap}: {w}");
+            let mut lease = 4 * KIB;
+            while lease <= 1024 * KIB {
+                let mut bs = 4 * KIB;
+                while bs <= w.min(lease) {
+                    let mut at = 0;
+                    while at < lease {
+                        let end = (at + w).min(lease);
+                        assert!(
+                            at % bs == 0 && (end % bs == 0 || end == lease),
+                            "{cap} {lease} {bs} {at}"
+                        );
+                        at = end;
+                    }
+                    bs *= 2;
+                }
+                lease *= 2;
+            }
+        }
+    }
+
     #[test]
     fn a_relay_plan_is_relayed_only_inside_the_size_band() {
         use nv_stx_rpc::exec::{RELAY_BAND_MAX, RELAY_BAND_MIN};
@@ -2606,14 +3309,32 @@ mod tests {
         }
     }
 
+    /// Review H1 (R-E): on a session with a slot ledger, a relayed GET that is not in slot mode (a ranged GET, or one
+    /// whose reads do not fit a slot) is served inline and announced, never copied into a slot a previous GET handed
+    /// off. Slot mode stays relayed, and a session without a ledger keeps the copy path.
+    #[test]
+    fn a_ledger_session_relays_only_slot_mode_gets() {
+        // DENY the copy path on a ledger session: inline, announced
+        assert_eq!(ledger_egress(true, true, false), (false, true));
+        // ALLOW slot mode on it
+        assert_eq!(ledger_egress(true, true, true), (true, false));
+        // no ledger (256 KiB slots): the copy path as before
+        assert_eq!(ledger_egress(true, false, false), (true, false));
+        // an inline GET stays inline, not announced again here
+        assert_eq!(ledger_egress(false, true, false), (false, false));
+        assert_eq!(ledger_egress(false, false, false), (false, false));
+    }
+
     // ALLOW: storage writes each window into the slot granted for it and posts that slot's reference, in order
     #[test]
     fn a_relay_window_goes_into_its_granted_slot_and_posts_the_reference() {
         use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool};
-        let pool = RelayPool::create(4).expect("pool");
+        let pool =
+            RelayPool::create(4, nv_stx_transport::local_ipc::relay::SLOT_SIZE).expect("pool");
         let mine = RelayPool::adopt(
             rustix::io::fcntl_dupfd_cloexec(pool.fd(), 0).expect("dup"),
             4,
+            nv_stx_transport::local_ipc::relay::SLOT_SIZE,
         )
         .expect("adopt");
         let mut io = RelayIo {
@@ -2676,7 +3397,8 @@ mod tests {
     fn a_relay_window_without_its_grant_writes_nothing() {
         use nv_stx_transport::local_ipc::relay::RelayPool;
         let run = |events: Vec<px::StreamEvent>| {
-            let pool = RelayPool::create(2).expect("pool");
+            let pool =
+                RelayPool::create(2, nv_stx_transport::local_ipc::relay::SLOT_SIZE).expect("pool");
             let mut io = RelayIo {
                 pool,
                 events: events.into(),
@@ -2709,20 +3431,39 @@ mod tests {
     }
 
     /// Stage 1: a GET's window is the plan's `window_size` where the stream can carry it, else the stream's cap; a
-    /// plan-less dispatch and the test doubles keep the 64 KiB frame's window; never 0.
+    /// plan-less dispatch and the test doubles take the 64 KiB frame's window; never 0. `get_window` applies the
+    /// process's power-of-two switch (on unless `NVSTX_GET_POW2_WINDOW=0`) to exactly that rule.
     #[test]
     fn a_get_window_follows_the_plan_up_to_the_streams_cap() {
         let plan = |window_size: u32| px::TransportPlan {
             window_size,
             ..Default::default()
         };
-        let w = |p: Option<&px::TransportPlan>, cap: usize| get_window(p, &Capped(cap));
-        assert_eq!(w(Some(&plan(262_144)), 425_000), 262_144);
-        assert_eq!(w(Some(&plan(262_144)), 212_000), 212_000);
-        assert_eq!(w(Some(&plan(65_536)), 425_000), 65_536);
-        assert_eq!(w(None, 425_000), WINDOW_BYTES);
-        assert_eq!(w(Some(&plan(262_144)), 0), 1);
-        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), WINDOW_BYTES);
+        let off = |p: Option<&px::TransportPlan>, cap: usize| {
+            inline_window(p.map(|p| p.window_size as usize), cap, false)
+        };
+        assert_eq!(off(Some(&plan(262_144)), 425_000), 262_144);
+        assert_eq!(off(Some(&plan(262_144)), 212_000), 212_000);
+        assert_eq!(off(Some(&plan(65_536)), 425_000), 65_536);
+        assert_eq!(off(None, 425_000), WINDOW_BYTES);
+        assert_eq!(off(Some(&plan(262_144)), 0), 1);
+        for (p, cap) in [
+            (Some(plan(262_144)), 425_000),
+            (Some(plan(262_144)), 212_000),
+            (None, 425_000),
+            (Some(plan(262_144)), 0),
+        ] {
+            assert_eq!(
+                get_window(p.as_ref(), &Capped(cap)),
+                inline_window(
+                    p.as_ref().map(|p| p.window_size as usize),
+                    cap,
+                    pow2_window()
+                )
+            );
+        }
+        let slices = if pow2_window() { 32_768 } else { WINDOW_BYTES };
+        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), slices);
     }
 
     /// A session whose keepalive serves for its whole slice, as `ConnStream`'s does, and counts its calls.

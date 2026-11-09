@@ -466,3 +466,169 @@ fn q46_a_wipe_on_release_pool_still_wipes_a_verified_release() {
     drop(v);
     assert!(free_window(&p, i).iter().all(|x| *x == 0));
 }
+
+// ---- R-E K1: read into the relay slot, and the hand-off (the SEAM-09 owner's ruling of 8 November 2026) ----
+
+#[cfg(feature = "relay-slots")]
+mod relay_slots {
+    use super::*;
+    use nv_stx_transport::local_ipc::relay::{RelayPool, SLOT_SIZE};
+
+    /// The lb's pool and storage's mapping of it (as `BindRelayPool` leaves them), and storage's pool over the slots.
+    fn session(slots: usize, reuse: Reuse) -> (RelayPool, Arc<RelayPool>, HostPool) {
+        let lb = RelayPool::create(slots, SLOT_SIZE).unwrap();
+        let fd = lb.fd().try_clone_to_owned().unwrap();
+        let storage = Arc::new(RelayPool::adopt(fd, slots, SLOT_SIZE).unwrap());
+        let p = HostPool::over_slots(storage.slot_memory(), reuse).unwrap();
+        (lb, storage, p)
+    }
+
+    /// The lb's grant of slot `i` to namespace `n`, request `r`.
+    fn grant_slot(p: &HostPool, i: u32, n: u8, r: u8) -> Result<HostLease, TransportError> {
+        p.grant_slot_scope(i, |g| scope(n, r, g), None)
+    }
+
+    /// Slot `i` read, written, verified and handed off by namespace `n`, request `r`.
+    fn hand_off(p: &HostPool, i: u32, n: u8, r: u8, rec: &[u8]) -> u32 {
+        let mut l = grant_slot(p, i, n, r).unwrap();
+        l.write(rec).unwrap();
+        l.into_verified(&facts(rec.len() as u64), &whole(rec))
+            .unwrap()
+            .hand_off()
+    }
+
+    fn state(p: &HostPool, i: u32) -> SlotState {
+        p.inner.ledger().entries[i as usize].machine.state()
+    }
+
+    /// K1, hand-off never zeroes: the read lands in the slot itself (the lb's own mapping shows the lease's bytes
+    /// before any copy), and after the hand-off the lb still reads exactly the verified record there; the slot is
+    /// `HandedOff` and out of the free list. A discard before the hand-off, and a lease dropped unverified, zero it.
+    #[test]
+    fn k1_hand_off_never_zeroes_and_a_discard_or_drop_before_it_does() {
+        let (lb, _storage, p) = session(4, Reuse::SameNamespace);
+        assert_eq!(
+            (p.config().slots, p.config().slot_bytes),
+            (4, SLOT_SIZE as u64)
+        );
+        let rec = record(200_000);
+        let mut l = grant_slot(&p, 2, 1, 1).unwrap();
+        l.write(&rec).unwrap();
+        assert_eq!(
+            &*lb.read(2, rec.len()).unwrap(),
+            &rec[..],
+            "read into the slot"
+        );
+        let v = l
+            .into_verified(&facts(rec.len() as u64), &whole(&rec))
+            .unwrap();
+        assert_eq!(v.view(), &rec[..], "verified over the slot's bytes");
+        assert_eq!(v.hand_off(), 2);
+        assert_eq!(&*lb.read(2, rec.len()).unwrap(), &rec[..], "never zeroed");
+        assert_eq!(state(&p, 2), SlotState::HandedOff);
+        assert_eq!((p.available(), p.stats().in_use), (3, 0));
+
+        // a discard before the hand-off zeroes, even in a SameNamespace pool
+        let mut l = grant_slot(&p, 1, 1, 2).unwrap();
+        l.write(&rec).unwrap();
+        l.into_verified(&facts(rec.len() as u64), &whole(&rec))
+            .unwrap()
+            .discard();
+        assert!(lb.read(1, SLOT_SIZE).unwrap().iter().all(|b| *b == 0));
+        assert_eq!(state(&p, 1), SlotState::Cleared);
+        // as does a lease dropped before it verified (a cancel, a failed read)
+        let mut l = grant_slot(&p, 1, 1, 3).unwrap();
+        l.spare(1000).unwrap().fill(0x5A);
+        l.commit(10).unwrap();
+        drop(l);
+        assert!(lb.read(1, SLOT_SIZE).unwrap().iter().all(|b| *b == 0));
+        assert_eq!(p.available(), 3);
+    }
+
+    /// K1 DENY. Once namespace A hands slot 0 off, nothing in storage writes it: the relay pool's own write and clear
+    /// are refused, `grant` never hands any relay slot out (the lb picks them), a second ledger over the same slots is
+    /// refused, a grant of a slot a live lease holds is out of turn, and an index past the pool is invalid. The lb's
+    /// regrant of the slot to namespace B passes `Clearing` -> `Zeroed` first: B's whole slot, and the lb's view of
+    /// it, holds no byte of A's, also after B writes fewer bytes than A did.
+    #[test]
+    fn k1_deny_a_handed_off_slot_is_never_written_and_another_namespace_gets_it_zeroed() {
+        let (lb, storage, p) = session(2, Reuse::SameNamespace);
+        let a = vec![0xA5u8; 100_000];
+        hand_off(&p, 0, 1, 1, &a);
+        assert!(!storage.write(0, b"x"), "a write of a handed-off slot");
+        assert!(!storage.clear(0), "a clear of a handed-off slot");
+        assert_eq!(
+            grant(&p, 1, 2).err(),
+            Some(TransportError::DescriptorInvalid)
+        );
+        assert_eq!(
+            HostPool::over_slots(storage.slot_memory(), Reuse::SameNamespace).err(),
+            Some(PoolConfigError::SlotsBound)
+        );
+        let held = grant_slot(&p, 1, 1, 3).unwrap();
+        assert_eq!(
+            grant_slot(&p, 1, 2, 4).err(),
+            Some(TransportError::StaleGeneration),
+            "a slot a live lease holds"
+        );
+        drop(held);
+        assert_eq!(
+            grant_slot(&p, 2, 2, 4).err(),
+            Some(TransportError::DescriptorInvalid)
+        );
+        assert_eq!(
+            &*lb.read(0, a.len()).unwrap(),
+            &a[..],
+            "nothing above touched it"
+        );
+
+        // the lb's regrant to namespace B: zeroed before B's lease exists, and relabelled
+        let mut b = grant_slot(&p, 0, 2, 5).unwrap();
+        assert_eq!(b.buf().slot().owner_gen().get(), 2);
+        assert!(
+            b.spare(SLOT_SIZE as u64).unwrap().iter().all(|x| *x == 0),
+            "an A byte reached namespace B"
+        );
+        b.commit(0).unwrap();
+        b.write(b"namespace-B").unwrap();
+        assert_eq!(b.view(), b"namespace-B");
+        let lb_view = lb.read(0, SLOT_SIZE).unwrap();
+        assert_eq!(&lb_view[..11], b"namespace-B");
+        assert!(!lb_view.contains(&0xA5), "an A byte survived the reclaim");
+    }
+
+    /// K1 ALLOW. The lb's regrant of a handed-off slot to the same namespace: granted (relabelled, an empty view),
+    /// written, verified and handed off again, and the lb reads the new record. PRESERVE: the regrant does not zero
+    /// (q46: the bytes stay within their namespace). In a WipeOnRelease pool the same regrant is zeroed first.
+    #[test]
+    fn k1_allow_a_same_namespace_regrant_writes_verifies_and_hands_off_again() {
+        let (lb, _storage, p) = session(1, Reuse::SameNamespace);
+        let first = record(150_000);
+        hand_off(&p, 0, 1, 1, &first);
+        let mut l = grant_slot(&p, 0, 1, 2).unwrap();
+        assert_eq!(l.buf().slot().owner_gen().get(), 2);
+        assert_eq!(l.view(), &[] as &[u8], "a fresh grant shows nothing");
+        let second: Vec<u8> = (0..120_000).map(|i| (i * 7 + 3) as u8).collect();
+        assert_eq!(
+            &l.spare(first.len() as u64).unwrap()[second.len()..],
+            &first[second.len()..],
+            "the same namespace's bytes are not zeroed"
+        );
+        l.commit(0).unwrap();
+        l.write(&second).unwrap();
+        let v = l
+            .into_verified(&facts(second.len() as u64), &whole(&second))
+            .unwrap();
+        assert_eq!(v.hand_off(), 0);
+        assert_eq!(&*lb.read(0, second.len()).unwrap(), &second[..]);
+        assert_eq!(state(&p, 0), SlotState::HandedOff);
+
+        let (lb, _storage, p) = session(1, Reuse::WipeOnRelease);
+        hand_off(&p, 0, 1, 1, &first);
+        let mut l = grant_slot(&p, 0, 1, 2).unwrap();
+        assert!(l.spare(SLOT_SIZE as u64).unwrap().iter().all(|x| *x == 0));
+        l.commit(0).unwrap();
+        drop(l);
+        assert!(lb.read(0, SLOT_SIZE).unwrap().iter().all(|x| *x == 0));
+    }
+}

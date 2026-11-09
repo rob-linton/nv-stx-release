@@ -341,7 +341,7 @@ pub struct ReleaseFloor {
     pub security_version: u32,
 }
 
-fn artifact_name_ok(name: &str) -> bool {
+pub(crate) fn artifact_name_ok(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -657,30 +657,43 @@ impl UnsealManifest {
     pub fn verify_signatures(&self, pinned: &[PinnedKey<'_>]) -> Result<(), ManifestSigError> {
         // SEAM-22 INV-KMS-29: a manifest whose signature does not verify is never trusted for unseal.
         let input = self.signing_input().map_err(ManifestSigError::Encoding)?;
-        if self.signatures.is_empty() {
-            return Err(ManifestSigError::Encoding(ManifestCbeError::ItemCount));
-        }
-        for s in &self.signatures {
-            let key = pinned
-                .iter()
-                .find(|p| p.sig_alg == s.sig_alg && p.signer_key_id == s.signer_key_id)
-                .ok_or(ManifestSigError::NoPinnedKey)?;
-            match s.sig_alg {
-                SigAlg::EcdsaP384Sha384 => {
-                    if key.public_key.len() != P384_SEC1_LEN
-                        || key.public_key.first() != Some(&0x04)
-                    {
-                        return Err(ManifestSigError::BadPublicKey);
-                    }
-                    UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, key.public_key)
-                        .verify(&input, &s.signature)
-                        .map_err(|_| ManifestSigError::BadSignature)?;
-                }
-                SigAlg::MlDsa65 => return Err(ManifestSigError::Unsupported),
-            }
-        }
-        Ok(())
+        verify_record_signatures(&input, &self.signatures, pinned)
     }
+}
+
+/// Verifies a list of AuSK [`RecordSignature`] entries over `input` against the pinned keys: the list is non-empty,
+/// every entry names a pinned key of its algorithm and verifies, so no entry is ever skipped; an `ml-dsa-65` entry is
+/// [`ManifestSigError::Unsupported`] in M1 and fails closed. Shared by the unseal manifest and the store's Meta
+/// signature (SEAM-22 §3.12).
+///
+/// # Errors
+/// The first failing entry's class; an empty list is `Encoding(ItemCount)`.
+pub(crate) fn verify_record_signatures(
+    input: &[u8],
+    signatures: &[RecordSignature],
+    pinned: &[PinnedKey<'_>],
+) -> Result<(), ManifestSigError> {
+    if signatures.is_empty() {
+        return Err(ManifestSigError::Encoding(ManifestCbeError::ItemCount));
+    }
+    for s in signatures {
+        let key = pinned
+            .iter()
+            .find(|p| p.sig_alg == s.sig_alg && p.signer_key_id == s.signer_key_id)
+            .ok_or(ManifestSigError::NoPinnedKey)?;
+        match s.sig_alg {
+            SigAlg::EcdsaP384Sha384 => {
+                if key.public_key.len() != P384_SEC1_LEN || key.public_key.first() != Some(&0x04) {
+                    return Err(ManifestSigError::BadPublicKey);
+                }
+                UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, key.public_key)
+                    .verify(input, &s.signature)
+                    .map_err(|_| ManifestSigError::BadSignature)?;
+            }
+            SigAlg::MlDsa65 => return Err(ManifestSigError::Unsupported),
+        }
+    }
+    Ok(())
 }
 
 /// Length of an ECDSA P-384 public key in SEC1 uncompressed form (`0x04 ‖ X ‖ Y`, SEAM-15 §3.18).

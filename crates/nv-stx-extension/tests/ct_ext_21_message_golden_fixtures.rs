@@ -174,6 +174,21 @@ fn ct_ext_21_message_golden_fixtures() {
                         );
                         assert_eq!(ev.content_type, "text/csv");
                     }
+                    (
+                        "invoke-object-pre-publish.hex",
+                        Some(proto::hook_input::Input::Candidate(c)),
+                    ) => {
+                        assert_eq!(ctx.hook, 0x0006);
+                        assert_eq!(
+                            (c.bucket.as_str(), c.key.as_str(), c.size),
+                            ("b1", "k/1", 65_536)
+                        );
+                        assert_eq!(
+                            c.user_metadata.get("dataset-id").map(String::as_str),
+                            Some("ds-42")
+                        );
+                        assert_eq!(c.content_type, "text/csv");
+                    }
                     (n, other) => panic!("{n}: unexpected input {other:?}"),
                 }
                 (s, c)
@@ -190,6 +205,14 @@ fn ct_ext_21_message_golden_fixtures() {
                     }
                     ("invoke-result-error.hex", Some(R::Error(e))) => assert_eq!(e.detail, "boom"),
                     ("invoke-result-ack.hex", Some(R::Ack(_))) => {}
+                    ("invoke-result-prepublish.hex", Some(R::Prepublish(p))) => {
+                        let got: Vec<_> = p
+                            .metadata
+                            .iter()
+                            .map(|m| (m.name.as_str(), m.value.as_str()))
+                            .collect();
+                        assert_eq!(got, [("schema-version", "3"), ("dataset", "ds-42")]);
+                    }
                     // the undefined field is skipped: no result at all, which the broker reads as Indeterminate
                     ("invoke-result-wrong-field.hex", None) => {}
                     (n, other) => panic!("{n}: unexpected result {other:?}"),
@@ -284,6 +307,9 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                             "{}",
                             f.name
                         );
+                    }
+                    (Some(R::Prepublish(p)), Some(recv::ResultView::PrePublish(r))) => {
+                        assert_eq!(p.metadata.len(), r.entries, "{}", f.name);
                     }
                     (Some(R::Ack(_)), Some(recv::ResultView::Ack)) | (None, None) => {}
                     (p, r) => panic!("{}: prost {p:?}, reader {r:?}", f.name),

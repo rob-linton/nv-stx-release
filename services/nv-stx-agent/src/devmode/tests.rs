@@ -691,6 +691,67 @@ fn the_root_is_created_at_enable_and_reloaded_at_restart() {
     assert_eq!(issue_through_the_gate(&c), domain);
 }
 
+/// The agent's `agent` identity at mode entry (WP-D3-17, XO ruling (i)). DENY: none before the first enable, none after
+/// disable. ALLOW: at enable, and again after a restart in `Development`, a leaf with role `agent` for this card's node,
+/// chaining to the entry's root, with a private key that matches it.
+#[test]
+fn the_agent_identity_is_issued_at_mode_entry_and_dropped_at_disable() {
+    use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+    use nv_stx_identity::peer_binding::leaf_spki;
+    use nv_stx_types::ServiceRole;
+
+    let check = |c: &DevCard| {
+        let root = c.dev.dev_root().unwrap();
+        let a = c.dev.agent_identity().unwrap();
+        let at = a.leaf().not_after.saturating_sub(60);
+        let v = VerifiedLeaf::verify(
+            core::slice::from_ref(&a.leaf().cert_der),
+            &[root.certificate()],
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(at)),
+            LeafUsage::ClientAuth,
+        )
+        .unwrap();
+        assert_eq!(v.uri().role(), ServiceRole::Agent);
+        assert_eq!(v.uri().node().as_bytes(), &NODE);
+        assert_eq!(v.trust_domain(), root.trust_domain());
+        // the held key is the leaf's key (the TLS client identity signs with it)
+        let key = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            a.private_key_pkcs8(),
+        )
+        .unwrap();
+        use aws_lc_rs::signature::KeyPair;
+        assert!(
+            leaf_spki(a.leaf().cert_der.as_ref())
+                .unwrap()
+                .ends_with(key.public_key().as_ref())
+        );
+        assert!(!format!("{a:?}").contains("pkcs8"), "no key in Debug");
+        a.fingerprint_hex()
+    };
+    let d = tmp("agent-identity");
+    let first = {
+        let c = dev_card(&d.0, true);
+        assert_eq!(
+            c.dev.agent_identity().err(),
+            Some(RootRefusal::NotInDevelopment)
+        );
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        check(&c)
+    };
+    let c = dev_card(&d.0, true);
+    let second = check(&c);
+    assert_ne!(
+        first, second,
+        "held in memory only: a restart issues a new one"
+    );
+    c.dev.disable(ROOT, "done").unwrap();
+    assert_eq!(
+        c.dev.agent_identity().err(),
+        Some(RootRefusal::NotInDevelopment)
+    );
+}
+
 /// SEAM-13 OD-ID-17 ruling Q1 (S1.8 task 5): disable destroys the root in its sequence, before `ProductionIneligible`:
 /// the key files are gone, `dev_root` refuses, and a restart in `ProductionIneligible` has no root. A re-entry gets a
 /// new root with a new trust domain (ruling Q2).

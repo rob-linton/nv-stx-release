@@ -58,7 +58,6 @@ const PLAN_WINDOW: u32 = 262_144;
 const PLAN_CREDITS: u32 = 4;
 /// (operator q44 R-E) Released relay slots are granted again in batches of this many: half the stream's slots, so
 /// storage always holds grants while the lb writes, at one event credit per batch.
-const REGRANT_BATCH: usize = relay::POOL_SLOTS / 2;
 // a relay plan's window is exactly one slot (SEAM-08 validate_plan): the GET plan's window is the slot size
 const _: () = assert!(PLAN_WINDOW == exec::RELAY_SLOT_SIZE);
 /// SEAM-09 payload class of an object body.
@@ -157,9 +156,20 @@ impl ExecSlot {
 pub(crate) struct PutMetadata {
     content_type: Vec<u8>,
     user_metadata: Vec<px::UserMetadataEntry>,
+    /// S4.6, `PutTarget` field 7: the tag set, ascending by key; empty for none (zero wire bytes).
+    tags: Vec<px::Tag>,
 }
 
 impl PutMetadata {
+    /// S4.6: the PutObject's `x-amz-tagging` set, as CP-021's `tagging::put_tagging` parsed, bounded and sorted it.
+    pub(crate) fn with_tags(mut self, tags: Vec<(Vec<u8>, Vec<u8>)>) -> PutMetadata {
+        self.tags = tags
+            .into_iter()
+            .map(|(key, value)| px::Tag { key, value })
+            .collect();
+        self
+    }
+
     /// From CP-021's parse (SEAM-07 `PutArgs`). CP-021 has already bounded both and refused over-bound metadata
     /// (`S3_METADATA_TOO_LARGE`) and a repeated name before any dispatch; the entries are sorted by name bytes here, so
     /// the wire has one encoding and storage stores them in a deterministic order.
@@ -180,16 +190,19 @@ impl PutMetadata {
                 .map(|c| c.as_bytes().to_vec())
                 .unwrap_or_default(),
             user_metadata,
+            tags: Vec::new(),
         }
     }
 
     /// A version's stored metadata, as its read plan answered it (`LbReadPlan` fields 14 and 15): what a CopyObject
     /// under the `COPY` metadata directive gives its destination (S3: the source's `Content-Type` and user metadata).
     /// The entries were stored under SEAM-03 R3, the same bound `PutTarget` 5/6 carries; they are sorted by name here,
-    /// as [`PutMetadata::from_args`] sorts, so the wire keeps one encoding.
+    /// as [`PutMetadata::from_args`] sorts, so the wire keeps one encoding. S4.6: the source's tag set (field 16) too,
+    /// as S3's default `COPY` tagging directive carries it; it is stored ascending, so it is sent in that order.
     pub(crate) fn from_stored(
         content_type: &[u8],
         entries: &[nv_stx_metadata::lb_adapter::UserMetadataEntry],
+        tags: &[nv_stx_metadata::lb_adapter::TagEntry],
     ) -> PutMetadata {
         let mut user_metadata: Vec<px::UserMetadataEntry> = entries
             .iter()
@@ -202,6 +215,13 @@ impl PutMetadata {
         PutMetadata {
             content_type: content_type.to_vec(),
             user_metadata,
+            tags: tags
+                .iter()
+                .map(|t| px::Tag {
+                    key: t.key.clone(),
+                    value: t.value.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -469,8 +489,12 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         let out = &mut *self.out;
         let head = self.head.take();
         tokio::time::timeout(idle, async move {
-            if let Some(h) = head {
-                out.write_all(&h).await?;
+            // R4: the head's own write is the child span `lb.reply_head` (bed_spans); a direct GET's empty head is none
+            if let Some(h) = head.filter(|h| !h.is_empty()) {
+                let timer = crate::bed_spans::Timer::start();
+                let wrote = out.write_all(&h).await;
+                timer.end("lb.reply_head", wrote.is_ok());
+                wrote?;
             }
             out.write_all(bytes).await
         })
@@ -953,7 +977,8 @@ impl ExecClient {
                 },
                 protection: exec::PROTECTION_LOCAL_PROCESS,
                 suite: 0,
-                window_size: PLAN_WINDOW,
+                // a relay GET's window is one slot of the session's bound pool (the slot-size knob)
+                window_size: plan_window(relay, self.peer.relay.as_ref().map(|r| r.slot_size())),
                 initial_window_credits: PLAN_CREDITS,
                 class: PLAN_CLASS,
                 digest_alg,
@@ -1024,6 +1049,7 @@ impl ExecClient {
             generation: generation.to_vec(),
             content_type: metadata.content_type,
             user_metadata: metadata.user_metadata,
+            tags: metadata.tags,
         });
         self.begin_stream(
             h,
@@ -1162,7 +1188,7 @@ impl ExecClient {
             }
             return None;
         };
-        let slots = r.take(relay::POOL_SLOTS, namespace);
+        let slots = r.take(r.slots(), namespace);
         match &slots {
             Some(_) if r.once(2) => {
                 tracing::info!("lb: first relay GET on this session")
@@ -1190,10 +1216,18 @@ impl ExecClient {
         mut render: Option<&mut HeadRender<'_>>,
         out: &mut GetOut<'_, W>,
     ) -> Result<(), ExecFail> {
-        let held = self.slot(h, SlotWait::Stream).await?;
+        // R4: the GET's stream steps are child spans (bed_spans), as the PUT's stream start; then `exec.accepted`,
+        // `exec.stream` and `exec.tail` below
+        let timer = crate::bed_spans::Timer::start();
+        let held = self.slot(h, SlotWait::Stream).await;
+        timer.end("exec.slot", held.is_ok());
+        let held = held?;
         let h = &held.header;
         let until = until(h.deadline);
-        let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await?;
+        let timer = crate::bed_spans::Timer::start();
+        let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await;
+        timer.end("exec.reserve", grant.is_ok());
+        let grant = grant?;
         // operator q44 R-E: on a session with a bound relay pool, the GET's windows come in the pool's slots, all of
         // them this stream's from its grant to storage's terminal frame; with none free (or a fenced relay) it runs
         // inline
@@ -1201,20 +1235,39 @@ impl ExecClient {
         // whether this GET's windows come in the slots: the plan's choice, until storage's Accepted says it serves the
         // GET inline (its length is outside the size band); the slots stay this stream's to storage's terminal frame
         let mut relay = slots.is_some();
-        let mut stream = Owned(
-            self.dispatch(
+        // the window this GET's plan names (the dispatch's `window_size`): storage serves a declined relay GET inline in
+        // windows of this size, so every inline window of this GET is bounded by it, never by the inline plan's
+        let window = plan_window(relay, self.peer.relay.as_ref().map(|r| r.slot_size()));
+        let timer = crate::bed_spans::Timer::start();
+        let dispatched = self
+            .dispatch(
                 h,
                 parts,
                 px::target_identity::Kind::Read(target),
                 grant,
                 relay,
             )
-            .await?,
+            .await;
+        timer.end("exec.dispatch", dispatched.is_ok());
+        // R4: Dispatch sent to `Accepted`, `Accepted` to `StreamEnd`, `StreamEnd` to `Completed` handled
+        let mut to_accepted = Some(crate::bed_spans::Timer::start());
+        let mut to_stream_end: Option<crate::bed_spans::Timer> = None;
+        let mut to_completed: Option<crate::bed_spans::Timer> = None;
+        let mut stream = Owned(
+            dispatched?,
             // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
             slots,
         );
         // relay slots whose window went to the client, not yet granted again
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
+        // the bound pool's slot size and its regrant batch: grants go in batches of half the pool, one event credit each
+        let (slot_size, regrant_batch) = self
+            .peer
+            .relay
+            .as_ref()
+            .map_or((exec::RELAY_SLOT_SIZE, 1), |r| {
+                (r.slot_size(), (r.slots() / 2).max(1))
+            });
         // the last relay window posted (its seq ends the lb's half)
         let mut last_seq = 0u32;
         // the regrant queued on the session task, not yet confirmed sent (the GET goes on writing to the client)
@@ -1235,12 +1288,8 @@ impl ExecClient {
                         };
                         // the shape rules event_of runs, on the event with its window left empty: the window's
                         // length against `len` is check_window_bytes'
-                        exec::validate_event(&e, PLAN_WINDOW).map_err(|_| {
-                            fail(
-                                err::ERR_MALFORMED_MESSAGE,
-                                "a StreamEvent outside its shape",
-                            )
-                        })?;
+                        exec::validate_event(&e, window)
+                            .map_err(|why| shape_fail(&e, &why, window))?;
                         let Some(px::stream_event::Event::WindowPosted(w)) = e.event else {
                             return Err(internal("a borrowed window that is not a WindowPosted"));
                         };
@@ -1261,9 +1310,9 @@ impl ExecClient {
                         continue;
                     }
                     let e = if relay {
-                        relay_event_of(&b)?
+                        relay_event_of(&b, slot_size)?
                     } else {
-                        event_of(&b)?
+                        event_in(&b, window)?
                     };
                     if matches!(e, px::stream_event::Event::WindowPosted(_)) {
                         // object payload: its frame is dropped without the wipe (session::streams::Body)
@@ -1271,6 +1320,10 @@ impl ExecClient {
                     }
                     match e {
                         px::stream_event::Event::Accepted(a) => {
+                            if let Some(t) = to_accepted.take() {
+                                t.end("exec.accepted", true);
+                            }
+                            to_stream_end = Some(crate::bed_spans::Timer::start());
                             // operator q44 R-E, the size band: storage serves this GET inline, announced before any
                             // window (INV-RPC-04); only a relay plan may be declined
                             relay = relay_after_accepted(relay, a.served_inline)?;
@@ -1371,7 +1424,7 @@ impl ExecClient {
                             if let Some(Window::Slot { slot, .. }) = written {
                                 released.push(slot);
                             }
-                            if released.len() >= REGRANT_BATCH {
+                            if released.len() >= regrant_batch {
                                 if let Some(g) = s.regrant(&released) {
                                     // queued, not awaited (the bench, arm64 7 Nov: awaiting each regrant parked the GET
                                     // between client writes); the previous one is settled first, so grants stay in order
@@ -1390,6 +1443,10 @@ impl ExecClient {
                             }
                         }
                         px::stream_event::Event::StreamEnd(e) => {
+                            if let Some(t) = to_stream_end.take() {
+                                t.end("exec.stream", true);
+                            }
+                            to_completed = Some(crate::bed_spans::Timer::start());
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;
@@ -1426,6 +1483,13 @@ impl ExecClient {
                     }
                 }
                 Inbound::Response { body: b, .. } => {
+                    // storage answered before `Accepted` (a refusal), or ended the stream without its StreamEnd
+                    if let Some(t) = to_accepted.take() {
+                        t.end("exec.accepted", false);
+                    }
+                    if let Some(t) = to_stream_end.take() {
+                        t.end("exec.stream", false);
+                    }
                     let done = match completed(&b, "the GET") {
                         Ok(c) => match op.on_completed(&c) {
                             // every byte is accounted for (`ReadDone.bytes_sent`, the StreamEnd): the held window goes
@@ -1441,6 +1505,9 @@ impl ExecClient {
                         },
                         Err(e) => Err(e),
                     };
+                    if let Some(t) = to_completed.take() {
+                        t.end("exec.tail", done.is_ok());
+                    }
                     // storage's terminal frame: it writes none of the stream's slots again, so they go back to the
                     // pool, after the last window was written (or dropped unwritten)
                     if done.is_err() {
@@ -1553,6 +1620,31 @@ impl ExecClient {
         {
             px::outcome::Kind::Committed(_) => Ok(()),
             _ => Err(internal("a DELETE Completed outside its shape")),
+        }
+    }
+
+    /// S4.6 tagging slice 2: one PutObjectTagging or DeleteObjectTagging of `target.generation`, the current version
+    /// the lb resolved, as a DELETE is: reserve, then a unary `Dispatch` whose only answer is `Committed`, never
+    /// replayed (a client's retry resolves again).
+    pub(crate) async fn metadata(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<(), ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::Committed(_) => Ok(()),
+            _ => Err(internal("a tag write Completed outside its shape")),
         }
     }
 
@@ -2054,21 +2146,60 @@ fn event(e: px::stream_event::Event) -> px::StreamEvent {
 
 /// The `StreamEvent` an EVENT carries, checked by SEAM-08's structural rules.
 fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
+    event_in(body, PLAN_WINDOW)
+}
+
+/// The `TransportPlan.window_size` of a dispatch: one slot of the session's bound pool (`slot_size`) for a relay plan,
+/// else [`PLAN_WINDOW`]. It is also the bound of the plan's inline windows: storage serves a relay GET it declines
+/// (`Accepted.served_inline`, its length outside the size band) inline in windows of the plan's size (`get_window`), so
+/// a GET whose plan named 1 MiB slots gets 1 MiB inline windows; bounding those by [`PLAN_WINDOW`] refused every one of
+/// them (every GET outside the band on an lb with the 1 MiB slot default failed, 9 November 2026).
+fn plan_window(relay: bool, slot_size: Option<u32>) -> u32 {
+    match (relay, slot_size) {
+        (true, Some(size)) => size,
+        _ => PLAN_WINDOW,
+    }
+}
+
+/// [`event_of`] for a stream whose plan has `window` (a GET's: [`plan_window`]).
+fn event_in(body: &[u8], window: u32) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "an EVENT that is not a StreamEvent",
         )
     })?;
-    exec::validate_event(&e, PLAN_WINDOW).map_err(|_| {
-        fail(
-            err::ERR_MALFORMED_MESSAGE,
-            "a StreamEvent outside its shape",
-        )
-    })?;
+    exec::validate_event(&e, window).map_err(|why| shape_fail(&e, &why, window))?;
     e.event
         .ok_or_else(|| fail(err::ERR_MALFORMED_MESSAGE, "an empty StreamEvent"))
 }
+
+/// The refusal of an event outside its shape, logged with the rule and the event's shape (never its bytes): the first
+/// [`SHAPE_LOGS`] of this process, so a peer that keeps breaking it cannot flood the log.
+fn shape_fail(e: &px::StreamEvent, why: &exec::ExecError, window: u32) -> ExecFail {
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < SHAPE_LOGS {
+        use px::stream_event::Event;
+        let (kind, len, bytes, offset) = match &e.event {
+            Some(Event::WindowPosted(w)) => {
+                ("WindowPosted", w.len, w.window.len(), w.logical_offset)
+            }
+            Some(Event::WindowGrant(g)) => ("WindowGrant", 0, g.grants.len(), 0),
+            Some(Event::CompleteParts(c)) => ("CompleteParts", 0, c.parts.len(), 0),
+            Some(_) => ("other", 0, 0, 0),
+            None => ("none", 0, 0, 0),
+        };
+        tracing::warn!(err = ?why, kind, len, bytes, offset, window,
+            "lb: a StreamEvent outside its shape is refused");
+    }
+    fail(
+        err::ERR_MALFORMED_MESSAGE,
+        "a StreamEvent outside its shape",
+    )
+}
+
+/// How many [`shape_fail`] refusals one lb process logs.
+const SHAPE_LOGS: u32 = 64;
 
 /// (operator q44 R-E, the size band) Whether a GET's windows still come in its relay slots once storage's `Accepted`
 /// arrived: a relay plan stays relayed unless storage announces it serves the GET inline (`served_inline`, its length
@@ -2105,14 +2236,14 @@ fn half_end(plan_relay: bool, relay: bool) -> HalfEnd {
 }
 
 /// [`event_of`] on a relay GET (operator q44 R-E): a window names its slot (12 bytes), never carries bytes.
-fn relay_event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
+fn relay_event_of(body: &[u8], slot_size: u32) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "an EVENT that is not a StreamEvent",
         )
     })?;
-    exec::validate_relay_event(&e).map_err(|_| {
+    exec::validate_relay_event(&e, slot_size).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "a relay StreamEvent outside its shape",
@@ -2650,6 +2781,52 @@ mod get_out_tests {
         assert_eq!(e.code, err::ERR_INTERNAL);
     }
 
+    /// ab23 (x86, 9 November 2026): every GET outside the size band failed on an lb with the 1 MiB slot default. Its plan
+    /// named 1 MiB slots, storage declined the relay and served it inline in 1 MiB windows (the plan's), and the lb
+    /// bounded those by the 256 KiB inline plan's window. PRESERVE: a declined relay plan's inline windows are bounded by
+    /// the plan's own window, through both the borrowed and the decoded path. DENY: a byte past that window is refused,
+    /// and an inline plan (no relay, or no bound pool) keeps the 256 KiB bound.
+    #[test]
+    fn a_declined_relay_gets_inline_windows_are_bounded_by_its_plans_window() {
+        const MIB: u32 = 1024 * 1024;
+        let posted = |len: u32| {
+            event(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq: 3,
+                logical_offset: 3 * u64::from(MIB),
+                len,
+                window: vec![0x5A; usize::try_from(len).expect("len")],
+                ..Default::default()
+            }))
+            .encode_to_vec()
+        };
+        let window = plan_window(true, Some(MIB));
+        assert_eq!(window, MIB, "a relay plan names its slot");
+        // the decoded path (event_in) and the borrowed one (the shape rules on the borrowed fields)
+        let body = posted(MIB);
+        assert!(matches!(
+            event_in(&body, window),
+            Ok(px::stream_event::Event::WindowPosted(w)) if w.len == MIB
+        ));
+        let (w, at) = borrowed_window(&body).expect("borrowed");
+        assert_eq!(at.len(), usize::try_from(MIB).expect("len"));
+        assert!(
+            exec::validate_event(&event(px::stream_event::Event::WindowPosted(w)), window).is_ok()
+        );
+        // DENY: one byte past the plan's window
+        let e = event_in(&posted(MIB + 1), window).expect_err("past the plan's window");
+        assert_eq!(e.code, err::ERR_MALFORMED_MESSAGE);
+        // an inline plan keeps PLAN_WINDOW: its own windows pass, a 1 MiB one is refused
+        assert_eq!(plan_window(false, Some(MIB)), PLAN_WINDOW);
+        assert_eq!(plan_window(true, None), PLAN_WINDOW);
+        assert!(event_in(&posted(PLAN_WINDOW), PLAN_WINDOW).is_ok());
+        assert_eq!(
+            event_in(&posted(MIB), PLAN_WINDOW)
+                .expect_err("inline plan")
+                .code,
+            err::ERR_MALFORMED_MESSAGE
+        );
+    }
+
     /// #42 (XO ruling, 8 November 2026): where a GET's lb half ends. An inline plan closed it with the `Dispatch`; a GET
     /// storage relays keeps it for its grants to the StreamEnd; a declined GET ends it at `Accepted`, off its tail.
     /// DENY: a relayed GET never ends its half at `Accepted` (its regrants would have no half to ride), and a declined
@@ -2820,6 +2997,64 @@ mod get_out_tests {
             assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1", "w2 waits for Completed");
             out.finish().await.expect("finish");
             assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1w2");
+        });
+    }
+
+    /// R4 instrumented cell (lane nv-stx4, XO ruling of 8 November 2026): the RDMA write count is the oracle that a
+    /// cuObject GET used RDMA. ALLOW: a direct GET's windows go to the client's region through the provider as it does
+    /// them (`relay::direct_get`: a `GetOut` with an empty head over a `DirectSink`), each one `rdma.write` (three
+    /// windows: `calls` 3), and its empty head is no reply write. DENY: the same windows streamed over the connection
+    /// record no `rdma.write`; their head's write is the one `lb.reply_head`.
+    #[test]
+    fn a_direct_get_counts_its_rdma_writes_and_an_inline_get_none() {
+        use nv_stx_transport::cuobject::{Descriptor, DirectClientWriter, WriteFuture};
+        struct Landed(StdMutex<Vec<(u64, usize)>>);
+        impl DirectClientWriter for Landed {
+            fn write(&self, _: &Descriptor, offset: u64, bytes: Vec<u8>) -> WriteFuture {
+                self.0.lock().expect("landed").push((offset, bytes.len()));
+                Box::pin(async { Ok(()) })
+            }
+        }
+        const TOKEN: &str =
+            "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+        let windows = [&b"w0"[..], b"w1", b"w2"];
+        crate::session::tests::rt().block_on(async {
+            let landed = Arc::new(Landed(StdMutex::new(Vec::new())));
+            let region = Descriptor::parse(TOKEN.as_bytes()).expect("descriptor");
+            let writer: Arc<dyn DirectClientWriter> = landed.clone();
+            let ((), direct) = crate::bed_spans::collect_open(async {
+                let mut sink = super::super::direct::DirectSink::new(writer, region);
+                let mut out = GetOut::new(&mut sink, Vec::new());
+                for w in windows {
+                    out.window(w.to_vec()).await.expect("window");
+                }
+                out.finish().await.expect("finish");
+            })
+            .await;
+            assert_eq!(
+                *landed.0.lock().expect("landed"),
+                vec![(0, 2), (2, 2), (4, 2)],
+                "harness: three writes landed"
+            );
+            let class = |v: &[crate::bed_spans::Child], op: &str| {
+                v.iter().find(|c| c.op == op).map(|c| (c.calls, c.failed))
+            };
+            assert_eq!(class(&direct, "rdma.write"), Some((3, 0)), "{direct:?}");
+            assert_eq!(class(&direct, "lb.reply_head"), None, "{direct:?}");
+
+            let tap = Tap::default();
+            let mut conn = tap.clone();
+            let ((), inline) = crate::bed_spans::collect_open(async {
+                let mut out = GetOut::new(&mut conn, b"HEAD\r\n\r\n".to_vec());
+                for w in windows {
+                    out.window(w.to_vec()).await.expect("window");
+                }
+                out.finish().await.expect("finish");
+            })
+            .await;
+            assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1w2");
+            assert_eq!(class(&inline, "rdma.write"), None, "{inline:?}");
+            assert_eq!(class(&inline, "lb.reply_head"), Some((1, 0)), "{inline:?}");
         });
     }
 
@@ -3078,6 +3313,18 @@ mod copy_metadata_tests {
         let m = PutMetadata::from_stored(
             b"image/jpeg",
             &[entry("color", "blue sky"), entry("camera", "x100v")],
+            &[nv_stx_metadata::lb_adapter::TagEntry {
+                key: b"env".to_vec(),
+                value: b"prod".to_vec(),
+            }],
+        );
+        // S4.6: the source's tag set reaches PutTarget 7 unchanged
+        assert_eq!(
+            m.tags,
+            [px::Tag {
+                key: b"env".to_vec(),
+                value: b"prod".to_vec()
+            }]
         );
         assert_eq!(m.content_type, b"image/jpeg");
         let pairs: Vec<_> = m
@@ -3092,7 +3339,9 @@ mod copy_metadata_tests {
                 (&b"color"[..], &b"blue sky"[..])
             ]
         );
-        let none = PutMetadata::from_stored(b"", &[]);
-        assert!(none.content_type.is_empty() && none.user_metadata.is_empty());
+        let none = PutMetadata::from_stored(b"", &[], &[]);
+        assert!(
+            none.content_type.is_empty() && none.user_metadata.is_empty() && none.tags.is_empty()
+        );
     }
 }

@@ -287,10 +287,16 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
 
 mod admins;
 mod channel;
+mod desired;
 mod dev;
 mod enroll;
 mod grants;
+mod groups;
 mod keys;
+mod local;
+mod password;
 mod registry;
 mod restart;
 mod roles;
+mod signin;
+mod signout;

@@ -149,6 +149,10 @@ enum Kind {
     /// XO ruling R2: a unary key DELETE of the generation the lb resolved (`DeleteTarget.generation`): no `Accepted`,
     /// no stream event, then `Completed`.
     Delete { generation: Vec<u8> },
+    /// (S4.6 tagging slice 2) A unary Put/DeleteObjectTagging of the generation the lb resolved
+    /// (`MetadataTarget.generation`): no `Accepted`, no stream event, then `Completed`. Idempotent and generation-bound,
+    /// so a lost session takes the single alternate as a DELETE does.
+    Metadata { generation: Vec<u8> },
     /// Bucket ops: a unary CreateBucket or DeleteBucket (`TargetIdentity::Bucket`): no `Accepted`, no stream event,
     /// then `Completed` with `BucketDone`.
     Bucket,
@@ -268,6 +272,12 @@ impl Operation {
         Self::new(scope, Kind::Delete { generation })
     }
 
+    /// (S4.6 tagging slice 2) A unary Put/DeleteObjectTagging of `generation`, the current version the lb resolved and
+    /// the token binds; storage writes it only while that generation is still current.
+    pub fn metadata(scope: proto::EnvelopeScope, generation: Vec<u8>) -> Self {
+        Self::new(scope, Kind::Metadata { generation })
+    }
+
     /// A unary bucket operation (bucket ops PR2b: CreateBucket).
     pub fn bucket(scope: proto::EnvelopeScope) -> Self {
         Self::new(scope, Kind::Bucket)
@@ -311,6 +321,7 @@ impl Operation {
             Kind::Put { part: None, .. } => TargetKind::Put,
             Kind::Put { part: Some(_), .. } => TargetKind::Part,
             Kind::Delete { .. } => TargetKind::Delete,
+            Kind::Metadata { .. } => TargetKind::Metadata,
             Kind::Bucket => TargetKind::Bucket,
             Kind::Principal => TargetKind::Principal,
             Kind::Upload { .. } => TargetKind::Upload,
@@ -323,6 +334,7 @@ impl Operation {
         matches!(
             self.kind,
             Kind::Delete { .. }
+                | Kind::Metadata { .. }
                 | Kind::Bucket
                 | Kind::Principal
                 | Kind::Upload { .. }
@@ -475,6 +487,7 @@ impl Operation {
             Kind::Put { .. } => Ok(self.finish(State::Streaming, Step::Continue)),
             // validate_accepted refuses every Accepted of a unary operation; never reached
             Kind::Delete { .. }
+            | Kind::Metadata { .. }
             | Kind::Bucket
             | Kind::Principal
             | Kind::Upload { .. }
@@ -695,6 +708,7 @@ impl Operation {
             Kind::Put { .. } => State::PermitSent,
             // unary: the terminal answer to the Dispatch itself
             Kind::Delete { .. }
+            | Kind::Metadata { .. }
             | Kind::Bucket
             | Kind::Principal
             | Kind::Upload { .. }
@@ -705,8 +719,9 @@ impl Operation {
         exec::validate_completed(c, self.target(), &commit_id).map_err(OrderError::Invalid)?;
         // XO ruling R2: a DELETE removes exactly the generation it was dispatched for, and an unversioned bucket's
         // version is "null" (an empty public version ID)
+        // S4.6 tagging slice 2: a Metadata write likewise names exactly the version it was dispatched for
         if let (
-            Kind::Delete { generation },
+            Kind::Delete { generation } | Kind::Metadata { generation },
             Some(px::Outcome {
                 kind: Some(px::outcome::Kind::Committed(o)),
             }),
@@ -829,7 +844,7 @@ impl Operation {
             // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
             (_, State::Reserving | State::Dispatched) => Ok(self.alternate()),
             // A DELETE never leaves Dispatched but to a terminal state
-            (Kind::Delete { .. }, s) => Err(OrderError::NotNow {
+            (Kind::Delete { .. } | Kind::Metadata { .. }, s) => Err(OrderError::NotNow {
                 input: "session_lost (DELETE)",
                 state: s,
             }),

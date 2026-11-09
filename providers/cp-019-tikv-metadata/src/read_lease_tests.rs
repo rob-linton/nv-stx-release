@@ -85,7 +85,7 @@ fn cached(l: &ReadLeases, shape: &[u8], tok: u64, t0: Instant) -> Vec<u8> {
     let epoch = l.cache.lock().expect("lock").epoch;
     assert!(l.insert(
         e.clone(),
-        LeasedValues { ts: 42, map },
+        LeasedValues::new(42, map),
         rows,
         &fresh,
         t0,
@@ -561,7 +561,7 @@ fn b1_a_populate_that_began_before_a_local_write_caches_nothing() {
     let fresh = vec![(lrow(), 4)];
     assert!(!a.insert(
         entry_key(&head(), b"s"),
-        LeasedValues { ts: 1, map },
+        LeasedValues::new(1, map),
         fresh.clone(),
         &fresh,
         Instant::now(),
@@ -807,4 +807,182 @@ fn b1_deny_a_peers_entry_over_a_compacted_row_is_never_served_after_the_revoke()
         mine.iter().any(|h| h.is(C, 3) && !h.revoked),
         "its own token stays live"
     );
+}
+
+/// R2b: the NsPolicy stripe 0 record of the tests' namespace at `generation`, as its key and stored value.
+fn stripe_at(generation: u64) -> (Vec<u8>, Vec<u8>) {
+    use nv_stx_metadata::authority::{NamespaceKey, PolicyStripeKey, StripeScope};
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    let s = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).expect("tenant"),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).expect("namespace"),
+    };
+    let k = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode_in(&s)
+    .expect("key");
+    let v = crate::record_value::encode_owned(
+        &s,
+        &k,
+        &PolicyStripe {
+            policy_generation: generation,
+        },
+    )
+    .expect("value");
+    (k, v)
+}
+
+/// R2b: an entry of `l` over the head (raw bytes) and the stripe at `generation` (a real record), held under this
+/// node's token `tok` on both rows, as a populate would insert it.
+fn cached_stripe(l: &ReadLeases, generation: u64, tok: u64) -> (Vec<u8>, Vec<u8>) {
+    let (k, v) = stripe_at(generation);
+    let e = entry_key(&head(), b"r2b");
+    let map = [(head(), Some(b"head-v1".to_vec())), (k.clone(), Some(v))]
+        .into_iter()
+        .collect();
+    let rows = vec![(lrow(), tok), (lease_key(&k).expect("leased"), tok)];
+    let current = l.tokens(&[rows[0].0.clone(), rows[1].0.clone()]);
+    let fresh: Vec<(Vec<u8>, u64)> = rows
+        .iter()
+        .filter(|(r, t)| current.get(r) != Some(t))
+        .cloned()
+        .collect();
+    let epoch = l.cache.lock().expect("lock").epoch;
+    assert!(l.insert(
+        e.clone(),
+        LeasedValues::new(42, map),
+        rows,
+        &fresh,
+        Instant::now(),
+        epoch
+    ));
+    (e, k)
+}
+
+/// R2b: what the next GET's typed read of `k` answers from `l`'s entry `e`: `None` when the entry is gone (that GET
+/// reads TiKV), else the stripe's generation and how many records the entry has decoded after it.
+fn next_get(l: &Arc<ReadLeases>, e: &[u8], k: &[u8]) -> Option<(u64, usize)> {
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    let values = l.lookup(e)?;
+    let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+        Arc::clone(&values),
+        Arc::clone(l),
+        e.to_vec(),
+    ));
+    let got = rt()
+        .block_on(snap.get_decoded::<PolicyStripe>(k.to_vec()))
+        .expect("held")
+        .expect("present");
+    Some((got.record.policy_generation, values.decoded_count()))
+}
+
+#[test]
+fn r2b_allow_an_unchanged_entry_decodes_each_record_once() {
+    // ALLOW: the first GET decodes the stripe (every §3.5 check), and the next GETs of the unchanged entry are answered
+    // from that decode, with no store read and no second decode
+    let a = Arc::new(ReadLeases::with_node(A, TTL));
+    let (e, k) = cached_stripe(&a, 7, 3);
+    assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+    assert_eq!(next_get(&a, &e, &k), Some((7, 1)), "the memo answers");
+    assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+    // the raw read of the same key still answers the stored bytes
+    let values = a.lookup(&e).expect("live");
+    let mut snap = Prefetch::new(TikvPolicySnapshot::leased(values, Arc::clone(&a), e));
+    assert_eq!(
+        rt().block_on(snap.get(k)).expect("held"),
+        Some(stripe_at(7).1)
+    );
+}
+
+#[test]
+fn r2b_deny_a_policy_change_overwrite_or_delete_is_seen_on_the_very_next_get() {
+    // DENY: after a cached GET whose decode is memoized, a write of any key the entry read (the stripe: a policy
+    // change; the head: an overwrite or a delete) leaves the next GET nothing from that entry, decode included
+    for written in [stripe_at(7).0, head()] {
+        // by this process: evicted before its commit returns
+        let a = Arc::new(ReadLeases::with_node(A, TTL));
+        let (e, k) = cached_stripe(&a, 7, 3);
+        assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+        a.evict_written(std::slice::from_ref(&written));
+        assert_eq!(next_get(&a, &e, &k), None, "the next GET reads TiKV");
+        // a repopulate after the write holds the new record, decoded afresh, never the old decode
+        let (e, k) = cached_stripe(&a, 8, 4);
+        assert_eq!(next_get(&a, &e, &k), Some((8, 1)));
+        // by another process: once its commit returned (after its wait), the entry and its decodes are gone
+        let a = Arc::new(ReadLeases::with_node(A, TTL));
+        let (e, k) = cached_stripe(&a, 7, 5);
+        assert_eq!(next_get(&a, &e, &k), Some((7, 1)));
+        let row = lease_key(&written).expect("leased");
+        let rr = revoke_row(
+            &row,
+            Some(&encode_row(&row, &[live(A, 5)]).expect("row")),
+            Some(B),
+        );
+        assert!(rr.wait, "the writer saw A's token and waits out its lease");
+        rt().block_on(settle(
+            Revoke {
+                written: vec![written.clone()],
+                wait: true,
+                waited: Vec::new(),
+            },
+            None,
+            WAIT,
+        ));
+        assert_eq!(next_get(&a, &e, &k), None, "never served past the write");
+    }
+}
+
+#[test]
+fn r2b_deny_a_refused_decode_is_never_memoized_and_a_decode_is_per_type() {
+    use nv_stx_metadata::records::policy_state::BucketRecord;
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    // DENY: bytes that fail §3.5 are refused on every GET (never cached as a success), and a record decoded as one type
+    // is never answered for another
+    let a = Arc::new(ReadLeases::with_node(A, TTL));
+    let (k, mut v) = stripe_at(7);
+    let last = v.len() - 1;
+    v[last] ^= 0x01;
+    let e = entry_key(&head(), b"bad");
+    let map = [(k.clone(), Some(v))].into_iter().collect();
+    let rows = vec![(lease_key(&k).expect("leased"), 2)];
+    let epoch = a.cache.lock().expect("lock").epoch;
+    assert!(a.insert(
+        e.clone(),
+        LeasedValues::new(1, map),
+        rows.clone(),
+        &rows,
+        Instant::now(),
+        epoch
+    ));
+    let values = a.lookup(&e).expect("live");
+    for _ in 0..2 {
+        let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+            Arc::clone(&values),
+            Arc::clone(&a),
+            e.clone(),
+        ));
+        let got = rt().block_on(snap.get_decoded::<PolicyStripe>(k.clone()));
+        assert_eq!(
+            got.expect_err("CRC").code(),
+            nv_stx_errors::md::MD_VALUE_MALFORMED
+        );
+    }
+    assert_eq!(values.decoded_count(), 0);
+    // per type: the stripe decoded as a stripe is never served as a bucket record
+    let b = Arc::new(ReadLeases::with_node(A, TTL));
+    let (e, k) = cached_stripe(&b, 7, 3);
+    assert_eq!(next_get(&b, &e, &k), Some((7, 1)));
+    let values = b.lookup(&e).expect("live");
+    let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+        Arc::clone(&values),
+        Arc::clone(&b),
+        e,
+    ));
+    assert!(
+        rt().block_on(snap.get_decoded::<BucketRecord>(k)).is_err(),
+        "the family check runs for the asked type"
+    );
+    assert_eq!(values.decoded_count(), 1);
 }

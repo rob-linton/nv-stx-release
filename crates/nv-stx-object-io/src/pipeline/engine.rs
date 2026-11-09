@@ -67,6 +67,11 @@ pub enum PutCondition {
     IfNoneMatchAny,
     /// Only if the current version's ETag equals these bytes.
     IfMatch(Vec<u8>),
+    /// BENCH ARM (A) ONLY (`bench-object-meta`; `small-put-parity-replay.md` §3): only if no current version exists or
+    /// the current one was committed before this time (`committed_at_ns`, the head summary's `last_modified_ns`), so an
+    /// older answered PUT published late never replaces a newer version (last writer wins). Never built from a request.
+    #[cfg(feature = "bench-object-meta")]
+    HeadOlderThan(i64),
 }
 
 /// A PUT as the exec server admits it (the API agreed with nv-stx8, 3 November 2026).
@@ -100,6 +105,10 @@ pub struct PutMetadata {
     pub content_type: Vec<u8>,
     /// `(name, value)` pairs, the name without the `x-amz-meta-` prefix, lowercased, in strictly ascending name order.
     pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The S3 tag set (`x-amz-tagging`, S4.6) as `(key, value)` pairs in strictly ascending key order; empty for none.
+    /// A non-empty set is written as the version's ObjectTags `0x15` row in the publication transaction, and the
+    /// body's `encode_body` applies the tag-set rule again, so a set a reader would refuse is never stored.
+    pub tags: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl core::fmt::Debug for PutMetadata {
@@ -107,6 +116,7 @@ impl core::fmt::Debug for PutMetadata {
         f.debug_struct("PutMetadata")
             .field("content_type_len", &self.content_type.len())
             .field("user_metadata_entries", &self.user_metadata.len())
+            .field("tags", &self.tags.len())
             .finish()
     }
 }

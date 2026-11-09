@@ -1,0 +1,818 @@
+{
+ "cases": [
+  {
+   "audit_kind": null,
+   "code": null,
+   "expect": "ok",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "allow-tenant-admin-grants-namespace-admin",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "self_grant",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "self-grant",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "admin"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "group_contains_granter",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "group-containing-granter",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "group",
+     "g_ops"
+    ]
+   }
+  },
+  {
+   "audit_kind": null,
+   "code": null,
+   "expect": "ok",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "allow-group-without-granter",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "group",
+     "g_users"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "non_delegable_source",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "nsadmin",
+   "name": "non-delegable-source",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "wider_scope",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "deleg",
+   "name": "wider-scope",
+   "request": {
+    "conditions": [
+     [
+      "not_after",
+      5000
+     ]
+    ],
+    "delegable": false,
+    "role": "data.reader",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": null,
+   "code": null,
+   "expect": "ok",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "deleg",
+   "name": "allow-narrower-prefix-keeps-condition",
+   "request": {
+    "conditions": [
+     [
+      "not_after",
+      5000
+     ]
+    ],
+    "delegable": false,
+    "role": "data.reader",
+    "scope": [
+     "prefix",
+     "t1",
+     "n1",
+     "b1",
+     "logs/"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "conditions_dropped",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "deleg",
+   "name": "conditions-dropped",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "data.reader",
+    "scope": [
+     "bucket",
+     "t1",
+     "n1",
+     "b1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "tenant_subject_outside_tenant",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "root",
+   "name": "tenant-user-given-system-role",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "system.read-only",
+    "scope": [
+     "system"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "tenant_subject_outside_tenant",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "root",
+   "name": "tenant-user-given-node-scope",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "system.read-only",
+    "scope": [
+     "node",
+     "x1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": null,
+   "code": null,
+   "expect": "ok",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "root",
+   "name": "allow-system-principal-system-role",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "system.read-only",
+    "scope": [
+     "system"
+    ],
+    "subject": [
+     "principal",
+     "sysop"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "wider_scope",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "root",
+   "name": "system-scope-does-not-hold-node",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "system.read-only",
+    "scope": [
+     "node",
+     "x1"
+    ],
+    "subject": [
+     "principal",
+     "sysop"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "unknown_field",
+   "fields": [
+    "colour",
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "unknown-role-field",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "unknown_field",
+   "fields": [
+    "conditions",
+    "delegable",
+    "granted_by",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "forged-granted-by",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "nested_id_outside_chain",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "cross-tenant-nested-namespace",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n3"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "nested_id_outside_chain",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "cross-tenant-nested-bucket",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "bucket",
+     "t1",
+     "n1",
+     "b3"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "nested_id_outside_chain",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "unknown-subject",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "ghost"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "tenant_subject_outside_tenant",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "other-tenant-subject",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "bob"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "unknown_role",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "unknown-role",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "nonexistent.role",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "actions_not_covered",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "actions-not-covered",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "data.full",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": null,
+   "code": null,
+   "expect": "ok",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "carol",
+   "name": "allow-through-granter-group",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n2"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": "auz.privilege.escalation_rejected",
+   "code": "AUZ_ESCALATION_REJECTED",
+   "expect": "actions_not_covered",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "revoked",
+   "name": "revoked-source",
+   "request": {
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  },
+  {
+   "audit_kind": null,
+   "code": null,
+   "expect": "ok",
+   "fields": [
+    "conditions",
+    "delegable",
+    "role",
+    "scope",
+    "subject"
+   ],
+   "granter": "admin",
+   "name": "allow-delegable-onward",
+   "request": {
+    "conditions": [],
+    "delegable": true,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "alice"
+    ]
+   }
+  }
+ ],
+ "ct": "CT-AUZ-15",
+ "seam": "SEAM-14",
+ "section": "3.9",
+ "snapshot": {
+  "bindings": [
+   {
+    "active": true,
+    "conditions": [],
+    "delegable": true,
+    "role": "tenant.admin",
+    "scope": [
+     "tenant",
+     "t1"
+    ],
+    "subject": [
+     "principal",
+     "admin"
+    ]
+   },
+   {
+    "active": true,
+    "conditions": [],
+    "delegable": false,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n1"
+    ],
+    "subject": [
+     "principal",
+     "nsadmin"
+    ]
+   },
+   {
+    "active": true,
+    "conditions": [
+     [
+      "not_after",
+      5000
+     ]
+    ],
+    "delegable": true,
+    "role": "data.full",
+    "scope": [
+     "bucket",
+     "t1",
+     "n1",
+     "b1"
+    ],
+    "subject": [
+     "principal",
+     "deleg"
+    ]
+   },
+   {
+    "active": true,
+    "conditions": [],
+    "delegable": true,
+    "role": "namespace.admin",
+    "scope": [
+     "namespace",
+     "t1",
+     "n2"
+    ],
+    "subject": [
+     "group",
+     "g_ops"
+    ]
+   },
+   {
+    "active": false,
+    "conditions": [],
+    "delegable": true,
+    "role": "tenant.admin",
+    "scope": [
+     "tenant",
+     "t1"
+    ],
+    "subject": [
+     "principal",
+     "revoked"
+    ]
+   },
+   {
+    "active": true,
+    "conditions": [],
+    "delegable": true,
+    "role": "system.read-only",
+    "scope": [
+     "system"
+    ],
+    "subject": [
+     "principal",
+     "root"
+    ]
+   }
+  ],
+  "buckets": {
+   "b1": "n1",
+   "b3": "n3"
+  },
+  "groups": {
+   "g_ops": {
+    "home": "t1",
+    "members": [
+     "admin",
+     "carol"
+    ]
+   },
+   "g_users": {
+    "home": "t1",
+    "members": [
+     "alice"
+    ]
+   }
+  },
+  "namespaces": {
+   "n1": "t1",
+   "n2": "t1",
+   "n3": "t2"
+  },
+  "principals": {
+   "admin": "t1",
+   "alice": "t1",
+   "bob": "t2",
+   "carol": "t1",
+   "deleg": "t1",
+   "nsadmin": "t1",
+   "revoked": "t1",
+   "root": "system",
+   "sysop": "system"
+  },
+  "roles": {
+   "data.full": [
+    "s3:GetObject",
+    "s3:ListBucket",
+    "s3:PutObject",
+    "s3:DeleteObject"
+   ],
+   "data.reader": [
+    "s3:GetObject",
+    "s3:ListBucket"
+   ],
+   "namespace.admin": [
+    "mgmt:namespaces.update",
+    "mgmt:namespaces.get"
+   ],
+   "system.read-only": [
+    "mgmt:system.nodes.get",
+    "mgmt:system.nodes.list"
+   ],
+   "tenant.admin": [
+    "mgmt:tenants.namespaces.create",
+    "mgmt:namespaces.update",
+    "mgmt:namespaces.get",
+    "mgmt:tenants.users.create"
+   ]
+  }
+ }
+}

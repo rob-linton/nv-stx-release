@@ -142,18 +142,77 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
         // SEAM-03 INV-MD-62: the deadline is rechecked and the key is the typed key under this snapshot's scope, both
         // before a read
         let key = snapshot_key::<R>(&self.scope, k, Instant::now())?;
-        let Some(bytes) = self.raw.get(key.clone()).await? else {
+        // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used (a
+        // leased entry ran it on its first decode of these exact bytes, R2b)
+        let Some(v) = self.raw.get_decoded::<R>(key.clone()).await? else {
             return Ok(None);
         };
-        // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used
-        let v = decode_record::<R>(&key, &bytes)?;
+        self.verified(&key, v).map(Some)
+    }
+
+    async fn get_many<R: SnapshotRecord>(
+        &mut self,
+        ks: &[R::Key],
+    ) -> Result<Vec<Option<Versioned<R>>>, MdError> {
+        // SEAM-03 INV-MD-62: every key is built and its deadline checked exactly as `get` does, all before the read
+        let now = Instant::now();
+        let keys = ks
+            .iter()
+            .map(|k| snapshot_key::<R>(&self.scope, k, now))
+            .collect::<Result<Vec<_>, _>>()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        // D36: one batch read (sized by the family's largest value) in place of one round trip per key
+        let values = self.raw.get_many(keys.clone(), value_max::<R>()).await?;
+        // SEAM-03 INV-MD-19: one answer per key, never a short list read as absences
+        if values.len() != keys.len() {
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
+        keys.iter()
+            .zip(values)
+            .map(|(key, v)| match v {
+                None => Ok(None),
+                // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used
+                Some(bytes) => self
+                    .verified(key, decode_record::<R>(key, &bytes)?)
+                    .map(Some),
+            })
+            .collect()
+    }
+}
+
+/// The largest stored value of `R`'s family, which sizes [`ScopedSnapshot::get_many`]'s batches: the directory and page
+/// bounds where `R` is one of those families, else the largest value any family stores.
+fn value_max<R: SnapshotRecord>() -> usize {
+    use nv_stx_metadata::authority::Record;
+    use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
+    if R::FAMILY == RecordDirectoryEntry::FAMILY {
+        crate::authority::DIRECTORY_VALUE_MAX
+    } else if R::FAMILY == ManifestPageBody::FAMILY {
+        crate::authority::PAGE_VALUE_MAX
+    } else {
+        crate::lb_adapter::MIXED_VALUE_MAX
+    }
+}
+
+impl<S: PolicySnapshot> ScopedSnapshot<S> {
+    /// A decoded value of the record at `key` (owner-checked by its decode), through the key checks every snapshot read
+    /// makes before a field is used: `get`'s memoised decode and `get_many`'s batch share them.
+    fn verified<R: SnapshotRecord>(
+        &self,
+        key: &[u8],
+        v: Versioned<R>,
+    ) -> Result<Versioned<R>, MdError> {
         // SEAM-03 INV-MD-38: R9, a body that names its own key is read only under that key
-        if let Some(own) = v.record.self_key()?
-            && own.encode(&self.scope)? != key
+        if !v.record.owns_key(key)?
+            || v.record
+                .self_key()?
+                .is_some_and(|own| own.encode(&self.scope).ok().as_deref() != Some(key))
         {
             return Err(NvStxError::builder(md::MD_VALUE_MALFORMED).build());
         }
-        Ok(Some(v))
+        Ok(v)
     }
 }
 

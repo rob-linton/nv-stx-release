@@ -25,7 +25,7 @@
 //!   ([`Ending::Lost`]) and the task returns [`Held::Lost`] (exit 75, P5-3c §0; P5-3d-4 replaces the exit with in-place
 //!   re-establishment).
 //!
-//! The task waits only on cancel-safe futures (the reader channel, the command queue, a tick interval and the stop
+//! The task waits only on cancel-safe futures (the storage socket's receive, the command queue, a tick interval and the stop
 //! future) and runs each step to completion, so no machine action is ever cut short. Frame bodies travel in
 //! [`Zeroizing`] buffers (a `CredentialAnswer` holds the scoped signing key, SEAM-08 INV-RPC-19); the session's own
 //! frame buffer is wiped after every frame. The one exception is a PUT window the lb posts ([`EventBody::payload`]):
@@ -217,6 +217,8 @@ enum Command {
         end_stream: bool,
         /// (P5-3d-2) A unary call's forwarded budget: storage must end the stream within it plus [`ANSWER_GRACE`].
         answer_within: Option<Duration>,
+        /// A Dispatch's stream: storage's answer is due soon, so the session polls for it after the REQUEST.
+        poll: bool,
         reply: oneshot::Sender<Result<(u64, mpsc::Receiver<Item>), OpenError>>,
     },
     Credit {
@@ -346,7 +348,9 @@ impl Client {
     }
 
     /// Opens a stream and sends `envelope` (an encoded `Envelope`) as its `REQUEST`; with `end_stream` the lb's half
-    /// closes on it. Returns once the frame is sent, or the refusal.
+    /// closes on it. Returns once the frame is sent, or the refusal. This is a Dispatch's open: after the REQUEST the
+    /// session polls briefly for storage's answer (`Sock::arm_poll`), which a META call ([`Client::open_unary`]) does
+    /// not.
     ///
     /// # Errors
     /// [`OpenError`]: the machine's refusal, an envelope over `max_frame_body`, or a session that ended.
@@ -355,7 +359,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
     ) -> Result<Stream, OpenError> {
-        self.open_within(envelope, end_stream, None).await
+        self.open_within(envelope, end_stream, None, true).await
     }
 
     /// (P5-3d-2) A unary call ([`Client::open`] with `end_stream`) whose forwarded budget is `budget`: storage must end
@@ -370,7 +374,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         budget: Duration,
     ) -> Result<Stream, OpenError> {
-        self.open_within(envelope, true, Some(budget)).await
+        self.open_within(envelope, true, Some(budget), false).await
     }
 
     async fn open_within(
@@ -378,6 +382,7 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
         answer_within: Option<Duration>,
+        poll: bool,
     ) -> Result<Stream, OpenError> {
         let (reply, answer) = oneshot::channel();
         self.commands
@@ -385,6 +390,7 @@ impl Client {
                 envelope,
                 end_stream,
                 answer_within,
+                poll,
                 reply,
             })
             .await
@@ -664,7 +670,7 @@ async fn run(
             Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
             Wake::Tick => {
                 let now = r.conn.now();
-                // a packet the reader took from storage since the last tick is a frame received for liveness, even
+                // a packet received from storage since the last tick is a frame received for liveness, even
                 // if it still waits in the queue (this task was held in a send to a full socket, or the tick won the
                 // select): storage that is still sending is alive
                 let p = r.conn.sock.progress();
@@ -748,9 +754,14 @@ async fn command(
             envelope,
             end_stream,
             answer_within,
+            poll,
             reply,
         } => {
             let opened = open(conn, &envelope, end_stream).await?;
+            if poll && opened.is_ok() {
+                // a Dispatch went out: storage's answer is due, so the next receives spin briefly for it
+                conn.sock.arm_poll();
+            }
             let answer = opened.map(|id| {
                 let (tx, rx) = mpsc::channel(depth);
                 routes.insert(id, tx);

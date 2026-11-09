@@ -542,6 +542,70 @@ fn put_target_generation() {
 /// 1,025-byte content type and 2,049 bytes of metadata are `Length`, an empty name `Length`, and unsorted or repeated
 /// names `Malformed`, each `PROTOCOL_VIOLATION`.
 #[test]
+fn put_target_tags_both_halves() {
+    // S4.6, PutTarget 7. ALLOW: no tags, two ascending tags, ten tags, a 128-character key and a 256-character value
+    // of four-byte characters. DENY: eleven tags (Length), a 129-character key or 257-character value (Length), an
+    // empty key (Length), a repeated or descending key (Malformed), a non-UTF-8 value (Malformed); each is
+    // PROTOCOL_VIOLATION before any authority read.
+    fn put_tags(tags: &[(Vec<u8>, Vec<u8>)]) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => {
+                p.tags = tags
+                    .iter()
+                    .map(|(k, v)| Tag {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect();
+            }
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    let t = |k: &str, v: &str| (k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    let ten: Vec<_> = (0..10).map(|i| t(&format!("k{i}"), "v")).collect();
+    let eleven: Vec<_> = (0..11).map(|i| t(&format!("k{i:02}"), "")).collect();
+    let wide = |c: char, n: usize| c.to_string().repeat(n);
+    for (what, tags) in [
+        ("none", vec![]),
+        ("two ascending", vec![t("env", "prod"), t("team", "")]),
+        ("ten", ten),
+        (
+            "at the character bounds",
+            vec![t(&wide('\u{10000}', 128), &wide('\u{10FFFF}', 256))],
+        ),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&put_tags(&tags), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{what}"
+        );
+    }
+    let len = ExecError::Length {
+        field: "target.tags",
+    };
+    let bad = ExecError::Malformed {
+        field: "target.tags",
+    };
+    for (what, tags, want) in [
+        ("eleven", eleven, len),
+        ("129-character key", vec![t(&wide('k', 129), "")], len),
+        ("257-character value", vec![t("k", &wide('v', 257))], len),
+        ("empty key", vec![t("", "v")], len),
+        ("repeated key", vec![t("a", "1"), t("a", "2")], bad),
+        ("descending keys", vec![t("b", ""), t("a", "")], bad),
+        ("non-UTF-8 value", vec![(b"k".to_vec(), vec![0xFF])], bad),
+    ] {
+        let r = validate_envelope(&put_tags(&tags), negotiated()).expect_err(what);
+        assert_eq!(r, want, "{what}");
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+}
+
+#[test]
 fn put_target_metadata_bounds() {
     use prost::Message as _;
     fn put_with(content_type: Vec<u8>, md: &[(&[u8], &[u8])]) -> Envelope {
@@ -715,6 +779,133 @@ fn delete_target_both_halves() {
     assert_eq!(
         validate_completed(&read_done, TargetKind::Delete, &[]).map_err(ExecError::name),
         Err("BodyMismatch")
+    );
+}
+
+/// S4.6 tagging slice 2: Put/DeleteObjectTagging is `TargetIdentity` field 7 (SEAM-08 §3.10 `Metadata`). PRESERVE: a
+/// PUT_TAGGING with a valid set (or none: removes it) and a DELETE_TAGGING with none validate as `TargetKind::Metadata`
+/// when `Dispatch.op` is the operation's S3OperationId, and their `Completed` passes as a DELETE's does. DENY: the other
+/// operation's op bytes, an unknown op code, a zero generation, tags on a DELETE_TAGGING, a set out of order or over 10,
+/// a release token, any `Accepted`, an ETag, and a prost round trip that would drop the member (tag 7 in the oneof list).
+#[test]
+fn metadata_target_both_halves() {
+    fn meta(op: u32, wire: u16, generation: Vec<u8>, tags: Vec<Tag>) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Metadata(MetadataTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation,
+                tags,
+            })),
+        });
+        e
+    }
+    let tag = |k: &str, v: &str| Tag {
+        key: k.as_bytes().to_vec(),
+        value: v.as_bytes().to_vec(),
+    };
+    let set = vec![tag("env", "prod"), tag("team", "a")];
+    let (put_op, del_op) = (
+        crate::exec::METADATA_OPERATION_PUT_TAGGING,
+        crate::exec::METADATA_OPERATION_DELETE_TAGGING,
+    );
+    // ALLOW
+    for e in [
+        meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], set.clone()),
+        meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], Vec::new()),
+        meta(
+            METADATA_OP_DELETE_TAGGING,
+            del_op,
+            vec![0x77; 16],
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::Metadata));
+        // the member survives a prost round trip (its tag is in the oneof's list)
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(dispatched(&back), Ok(TargetKind::Metadata));
+    }
+    // DENY
+    let eleven: Vec<Tag> = (0..11).map(|i| tag(&format!("k{i:02}"), "v")).collect();
+    for (e, why) in [
+        (
+            meta(METADATA_OP_PUT_TAGGING, del_op, vec![0x77; 16], set.clone()),
+            "Inconsistent",
+        ),
+        (
+            meta(
+                METADATA_OP_DELETE_TAGGING,
+                put_op,
+                vec![0x77; 16],
+                Vec::new(),
+            ),
+            "Inconsistent",
+        ),
+        (meta(0, put_op, vec![0x77; 16], Vec::new()), "BadCode"),
+        (meta(3, put_op, vec![0x77; 16], Vec::new()), "BadCode"),
+        (
+            meta(METADATA_OP_PUT_TAGGING, put_op, vec![0; 16], set.clone()),
+            "BadId",
+        ),
+        (
+            meta(
+                METADATA_OP_DELETE_TAGGING,
+                del_op,
+                vec![0x77; 16],
+                set.clone(),
+            ),
+            "Unexpected",
+        ),
+        (
+            meta(
+                METADATA_OP_PUT_TAGGING,
+                put_op,
+                vec![0x77; 16],
+                vec![tag("team", "a"), tag("env", "prod")],
+            ),
+            "Malformed",
+        ),
+        (
+            meta(METADATA_OP_PUT_TAGGING, put_op, vec![0x77; 16], eleven),
+            "Length",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why));
+    }
+    let mut p = plan(false);
+    p.release_token = vec![1; 8];
+    assert_eq!(
+        validate_plan(&p, TargetKind::Metadata).map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Metadata, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let done = |etag: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(CommittedOutcome {
+                internal_generation: vec![0x77; 16],
+                public_version_id: Vec::new(),
+                etag,
+                commit_id: vec![0xD1; 16],
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    assert!(validate_completed(&done(Vec::new()), TargetKind::Metadata, &[]).is_ok());
+    assert_eq!(
+        validate_completed(&done(b"\"e\"".to_vec()), TargetKind::Metadata, &[])
+            .map_err(ExecError::name),
+        Err("Unexpected")
     );
 }
 
@@ -1222,6 +1413,53 @@ fn bucket_policy_targets_both_halves() {
     }
 }
 
+/// S4.6 slice 1: a PUT_VERSIONING names its bucket and carries one byte, 2 Enabled or 3 Suspended; its Dispatch's `op`
+/// is S3OperationId 7. DENY: any other byte, an empty or two-byte document, a name, a zero bucket, DeleteBucket's code.
+#[test]
+fn bucket_versioning_target_both_halves() {
+    let target = |code: u16, name: &[u8], bucket: Vec<u8>, doc: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op: BUCKET_OP_PUT_VERSIONING,
+            name: name.to_vec(),
+            bucket,
+            document: doc,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let v = BUCKET_OPERATION_PUT_VERSIONING;
+    for state in [VERSIONING_ENABLED, VERSIONING_SUSPENDED] {
+        assert_eq!(
+            dispatched(&target(v, b"", vec![0x66; 16], vec![state])),
+            Ok(TargetKind::Bucket)
+        );
+    }
+    for doc in [vec![], vec![0], vec![1], vec![4], vec![2, 3]] {
+        assert_eq!(
+            dispatched(&target(v, b"", vec![0x66; 16], doc.clone())),
+            Err("Inconsistent"),
+            "{doc:?}"
+        );
+    }
+    assert_eq!(
+        dispatched(&target(v, b"abc", vec![0x66; 16], vec![2])),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        dispatched(&target(v, b"", vec![0; 16], vec![2])),
+        Err("BadId")
+    );
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OPERATION_DELETE,
+            b"",
+            vec![0x66; 16],
+            vec![2]
+        )),
+        Err("Inconsistent")
+    );
+}
+
 /// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
 /// 63-byte name and a DELETE naming a bucket dispatch as `TargetKind::Bucket`, and `Bucket` answers it. DENY: op 0 and
 /// 3, a 2- or 64-byte name, a CREATE that also names a bucket, a DELETE with a zero bucket or a name, any `Accepted`, a
@@ -1253,7 +1491,8 @@ fn bucket_target_both_halves() {
         dispatched(&bucket(BUCKET_OP_DELETE, b"", vec![0x66; 16])),
         Ok(TargetKind::Bucket)
     );
-    for op in [0, 5] {
+    // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1)
+    for op in [0, 6] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),
@@ -1771,6 +2010,24 @@ fn accepted_both_halves() {
 /// `HeadConfirm.user_metadata` (field 9), the stored `x-amz-meta-*` the lb renders: ALLOW ascending names within
 /// SEAM-03 R3 (2,048 bytes of names plus values, exactly at the bound too); DENY an empty name, a repeated or
 /// descending name, and one byte over the bound, each before the lb renders anything.
+#[test]
+fn head_confirm_tag_count_both_halves() {
+    // S4.6, HeadConfirm 10: ALLOW 0 and 10; DENY 11, before the lb renders x-amz-tagging-count
+    let s = scope();
+    let with = |n: u32| {
+        let mut a = accepted(TargetKind::Read);
+        a.head.as_mut().expect("h").tag_count = n;
+        validate_accepted(&a, TargetKind::Read, &s)
+    };
+    assert!(with(0).is_ok() && with(10).is_ok());
+    assert_eq!(
+        with(11).expect_err("eleven"),
+        ExecError::Length {
+            field: "head.tag_count"
+        }
+    );
+}
+
 #[test]
 fn head_confirm_user_metadata_both_halves() {
     let s = scope();
@@ -2371,13 +2628,15 @@ fn bind(slots: u32, slot_size: u32) -> Envelope {
 
 #[test]
 fn a_bind_relay_pool_is_session_level_and_needs_bit_19() {
-    // ALLOW: a bind of 1..=1024 slots of 256 KiB, no scope, bit 19 required and negotiated
-    for slots in [1, 32, MAX_RELAY_SLOTS] {
-        let e = bind(slots, RELAY_SLOT_SIZE);
-        assert!(matches!(
-            validate_envelope(&e, relay_negotiated()),
-            Ok(ExecRequest::BindRelayPool(b)) if b.slots == slots
-        ));
+    // ALLOW: a bind of 1..=1024 slots of either knob size (256 KiB, 1 MiB), no scope, bit 19 required and negotiated
+    for size in RELAY_SLOT_SIZES {
+        for slots in [1, 32, MAX_RELAY_SLOTS] {
+            let e = bind(slots, size);
+            assert!(matches!(
+                validate_envelope(&e, relay_negotiated()),
+                Ok(ExecRequest::BindRelayPool(b)) if b.slots == slots && b.slot_size == size
+            ));
+        }
     }
     // DENY: bit 19 not negotiated, or not required
     assert_eq!(
@@ -2407,7 +2666,8 @@ fn a_bind_relay_pool_is_session_level_and_needs_bit_19() {
     for (slots, size) in [
         (0, RELAY_SLOT_SIZE),
         (MAX_RELAY_SLOTS + 1, RELAY_SLOT_SIZE),
-        (32, 1 << 20),
+        (32, 512 * 1024),
+        (32, 2 << 20),
         (32, 0),
     ] {
         assert_eq!(
@@ -2443,8 +2703,11 @@ fn a_local_relay_plan_is_a_get_of_one_slot_per_window() {
     assert_eq!(validate_plan(&p, TargetKind::Read), Ok(()));
     // DENY: a relay PUT, or a window other than one slot
     assert!(validate_plan(&p, TargetKind::Put).is_err());
-    p.window_size = 1 << 20;
+    p.window_size = 512 * 1024;
     assert!(validate_plan(&p, TargetKind::Read).is_err());
+    // ALLOW: the knob's other slot size (the worker checks it against the pool it adopted)
+    p.window_size = 1 << 20;
+    assert_eq!(validate_plan(&p, TargetKind::Read), Ok(()));
     // an unknown kind past 0x0A is still refused
     p.kind = 0x0B;
     p.window_size = RELAY_SLOT_SIZE;
@@ -2453,6 +2716,7 @@ fn a_local_relay_plan_is_a_get_of_one_slot_per_window() {
 
 #[test]
 fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
+    let relay_ev = |e: &StreamEvent| validate_relay_event(e, RELAY_SLOT_SIZE);
     let grant = |refs: &[&[u8]]| StreamEvent {
         event: Some(stream_event::Event::WindowGrant(WindowGrant {
             grants: refs
@@ -2475,18 +2739,20 @@ fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
         })),
     };
     // ALLOW
-    assert_eq!(validate_relay_event(&grant(&[&[1; 12], &[2; 12]])), Ok(()));
-    assert_eq!(
-        validate_relay_event(&posted(RELAY_SLOT_SIZE, &[1; 12])),
-        Ok(())
-    );
+    assert_eq!(relay_ev(&grant(&[&[1; 12], &[2; 12]])), Ok(()));
+    assert_eq!(relay_ev(&posted(RELAY_SLOT_SIZE, &[1; 12])), Ok(()));
     // DENY: a grant without a slot reference, or of another length; none at all
-    assert!(validate_relay_event(&grant(&[&[]])).is_err());
-    assert!(validate_relay_event(&grant(&[&[1; 13]])).is_err());
-    assert!(validate_relay_event(&grant(&[])).is_err());
+    assert!(relay_ev(&grant(&[&[]])).is_err());
+    assert!(relay_ev(&grant(&[&[1; 13]])).is_err());
+    assert!(relay_ev(&grant(&[])).is_err());
     // DENY: a post with inline bytes instead of a reference, over the slot, or empty
-    assert!(validate_relay_event(&posted(12, &[0; 12][..11])).is_err());
-    assert!(validate_relay_event(&posted(64, &[7; 64])).is_err());
-    assert!(validate_relay_event(&posted(RELAY_SLOT_SIZE + 1, &[1; 12])).is_err());
-    assert!(validate_relay_event(&posted(0, &[1; 12])).is_err());
+    assert!(relay_ev(&posted(12, &[0; 12][..11])).is_err());
+    assert!(relay_ev(&posted(64, &[7; 64])).is_err());
+    assert!(relay_ev(&posted(RELAY_SLOT_SIZE + 1, &[1; 12])).is_err());
+    assert!(relay_ev(&posted(0, &[1; 12])).is_err());
+    // the slot-size knob: a post is bounded by the bound pool's slot size, and only a size a pool may have is a bound
+    let mib = 1 << 20;
+    assert_eq!(validate_relay_event(&posted(mib, &[1; 12]), mib), Ok(()));
+    assert!(validate_relay_event(&posted(mib + 1, &[1; 12]), mib).is_err());
+    assert!(validate_relay_event(&posted(12, &[1; 12]), 512 * 1024).is_err());
 }

@@ -3016,6 +3016,7 @@ fields [PROPOSED]:
 |---|---|---|---|
 | `GET /v1/system/audit` | node, cluster | Filtered audit records (node: host journal; cluster: CP-019/TEL store); bounded export as an operation | [ARCH] (ADMIN §4 L152) |
 | `GET /v1/tenants/{tenant_id}/audit` | cluster | Tenant-scoped audit | [ARCH] (ADMIN §4 L152) |
+| `GET /v1/system/metrics` | node | Operation `system.metrics.get`, `Builtin`, `node.admin`: the text exposition format of SEAM-18 §3.29, system scope only; not channel-delegable in v1. The namespace-scoped `/metrics` stays planned with the cluster endpoint; the registry row lands with the code | [PROPOSED] (1.0, lane nv-stx3) |
 | `GET /v1/events` | node, cluster | Server-Sent Events of administrative events visible to the caller; `Last-Event-ID` resumes; an expired position yields one `reset` event then a fresh stream; authorization re-evaluated per event | [ARCH] reliable subscriptions (ADMIN §3 L104); [PROPOSED] route and SSE |
 | `GET N/observability/racks/snapshot`, `/stream` and `S/observability/racks` | cluster (namespace scope) | Route registration and authentication only; content, cursors and replay are SEAM-18 | [ARCH] (MVP §16 L1157-L1175) |
 

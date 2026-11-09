@@ -168,6 +168,144 @@ pub fn query_fingerprint_input(prefix: &[u8], delimiter: &[u8], encoding_url: bo
     v
 }
 
+/// Heads one §3.11 search page may examine before it stops truncated (SEAM-03 §3.11: 50,000 examined entries).
+pub const SEARCH_SCAN_BUDGET: u32 = 50_000;
+/// One §3.11 search page's time budget in milliseconds, checked between scan batches.
+pub const SEARCH_TIME_BUDGET_MS: u64 = 500;
+/// What the hits of one search page may take: the broker answer bound less room for the token and the fixed fields.
+pub const SEARCH_ITEMS_BUDGET: usize = 3 * 1024 * 1024;
+
+/// The canonical query a kind-6 search cursor is bound to (§3.10 `query_fingerprint` input; CP-019 hashes it):
+/// `"search.v1"`, the filter code `0x01` (`KeyPrefix`), then the u16-length-prefixed prefix. The bucket is bound by the
+/// token envelope; the page size and the cursor are excluded.
+#[must_use]
+pub fn search_fingerprint_input(prefix: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(prefix.len().saturating_add(12));
+    v.extend_from_slice(b"search.v1");
+    v.push(0x01);
+    // at most 1,024 bytes (the broker request's shape check)
+    let n = u16::try_from(prefix.len()).unwrap_or(u16::MAX);
+    v.extend_from_slice(&n.to_be_bytes());
+    v.extend_from_slice(prefix);
+    v
+}
+
+/// The canonical query a kind-6 cursor of an indexed search is bound to (S4.2 (d)): `"search.v1"`, the filter code
+/// `0x02` (`KeyPrefix` and `content_type`), then the u16-length-prefixed prefix and content type. A cursor of a
+/// prefix-only search never opens an indexed one, or the reverse.
+#[must_use]
+pub fn index_search_fingerprint_input(prefix: &[u8], content_type: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(
+        prefix
+            .len()
+            .saturating_add(content_type.len())
+            .saturating_add(14),
+    );
+    v.extend_from_slice(b"search.v1");
+    v.push(0x02);
+    for part in [prefix, content_type.as_bytes()] {
+        // each is at most 1,024 bytes (the broker request's shape check)
+        let n = u16::try_from(part.len()).unwrap_or(u16::MAX);
+        v.extend_from_slice(&n.to_be_bytes());
+        v.extend_from_slice(part);
+    }
+    v
+}
+
+/// The IndexEntry `0x50` range of one value of the built-in `content_type` index of one bucket under one namespace
+/// (S4.2 (d)): `H` = family header + bucket + `field_id` 1 + the typed utf8 value. Entries follow as `esc(key) ‖
+/// generation`, so one value's entries are one range in key order and a key prefix narrows it (INV-MD-07: every bound
+/// extends `H`, built from the admitted scope and bucket only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexScan {
+    family: Vec<u8>,
+    h: Vec<u8>,
+}
+
+impl IndexScan {
+    /// The entries of `content_type` in `bucket`'s built-in content-type index under `ns`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero ID or a value the codec refuses.
+    pub fn content_type(
+        ns: &NamespaceScope,
+        bucket: &BucketId,
+        content_type: &str,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-06: the one typed key builder; the header is the scope's, never a request field
+        let mut k = KeyBuf::namespace(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            crate::authority::FAMILY_INDEX_ENTRY,
+        )?;
+        let family = k.as_bytes().to_vec();
+        k.id(bucket.as_bytes())?
+            .u32(crate::records::index::FIELD_CONTENT_TYPE)
+            .typed(key::TypedValue::Str(content_type))?;
+        Ok(Self {
+            family,
+            h: k.as_bytes().to_vec(),
+        })
+    }
+
+    /// The entries whose object key starts with `prefix` (every entry of the value for an empty prefix).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the codec.
+    pub fn range(&self, prefix: &[u8]) -> Result<KeyRange, MdError> {
+        Ok(key::prefix_range(&self.h, prefix)?)
+    }
+
+    /// The object key and generation of the scanned entry key `raw`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a key outside `H` or not an entry key (a scan never returns one: a store fault).
+    pub fn entry_of(
+        &self,
+        raw: &[u8],
+    ) -> Result<(Vec<u8>, nv_stx_types::id::InternalGenerationId), MdError> {
+        // SEAM-03 INV-MD-07: a scanned key outside the requested bucket and value is a fault, never a hit
+        let rest = raw.strip_prefix(self.h.as_slice()).ok_or_else(malformed)?;
+        let mut r = key::tail_reader(rest);
+        let k = r.esc().map_err(|_| malformed())?;
+        let g = r.id().map_err(|_| malformed())?;
+        r.finish().map_err(|_| malformed())?;
+        if k.is_empty() {
+            return Err(malformed());
+        }
+        let g = nv_stx_types::id::InternalGenerationId::from_bytes(g).map_err(|_| malformed())?;
+        Ok((k, g))
+    }
+
+    /// A cursor's `resume` for entry key `raw` (exclusive): the bytes after the family header.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a key outside the family (never scanned).
+    pub fn resume_of(&self, raw: &[u8]) -> Result<Vec<u8>, MdError> {
+        raw.strip_prefix(self.family.as_slice())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())
+    }
+
+    /// The scan start after a cursor's `resume` (exclusive only).
+    ///
+    /// # Errors
+    /// `MD_TOKEN_INVALID` for a position outside `H` or flags other than exclusive.
+    pub fn resume_start(&self, resume: &[u8], flags: ResumeFlags) -> Result<Vec<u8>, MdError> {
+        let mut pos = self.family.clone();
+        pos.extend_from_slice(resume);
+        // SEAM-03 INV-MD-02: the cursor moves only within the request's bucket and value (INV-MD-27)
+        if !pos.starts_with(&self.h) || pos.len() <= self.h.len() {
+            return Err(token_invalid());
+        }
+        if !flags.exclusive || flags.after_common_prefix {
+            return Err(token_invalid());
+        }
+        pos.push(0x00);
+        Ok(pos)
+    }
+}
+
 /// A listable head's summary, or `None` when its current version is not an object.
 ///
 /// # Errors
@@ -214,6 +352,10 @@ pub struct PageBuilder<'a> {
     max: usize,
     bytes: usize,
     examined: u32,
+    /// Heads one page may examine ([`SCAN_BUDGET`] for a LIST; the search sets its own, [`SEARCH_SCAN_BUDGET`]).
+    scan_budget: u32,
+    /// What the items may take ([`ITEMS_BUDGET`] for a LIST).
+    items_budget: usize,
     entries: Vec<ListEntry>,
     prefixes: Vec<Vec<u8>>,
     /// After the last emitted item.
@@ -242,11 +384,29 @@ impl<'a> PageBuilder<'a> {
             max: usize::from(max_keys),
             bytes: 0,
             examined: 0,
+            scan_budget: SCAN_BUDGET,
+            items_budget: ITEMS_BUDGET,
             entries: Vec::new(),
             prefixes: Vec::new(),
             last_emitted: None,
             last_examined: None,
         }
+    }
+
+    /// The same page with another examined-heads budget and items budget (the §3.11 search's, which answers over
+    /// the broker rather than an nvrpc/1 frame).
+    #[must_use]
+    pub fn with_limits(mut self, scan_budget: u32, items_budget: usize) -> Self {
+        self.scan_budget = scan_budget.max(1);
+        self.items_budget = items_budget;
+        self
+    }
+
+    /// The heads examined so far. A caller may stop the page with [`Step::Budget`] once this is at least 1 (its
+    /// time budget, SEAM-03 §3.11), so the page always has a position to resume from.
+    #[must_use]
+    pub fn examined(&self) -> u32 {
+        self.examined
     }
 
     fn count(&self) -> usize {
@@ -256,7 +416,7 @@ impl<'a> PageBuilder<'a> {
     /// Whether an item costing `cost` bytes no longer fits; the first item always fits.
     fn full(&self, cost: usize) -> bool {
         self.count() > 0
-            && (self.count() >= self.max || self.bytes.saturating_add(cost) > ITEMS_BUDGET)
+            && (self.count() >= self.max || self.bytes.saturating_add(cost) > self.items_budget)
     }
 
     /// One scanned head: `raw` its key, `head` its summary from [`visible`].
@@ -269,7 +429,7 @@ impl<'a> PageBuilder<'a> {
         head: Option<(u64, Vec<u8>, u64)>,
     ) -> Result<Step, MdError> {
         self.examined = self.examined.saturating_add(1);
-        let spent = self.examined >= SCAN_BUDGET;
+        let spent = self.examined >= self.scan_budget;
         let Some((logical_length, etag, last_modified_ms)) = head else {
             self.last_examined = Some((self.scan.resume_of(raw)?, EXCLUSIVE));
             return Ok(if spent { Step::Budget } else { Step::Next });

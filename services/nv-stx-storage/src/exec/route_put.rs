@@ -53,6 +53,7 @@ use super::bed_authority::ExecReads;
 use super::committed_feed::CommittedFeed;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
+use super::index_feed::IndexFeed;
 use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
@@ -116,6 +117,16 @@ pub(crate) trait StreamIo {
     fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
         None
     }
+    /// (R-E read-into-slot) The kernel pool over the session's relay slots (one ledger per session, SEAM-09
+    /// INV-TR-05), if the pool was bound and its ledger built. The default (test doubles) has none.
+    fn relay_slots(&self) -> Option<nv_stx_kernel::resources::buffers::HostPool> {
+        None
+    }
+    /// The next `EVENT` frame of this stream if one has arrived, without waiting: `Ok(None)` when none is ready. The
+    /// default (test doubles) has none ready.
+    fn try_recv_event(&mut self) -> Result<Option<px::StreamEvent>, StreamClosed> {
+        Ok(None)
+    }
     /// The most payload bytes one GET `WindowPosted` frame of this stream can carry (the session's frame bound and the
     /// socket's packet cap, less the frame header and the event's own fields). The default (test doubles) is the 64 KiB
     /// frame's [`super::serve::WINDOW_BYTES`].
@@ -169,13 +180,15 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// [`AuditSealer`], a committed publication queues the outbox partition of its T1 event for sealing (WP-D0-11 (e)
 /// slice 2c-2; nothing is added to the commit). With a [`CommittedFeed`] (WP-D1-07 task 5 slice 2), the publication
 /// also writes its `object.committed` outbox event (one more key in the same emit), and its partition is queued for
-/// delivery after the commit.
+/// delivery after the commit. With an [`IndexFeed`] (S4.2 slice (d)), the publication writes the same one event
+/// (whichever consumer is present), and its partition is queued for the content-type index after the commit.
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
     pub(crate) Option<&'a Failpoints>,
     pub(crate) Option<&'a AuditSealer>,
     pub(crate) Option<&'a CommittedFeed>,
+    pub(crate) Option<&'a IndexFeed>,
 );
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
@@ -185,11 +198,16 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
         // WP-D1-07 task 5 slice 2: with a feed, the version's object.committed event commits with it (its ID drawn
-        // here, before the transaction; no ID refuses the PUT rather than publish it without its event)
+        // here, before the transaction; no ID refuses the PUT rather than publish it without its event). S4.2 (d): the
+        // content-type index consumes the same event, so an enabled index also names it
         let with_event;
-        let req = match self.4 {
-            Some(feed) => {
-                let Some(id) = feed.event_id() else {
+        let minted = self
+            .4
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.5.map(IndexFeed::event_id));
+        let req = match minted {
+            Some(id) => {
+                let Some(id) = id else {
                     return Err(NvStxError::builder(err::ERR_INTERNAL).build());
                 };
                 with_event = PublishRequest {
@@ -209,11 +227,17 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         if let (Some(feed), Err(e)) = (self.4, &out) {
             feed.publish_failed(req.ctx, req.put.bucket, e);
         }
+        if let (Some(index), Err(e)) = (self.5, &out) {
+            index.publish_failed(req.ctx, req.put.bucket, e);
+        }
         let out = out?;
         if let (Some(feed), Some(at)) = (self.4, out.audit) {
             // the event is in the audit event's partition; queued before the W6 failpoint, as a lost reply still
             // committed it
             feed.committed(req.ctx, req.put.bucket, at.partition);
+        }
+        if let (Some(index), Some(at)) = (self.5, out.audit) {
+            index.committed(req.ctx, req.put.bucket, at.partition);
         }
         if let Some(p @ W6::AfterCommitBeforeReply) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
@@ -260,6 +284,9 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                     if let Some(feed) = self.4 {
                         feed.committed_somewhere(ctx, put.bucket);
                     }
+                    if let Some(index) = self.5 {
+                        index.committed_somewhere(ctx, put.bucket);
+                    }
                     // WP-D0-13 task 6: a lost answer loses no handoff (it committed with the overwrite); the namespace
                     // is noted so CP-017's consumer reads it
                     if let Some((reclaimer, cap)) = self.1 {
@@ -276,6 +303,74 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                 Resolution::Withdrawn => Reconciled::Withdrawn,
             },
         )
+    }
+    #[cfg(feature = "bench-object-meta")]
+    async fn marker(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let target = CommitTarget {
+            bucket: put.bucket,
+            key: &put.key,
+            generation: put.generation,
+        };
+        reconcile::marker_state(self.0, ctx, commit_id, &target).await
+    }
+}
+
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
+/// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
+/// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
+#[cfg(feature = "bench-ack-before-publish")]
+pub(crate) struct MdBackground {
+    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) reclaim: Arc<Reclaimer>,
+    pub(crate) cap: [u8; 16],
+    pub(crate) sealer: Arc<AuditSealer>,
+    pub(crate) feed: Option<Arc<CommittedFeed>>,
+    /// S4.2 slice (d): the content-type index feed, as the normal path's publisher carries it, so a background
+    /// publication writes the same outbox event and queues the same partition.
+    pub(crate) index: Option<Arc<IndexFeed>>,
+}
+
+#[cfg(feature = "bench-ack-before-publish")]
+impl MdBackground {
+    fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
+        MdPublisher(
+            self.meta.authority(),
+            Some((&*self.reclaim, self.cap)),
+            None,
+            Some(&*self.sealer),
+            self.feed.as_deref(),
+            self.index.as_deref(),
+        )
+    }
+}
+
+#[cfg(feature = "bench-ack-before-publish")]
+impl Publish for MdBackground {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        self.port().publish(req).await
+    }
+
+    async fn reconcile(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        self.port().reconcile(ctx, put, commit_id).await
+    }
+    #[cfg(feature = "bench-object-meta")]
+    async fn marker(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        self.port().marker(ctx, put, commit_id).await
     }
 }
 
@@ -312,6 +407,10 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
     /// body as records).
     pub(crate) limits: EngineLimits,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
+    /// answered before its publication ([`bench_permit`]).
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) bench: Option<super::bench_ack::BenchPut>,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -373,6 +472,12 @@ where
         entropy,
         Instant::now(),
     )?;
+    // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
+    // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
+    #[cfg(feature = "bench-object-meta")]
+    if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
+        put.defer_for_bench();
+    }
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));
@@ -383,6 +488,8 @@ where
         publisher: a.publisher,
         rt: a.rt,
         meters: a.meters,
+        #[cfg(feature = "bench-ack-before-publish")]
+        bench: a.bench.as_ref(),
     };
     let out = serve_put(&mut put, &drive, io);
     release_stream(
@@ -446,6 +553,95 @@ struct Drive<'a, S, G, Pb> {
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
     meters: &'a PutMeters,
+    #[cfg(feature = "bench-ack-before-publish")]
+    bench: Option<&'a super::bench_ack::BenchPut>,
+}
+
+/// BENCH CEILING ONLY: what the bench path did with a permit.
+#[cfg(feature = "bench-ack-before-publish")]
+enum BenchStep {
+    /// Not eligible (or no room): the normal path serves it.
+    Normal,
+    /// The permit arrived after the outcome resolved: nothing to send.
+    Ignored,
+    /// The PUT's answer.
+    Done(Result<px::Completed, PutFailure>),
+}
+
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
+/// eligible PUT takes its key's next place, starts its background publication (which holds the staging lease live),
+/// runs steps 1-4 ([`PutExec::permit_early`]) and is answered before its publication commits. Any other PUT first
+/// waits for the key's earlier answered publications, then takes the normal path.
+#[cfg(feature = "bench-ack-before-publish")]
+fn bench_permit<St, S, G, Pb, E>(
+    put: &mut PutExec<'_, St, E>,
+    a: &Drive<'_, S, G, Pb>,
+    bench: &super::bench_ack::BenchPut,
+    p: &px::FinalValidationPermit,
+    audit: px::AuditEvidence,
+) -> BenchStep
+where
+    St: EncodedStore,
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    Pb: Publish,
+    E: IdEntropy + Send,
+{
+    use super::bench_ack::READ_BARRIER;
+    use super::put::Early;
+    let (_, bucket) = put.read_scope();
+    // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
+    #[cfg(feature = "bench-object-meta")]
+    put.set_object_meta(bench.ack.object_meta());
+    let eligible = put.early_eligible();
+    let slot = if eligible {
+        bench.start(bucket, put.key_bytes(), put.staging_lease())
+    } else {
+        None
+    };
+    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+    if eligible && slot.is_none() {
+        bench.ack.fell_back();
+    }
+    let Some(slot) = slot else {
+        // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key)
+        if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
+            return BenchStep::Normal;
+        }
+        return BenchStep::Done(Err(failure(
+            RpcStatus::AuthorityUnavailable,
+            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+        )));
+    };
+    match a.rt.block_on(put.permit_early(
+        a.session,
+        a.reads,
+        a.lb_admission,
+        p,
+        audit,
+        committed_at_ns(),
+        Instant::now(),
+    )) {
+        Early::Acked(c, job) => {
+            if let Err(job) = slot.send(job) {
+                // the thread is gone (a panic): publish here, before the answer, which then stays truthful
+                tracing::error!(
+                    "BENCH CEILING: the background publication thread is gone; publishing inline"
+                );
+                if let Err(e) = super::bench_ack::publish_job(&*bench.publisher, a.rt, &job) {
+                    return BenchStep::Done(Err(PutFailure {
+                        status: super::put::engine_status(&e),
+                        error: e,
+                    }));
+                }
+            }
+            BenchStep::Done(Ok(*c))
+        }
+        // dropping the slot ends its thread with nothing published
+        Early::Answer(PutAnswer::Completed(c)) => BenchStep::Done(Ok(*c)),
+        Early::Answer(PutAnswer::Refused(r)) => BenchStep::Done(Err(r.into())),
+        Early::Answer(PutAnswer::Ignored) => BenchStep::Ignored,
+    }
 }
 
 /// The accepted PUT's events, from `Accepted` to `Completed` or a failure (module doc).
@@ -535,6 +731,20 @@ where
                     persisted: Vec::new(),
                 };
                 let permit_at = Instant::now();
+                // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
+                #[cfg(feature = "bench-ack-before-publish")]
+                if let Some(bench) = a.bench {
+                    match bench_permit(put, a, bench, &p, audit.clone()) {
+                        BenchStep::Normal => {}
+                        BenchStep::Ignored => continue,
+                        BenchStep::Done(r) => {
+                            if r.is_ok() {
+                                a.meters.publish.record(body_bytes, permit_at.elapsed());
+                            }
+                            return r;
+                        }
+                    }
+                }
                 match a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,

@@ -10,7 +10,11 @@
 //!    answers only that class and how far it read, so other classes are passed unseen), and for each event the
 //!    bucket's name (BucketRecord `0x05`) and the version's `Content-Type` and user metadata (ObjectVersion `0x11`);
 //!    it is rolled back, never held across a delivery;
-//! 2. each event is delivered in commit order through the [`Deliver`] port, outside any transaction;
+//! 2. each event is delivered in commit order through the [`Deliver`] port, outside any transaction, as one
+//!    HookDelivery job (WP-D2-04 task 2, [`super::jobs`]): the event is enqueued as a Job `0x82` (once per event while
+//!    this process runs), claimed under a lease, heartbeated (`running`) before the observer is called, checkpointed
+//!    with the observer's answer and finished `succeeded`; a refused step (a lease another holder holds, or one that
+//!    expired while the observer ran) is an undelivered event, and the job is claimed again on the next tick;
 //! 3. a second transaction advances `acked_order` to the last event delivered (guarded by the row's revision) and
 //!    commits.
 //!
@@ -48,7 +52,9 @@ use nv_stx_types::id::{
 
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
+use super::jobs::{JobInput, Jobs};
 use super::spans::{self, ExecSpans};
+use nv_stx_metadata::records::job::JobState;
 
 /// How often the feed thread looks for queued partitions.
 pub(crate) const FEED_TICK: Duration = Duration::from_millis(200);
@@ -61,6 +67,10 @@ const NAMESPACES_CAP: usize = 1_024;
 const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
 /// The PublicationMarker key of a cursor commit.
 const MARKER_KEY: &[u8] = b"object-committed-feed";
+/// The most events whose job this process remembers until it succeeds (one page per partition in flight is far less).
+const PENDING_CAP: usize = 4_096;
+/// The hook a delivery job delivers.
+const HOOK: &str = "object.committed";
 
 type NsKey = ([u8; 16], [u8; 16]);
 
@@ -127,6 +137,11 @@ pub(crate) struct CommittedFeed {
     spans: Arc<ExecSpans>,
     /// WP-D1-07 task 3, interim: the buckets bound to the observer; `None` binds every bucket.
     only: Option<Arc<GateBuckets>>,
+    /// (WP-D2-04 task 2) The job coordinator each delivery runs under; `None` when its holder token could not be drawn,
+    /// and then nothing is delivered (every event is retried).
+    jobs: Option<Jobs>,
+    /// The job of each event enqueued here and not yet succeeded, by namespace, partition and commit order.
+    pending: Mutex<HashMap<(NsKey, u16, u64), nv_stx_types::id::JobId>>,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -142,26 +157,46 @@ impl CommittedFeed {
             spaces: Mutex::new(HashMap::new()),
             spans,
             only: None,
+            jobs: Jobs::new(super::jobs::bed_now_ms),
+            pending: Mutex::new(HashMap::new()),
         }
     }
 
     /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
-    /// provider call and no span (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is gone
-    /// (its name is then unknown). `None` delivers every bucket's events.
+    /// provider call, no span and no job (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is
+    /// gone (its name is then unknown). `None` delivers every bucket's events.
     pub(crate) fn with_buckets(mut self, only: Option<Arc<GateBuckets>>) -> Self {
         self.only = only;
         self
     }
 
+    /// This feed with `jobs` as its job coordinator (a test's clock and holder).
+    #[cfg(test)]
+    pub(crate) fn with_jobs(mut self, jobs: Jobs) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// The job of the event at (`ns`'s tenant and namespace, `partition`, `order`), while it has not succeeded.
+    #[cfg(test)]
+    pub(crate) fn pending_job(
+        &self,
+        ns: NsKey,
+        partition: u16,
+        order: u64,
+    ) -> Option<nv_stx_types::id::JobId> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|p| p.get(&(ns, partition, order)).copied())
+    }
+
     /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
     /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
     /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
-    fn deliver_one(&self, ev: &CommittedEvent) -> Delivery {
-        if self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
-            return Delivery::Delivered;
-        }
+    fn deliver_one(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
         let Some(package) = self.deliver.package() else {
-            return self.deliver.deliver(ev).0;
+            return self.deliver.deliver(ev);
         };
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
         let (delivery, outcome) = self.deliver.deliver(ev);
@@ -181,7 +216,99 @@ impl CommittedFeed {
                 },
             ));
         }
-        delivery
+        (delivery, outcome)
+    }
+
+    /// WP-D2-04 task 2: `ev`, at `order` of `partition`, delivered as one HookDelivery job (module doc, step 2). The
+    /// event is delivered only once its job is `running` under this holder's lease, and counts as delivered only when the
+    /// job finished `succeeded` under that lease; every refused or failed step leaves it to be delivered again.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one call site; the page's scope, bucket and position"
+    )]
+    async fn deliver_job<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        ns: NsKey,
+        partition: u16,
+        order: u64,
+        ev: &CommittedEvent,
+    ) -> Delivery {
+        if self.only.as_deref().is_some_and(|g| !g.lists(&ev.bucket)) {
+            return Delivery::Delivered;
+        }
+        let Some(jobs) = self.jobs.as_ref() else {
+            tracing::warn!("object.committed feed: no job coordinator; not delivered");
+            return Delivery::Retry;
+        };
+        let at = (ns, partition, order);
+        let known = self.pending.lock().ok().and_then(|p| p.get(&at).copied());
+        let job = match known {
+            Some(j) => j,
+            None => {
+                let input = JobInput {
+                    hook: HOOK,
+                    partition,
+                    order,
+                    commit_id: Some(ev.operation_id.to_be_bytes()),
+                };
+                match jobs.enqueue(md, scope, bucket, input).await {
+                    Ok(j) => {
+                        if let Ok(mut p) = self.pending.lock()
+                            && p.len() < PENDING_CAP
+                        {
+                            p.insert(at, j);
+                        }
+                        j
+                    }
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "object.committed feed: the event's job was not enqueued");
+                        return Delivery::Retry;
+                    }
+                }
+            }
+        };
+        let lease = match jobs.claim(md, scope, bucket, job).await {
+            Ok(l) => l,
+            Err(_) => {
+                // a job whose finish committed although its commit answered an error is not claimable again: it is
+                // delivered, so the partition moves on instead of stopping at it (review M1)
+                if let Ok(Some(j)) = jobs.read(md, scope, job).await
+                    && j.job_state() == Some(JobState::Succeeded)
+                {
+                    if let Ok(mut p) = self.pending.lock() {
+                        p.remove(&at);
+                    }
+                    return Delivery::Delivered;
+                }
+                return Delivery::Retry;
+            }
+        };
+        if jobs.heartbeat(md, scope, bucket, &lease).await.is_err() {
+            return Delivery::Retry;
+        }
+        let (delivery, outcome) = self.deliver_one(ev);
+        // the checkpoint records what the observer answered; a lease lost meanwhile refuses it, and the event is then
+        // delivered again (at least once, SEAM-16 INV-EXT-34)
+        if jobs
+            .checkpoint(md, scope, bucket, &lease, outcome.as_bytes())
+            .await
+            .is_err()
+        {
+            return Delivery::Retry;
+        }
+        let done = delivery == Delivery::Delivered;
+        match jobs.finish(md, scope, bucket, &lease, done).await {
+            Ok(JobState::Succeeded) => {
+                if let Ok(mut p) = self.pending.lock() {
+                    p.remove(&at);
+                }
+                Delivery::Delivered
+            }
+            Ok(_) | Err(_) => Delivery::Retry,
+        }
     }
 
     /// A fresh `object.committed` event ID for one publication (SEAM-02 0x0022, the storage kernel's); `None` when the
@@ -260,7 +387,7 @@ impl CommittedFeed {
                         &ctx,
                         Deadline::after(Instant::now(), STEP_DEADLINE),
                     );
-                    match self.drain_page(md, &scope, bucket, p, &mut run).await {
+                    match self.drain_page(md, &scope, bucket, ns, p, &mut run).await {
                         Ok(Drained::More) => {}
                         Ok(Drained::Done) => break,
                         Ok(Drained::Stopped) => {
@@ -295,6 +422,7 @@ impl CommittedFeed {
         md: &M,
         scope: &MetadataScope,
         bucket: BucketId,
+        ns: NsKey,
         partition: u16,
         run: &mut FeedRun,
     ) -> Result<Drained, NvStxError> {
@@ -323,7 +451,10 @@ impl CommittedFeed {
         let mut stopped = false;
         for (order, ev) in &events {
             let Some(ev) = ev else { continue };
-            match self.deliver_one(ev) {
+            match self
+                .deliver_job(md, scope, bucket, ns, partition, *order, ev)
+                .await
+            {
                 Delivery::Delivered => run.delivered = run.delivered.saturating_add(1),
                 Delivery::Retry => {
                     stopped = true;

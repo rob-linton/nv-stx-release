@@ -9,6 +9,10 @@
 //!   key is one of the administrator-approved associations. The certificate is authenticated by the pin, never by a
 //!   CA or its validity; the TLS `CertificateVerify` (ECDSA P-256 SHA-256, TLS 1.3 only) proves the caller holds `MK`.
 //!   [`MkPinnedClientVerifier::caller`] names the `NodeId` the connection may act for, and nothing else.
+//! * **Agent after admission** (WP-D3-17 slice 2, XO ruling (i)): with [`MkPinnedClientVerifier::with_agent_root`], an
+//!   associated node's `agent` `svc` leaf chained to the development root (clientAuth, the root's trust domain, no
+//!   qualifier) is also accepted; [`VerifierCaller`] tells the server which kind authenticated, and the server allows
+//!   each kind only its own methods.
 //! * **Client** ([`verifier_api_client_config`]): presents its `MK` certificate and accepts a server chain that
 //!   verifies to the caller's anchors with serverAuth and whose leaf URI names role `verifier` in the expected trust
 //!   domain. The leaf has no DNS or IP name, so no host name is compared: the anchors and the URI are the identity.
@@ -59,30 +63,116 @@ pub fn verifier_api_crypto_provider() -> CryptoProvider {
     }
 }
 
+/// Who a `verifier.api` session authenticated as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifierCaller {
+    /// A card's `MK` certificate whose pin is an association: `OpenChallenge` and `SubmitEvidence` only (INV-ID-44).
+    Mk(MgmtPin),
+    /// A card's `agent` `svc` leaf, chained to the verifier's development root, for an associated node:
+    /// `RequestServiceAdmission` only (WP-D3-17 slice 2, XO ruling (i)).
+    Agent(NodeId),
+    /// An associated node's `lb` or `storage` `svc` leaf under the same root: the revocation feed only
+    /// (`GetRevocationSnapshot`, `WatchRevocations`; S4.17 (a1), XO ruling (2)). No other `svc` role is a caller.
+    FeedReader(NodeId, ServiceRole),
+}
+
+/// The `svc` roles that read the feed as [`VerifierCaller::FeedReader`] (S4.17 (a1)): the data-path consumers.
+pub const FEED_READER_ROLES: [ServiceRole; 2] = [ServiceRole::Lb, ServiceRole::Storage];
+
+impl VerifierCaller {
+    /// The node the session acts for.
+    pub fn node(&self) -> NodeId {
+        match self {
+            VerifierCaller::Mk(pin) => pin.node_id,
+            VerifierCaller::Agent(node) | VerifierCaller::FeedReader(node, _) => *node,
+        }
+    }
+}
+
+/// The anchors and trust domain an `agent` leaf must chain to.
+#[derive(Clone)]
+struct AgentLeaves {
+    anchors: Arc<[TrustAnchor<'static>]>,
+    trust_domain: String,
+}
+
 /// The administrator-approved `(NodeId, MK fingerprint)` associations (SEAM-13 §3.17, `node.mk_fingerprint`) and the
-/// client-certificate verifier they define (INV-ID-44).
-#[derive(Debug, Clone)]
+/// client-certificate verifier they define (INV-ID-44); with [`MkPinnedClientVerifier::with_agent_root`], also the
+/// associated nodes' `agent` leaves.
+#[derive(Clone)]
 pub struct MkPinnedClientVerifier {
     associations: Arc<[MgmtPin]>,
+    agents: Option<AgentLeaves>,
+}
+
+impl fmt::Debug for MkPinnedClientVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MkPinnedClientVerifier")
+            .field("associations", &self.associations.len())
+            .field("agent_root", &self.agents.is_some())
+            .finish()
+    }
 }
 
 impl MkPinnedClientVerifier {
-    /// A verifier accepting exactly `associations`.
+    /// A verifier accepting exactly `associations`' `MK` certificates.
     pub fn new(associations: Vec<MgmtPin>) -> Self {
         Self {
             associations: associations.into(),
+            agents: None,
         }
     }
 
-    /// The association a presented chain matches: exactly one certificate, an `MK` certificate whose pin is
-    /// approved. `None` refuses.
-    pub fn caller(&self, chain: &[CertificateDer<'_>]) -> Option<MgmtPin> {
-        let [mk] = chain else {
+    /// Also accept an associated node's `agent` leaf issued under `root` (the development root) in `trust_domain`.
+    ///
+    /// # Errors
+    /// [`TlsConfigError::ChainShape`] when `root` does not parse as a trust anchor.
+    pub fn with_agent_root(
+        mut self,
+        root: &CertificateDer<'_>,
+        trust_domain: &str,
+    ) -> Result<Self, TlsConfigError> {
+        let anchor = webpki::anchor_from_trusted_cert(root)
+            .map_err(|_| TlsConfigError::ChainShape)?
+            .to_owned();
+        self.agents = Some(AgentLeaves {
+            anchors: vec![anchor].into(),
+            trust_domain: trust_domain.to_owned(),
+        });
+        Ok(self)
+    }
+
+    /// The caller a presented chain authenticates at `now`: an associated `MK` certificate alone, or an associated
+    /// node's `agent` leaf chained to the agent root with clientAuth. `None` refuses.
+    pub fn caller(&self, chain: &[CertificateDer<'_>], now: UnixTime) -> Option<VerifierCaller> {
+        if let [mk] = chain
+            && let Ok(pin) = MgmtPin::from_mk_certificate(mk)
+        {
+            // SEAM-13 INV-ID-44: only an administrator-associated MK, and the NodeId its association names.
+            return self
+                .associations
+                .contains(&pin)
+                .then_some(VerifierCaller::Mk(pin));
+        }
+        let agents = self.agents.as_ref()?;
+        let leaf =
+            verify_chain_to_bundle(chain, &agents.anchors, now, webpki::KeyUsage::client_auth())
+                .ok()?;
+        let uri = svc_uri_of(leaf.as_ref()).ok()?;
+        let node = uri.node();
+        // SEAM-13 INV-ID-44: an associated node's leaf in this domain, unqualified, and only these roles: the agent
+        // (XO ruling (i)) and the feed readers lb and storage (S4.17 (a1)); every other role is refused
+        if uri.trust_domain() != agents.trust_domain
+            || uri.qualifier().is_some()
+            || !self.associations.iter().any(|p| p.node_id == node)
+        {
             return None;
-        };
-        let pin = MgmtPin::from_mk_certificate(mk).ok()?;
-        // SEAM-13 INV-ID-44: only an administrator-associated MK, and the NodeId its association names.
-        self.associations.contains(&pin).then_some(pin)
+        }
+        match uri.role() {
+            ServiceRole::Agent => Some(VerifierCaller::Agent(node)),
+            r if FEED_READER_ROLES.contains(&r) => Some(VerifierCaller::FeedReader(node, r)),
+            _ => None,
+        }
     }
 }
 
@@ -99,13 +189,14 @@ impl ClientCertVerifier for MkPinnedClientVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        if !intermediates.is_empty() {
-            return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
-        }
-        // SEAM-13 INV-ID-44: an MK certificate not in the associations fails the handshake.
-        self.caller(core::slice::from_ref(end_entity))
+        let mut chain = Vec::with_capacity(intermediates.len().saturating_add(1));
+        chain.push(end_entity.clone());
+        chain.extend(intermediates.iter().cloned());
+        // SEAM-13 INV-ID-44: an MK certificate not in the associations, or an agent leaf of another node or root,
+        // fails the handshake.
+        self.caller(&chain, now)
             .map(|_| ClientCertVerified::assertion())
             .ok_or(Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
@@ -274,7 +365,8 @@ impl ResolvesClientCert for MkClientCert {
 
 /// The client configuration of a card before admission: TLS 1.3, `tls.service`'s groups, ALPN `nvid/1`, no early
 /// data, no key log; presents `mk` (its `MK` certificate alone, with a signer over the `MK`, for example
-/// [`super::mgmt::KeyStoreTlsKey`]) and checks the server with `server`.
+/// [`super::mgmt::KeyStoreTlsKey`]; or, for `RequestServiceAdmission`, the agent's `agent` leaf and its key) and checks
+/// the server with `server`.
 ///
 /// # Errors
 /// [`TlsConfigError::Rustls`] if rustls refuses the protocol and provider combination.
@@ -293,13 +385,4 @@ pub fn verifier_api_client_config(
     cfg.enable_early_data = false;
     cfg.key_log = Arc::new(NoKeyLog);
     Ok(cfg)
-}
-
-/// The `NodeId` an `MK` certificate names, when it is one of `verifier`'s associations (a convenience for the
-/// serving side after the handshake: rustls's `peer_certificates`).
-pub fn associated_node(
-    verifier: &MkPinnedClientVerifier,
-    peer: Option<&[CertificateDer<'_>]>,
-) -> Option<NodeId> {
-    peer.and_then(|c| verifier.caller(c)).map(|p| p.node_id)
 }

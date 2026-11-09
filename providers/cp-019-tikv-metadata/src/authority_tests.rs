@@ -10,7 +10,9 @@
 
 use super::*;
 use nv_stx_errors::{Deadline, ErrorCode, ReconcileRef};
-use nv_stx_metadata::authority::{ManifestPageKey, RecordDirectoryKey, TestScopeParts, TxnMode};
+use nv_stx_metadata::authority::{
+    ManifestPageKey, RecordDirectoryKey, RecordOwnerKey, TestScopeParts, TxnMode,
+};
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
     ReprTag,
@@ -225,6 +227,44 @@ fn only_a_pessimistic_retry_conflict_is_taken_again_in_place() {
     assert!(!pessimistic_retry(&E::KeyError(Box::default())));
     assert!(!pessimistic_retry(&E::StringError("x".into())));
     assert_eq!(code(&map_client_error(&retry, None)), md::MD_CONFLICT);
+}
+
+/// The answers the old log folded into "other-key-error" are named (the #1503 crash replay's MD_CONFLICT), and the
+/// locks behind one are found for the facts line; every one stays MD_CONFLICT.
+#[test]
+fn a_live_lock_and_the_other_key_errors_are_named_in_the_conflict_log() {
+    use tikv_client::Error as E;
+    let lock = tikv_client::ProtoLockInfo {
+        lock_ttl: 3000,
+        ..Default::default()
+    };
+    let live = E::ResolveLockError(vec![lock.clone()]);
+    assert_eq!(conflict_kind(&live), "resolve-lock:live");
+    assert_eq!(answer_locks(&live).len(), 1);
+    assert_eq!(code(&map_client_error(&live, None)), md::MD_CONFLICT);
+    let locked = E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        locked: Some(lock),
+        ..Default::default()
+    }));
+    assert_eq!(conflict_kind(&locked), "locked");
+    assert_eq!(
+        answer_locks(&locked).first().map(|l| l.lock_ttl),
+        Some(3000)
+    );
+    let nf = E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        txn_not_found: Some(Default::default()),
+        ..Default::default()
+    }));
+    assert_eq!(conflict_kind(&nf), "txn-not-found");
+    let rt = E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        retryable: "x".into(),
+        ..Default::default()
+    }));
+    assert_eq!(conflict_kind(&rt), "retryable");
+    assert_eq!(
+        conflict_kind(&E::KeyError(Box::default())),
+        "other-key-error"
+    );
 }
 
 /// The unavailable answer's logged cause names the client error and the region error's field from a fixed vocabulary,
@@ -494,8 +534,14 @@ fn stored_record<R: Record>(owner: &MetadataScope, key: &[u8], body: &R, flags: 
 fn r9_directory_entry_lives_only_under_its_own_record_id() {
     let a = scope(1, 2);
     let rec = |b: u8| RecordId::from_bytes([b; 16]).unwrap();
-    let k1 = RecordDirectoryKey { record: rec(0x61) }.encode(&a).unwrap();
-    let k2 = RecordDirectoryKey { record: rec(0x62) }.encode(&a).unwrap();
+    // D37 K2: the entry is grouped under its object; R9 binds it to its record_id within any group
+    let dir = |b: u8| RecordDirectoryKey {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+        record: rec(b),
+    };
+    let k1 = dir(0x61).encode(&a).unwrap();
+    let k2 = dir(0x62).encode(&a).unwrap();
     let e1 = directory_entry(0x61);
     // PRESERVE: an entry under its own record_id reads back intact, and the write check passes
     let got = decode::<RecordDirectoryEntry>(&a, &k1, &stored_record(&a, &k1, &e1, 0)).unwrap();
@@ -530,22 +576,48 @@ fn family_key_fixture(name: &str) -> Vec<u8> {
 
 #[test]
 fn ct_md_01_b4_typed_keys_match_the_family_key_fixtures() {
-    // the fixtures' tuple: tenant 0x11.., namespace 0x22.., id 0x5A.., page 3
+    // the fixtures' tuple: tenant 0x11.., namespace 0x22.., id 0x5A.., page 3. D37 K2 groups ManifestPage and
+    // RecordDirectory under their object, so the oracle is md.py's ObjectGroup fixture (bucket 0x5A.., key "a/b\0c",
+    // then ObjectVersion 0x11 ‖ generation): its group prefix, then the K2 family and its tuple without bucket and key
+    let group = family_key_fixture("namespace-e7-ObjectGroup.hex");
+    let prefix = &group[..group.len() - 17];
+    assert_eq!(
+        group[group.len() - 17],
+        0x11,
+        "the fixture's logical family"
+    );
+    let (bucket, key) = (
+        BucketId::from_bytes([0x5A; 16]).unwrap(),
+        ObjectKey::from_wire_bytes(b"a/b\x00c").unwrap(),
+    );
     let s = scope(0x11, 0x22);
     let page = ManifestPageKey {
+        bucket,
+        key: key.clone(),
         manifest: ManifestId::from_bytes([0x5A; 16]).unwrap(),
         page: 3,
     };
-    assert_eq!(
-        page.encode(&s).unwrap(),
-        family_key_fixture("namespace-20-ManifestPage.hex")
-    );
+    let mut want = prefix.to_vec();
+    want.push(0x20);
+    want.extend_from_slice(&[0x5A; 16]);
+    want.extend_from_slice(&3u32.to_be_bytes());
+    assert_eq!(page.encode(&s).unwrap(), want);
     let dir = RecordDirectoryKey {
+        bucket,
+        key,
+        record: RecordId::from_bytes([0x5A; 16]).unwrap(),
+    };
+    let mut want = prefix.to_vec();
+    want.push(0x22);
+    want.extend_from_slice(&[0x5A; 16]);
+    assert_eq!(dir.encode(&s).unwrap(), want);
+    // the RecordOwner intent key is plain: md.py's family fixture
+    let owner = RecordOwnerKey {
         record: RecordId::from_bytes([0x5A; 16]).unwrap(),
     };
     assert_eq!(
-        dir.encode(&s).unwrap(),
-        family_key_fixture("namespace-22-RecordDirectory.hex")
+        owner.encode(&s).unwrap(),
+        family_key_fixture("namespace-2b-RecordOwner.hex")
     );
 }
 
@@ -553,6 +625,8 @@ fn ct_md_01_b4_typed_keys_match_the_family_key_fixtures() {
 fn r12_inline_pages_only_both_halves() {
     let a = scope(1, 2);
     let key = ManifestPageKey {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
         manifest: ManifestId::from_bytes([0x4D; 16]).unwrap(),
         page: 0,
     }
@@ -1025,7 +1099,10 @@ fn batch_lens_size_page_and_directory_reads_by_their_own_values() {
         .map(|i| {
             let mut id = [0x33; 16];
             id[..2].copy_from_slice(&i.to_be_bytes());
+            // D37 K2: an assembly's part pages all sit in the one object's group
             ManifestPageKey {
+                bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+                key: ObjectKey::from_wire_bytes(b"k").unwrap(),
                 manifest: ManifestId::from_bytes(id).unwrap(),
                 page: 0,
             }
@@ -1045,6 +1122,8 @@ fn batch_lens_size_page_and_directory_reads_by_their_own_values() {
             let mut id = [0x44; 16];
             id[..2].copy_from_slice(&i.to_be_bytes());
             RecordDirectoryKey {
+                bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+                key: ObjectKey::from_wire_bytes(b"k").unwrap(),
                 record: RecordId::from_bytes(id).unwrap(),
             }
             .encode(&a)
@@ -1079,6 +1158,8 @@ fn directory_value_max_holds_a_maximal_entry() {
     e.protection_receipt_generation = u64::MAX;
     e.payload_crc32c = u32::MAX;
     let key = RecordDirectoryKey {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
         record: RecordId::from_bytes([0x61; 16]).unwrap(),
     }
     .encode(&a)

@@ -49,14 +49,11 @@ fn ns_key(domain: u8) -> Vec<u8> {
 }
 
 #[test]
-fn an_empty_store_records_layout_2_and_then_serves() {
+fn an_empty_store_records_the_served_layout_and_then_serves() {
     // ALLOW: empty (or holding only deployment-domain records, such as the GC coordination's)
     let mut s = Mem::default();
     s.0.insert(dg::safe_point_key().unwrap(), vec![1]);
-    assert!(matches!(
-        run(check_in(&mut s)),
-        Ok(LayoutGate::Recorded2Now)
-    ));
+    assert!(matches!(run(check_in(&mut s)), Ok(LayoutGate::RecordedNow)));
     let (k, v) = descriptor(METADATA_LAYOUT_GROUPED);
     assert_eq!(s.0.get(&k), Some(&v));
     // the next start finds it, and namespace records written since do not matter
@@ -95,4 +92,35 @@ fn a_pre_k1_or_other_layout_store_is_refused_and_left_unchanged() {
     // the refusal names the fix
     assert!(LayoutRefusal::PreK1Store.to_string().contains("re-seed"));
     assert!(LayoutRefusal::Layout(1).to_string().contains("re-seed"));
+}
+
+#[test]
+fn a_k1_layout_2_store_is_refused_by_a_k2_broker_and_left_unchanged() {
+    // DENY (D37 K2, XO ruling 8 November 2026): a store a K1 broker wrote records layout 2, with plain ManifestPage and
+    // RecordDirectory rows and no RecordOwner intents. A K2 broker must not serve it: its segment sweep would read
+    // every live record as an orphan (no intent) and unlink it. The gate refuses before anything is served, so
+    // storage exits at start and no sweep runs
+    assert_eq!(METADATA_LAYOUT_GROUPED, 3);
+    let mut s = Mem::default();
+    let (k, v) = descriptor(2);
+    s.0.insert(k, v);
+    s.0.insert(ns_key(0x30), vec![1]);
+    let before = s.0.clone();
+    let refused = run(check_in(&mut s));
+    assert!(matches!(refused, Err(LayoutRefusal::Layout(2))));
+    assert_eq!(s.0, before, "a refused store is never written");
+    let why = refused.unwrap_err().to_string();
+    assert!(
+        why.contains("layout 2 is recorded")
+            && why.contains("only layout 3")
+            && why.contains("re-seed"),
+        "{why}"
+    );
+    // ALLOW: the same store, re-seeded (empty), records layout 3 and serves
+    let mut fresh = Mem::default();
+    assert!(matches!(
+        run(check_in(&mut fresh)),
+        Ok(LayoutGate::RecordedNow)
+    ));
+    assert_eq!(fresh.0.get(&descriptor(3).0), Some(&descriptor(3).1));
 }

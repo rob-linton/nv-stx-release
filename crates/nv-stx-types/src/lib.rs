@@ -6,7 +6,8 @@
 //! (§3.7), `generation` (§3.8), `profile` (§3.12, and the §3.10 selections), `name` (§3.3, partial), `version`
 //! (§3.4), `handle` (§3.5, `ByteRange`), `principal` (§3.6, `CredentialRef`), `guard` (§3.13b, `PolicyGuardKey`,
 //! `PolicyGuardSet`), `processing` (SEAM-16's shared `ReleaseState`, OD-EXT-02), `action` (§3.13c, `ActionId`),
-//! `repr` (§3.11, `ReprTag`), `context` (§3.13, `BucketContext`) and `DomainError` (§6).
+//! `repr` (§3.11, `ReprTag`), `context` (§3.13, `BucketContext`), `platform` (§3.7a, the SEAM-26 resource-ownership
+//! types, partial) and `DomainError` (§6).
 //!
 //! The mint seal (§3.13, 0.27; CT-DM-12): this crate re-exports only the type [`MintToken`], which names the token the
 //! kernel-only constructors take. Nothing here builds one:
@@ -41,6 +42,7 @@ pub mod guard;
 pub mod handle;
 pub mod id;
 pub mod name;
+pub mod platform;
 pub mod principal;
 pub mod processing;
 pub mod profile;

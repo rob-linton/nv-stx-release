@@ -1,0 +1,726 @@
+//! BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO, 8 November 2026; `PLANS/architecture/proposals/small-put-parity.md` §4
+//! item 1): a measurement of how fast a small PUT is answered when TiKV's publication is off the answer path. It is
+//! never a product behaviour, and three gates keep it out of every product build:
+//! 1. it is compiled only with the cargo feature `bench-ack-before-publish`, which neither `default` nor `generic`
+//!    reaches (`main.rs` `bench_ack_feature_is_never_in_a_release_set`) and which `xtask dist` refuses in every artifact
+//!    graph (`nv_stx_build::graph::forbidden_feature`);
+//! 2. compiled in, it is active only when the config sets [`crate::config::BENCH_ACK_KEY`] AND the environment carries
+//!    [`MARKER_ENV`]`=`[`MARKER`]; the key without the marker refuses the start ([`gate`]), and an active start logs one
+//!    WARN line;
+//! 3. a build without the feature refuses the key as an unknown key (exit 78).
+//!
+//! What it does once active: an eligible whole PutObject (`PutExec::early_eligible`: unconditional, written as records,
+//! one publication, no transform) is answered as soon as its records are durable and its permit passed every check that
+//! runs before a publication today (`PutExec::permit_early`: steps 1-4, the SEAM-14 re-run over the permit's own view
+//! included). Its publication, object-io's unchanged `publish` over the same request (less the folded gate, whose
+//! re-run already ran), then runs on a thread of its own ([`BenchPut::start`]). A publication that fails after the
+//! answer is the named loss: one `tracing::warn!` with the bucket, generation and code, and a count ([`BenchAck::lost`]).
+//! A crash, or a lost metadata store, before it commits loses the PUT as well.
+//!
+//! Order: the publications of one key run in the order their permits took a place, which is never later than their
+//! answers (so a PUT answered after another was answered publishes after it); a key's PUT on the normal path waits for
+//! the key's earlier places too. Different keys of a bucket publish concurrently; behind the read barrier no reader of
+//! this process can tell that from bucket order.
+//!
+//! Read barrier: a per-bucket count of background publications not yet finished. A GET, DELETE or Complete of the
+//! bucket on this process's exec server ([`read_barrier`]) and the lb's `ResolveRead` and listing META calls
+//! ([`BenchAck::meta_barrier`]) wait until it is 0, at most [`READ_BARRIER`], then refuse with the retryable
+//! `MD_AUTHORITY_UNAVAILABLE`. Reads served by any other process do not see it (single node only).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{Effect, NvStxError, err, io};
+use nv_stx_object_io::pipeline::engine::PutRequest;
+use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{
+    AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId,
+};
+
+use super::put::{Publish, Reconciled};
+use super::reclaim::Reclaimer;
+
+/// The environment variable the start requires beside the config key.
+pub(crate) const MARKER_ENV: &str = "NV_STX_BENCH_MARKER";
+/// Its one accepted value: whoever starts the process states that it is not crash-safe.
+pub(crate) const MARKER: &str = "ceiling-not-crash-safe";
+/// The longest a read waits for the bucket's background publications before it is refused as unavailable.
+pub(crate) const READ_BARRIER: Duration = Duration::from_secs(5);
+/// The most background publications in flight in this process; past it a PUT takes the normal path.
+pub(crate) const MAX_PENDING: usize = 256;
+
+/// The start's bench gate: `Ok(None)` when the config does not ask for the ceiling; `Ok(Some(_))`, with one WARN line,
+/// when it does and `marker` (the environment's [`MARKER_ENV`]) is [`MARKER`].
+///
+/// # Errors
+/// The config asks for the ceiling without the marker (or with another value): the start is refused (exit 78).
+pub(crate) fn gate(
+    configured: bool,
+    marker: Option<&str>,
+) -> Result<Option<Arc<BenchAck>>, String> {
+    if !configured {
+        return Ok(None);
+    }
+    if marker != Some(MARKER) {
+        return Err(format!(
+            "`{}` is set but the environment does not carry {MARKER_ENV}={MARKER}: refusing a start that \
+             acknowledges PUTs before publication (not crash-safe)",
+            crate::config::BENCH_ACK_KEY
+        ));
+    }
+    tracing::warn!(
+        marker = MARKER,
+        "BENCH CEILING: PUTs are acknowledged before publication; not crash-safe"
+    );
+    Ok(Some(Arc::new(BenchAck::default())))
+}
+
+/// A key's place in its bucket.
+type KeyRef = (BucketId, Vec<u8>);
+
+#[derive(Debug, Default)]
+struct State {
+    /// Background publications not yet finished, per bucket (the read barrier).
+    buckets: HashMap<BucketId, usize>,
+    /// The tickets of each key's unfinished publications, in answer order.
+    keys: HashMap<KeyRef, VecDeque<u64>>,
+    total: usize,
+    next: u64,
+}
+
+/// The process's background publications (one per active start).
+#[derive(Debug, Default)]
+pub(crate) struct BenchAck {
+    state: Mutex<State>,
+    changed: Condvar,
+    /// The async side of `changed`, for the META host's tasks.
+    cleared: tokio::sync::Notify,
+    published: AtomicU64,
+    lost: AtomicU64,
+    /// Eligible PUTs that found no early place and took the normal path (review M1).
+    fallbacks: AtomicU64,
+    /// BENCH ARM (A) ONLY ([`object_meta_gate`]): 0 off; 1 the 2-sync form (an early-answered PUT writes a separate
+    /// OBJECT_META record after its data); 2 the 1-sync form (an eligible one-record PUT holds its record and writes it
+    /// with its OBJECT_META after the verdict, one fdatasync).
+    #[cfg(feature = "bench-object-meta")]
+    object_meta: std::sync::atomic::AtomicU8,
+    /// BENCH ARM (A) ONLY: the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
+    /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
+    #[cfg(feature = "bench-object-meta")]
+    replayed: std::sync::atomic::AtomicBool,
+}
+
+/// BENCH ARM (A) ONLY (small-put-parity.md option (A) = F2): the start's second gate. `object_meta` (the config key
+/// [`crate::config::BENCH_OBJECT_META_KEY`]) needs an active ceiling (`ack`, from [`gate`], so the marker too), and
+/// `one_sync` ([`crate::config::BENCH_OBJECT_META_ONE_SYNC_KEY`]) needs `object_meta`; with them, one WARN line naming
+/// the form.
+///
+/// # Errors
+/// A key without what it needs: the start is refused (exit 78).
+#[cfg(feature = "bench-object-meta")]
+pub(crate) fn object_meta_gate(
+    ack: Option<Arc<BenchAck>>,
+    object_meta: bool,
+    one_sync: bool,
+) -> Result<Option<Arc<BenchAck>>, String> {
+    if one_sync && !object_meta {
+        return Err(format!(
+            "`{}` is set without `{}`: refusing the start",
+            crate::config::BENCH_OBJECT_META_ONE_SYNC_KEY,
+            crate::config::BENCH_OBJECT_META_KEY
+        ));
+    }
+    match (ack, object_meta) {
+        (ack, false) => Ok(ack),
+        (None, true) => Err(format!(
+            "`{}` is set without `{}` and {MARKER_ENV}={MARKER}: refusing the start",
+            crate::config::BENCH_OBJECT_META_KEY,
+            crate::config::BENCH_ACK_KEY
+        )),
+        (Some(ack), true) => {
+            ack.object_meta
+                .store(if one_sync { 2 } else { 1 }, Ordering::Relaxed);
+            tracing::warn!(
+                form = if one_sync { "1-sync" } else { "2-sync" },
+                "BENCH ARM (A): each early-answered PUT makes its OBJECT_META (metadata + commit mark) durable \
+                 before its answer; the index is published in the background; recovery replay is not built"
+            );
+            Ok(Some(ack))
+        }
+    }
+}
+
+/// One background publication's place in its key's order.
+#[derive(Debug)]
+pub(crate) struct Ticket {
+    bucket: BucketId,
+    key: Vec<u8>,
+    seq: u64,
+}
+
+impl BenchAck {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the next place in `(bucket, key)`'s order and counts it against the bucket's barrier; `None` at
+    /// [`MAX_PENDING`].
+    pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
+        let mut s = self.lock();
+        if s.total >= MAX_PENDING {
+            return None;
+        }
+        let seq = s.next;
+        s.next = s.next.wrapping_add(1);
+        s.total = s.total.saturating_add(1);
+        let n = s.buckets.entry(bucket).or_insert(0);
+        *n = n.saturating_add(1);
+        s.keys
+            .entry((bucket, key.to_vec()))
+            .or_default()
+            .push_back(seq);
+        Some(Ticket {
+            bucket,
+            key: key.to_vec(),
+            seq,
+        })
+    }
+
+    /// Blocks until every earlier publication of the ticket's key has finished.
+    pub(crate) fn wait_turn(&self, t: &Ticket) {
+        let k = (t.bucket, t.key.clone());
+        let mut s = self.lock();
+        while s
+            .keys
+            .get(&k)
+            .and_then(|q| q.front())
+            .is_some_and(|f| *f != t.seq)
+        {
+            s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The ticket's publication finished (committed or not): its place and its barrier count are released.
+    pub(crate) fn finish(&self, t: &Ticket) {
+        let mut s = self.lock();
+        let k = (t.bucket, t.key.clone());
+        let empty = s.keys.get_mut(&k).is_some_and(|q| {
+            q.retain(|x| *x != t.seq);
+            q.is_empty()
+        });
+        if empty {
+            s.keys.remove(&k);
+        }
+        let zero = s.buckets.get_mut(&t.bucket).is_some_and(|n| {
+            *n = n.saturating_sub(1);
+            *n == 0
+        });
+        if zero {
+            s.buckets.remove(&t.bucket);
+        }
+        s.total = s.total.saturating_sub(1);
+        drop(s);
+        self.changed.notify_all();
+        self.cleared.notify_waiters();
+    }
+
+    /// The bucket's background publications not yet finished.
+    pub(crate) fn pending(&self, bucket: BucketId) -> usize {
+        self.lock().buckets.get(&bucket).copied().unwrap_or(0)
+    }
+
+    /// (published, lost): the background publications that committed, and those that did not after their answer.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (
+            self.published.load(Ordering::Relaxed),
+            self.lost.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path.
+    pub(crate) fn fell_back(&self) {
+        let n = self
+            .fallbacks
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path).
+    pub(crate) fn log_counts(&self) {
+        tracing::info!(
+            published = self.published.load(Ordering::Relaxed),
+            lost = self.lost.load(Ordering::Relaxed),
+            fallbacks = self.fallbacks.load(Ordering::Relaxed),
+            "BENCH CEILING counts"
+        );
+    }
+
+    /// BENCH ARM (A) ONLY: whether the start passed [`object_meta_gate`] with the key set.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn object_meta(&self) -> bool {
+        self.object_meta.load(Ordering::Relaxed) != 0
+    }
+
+    /// BENCH ARM (A) ONLY: the crash replay finished; META reads are served from now on.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn mark_replayed(&self) {
+        self.replayed.store(true, Ordering::Release);
+        self.cleared.notify_waiters();
+    }
+
+    /// BENCH ARM (A) ONLY: whether a META read must still wait for the crash replay (the arm is on and it has not
+    /// finished).
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn replay_pending(&self) -> bool {
+        self.object_meta() && !self.replayed.load(Ordering::Acquire)
+    }
+
+    /// BENCH ARM (A) ONLY: whether the start chose the 1-sync form.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn one_sync(&self) -> bool {
+        self.object_meta.load(Ordering::Relaxed) == 2
+    }
+
+    /// Blocks until `ready` holds over the state, at most `bound`; whether it held.
+    fn wait_until(&self, bound: Duration, ready: impl Fn(&State) -> bool) -> bool {
+        let deadline = Instant::now().checked_add(bound);
+        let mut s = self.lock();
+        loop {
+            if ready(&s) {
+                return true;
+            }
+            let left = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()),
+                None => bound,
+            };
+            if left.is_zero() {
+                return false;
+            }
+            s = match self.changed.wait_timeout(s, left) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+
+    /// The read barrier: blocks until no background publication of `bucket` is pending, at most `bound`; `false` when
+    /// the bound ran out first.
+    pub(crate) fn wait_bucket(&self, bucket: BucketId, bound: Duration) -> bool {
+        self.wait_until(bound, |s| !s.buckets.contains_key(&bucket))
+    }
+
+    /// Blocks until no background publication of `(bucket, key)` is pending, at most `bound` (a normal-path PUT of the
+    /// key publishes after the earlier answered ones).
+    pub(crate) fn wait_key(&self, bucket: BucketId, key: &[u8], bound: Duration) -> bool {
+        let k = (bucket, key.to_vec());
+        self.wait_until(bound, |s| !s.keys.contains_key(&k))
+    }
+
+    /// [`Self::wait_bucket`] for a task on the runtime (no thread is blocked).
+    pub(crate) async fn wait_bucket_async(&self, bucket: BucketId, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            // registered before the check: a finish between the check and the wait still wakes it
+            let notified = self.cleared.notified();
+            if self.pending(bucket) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.pending(bucket) == 0;
+            }
+        }
+    }
+
+    /// The read barrier of one C2 META call: a `ResolveRead` (GET, HEAD) or listing of a bucket with background
+    /// publications waits for them, at most `bound` (and [`READ_BARRIER`]); `false` when it ran out. Other methods,
+    /// and a body that does not decode (the adapter refuses it), do not wait.
+    pub(crate) async fn meta_barrier(&self, method: u16, body: &[u8], bound: Duration) -> bool {
+        match meta_bucket(method, body) {
+            // BENCH ARM (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
+            #[cfg(feature = "bench-object-meta")]
+            Some(_) if self.replay_pending() => false,
+            Some(b) => self.wait_bucket_async(b, bound.min(READ_BARRIER)).await,
+            None => true,
+        }
+    }
+}
+
+/// The bucket a C2 META call reads objects of: `ResolveRead`, `ListObjects`, `ListUploads` and `ListParts`.
+pub(crate) fn meta_bucket(method: u16, body: &[u8]) -> Option<BucketId> {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_metadata::lb_adapter::wire;
+    match method {
+        m::RESOLVE_READ => wire::decode_resolve_read(body).ok().map(|r| r.bucket),
+        m::LIST_OBJECTS => wire::decode_list_objects(body).ok().map(|r| r.bucket),
+        m::LIST_UPLOADS => wire::decode_list_uploads(body).ok().map(|r| r.bucket),
+        m::LIST_PARTS => wire::decode_list_parts(body).ok().map(|r| r.bucket),
+        _ => None,
+    }
+}
+
+/// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of `bucket` waits for the bucket's
+/// background publications ([`READ_BARRIER`]); `false` when the bound ran out (refused as unavailable). Other kinds
+/// do not wait. Called before the Dispatch reads its view, so the snapshot it reads at is taken after the publications.
+pub(crate) fn read_barrier(
+    ack: &BenchAck,
+    target: Option<&px::target_identity::Kind>,
+    bucket: Option<BucketId>,
+) -> bool {
+    use px::target_identity::Kind;
+    match (target, bucket) {
+        (Some(Kind::Read(_) | Kind::Delete(_) | Kind::Complete(_)), Some(b)) => {
+            ack.wait_bucket(b, READ_BARRIER)
+        }
+        _ => true,
+    }
+}
+
+/// The background publication of an early-answered PUT: the request `PutExec::publish_prepared` would publish.
+#[derive(Debug)]
+pub(crate) struct Job {
+    pub(crate) ctx: Arc<RequestContext>,
+    pub(crate) put: PutRequest,
+    pub(crate) verdict: PermitVerdict,
+    pub(crate) ready: PutReady,
+    pub(crate) commit_id: CommitId,
+    pub(crate) manifest_id: ManifestId,
+    pub(crate) etag: Vec<u8>,
+    pub(crate) committed_at_ns: i64,
+    pub(crate) placement_generation: u64,
+    pub(crate) audit_event_id: AuditEventId,
+    pub(crate) outbox_event_id: OutboxEventId,
+    pub(crate) handoff_event_id: OutboxEventId,
+}
+
+/// The publication port as a background thread drives it: blocking on the runtime `rt`.
+pub(crate) trait BgPublish: Send + Sync {
+    /// [`Publish::publish`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The publication's.
+    fn publish_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PublishRequest<'_>,
+    ) -> Result<PublishOutcome, NvStxError>;
+
+    /// [`Publish::reconcile`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The marker read's.
+    fn reconcile_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError>;
+
+    /// BENCH ARM (A) ONLY: [`Publish::marker`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The marker read's.
+    #[cfg(feature = "bench-object-meta")]
+    fn marker_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
+}
+
+impl<P: Publish + Send + Sync> BgPublish for P {
+    fn publish_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PublishRequest<'_>,
+    ) -> Result<PublishOutcome, NvStxError> {
+        rt.block_on(self.publish(req))
+    }
+
+    fn reconcile_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        rt.block_on(self.reconcile(ctx, put, commit_id))
+    }
+
+    #[cfg(feature = "bench-object-meta")]
+    fn marker_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        rt.block_on(self.marker(ctx, put, commit_id))
+    }
+}
+
+/// BENCH ARM (A) ONLY: how many times [`publish_settled`] publishes before it gives the PUT to the next start's replay.
+#[cfg(feature = "bench-object-meta")]
+pub(crate) const SETTLE_ATTEMPTS: u32 = 3;
+
+/// BENCH ARM (A) ONLY: publishes `job` until its own commit is settled, never withdrawing it, and only over an older
+/// head (the head-age guard, `PutCondition::HeadOlderThan(committed_at_ns)`: a newer current version means this answer
+/// was superseded, which is `Ok`). An answered PUT's durable
+/// OBJECT_META is its authority, so a failed or ambiguous commit is not abandoned (as [`publish_job`]'s reconcile
+/// would, by CAS on an absent marker): the marker is read only, a `Committed` one settles it, an absent one is
+/// published again (the marker is written expected absent, so at most one commit lands), at most
+/// [`SETTLE_ATTEMPTS`] times, with a short pause between.
+///
+/// # Errors
+/// The last publication error while the marker stays absent (the next start's replay publishes it); the marker
+/// read's; `IO_INTEGRITY_FAILURE` for an `Abandoned` marker (withdrawn elsewhere: the commit can never land) or an
+/// outcome that is not this job's.
+#[cfg(feature = "bench-object-meta")]
+pub(crate) fn publish_settled(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+) -> Result<(), NvStxError> {
+    use nv_stx_object_io::pipeline::engine::PutCondition;
+    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+    // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
+    // answer published late (after a newer PUT of the key committed) never replaces the newer version
+    let guarded = PutRequest {
+        conditional: PutCondition::HeadOlderThan(job.committed_at_ns),
+        ..job.put.clone()
+    };
+    let mut last = None;
+    for attempt in 0..SETTLE_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(
+                100u64.saturating_mul(u64::from(attempt)),
+            ));
+        }
+        let req = publish_request(job, &guarded);
+        match publisher.publish_on(rt, &req) {
+            Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
+                return Ok(());
+            }
+            Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
+            // a newer version of the key is current: this answer was superseded, and nothing was written
+            Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
+                tracing::debug!(
+                    "BENCH ARM (A): a late publication found a newer version current; superseded"
+                );
+                return Ok(());
+            }
+            Err(e) => last = Some(e),
+        }
+        // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
+        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id)? {
+            MarkerState::Committed => return Ok(()),
+            MarkerState::Abandoned => {
+                return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+            }
+            MarkerState::Absent => {}
+        }
+    }
+    Err(last.unwrap_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build()))
+}
+
+/// Publishes `job` once, on the calling thread: `Ok` only when this job's commit is the one that committed. An
+/// ambiguous outcome is settled by its `CommitId` and never replayed.
+///
+/// # Errors
+/// The publication's error (for an ambiguous one that the marker did not settle as committed, the ambiguity), or
+/// `IO_INTEGRITY_FAILURE` for an outcome that is not this job's.
+pub(crate) fn publish_job(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+) -> Result<(), NvStxError> {
+    let req = publish_request(job, &job.put);
+    match publisher.publish_on(rt, &req) {
+        Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => Ok(()),
+        Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
+        // SEAM-05 INV-IO-21: an ambiguous background commit is settled by its CommitId through the marker, never replayed
+        Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
+            match publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id) {
+                Ok(Reconciled::Committed {
+                    version_commit,
+                    generation,
+                    ..
+                }) if version_commit == job.commit_id && generation == job.put.generation => Ok(()),
+                _ => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
+fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
+    PublishRequest {
+        ctx: &job.ctx,
+        put,
+        verdict: &job.verdict,
+        commit_id: job.commit_id,
+        manifest_id: job.manifest_id,
+        receipts: job.ready.receipts(),
+        // eligible PUTs are never inline and never chunked (`PutExec::early_eligible`)
+        inline: None,
+        etag: job.etag.clone(),
+        committed_at_ns: job.committed_at_ns,
+        placement_generation: job.placement_generation,
+        chunks: &[],
+        audit_event_id: job.audit_event_id,
+        outbox_event_id: job.outbox_event_id,
+        handoff_event_id: job.handoff_event_id,
+        staged_event_id: None,
+        // the publisher with an object.committed feed names it (`MdPublisher`)
+        committed_event_id: None,
+        // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
+        gate: None,
+    }
+}
+
+/// What one early-answered PUT's background publication runs with, besides its [`Job`].
+pub(crate) struct BenchPut {
+    /// The process's background publications.
+    pub(crate) ack: Arc<BenchAck>,
+    /// The publication port (in the product `route_put::MdBackground`, the PUT arm's `MdPublisher`, owned).
+    pub(crate) publisher: Arc<dyn BgPublish>,
+    /// The live staging leases CP-017's sweep respects; `None` holds nothing (tests without a reclaimer).
+    pub(crate) live: Option<Arc<Reclaimer>>,
+    /// The runtime the publication runs on.
+    pub(crate) rt: tokio::runtime::Handle,
+}
+
+impl core::fmt::Debug for BenchPut {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BenchPut").finish_non_exhaustive()
+    }
+}
+
+/// A started background publication waiting for its [`Job`]. Dropped without one, its thread publishes nothing and
+/// releases its place.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    jobs: mpsc::SyncSender<Box<Job>>,
+}
+
+impl Slot {
+    /// Hands `job` to its thread.
+    ///
+    /// # Errors
+    /// The job back when the thread is gone (it never is unless it panicked); the caller then publishes it itself.
+    pub(crate) fn send(self, job: Box<Job>) -> Result<(), Box<Job>> {
+        self.jobs.send(job).map_err(|mpsc::SendError(job)| job)
+    }
+}
+
+/// Releases a ticket however its thread ends (a panic included), so no barrier waits on a dead publication.
+struct Pending {
+    ack: Arc<BenchAck>,
+    ticket: Ticket,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.ack.finish(&self.ticket);
+    }
+}
+
+impl BenchPut {
+    /// Takes `(bucket, key)`'s next place (answer order) and starts the publication's thread, which holds `lease` live
+    /// before this returns, so CP-017 never takes the records as orphans between the request's return and the commit.
+    /// `None` (nothing started, nothing counted): [`MAX_PENDING`] reached or no thread; the PUT takes the normal path.
+    pub(crate) fn start(
+        &self,
+        bucket: BucketId,
+        key: &[u8],
+        lease: StagingLeaseId,
+    ) -> Option<Slot> {
+        let ticket = self.ack.admit(bucket, key)?;
+        let pending = Pending {
+            ack: Arc::clone(&self.ack),
+            ticket,
+        };
+        let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
+        let (jobs, rx) = mpsc::sync_channel::<Box<Job>>(1);
+        let publisher = Arc::clone(&self.publisher);
+        let live = self.live.clone();
+        let rt = self.rt.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bench-publish".into())
+            .spawn(move || {
+                let pending = pending;
+                // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
+                let _hold = live.as_ref().map(|r| r.live().hold(lease));
+                let _ = held_tx.send(());
+                let Ok(job) = rx.recv() else {
+                    return;
+                };
+                pending.ack.wait_turn(&pending.ticket);
+                // BENCH ARM (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
+                // withdrawn (an unsettled one is left to the next start's replay)
+                #[cfg(feature = "bench-object-meta")]
+                let published = if pending.ack.object_meta() {
+                    publish_settled(&*publisher, &rt, &job)
+                } else {
+                    publish_job(&*publisher, &rt, &job)
+                };
+                #[cfg(not(feature = "bench-object-meta"))]
+                let published = publish_job(&*publisher, &rt, &job);
+                match published {
+                    Ok(()) => {
+                        let n = pending
+                            .ack
+                            .published
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1);
+                        tracing::debug!("BENCH CEILING: a background publication committed");
+                        // review M1: the cumulative counts every 100 publications, so a run reads its early-acked
+                        // and fallen-back shares from the last line (a rotated log keeps its tail)
+                        if n.is_multiple_of(100) {
+                            pending.ack.log_counts();
+                        }
+                    }
+                    Err(e) => {
+                        let lost = pending
+                            .ack
+                            .lost
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1);
+                        tracing::warn!(
+                            bucket = ?job.put.bucket,
+                            generation = ?job.put.generation,
+                            code = %e.code(),
+                            lost,
+                            "BENCH CEILING: a PUT answered before its publication was not published (the named \
+                             not-crash-safe loss)"
+                        );
+                    }
+                }
+            });
+        match spawned {
+            // the thread holds the lease (or ended, its place released)
+            Ok(_) => {
+                let _ = held_rx.recv();
+                Some(Slot { jobs })
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "BENCH CEILING: no background publication thread; the PUT takes the normal path"
+                );
+                None
+            }
+        }
+    }
+}

@@ -97,6 +97,18 @@ pub(crate) trait Publish {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError>;
+    /// BENCH ARM (A) ONLY: `commit_id`'s marker, read only (an absent one is never withdrawn). A port without it
+    /// refuses.
+    #[cfg(feature = "bench-object-meta")]
+    async fn marker(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let _ = (ctx, put, commit_id);
+        Err(code(err::ERR_UNSUPPORTED))
+    }
 }
 
 /// What a marker reconcile read (§7.2 step 5a).
@@ -415,6 +427,18 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     publish_began: bool,
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
+    /// BENCH ARM (A) ONLY: what writes this PUT's OBJECT_META record after its verdict (kept at the stream's end).
+    #[cfg(feature = "bench-object-meta")]
+    commit_lane: Option<nv_stx_object_io::pipeline::put::CommitLane<'s, St>>,
+    /// BENCH ARM (A) ONLY: the active start asked for the OBJECT_META record ([`Self::set_object_meta`]).
+    #[cfg(feature = "bench-object-meta")]
+    object_meta: bool,
+    /// BENCH ARM (A) 1-sync ONLY: the ingest holds the one record ([`Self::defer_for_bench`]).
+    #[cfg(feature = "bench-object-meta")]
+    deferring: bool,
+    /// BENCH ARM (A) 1-sync ONLY: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
+    #[cfg(feature = "bench-object-meta")]
+    deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -571,6 +595,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             ready: None,
             entropy,
             outcome: Outcome::Pending,
+            #[cfg(feature = "bench-object-meta")]
+            commit_lane: None,
+            #[cfg(feature = "bench-object-meta")]
+            object_meta: false,
+            #[cfg(feature = "bench-object-meta")]
+            deferring: false,
+            #[cfg(feature = "bench-object-meta")]
+            deferred: None,
         })
     }
 
@@ -710,12 +742,32 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         };
-        match ingest.finish() {
+        // BENCH ARM (A) ONLY: the lane the records took, kept for the OBJECT_META record written after the verdict
+        // (1-sync: the held record instead, written after the verdict; its manifest is staged then, not here)
+        #[cfg(feature = "bench-object-meta")]
+        let finished = if self.deferring {
+            ingest.finish_deferred().map(|(ready, held)| {
+                self.deferred = held;
+                ready
+            })
+        } else {
+            ingest.finish_keeping_lane().map(|(ready, lane)| {
+                self.commit_lane = lane;
+                ready
+            })
+        };
+        #[cfg(not(feature = "bench-object-meta"))]
+        let finished = ingest.finish();
+        match finished {
             Ok(ready) => self.ready = Some(ready),
             Err(e) => {
                 let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
                 return Err(self.abandon(r));
             }
+        }
+        #[cfg(feature = "bench-object-meta")]
+        if self.deferred.is_some() {
+            return Ok(());
         }
         // MVP §9 step 4: every receipt is durable (PutSession::write returns after each record's fdatasync)
         if self.worker.manifest_staged().is_err() {
@@ -938,7 +990,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             return Err(self.abandon(r));
         }
         // 4. SEAM-05 INV-IO-19: §3.12 walking skeleton, no StagingLease body; publish in-request
-        if self.worker.verdict_persisted().is_err() || !self.worker.ready_to_publish() {
+        // (BENCH ARM (A) 1-sync: a held record's manifest is staged when it is written, after this step)
+        #[cfg(feature = "bench-ack-before-publish")]
+        let held = self.holds_deferred();
+        #[cfg(not(feature = "bench-ack-before-publish"))]
+        let held = false;
+        if self.worker.verdict_persisted().is_err() || !(self.worker.ready_to_publish() || held) {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         }
@@ -1166,6 +1223,14 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // would commit without it, so it is a wiring fault, refused with nothing published
         if fold.is_some() && self.part.is_some() {
             let r = internal(PutCheck::Order);
+            return PutAnswer::Refused(self.abandon(r));
+        }
+        // BENCH ARM (A) 1-sync ONLY: a held record that falls back to this synchronous path (no early place) is
+        // written first, as a plain data record with no commit mark, so the publication references a durable record
+        #[cfg(feature = "bench-object-meta")]
+        if self.deferred.is_some()
+            && let Err(r) = self.flush_deferred(None).await
+        {
             return PutAnswer::Refused(self.abandon(r));
         }
         // D9: evidence that could never make a valid Completed is refused before anything is published
@@ -1504,6 +1569,375 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             self.ingest = None;
             self.outcome = Outcome::Resolved;
         }
+    }
+}
+
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): what [`PutExec::permit_early`] answers.
+#[cfg(feature = "bench-ack-before-publish")]
+#[derive(Debug)]
+pub(crate) enum Early {
+    /// The terminal `Completed`, built before the publication, and the publication to run in the background.
+    Acked(Box<px::Completed>, Box<super::bench_ack::Job>),
+    /// What [`PutExec::permit`] would answer (a refusal or `Ignored`); nothing was published.
+    Answer(PutAnswer),
+}
+
+#[cfg(feature = "bench-ack-before-publish")]
+impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// The object key's wire bytes (the bench ceiling orders background publications per key).
+    pub(crate) fn key_bytes(&self) -> &[u8] {
+        self.req.key.as_bytes()
+    }
+
+    /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
+    /// `If-None-Match`, guard G3), written as records (not B4 inline), in one publication (no chunks), with no selected
+    /// transform, whose body is complete and whose outcome is still open. Everything else takes the normal path.
+    pub(crate) fn early_eligible(&self) -> bool {
+        let Some(ready) = self.ready.as_ref() else {
+            return false;
+        };
+        let raw = self.ctx.bucket().is_some_and(|b| {
+            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
+                && matches!(b.compression, nv_stx_types::profile::Selection::None)
+                && matches!(
+                    b.encryption.mode,
+                    nv_stx_types::context::EncryptionSummary::None
+                )
+        });
+        // BENCH ARM (A) ONLY: with the OBJECT_META record asked for, only a PUT whose lane was kept and whose metadata
+        // fits one record header; any other keeps the synchronous publication
+        // (1-sync: a held record was checked to fit when it was held, `defer_for_bench`)
+        #[cfg(feature = "bench-object-meta")]
+        let meta_ok = self.deferred.is_some()
+            || !self.object_meta
+            || (self.commit_lane.is_some() && self.object_meta_fits(ready.receipts().len()));
+        #[cfg(not(feature = "bench-object-meta"))]
+        let meta_ok = true;
+        self.outcome == Outcome::Pending
+            && self.part.is_none()
+            && matches!(self.req.conditional, PutCondition::None)
+            // S4.6 tagging (#1626): OBJECT_META carries no tag set, so a crash replay could not rebuild one; a tagged
+            // PUT keeps the synchronous publication
+            && self.req.metadata.tags.is_empty()
+            && ready.inline().is_none()
+            && chunk_count(ready.receipts().len()) == 0
+            && raw
+            && meta_ok
+    }
+
+    /// BENCH ARM (A) ONLY: asks this PUT to write its OBJECT_META record after its verdict, before its early answer.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn set_object_meta(&mut self, on: bool) {
+        self.object_meta = on;
+    }
+
+    /// BENCH ARM (A) ONLY: whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
+    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, the principal at most
+    /// `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value; each record 96).
+    #[cfg(feature = "bench-object-meta")]
+    fn object_meta_fits(&self, records: usize) -> bool {
+        let m = &self.req.metadata;
+        let entries: usize = m
+            .user_metadata
+            .iter()
+            .map(|(n, v)| 4 + n.len() + v.len())
+            .sum();
+        let len = nv_stx_format::object_meta::FIXED
+            + nv_stx_format::object_meta::MAX_PRINCIPAL
+            + 64
+            + self.req.key.as_bytes().len()
+            + m.content_type.len()
+            + entries
+            + 96 * records;
+        len <= nv_stx_format::object_meta::MAX_OBJECT_META_LEN
+    }
+
+    /// BENCH ARM (A) 1-sync ONLY: holds this PUT's one record until after its verdict, when it is written with its
+    /// OBJECT_META under one `fdatasync` ([`Self::flush_deferred`]). Only a PUT that will be [`Self::early_eligible`]
+    /// whatever its body (a whole, unconditional, raw PutObject of one record whose metadata fits); called right after
+    /// [`Self::accept`], before any window. Returns whether the record is held.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn defer_for_bench(&mut self) -> bool {
+        let raw = self.ctx.bucket().is_some_and(|b| {
+            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
+                && matches!(b.compression, nv_stx_types::profile::Selection::None)
+                && matches!(
+                    b.encryption.mode,
+                    nv_stx_types::context::EncryptionSummary::None
+                )
+        });
+        if self.part.is_none()
+            && matches!(self.req.conditional, PutCondition::None)
+            && raw
+            && self.object_meta_fits(0)
+            && let Some(ingest) = self.ingest.as_mut()
+        {
+            self.deferring = ingest.defer_single_record();
+        }
+        self.deferring
+    }
+
+    /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise).
+    fn holds_deferred(&self) -> bool {
+        #[cfg(feature = "bench-object-meta")]
+        return self.deferred.is_some();
+        #[cfg(not(feature = "bench-object-meta"))]
+        false
+    }
+
+    /// BENCH ARM (A) 1-sync ONLY: writes the held record, with `meta` as its OBJECT_META (the early path) or plain
+    /// (`None`: a fallback to the synchronous publication), adds its receipt to the body and stages the manifest (the
+    /// worker becomes ready to publish).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` with nothing held or no ready body; the store's error.
+    #[cfg(feature = "bench-object-meta")]
+    async fn flush_deferred(&mut self, meta: Option<Vec<u8>>) -> Result<(), PutRefused> {
+        let Some(held) = self.deferred.take() else {
+            return Err(internal(PutCheck::Order));
+        };
+        let id = Minted(&mut self.entropy)
+            .record_id()
+            .map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))?;
+        let t = super::spans::Timer::start();
+        let marked = meta.is_some();
+        let written = held.write(id, meta).await;
+        t.end(
+            if marked {
+                "bench.object_meta"
+            } else {
+                "bench.deferred_plain"
+            },
+            written.is_ok(),
+        );
+        let receipt =
+            written.map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))?;
+        let Some(ready) = self.ready.as_mut() else {
+            return Err(internal(PutCheck::Order));
+        };
+        ready
+            .push_deferred_receipt(receipt)
+            .map_err(|_| internal(PutCheck::Order))?;
+        // MVP §9 step 4: the one record is durable now; the matched, persisted verdict makes the worker ready
+        self.worker
+            .manifest_staged()
+            .map_err(|_| internal(PutCheck::Order))
+    }
+
+    /// BENCH ARM (A) ONLY: this PUT's OBJECT_META value: the 2-sync form lists every data record (`carrier` false);
+    /// the 1-sync form names the record carrying it as the whole object (`carrier` true, no list). `None` when it
+    /// does not encode (a bound).
+    #[cfg(feature = "bench-object-meta")]
+    fn object_meta_value(
+        &self,
+        etag: &[u8],
+        committed_at_ns: i64,
+        carrier: bool,
+    ) -> Option<Vec<u8>> {
+        use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};
+        let ready = self.ready.as_ref()?;
+        let meta = ObjectMetaV1 {
+            bucket: *self.req.bucket.as_bytes(),
+            generation: *self.req.generation.as_bytes(),
+            commit_id: *self.commit_id.as_bytes(),
+            manifest_id: *self.manifest_id.as_bytes(),
+            policy_generation: self.ctx.policy_generation().get(),
+            placement_generation: self.placement,
+            committed_at_ns,
+            logical_length: ready.logical_length(),
+            sha256: *ready.sha256(),
+            etag: etag.to_vec(),
+            key: self.req.key.as_bytes().to_vec(),
+            content_type: self.req.metadata.content_type.clone(),
+            // the principal the publication names as owner (`publication::version_rows`): replay mints its recovery
+            // context for it (small-put-parity-replay.md §4)
+            principal: nv_stx_types::Cbe::to_cbe_vec(self.ctx.principal()),
+            user_metadata: self.req.metadata.user_metadata.clone(),
+            records: if carrier {
+                Vec::new()
+            } else {
+                ready
+                    .receipts()
+                    .iter()
+                    .map(|r| MetaRecordRef {
+                        record_id: *r.record_id.as_bytes(),
+                        locator: r.locator,
+                    })
+                    .collect()
+            },
+            carrier_is_object: carrier,
+        };
+        meta.encode().ok()
+    }
+
+    /// BENCH ARM (A) 2-sync ONLY (small-put-parity.md option (A) = F2): writes this PUT's OBJECT_META record, its
+    /// object metadata and the commit mark, as one more record on the shared lane (CP-014's small-record fan-out may
+    /// place it on another lane and segment than its data: review M1), durable before the answer. Called after every
+    /// check that can still refuse the PUT, so a durable mark is never a refused PUT's (INV-IO-02 for recovery).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` with no lane or no ready body, or a value over its bound; the store's error.
+    #[cfg(feature = "bench-object-meta")]
+    async fn write_object_meta(
+        &mut self,
+        etag: &[u8],
+        committed_at_ns: i64,
+    ) -> Result<(), PutRefused> {
+        if self.ready.as_ref().is_none_or(|r| r.receipts().is_empty()) {
+            return Err(internal(PutCheck::Order));
+        }
+        let Some(value) = self.object_meta_value(etag, committed_at_ns, false) else {
+            return Err(internal(PutCheck::Engine));
+        };
+        let Some(lane) = self.commit_lane.as_ref() else {
+            return Err(internal(PutCheck::Order));
+        };
+        let id = Minted(&mut self.entropy)
+            .record_id()
+            .map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))?;
+        let t = super::spans::Timer::start();
+        let written = lane.write_commit(id, value).await;
+        t.end("bench.object_meta", written.is_ok());
+        written
+            .map(|_| ())
+            .map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))
+    }
+
+    /// The permit of an [`Self::early_eligible`] stream, answered before its publication. Steps 1-4 run exactly as
+    /// [`Self::permit`] runs them, the SEAM-14 `PUBLISH` re-run included, over the permit's own view read here (the
+    /// D36 fold is not used: it would move the re-run into the publication, after the answer). Then the `Completed`
+    /// is built from what the stream already holds (generation, ETag, commit, `null` version, the caller's audit
+    /// evidence: the T1 `AuditRef` exists only once the publication commits), and the publication is returned as a
+    /// [`super::bench_ack::Job`] holding the same request [`Self::publish_prepared`] would publish, less the gate.
+    #[cfg(feature = "bed-config-source")]
+    #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
+    pub(crate) async fn permit_early<S, G>(
+        &mut self,
+        session: &ExecSession,
+        reads: &ExecReads<S, G>,
+        peer_admission: AdmissionRef,
+        p: &px::FinalValidationPermit,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+        at: Instant,
+    ) -> Early
+    where
+        S: PolicyStateStore + Sync,
+        G: GuardStandIns + Sync,
+    {
+        if !self.early_eligible() {
+            return Early::Answer(PutAnswer::Refused(internal(PutCheck::Order)));
+        }
+        let (scope, bucket) = self.read_scope();
+        let t = super::spans::Timer::start();
+        let view = reads
+            .view(&session.peer, peer_admission, scope, Some(bucket))
+            .await;
+        t.end("cp019.permit_view", view.is_ok());
+        let view = view.ok();
+        // PILOT (D9-4): step 6 over the admitted guard digest, as permit_over_reads' unfolded path
+        let pilot = view
+            .as_ref()
+            .map(|v| super::bed_authority::PilotView::new(v, Some(self.guard_digest)));
+        let authority = pilot.as_ref().map(|v| v as &dyn ExecAuthority);
+        let prepared = match self.prepare(session, authority, p, at) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return Early::Answer(PutAnswer::Ignored),
+            Err(r) => return Early::Answer(PutAnswer::Refused(r)),
+        };
+        self.early_answer(prepared, audit, committed_at_ns).await
+    }
+
+    /// The `Completed` of a prepared stream and its background publication (see [`Self::permit_early`]).
+    async fn early_answer(
+        &mut self,
+        prepared: Prepared,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+    ) -> Early {
+        // D9: evidence that could never make a valid Completed is refused before anything is answered or published
+        let probe = px::Completed {
+            outcome: Some(px::Outcome {
+                kind: Some(px::outcome::Kind::Committed(
+                    self.committed_outcome(self.req.generation, &prepared.etag),
+                )),
+            }),
+            audit: Some(audit.clone()),
+        };
+        if validate_completed(&probe, TargetKind::Put, self.commit_id.as_bytes()).is_err() {
+            let r = internal(PutCheck::Audit);
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        }
+        // the IDs publish_folded draws, drawn here, before the answer
+        let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id)) = (
+            ids::mint::<Storage, AuditEventKind>(&mut self.entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
+        ) else {
+            let r = internal(PutCheck::Engine);
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        };
+        // BENCH ARM (A) ONLY: the OBJECT_META record (object metadata + commit mark), durable before the answer, after
+        // every check above that can still refuse; a failure refuses the PUT, which then has no mark
+        // (1-sync: the held data record itself carries it, under the data's one fdatasync)
+        #[cfg(feature = "bench-object-meta")]
+        {
+            let marked = if self.deferred.is_some() {
+                match self.object_meta_value(&prepared.etag, committed_at_ns, true) {
+                    Some(meta) => self.flush_deferred(Some(meta)).await,
+                    None => Err(internal(PutCheck::Engine)),
+                }
+            } else if self.object_meta {
+                self.write_object_meta(&prepared.etag, committed_at_ns)
+                    .await
+            } else {
+                Ok(())
+            };
+            if let Err(r) = marked {
+                return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+            }
+        }
+        let Some(ready) = self.ready.take() else {
+            let r = internal(PutCheck::Order);
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        };
+        // from here metadata may reference the records: the stream's segments are kept whatever the outcome
+        self.publish_began = true;
+        let outcome = self.committed_outcome(self.req.generation, &prepared.etag);
+        // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
+        match self.worker.committed(outcome, audit) {
+            Ok(c) => {
+                self.outcome = Outcome::Resolved;
+                Early::Acked(
+                    Box::new(c),
+                    Box::new(super::bench_ack::Job {
+                        ctx: Arc::clone(&self.ctx),
+                        put: self.req.clone(),
+                        verdict: prepared.verdict,
+                        ready,
+                        commit_id: self.commit_id,
+                        manifest_id: self.manifest_id,
+                        etag: prepared.etag,
+                        committed_at_ns,
+                        placement_generation: self.placement,
+                        audit_event_id,
+                        outbox_event_id,
+                        handoff_event_id,
+                    }),
+                )
+            }
+            // unreachable after the evidence check; nothing was answered and nothing is published
+            Err(_) => {
+                let r = internal(PutCheck::Audit);
+                Early::Answer(PutAnswer::Refused(self.abandon(r)))
+            }
+        }
+    }
+
+    /// Test only: this stream's precondition (admission carries none today; the lb refuses a conditional PUT).
+    #[cfg(test)]
+    pub(crate) fn with_condition(&mut self, c: PutCondition) {
+        self.req.conditional = c;
     }
 }
 

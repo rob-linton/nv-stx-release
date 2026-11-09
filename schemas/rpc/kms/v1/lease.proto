@@ -1,0 +1,79 @@
+// x-nv-stx-seam: SEAM-15
+// x-nv-stx-seam-version: 1.0
+//
+// nvkms/1 lease messages (SEAM-15 §3.13 method 0x0010 AcquireLease and its LeaseGrant answer, §3.11.1 grant
+// fields). WP-D3-14 slice 1 (OD-KEY-06 / WP-M0-19 task 2 wire freeze): only AcquireLease and LeaseGrant; the other
+// §3.13 methods add their messages here later. Field numbers are append-only and never reused; a retired number goes
+// into `reserved` (SEAM-15 §5).
+//
+// AuthorityStamp is declared here rather than in session.proto (same package, name and field numbers, so the wire is
+// what §3.12.4 shows): LeaseGrant needs it, and session.proto imports this file for the Request and Response bodies,
+// so declaring it there would make an import cycle.
+//
+// Values nv-stx-kms-proto already models travel as their canonical bytes and are decoded by their own codecs:
+// KeyDomain (50 bytes) and KeySelector (2 or 26 bytes) in the SEAM-15 §3.3 embedded DM-CBE forms, and KeyRef v1
+// (96 bytes, DM-CBE struct 0x1501, §3.3). `nv-stx-kms-proto::messages` mirrors this file by hand until an
+// `xtask codegen` generator exists; the golden frames in fixtures/nvkm.v1/ (tools/fixture-ref/nvkm_ref.py) hold the
+// two together. Decoding is strict: a body that does not re-encode to the same bytes, an unknown code or a zero ID is
+// refused (INV-KEY-25).
+
+syntax = "proto3";
+
+package nvstx.kms.v1;
+
+// The quorum decision a grant was issued under (§3.11.1); ordered lexicographically on (term, commit_index,
+// member_id bytes).
+message AuthorityStamp {
+  uint64 term = 1;
+  uint64 commit_index = 2;
+  bytes member_id = 3;                    // 16-byte SEAM-02 KmsMemberId, non-zero
+}
+
+// Method 0x0010 (§3.13). Same request_id and same body => same lease_id; a different body => REPLAY_REJECTED.
+message AcquireLease {
+  bytes domain = 1;                       // KeyDomain, 50 bytes (§3.3): tenant, namespace, security domain, purpose
+  bytes selector = 2;                     // KeySelector (§3.3): 0x0001 CurrentForWrite, or 0x0002 key_id ‖ version
+  uint32 ops = 3;                         // KeyOps bits, non-empty, within the purpose's ops (§3.4)
+  uint32 mode = 4;                        // ReleaseMode (§3.6); public-only exactly for key-record-verify
+  uint32 requested_ttl_ms = 5;            // non-zero; the KMS clamps it (§3.13 row 9)
+  string reason = 6;                      // audit reason, <= 64 bytes of [a-z0-9._-], may be empty
+}
+
+// Recipient evidence; equal to the session's mTLS identity (§3.11.1, INV-KEY-05).
+message Recipient {
+  bytes node_id = 1;                      // 16-byte NodeId
+  uint32 role = 2;                        // KmsClientRole (§3.4)
+  bytes instance_id = 3;                  // 16-byte InstanceId
+  uint64 instance_generation = 4;         // never 0
+  bytes admission_id = 5;                 // 16-byte AdmissionId
+  bytes client_spki_sha256 = 6;           // 32 bytes
+}
+
+// Released key material (§3.13), protected by the admitted TLS channel only. Sent only in a SECRET_BODY frame;
+// received straight into locked memory and wiped (INV-KEY-12).
+message Material {
+  oneof kind {
+    bytes working_key = 1;                // 32 bytes, or 48 for manifest-auth (§3.4 Size column)
+    // 2: DekBatch (IssueDekBatch) and 3: PublicKeySet (GetVerificationKeys), added with their methods.
+  }
+  uint32 material_protection = 4;         // 1 CHANNEL_ONLY; 2 SEALED_TO_RECIPIENT is reserved and refused by baseline
+}
+
+// The answer to AcquireLease and RenewLease (§3.11.1 field table, in order).
+message LeaseGrant {
+  bytes lease_id = 1;                     // 16-byte LeaseId, stable across renewals
+  bytes key = 2;                          // KeyRef v1, 96 bytes
+  uint32 ops = 3;                         // within the purpose's ops; DecryptOnly carries no WRAP, SEAL, MAC, FINGERPRINT
+  uint32 mode = 4;                        // ReleaseMode
+  Recipient recipient = 5;                // required
+  uint32 ttl_ms = 6;                      // non-zero; local_deadline = t_send + ttl_ms - max(1000, ttl_ms/1000)
+  uint32 renew_after_ms = 7;              // 1 .. ttl_ms - 1
+  uint32 confirm_within_ms = 8;           // 0 = none; <= ttl_ms
+  uint32 max_wraps = 9;                   // 0 = unbounded
+  AuthorityStamp stamp = 10;              // required
+  uint64 policy_generation = 11;          // SEAM-02 KeyPolicyGeneration, never 0
+  uint64 revocation_seq = 12;             // authority-wide, at issue
+  uint32 version_state = 13;              // 1 Active, 2 DecryptOnly
+  Material material = 14;                 // present iff mode is leased-working-key
+  bytes audit_ref = 15;                   // 16-byte opaque ID of the durable KMS audit record, non-zero
+}

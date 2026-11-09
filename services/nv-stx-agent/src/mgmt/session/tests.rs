@@ -319,6 +319,224 @@ fn ct_auz_12_an_s3_signature_is_not_a_management_credential() {
     assert!(json(&body).get("detail_code").is_none(), "concealed");
 }
 
+/// WP-D1-04 task 6 (SEAM-17 §3.1: the development enable and disable are `agent.admin.local`'s only). DENY: on
+/// `agent.mgmt` an unauthenticated enable or disable (no bearer, a bad bearer) gets the 401 and writes no
+/// `dev.mode.refused` record. ALLOW: a verified caller gets the concealed 404 a path no row names gets (equal but for
+/// its request ID) after exactly one `dev.mode.refused` record per request: `Denied` `MGT_LOCAL_ONLY_OPERATION`,
+/// action 5 or 6, actor the caller's principal and session. The mode and its `0x8050` records are unchanged.
+#[test]
+fn a_development_route_on_agent_mgmt_is_concealed_and_audited_for_a_verified_caller_only() {
+    use nv_stx_telemetry::audit::kinds::DEV_MODE_REFUSED;
+    use nv_stx_telemetry::audit::proto::{actor::Actor as ActorForm, audit_outcome::Outcome};
+
+    let d = tmp("dev-mgmt");
+    let card = crate::devmode::tests::dev_card(&d.0.join("dev"), false);
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0.join("j"), *node(21).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(21), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_devmode(Some(Arc::clone(&card.dev))),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let before = (card.dev.state(), card.mode_frames());
+    let refused = || {
+        card.frames()
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .map(|f| {
+                nv_stx_telemetry::audit::decode(&f.payload)
+                    .unwrap()
+                    .event()
+                    .clone()
+            })
+            .filter(|e| e.kind_code == DEV_MODE_REFUSED)
+            .collect::<Vec<_>>()
+    };
+    let post = |target: &str, auth: Option<&str>| {
+        let auth = auth.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+        format!("POST {target} HTTP/1.1\r\nhost: node\r\n{auth}content-length: 2\r\n\r\n{{}}")
+            .into_bytes()
+    };
+    let routes = [
+        ("/local/v1/development/enable", 5u32),
+        ("/local/v1/development/disable", 6u32),
+    ];
+
+    // DENY
+    for (path, _) in routes {
+        for auth in [None, Some("Bearer nvx1a_x")] {
+            let (status, _, body) = ask(&h, &post(path, auth));
+            assert_eq!(
+                (status, detail(&body)),
+                (401, "AUZ_TOKEN_INVALID".to_owned()),
+                "{path} {auth:?}"
+            );
+        }
+    }
+    assert!(
+        refused().is_empty(),
+        "an unauthenticated request writes no record"
+    );
+
+    // ALLOW
+    let bearer = format!("Bearer {token}");
+    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
+    let me = json(&me);
+    let principal = PrincipalId::parse_text(me["principal_id"].as_str().unwrap()).unwrap();
+    let session = CredentialId::parse_text(me["session"]["session_id"].as_str().unwrap()).unwrap();
+    let (s, _, unknown) = ask(&h, &post("/v1/nothing-here", Some(&bearer)));
+    assert_eq!(s, 404, "{unknown}");
+    for (n, (path, action)) in routes.into_iter().enumerate() {
+        let (status, _, body) = ask(&h, &post(path, Some(&bearer)));
+        assert_eq!(status, 404, "{path}: {body}");
+        assert_eq!(
+            without_request_id(&body),
+            without_request_id(&unknown),
+            "{path}"
+        );
+        let events = refused();
+        assert_eq!(events.len(), n + 1, "{path}: one record per request");
+        let e = events.last().unwrap();
+        assert_eq!(e.action, action, "{path}");
+        let Some(Outcome::Denied(denied)) = e.outcome.as_ref().and_then(|o| o.outcome.as_ref())
+        else {
+            panic!("{path}: not denied");
+        };
+        assert_eq!(denied.reason, "MGT_LOCAL_ONLY_OPERATION", "{path}");
+        let Some(ActorForm::Principal(p)) = e.actor.as_ref().and_then(|a| a.actor.as_ref()) else {
+            panic!("{path}: the actor is not the principal");
+        };
+        assert_eq!(p.principal_id, principal.as_bytes().to_vec(), "{path}");
+        assert_eq!(p.session_id, session.as_bytes().to_vec(), "{path}");
+    }
+    assert_eq!(
+        (card.dev.state(), card.mode_frames()),
+        before,
+        "no mode change"
+    );
+}
+
+/// DENY (WP-D1-04 task 6, rest): on `agent.mgmt` a verified caller's PATCH, PUT, DELETE or GET on the development enable
+/// or disable gets the concealed 404 a path no row names gets (equal but for its request ID), after exactly one
+/// `dev.mode.refused` record per request: `Denied` `MGT_LOCAL_ONLY_OPERATION`, action 5 (enable path) or 6 (disable
+/// path), actor the caller's principal and session. PRESERVE: an unauthenticated PATCH still gets the 401 and no record
+/// (as #1421 decided), and the mode and its `0x8050` records are unchanged after every attempt.
+#[test]
+fn a_development_route_by_another_method_on_agent_mgmt_is_concealed_and_audited() {
+    use nv_stx_telemetry::audit::kinds::DEV_MODE_REFUSED;
+    use nv_stx_telemetry::audit::proto::{actor::Actor as ActorForm, audit_outcome::Outcome};
+
+    let d = tmp("dev-mgmt-methods");
+    let card = crate::devmode::tests::dev_card(&d.0.join("dev"), false);
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0.join("j"), *node(22).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(22), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_devmode(Some(Arc::clone(&card.dev))),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bearer = format!("Bearer {token}");
+    let before = (card.dev.state(), card.mode_frames());
+    let refused = || {
+        card.frames()
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .map(|f| {
+                nv_stx_telemetry::audit::decode(&f.payload)
+                    .unwrap()
+                    .event()
+                    .clone()
+            })
+            .filter(|e| e.kind_code == DEV_MODE_REFUSED)
+            .collect::<Vec<_>>()
+    };
+    let with_body = |method: &str, target: &str, auth: Option<&str>| {
+        let auth = auth.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+        format!("{method} {target} HTTP/1.1\r\nhost: node\r\n{auth}content-length: 2\r\n\r\n{{}}")
+            .into_bytes()
+    };
+    let routes = [
+        ("/local/v1/development/enable", 5u32),
+        ("/local/v1/development/disable", 6u32),
+    ];
+
+    // PRESERVE: unauthenticated, another method: 401 and no record
+    for (path, _) in routes {
+        let (status, _, body) = ask(&h, &with_body("PATCH", path, None));
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned()),
+            "{path}"
+        );
+    }
+    assert!(
+        refused().is_empty(),
+        "an unauthenticated request writes no record"
+    );
+
+    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
+    let me = json(&me);
+    let principal = PrincipalId::parse_text(me["principal_id"].as_str().unwrap()).unwrap();
+    let session = CredentialId::parse_text(me["session"]["session_id"].as_str().unwrap()).unwrap();
+    let mut n = 0usize;
+    for method in ["PATCH", "PUT", "DELETE", "GET"] {
+        let req = |target: &str| {
+            if method == "GET" {
+                with_auth(method, target, Some(&bearer))
+            } else {
+                with_body(method, target, Some(&bearer))
+            }
+        };
+        let (s, _, unknown) = ask(&h, &req("/v1/nothing-here"));
+        assert_eq!(s, 404, "{method}: {unknown}");
+        for (path, action) in routes {
+            // DENY
+            let (status, _, body) = ask(&h, &req(path));
+            assert_eq!(status, 404, "{method} {path}: {body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown),
+                "{method} {path}"
+            );
+            n += 1;
+            let events = refused();
+            assert_eq!(events.len(), n, "{method} {path}: one record per request");
+            let e = events.last().unwrap();
+            assert_eq!(e.action, action, "{method} {path}");
+            let Some(Outcome::Denied(denied)) = e.outcome.as_ref().and_then(|o| o.outcome.as_ref())
+            else {
+                panic!("{method} {path}: not denied");
+            };
+            assert_eq!(denied.reason, "MGT_LOCAL_ONLY_OPERATION", "{method} {path}");
+            let Some(ActorForm::Principal(p)) = e.actor.as_ref().and_then(|a| a.actor.as_ref())
+            else {
+                panic!("{method} {path}: the actor is not the principal");
+            };
+            assert_eq!(
+                p.principal_id,
+                principal.as_bytes().to_vec(),
+                "{method} {path}"
+            );
+            assert_eq!(p.session_id, session.as_bytes().to_vec(), "{method} {path}");
+            // PRESERVE
+            assert_eq!(
+                (card.dev.state(), card.mode_frames()),
+                before,
+                "{method} {path}: no mode change"
+            );
+        }
+    }
+    assert_eq!(n, 8);
+}
+
 /// Logout (SEAM-14 §3.7): after `DELETE /v1/auth/sessions/current` the token is AUZ_SESSION_REVOKED. PRESERVE: another
 /// session of the same account keeps working, and a fresh login works.
 #[test]
@@ -654,9 +872,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 29 = S5c's GET /v1/system/config beside S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's
-    // topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 29, "the routes this host serves: {ops:?}");
+    // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
+    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 30, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -1150,13 +1368,13 @@ fn the_node_resource_ownership_is_self_only_and_needs_node_admin() {
         serde_json::json!({
             "node_id": own,
             "registry_generation": "1",
-            "owners": [{"owner_id": "1", "name": "nv-stx"}, {"owner_id": "2", "name": "platform-os"}],
+            "owners": [{"owner_id": "1", "name": "nv-stx"}, {"owner_id": "3", "name": "platform-os"}],
             "records": [{
                 "kind": "clock-servo",
                 "resource": "system",
                 "generation": "1",
                 "state": "assigned",
-                "owner_id": "2",
+                "owner_id": "3",
                 "delegations": [{"delegate_id": "1", "rights": "observe", "active": true}]
             }]
         })
@@ -2326,6 +2544,57 @@ fn capabilities_report_unavailable_features_by_cause() {
     }
 }
 
+/// S1.18 follow-up (SEAM-17 §3.8, #1345's precedence): API-B04's member of `/v1/capabilities` follows the CP-023
+/// supervisor's state through the real router. Not hosted: `feature_not_installed`. DENY: hosted but down is
+/// `provider_unavailable` naming `product_admin`, never served and never "not installed". ALLOW (paired): hosted and
+/// running is the row's own state, `planned` (API-B04 has no rows yet), with no code and no missing member.
+#[test]
+fn api_b04_follows_the_cp023_provider_state() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    let cases = [
+        (
+            ProviderState::NotInstalled,
+            serde_json::json!({"feature_id": "API-B04", "state": "unavailable", "stage": "M1",
+                "code": "feature_not_installed", "missing": [{"provider_role": "product_admin"}]}),
+        ),
+        (
+            ProviderState::Unavailable,
+            serde_json::json!({"feature_id": "API-B04", "state": "unavailable", "stage": "M1",
+                "code": "provider_unavailable", "missing": [{"provider_role": "product_admin"}]}),
+        ),
+        (
+            ProviderState::Running,
+            serde_json::json!({"feature_id": "API-B04", "state": "planned", "stage": "M1"}),
+        ),
+    ];
+    for (n, (state, want)) in cases.into_iter().enumerate() {
+        let d = tmp("b04-provider");
+        let last = 60 + u8::try_from(n).unwrap();
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(last).as_bytes()).unwrap(),
+        ));
+        let h = Arc::new(
+            ClaimHost::open(j, node(last), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_provider(ProviderStatus::fixed(state)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (status, _, body) = ask(&h, &with_auth("GET", CAPABILITIES_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let v = json(&body);
+        let b04 = v["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["feature_id"] == "API-B04")
+            .cloned()
+            .unwrap();
+        assert_eq!(b04, want, "{state:?}");
+    }
+}
+
 /// The independent oracle of S4-R4: with no packages store, every operation `discovery::row_dependency` names answers
 /// 503 `dependency_unavailable` through the real router (a table entry whose handler does not need the store fails
 /// here); and a served operation of the same feature that is not in the table (`system.trust.get`) does not.
@@ -3369,4 +3638,223 @@ fn ct_err_13_the_audit_read_is_503_after_an_unknown_outcome_until_a_restart() {
         created, 4,
         "the claim's session, the first login, the landed login and this one: {body}"
     );
+}
+
+/// `POST /v1/search` as `bearer` with `body`.
+fn search_request(bearer: Option<&str>, body: &str) -> Vec<u8> {
+    let auth = bearer.map_or_else(String::new, |t| format!("authorization: Bearer {t}\r\n"));
+    format!(
+        "POST {} HTTP/1.1\r\nhost: node\r\n{auth}content-length: {}\r\n\r\n{body}",
+        nv_stx_mgmt_api::search::SEARCH_PATH,
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn search_body() -> String {
+    let t = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16])
+        .unwrap()
+        .to_text();
+    format!(
+        r#"{{"tenant_id":"{t}","namespace_id":"{n}","bucket":"photos","key_prefix":"a/","page_size":2}}"#
+    )
+}
+
+/// A host whose broker double records each request and answers `answer`.
+fn search_host(
+    dir: &std::path::Path,
+    answer: nv_stx_metadata::broker::BrokerAnswer,
+) -> (
+    Arc<ClaimHost>,
+    Arc<Mutex<Vec<nv_stx_metadata::broker::BrokerRequest>>>,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let broker = crate::mgmt::search::fn_broker(move |b| {
+        log.lock()
+            .unwrap()
+            .push(nv_stx_metadata::broker::decode_request(b).unwrap());
+        Ok(nv_stx_metadata::broker::encode_answer(&answer).unwrap())
+    });
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(dir, *node(61).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(61), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_broker(Some(broker)),
+    );
+    (h, seen)
+}
+
+#[test]
+fn search_forwards_the_session_principal_and_renders_the_page() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchHit, SearchPage};
+    let d = tmp("search-allow");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            hits: vec![SearchHit {
+                key: b"a/1".to_vec(),
+                logical_length: 4000,
+                etag: b"\"e1\"".to_vec(),
+                last_modified_ms: 1_762_000_000_123,
+            }],
+            next: Some(vec![0xab, 0x01]),
+            watermark: None,
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (_, _, me) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {token}"))),
+    );
+    // ALLOW: an unrestricted session; its principal, never a body field, goes to the broker
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"hits":[{"key":"a/1","size_bytes":"4000","etag":"\"e1\"","last_modified_ms":1762000000123}],"next_cursor":"ab01"}"#
+    );
+    let seen = seen.lock().unwrap();
+    let [r] = seen.as_slice() else {
+        panic!("one broker call: {seen:?}")
+    };
+    assert_eq!(
+        r.principal.to_text(),
+        json(&me)["principal_id"].as_str().unwrap()
+    );
+    assert_eq!(r.scope.namespace.as_bytes(), &[0x22; 16]);
+    let BrokerOp::Search(s) = &r.op;
+    assert_eq!(
+        (s.key_prefix.as_slice(), s.page_size.get()),
+        (b"a/".as_slice(), 2)
+    );
+    assert_eq!(s.bucket.as_str(), "photos");
+}
+
+#[test]
+fn search_forwards_the_content_type_and_renders_the_index_watermark() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, Watermark};
+    let d = tmp("search-ct");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            hits: vec![],
+            next: None,
+            watermark: Some(Watermark {
+                snapshot_ts: 42,
+                frontier: vec![3, 0],
+            }),
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let body = search_body().replace(
+        r#""page_size":2"#,
+        r#""page_size":2,"content_type":"text/plain""#,
+    );
+    let (status, _, out) = ask(&h, &search_request(Some(&token), &body));
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out,
+        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"42","frontier":["3","0"]}}"#
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let [r] = seen.as_slice() else {
+            panic!("one broker call: {seen:?}")
+        };
+        let BrokerOp::Search(s) = &r.op;
+        assert_eq!(s.content_type.as_deref(), Some("text/plain"));
+    }
+    // an empty content type is a malformed body, refused before the broker
+    let empty = search_body().replace(r#""page_size":2"#, r#""page_size":2,"content_type":"""#);
+    let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
+    assert_eq!(status, 400);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn search_refuses_before_the_broker_and_passes_its_concealed_404_through() {
+    use nv_stx_metadata::broker::BrokerAnswer;
+    let d = tmp("search-deny");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    // DENY: no session 401; the restricted claim session 403; a malformed body 400; none reaches the broker
+    let (status, _, _) = ask(&h, &search_request(None, &search_body()));
+    assert_eq!(status, 401);
+    let (status, _, body) = ask(&h, &search_request(Some(&restricted), &search_body()));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    for bad in [
+        search_body().replace(r#""page_size":2"#, r#""page_size":0"#),
+        search_body().replace(r#""page_size":2"#, r#""page_size":1001"#),
+        search_body().replace(r#""page_size":2"#, r#""cursor":"ABC""#),
+        search_body().replace(r#""bucket":"photos""#, r#""bucket":"Not_A_Bucket""#),
+        search_body().replace('{', r#"{"principal":"x","#),
+        r#"{"bucket":"photos"}"#.to_owned(),
+    ] {
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &bad));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no broker call before the checks"
+    );
+    // the broker's concealed refusal is the same 404 an unknown route gets
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    let (unknown, _, unknown_body) = ask(
+        &h,
+        &with_auth("GET", "/v1/no-such-route", Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!((status, unknown), (404, 404), "{body}");
+    let strip = |b: &str| {
+        let mut v = json(b);
+        v.as_object_mut().unwrap().remove("request_id");
+        v.as_object_mut().unwrap().remove("instance");
+        v
+    };
+    assert_eq!(strip(&body), strip(&unknown_body));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn search_without_a_reachable_broker_is_503() {
+    let d = tmp("search-none");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(62).as_bytes()).unwrap(),
+    ));
+    let bare = ClaimHost::open(j, node(62), 1_762_400_000_000).unwrap().0;
+    // no broker attached
+    let h = Arc::new(bare);
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+    // a broker socket nobody serves
+    let d2 = tmp("search-gone");
+    let (h2, _) = search_host(
+        &d2.0,
+        nv_stx_metadata::broker::BrokerAnswer::Refused(nv_stx_errors::err::ERR_INTERNAL),
+    );
+    let h2 = Arc::new(Arc::try_unwrap(h2).ok().unwrap().with_broker(Some(Arc::new(
+        crate::mgmt::search::UnixBrokerClient::under(&d2.0),
+    ))));
+    claim(&h2, "admin");
+    let token = login(&h2, "admin");
+    let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
 }

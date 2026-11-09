@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use nv_stx_extension::rpc::hello::{BrokerOffer, HelloRefusal};
 use nv_stx_extension::rpc::proto as bp;
+use nv_stx_extension::rpc::recv;
 use nv_stx_extension::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 use nv_stx_extension::sandbox::peer::ExpectedPeer;
 use nv_stx_extension_api::errors::ExtError;
@@ -40,6 +41,23 @@ fn this_process() -> ExpectedPeer {
 #[allow(dead_code)] // `plugin!` generates a `main` that this test does not call
 #[path = "../../../tools/nv-stx-plugin/templates/rust-multi-hook/src/main.rs"]
 mod sample;
+
+/// WP-D2-02 slice 1: a test plugin's `object.pre-publish` gate, written against the public SDK prelude only. It
+/// proposes metadata for a candidate that carries `dataset-id`, denies one without it, and exercises the bounds and
+/// the author-error path on two marker keys.
+#[hook("object.pre-publish")]
+fn stamp_schema(c: &CandidateContext) -> Result<PrePublish, Reason> {
+    match c.user_metadata("dataset-id") {
+        _ if c.key() == "fail" => Err(Reason::new("the author's own error")),
+        _ if c.key() == "out-of-bounds" => Ok(PrePublish::metadata([("X-Amz-Meta-K", "v")])),
+        Some(ds) if c.bucket() == "b1" && c.size() == 65_536 => Ok(PrePublish::metadata([
+            ("schema-version", "3".to_owned()),
+            ("dataset", ds.to_owned()),
+        ])),
+        Some(_) => Ok(PrePublish::indeterminate("unexpected candidate")),
+        None => Ok(PrePublish::deny("dataset-id metadata is required")),
+    }
+}
 
 /// A slow hook for the timeout test.
 #[hook("get.admit")]
@@ -355,6 +373,13 @@ fn unspecified_decision_is_indeterminate() {
                 kind: 99,
                 reason: "unknown".to_owned(),
             }),
+            // a pre-publish proposal answering a metadata gate (WP-D2-02 slice 1)
+            R::Prepublish(wp::PrePublish {
+                metadata: vec![wp::MetadataProposal {
+                    name: "k".to_owned(),
+                    value: "v".to_owned(),
+                }],
+            }),
             R::Error(wp::WorkerError {
                 code: String::new(),
                 detail: "boom".to_owned(),
@@ -391,6 +416,13 @@ fn unspecified_decision_is_indeterminate() {
         go(),
         Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("unknown")
+        })
+    );
+    // SEAM-16 INV-EXT-18: a proposal is never a gate pass
+    assert_eq!(
+        go(),
+        Ok(GateOutcome::Indeterminate {
+            reason: BoundedReason::new("a pre-publish proposal is no gate decision")
         })
     );
     assert_eq!(go(), Err(ExtError::HookError));
@@ -634,4 +666,158 @@ fn hello_from_unexpected_peer_is_refused() {
     let fake = fake_worker(w, good_hello, consume_ack);
     assert!(BrokerSession::start(b, &offer(), HELLO_DEADLINE, &me).is_ok());
     fake.join().unwrap();
+}
+
+/// One INVOKE of `hook` on `stream` with `input`, and the worker's result read twice: by prost, and by the broker's
+/// in-place reader (`recv`, SEAM-16 0.13), which must agree.
+fn call(
+    b: &UnixDatagram,
+    stream: u64,
+    hook: u32,
+    input: wp::hook_input::Input,
+) -> (
+    Option<wp::hook_result::Result>,
+    Option<recv::ResultView<'static>>,
+) {
+    let inv = wp::Invoke {
+        context: Some(wp::InvocationContext {
+            invocation_id: vec![1, 2, 3, 4],
+            hook,
+            binding_set_generation: 7,
+            deadline_ms: 2_000,
+        }),
+        input: Some(wp::HookInput { input: Some(input) }),
+        extensions: Default::default(),
+    };
+    b.send(&frame(FrameType::Invoke, stream, &inv.encode_to_vec()))
+        .unwrap();
+    let (h, body) = read(b).unwrap();
+    assert_eq!(
+        (h.frame_type, h.stream_id),
+        (FrameType::InvokeResult, stream)
+    );
+    let body: &'static [u8] = Box::leak(body.into_boxed_slice());
+    let view = recv::read_invoke_result(body).unwrap();
+    let prost = wp::InvokeResult::decode(body).unwrap();
+    (
+        prost.outcome.and_then(|o| o.result),
+        view.outcome.and_then(|o| o.result),
+    )
+}
+
+fn candidate(bucket: &str, key: &str, size: u64, meta: &[(&str, &str)]) -> wp::hook_input::Input {
+    wp::hook_input::Input::Candidate(wp::CandidateInput {
+        bucket: bucket.to_owned(),
+        key: key.to_owned(),
+        size,
+        content_type: "text/csv".to_owned(),
+        user_metadata: meta
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    })
+}
+
+/// WP-D2-02 slice 1: a test plugin's `object.pre-publish` gate (`#[hook("object.pre-publish")]`, `&CandidateContext`,
+/// `Result<PrePublish, Reason>`) served by the SDK worker loop over a real `SOCK_SEQPACKET` pair. Allow: a candidate
+/// with `dataset-id` gets its proposal, in order, read alike by prost and the broker's reader. Refusals: no
+/// `dataset-id` is a DENY, a proposal outside the SDK bounds and the author's own error are typed errors (never a
+/// proposal), and an input of the other kind, either way round, is refused by the runtime.
+#[test]
+fn wp_d2_02_pre_publish_gate_end_to_end() {
+    use wp::hook_result::Result as R;
+    let (b, w) = pair();
+    let worker = thread::spawn(move || {
+        session::run(
+            &w,
+            &[stamp_schema::ENTRY, sample::require_dataset_id::ENTRY],
+            &cfg(),
+        )
+    });
+    handshake(&b);
+    assert_eq!(stamp_schema::ENTRY.code, 0x0006);
+
+    // allow: the proposal, checked and in order
+    let (p, v) = call(
+        &b,
+        1,
+        0x0006,
+        candidate("b1", "k/1", 65_536, &[("dataset-id", "ds-42")]),
+    );
+    let Some(R::Prepublish(pp)) = p else {
+        panic!("a proposal, got {p:?}")
+    };
+    let got: Vec<_> = pp
+        .metadata
+        .iter()
+        .map(|m| (m.name.as_str(), m.value.as_str()))
+        .collect();
+    assert_eq!(got, [("schema-version", "3"), ("dataset", "ds-42")]);
+    assert_eq!(
+        v,
+        Some(recv::ResultView::PrePublish(recv::PrePublishView {
+            entries: 2
+        }))
+    );
+
+    // deny: no dataset-id
+    let (p, v) = call(&b, 3, 0x0006, candidate("b1", "k/1", 65_536, &[]));
+    assert!(
+        matches!(&p, Some(R::Decision(d)) if d.kind == wp::decision::Kind::Deny as i32
+            && d.reason == "dataset-id metadata is required"),
+        "{p:?}"
+    );
+    assert!(matches!(v, Some(recv::ResultView::Decision(d)) if d.kind == 2));
+
+    // indeterminate: the handler's own "cannot decide"
+    let (p, _) = call(
+        &b,
+        5,
+        0x0006,
+        candidate("b2", "k/1", 1, &[("dataset-id", "x")]),
+    );
+    assert!(
+        matches!(&p, Some(R::Decision(d)) if d.kind == wp::decision::Kind::Indeterminate as i32),
+        "{p:?}"
+    );
+
+    // a proposal outside the bounds leaves the worker as a typed error, never as a proposal
+    let (p, v) = call(&b, 7, 0x0006, candidate("b1", "out-of-bounds", 1, &[]));
+    assert!(
+        matches!(&p, Some(R::Error(e)) if e.detail.starts_with("proposed metadata refused")),
+        "{p:?}"
+    );
+    assert!(matches!(v, Some(recv::ResultView::Error(_))));
+
+    // the author's own error
+    let (p, _) = call(&b, 9, 0x0006, candidate("b1", "fail", 1, &[]));
+    assert!(
+        matches!(&p, Some(R::Error(e)) if e.detail == "the author's own error"),
+        "{p:?}"
+    );
+
+    // the runtime refuses an input of the other kind, either way round
+    let (p, _) = call(
+        &b,
+        11,
+        0x0001,
+        candidate("b1", "k/1", 1, &[("dataset-id", "ds")]),
+    );
+    assert!(
+        matches!(&p, Some(R::Error(e)) if e.detail.contains("does not fit")),
+        "{p:?}"
+    );
+    let (p, _) = call(
+        &b,
+        13,
+        0x0006,
+        wp::hook_input::Input::Metadata(wp::MetadataInput::default()),
+    );
+    assert!(
+        matches!(&p, Some(R::Error(e)) if e.detail.contains("does not fit")),
+        "{p:?}"
+    );
+
+    drop(b);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
 }

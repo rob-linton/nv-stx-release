@@ -30,6 +30,27 @@
 //!   `arr_commitment` is not computed: its context bytes are not fixed yet (slice 1b). No share leaves the process.
 //!   The reconstructed candidate ARR lives in a zeroizing heap buffer (`shamir::combine_verified`); the slice 1b
 //!   unseal path must reconstruct into the arena.
+//! - `wipe --state-dir D --verified-copy M --ausk-public P` and `restore --state-dir D --from M --ausk-public P`:
+//!   method §4 steps 6 and 7 for the escrow part (EX-M0-13 single-card rehearsal). `wipe` removes only this tool's
+//!   `unseal/` state, only after M verifies and matches the live manifest's SHA-256, and refuses a directory
+//!   holding anything else; `restore` reinstates a manifest copy only after its AuSK signature and
+//!   release floor check, never over an existing one (`wipe_core`, `restore_core`).
+//!
+//! - `lease --state-dir D --ausk-public P --separation dpu|host [--socket S] [--version current|N]` (task 3 (a)):
+//!   one `decide_lease` answered on the colocated `kms.local` socket (section "lease" below). `key-revoke --state-dir D
+//!   --version N` revokes a key version in the persisted key state, so the next `lease` for it is `KEY_REVOKED`.
+//!
+//! - `export --state-dir D --ausk-public P --share-fd F... --out B` and `verify-bundle --in B --ausk-public P`
+//!   (task 3 (b)): a `KmsBackupBundle v1` (`schemas/records/kms/backup-bundle.v1.md`) of the persisted state, written
+//!   only by an unsealed instance (k shares → ARR → SEK → the sealed AuSK signs), and its off-card check, which needs
+//!   no share and no ARR (section "export and verify-bundle" below). Genesis keeps the AuSK private key sealed under
+//!   the SEK in `feasibility/ausk.v1` (0600), never in plaintext.
+//!
+//! - `canary-hold --arena-canary-fd A --heap-canary-fd H` (CT-KMS-30, method §4 step 8; `tools/kms-card-run/
+//!   ct-kms-30.sh`): reads two 32-byte canaries from descriptors, copies the first into a slot of a locked
+//!   `MADV_DONTDUMP` arena and keeps the second in ordinary heap, prints `ready pid=<pid>` and blocks until killed,
+//!   so a core dump taken meanwhile can be scanned: the heap canary must be in it (the dump is real), the arena
+//!   canary must not (SEAM-22 INV-KMS-31). The arena canary's descriptor buffer is zeroized before `ready`.
 //!
 //! Every argument is checked before anything runs: one that looks like a secret is refused (exit 2), following SEAM-22
 //! §3.14 ("a secret-looking argument is rejected"). This tool's rule: a run of 64 or more hex digits, or, within one
@@ -43,30 +64,81 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a command-line tool reports on stdout/stderr (SEAM-01 §3.11)
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_ASN1_SIGNING,
+    EcdsaKeyPair, KeyPair, UnparsedPublicKey,
+};
+use nv_stx_identity::cert::{
+    CredentialRequest, IssueTime, MgmtSan, issue_device_mgmt_ca, issue_mgmt_chain,
+    issue_mgmt_credential,
+};
+use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::tls::{
+    NegotiatedSecurity, PeerAuthAlg, TlsProfile, kms_client_config, kms_server_config,
+    verify_negotiated,
+};
 use nv_stx_kms_core::hierarchy::{
-    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_unwrap,
-    kwp_ctx_v1_wrap, verify_commitment,
+    ArrCommitContext, BackupSectionContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, NxkContext,
+    SealContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap, verify_commitment,
+};
+use nv_stx_kms_core::policy::{
+    AuditIndex, AuditReserveTier, BepView, DenyRow, DomainState, DomainView, KeyVersionState,
+    LeaseDecision, LeaseKind, LeaseProposal, LeaseRecord, PolicyView, Recipient, RevocationSeq,
+    SessionFacts, StateView, VersionView, decide_lease,
 };
 use nv_stx_kms_core::seal::manifest::{
-    EscrowRecord, EscrowScope, OfficerEntry, PinnedKey, ReleaseFloor, SecretKind, UnsealManifest,
-    WRAPPED_LEN,
+    EscrowRecord, EscrowScope, OfficerEntry, P384_SEC1_LEN, PinnedKey, RecordSignature,
+    ReleaseFloor, SecretKind, UnsealManifest, WRAPPED_LEN,
 };
 use nv_stx_kms_core::seal::shamir::{self, SECRET_LEN, ShamirError, ShamirParams, Share};
-use nv_stx_kms_core::secret_memory::SecretArena;
+use nv_stx_kms_core::secret_memory::{SecretArena, SecretSlot};
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
+use nv_stx_kms_proto::lease_types::{
+    AuthClass, AuthorityStamp, KeySelector, KeyTransportReport, KeyTransportReportParts, KxClass,
+    Separation, TransportKind,
+};
 use nv_stx_kms_proto::registry::SigAlg;
+use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode};
+use nv_stx_locks::{QualifiedNow, TimeEvidenceId, TimeQuality, UnixMillis};
+use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix};
+use nv_stx_net::plane::NetworkPlane;
+use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+use nv_stx_net::registry::{
+    EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
+};
+use nv_stx_types::canon::{Cbe, Reader, Writer};
+use nv_stx_types::generation::{InstanceGeneration, KeyPolicyGeneration, TimePolicyGeneration};
+use nv_stx_types::id::{
+    AdmissionId, BucketEncryptionProfileId, ConsoleId, InstanceId, KeyAuthorityId, KeyId,
+    KeyRequestId, KmsMemberId, LeaseId, NamespaceId, NodeId, SecurityDomainId, TenantId,
+};
+use nv_stx_types::profile::ProfileRef;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceRole;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+};
 use zeroize::Zeroizing;
 
 const EXIT_OK: u8 = 0;
@@ -113,13 +185,28 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "ceremony-selftest" => cmd_ceremony(rest),
         Some((cmd, rest)) if cmd == "genesis" => cmd_genesis(rest),
         Some((cmd, rest)) if cmd == "unseal" => cmd_unseal(rest),
+        Some((cmd, rest)) if cmd == "wipe" => cmd_wipe(rest),
+        Some((cmd, rest)) if cmd == "restore" => cmd_restore(rest),
+        Some((cmd, rest)) if cmd == "lease" => cmd_lease(rest),
+        Some((cmd, rest)) if cmd == "key-revoke" => cmd_key_revoke(rest),
+        Some((cmd, rest)) if cmd == "export" => cmd_export(rest),
+        Some((cmd, rest)) if cmd == "verify-bundle" => cmd_verify_bundle(rest),
+        Some((cmd, rest)) if cmd == "canary-hold" => cmd_canary_hold(rest),
         _ => {
             eprintln!(
                 "usage: kms-feasibility status [--profile development] [--arena-bytes N]\n       \
                  kms-feasibility scan --canary-fd N [--planted P]... PATH...\n       \
                  kms-feasibility ceremony-selftest --k K --n N\n       \
                  kms-feasibility genesis --state-dir D --k K --n N --share-out-fd F... --ausk-public-out P\n       \
-                 kms-feasibility unseal --state-dir D --ausk-public P --share-fd F..."
+                 kms-feasibility unseal --state-dir D --ausk-public P --share-fd F...\n       \
+                 kms-feasibility wipe --state-dir D --verified-copy M --ausk-public P\n       \
+                 kms-feasibility restore --state-dir D --from M --ausk-public P\n       \
+                 kms-feasibility lease --state-dir D --ausk-public P --separation dpu|host [--socket S] \
+                 [--version current|N]\n       \
+                 kms-feasibility key-revoke --state-dir D --version N\n       \
+                 kms-feasibility export --state-dir D --ausk-public P --share-fd F... --out B\n       \
+                 kms-feasibility verify-bundle --in B --ausk-public P\n       \
+                 kms-feasibility canary-hold --arena-canary-fd A --heap-canary-fd H"
             );
             EXIT_REFUSED
         }
@@ -311,6 +398,90 @@ fn cmd_status(args: &[String]) -> u8 {
         eprintln!("kms-feasibility status: {e}");
         EXIT_REFUSED
     })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// canary-hold (CT-KMS-30)
+
+/// The canary length `ct-kms-30.sh` writes (`head -c 32 /dev/urandom`).
+const CANARY_LEN: usize = 32;
+
+/// What `canary-hold` keeps while it blocks: the arena canary in a slot of a locked `MADV_DONTDUMP` arena, and the
+/// heap canary in ordinary heap memory.
+struct Held {
+    slot: SecretSlot,
+    heap: Vec<u8>,
+    _arena: SecretArena,
+}
+
+/// Reads both canaries from their descriptors and places them (module doc, `canary-hold`). The arena canary's read
+/// buffer is zeroized as soon as it is copied into the slot, so the arena is its only copy in this process.
+fn canary_hold_setup(args: &[String]) -> Result<Held, String> {
+    let (opts, pos) = parse(args)?;
+    known(&opts, &["arena-canary-fd", "heap-canary-fd"])?;
+    if !pos.is_empty() {
+        return Err("canary-hold takes no positional arguments".to_owned());
+    }
+    let arena_fd = one(&opts, "arena-canary-fd")?.ok_or("--arena-canary-fd is required")?;
+    let heap_fd = one(&opts, "heap-canary-fd")?.ok_or("--heap-canary-fd is required")?;
+    if arena_fd == heap_fd {
+        return Err("the two canaries need two descriptors".to_owned());
+    }
+    // SEAM-22 INV-KMS-31: the arena is locked and excluded from dumps, or there is no arena (never a fallback)
+    let arena =
+        SecretArena::new(rustix::param::page_size(), CANARY_LEN).map_err(|e| e.to_string())?;
+    let mut slot = arena.alloc().map_err(|e| e.to_string())?;
+    // ordinary memory on purpose: the dump must show this one (the falsification half)
+    let heap = read_fd_secret(heap_fd, CANARY_LEN, CANARY_LEN)?.to_vec();
+    {
+        let canary = read_fd_secret(arena_fd, CANARY_LEN, CANARY_LEN)?;
+        // CT-KMS-30: equal canaries make the scan unattributable (a heap hit would also read as an arena leak, and
+        // the falsification half could pass for the arena canary), so the two must differ
+        if canary.as_slice() == heap.as_slice() {
+            return Err(
+                "the two canaries must differ, or a dump hit cannot be attributed".to_owned(),
+            );
+        }
+        let copied = slot
+            .fill(|b| {
+                (b.len() == canary.len())
+                    .then(|| b.copy_from_slice(&canary))
+                    .is_some()
+            })
+            .unwrap_or(false);
+        if !copied {
+            return Err("arena slot unavailable or not 32 bytes".to_owned());
+        }
+        // `canary` (Zeroizing) is wiped here, before `ready`
+    }
+    Ok(Held {
+        slot,
+        heap,
+        _arena: arena,
+    })
+}
+
+/// Blocks until the process is killed, keeping both canaries live.
+fn hold_forever(held: Held) -> ! {
+    loop {
+        std::hint::black_box(&held.heap);
+        let _ = held.slot.expose(|b| std::hint::black_box(b.len()));
+        std::thread::park();
+    }
+}
+
+fn cmd_canary_hold(args: &[String]) -> u8 {
+    match canary_hold_setup(args) {
+        Ok(held) => {
+            println!("ready pid={}", std::process::id());
+            let _ = io::Write::flush(&mut io::stdout());
+            hold_forever(held)
+        }
+        Err(e) => {
+            eprintln!("kms-feasibility canary-hold: {e}");
+            EXIT_REFUSED
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -992,6 +1163,18 @@ fn genesis_core(
             manifest_file.display()
         ));
     }
+    // The key state is written after the manifest commits and the shares are out, so a leftover key-state directory
+    // must refuse here, before anything is written: otherwise genesis would fail with its shares already handed out.
+    let key_dir = key_state_path(state_dir)
+        .parent()
+        .ok_or("key state path has no directory")?
+        .to_path_buf();
+    if fs::symlink_metadata(&key_dir).is_ok() {
+        return Err(format!(
+            "{} exists (key state of an earlier authority?); genesis writes nothing",
+            key_dir.display()
+        ));
+    }
     let unseal_dir = state_dir.join("unseal");
     fs::DirBuilder::new()
         .recursive(true)
@@ -1095,6 +1278,17 @@ fn genesis_core(
         .sign_ecdsa_p384(&ausk, ausk_key_id, &rng)
         .map_err(|e| e.to_string())?;
     let bytes = manifest.to_cbe_bytes().map_err(|e| e.to_string())?;
+    // SEAM-22 INV-KMS-03: the AuSK private key is persisted only sealed under the SEK (§3.5 "Private part sealed
+    // under SEK"), with kms-kwp-ctx-v1 and the AuSK's SealContext; never in plaintext and never on a descriptor.
+    let sealed_ausk = {
+        let pkcs8 = ausk
+            .to_pkcs8v1()
+            .map_err(|_| "AuSK encoding failed".to_owned())?;
+        let ctx = ausk_seal_context(authority_id, ausk_key_id, recovery_generation);
+        let wrapped =
+            kwp_ctx_v1_wrap(&sek, &ctx, pkcs8.as_ref()).map_err(|e| format!("AuSK seal: {e:?}"))?;
+        encode_sealed_ausk(ausk_key_id, sek_generation, &wrapped)
+    };
     // Shares and the trust anchor first; the manifest is the commit point, written last.
     publish_no_clobber(ausk_public_out, ausk.public_key().as_ref(), 0o644)?;
     for (s, sink) in shares.iter().zip(sinks.iter_mut()) {
@@ -1103,8 +1297,31 @@ fn genesis_core(
             .map_err(|e| format!("share sink: {e}"))?;
     }
     publish_no_clobber(&manifest_file, &bytes, 0o600)?;
-    // "Seal": every secret (slots, copies, shares, AuSK) is dropped here; the process then exits.
+    // "Seal": every secret (slots, copies, shares, AuSK) is dropped here; the process then exits. The AuSK survives
+    // only as `sealed_ausk`, which opens under the SEK, which opens only under ARR from k shares.
     drop((arr, sek, canary, slots, shares, ausk));
+    // The `lease` key state (no secret), after the commit point: a genesis cut short here leaves a manifest without
+    // key state, which `lease` refuses, and never a key state a rerun would collide with.
+    let mut ids = [Id16::default(); KEY_STATE_IDS.len()];
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = if i == 0 {
+            authority_id
+        } else {
+            random_id(&rng)?
+        };
+    }
+    write_key_state(
+        state_dir,
+        &KeyState {
+            ids,
+            revocation_seq: 0,
+            versions: vec![KeyVersionState::Active],
+        },
+        true,
+    )?;
+    // The sealed AuSK last, beside the key state (0600 in the 0700 `feasibility/`): a genesis cut short before it
+    // leaves an instance that `lease` serves and `export` refuses ("no sealed AuSK"), never a plaintext key.
+    publish_no_clobber(&ausk_sealed_path(state_dir), &sealed_ausk, 0o600)?;
     Ok(GenesisReport {
         authority_id,
         ausk_key_id,
@@ -1112,12 +1329,8 @@ fn genesis_core(
     })
 }
 
-/// Unseal proper (argv-free).
-fn unseal_core(
-    state_dir: &Path,
-    ausk_public: &[u8],
-    shares: &[Share],
-) -> Result<UnsealReport, String> {
+/// Reads and decodes the manifest under `state_dir` (bounded); the signature is the caller's to check.
+fn read_manifest(state_dir: &Path) -> Result<UnsealManifest, String> {
     let path = manifest_path(state_dir);
     let mut raw = Vec::new();
     File::open(&path)
@@ -1126,6 +1339,70 @@ fn unseal_core(
     if raw.len() as u64 > MANIFEST_MAX {
         return Err("manifest larger than this tool reads".to_owned());
     }
+    // SEAM-22 INV-KMS-29: an unknown struct code, schema version or malformed manifest is refused.
+    UnsealManifest::from_cbe_bytes(&raw).map_err(|e| format!("manifest refused: {e}"))
+}
+
+/// Runs `f` on the 32-byte key held in an arena slot, without copying it out.
+fn with_key<R>(
+    slot: &SecretSlot,
+    f: impl FnOnce(&[u8; KEY_LEN]) -> Result<R, String>,
+) -> Result<R, String> {
+    slot.expose(|b| match <&[u8; KEY_LEN]>::try_from(b) {
+        Ok(k) => f(k),
+        Err(_) => Err("arena slot is not 32 bytes".to_owned()),
+    })
+    .unwrap_or_else(|| Err("arena slot unavailable".to_owned()))
+}
+
+/// Opens one escrow record under ARR and verifies its commitment; with `sink`, the secret moves into that slot.
+fn open_escrow(
+    arr: &SecretSlot,
+    m: &UnsealManifest,
+    rec: &EscrowRecord,
+    sink: Option<&mut SecretSlot>,
+) -> Result<(), String> {
+    let refused = || "escrow does not open under the reconstructed ARR".to_owned();
+    let ctx = rec
+        .escrow_context(m.authority_id, m.epoch)
+        .map_err(|e| e.to_string())?;
+    let secret = with_key(arr, |a| {
+        kwp_ctx_v1_unwrap(a, &ctx, &rec.wrapped).map_err(|_| refused())
+    })?;
+    if !verify_commitment(secret.as_slice(), &ctx, &rec.commitment) {
+        return Err(refused());
+    }
+    if let Some(slot) = sink {
+        if secret.len() != SECRET_LEN {
+            return Err("escrowed secret is not 32 bytes".to_owned());
+        }
+        slot.fill(|b| b.copy_from_slice(secret.as_slice()))
+            .ok_or("arena slot unavailable")?;
+    }
+    Ok(())
+}
+
+/// An unsealed instance: ARR and the newest SEK in locked arena slots (SEAM-22 INV-KMS-31), held only after every
+/// escrow opened under the reconstructed ARR, the manifest's AuSK signature verified against the pinned key and its
+/// release floor admitted this tool. Dropping it zeroizes both ("seal").
+struct Unsealed {
+    /// The manifest bytes as read (the bundle's escrow block is exactly these).
+    raw: Vec<u8>,
+    m: UnsealManifest,
+    arena: SecretArena,
+    arr: SecretSlot,
+    sek: SecretSlot,
+    sek_generation: NonZeroU32,
+    rejected: Vec<u8>,
+}
+
+/// The unseal path shared by `unseal` and `export`: k shares → ARR in the arena → escrows open → SEK in the arena.
+fn unseal_to_arena(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+) -> Result<Unsealed, String> {
+    let raw = read_manifest_bytes(&manifest_path(state_dir))?;
     // SEAM-22 INV-KMS-29: an unknown struct code, schema version or malformed manifest is refused.
     let m = UnsealManifest::from_cbe_bytes(&raw).map_err(|e| format!("manifest refused: {e}"))?;
     let arr_ctx = ArrCommitContext {
@@ -1139,34 +1416,24 @@ fn unseal_core(
     // SEAM-22 INV-KMS-31: ARR moves into the locked arena at once; the Zeroizing candidate is dropped (plan M2).
     let arena =
         SecretArena::new(rustix::param::page_size(), SECRET_LEN).map_err(|e| e.to_string())?;
-    let mut arr_slot = arena.alloc().map_err(|e| e.to_string())?;
-    arr_slot
-        .fill(|b| b.copy_from_slice(combined.secret.as_slice()))
+    let mut arr = arena.alloc().map_err(|e| e.to_string())?;
+    arr.fill(|b| b.copy_from_slice(combined.secret.as_slice()))
         .ok_or("arena slot unavailable")?;
     let rejected = combined.rejected.clone();
     drop(combined);
-    let open = |rec: &EscrowRecord| -> Result<(), String> {
-        let ctx = rec
-            .escrow_context(m.authority_id, m.epoch)
-            .map_err(|e| e.to_string())?;
-        let ok = arr_slot
-            .expose(|b| {
-                let arr: &[u8; SECRET_LEN] = b.try_into().ok()?;
-                let secret = kwp_ctx_v1_unwrap(arr, &ctx, &rec.wrapped).ok()?;
-                Some(verify_commitment(secret.as_slice(), &ctx, &rec.commitment))
-            })
-            .flatten()
-            .unwrap_or(false);
-        if ok {
-            Ok(())
-        } else {
-            Err("escrow does not open under the reconstructed ARR".to_owned())
-        }
-    };
-    for rec in &m.sek_escrows {
-        open(rec)?;
+    let mut sek = arena.alloc().map_err(|e| e.to_string())?;
+    let (newest, older) = m
+        .sek_escrows
+        .split_last()
+        .ok_or("manifest has no SEK escrow")?;
+    for rec in older {
+        open_escrow(&arr, &m, rec, None)?;
     }
-    open(&m.canary_escrow)?;
+    open_escrow(&arr, &m, newest, Some(&mut sek))?;
+    let sek_generation = newest
+        .secret_generation
+        .ok_or("SEK escrow without a generation")?;
+    open_escrow(&arr, &m, &m.canary_escrow, None)?;
     // The AuSK signature is checked after unseal (SEAM-22 §3.14), against the pinned trust anchor (§3.18).
     let signer = m
         .signatures
@@ -1190,15 +1457,181 @@ fn unseal_core(
             m.min_software.artifact_name, m.min_software.security_version
         ));
     }
-    drop(arr_slot);
-    Ok(UnsealReport {
-        authority_id: m.authority_id,
-        epoch: m.epoch,
-        recovery_generation: m.recovery_generation,
-        threshold: m.threshold,
-        share_count: m.share_count,
+    Ok(Unsealed {
+        raw,
+        m,
+        arena,
+        arr,
+        sek,
+        sek_generation,
         rejected,
     })
+}
+
+/// Unseal proper (argv-free): the shared unseal path, reported, then sealed again (the slots drop).
+fn unseal_core(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+) -> Result<UnsealReport, String> {
+    let u = unseal_to_arena(state_dir, ausk_public, shares)?;
+    Ok(UnsealReport {
+        authority_id: u.m.authority_id,
+        epoch: u.m.epoch,
+        recovery_generation: u.m.recovery_generation,
+        threshold: u.m.threshold,
+        share_count: u.m.share_count,
+        rejected: u.rejected.clone(),
+    })
+}
+
+/// The names `wipe` may remove from `<state-dir>/unseal`: the manifest, and the temporary name an interrupted
+/// `publish_no_clobber` can leave. Any other entry means the directory is not one this tool wrote.
+const WIPE_NAMES: [&str; 2] = ["manifest.v1", "manifest.tmp"];
+
+/// Wipe proper (argv-free): removes this tool's state under `<state-dir>/unseal` and nothing else. It refuses, and
+/// removes nothing, unless `unseal` is a real directory (not a symbolic link) holding a regular `manifest.v1` and no
+/// entry outside `WIPE_NAMES`. The state directory itself is kept: it is the SEAM-19 path the operator creates
+/// (method §4 step 6). Returns the number of files removed.
+///
+/// A wipe is irreversible: the manifest exists nowhere else unless a copy was taken, and the AuSK that could sign a
+/// new one opens only under the SEK, which the wiped manifest's escrow holds. Wipe
+/// therefore requires `verified_copy`, a copy held outside the state directory, and removes nothing unless that copy
+/// passes `restore`'s checks (`read_verified_manifest` under `ausk_public`), its SHA-256 equals the live manifest's,
+/// and it is not the live manifest's own inode (a hard link or the file itself is no copy).
+fn wipe_core(state_dir: &Path, verified_copy: &Path, ausk_public: &[u8]) -> Result<usize, String> {
+    let unseal_dir = state_dir.join("unseal");
+    let meta =
+        fs::symlink_metadata(&unseal_dir).map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("{} is not a directory", unseal_dir.display()));
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&unseal_dir).map_err(|e| format!("{}: {e}", unseal_dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if !WIPE_NAMES.contains(&name) || !is_file {
+            return Err(format!(
+                "{} holds {:?}, which this tool did not write; nothing removed",
+                unseal_dir.display(),
+                entry.file_name()
+            ));
+        }
+        found.push(entry.path());
+    }
+    let live = manifest_path(state_dir);
+    if !found.iter().any(|p| p == &live) {
+        return Err(format!(
+            "{} has no manifest.v1; not a kms-feasibility state directory, nothing removed",
+            unseal_dir.display()
+        ));
+    }
+    // The irreversibility gate: a verified, byte-identical copy that is not the live file itself.
+    let refuse = |why: String| format!("--verified-copy refused: {why}; nothing removed");
+    let (copy_raw, _) = read_verified_manifest(verified_copy, ausk_public).map_err(refuse)?;
+    let live_raw = read_manifest_bytes(&live).map_err(refuse)?;
+    let sha = |b: &[u8]| aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+    if sha(&copy_raw).as_ref() != sha(&live_raw).as_ref() {
+        return Err(refuse(
+            "its SHA-256 differs from the live manifest".to_owned(),
+        ));
+    }
+    let (cm, lm) = (
+        fs::metadata(verified_copy).map_err(|e| refuse(e.to_string()))?,
+        fs::metadata(&live).map_err(|e| refuse(e.to_string()))?,
+    );
+    if (cm.dev(), cm.ino()) == (lm.dev(), lm.ino()) {
+        return Err(refuse("it is the live manifest itself".to_owned()));
+    }
+    // The temporary name goes first and the manifest last, so an interrupted wipe can be re-run.
+    found.sort_by_key(|p| p == &live);
+    for p in &found {
+        fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    fs::remove_dir(&unseal_dir).map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+    File::open(state_dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", state_dir.display()))?;
+    Ok(found.len())
+}
+
+/// Restore proper (argv-free): reinstates an `UnsealManifest` copy taken off the card (method §4 step 7, the escrow
+/// part of the bundle). The copy is checked before anything is written: it must decode, carry a valid AuSK
+/// signature under the pinned public key and name a release floor this tool meets. It is then published with
+/// `publish_no_clobber`, so an existing manifest is never replaced. No share is read: the manifest is non-secret
+/// (SEAM-22 §3.14) and `unseal` checks the shares against it afterwards.
+///
+/// The bytes are restored unchanged, so the epoch does not move. INV-KMS-32's raise needs the AuSK and the lease and
+/// revocation state, which arrive with the `KmsBackupBundle` and `lease` slices; this tool holds no lease state yet,
+/// so nothing issued before the wipe can be dominated or revived.
+fn restore_core(
+    state_dir: &Path,
+    from: &Path,
+    ausk_public: &[u8],
+) -> Result<UnsealManifest, String> {
+    let manifest_file = manifest_path(state_dir);
+    if fs::symlink_metadata(&manifest_file).is_ok() {
+        return Err(format!(
+            "{} exists; restore never replaces a manifest (wipe first)",
+            manifest_file.display()
+        ));
+    }
+    let (raw, m) = read_verified_manifest(from, ausk_public)?;
+    let unseal_dir = state_dir.join("unseal");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&unseal_dir)
+        .map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+    publish_no_clobber(&manifest_file, &raw, 0o600)?;
+    Ok(m)
+}
+
+/// Reads at most `MANIFEST_MAX` bytes of a manifest file.
+fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(MANIFEST_MAX + 1).read_to_end(&mut raw))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > MANIFEST_MAX {
+        return Err("manifest larger than this tool reads".to_owned());
+    }
+    Ok(raw)
+}
+
+/// Reads a manifest copy and checks it as `restore` would: it decodes, carries a valid AuSK signature under the
+/// pinned public key and names a release floor this tool meets. Returns the bytes and the decoded manifest.
+fn read_verified_manifest(
+    path: &Path,
+    ausk_public: &[u8],
+) -> Result<(Vec<u8>, UnsealManifest), String> {
+    let raw = read_manifest_bytes(path)?;
+    // SEAM-22 INV-KMS-29: an unknown struct code, schema version or malformed manifest is refused.
+    let m = UnsealManifest::from_cbe_bytes(&raw).map_err(|e| format!("manifest refused: {e}"))?;
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .map(|s| s.signer_key_id)
+        .ok_or("manifest has no ecdsa-p384-sha384 signature")?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    m.verify_signatures(&pinned)
+        .map_err(|e| format!("manifest signature refused: {e}"))?;
+    if m.min_software.artifact_name != TOOL_ARTIFACT
+        || m.min_software.security_version > TOOL_SECURITY_VERSION
+    {
+        return Err(format!(
+            "release floor {}@{} is above this tool ({TOOL_ARTIFACT}@{TOOL_SECURITY_VERSION})",
+            m.min_software.artifact_name, m.min_software.security_version
+        ));
+    }
+    Ok((raw, m))
 }
 
 fn cmd_genesis(args: &[String]) -> u8 {
@@ -1299,6 +1732,2199 @@ fn cmd_unseal(args: &[String]) -> u8 {
     }
 }
 
+fn cmd_wipe(args: &[String]) -> u8 {
+    let run = || -> Result<usize, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "verified-copy", "ausk-public"])?;
+        if !pos.is_empty() {
+            return Err("wipe takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let copy = PathBuf::from(one(&opts, "verified-copy")?.ok_or(
+            "--verified-copy is required: a wipe without a verified copy is irreversible",
+        )?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        wipe_core(&state_dir, &copy, &public)
+    };
+    match run() {
+        Ok(n) => {
+            println!("wipe removed={n} verdict=WIPED");
+            EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("kms-feasibility wipe: {e}");
+            EXIT_REFUSED
+        }
+    }
+}
+
+fn cmd_restore(args: &[String]) -> u8 {
+    let run = || -> Result<UnsealManifest, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "from", "ausk-public"])?;
+        if !pos.is_empty() {
+            return Err("restore takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let from = PathBuf::from(one(&opts, "from")?.ok_or("--from is required")?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        restore_core(&state_dir, &from, &public)
+    };
+    match run() {
+        Ok(m) => {
+            println!(
+                "restore authority={} epoch={} recovery_generation={} k={} n={} custody={CUSTODY_DEV} \
+                 development_boundary=true verdict=RESTORED_SEALED",
+                hex16(&m.authority_id),
+                m.epoch,
+                m.recovery_generation,
+                m.threshold,
+                m.share_count
+            );
+            EXIT_OK
+        }
+        Err(e) => {
+            println!("restore verdict=REFUSED reason={e}");
+            EXIT_FOUND_OR_FAILED
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// lease (WP-M0-16 task 3 (a))
+//
+// One `decide_lease` over the persisted state, answered on the colocated development socket `kms.local` (SEAM-12
+// 0x0032) the way the KMS would answer a storage client. This tool is both ends, in one process.
+//
+// - Transport. The `kms-mtls-v1` session runs over the Unix stream socket (SEAM-15 OD-KEY-05 (a), closed in draft).
+//   The server is `nv_stx_identity::tls::kms_server_config`, and both sides run `verify_negotiated` before the first
+//   frame (SEAM-15 INV-KEY-15). Before any byte is read, the peer's `SO_PEERCRED` uid is judged with SEAM-13's one
+//   owner rule (`proc_ids::owner_rule`): only this process's own uid is admitted.
+// - The socket. `--socket` (default `/run/nv-stx/kms/local.sock`) must be `<runtime>/kms/local.sock`. The runtime
+//   directory must be a real directory (`lstat`, never a symlink); `kms/` is created 0700 under it (mkdir(2) never
+//   follows a final symlink), or must already be a 0700 directory. nv-stx-net's unix Binder, started at the runtime
+//   directory, then checks both directories are ours and no symlink, refuses a foreign or live socket at the path, and creates
+//   the socket 0600 before `listen`. SEAM-19 §3.9 lays out `nvstx-kms:nvstx-kmsclient 0750` for the product service,
+//   whose clients run as other accounts; this tool's one peer is itself, so it keeps the directory private.
+// - The test PKI. It is run-scoped, held in memory and never written. It comes from nv-stx-identity's public issuers
+//   over an in-memory `ServiceKeyStore`. The server presents a `mgmt`-profile chain with the SAN `kms.local`, and the
+//   client a management-credential chain (the profile with clientAuth). No KMS certificate profile is issued yet;
+//   these two stand in because they exist, are ECDSA P-256 and carry the needed extended key usages.
+// - Framing. nvkms/1 has no frame codec yet (kms-proto holds only the lease-path value types), so the smallest
+//   tool-private framing carries those types: a u32 big-endian length (at most 16 KiB), then a body.
+//   - Request: `KFQ1`, then the DM-CBE forms of `KeyRequestId`, `KeyDomain`, `KeySelector`, `KeyOps`, `ReleaseMode`
+//     and a u32 TTL.
+//   - Answer: `KFA1`, then either 1, `renew_after_ms` (u32) and the `LeaseRecord` v1 bytes (struct 0x2220), or 2, the
+//     `KeyStatus` code and a tool-private `DenyRow` index.
+// - The state view.
+//   - From the manifest, read only after its AuSK signature verifies against the pinned public key and its release
+//     floor admits this tool: the authority ID, and the epoch as the `AuthorityStamp` term.
+//   - From the key state genesis writes (`feasibility/keys.v1`, 0600): one namespace key domain (purpose
+//     `object-record`), its key versions and their states, the revocation sequence, and the development recipient
+//     (node, instance and admission IDs). The file holds IDs and states only, no secret. Its format is tool-private
+//     text, not the SEAM-22 store encoding, which is not fixed yet.
+//   - Leases granted in a run are kept in memory for that run (Acquire's collision check); the commit index counts
+//     them.
+// - Development stand-ins for facts this tool has no source for:
+//   - the policy: Storage may lease with every operation, `LeasedWorkingKey` only, at most 900 s, `hybrid-kms@1`;
+//   - the admission and evidence expiry and the feed freshness: one hour past receipt, as the colocated development
+//     KMS has no verifier;
+//   - the audit tier: `Normal`, as there is no K1 store;
+//   - the time: the wall clock ± 1 s, not SEAM-06 trusted time;
+//   - the lease ID: drawn from `SystemRandom`, not the kernel allocation route of SEAM-22 OD-KMS-27.
+//
+// The answer is a decision only: no key is generated or released.
+
+/// The colocated socket's file name (SEAM-12 0x0032 `kms/local.sock`).
+const KMS_LOCAL_FILE: &str = "local.sock";
+/// The socket's directory under the runtime directory, and the socket path relative to it (SEAM-19's
+/// `/run/nv-stx/kms/local.sock`); `bind_unix` checks every directory from the runtime directory down.
+const KMS_LOCAL_DIR: &str = "kms";
+const KMS_LOCAL_REL: &str = "kms/local.sock";
+/// The default `--socket` (SEAM-19 §3.9 `/run/nv-stx/kms/local.sock`).
+const KMS_LOCAL_DEFAULT: &str = "/run/nv-stx/kms/local.sock";
+/// The server certificate's DNS name, and the name the client verifies.
+const KMS_SERVER_NAME: &str = "kms.local";
+/// Bound on the accept and on every socket read and write of a run.
+const LEASE_IO_TIMEOUT: Duration = Duration::from_secs(20);
+/// Largest frame body either side reads.
+const FRAME_MAX: usize = 16 * 1024;
+const REQ_MAGIC: [u8; 4] = *b"KFQ1";
+const ANS_MAGIC: [u8; 4] = *b"KFA1";
+/// The development admission, evidence and feed horizon past receipt.
+const DEV_FACTS_MS: u64 = 3_600_000;
+/// Half-width of the development time interval.
+const CLOCK_UNCERTAINTY_MS: i64 = 1_000;
+/// The TTL the client asks for, and the development policy's longest lease.
+const ASK_TTL_MS: u32 = 600_000;
+const DEV_MAX_TTL_MS: u32 = 900_000;
+/// TLS `SignatureScheme` codes of the `KeyTransportReport` auth algorithms: `ecdsa_secp256r1_sha256` and
+/// `ecdsa_secp384r1_sha384`.
+const SIG_ECDSA_P256: u16 = 0x0403;
+const SIG_ECDSA_P384: u16 = 0x0503;
+
+/// The `kms.local` registry row (SEAM-12 §3.3 0x0032), as this tool binds it.
+fn kms_local_spec() -> ListenerSpec {
+    ListenerSpec {
+        id: ListenerId(0x0032),
+        name: "kms.local",
+        service: ServiceKind::Kms,
+        plane: NetworkPlane::Local,
+        transport: ListenerTransport::UnixStream,
+        default_port: None,
+        default_socket: Some("kms/local.sock"),
+        // SEAM-12 INV-NET-40: owner only, since this tool's one peer is itself (§3.3.1 has no 0x0032 row yet)
+        socket_mode: Some(0o600),
+        // SEAM-15 OD-KEY-05: (a), the kms-mtls-v1 session runs inside the socket; SEAM-12 §3.6 lists tls.kms for the
+        // TCP rows only, so the row names no policy
+        tls_policy: None,
+        preauth: PreAuthClass::Local,
+        enabled_when: EnableCondition::ProfileSelected(CUSTODY_DEV),
+    }
+}
+
+// ---- persisted key state
+
+/// The key state's ID lines, in file order. Index 0 is the authority, which must be the manifest's.
+const KEY_STATE_IDS: [&str; 9] = [
+    "authority",
+    "member",
+    "node",
+    "instance",
+    "admission",
+    "tenant",
+    "namespace",
+    "security_domain",
+    "key",
+];
+const KEY_STATE_HEADER: &str = "nv-stx-kms-feasibility-keys v1";
+const KEY_STATE_MAX: u64 = 64 * 1024;
+
+/// The persisted key state `lease` reads (module section "lease").
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyState {
+    /// In [`KEY_STATE_IDS`] order.
+    ids: [Id16; KEY_STATE_IDS.len()],
+    /// Revocations so far (SEAM-22 §3.11 `RevocationSeq`).
+    revocation_seq: u64,
+    /// The states of key versions 1..=n, in order.
+    versions: Vec<KeyVersionState>,
+}
+
+fn key_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("feasibility").join("keys.v1")
+}
+
+// ---- the sealed AuSK (XO ruling, 8 November 2026: kept wrapped under the SEK in the tool's 0600 state)
+//
+// `feasibility/ausk.v1`, tool-private bytes: `0x01 ‖ ausk_key_id[16] ‖ sek_generation u32 ‖ wrapped`, where `wrapped`
+// is `kms-kwp-ctx-v1(SEK of that generation, SealContext, PKCS#8 v1 DER of the P-384 private key)`. SEAM-22 §3.5 says
+// "Private part sealed under SEK" and kms-core's SealContext (0x0201) names "SEK→AuSK seals", so the existing context
+// is used: tenant, namespace and hierarchy zero (the AuSK is authority-scoped), key_id the AuSK `key_id`, version 1,
+// the manifest's recovery generation. SEAM-22 §3.7 `KeyClass` has no authority-signing code; this tool uses 6, the
+// code after `KeyClass::RecordSigning` (5) that the kms-core state store's SEK→AuSK seal also uses (XO ruling, 8
+// November 2026; kept out of the lineage enum because an AuSK is never a lineage; a docs-PR point).
+
+const AUSK_SEALED_FILE: &str = "ausk.v1";
+const AUSK_SEALED_VERSION: u8 = 1;
+/// `key_class` of the SEK→AuSK seal: 6, the code after `KeyClass::RecordSigning` (SEAM-22 §3.7), the state store's value.
+const AUSK_KEY_CLASS: u16 = 6;
+const AUSK_KEY_VERSION: u64 = 1;
+/// Largest sealed AuSK this tool reads (a P-384 PKCS#8 v1 document is under 200 bytes).
+const AUSK_SEALED_MAX: u64 = 4096;
+
+fn ausk_sealed_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("feasibility").join(AUSK_SEALED_FILE)
+}
+
+fn ausk_seal_context(authority_id: Id16, key_id: Id16, recovery_generation: u64) -> SealContext {
+    SealContext {
+        authority_id,
+        tenant_id: Id16::ZERO,
+        namespace_id: Id16::ZERO,
+        hierarchy_id: Id16::ZERO,
+        key_class: AUSK_KEY_CLASS,
+        key_id,
+        key_version: AUSK_KEY_VERSION,
+        recovery_generation,
+    }
+}
+
+fn encode_sealed_ausk(key_id: Id16, sek_generation: NonZeroU32, wrapped: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(21usize.saturating_add(wrapped.len()));
+    v.push(AUSK_SEALED_VERSION);
+    v.extend_from_slice(&key_id.0);
+    v.extend_from_slice(&sek_generation.get().to_be_bytes());
+    v.extend_from_slice(wrapped);
+    v
+}
+
+/// Unwraps the sealed AuSK under the unsealed SEK. Refused unless it opens under this authority's context, is a P-384
+/// key, its public key is the pinned trust anchor and its `key_id` is the manifest's AuSK signer.
+fn open_ausk(
+    state_dir: &Path,
+    u: &Unsealed,
+    ausk_public: &[u8],
+) -> Result<(EcdsaKeyPair, Id16), String> {
+    let path = ausk_sealed_path(state_dir);
+    let mut raw = Vec::new();
+    File::open(&path)
+        .and_then(|f| f.take(AUSK_SEALED_MAX + 1).read_to_end(&mut raw))
+        .map_err(|e| format!("no sealed AuSK: {}: {e}", path.display()))?;
+    let mut r = Reader::new(&raw);
+    let cbe = |_| "sealed AuSK is malformed".to_owned();
+    if raw.len() as u64 > AUSK_SEALED_MAX || r.u8().map_err(cbe)? != AUSK_SEALED_VERSION {
+        return Err("sealed AuSK: unknown version or too large".to_owned());
+    }
+    let key_id = Id16(r.array().map_err(cbe)?);
+    let generation = r.u32().map_err(cbe)?;
+    let wrapped = r.take(r.remaining()).map_err(cbe)?;
+    if generation != u.sek_generation.get() {
+        return Err(format!(
+            "sealed AuSK names SEK generation {generation}, the unsealed SEK is {}",
+            u.sek_generation
+        ));
+    }
+    let ctx = ausk_seal_context(u.m.authority_id, key_id, u.m.recovery_generation);
+    let pkcs8 = with_key(&u.sek, |sek| {
+        kwp_ctx_v1_unwrap(sek, &ctx, wrapped)
+            .map_err(|_| "the sealed AuSK does not open under the SEK".to_owned())
+    })?;
+    // SEAM-15 OD-KEY-23: the AuSK signing key's state lives in aws-lc's heap, outside the locked arena.
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, pkcs8.as_slice())
+        .map_err(|_| "the sealed AuSK is not an ECDSA P-384 key".to_owned())?;
+    drop(pkcs8);
+    if key.public_key().as_ref() != ausk_public {
+        return Err("the unsealed AuSK is not the pinned AuSK public key".to_owned());
+    }
+    if !u
+        .m
+        .signatures
+        .iter()
+        .any(|s| s.sig_alg == SigAlg::EcdsaP384Sha384 && s.signer_key_id == key_id)
+    {
+        return Err("the sealed AuSK's key_id is not the manifest's signer".to_owned());
+    }
+    Ok((key, key_id))
+}
+
+/// A decimal `u64` with no sign, no leading zero and at least one digit.
+fn decimal_u64(s: &str) -> Option<u64> {
+    let canonical =
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
+    canonical.then(|| s.parse().ok()).flatten()
+}
+
+/// 32 lowercase hex digits.
+fn unhex16(s: &str) -> Option<Id16> {
+    if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(Id16(out))
+}
+
+impl KeyState {
+    fn encode(&self) -> Result<String, String> {
+        let mut s = format!("{KEY_STATE_HEADER}\n");
+        for (name, id) in KEY_STATE_IDS.iter().zip(&self.ids) {
+            s.push_str(&format!("{name} {}\n", hex16(id)));
+        }
+        s.push_str(&format!("revocation_seq {}\n", self.revocation_seq));
+        for (i, st) in self.versions.iter().enumerate() {
+            let text = match st {
+                KeyVersionState::Active => "active",
+                KeyVersionState::Revoked => "revoked",
+                other => return Err(format!("this tool never writes a {other:?} version")),
+            };
+            s.push_str(&format!("version {} {text}\n", i + 1));
+        }
+        Ok(s)
+    }
+
+    /// Strict: the header, every ID line once in order, the sequence, then versions 1..=n (n ≥ 1) in order.
+    fn decode(text: &str) -> Result<KeyState, String> {
+        let body = text
+            .strip_suffix('\n')
+            .ok_or("key state does not end with a newline")?;
+        let mut lines = body.split('\n');
+        if lines.next() != Some(KEY_STATE_HEADER) {
+            return Err("key state header refused".to_owned());
+        }
+        let mut ids = [Id16::default(); KEY_STATE_IDS.len()];
+        for (name, id) in KEY_STATE_IDS.iter().zip(ids.iter_mut()) {
+            let v = lines
+                .next()
+                .and_then(|l| l.strip_prefix(name))
+                .and_then(|l| l.strip_prefix(' '))
+                .ok_or_else(|| format!("key state: the `{name}` line is missing"))?;
+            *id = unhex16(v)
+                .ok_or_else(|| format!("key state: `{name}` is not 32 lowercase hex digits"))?;
+        }
+        let revocation_seq = lines
+            .next()
+            .and_then(|l| l.strip_prefix("revocation_seq "))
+            .and_then(decimal_u64)
+            .ok_or("key state: the `revocation_seq` line is refused")?;
+        let mut versions = Vec::new();
+        for l in lines {
+            let (n, st) = l
+                .strip_prefix("version ")
+                .and_then(|r| r.split_once(' '))
+                .ok_or_else(|| format!("key state: unexpected line `{l}`"))?;
+            if decimal_u64(n) != u64::try_from(versions.len() + 1).ok() {
+                return Err("key state: versions are numbered 1, 2, ... in order".to_owned());
+            }
+            versions.push(match st {
+                "active" => KeyVersionState::Active,
+                "revoked" => KeyVersionState::Revoked,
+                _ => return Err(format!("key state: unknown version state `{st}`")),
+            });
+        }
+        if versions.is_empty() {
+            return Err("key state: no key version".to_owned());
+        }
+        Ok(KeyState {
+            ids,
+            revocation_seq,
+            versions,
+        })
+    }
+}
+
+/// Writes the key state: `create` publishes a new file (never replacing one) in a new 0700 directory, otherwise the
+/// file is replaced atomically and durably (temporary, fsync, rename, directory fsync).
+fn write_key_state(state_dir: &Path, ks: &KeyState, create: bool) -> Result<(), String> {
+    let path = key_state_path(state_dir);
+    let dir = path.parent().ok_or("key state path has no directory")?;
+    let text = ks.encode()?;
+    if create {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        return publish_no_clobber(&path, text.as_bytes(), 0o600);
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    let renamed = written.and_then(|()| fs::rename(&tmp, &path));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    renamed.map_err(|e| format!("{}: {e}", path.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn read_key_state(state_dir: &Path) -> Result<KeyState, String> {
+    let path = key_state_path(state_dir);
+    let mut text = String::new();
+    File::open(&path)
+        .and_then(|f| f.take(KEY_STATE_MAX + 1).read_to_string(&mut text))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() as u64 > KEY_STATE_MAX {
+        return Err("key state larger than this tool reads".to_owned());
+    }
+    KeyState::decode(&text)
+}
+
+/// Revokes key version `version` in the persisted key state and advances the revocation sequence.
+fn revoke_version(state_dir: &Path, version: u64) -> Result<KeyState, String> {
+    let mut ks = read_key_state(state_dir)?;
+    let slot = usize::try_from(version)
+        .ok()
+        .and_then(|v| v.checked_sub(1))
+        .and_then(|i| ks.versions.get_mut(i))
+        .ok_or_else(|| format!("no key version {version}"))?;
+    if *slot != KeyVersionState::Active {
+        return Err(format!("key version {version} is not active"));
+    }
+    // SEAM-22 INV-KMS-06: the revocation is durable before it is reported, and every later decision reads it
+    *slot = KeyVersionState::Revoked;
+    ks.revocation_seq = ks
+        .revocation_seq
+        .checked_add(1)
+        .ok_or("revocation sequence overflow")?;
+    write_key_state(state_dir, &ks, false)?;
+    Ok(ks)
+}
+
+/// The manifest, trusted only after its AuSK signature verifies against the pinned key and its release floor admits
+/// this tool (SEAM-22 INV-KMS-29).
+fn signed_manifest(state_dir: &Path, ausk_public: &[u8]) -> Result<UnsealManifest, String> {
+    let m = read_manifest(state_dir)?;
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .map(|s| s.signer_key_id)
+        .ok_or("manifest has no ecdsa-p384-sha384 signature")?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    m.verify_signatures(&pinned)
+        .map_err(|e| format!("manifest signature refused: {e}"))?;
+    if m.min_software.artifact_name != TOOL_ARTIFACT
+        || m.min_software.security_version > TOOL_SECURITY_VERSION
+    {
+        return Err(format!(
+            "release floor {}@{} is above this tool ({TOOL_ARTIFACT}@{TOOL_SECURITY_VERSION})",
+            m.min_software.artifact_name, m.min_software.security_version
+        ));
+    }
+    Ok(m)
+}
+
+// ---- the state view
+
+fn id_err(what: &'static str) -> impl Fn(nv_stx_types::error::DomainError) -> String {
+    move |e| format!("{what}: {e:?}")
+}
+
+fn profile_ref(id: &str) -> Result<ProfileRef, String> {
+    Ok(ProfileRef {
+        id: id.parse().map_err(|e| format!("profile {id}: {e:?}"))?,
+        version: 1,
+    })
+}
+
+/// The applied state `decide_lease` reads, built from the manifest and the key state (module section "lease").
+#[derive(Debug)]
+struct DevView {
+    authority: KeyAuthorityId,
+    /// The manifest's epoch: the `AuthorityStamp` term.
+    term: u64,
+    member: KmsMemberId,
+    node: NodeId,
+    instance: InstanceId,
+    admission: AdmissionId,
+    scope: NamespaceScope,
+    security_domain: SecurityDomainId,
+    domain: KeyDomain,
+    key_id: KeyId,
+    versions: Vec<(KeyVersion, KeyVersionState)>,
+    revocation_seq: RevocationSeq,
+    required: ProfileRef,
+    policy_generation: KeyPolicyGeneration,
+    /// The development horizon of the current request (admission, evidence, feed); `None` before the first.
+    facts_until: Option<UnixMillis>,
+    /// Leases granted in this run.
+    leases: Vec<LeaseRecord>,
+}
+
+impl DevView {
+    fn load(state_dir: &Path, ausk_public: &[u8]) -> Result<DevView, String> {
+        let m = signed_manifest(state_dir, ausk_public)?;
+        let ks = read_key_state(state_dir)?;
+        let [
+            authority,
+            member,
+            node,
+            instance,
+            admission,
+            tenant,
+            namespace,
+            sd,
+            key,
+        ] = ks.ids;
+        // SEAM-22 INV-KMS-29: state that is not this authority's is refused, never merged
+        if authority != m.authority_id {
+            return Err("the key state belongs to another authority than the manifest".to_owned());
+        }
+        let scope = NamespaceScope {
+            tenant: TenantId::from_bytes(tenant.0).map_err(id_err("tenant"))?,
+            namespace: NamespaceId::from_bytes(namespace.0).map_err(id_err("namespace"))?,
+        };
+        let security_domain =
+            SecurityDomainId::from_bytes(sd.0).map_err(id_err("security domain"))?;
+        let domain = KeyDomain::new(scope, Some(security_domain), KeyPurpose::ObjectRecord)
+            .map_err(|e| format!("key domain: {e:?}"))?;
+        let mut versions = Vec::with_capacity(ks.versions.len());
+        for (i, st) in ks.versions.iter().enumerate() {
+            let n = u64::try_from(i + 1).map_err(|_| "too many key versions")?;
+            versions.push((
+                KeyVersion::new(n).map_err(|e| format!("key version: {e:?}"))?,
+                *st,
+            ));
+        }
+        Ok(DevView {
+            authority: KeyAuthorityId::from_bytes(authority.0).map_err(id_err("authority"))?,
+            term: u64::from(m.epoch),
+            member: KmsMemberId::from_bytes(member.0).map_err(id_err("member"))?,
+            node: NodeId::from_bytes(node.0).map_err(id_err("node"))?,
+            instance: InstanceId::from_bytes(instance.0).map_err(id_err("instance"))?,
+            admission: AdmissionId::from_bytes(admission.0).map_err(id_err("admission"))?,
+            scope,
+            security_domain,
+            domain,
+            key_id: KeyId::from_bytes(key.0).map_err(id_err("key"))?,
+            versions,
+            revocation_seq: RevocationSeq(ks.revocation_seq),
+            required: profile_ref("hybrid-kms")?,
+            policy_generation: KeyPolicyGeneration::new(1).ok_or("policy generation")?,
+            facts_until: None,
+            leases: Vec::new(),
+        })
+    }
+
+    fn version_view(&self, v: KeyVersion, state: KeyVersionState) -> VersionView {
+        VersionView {
+            key: KeyRef::new(self.authority, self.domain, self.key_id, v),
+            state,
+            export_permitted: true,
+        }
+    }
+}
+
+impl StateView for DevView {
+    fn authority_id(&self) -> KeyAuthorityId {
+        self.authority
+    }
+    fn applying(&self) -> (AuthorityStamp, AuditIndex) {
+        // the entry this decision would commit: one past the run's grants
+        let index = u64::try_from(self.leases.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        (
+            AuthorityStamp::new(self.term, index, self.member),
+            AuditIndex(index),
+        )
+    }
+    fn revocation_seq(&self) -> RevocationSeq {
+        self.revocation_seq
+    }
+    fn audit_tier(&self) -> AuditReserveTier {
+        // development stand-in: this tool keeps no K1 audit store
+        AuditReserveTier::Normal
+    }
+    fn admission_floored(&self, admission: AdmissionId) -> bool {
+        // development stand-in: no verifier feed; only the development recipient's admission is known
+        admission != self.admission
+    }
+    fn admission_feed_valid_until(&self) -> Option<UnixMillis> {
+        self.facts_until
+    }
+    fn domain(&self, scope: &NamespaceScope) -> Option<DomainView> {
+        (*scope == self.scope).then(|| DomainView {
+            state: DomainState::Active,
+            restore_phase: None,
+            security_domains: [self.security_domain].into_iter().collect(),
+            required_transport: self.required.clone(),
+        })
+    }
+    fn policy(&self, domain: &KeyDomain) -> Option<PolicyView> {
+        (*domain == self.domain).then(|| PolicyView {
+            policy_generation: self.policy_generation,
+            allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
+            modes: vec![ReleaseMode::LeasedWorkingKey],
+            export_permitted: true,
+            max_ttl_ms: DEV_MAX_TTL_MS,
+            required_transport: self.required.clone(),
+            pool_max_batch: 0,
+        })
+    }
+    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
+        if *domain != self.domain {
+            return None;
+        }
+        self.versions
+            .iter()
+            .rev()
+            .find(|(_, st)| *st == KeyVersionState::Active)
+            .map(|&(v, st)| self.version_view(v, st))
+    }
+    fn version(
+        &self,
+        scope: &NamespaceScope,
+        key_id: KeyId,
+        version: KeyVersion,
+    ) -> Option<VersionView> {
+        // looked up only within the namespace (row 6 of SEAM-22 §3.10)
+        if *scope != self.scope || key_id != self.key_id {
+            return None;
+        }
+        self.versions
+            .iter()
+            .find(|(v, _)| *v == version)
+            .map(|&(v, st)| self.version_view(v, st))
+    }
+    fn lease(&self, scope: &NamespaceScope, lease_id: LeaseId) -> Option<LeaseRecord> {
+        if *scope != self.scope {
+            return None;
+        }
+        self.leases.iter().find(|l| l.lease_id == lease_id).cloned()
+    }
+    fn instance_assigned(&self, scope: &NamespaceScope, recipient: &Recipient) -> bool {
+        *scope == self.scope && recipient.instance_id == self.instance
+    }
+    fn lb_configured(&self, _scope: &NamespaceScope) -> Vec<KeyPurpose> {
+        Vec::new()
+    }
+    fn is_restore_target(&self, _scope: &NamespaceScope, _recipient: &Recipient) -> bool {
+        false
+    }
+    fn bep(&self, _scope: &NamespaceScope, _bep: BucketEncryptionProfileId) -> Option<BepView> {
+        None
+    }
+    fn read_fault(&self) -> bool {
+        // Every answer comes from memory loaded before the decision; no read here can fail.
+        false
+    }
+}
+
+// ---- the run-scoped test PKI
+
+/// An in-memory `ServiceKeyStore` for the test PKI: P-256 PKCS#8 documents, zeroized on drop, never written.
+#[derive(Default)]
+struct MemKeyStore {
+    keys: RefCell<BTreeMap<String, Zeroizing<Vec<u8>>>>,
+}
+
+impl MemKeyStore {
+    fn pair(&self, name: &str) -> Result<EcdsaKeyPair, KeyStoreError> {
+        let keys = self.keys.borrow();
+        let pkcs8 = keys.get(name).ok_or(KeyStoreError::NotFound)?;
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8)
+            .map_err(|_| KeyStoreError::Malformed)
+    }
+
+    /// The key for rustls (test material: rustls keeps its own copy).
+    fn tls_key(&self, name: &str) -> Result<PrivateKeyDer<'static>, String> {
+        let keys = self.keys.borrow();
+        let pkcs8 = keys
+            .get(name)
+            .ok_or_else(|| format!("test PKI: no key {name}"))?;
+        Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            pkcs8.to_vec(),
+        )))
+    }
+}
+
+impl ServiceKeyStore for MemKeyStore {
+    fn generate(&self, name: &str) -> Result<Vec<u8>, KeyStoreError> {
+        if self.keys.borrow().contains_key(name) {
+            return Err(KeyStoreError::Exists);
+        }
+        let doc =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+                .map_err(|_| KeyStoreError::Crypto)?;
+        self.keys
+            .borrow_mut()
+            .insert(name.to_owned(), Zeroizing::new(doc.as_ref().to_vec()));
+        self.public_key_spki(name)
+    }
+    fn public_key_spki(&self, name: &str) -> Result<Vec<u8>, KeyStoreError> {
+        let der = self
+            .pair(name)?
+            .public_key()
+            .as_der()
+            .map_err(|_| KeyStoreError::Crypto)?;
+        Ok(der.as_ref().to_vec())
+    }
+    fn sign(&self, name: &str, msg: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+        let sig = self
+            .pair(name)?
+            .sign(&SystemRandom::new(), msg)
+            .map_err(|_| KeyStoreError::Crypto)?;
+        Ok(sig.as_ref().to_vec())
+    }
+    fn derive_secret(
+        &self,
+        _name: &str,
+        _info: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
+        // the certificate issuers never derive, and a test PKI has nothing to derive
+        Err(KeyStoreError::Crypto)
+    }
+}
+
+/// One side's chain and key.
+type ChainAndKey = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+struct TestPki {
+    server: ChainAndKey,
+    client: ChainAndKey,
+    /// The client's anchor for the server chain (the `mgmt` chain's CA).
+    server_roots: Arc<RootCertStore>,
+    /// The server's anchor for client chains (the device-management CA).
+    client_roots: Arc<RootCertStore>,
+}
+
+fn pki_err<E: std::fmt::Debug>(what: &'static str) -> impl Fn(E) -> String {
+    move |e| format!("test PKI, {what}: {e:?}")
+}
+
+fn anchors(ca: CertificateDer<'static>) -> Result<Arc<RootCertStore>, String> {
+    let mut roots = RootCertStore::empty();
+    roots.add(ca).map_err(pki_err("anchor"))?;
+    Ok(Arc::new(roots))
+}
+
+/// The run-scoped test PKI (module section "lease"), issued at `now` (Unix seconds) for `node`.
+fn test_pki(node: &NodeId, now_s: u64) -> Result<TestPki, String> {
+    let store = MemKeyStore::default();
+    let now = IssueTime(now_s);
+    store.generate("mk").map_err(pki_err("server CA key"))?;
+    let server = issue_mgmt_chain(
+        &store,
+        "mk",
+        "mtk",
+        node,
+        &[MgmtSan::Dns(KMS_SERVER_NAME.to_owned())],
+        now,
+    )
+    .map_err(pki_err("server chain"))?;
+    let server_ca = server
+        .chain
+        .get(1)
+        .cloned()
+        .ok_or("test PKI: the server chain has no CA certificate")?;
+    let server_key = store.tls_key(&server.mtk_name)?;
+    let console = ConsoleId::from_bytes(random_id(&SystemRandom::new())?.0)
+        .map_err(pki_err("client CA identity"))?;
+    store.generate("ca").map_err(pki_err("client CA key"))?;
+    let ca = issue_device_mgmt_ca(&store, "ca", &console, now).map_err(pki_err("client CA"))?;
+    let client_spki = store.generate("client").map_err(pki_err("client key"))?;
+    let client = issue_mgmt_credential(
+        &store,
+        "ca",
+        &ca,
+        &console,
+        &CredentialRequest {
+            mk_spki: &client_spki,
+            console_identity: KMS_SERVER_NAME,
+            node_id: node,
+            binding_generation: 1,
+        },
+        now,
+    )
+    .map_err(pki_err("client chain"))?;
+    Ok(TestPki {
+        server: (server.chain, server_key),
+        client: (client.chain, store.tls_key("client")?),
+        server_roots: anchors(server_ca)?,
+        client_roots: anchors(ca)?,
+    })
+}
+
+// ---- time, session facts and the codec
+
+/// The wall clock in Unix milliseconds: the development stand-in for SEAM-06 trusted time.
+fn wall_clock_ms() -> Result<i64, String> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "WP-M0-16 test tooling: the colocated development KMS has no SEAM-06 time source; the interval is labelled a stand-in"
+    )]
+    let now = std::time::SystemTime::now();
+    let d = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "the wall clock is before 1970".to_owned())?;
+    i64::try_from(d.as_millis()).map_err(|_| "the wall clock is out of range".to_owned())
+}
+
+fn qualified_now(node: NodeId) -> Result<QualifiedNow, String> {
+    let ms = wall_clock_ms()?;
+    QualifiedNow::new(
+        UnixMillis::from_millis(ms.saturating_sub(CLOCK_UNCERTAINTY_MS)),
+        UnixMillis::from_millis(ms.saturating_add(CLOCK_UNCERTAINTY_MS)),
+        TimePolicyGeneration::new(1).ok_or("time policy generation")?,
+        TimeEvidenceId::new(1).ok_or("time evidence")?,
+        node,
+    )
+    .map_err(|e| format!("time interval: {e:?}"))
+}
+
+/// The session as this member observed it (SEAM-22 §3.10 `SessionFacts`): the negotiated transport, the client
+/// leaf's SPKI digest, and the development recipient and horizon.
+fn session_facts(
+    view: &DevView,
+    neg: &NegotiatedSecurity,
+    client_spki_sha256: [u8; 32],
+    separation: Separation,
+    until: UnixMillis,
+) -> Result<SessionFacts, String> {
+    let client_auth_alg = match neg.peer_auth_alg {
+        PeerAuthAlg::EcdsaP256 => SIG_ECDSA_P256,
+        PeerAuthAlg::EcdsaP384 => SIG_ECDSA_P384,
+        _ => return Err("the client certificate key is not ECDSA P-256 or P-384".to_owned()),
+    };
+    // SEAM-15 INV-KEY-39: the observed values (INV-KEY-20), the colocated custody and its development boundary
+    let transport = KeyTransportReport::new(KeyTransportReportParts {
+        authority: view.authority,
+        profile: view.required.clone(),
+        transport: TransportKind::LocalUds,
+        tls_version: neg.tls_version,
+        cipher_suite: neg.cipher_suite,
+        kx_group: neg.kx_group,
+        kx_class: if neg.pq_key_establishment {
+            KxClass::HybridPq
+        } else {
+            KxClass::Classical
+        },
+        server_auth_alg: SIG_ECDSA_P256,
+        client_auth_alg,
+        auth_class: AuthClass::Classical,
+        resumed: neg.resumed,
+        fresh_kx_on_resumption: false,
+        custody: profile_ref(CUSTODY_DEV)?,
+        downstream_hops: Vec::new(),
+        development_boundary: true,
+        separation: Some(separation),
+    })
+    .map_err(|e| format!("transport report refused: {e:?}"))?;
+    Ok(SessionFacts {
+        recipient: Recipient {
+            node_id: view.node,
+            admitted_role: ServiceRole::Storage,
+            role: KmsClientRole::Storage,
+            instance_id: view.instance,
+            instance_generation: InstanceGeneration::new(1).ok_or("instance generation")?,
+            admission_id: view.admission,
+            client_spki_sha256,
+        },
+        admission_expires: until,
+        evidence_expires: until,
+        admission_feed_generation: 1,
+        scope: view.scope,
+        transport,
+    })
+}
+
+/// What the client asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeaseAsk {
+    request_id: KeyRequestId,
+    domain: KeyDomain,
+    selector: KeySelector,
+    ops: KeyOps,
+    mode: ReleaseMode,
+    ttl_ms: u32,
+}
+
+fn cbe_err(what: &'static str) -> impl Fn(nv_stx_types::error::DomainError) -> String {
+    move |e| format!("{what} refused: {e:?}")
+}
+
+impl LeaseAsk {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.raw(&REQ_MAGIC);
+        self.request_id.encode(&mut w);
+        self.domain.encode(&mut w);
+        self.selector.encode(&mut w);
+        self.ops.encode(&mut w);
+        self.mode.encode(&mut w);
+        w.u32(self.ttl_ms);
+        w.into_bytes()
+    }
+
+    fn decode(body: &[u8]) -> Result<LeaseAsk, String> {
+        let bad = cbe_err("lease request");
+        let mut r = Reader::new(body);
+        if r.array::<4>().map_err(&bad)? != REQ_MAGIC {
+            return Err("lease request: not a KFQ1 body".to_owned());
+        }
+        let ask = LeaseAsk {
+            request_id: KeyRequestId::decode(&mut r).map_err(&bad)?,
+            domain: KeyDomain::decode(&mut r).map_err(&bad)?,
+            selector: KeySelector::decode(&mut r).map_err(&bad)?,
+            ops: KeyOps::decode(&mut r).map_err(&bad)?,
+            mode: ReleaseMode::decode(&mut r).map_err(&bad)?,
+            ttl_ms: r.u32().map_err(&bad)?,
+        };
+        r.finish().map_err(&bad)?;
+        Ok(ask)
+    }
+}
+
+/// The answer: the committed lease record, or the refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LeaseAnswer {
+    Granted {
+        /// Boxed: it is much larger than a refusal.
+        record: Box<LeaseRecord>,
+        renew_after_ms: u32,
+    },
+    Denied {
+        status: KeyStatus,
+        row: DenyRow,
+    },
+}
+
+/// The tool-private index of each refusing row.
+const DENY_ROWS: [DenyRow; 14] = [
+    DenyRow::Proposal,
+    DenyRow::Renewal,
+    DenyRow::Transport,
+    DenyRow::AdmissionExpiry,
+    DenyRow::AdmissionFloor,
+    DenyRow::DomainState,
+    DenyRow::Role,
+    DenyRow::Namespace,
+    DenyRow::KeyVersion,
+    DenyRow::Mode,
+    DenyRow::Ttl,
+    DenyRow::AuditReserve,
+    DenyRow::PoolBatch,
+    DenyRow::StateFault,
+];
+
+impl LeaseAnswer {
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut w = Writer::new();
+        w.raw(&ANS_MAGIC);
+        match self {
+            LeaseAnswer::Granted {
+                record,
+                renew_after_ms,
+            } => {
+                w.u8(1);
+                w.u32(*renew_after_ms);
+                w.raw(&record.to_cbe_bytes());
+            }
+            LeaseAnswer::Denied { status, row } => {
+                let i = DENY_ROWS
+                    .iter()
+                    .position(|r| r == row)
+                    .and_then(|i| u8::try_from(i).ok())
+                    .ok_or("a deny row this tool has no index for")?;
+                w.u8(2);
+                w.u8(status.code());
+                w.u8(i);
+            }
+        }
+        Ok(w.into_bytes())
+    }
+
+    fn decode(body: &[u8]) -> Result<LeaseAnswer, String> {
+        let bad = cbe_err("lease answer");
+        let mut r = Reader::new(body);
+        if r.array::<4>().map_err(&bad)? != ANS_MAGIC {
+            return Err("lease answer: not a KFA1 body".to_owned());
+        }
+        match r.u8().map_err(&bad)? {
+            1 => {
+                let renew_after_ms = r.u32().map_err(&bad)?;
+                let rest = r.take(r.remaining()).map_err(&bad)?;
+                let record = LeaseRecord::from_cbe_bytes(rest)
+                    .map_err(|e| format!("lease record refused: {e}"))?;
+                Ok(LeaseAnswer::Granted {
+                    record: Box::new(record),
+                    renew_after_ms,
+                })
+            }
+            2 => {
+                let status = KeyStatus::from_code(r.u8().map_err(&bad)?)
+                    .ok_or("lease answer: unknown status code")?;
+                let row = DENY_ROWS
+                    .get(usize::from(r.u8().map_err(&bad)?))
+                    .copied()
+                    .ok_or("lease answer: unknown deny row")?;
+                r.finish().map_err(&bad)?;
+                Ok(LeaseAnswer::Denied { status, row })
+            }
+            t => Err(format!("lease answer: unknown tag {t}")),
+        }
+    }
+}
+
+fn write_frame(w: &mut impl Write, body: &[u8]) -> Result<(), String> {
+    if body.len() > FRAME_MAX {
+        return Err("frame larger than 16 KiB".to_owned());
+    }
+    let len = u32::try_from(body.len()).map_err(|_| "frame length".to_owned())?;
+    w.write_all(&len.to_be_bytes())
+        .and_then(|()| w.write_all(body))
+        .and_then(|()| w.flush())
+        .map_err(|e| format!("write: {e}"))
+}
+
+fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).map_err(|e| format!("read: {e}"))?;
+    let len = usize::try_from(u32::from_be_bytes(len)).map_err(|_| "frame length".to_owned())?;
+    if len > FRAME_MAX {
+        return Err("frame larger than 16 KiB refused".to_owned());
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).map_err(|e| format!("read: {e}"))?;
+    Ok(body)
+}
+
+// ---- the socket and the two ends
+
+/// SEAM-13 INV-ID-58: the peer's `SO_PEERCRED` uid is judged with the one owner rule, as nv-stx-lb's
+/// `session::check_peer` and nv-stx-storage's `admit_peer` do: only this process's own uid, and no peer at all under
+/// an unmapped view. `own` is injected so a test can run the rule on simulated ids.
+fn admit_peer_uid(peer_uid: u32, own: ProcessIds) -> Result<(), String> {
+    match proc_ids::owner_rule(peer_uid, own) {
+        Ok(()) => Ok(()),
+        Err(OwnerRefusal::NotOwner) => Err(format!(
+            "peer uid {peer_uid} is not this process's uid {}",
+            own.euid
+        )),
+        Err(_) => Err("this process's uid is unmapped, so no peer can be told apart".to_owned()),
+    }
+}
+
+/// Prepares the socket's directory at the product's depth (module section "lease") and returns the runtime directory
+/// `bind_unix` starts from: the socket is `<runtime>/kms/local.sock` (`KMS_LOCAL_REL`), the path absolute and in plain
+/// form. The runtime directory is `lstat`ed first and must be a real directory, so no symlink there is followed by the
+/// `mkdir` below; `kms/` is then created 0700 or must already be a 0700 directory (`lstat`, so a symlink is refused).
+/// `bind_unix` re-checks both directories (owner, no symlink, not writable by others) and the inode at the socket path.
+fn prepare_socket_dir(socket: &Path) -> Result<PathBuf, String> {
+    if socket.file_name().and_then(|n| n.to_str()) != Some(KMS_LOCAL_FILE) {
+        return Err(format!("the socket must be named {KMS_LOCAL_FILE}"));
+    }
+    let dir = socket.parent().ok_or("the socket path has no directory")?;
+    if dir.file_name().and_then(|n| n.to_str()) != Some(KMS_LOCAL_DIR) {
+        return Err(format!(
+            "the socket must be <runtime>/{KMS_LOCAL_REL}, the product's depth"
+        ));
+    }
+    let plain = dir.is_absolute()
+        && dir
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && dir.components().collect::<PathBuf>().as_os_str() == dir.as_os_str();
+    if !plain {
+        return Err(format!(
+            "{}: the socket directory must be absolute and in plain form",
+            dir.display()
+        ));
+    }
+    let runtime = dir.parent().ok_or("the socket directory has no parent")?;
+    let rmeta = fs::symlink_metadata(runtime).map_err(|e| format!("{}: {e}", runtime.display()))?;
+    if !rmeta.file_type().is_dir() {
+        return Err(format!(
+            "{}: the runtime directory must be a directory, not a symlink",
+            runtime.display()
+        ));
+    }
+    // SEAM-12 INV-NET-40: mkdir(2) creates the directory 0700 and fails on any existing path, a symlink included
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() || meta.permissions().mode() & 0o7777 != 0o700 {
+        return Err(format!(
+            "{}: the socket directory must be a directory with mode 0700",
+            dir.display()
+        ));
+    }
+    Ok(runtime.to_path_buf())
+}
+
+/// Accepts one connection by `deadline` (the listener is polled nonblocking; the accepted stream is blocking).
+fn accept_by(
+    listener: &UnixListenerHandle,
+    deadline: Instant,
+) -> Result<(UnixStream, nv_stx_net::bind::PeerCred), String> {
+    listener
+        .listener()
+        .set_nonblocking(true)
+        .map_err(|e| format!("listener: {e}"))?;
+    let again = rustix::io::Errno::AGAIN.raw_os_error();
+    loop {
+        match listener.accept() {
+            Ok((sock, cred)) => {
+                sock.set_nonblocking(false)
+                    .map_err(|e| format!("accepted socket: {e}"))?;
+                return Ok((sock, cred));
+            }
+            Err(nv_stx_net::error::NetError::SocketIo { errno, .. })
+                if errno == again && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("accept: {e:?}")),
+        }
+    }
+}
+
+fn timeouts(sock: &UnixStream) -> Result<(), String> {
+    sock.set_read_timeout(Some(LEASE_IO_TIMEOUT))
+        .and_then(|()| sock.set_write_timeout(Some(LEASE_IO_TIMEOUT)))
+        .map_err(|e| format!("socket timeouts: {e}"))
+}
+
+/// Why a run gave no decision.
+#[derive(Debug)]
+enum LeaseError {
+    /// The peer was refused before any of its bytes was read.
+    PeerRefused(String),
+    /// The run failed (no decision).
+    Failed(String),
+}
+
+/// The server end: one connection, one decision.
+fn serve_one(
+    listener: &UnixListenerHandle,
+    own: ProcessIds,
+    cfg: Arc<ServerConfig>,
+    view: &mut DevView,
+    separation: Separation,
+    deadline: Instant,
+) -> Result<(LeaseAnswer, NegotiatedSecurity), LeaseError> {
+    let f = LeaseError::Failed;
+    let (sock, cred) = accept_by(listener, deadline).map_err(f)?;
+    // SEAM-13 INV-ID-58: the SO_PEERCRED uid (SEAM-12 0x0032) is judged before any byte of the peer is read; a
+    // refused peer's connection is closed unread
+    if let Err(why) = admit_peer_uid(cred.uid(), own) {
+        drop(sock);
+        return Err(LeaseError::PeerRefused(why));
+    }
+    timeouts(&sock).map_err(f)?;
+    let conn = ServerConnection::new(cfg).map_err(|e| f(format!("TLS server: {e:?}")))?;
+    let mut tls = StreamOwned::new(conn, sock);
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| f(format!("TLS handshake: {e}")))?;
+    }
+    // SEAM-15 INV-KEY-15: the version, group and suite are checked before the first frame is read
+    let neg = verify_negotiated(&tls.conn, TlsProfile::KmsMtlsV1)
+        .map_err(|e| f(format!("negotiated security refused: {e:?}")))?;
+    let spki = tls
+        .conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .and_then(|leaf| leaf_spki_sha256(leaf.as_ref()))
+        .ok_or_else(|| f("the client presented no readable leaf".to_owned()))?;
+    let body = read_frame(&mut tls).map_err(f)?;
+    let ask = LeaseAsk::decode(&body).map_err(f)?;
+    let at = qualified_now(view.node).map_err(f)?;
+    let until = at
+        .upper()
+        .checked_add_ms(DEV_FACTS_MS)
+        .ok_or_else(|| f("development horizon out of range".to_owned()))?;
+    view.facts_until = Some(until);
+    let session = session_facts(view, &neg, spki, separation, until).map_err(f)?;
+    let body_digest: [u8; 32] = digest(&SHA256, &body)
+        .as_ref()
+        .try_into()
+        .map_err(|_| f("digest length".to_owned()))?;
+    let lease_id = random_id(&SystemRandom::new())
+        .and_then(|id| LeaseId::from_bytes(id.0).map_err(id_err("lease id")))
+        .map_err(f)?;
+    let proposal = LeaseProposal {
+        request_id: ask.request_id,
+        body_digest,
+        lease_id,
+        session,
+        kind: LeaseKind::Acquire,
+        domain: ask.domain,
+        selector: ask.selector,
+        ops: ask.ops,
+        mode: ask.mode,
+        requested_ttl_ms: ask.ttl_ms,
+        leader_received_at: at,
+    };
+    // SEAM-22 INV-KMS-05: the answer is the pure decision over the state view, and a grant is recorded before it is
+    // answered
+    let answer = match decide_lease(&*view, &proposal) {
+        LeaseDecision::Granted {
+            record,
+            renew_after_ms,
+        } => {
+            view.leases.push((*record).clone());
+            LeaseAnswer::Granted {
+                record,
+                renew_after_ms,
+            }
+        }
+        LeaseDecision::Denied(status, detail) => LeaseAnswer::Denied {
+            status,
+            row: detail.row,
+        },
+        other => return Err(f(format!("an Acquire decided as {other:?}"))),
+    };
+    write_frame(&mut tls, &answer.encode().map_err(f)?).map_err(f)?;
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+    Ok((answer, neg))
+}
+
+/// The client end: connect, the profile handshake and its check, one request, one answer.
+fn ask_lease(socket: &Path, cfg: Arc<ClientConfig>, ask: &LeaseAsk) -> Result<LeaseAnswer, String> {
+    let sock = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
+    timeouts(&sock)?;
+    let name = ServerName::try_from(KMS_SERVER_NAME)
+        .map_err(|e| format!("server name: {e}"))?
+        .to_owned();
+    let conn = ClientConnection::new(cfg, name).map_err(|e| format!("TLS client: {e:?}"))?;
+    let mut tls = StreamOwned::new(conn, sock);
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| format!("TLS handshake: {e}"))?;
+    }
+    // SEAM-15 INV-KEY-15: both sides check the negotiated values before the first frame
+    verify_negotiated(&tls.conn, TlsProfile::KmsMtlsV1)
+        .map_err(|e| format!("negotiated security refused: {e:?}"))?;
+    write_frame(&mut tls, &ask.encode())?;
+    let body = read_frame(&mut tls)?;
+    LeaseAnswer::decode(&body)
+}
+
+/// What a `lease` run reports: the answer (the client's, equal to the server's) and the session as the server checked
+/// it.
+#[derive(Debug)]
+struct LeaseRun {
+    answer: LeaseAnswer,
+    negotiated: NegotiatedSecurity,
+}
+
+/// `lease` proper (argv-free; `own` is the process's ids, injected so a test can simulate another owner).
+fn lease_core(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    socket: &Path,
+    separation: Separation,
+    version: Option<u64>,
+    own: ProcessIds,
+) -> Result<LeaseRun, LeaseError> {
+    let f = LeaseError::Failed;
+    let mut view = DevView::load(state_dir, ausk_public).map_err(f)?;
+    let now_s = u64::try_from(wall_clock_ms().map_err(f)? / 1000)
+        .map_err(|_| f("the wall clock is before 1970".to_owned()))?;
+    let pki = test_pki(&view.node, now_s).map_err(f)?;
+    let server_cfg = kms_server_config(pki.server.0, pki.server.1, pki.client_roots)
+        .map_err(|e| f(format!("server config: {e:?}")))?;
+    let client_cfg = kms_client_config(pki.server_roots, pki.client.0, pki.client.1)
+        .map_err(|e| f(format!("client config: {e:?}")))?;
+    let selector = match version {
+        None => KeySelector::CurrentForWrite,
+        Some(v) => KeySelector::Exact {
+            key_id: view.key_id,
+            version: KeyVersion::new(v).map_err(|e| f(format!("--version: {e:?}")))?,
+        },
+    };
+    let request_id = random_id(&SystemRandom::new())
+        .and_then(|id| KeyRequestId::from_bytes(id.0).map_err(id_err("request id")))
+        .map_err(f)?;
+    let ask = LeaseAsk {
+        request_id,
+        domain: view.domain,
+        selector,
+        ops: KeyOps::WRAP.union(KeyOps::UNWRAP),
+        mode: ReleaseMode::LeasedWorkingKey,
+        ttl_ms: ASK_TTL_MS,
+    };
+    let runtime = prepare_socket_dir(socket).map_err(f)?;
+    // SEAM-12 INV-NET-05: the registry row, bound through the Binder from the runtime directory down
+    let listener = bind_unix(
+        &kms_local_spec(),
+        &BindPlan::Unix {
+            path: KMS_LOCAL_REL,
+        },
+        &runtime,
+        None,
+    )
+    .map_err(|e| f(format!("bind {}: {e:?}", socket.display())))?;
+    let bound = listener.path().to_path_buf();
+    let deadline = Instant::now() + LEASE_IO_TIMEOUT;
+    let (served, asked) = std::thread::scope(|s| {
+        let client = s.spawn(|| ask_lease(&bound, Arc::new(client_cfg), &ask));
+        let served = serve_one(
+            &listener,
+            own,
+            Arc::new(server_cfg),
+            &mut view,
+            separation,
+            deadline,
+        );
+        let asked = client
+            .join()
+            .unwrap_or_else(|_| Err("the client thread panicked".to_owned()));
+        (served, asked)
+    });
+    drop(listener);
+    let _ = fs::remove_file(&bound);
+    let (answer, negotiated) = served?;
+    let got = asked.map_err(|e| f(format!("client: {e}")))?;
+    if got != answer {
+        return Err(f(
+            "the client and the server disagree on the answer".to_owned()
+        ));
+    }
+    Ok(LeaseRun { answer, negotiated })
+}
+
+fn cmd_lease(args: &[String]) -> u8 {
+    let run = || -> Result<Result<LeaseRun, LeaseError>, String> {
+        let (opts, pos) = parse(args)?;
+        known(
+            &opts,
+            &[
+                "state-dir",
+                "ausk-public",
+                "separation",
+                "socket",
+                "version",
+            ],
+        )?;
+        if !pos.is_empty() {
+            return Err("lease takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        // D35: no BlueField fact is assumed; the operator states where the colocated boundary sits
+        let separation = match one(&opts, "separation")?.ok_or("--separation is required")? {
+            "dpu" => Separation::Dpu,
+            "host" => Separation::Host,
+            other => return Err(format!("--separation {other}: expected dpu or host")),
+        };
+        let socket = PathBuf::from(one(&opts, "socket")?.unwrap_or(KMS_LOCAL_DEFAULT));
+        let version = match one(&opts, "version")? {
+            None | Some("current") => None,
+            Some(v) => Some(
+                decimal_u64(v)
+                    .filter(|&n| n > 0)
+                    .ok_or("--version is `current` or a version number")?,
+            ),
+        };
+        let own = proc_ids::current().map_err(|e| format!("this process's uid: {e}"))?;
+        Ok(lease_core(
+            &state_dir, &public, &socket, separation, version, own,
+        ))
+    };
+    match run() {
+        Err(e) => {
+            eprintln!("kms-feasibility lease: {e}");
+            EXIT_REFUSED
+        }
+        Ok(Err(LeaseError::Failed(e))) => {
+            eprintln!("kms-feasibility lease: {e}");
+            println!("lease verdict=NO_DATA");
+            EXIT_NO_DATA
+        }
+        Ok(Err(LeaseError::PeerRefused(e))) => {
+            println!("lease verdict=PEER_REFUSED reason={e}");
+            EXIT_FOUND_OR_FAILED
+        }
+        Ok(Ok(LeaseRun { answer, negotiated })) => {
+            let n = &negotiated;
+            match answer {
+                LeaseAnswer::Granted {
+                    record,
+                    renew_after_ms,
+                } => {
+                    println!(
+                        "lease verdict=GRANTED key_version={} ttl_ms={} renew_after_ms={renew_after_ms} term={} \
+                         commit_index={} revocation_seq_at_issue={} transport=local-uds tls=0x{:04x} \
+                         suite=0x{:04x} kx=0x{:04x} custody={CUSTODY_DEV} development_boundary=true",
+                        record.key.version().get(),
+                        record.ttl_ms,
+                        record.issued.term(),
+                        record.issued.commit_index(),
+                        record.revocation_seq_at_issue.0,
+                        n.tls_version,
+                        n.cipher_suite,
+                        n.kx_group
+                    );
+                    EXIT_OK
+                }
+                LeaseAnswer::Denied { status, row } => {
+                    println!(
+                        "lease verdict=DENIED status={} row={row:?} tls=0x{:04x} kx=0x{:04x}",
+                        status.name(),
+                        n.tls_version,
+                        n.kx_group
+                    );
+                    EXIT_FOUND_OR_FAILED
+                }
+            }
+        }
+    }
+}
+
+fn cmd_key_revoke(args: &[String]) -> u8 {
+    let run = || -> Result<u8, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "version"])?;
+        if !pos.is_empty() {
+            return Err("key-revoke takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let version = one(&opts, "version")?
+            .and_then(decimal_u64)
+            .filter(|&n| n > 0)
+            .ok_or("--version N is required")?;
+        let ks = revoke_version(&state_dir, version)?;
+        println!(
+            "key-revoke version={version} revocation_seq={} verdict=REVOKED",
+            ks.revocation_seq
+        );
+        Ok(EXIT_OK)
+    };
+    run().unwrap_or_else(|e| {
+        eprintln!("kms-feasibility key-revoke: {e}");
+        EXIT_REFUSED
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// export and verify-bundle (WP-M0-16 task 3 (b))
+//
+// `KmsBackupBundle v1` (SEAM-22 §3.21 [PROPOSED]), byte layout `schemas/records/kms/backup-bundle.v1.md`: header ‖
+// escrow block ‖ infrastructure section ‖ one namespace section ‖ signature block. Feasibility scope, not the product
+// emitter.
+//
+// - `export` works only on an unsealed instance: it takes k shares, reconstructs ARR into the arena (the `unseal`
+//   path), opens the SEK escrow, unwraps the sealed AuSK under the SEK and signs. Each wrapped section has its own
+//   random section key (`BK_infra`, `BK_ns`) in the arena, wrapped under ARR with its `BackupSectionContext` (NXK1
+//   0x0501; ARR's second permitted use, INV-KMS-41) and used once for AES-256-GCM with the context as AAD.
+// - Contents come from the persisted state only: the manifest bytes verbatim (escrow block); the authority, AuSK
+//   public key, officers, member history and revocation floor (infrastructure); the namespace, security domain and
+//   key-version states of `feasibility/keys.v1` (namespace). Leases, request dedup, sessions (the development
+//   recipient's instance and admission IDs) and every unwrapped key are excluded.
+// - `verify-bundle` needs the bundle and the pinned AuSK public key only (method F35, off card): no share, no ARR.
+
+const BUNDLE_MAGIC: [u8; 8] = *b"NVKMSBK1";
+const BUNDLE_FORMAT_VERSION: u16 = 1;
+/// Domain separation of the bundle signature from every other AuSK signature.
+const BUNDLE_SIGNING_PREFIX: &[u8] = b"nvstx-kms-backup-bundle-v1";
+/// Largest bundle this tool reads.
+const BUNDLE_MAX: u64 = 16 << 20;
+const SECTION_ESCROW: u16 = 0x0001;
+const SECTION_INFRA: u16 = 0x0002;
+const SECTION_NAMESPACE: u16 = 0x0003;
+const SCOPE_AUTHORITY: u16 = 0x0001;
+const SCOPE_NAMESPACE: u16 = 0x0002;
+/// kind ‖ scope ‖ tenant ‖ namespace ‖ offset ‖ len ‖ sha256.
+const TABLE_ENTRY_LEN: usize = 2 + 2 + 16 + 16 + 8 + 8 + 32;
+const MAX_SECTIONS: u16 = 1025;
+const SECTION_LAYOUT_V1: u16 = 1;
+const GCM_NONCE_LEN: usize = 12;
+const GCM_TAG_LEN: usize = 16;
+const MAX_BUNDLE_SIGNATURES: u32 = 2;
+
+/// One section-table entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SectionEntry {
+    kind: u16,
+    scope: u16,
+    tenant: Id16,
+    namespace: Id16,
+    offset: u64,
+    len: u64,
+    sha256: [u8; 32],
+}
+
+/// The bundle header (plaintext, signed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BundleHeader {
+    authority_id: Id16,
+    epoch: u32,
+    backup_id: Id16,
+    snapshot_term: u64,
+    snapshot_index: u64,
+    created_at: i64,
+    time_quality: u8,
+    recovery_generation: u64,
+    sek_generation: u32,
+    min_software: ReleaseFloor,
+    /// last `AuditIndex`, last sealed `batch_seq`, its `batch_digest`.
+    audit_anchor: Option<(u64, u64, [u8; 32])>,
+    signatures_offset: u64,
+    sections: Vec<SectionEntry>,
+}
+
+fn section_name(kind: u16) -> &'static str {
+    match kind {
+        SECTION_ESCROW => "escrow",
+        SECTION_INFRA => "infrastructure",
+        SECTION_NAMESPACE => "namespace",
+        _ => "unknown",
+    }
+}
+
+impl BundleHeader {
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut w = Writer::new();
+        w.raw(&BUNDLE_MAGIC);
+        w.u16(BUNDLE_FORMAT_VERSION);
+        w.raw(&self.authority_id.0);
+        w.u32(self.epoch);
+        w.raw(&self.backup_id.0);
+        w.u64(self.snapshot_term);
+        w.u64(self.snapshot_index);
+        w.i64(self.created_at);
+        w.u8(self.time_quality);
+        w.u64(self.recovery_generation);
+        w.u32(self.sek_generation);
+        w.name8(self.min_software.artifact_name.as_bytes())
+            .map_err(|_| "min_software artifact name too long".to_owned())?;
+        w.u32(self.min_software.security_version);
+        match &self.audit_anchor {
+            None => w.u8(0),
+            Some((index, seq, digest)) => {
+                w.u8(1);
+                w.u64(*index);
+                w.u64(*seq);
+                w.raw(digest);
+            }
+        }
+        w.u64(self.signatures_offset);
+        w.u16(u16::try_from(self.sections.len()).map_err(|_| "too many sections".to_owned())?);
+        for e in &self.sections {
+            w.u16(e.kind);
+            w.u16(e.scope);
+            w.raw(&e.tenant.0);
+            w.raw(&e.namespace.0);
+            w.u64(e.offset);
+            w.u64(e.len);
+            w.raw(&e.sha256);
+        }
+        Ok(w.into_bytes())
+    }
+
+    /// Strict decode of the header at the start of `bytes`; returns it and its length.
+    fn decode(bytes: &[u8]) -> Result<(BundleHeader, usize), String> {
+        let bad = |what: &str| format!("bundle header refused: {what}");
+        let cbe = |_| bad("truncated or malformed");
+        let mut r = Reader::new(bytes);
+        if r.array::<8>().map_err(cbe)? != BUNDLE_MAGIC {
+            return Err(bad("magic is not NVKMSBK1"));
+        }
+        // SEAM-22 INV-KMS-34: an unknown format version is refused before any field is read.
+        let version = r.u16().map_err(cbe)?;
+        if version != BUNDLE_FORMAT_VERSION {
+            return Err(bad(&format!("format_version {version}")));
+        }
+        let authority_id = Id16(r.array().map_err(cbe)?);
+        let epoch = r.u32().map_err(cbe)?;
+        let backup_id = Id16(r.array().map_err(cbe)?);
+        if authority_id == Id16::ZERO || backup_id == Id16::ZERO {
+            return Err(bad("zero authority_id or backup_id"));
+        }
+        let snapshot_term = r.u64().map_err(cbe)?;
+        let snapshot_index = r.u64().map_err(cbe)?;
+        let created_at = r.i64().map_err(cbe)?;
+        let time_quality = r.u8().map_err(cbe)?;
+        if TimeQuality::from_code(time_quality).is_none() {
+            return Err(bad("unknown time_quality"));
+        }
+        let recovery_generation = r.u64().map_err(cbe)?;
+        let sek_generation = r.u32().map_err(cbe)?;
+        if recovery_generation == 0 || sek_generation == 0 {
+            return Err(bad("zero recovery or SEK generation"));
+        }
+        let name = r.name8().map_err(cbe)?;
+        let artifact_name = String::from_utf8(name.to_vec())
+            .ok()
+            .filter(|n| {
+                !n.is_empty()
+                    && n.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            .ok_or_else(|| bad("min_software artifact name"))?;
+        let min_software = ReleaseFloor {
+            artifact_name,
+            security_version: r.u32().map_err(cbe)?,
+        };
+        let audit_anchor = match r.u8().map_err(cbe)? {
+            0 => None,
+            1 => Some((
+                r.u64().map_err(cbe)?,
+                r.u64().map_err(cbe)?,
+                r.array().map_err(cbe)?,
+            )),
+            _ => return Err(bad("audit_anchor tag")),
+        };
+        let signatures_offset = r.u64().map_err(cbe)?;
+        let count = r.u16().map_err(cbe)?;
+        if !(2..=MAX_SECTIONS).contains(&count)
+            || usize::from(count).saturating_mul(TABLE_ENTRY_LEN) > r.remaining()
+        {
+            return Err(bad("section_count"));
+        }
+        let mut sections = Vec::with_capacity(usize::from(count));
+        for i in 0..count {
+            let e = SectionEntry {
+                kind: r.u16().map_err(cbe)?,
+                scope: r.u16().map_err(cbe)?,
+                tenant: Id16(r.array().map_err(cbe)?),
+                namespace: Id16(r.array().map_err(cbe)?),
+                offset: r.u64().map_err(cbe)?,
+                len: r.u64().map_err(cbe)?,
+                sha256: r.array().map_err(cbe)?,
+            };
+            // Entry 1 is the escrow block, entry 2 the infrastructure section, the rest namespace sections; an
+            // unknown kind is refused (INV-KMS-34).
+            let (kind, scope) = match i {
+                0 => (SECTION_ESCROW, SCOPE_AUTHORITY),
+                1 => (SECTION_INFRA, SCOPE_AUTHORITY),
+                _ => (SECTION_NAMESPACE, SCOPE_NAMESPACE),
+            };
+            if e.kind != kind || e.scope != scope {
+                return Err(bad(&format!("section {} kind or scope", i + 1)));
+            }
+            let zero = e.tenant == Id16::ZERO && e.namespace == Id16::ZERO;
+            let named = e.tenant != Id16::ZERO && e.namespace != Id16::ZERO;
+            if (scope == SCOPE_AUTHORITY && !zero) || (scope == SCOPE_NAMESPACE && !named) {
+                return Err(bad(&format!("section {} scope IDs", i + 1)));
+            }
+            // A wrapped section holds at least the wrapped key, the nonce and the tag.
+            let min = if kind == SECTION_ESCROW {
+                1
+            } else {
+                WRAPPED_LEN + GCM_NONCE_LEN + GCM_TAG_LEN
+            };
+            if e.len < min as u64 {
+                return Err(bad(&format!("section {} is too short", i + 1)));
+            }
+            let prev_ns = sections
+                .last()
+                .filter(|p: &&SectionEntry| p.scope == SCOPE_NAMESPACE);
+            if prev_ns.is_some_and(|p| (p.tenant.0, p.namespace.0) >= (e.tenant.0, e.namespace.0)) {
+                return Err(bad("namespace sections are not strictly ascending"));
+            }
+            sections.push(e);
+        }
+        let len = bytes.len().saturating_sub(r.remaining());
+        Ok((
+            BundleHeader {
+                authority_id,
+                epoch,
+                backup_id,
+                snapshot_term,
+                snapshot_index,
+                created_at,
+                time_quality,
+                recovery_generation,
+                sek_generation,
+                min_software,
+                audit_anchor,
+                signatures_offset,
+                sections,
+            },
+            len,
+        ))
+    }
+
+    /// The `BackupSectionContext` of one wrapped section.
+    fn section_context(&self, e: &SectionEntry) -> BackupSectionContext {
+        BackupSectionContext {
+            authority_id: self.authority_id,
+            backup_id: self.backup_id,
+            section_kind: e.kind,
+            tenant_id: e.tenant,
+            namespace_id: e.namespace,
+            recovery_generation: self.recovery_generation,
+        }
+    }
+}
+
+/// `"nvstx-kms-backup-bundle-v1"` ‖ header ‖ the section digests in table order.
+fn bundle_signing_input(header_bytes: &[u8], sections: &[SectionEntry]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(
+        BUNDLE_SIGNING_PREFIX
+            .len()
+            .saturating_add(header_bytes.len())
+            .saturating_add(sections.len().saturating_mul(32)),
+    );
+    v.extend_from_slice(BUNDLE_SIGNING_PREFIX);
+    v.extend_from_slice(header_bytes);
+    for e in sections {
+        v.extend_from_slice(&e.sha256);
+    }
+    v
+}
+
+fn encode_signature_block(sigs: &[RecordSignature]) -> Result<Vec<u8>, String> {
+    let mut w = Writer::new();
+    w.u32(u32::try_from(sigs.len()).map_err(|_| "too many signatures".to_owned())?);
+    for s in sigs {
+        w.u16(s.sig_alg.code());
+        w.raw(&s.signer_key_id.0);
+        w.bytes16(&s.signature)
+            .map_err(|_| "signature too long".to_owned())?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// Strict decode of the signature block, which must end the file: 1..=2 entries, strictly ascending by algorithm.
+fn decode_signature_block(bytes: &[u8]) -> Result<Vec<RecordSignature>, String> {
+    let bad = |what: &str| format!("bundle signature block refused: {what}");
+    let cbe = |_| bad("truncated or malformed");
+    let mut r = Reader::new(bytes);
+    let count = r.u32().map_err(cbe)?;
+    if count == 0 {
+        return Err(bad("no signature"));
+    }
+    if count > MAX_BUNDLE_SIGNATURES {
+        return Err(bad("more than two signatures"));
+    }
+    let mut sigs: Vec<RecordSignature> = Vec::new();
+    for _ in 0..count {
+        let code = r.u16().map_err(cbe)?;
+        let sig_alg =
+            SigAlg::from_code(code).map_err(|_| bad(&format!("unknown sig_alg {code:#06x}")))?;
+        if sigs.last().is_some_and(|p| p.sig_alg.code() >= code) {
+            return Err(bad("entries are not strictly ascending by sig_alg"));
+        }
+        sigs.push(RecordSignature {
+            sig_alg,
+            signer_key_id: Id16(r.array().map_err(cbe)?),
+            signature: r.bytes16().map_err(cbe)?.to_vec(),
+        });
+    }
+    r.finish()
+        .map_err(|_| bad("trailing bytes after the signatures"))?;
+    Ok(sigs)
+}
+
+/// One wrapped section: `kms-kwp-ctx-v1(ARR, ctx, BK) ‖ nonce ‖ AES-256-GCM(BK, nonce, aad = ctx, plaintext)`.
+fn seal_section(
+    arr: &SecretSlot,
+    bk: &SecretSlot,
+    ctx: &BackupSectionContext,
+    plaintext: &[u8],
+    rng: &SystemRandom,
+) -> Result<Vec<u8>, String> {
+    // SEAM-22 INV-KMS-41: ARR wraps only a backup section key here, bound to this bundle, section and scope.
+    let wrapped = with_key(arr, |a| {
+        with_key(bk, |k| {
+            kwp_ctx_v1_wrap(a, ctx, k).map_err(|e| format!("section key wrap: {e:?}"))
+        })
+    })?;
+    if wrapped.len() != WRAPPED_LEN {
+        return Err("wrapped section key is not 40 bytes".to_owned());
+    }
+    let mut nonce = [0u8; GCM_NONCE_LEN];
+    rng.fill(&mut nonce)
+        .map_err(|_| "system random failed".to_owned())?;
+    let aad = ctx.encode();
+    let mut body = plaintext.to_vec();
+    with_key(bk, |k| {
+        // SEAM-15 OD-KEY-23: the AES-256-GCM key schedule lives in aws-lc's heap, outside the locked arena.
+        let key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, k).map_err(|_| "section cipher key".to_owned())?,
+        );
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad.as_slice()),
+            &mut body,
+        )
+        .map_err(|_| "section encryption failed".to_owned())
+    })?;
+    if body.len() != plaintext.len().saturating_add(GCM_TAG_LEN) {
+        return Err("section ciphertext has an unexpected length".to_owned());
+    }
+    let mut out = Vec::with_capacity(
+        WRAPPED_LEN
+            .saturating_add(GCM_NONCE_LEN)
+            .saturating_add(body.len()),
+    );
+    out.extend_from_slice(&wrapped);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn ids_u32(n: usize) -> Result<u32, String> {
+    u32::try_from(n).map_err(|_| "count out of range".to_owned())
+}
+
+/// Infrastructure plaintext, layout 1 (`backup-bundle.v1.md` §4.1).
+fn infra_plaintext(
+    m: &UnsealManifest,
+    ks: &KeyState,
+    sek_generation: NonZeroU32,
+    ausk_key_id: Id16,
+    ausk_public: &[u8],
+) -> Result<Vec<u8>, String> {
+    let [_, member, node, ..] = ks.ids;
+    let mut w = Writer::new();
+    w.u16(SECTION_LAYOUT_V1);
+    w.raw(&m.authority_id.0);
+    w.u32(m.epoch);
+    w.u64(m.recovery_generation);
+    w.u32(sek_generation.get());
+    w.u16(SigAlg::EcdsaP384Sha384.code());
+    w.raw(&ausk_key_id.0);
+    w.bytes16(ausk_public)
+        .map_err(|_| "AuSK public key too long".to_owned())?;
+    w.u8(m.threshold);
+    w.u8(m.share_count);
+    w.u32(ids_u32(m.officers.len())?);
+    for o in &m.officers {
+        w.raw(&o.officer_id.0);
+        w.raw(&o.principal_id.0);
+        w.u8(o.share_x);
+    }
+    // Members, history only: this single-member tool has one.
+    w.u32(1);
+    w.raw(&member.0);
+    w.raw(&node.0);
+    w.u64(ks.revocation_seq);
+    Ok(w.into_bytes())
+}
+
+/// Namespace plaintext, layout 1 (`backup-bundle.v1.md` §4.2): one lineage, its versions' states.
+fn namespace_plaintext(ks: &KeyState) -> Result<Vec<u8>, String> {
+    let [_, _, _, _, _, tenant, namespace, sd, key] = ks.ids;
+    let mut w = Writer::new();
+    w.u16(SECTION_LAYOUT_V1);
+    w.raw(&tenant.0);
+    w.raw(&namespace.0);
+    w.raw(&sd.0);
+    w.u32(1);
+    w.raw(&key.0);
+    w.u16(KeyPurpose::ObjectRecord.code());
+    w.u32(ids_u32(ks.versions.len())?);
+    for (i, st) in ks.versions.iter().enumerate() {
+        w.u64(u64::try_from(i + 1).map_err(|_| "too many key versions".to_owned())?);
+        w.u16(*st as u16);
+    }
+    Ok(w.into_bytes())
+}
+
+/// What export reports (no secret).
+#[derive(Debug)]
+struct ExportReport {
+    authority_id: Id16,
+    backup_id: Id16,
+    sections: usize,
+    bytes: usize,
+}
+
+/// Export proper (argv-free).
+fn export_core(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+    out: &Path,
+) -> Result<ExportReport, String> {
+    if fs::symlink_metadata(out).is_ok() {
+        return Err(format!(
+            "{} exists; export never replaces a file",
+            out.display()
+        ));
+    }
+    // An unsealed instance only: without k valid shares there is no ARR, no SEK and no AuSK, so nothing is written.
+    let u = unseal_to_arena(state_dir, ausk_public, shares)?;
+    let (ausk, ausk_key_id) = open_ausk(state_dir, &u, ausk_public)?;
+    let ks = read_key_state(state_dir)?;
+    // SEAM-22 INV-KMS-29: state that is not this authority's is refused, never merged.
+    if ks.ids[0] != u.m.authority_id {
+        return Err("the key state belongs to another authority than the manifest".to_owned());
+    }
+    let [_, _, _, _, _, tenant, namespace, ..] = ks.ids;
+    let rng = SystemRandom::new();
+    let backup_id = random_id(&rng)?;
+    let entry = |kind, scope, tenant, namespace| SectionEntry {
+        kind,
+        scope,
+        tenant,
+        namespace,
+        offset: 0,
+        len: 0,
+        sha256: [0; 32],
+    };
+    let mut header = BundleHeader {
+        authority_id: u.m.authority_id,
+        epoch: u.m.epoch,
+        backup_id,
+        // A single-member tool has no replicated log: (0, 0) is "no snapshot position".
+        snapshot_term: 0,
+        snapshot_index: 0,
+        // The wall clock, labelled unqualified: this tool has no SEAM-06 time source.
+        created_at: wall_clock_ms()?,
+        time_quality: TimeQuality::Unqualified.code(),
+        recovery_generation: u.m.recovery_generation,
+        sek_generation: u.sek_generation.get(),
+        min_software: u.m.min_software.clone(),
+        // No K1 audit stream in this tool.
+        audit_anchor: None,
+        signatures_offset: 0,
+        sections: vec![
+            entry(SECTION_ESCROW, SCOPE_AUTHORITY, Id16::ZERO, Id16::ZERO),
+            entry(SECTION_INFRA, SCOPE_AUTHORITY, Id16::ZERO, Id16::ZERO),
+            entry(SECTION_NAMESPACE, SCOPE_NAMESPACE, tenant, namespace),
+        ],
+    };
+    let plaintexts = [
+        infra_plaintext(&u.m, &ks, u.sek_generation, ausk_key_id, ausk_public)?,
+        namespace_plaintext(&ks)?,
+    ];
+    let mut bodies = vec![u.raw.clone()];
+    for (e, plain) in header.sections.iter().skip(1).zip(&plaintexts) {
+        // SEAM-22 INV-KMS-31: each section key is fresh from the OS CSPRNG into the arena and dropped after use.
+        let mut bk = u.arena.alloc().map_err(|e| e.to_string())?;
+        bk.fill(|b| rng.fill(b))
+            .ok_or("arena slot unavailable")?
+            .map_err(|_| "system random failed".to_owned())?;
+        bodies.push(seal_section(
+            &u.arr,
+            &bk,
+            &header.section_context(e),
+            plain,
+            &rng,
+        )?);
+    }
+    let header_len = header.encode()?.len();
+    let mut offset = u64::try_from(header_len).map_err(|_| "header too large".to_owned())?;
+    for (e, body) in header.sections.iter_mut().zip(&bodies) {
+        e.offset = offset;
+        e.len = u64::try_from(body.len()).map_err(|_| "section too large".to_owned())?;
+        e.sha256.copy_from_slice(digest(&SHA256, body).as_ref());
+        offset = offset.checked_add(e.len).ok_or("bundle offsets overflow")?;
+    }
+    header.signatures_offset = offset;
+    let header_bytes = header.encode()?;
+    if header_bytes.len() != header_len {
+        return Err("header length moved while filling offsets".to_owned());
+    }
+    let input = bundle_signing_input(&header_bytes, &header.sections);
+    // SEAM-15 OD-KEY-23: the AuSK signing key's state lives in aws-lc's heap; it is dropped right after signing.
+    let sig = ausk
+        .sign(&rng, &input)
+        .map_err(|_| "bundle signing failed".to_owned())?;
+    drop(ausk);
+    let sig_block = encode_signature_block(&[RecordSignature {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: ausk_key_id,
+        signature: sig.as_ref().to_vec(),
+    }])?;
+    let mut bundle = header_bytes;
+    for b in &bodies {
+        bundle.extend_from_slice(b);
+    }
+    bundle.extend_from_slice(&sig_block);
+    publish_no_clobber(out, &bundle, 0o600)?;
+    Ok(ExportReport {
+        authority_id: header.authority_id,
+        backup_id,
+        sections: header.sections.len(),
+        bytes: bundle.len(),
+    })
+}
+
+/// What verify-bundle reports.
+#[derive(Debug)]
+struct VerifyReport {
+    authority_id: Id16,
+    backup_id: Id16,
+    recovery_generation: u64,
+    sections: usize,
+}
+
+fn read_bundle(path: &Path) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(BUNDLE_MAX + 1).read_to_end(&mut raw))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > BUNDLE_MAX {
+        return Err("bundle larger than this tool reads".to_owned());
+    }
+    Ok(raw)
+}
+
+/// verify-bundle proper: the bundle bytes and the pinned AuSK public key only (no share, no ARR).
+fn verify_bundle_core(bytes: &[u8], ausk_public: &[u8]) -> Result<VerifyReport, String> {
+    let (header, header_len) = BundleHeader::decode(bytes)?;
+    // The sections tile the file from the end of the header to the signature block.
+    let mut expect = u64::try_from(header_len).map_err(|_| "header too large".to_owned())?;
+    for (i, e) in header.sections.iter().enumerate() {
+        if e.offset != expect {
+            return Err(format!(
+                "section {} does not start where the previous ends",
+                i + 1
+            ));
+        }
+        expect = e
+            .offset
+            .checked_add(e.len)
+            .ok_or("section offsets overflow")?;
+    }
+    if expect != header.signatures_offset {
+        return Err("the signature block does not follow the last section".to_owned());
+    }
+    let slice = |off: u64, len: u64| -> Result<&[u8], String> {
+        let start = usize::try_from(off).map_err(|_| "offset out of range".to_owned())?;
+        let len = usize::try_from(len).map_err(|_| "length out of range".to_owned())?;
+        start
+            .checked_add(len)
+            .and_then(|end| bytes.get(start..end))
+            .ok_or_else(|| "a section lies outside the file".to_owned())
+    };
+    for (i, e) in header.sections.iter().enumerate() {
+        let body = slice(e.offset, e.len)?;
+        if digest(&SHA256, body).as_ref() != e.sha256 {
+            return Err(format!(
+                "section {} ({}) does not match its SHA-256",
+                i + 1,
+                section_name(e.kind)
+            ));
+        }
+    }
+    let sig_start =
+        usize::try_from(header.signatures_offset).map_err(|_| "offset out of range".to_owned())?;
+    let sigs = decode_signature_block(
+        bytes
+            .get(sig_start..)
+            .ok_or("the signature block lies outside the file")?,
+    )?;
+    if ausk_public.len() != P384_SEC1_LEN || ausk_public.first() != Some(&0x04) {
+        return Err("the pinned AuSK key is not a SEC1 P-384 point".to_owned());
+    }
+    let header_bytes = bytes.get(..header_len).ok_or("header outside the file")?;
+    let input = bundle_signing_input(header_bytes, &header.sections);
+    let mut signer = None;
+    for s in &sigs {
+        match s.sig_alg {
+            SigAlg::EcdsaP384Sha384 => {
+                UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, ausk_public)
+                    .verify(&input, &s.signature)
+                    .map_err(|_| "the AuSK signature does not verify".to_owned())?;
+                signer = Some(s.signer_key_id);
+            }
+            // M2: ML-DSA-65 is not implemented; an entry fails closed rather than being skipped.
+            SigAlg::MlDsa65 => {
+                return Err("an ml-dsa-65 signature cannot be verified before M2".to_owned());
+            }
+        }
+    }
+    let signer = signer.ok_or("the bundle has no ecdsa-p384-sha384 signature")?;
+    // The escrow block is the authority's manifest of this recovery generation, signed by the same AuSK.
+    let escrow = header
+        .sections
+        .first()
+        .ok_or("no escrow block")
+        .and_then(|e| slice(e.offset, e.len).map_err(|_| "escrow block outside the file"))?;
+    let m =
+        UnsealManifest::from_cbe_bytes(escrow).map_err(|e| format!("escrow block refused: {e}"))?;
+    if m.authority_id != header.authority_id || m.recovery_generation != header.recovery_generation
+    {
+        return Err("the escrow block is another authority's or generation's manifest".to_owned());
+    }
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    m.verify_signatures(&pinned)
+        .map_err(|e| format!("escrow block signature refused: {e}"))?;
+    Ok(VerifyReport {
+        authority_id: header.authority_id,
+        backup_id: header.backup_id,
+        recovery_generation: header.recovery_generation,
+        sections: header.sections.len(),
+    })
+}
+
+/// Reads every `--share-fd` share (descriptors only, SEAM-22 INV-KMS-13).
+fn read_shares(opts: &[(String, String)]) -> Result<Vec<Share>, String> {
+    let mut shares = Vec::new();
+    for (_, fd) in opts.iter().filter(|(o, _)| o == "share-fd") {
+        let raw = read_fd_secret(fd, shamir::SHARE_LEN, shamir::SHARE_LEN)?;
+        shares.push(
+            Share::decode(raw.as_slice())
+                .map_err(|e| format!("share on descriptor {fd}: {e:?}"))?,
+        );
+    }
+    Ok(shares)
+}
+
+fn cmd_export(args: &[String]) -> u8 {
+    let run = || -> Result<Result<ExportReport, String>, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "ausk-public", "share-fd", "out"])?;
+        if !pos.is_empty() {
+            return Err("export takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        let out = PathBuf::from(one(&opts, "out")?.ok_or("--out is required")?);
+        // publish_no_clobber syncs the parent directory, so a bare file name gets an explicit `./`.
+        let out = if out.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+            Path::new(".").join(out)
+        } else {
+            out
+        };
+        let shares = read_shares(&opts)?;
+        Ok(export_core(&state_dir, &public, &shares, &out))
+    };
+    match run() {
+        Err(e) => {
+            eprintln!("kms-feasibility export: {e}");
+            EXIT_REFUSED
+        }
+        Ok(Err(e)) => {
+            println!("export verdict=REFUSED reason={e}");
+            EXIT_FOUND_OR_FAILED
+        }
+        Ok(Ok(r)) => {
+            println!(
+                "export authority={} backup_id={} sections={} bytes={} signatures=ecdsa-p384-sha384 \
+                 custody={CUSTODY_DEV} development_boundary=true verdict=EXPORTED",
+                hex16(&r.authority_id),
+                hex16(&r.backup_id),
+                r.sections,
+                r.bytes
+            );
+            EXIT_OK
+        }
+    }
+}
+
+fn cmd_verify_bundle(args: &[String]) -> u8 {
+    let run = || -> Result<Result<VerifyReport, String>, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["in", "ausk-public"])?;
+        if !pos.is_empty() {
+            return Err("verify-bundle takes no positional arguments".to_owned());
+        }
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        let bundle = read_bundle(Path::new(one(&opts, "in")?.ok_or("--in is required")?))?;
+        Ok(verify_bundle_core(&bundle, &public))
+    };
+    match run() {
+        Err(e) => {
+            eprintln!("kms-feasibility verify-bundle: {e}");
+            EXIT_REFUSED
+        }
+        Ok(Err(e)) => {
+            println!("verify-bundle verdict=REFUSED reason={e}");
+            EXIT_FOUND_OR_FAILED
+        }
+        Ok(Ok(r)) => {
+            println!(
+                "verify-bundle authority={} backup_id={} recovery_generation={} sections={} \
+                 signatures=ecdsa-p384-sha384 verdict=VERIFIED",
+                hex16(&r.authority_id),
+                hex16(&r.backup_id),
+                r.recovery_generation,
+                r.sections
+            );
+            EXIT_OK
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1318,6 +3944,8 @@ mod tests {
                 N.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir_all(&p).unwrap();
+            // private whatever the umask: bind_unix refuses a runtime directory writable by others
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
             TempDir(p)
         }
         fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
@@ -1748,6 +4376,122 @@ mod tests {
     }
 
     #[test]
+    fn ex_m0_13_genesis_wipe_restore_unseal() {
+        let a = make_authority("wr", 2, 3, TOOL_SECURITY_VERSION);
+        let path = manifest_path(&a.state.0);
+        let (_off, copy) = copy_off(&a);
+        assert_eq!(wipe_core(&a.state.0, &copy, &a.public).unwrap(), 1);
+        assert!(!a.state.0.join("unseal").exists());
+        assert!(a.state.0.exists(), "the state directory itself is kept");
+        // DENY: after the wipe nothing unseals, even with k shares.
+        assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0, 1])).is_err());
+        // PRESERVE: restore from the copy, then k shares unseal.
+        let m = restore_core(&a.state.0, &copy, &a.public).unwrap();
+        assert_eq!((m.threshold, m.share_count, m.epoch), (2, 3, 1));
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&copy).unwrap());
+        assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[1, 2])).is_ok());
+        // DENY: restore never replaces an existing manifest.
+        let e = restore_core(&a.state.0, &copy, &a.public).unwrap_err();
+        assert!(e.contains("never replaces"), "{e}");
+    }
+
+    #[test]
+    fn restore_refuses_a_tampered_copy_or_a_foreign_key_and_writes_nothing() {
+        let a = make_authority("rd", 2, 3, TOOL_SECURITY_VERSION);
+        let b = make_authority("rd-b", 2, 3, TOOL_SECURITY_VERSION);
+        let good = fs::read(manifest_path(&a.state.0)).unwrap();
+        let off_card = TempDir::new("rd-copy");
+        let (_off, copy) = copy_off(&a);
+        wipe_core(&a.state.0, &copy, &a.public).unwrap();
+        // DENY: one flipped byte in the body or in the signature.
+        for at in [22usize, good.len() - 3] {
+            let mut t = good.clone();
+            t[at] ^= 1;
+            let p = off_card.file(&format!("t{at}"), &t);
+            assert!(
+                restore_core(&a.state.0, &p, &a.public).is_err(),
+                "byte {at}"
+            );
+        }
+        // DENY: another authority's AuSK public key.
+        let p = off_card.file("good", &good);
+        assert!(restore_core(&a.state.0, &p, &b.public).is_err());
+        // DENY: a manifest with a release floor above this tool.
+        let high = make_authority("rd-floor", 2, 3, TOOL_SECURITY_VERSION + 1);
+        let hp = off_card.file("high", &fs::read(manifest_path(&high.state.0)).unwrap());
+        let e = restore_core(&a.state.0, &hp, &high.public).unwrap_err();
+        assert!(e.contains("release floor"), "{e}");
+        assert!(
+            !manifest_path(&a.state.0).exists(),
+            "no refused copy was written"
+        );
+        // PRESERVE: the untouched copy under the right key restores.
+        assert!(restore_core(&a.state.0, &p, &a.public).is_ok());
+    }
+
+    #[test]
+    fn wipe_refuses_a_directory_this_tool_did_not_write() {
+        // DENY: no unseal directory; an unseal directory with no manifest; a foreign entry beside the manifest.
+        let a = make_authority("wipe-foreign", 1, 1, TOOL_SECURITY_VERSION);
+        let (_off, copy) = copy_off(&a);
+        let d = TempDir::new("wipe-empty");
+        assert!(wipe_core(&d.0, &copy, &a.public).is_err());
+        fs::create_dir(d.0.join("unseal")).unwrap();
+        assert!(wipe_core(&d.0, &copy, &a.public).is_err());
+        a.state.file("unseal/other", b"x");
+        let e = wipe_core(&a.state.0, &copy, &a.public).unwrap_err();
+        assert!(e.contains("nothing removed"), "{e}");
+        assert!(manifest_path(&a.state.0).exists(), "the manifest is kept");
+        // PRESERVE: once the foreign entry is gone, wipe removes the manifest and the leftover temporary name.
+        fs::remove_file(a.state.0.join("unseal/other")).unwrap();
+        a.state.file("unseal/manifest.tmp", b"partial");
+        assert_eq!(wipe_core(&a.state.0, &copy, &a.public).unwrap(), 2);
+    }
+
+    /// A copy of the live manifest held outside the state directory, as fetched off the card.
+    fn copy_off(a: &Authority) -> (TempDir, PathBuf) {
+        let off = TempDir::new("off-card");
+        let p = off.file(
+            "manifest.copy",
+            &fs::read(manifest_path(&a.state.0)).unwrap(),
+        );
+        (off, p)
+    }
+
+    #[test]
+    fn wipe_refuses_without_a_verified_matching_copy_and_removes_nothing() {
+        let a = make_authority("wg", 2, 3, TOOL_SECURITY_VERSION);
+        let b = make_authority("wg-b", 2, 3, TOOL_SECURITY_VERSION);
+        let live = manifest_path(&a.state.0);
+        let before = fs::read(&live).unwrap();
+        let (off, copy) = copy_off(&a);
+        let (_off_b, copy_b) = copy_off(&b);
+        let mut flipped = before.clone();
+        let at = flipped.len() - 3;
+        flipped[at] ^= 1;
+        let cases: Vec<(&str, PathBuf, &[u8])> = vec![
+            // a missing copy
+            ("missing", off.0.join("absent"), &a.public),
+            // a copy that does not verify (one flipped signature byte)
+            ("unverifiable", off.file("flipped", &flipped), &a.public),
+            // a verified copy under the wrong pinned key
+            ("foreign key", copy.clone(), &b.public),
+            // a valid, verified manifest that is not this one (another authority's, under its own key)
+            ("mismatched", copy_b, &b.public),
+            // the live manifest itself is no copy
+            ("itself", live.clone(), &a.public),
+        ];
+        for (what, p, key) in cases {
+            let e = wipe_core(&a.state.0, &p, key).unwrap_err();
+            assert!(e.contains("nothing removed"), "{what}: {e}");
+            assert_eq!(fs::read(&live).unwrap(), before, "{what}: manifest kept");
+        }
+        // PRESERVE: the verified, byte-identical copy lets the wipe proceed.
+        assert_eq!(wipe_core(&a.state.0, &copy, &a.public).unwrap(), 1);
+        assert!(!live.exists());
+    }
+
+    #[test]
     fn publish_no_clobber_never_replaces_and_leaves_no_temporary() {
         let d = TempDir::new("publish");
         let p = d.0.join("doc");
@@ -1783,5 +4527,817 @@ mod tests {
         // PRESERVE: a 0600 file.
         let (_, tight) = share_file(&d, "tight");
         assert!(share_sink(&tight.as_raw_fd().to_string()).is_ok());
+    }
+
+    // ---- task 3 (a): lease over kms.local
+
+    const fn ids(euid: u32, overflow: u32) -> ProcessIds {
+        ProcessIds { euid, overflow }
+    }
+
+    fn socket_of(a: &Authority) -> PathBuf {
+        a.state.0.join("kms").join(KMS_LOCAL_FILE)
+    }
+
+    fn lease(a: &Authority, version: Option<u64>, own: ProcessIds) -> Result<LeaseRun, LeaseError> {
+        lease_core(
+            &a.state.0,
+            &a.public,
+            &socket_of(a),
+            Separation::Host,
+            version,
+            own,
+        )
+    }
+
+    fn me() -> ProcessIds {
+        proc_ids::current().unwrap()
+    }
+
+    #[track_caller]
+    fn granted_record(r: &LeaseRun) -> &LeaseRecord {
+        match &r.answer {
+            LeaseAnswer::Granted { record, .. } => record,
+            other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+
+    /// SEAM-13 INV-ID-58 through the pure owner-rule seam with injected ids (as lb's `check_peer` and storage's
+    /// `admit_peer` tests): DENY another uid and any peer under an unmapped view; PRESERVE the process's own uid.
+    #[test]
+    fn inv_id_58_kms_local_peer_of_another_uid_is_refused() {
+        let e = admit_peer_uid(1001, ids(1000, 65_534)).unwrap_err();
+        assert!(e.contains("not this process's uid"), "{e}");
+        assert!(
+            admit_peer_uid(0, ids(1000, 65_534)).is_err(),
+            "root is not the owner either"
+        );
+        let e = admit_peer_uid(65_534, ids(65_534, 65_534)).unwrap_err();
+        assert!(e.contains("unmapped"), "{e}");
+        assert!(admit_peer_uid(1000, ids(1000, 65_534)).is_ok());
+    }
+
+    /// The same rule at the socket: a process whose (simulated) uid is not the connecting peer's refuses it before
+    /// reading anything, so the client never gets an answer; with the real ids the same state is granted.
+    #[test]
+    fn inv_id_58_kms_local_refuses_a_foreign_peer_before_any_request() {
+        let a = make_authority("lpeer", 1, 1, TOOL_SECURITY_VERSION);
+        let real = me();
+        let other = ids(real.euid.wrapping_add(1), real.overflow);
+        match lease(&a, None, other) {
+            Err(LeaseError::PeerRefused(why)) => assert!(
+                why.contains("not this process's uid") || why.contains("unmapped"),
+                "{why}"
+            ),
+            other => panic!("expected the peer to be refused, got {other:?}"),
+        }
+        assert!(
+            !socket_of(&a).exists(),
+            "the socket is removed after the run"
+        );
+        assert!(lease(&a, None, real).is_ok());
+    }
+
+    /// ALLOW: the owner asks over the `kms-mtls-v1` session and gets a grant computed from what genesis persisted: the
+    /// manifest's authority and epoch, the key state's version 1 and revocation sequence.
+    #[test]
+    fn ct_kms_06_kms_local_owner_is_granted_from_the_persisted_state() {
+        let a = make_authority("lgrant", 1, 1, TOOL_SECURITY_VERSION);
+        let m = read_manifest(&a.state.0).unwrap();
+        let ks = read_key_state(&a.state.0).unwrap();
+        let r = lease(&a, None, me()).unwrap();
+        let rec = granted_record(&r);
+        assert_eq!(rec.key.authority().as_bytes(), &m.authority_id.0);
+        assert_eq!(rec.key.key_id().as_bytes(), &ks.ids[8].0);
+        assert_eq!(rec.key.version().get(), 1);
+        assert_eq!(rec.issued.term(), u64::from(m.epoch));
+        assert_eq!(rec.revocation_seq_at_issue, RevocationSeq(0));
+        assert_eq!(rec.ttl_ms, ASK_TTL_MS);
+        assert_eq!(rec.recipient.role, KmsClientRole::Storage);
+        assert_eq!(rec.ops, KeyOps::WRAP.union(KeyOps::UNWRAP));
+        // the session the decision read is the pinned profile, negotiated over the socket
+        assert_eq!(
+            (
+                r.negotiated.tls_version,
+                r.negotiated.cipher_suite,
+                r.negotiated.kx_group
+            ),
+            (0x0304, 0x1302, 0x11EC)
+        );
+        // the socket directory is private and the socket is gone after the run
+        let dir = fs::symlink_metadata(a.state.0.join("kms")).unwrap();
+        assert_eq!(dir.permissions().mode() & 0o7777, 0o700);
+        assert_eq!(kms_local_spec().socket_mode, Some(0o600));
+        assert!(!socket_of(&a).exists());
+        // the key state is owner-only and holds no secret beside the manifest
+        let st = fs::metadata(key_state_path(&a.state.0)).unwrap();
+        assert_eq!(st.permissions().mode() & 0o777, 0o600);
+    }
+
+    /// DENY from state: after a persisted revocation the same request is `KEY_REVOKED` at row 6, `current` finds no
+    /// active version, an unknown version is unavailable, and a second revocation is refused; PRESERVE: the grant
+    /// before it.
+    #[test]
+    fn ct_kms_06_kms_local_decision_follows_a_persisted_revocation() {
+        let a = make_authority("lrevoke", 1, 1, TOOL_SECURITY_VERSION);
+        assert_eq!(
+            granted_record(&lease(&a, Some(1), me()).unwrap())
+                .key
+                .version()
+                .get(),
+            1
+        );
+        let ks = revoke_version(&a.state.0, 1).unwrap();
+        assert_eq!(ks.revocation_seq, 1);
+        assert_eq!(
+            read_key_state(&a.state.0).unwrap(),
+            ks,
+            "the revocation is persisted"
+        );
+        let denied = |v| match lease(&a, v, me()).unwrap().answer {
+            LeaseAnswer::Denied { status, row } => (status, row),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert_eq!(
+            denied(Some(1)),
+            (KeyStatus::KeyRevoked, DenyRow::KeyVersion)
+        );
+        assert_eq!(
+            denied(None),
+            (KeyStatus::KeyUnavailable, DenyRow::KeyVersion)
+        );
+        assert_eq!(
+            denied(Some(2)),
+            (KeyStatus::KeyUnavailable, DenyRow::KeyVersion)
+        );
+        assert!(revoke_version(&a.state.0, 1).is_err());
+        assert!(revoke_version(&a.state.0, 2).is_err());
+        // DENY: another authority's key state beside this manifest is refused, never merged
+        let b = make_authority("lrevoke-b", 1, 1, TOOL_SECURITY_VERSION);
+        fs::copy(key_state_path(&b.state.0), key_state_path(&a.state.0)).unwrap();
+        match lease(&a, None, me()) {
+            Err(LeaseError::Failed(e)) => assert!(e.contains("another authority"), "{e}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // DENY: the manifest under another authority's AuSK key
+        let wrong = lease_core(
+            &b.state.0,
+            &a.public,
+            &socket_of(&b),
+            Separation::Host,
+            None,
+            me(),
+        );
+        assert!(matches!(wrong, Err(LeaseError::Failed(e)) if e.contains("signature")));
+    }
+
+    /// The socket directory: created 0700, or an existing 0700 directory; DENY a looser directory, a symlink to a
+    /// private directory, and another file name.
+    #[test]
+    fn inv_net_40_kms_local_socket_directory_is_private_and_never_followed() {
+        let d = TempDir::new("ldir");
+        let fresh = d.0.join("kms").join(KMS_LOCAL_FILE);
+        assert_eq!(
+            prepare_socket_dir(&fresh).unwrap(),
+            d.0,
+            "bind_unix starts at the runtime directory"
+        );
+        assert!(
+            prepare_socket_dir(&fresh).is_ok(),
+            "an existing 0700 directory"
+        );
+        let loose = d.0.join("loose").join("kms");
+        fs::create_dir_all(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_socket_dir(&loose.join(KMS_LOCAL_FILE)).is_err());
+        // DENY: `kms` itself a symlink to a private directory.
+        let r3 = d.0.join("r3");
+        fs::create_dir(&r3).unwrap();
+        std::os::unix::fs::symlink(d.0.join("kms"), r3.join("kms")).unwrap();
+        assert!(prepare_socket_dir(&r3.join("kms").join(KMS_LOCAL_FILE)).is_err());
+        assert!(prepare_socket_dir(&d.0.join("kms").join("other.sock")).is_err());
+        assert!(
+            prepare_socket_dir(&d.0.join("other").join(KMS_LOCAL_FILE)).is_err(),
+            "not the product's depth"
+        );
+        assert!(
+            prepare_socket_dir(Path::new("kms/local.sock")).is_err(),
+            "relative"
+        );
+    }
+
+    /// DENY: a symlinked runtime directory (an ancestor of `kms/`) is refused and nothing is created through it, by
+    /// the directory step and by `bind_unix`; PRESERVE: the same layout through the real directory binds.
+    #[test]
+    fn inv_net_40_kms_local_symlinked_ancestor_is_refused_and_never_followed() {
+        let d = TempDir::new("lanc");
+        let real = d.0.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = d.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let via_link = link.join(KMS_LOCAL_REL);
+        let e = prepare_socket_dir(&via_link).unwrap_err();
+        assert!(e.contains("not a symlink"), "{e}");
+        assert!(
+            !real.join(KMS_LOCAL_DIR).exists(),
+            "no directory was created through the symlink"
+        );
+        // bind_unix alone also refuses the symlinked runtime directory.
+        let bound = bind_unix(
+            &kms_local_spec(),
+            &BindPlan::Unix {
+                path: KMS_LOCAL_REL,
+            },
+            &link,
+            None,
+        );
+        assert!(bound.is_err());
+        // PRESERVE: through the real directory the socket binds 0600.
+        let runtime = prepare_socket_dir(&real.join(KMS_LOCAL_REL)).unwrap();
+        let l = bind_unix(
+            &kms_local_spec(),
+            &BindPlan::Unix {
+                path: KMS_LOCAL_REL,
+            },
+            &runtime,
+            None,
+        )
+        .unwrap();
+        let mode = fs::symlink_metadata(l.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// DENY: a leftover key-state directory makes genesis refuse before any share, trust anchor or manifest is
+    /// written; PRESERVE: once it is gone, genesis completes.
+    #[test]
+    fn genesis_refuses_a_leftover_key_state_before_writing_anything() {
+        let state = TempDir::new("gleft");
+        let key_dir = key_state_path(&state.0).parent().unwrap().to_path_buf();
+        fs::create_dir_all(&key_dir).unwrap();
+        let (sp, sink) = share_file(&state, "share-0");
+        let public = state.0.join("ausk.pub");
+        let e = genesis_core(
+            &state.0,
+            ShamirParams::development(),
+            vec![sink],
+            &public,
+            TOOL_SECURITY_VERSION,
+        )
+        .unwrap_err();
+        assert!(e.contains("writes nothing"), "{e}");
+        assert!(fs::read(&sp).unwrap().is_empty(), "no share was written");
+        assert!(!public.exists() && !manifest_path(&state.0).exists());
+        fs::remove_dir(&key_dir).unwrap();
+        let (_, sink) = share_file(&state, "share-1");
+        assert!(
+            genesis_core(
+                &state.0,
+                ShamirParams::development(),
+                vec![sink],
+                &public,
+                TOOL_SECURITY_VERSION,
+            )
+            .is_ok()
+        );
+    }
+
+    /// The key state codec: round trip; DENY a wrong header, versions out of order, an unknown state, no version and
+    /// trailing text.
+    #[test]
+    fn key_state_codec_is_strict() {
+        let ks = KeyState {
+            ids: [Id16([7; 16]); KEY_STATE_IDS.len()],
+            revocation_seq: 3,
+            versions: vec![KeyVersionState::Revoked, KeyVersionState::Active],
+        };
+        let text = ks.encode().unwrap();
+        assert_eq!(KeyState::decode(&text).unwrap(), ks);
+        for bad in [
+            text.replace("keys v1", "keys v2"),
+            text.replace("version 2 active", "version 3 active"),
+            text.replace("version 2 active", "version 2 retired"),
+            text.replace("version 1 revoked\nversion 2 active\n", ""),
+            format!("{text}junk\n"),
+            text.trim_end().to_owned(),
+            text.replace("revocation_seq 3", "revocation_seq 03"),
+        ] {
+            assert!(KeyState::decode(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The tool-private frames round-trip, and a wrong magic or tag is refused.
+    #[test]
+    fn lease_frames_round_trip() {
+        let a = make_authority("lframe", 1, 1, TOOL_SECURITY_VERSION);
+        let view = DevView::load(&a.state.0, &a.public).unwrap();
+        let ask = LeaseAsk {
+            request_id: KeyRequestId::from_bytes([9; 16]).unwrap(),
+            domain: view.domain,
+            selector: KeySelector::CurrentForWrite,
+            ops: KeyOps::UNWRAP,
+            mode: ReleaseMode::LeasedWorkingKey,
+            ttl_ms: 1,
+        };
+        assert_eq!(LeaseAsk::decode(&ask.encode()).unwrap(), ask);
+        let mut bad = ask.encode();
+        bad[0] ^= 1;
+        assert!(LeaseAsk::decode(&bad).is_err());
+        let mut trailing = ask.encode();
+        trailing.push(0);
+        assert!(LeaseAsk::decode(&trailing).is_err());
+        let d = LeaseAnswer::Denied {
+            status: KeyStatus::KeyRevoked,
+            row: DenyRow::KeyVersion,
+        };
+        assert_eq!(LeaseAnswer::decode(&d.encode().unwrap()).unwrap(), d);
+        let mut t = d.encode().unwrap();
+        t[4] = 9;
+        assert!(LeaseAnswer::decode(&t).is_err());
+        let mut buf = Vec::new();
+        write_frame(&mut buf, b"abc").unwrap();
+        assert_eq!(read_frame(&mut buf.as_slice()).unwrap(), b"abc");
+        let mut huge = u32::try_from(FRAME_MAX + 1).unwrap().to_be_bytes().to_vec();
+        huge.extend([0; 8]);
+        assert!(read_frame(&mut huge.as_slice()).is_err());
+    }
+
+    // ---- task 3 (b): export and verify-bundle
+
+    /// ARR, reconstructed from the test's own shares outside the tool's unseal path and checked against the
+    /// manifest's ARR commitment.
+    fn arr_of(a: &Authority, idx: &[usize]) -> Zeroizing<[u8; KEY_LEN]> {
+        let m = read_manifest(&a.state.0).unwrap();
+        let ctx = ArrCommitContext {
+            authority_id: m.authority_id,
+            authority_epoch: m.epoch,
+            recovery_generation: m.recovery_generation,
+        };
+        let c = shamir::combine_verified(&shares_of(a, idx), m.threshold, |x| {
+            verify_commitment(x, &ctx, &m.arr_commitment)
+        })
+        .unwrap();
+        let mut k = Zeroizing::new([0u8; KEY_LEN]);
+        k.copy_from_slice(c.secret.as_slice());
+        k
+    }
+
+    fn escrowed(arr: &[u8; KEY_LEN], m: &UnsealManifest, rec: &EscrowRecord) -> Zeroizing<Vec<u8>> {
+        let ctx = rec.escrow_context(m.authority_id, m.epoch).unwrap();
+        kwp_ctx_v1_unwrap(arr, &ctx, &rec.wrapped).unwrap()
+    }
+
+    /// The AuSK private scalar (48 B) from the sealed file through the unseal path. `open_ausk` refuses a key whose
+    /// public half is not the one genesis published, and the test checks that again, so this is the real AuSK.
+    fn ausk_scalar(a: &Authority) -> Zeroizing<Vec<u8>> {
+        use aws_lc_rs::encoding::AsBigEndian;
+        let u = unseal_to_arena(&a.state.0, &a.public, &shares_of(a, &[0, 1])).unwrap();
+        let (key, _) = open_ausk(&a.state.0, &u, &a.public).unwrap();
+        assert_eq!(key.public_key().as_ref(), a.public.as_slice());
+        let be = key.private_key().as_be_bytes().unwrap();
+        Zeroizing::new(be.as_ref().to_vec())
+    }
+
+    fn export_to(a: &Authority, idx: &[usize], tag: &str) -> (TempDir, Result<PathBuf, String>) {
+        let d = TempDir::new(tag);
+        let out = d.0.join("bundle.v1");
+        let r = export_core(&a.state.0, &a.public, &shares_of(a, idx), &out).map(|_| out);
+        (d, r)
+    }
+
+    fn body<'a>(bytes: &'a [u8], e: &SectionEntry) -> &'a [u8] {
+        &bytes[usize::try_from(e.offset).unwrap()..usize::try_from(e.offset + e.len).unwrap()]
+    }
+
+    /// Opens one wrapped section with ARR, returning (BK, plaintext): the test side of `backup-bundle.v1.md` §4.
+    fn open_section(
+        arr: &[u8; KEY_LEN],
+        h: &BundleHeader,
+        e: &SectionEntry,
+        bytes: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), String> {
+        let s = body(bytes, e);
+        let ctx = h.section_context(e);
+        let bk = kwp_ctx_v1_unwrap(arr, &ctx, &s[..WRAPPED_LEN]).map_err(|e| format!("{e:?}"))?;
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &bk).unwrap());
+        let nonce: [u8; GCM_NONCE_LEN] = s[WRAPPED_LEN..WRAPPED_LEN + GCM_NONCE_LEN]
+            .try_into()
+            .unwrap();
+        let mut plain = s[WRAPPED_LEN + GCM_NONCE_LEN..].to_vec();
+        let n = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(ctx.encode().as_slice()),
+                &mut plain,
+            )
+            .map_err(|_| "section does not open".to_owned())?
+            .len();
+        plain.truncate(n);
+        Ok((bk, plain))
+    }
+
+    /// The canary-falsified scan (raw, hex, base64): `secret` is planted in a separate file, which must be found.
+    fn scan_is_clean(secret: &[u8], root: &Path, what: &str) {
+        let planted = TempDir::new("planted");
+        let p = planted.file("canary", secret);
+        let mut report = Vec::new();
+        let v = scan(
+            secret,
+            &[p],
+            &[root.to_path_buf(), planted.0.clone()],
+            CHUNK,
+            &mut report,
+        );
+        assert_eq!(v, Verdict::Clean, "{what}: {report:?}");
+    }
+
+    /// Round trip: genesis, an unsealed export, then verify-bundle passes with the bundle and the pinned key only.
+    /// The sections open under an independently reconstructed ARR and carry the persisted state (after a revocation),
+    /// and the excluded session IDs appear nowhere.
+    #[test]
+    fn kex_genesis_export_then_verify_bundle_round_trip() {
+        let a = make_authority("kex", 2, 3, TOOL_SECURITY_VERSION);
+        revoke_version(&a.state.0, 1).unwrap();
+        let (_d, out) = export_to(&a, &[0, 2], "kex-out");
+        let out = out.unwrap();
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bytes = fs::read(&out).unwrap();
+        // ALLOW: verify-bundle needs no share and no ARR.
+        let r = verify_bundle_core(&bytes, &a.public).unwrap();
+        let m = read_manifest(&a.state.0).unwrap();
+        assert_eq!(
+            (r.authority_id, r.recovery_generation, r.sections),
+            (m.authority_id, 1, 3)
+        );
+        let (h, _) = BundleHeader::decode(&bytes).unwrap();
+        assert_eq!(&bytes[..8], b"NVKMSBK1");
+        assert_eq!(
+            body(&bytes, &h.sections[0]),
+            fs::read(manifest_path(&a.state.0)).unwrap().as_slice(),
+            "the escrow block is the manifest, verbatim"
+        );
+        let arr = arr_of(&a, &[1, 2]);
+        let ks = read_key_state(&a.state.0).unwrap();
+        let (_, infra) = open_section(&arr, &h, &h.sections[1], &bytes).unwrap();
+        assert_eq!(&infra[..2], &[0, 1], "layout 1");
+        assert_eq!(&infra[2..18], &m.authority_id.0);
+        assert!(contains(&infra, &a.public), "the AuSK public key");
+        assert!(m.officers.iter().all(|o| contains(&infra, &o.officer_id.0)));
+        assert!(contains(&infra, &ks.ids[1].0) && contains(&infra, &ks.ids[2].0));
+        assert!(
+            infra.ends_with(&1u64.to_be_bytes()),
+            "revocation floor after one revocation"
+        );
+        let (_, ns) = open_section(&arr, &h, &h.sections[2], &bytes).unwrap();
+        // Expected bytes from the layout table (SEAM-15 purpose 1 object-record; SEAM-22 §3.7 Revoked = 4).
+        let mut want = vec![0, 1];
+        for id in &ks.ids[5..8] {
+            want.extend(id.0);
+        }
+        want.extend(1u32.to_be_bytes());
+        want.extend(ks.ids[8].0);
+        want.extend(1u16.to_be_bytes());
+        want.extend(1u32.to_be_bytes());
+        want.extend(1u64.to_be_bytes());
+        want.extend(4u16.to_be_bytes());
+        assert_eq!(ns, want);
+        assert_eq!(
+            (h.sections[2].tenant, h.sections[2].namespace),
+            (ks.ids[5], ks.ids[6])
+        );
+        // DENY: a section key opens only under its own section's context.
+        let mut other = h.sections[2].clone();
+        other.kind = SECTION_INFRA;
+        assert!(open_section(&arr, &h, &other, &bytes).is_err());
+        // Excluded: the development recipient's instance and admission IDs (session facts).
+        for id in [ks.ids[3], ks.ids[4]] {
+            assert!(!contains(&infra, &id.0) && !contains(&ns, &id.0) && !contains(&bytes, &id.0));
+        }
+    }
+
+    /// DENY: a flipped byte inside any section, or in the signed header, is refused; another authority's pinned key
+    /// is refused. ALLOW: the intact bundle verifies.
+    #[test]
+    fn kex_verify_bundle_refuses_a_flipped_byte() {
+        let a = make_authority("kexflip", 2, 3, TOOL_SECURITY_VERSION);
+        let (_d, out) = export_to(&a, &[0, 1], "kexflip-out");
+        let good = fs::read(out.unwrap()).unwrap();
+        assert!(verify_bundle_core(&good, &a.public).is_ok());
+        let (h, header_len) = BundleHeader::decode(&good).unwrap();
+        for e in &h.sections {
+            for at in [e.offset, e.offset + e.len / 2, e.offset + e.len - 1] {
+                let mut bad = good.clone();
+                bad[usize::try_from(at).unwrap()] ^= 0x01;
+                let err = verify_bundle_core(&bad, &a.public).unwrap_err();
+                assert!(
+                    err.contains("SHA-256"),
+                    "{} byte {at}: {err}",
+                    section_name(e.kind)
+                );
+            }
+        }
+        // The epoch (header bytes 26..30) and the last table digest are covered by the signature.
+        let mut bad = good.clone();
+        bad[29] ^= 0x01;
+        let err = verify_bundle_core(&bad, &a.public).unwrap_err();
+        assert!(err.contains("signature"), "{err}");
+        let mut bad = good.clone();
+        bad[header_len - 1] ^= 0x01;
+        assert!(verify_bundle_core(&bad, &a.public).is_err());
+        let b = make_authority("kexflip-b", 2, 3, TOOL_SECURITY_VERSION);
+        assert!(verify_bundle_core(&good, &b.public).is_err());
+        assert!(verify_bundle_core(&good, &a.public).is_ok());
+    }
+
+    /// DENY: a stripped signature block, an empty one, an ml-dsa-65 entry (M2, not implemented: fails closed) and a
+    /// signature taken from another bundle are refused. ALLOW: the original block verifies again.
+    #[test]
+    fn kex_verify_bundle_refuses_a_missing_signature() {
+        let a = make_authority("kexsig", 2, 3, TOOL_SECURITY_VERSION);
+        let (_d, out) = export_to(&a, &[0, 1], "kexsig-out");
+        let good = fs::read(out.unwrap()).unwrap();
+        assert!(verify_bundle_core(&good, &a.public).is_ok());
+        let (h, _) = BundleHeader::decode(&good).unwrap();
+        let cut = usize::try_from(h.signatures_offset).unwrap();
+        let stripped = &good[..cut];
+        assert!(verify_bundle_core(stripped, &a.public).is_err());
+        let mut none = stripped.to_vec();
+        none.extend(0u32.to_be_bytes());
+        let err = verify_bundle_core(&none, &a.public).unwrap_err();
+        assert!(err.contains("no signature"), "{err}");
+        let sigs = decode_signature_block(&good[cut..]).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].sig_alg, SigAlg::EcdsaP384Sha384);
+        let mut ml = stripped.to_vec();
+        ml.extend(
+            encode_signature_block(&[RecordSignature {
+                sig_alg: SigAlg::MlDsa65,
+                signer_key_id: sigs[0].signer_key_id,
+                signature: vec![0; 64],
+            }])
+            .unwrap(),
+        );
+        let err = verify_bundle_core(&ml, &a.public).unwrap_err();
+        assert!(err.contains("M2"), "{err}");
+        let (_d2, out2) = export_to(&a, &[1, 2], "kexsig-out2");
+        let other = fs::read(out2.unwrap()).unwrap();
+        let (other_header, _) = BundleHeader::decode(&other).unwrap();
+        let mut spliced = stripped.to_vec();
+        spliced.extend(&other[usize::try_from(other_header.signatures_offset).unwrap()..]);
+        let err = verify_bundle_core(&spliced, &a.public).unwrap_err();
+        assert!(err.contains("does not verify"), "{err}");
+        let mut back = stripped.to_vec();
+        back.extend(&good[cut..]);
+        assert!(verify_bundle_core(&back, &a.public).is_ok());
+    }
+
+    /// The bundle holds no unwrapped key in any encoding the scanner knows: ARR, SEK, the canary, both section keys,
+    /// the AuSK private scalar and every share are each planted (so the scan can fail) and absent from the bundle.
+    /// PRESERVE: a bundle with a raw section key appended is FOUND.
+    #[test]
+    fn kex_bundle_holds_no_unwrapped_key() {
+        let a = make_authority("kexscan", 2, 3, TOOL_SECURITY_VERSION);
+        let (d, out) = export_to(&a, &[0, 1], "kexscan-out");
+        let bytes = fs::read(out.unwrap()).unwrap();
+        let (h, _) = BundleHeader::decode(&bytes).unwrap();
+        let m = read_manifest(&a.state.0).unwrap();
+        let arr = arr_of(&a, &[0, 2]);
+        let sek = escrowed(&arr, &m, &m.sek_escrows[0]);
+        let canary = escrowed(&arr, &m, &m.canary_escrow);
+        let (bk_infra, _) = open_section(&arr, &h, &h.sections[1], &bytes).unwrap();
+        let (bk_ns, _) = open_section(&arr, &h, &h.sections[2], &bytes).unwrap();
+        let ausk = ausk_scalar(&a);
+        assert_eq!(ausk.len(), 48);
+        assert_ne!(bk_infra.as_slice(), bk_ns.as_slice());
+        let secrets: [(&str, &[u8]); 6] = [
+            ("ARR", arr.as_slice()),
+            ("SEK", &sek),
+            ("canary", &canary),
+            ("BK_infra", &bk_infra),
+            ("BK_ns", &bk_ns),
+            ("AuSK private scalar", &ausk),
+        ];
+        for (what, s) in secrets {
+            scan_is_clean(s, &d.0, what);
+        }
+        for (i, share) in a.shares.iter().enumerate() {
+            scan_is_clean(share, &d.0, &format!("share {i}"));
+        }
+        let leaky = TempDir::new("kexscan-leak");
+        let mut lb = bytes.clone();
+        lb.extend(bk_ns.as_slice());
+        leaky.file("bundle.v1", &lb);
+        let planted = TempDir::new("planted");
+        let p = planted.file("canary", &bk_ns);
+        let mut report = Vec::new();
+        assert_eq!(
+            scan(
+                &bk_ns,
+                &[p],
+                &[leaky.0.clone(), planted.0.clone()],
+                CHUNK,
+                &mut report
+            ),
+            Verdict::Found
+        );
+    }
+
+    /// XO ruling: genesis keeps the AuSK private key sealed under the SEK in 0600 state, never in plaintext.
+    /// ALLOW: it opens under the unsealed SEK and is the pinned AuSK. DENY: the state directory holds no plaintext
+    /// AuSK scalar in any scanned encoding; a tampered sealed AuSK does not open and export then refuses.
+    #[test]
+    fn kex_genesis_keeps_the_ausk_sealed_never_plaintext() {
+        let a = make_authority("kexausk", 2, 3, TOOL_SECURITY_VERSION);
+        let sealed = ausk_sealed_path(&a.state.0);
+        assert_eq!(
+            fs::metadata(&sealed).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let scalar = ausk_scalar(&a);
+        scan_is_clean(&scalar, &a.state.0, "AuSK scalar in the state directory");
+        let mut raw = fs::read(&sealed).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        fs::write(&sealed, &raw).unwrap();
+        let u = unseal_to_arena(&a.state.0, &a.public, &shares_of(&a, &[0, 1])).unwrap();
+        assert!(open_ausk(&a.state.0, &u, &a.public).is_err());
+        drop(u);
+        let (_d, r) = export_to(&a, &[0, 1], "kexausk-out");
+        let e = r.unwrap_err();
+        assert!(e.contains("does not open"), "{e}");
+    }
+
+    /// DENY: export on a sealed instance (no share, one share of k = 2, a foreign share completing k) or under
+    /// another authority's pinned key is refused and writes nothing; export never replaces a file. ALLOW: k shares
+    /// export.
+    #[test]
+    fn kex_export_on_a_sealed_instance_is_refused() {
+        let a = make_authority("kexsealed", 2, 3, TOOL_SECURITY_VERSION);
+        let b = make_authority("kexsealed-b", 2, 3, TOOL_SECURITY_VERSION);
+        let mut mixed = shares_of(&a, &[0]);
+        mixed.extend(shares_of(&b, &[1]));
+        for (what, shares) in [
+            ("no share", Vec::new()),
+            ("one share", shares_of(&a, &[0])),
+            ("foreign share", mixed),
+        ] {
+            let d = TempDir::new("kexsealed-out");
+            let out = d.0.join("bundle.v1");
+            let e = export_core(&a.state.0, &a.public, &shares, &out).unwrap_err();
+            assert!(e.contains("shares refused"), "{what}: {e}");
+            assert!(!out.exists(), "{what}: nothing written");
+        }
+        let d = TempDir::new("kexsealed-pin");
+        let out = d.0.join("bundle.v1");
+        assert!(export_core(&a.state.0, &b.public, &shares_of(&a, &[0, 1]), &out).is_err());
+        assert!(!out.exists());
+        let (_d, r) = export_to(&a, &[1, 2], "kexsealed-ok");
+        let out = r.unwrap();
+        let e = export_core(&a.state.0, &a.public, &shares_of(&a, &[0, 1]), &out).unwrap_err();
+        assert!(e.contains("exists"), "{e}");
+    }
+
+    /// The VmFlags words of the `/proc/self/smaps` entry that contains `addr`.
+    fn vm_flags(addr: usize) -> Vec<String> {
+        let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in smaps.lines() {
+            if let Some((range, _)) = line.split_once(' ')
+                && let Some((a, b)) = range.split_once('-')
+                && let (Ok(s), Ok(e)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+            {
+                inside = s <= addr && addr < e;
+                continue;
+            }
+            if inside && let Some(flags) = line.strip_prefix("VmFlags:") {
+                return flags.split_whitespace().map(str::to_owned).collect();
+            }
+        }
+        panic!("{addr:#x} is in no smaps entry");
+    }
+
+    /// CT-KMS-30's hook, ALLOW: `canary-hold` puts the arena canary, byte for byte, in memory the kernel reports locked
+    /// (`lo`) and excluded from core dumps (`dd`), and keeps the heap canary in memory a dump includes (no `dd`), so a
+    /// dump of the held process can show the one and must not show the other.
+    #[test]
+    fn ct_kms_30_canary_hold_places_the_arena_canary_undumpable_and_the_heap_canary_dumpable() {
+        let d = TempDir::new("canary-hold");
+        let (arena_c, heap_c) = ([0xA5u8; CANARY_LEN], [0x5Au8; CANARY_LEN]);
+        let fa = File::open(d.file("arena", &arena_c)).unwrap();
+        let fh = File::open(d.file("heap", &heap_c)).unwrap();
+        let args: Vec<String> = [
+            "--arena-canary-fd",
+            &fa.as_raw_fd().to_string(),
+            "--heap-canary-fd",
+            &fh.as_raw_fd().to_string(),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let held = canary_hold_setup(&args).unwrap();
+        let (equal, at) = held
+            .slot
+            .expose(|b| (b == arena_c, b.as_ptr().addr()))
+            .unwrap();
+        assert!(equal, "the arena slot holds the arena canary");
+        let flags = vm_flags(at);
+        assert!(
+            flags.iter().any(|f| f == "lo"),
+            "arena canary not locked: {flags:?}"
+        );
+        assert!(
+            flags.iter().any(|f| f == "dd"),
+            "arena canary dumpable: {flags:?}"
+        );
+        assert_eq!(held.heap, heap_c, "the heap canary as read");
+        let heap_flags = vm_flags(held.heap.as_ptr().addr());
+        assert!(
+            !heap_flags.iter().any(|f| f == "dd"),
+            "the heap canary must be dumpable (the falsification half): {heap_flags:?}"
+        );
+    }
+
+    /// CT-KMS-30's hook, DENY: a canary of 31 or 33 bytes, one descriptor for both canaries, a missing descriptor, an
+    /// unknown option and a positional argument are each refused before anything is held.
+    #[test]
+    fn ct_kms_30_canary_hold_refuses_a_bad_canary_or_bad_arguments() {
+        let d = TempDir::new("canary-hold-deny");
+        let ok = File::open(d.file("ok", &[1u8; CANARY_LEN])).unwrap();
+        let short = File::open(d.file("short", &[1u8; CANARY_LEN - 1])).unwrap();
+        let long = File::open(d.file("long", &[1u8; CANARY_LEN + 1])).unwrap();
+        let ok2 = File::open(d.file("ok2", &[2u8; CANARY_LEN])).unwrap();
+        let same = File::open(d.file("same", &[1u8; CANARY_LEN])).unwrap();
+        let fd = |f: &File| f.as_raw_fd().to_string();
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        for (case, args) in [
+            (
+                "short arena",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&short),
+                    "--heap-canary-fd",
+                    &fd(&ok),
+                ]),
+            ),
+            (
+                "long heap",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&long),
+                ]),
+            ),
+            (
+                "one fd",
+                a(&["--arena-canary-fd", &fd(&ok), "--heap-canary-fd", &fd(&ok)]),
+            ),
+            (
+                // two descriptors, equal bytes: a dump hit could not be attributed to one canary
+                "equal canaries",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&same),
+                ]),
+            ),
+            ("no heap fd", a(&["--arena-canary-fd", &fd(&ok)])),
+            (
+                "unknown option",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&ok2),
+                    "--x",
+                    "1",
+                ]),
+            ),
+            (
+                "positional",
+                a(&[
+                    "--arena-canary-fd",
+                    &fd(&ok),
+                    "--heap-canary-fd",
+                    &fd(&ok2),
+                    "p",
+                ]),
+            ),
+        ] {
+            assert!(canary_hold_setup(&args).is_err(), "DENY {case}");
+        }
+        // PRESERVE on the same files: two good descriptors are held
+        assert!(
+            canary_hold_setup(&a(&[
+                "--arena-canary-fd",
+                &fd(&ok),
+                "--heap-canary-fd",
+                &fd(&ok2)
+            ]))
+            .is_ok()
+        );
     }
 }
