@@ -220,12 +220,18 @@ fn deny_other_bytes_than_the_pin_and_back_off_a_failed_launch() {
         Err(ExtError::ProviderUnavailable)
     );
     std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
+    let before = Instant::now();
     assert_eq!(
         s.gate(&key(1), hook(), view(&[]), DEADLINE),
         Err(ExtError::ProviderUnavailable)
     );
-    std::thread::sleep(RESTART_BACKOFF_MIN + Duration::from_millis(20));
-    // 120 ms after the second failure is inside its 200 ms backoff: no third launch yet
+    // the second failure schedules its retry twice the first wait away (read, not timed: no upper bound to race)
+    let retry_at = s.state.lock().unwrap().retry_at.unwrap();
+    assert!(
+        retry_at >= before + RESTART_BACKOFF_MIN * 2,
+        "the backoff did not double"
+    );
+    // an immediate call is inside it: no third launch
     assert_eq!(
         s.gate(&key(1), hook(), view(&[]), DEADLINE),
         Err(ExtError::ProviderUnavailable)
