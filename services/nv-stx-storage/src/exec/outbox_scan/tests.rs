@@ -115,10 +115,13 @@ fn deadline() -> Deadline {
 /// What one live read answers for a namespace: its values (`None`: unknown or not Active), or a failed read.
 type Answer = Result<Option<LiveNamespace>, NvStxError>;
 
+/// How the double answers a read: `(scope, nth read)` to its answer.
+type AnswerFn = dyn Fn(&NamespaceScope, usize) -> Answer + Send + Sync;
+
 /// The [`GrantLive`] double: `local` (the minter) and, for each read, `answer(scope, nth read)`; counts its reads.
 struct Views {
     local: LocalService,
-    answer: Box<dyn Fn(&NamespaceScope, usize) -> Answer + Send + Sync>,
+    answer: Box<AnswerFn>,
     reads: AtomicUsize,
 }
 

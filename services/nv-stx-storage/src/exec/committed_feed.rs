@@ -146,7 +146,7 @@ pub(crate) const OBSERVER_ERROR: &str = "error";
 enum FeedAuthority {
     /// The latest kernel-minted context and bucket a commit handed over (each page's maintenance scope).
     Live {
-        ctx: RequestContext,
+        ctx: Box<RequestContext>,
         bucket: BucketId,
     },
     /// (S6.25 (F)) An idle namespace's grant: each page revalidates it and runs under its own `FeedDelivery` scope.
@@ -553,9 +553,9 @@ impl CommittedFeed {
         let Ok(mut spaces) = self.spaces.lock() else {
             return;
         };
-        let ns = ns_key(&ctx.scope());
+        let ns = ns_key(ctx.scope());
         let auth = FeedAuthority::Live {
-            ctx: ctx.clone(),
+            ctx: Box::new(ctx.clone()),
             bucket,
         };
         if let Some(space) = spaces.get_mut(&ns) {
