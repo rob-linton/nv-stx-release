@@ -50,6 +50,7 @@ use nv_stx_metadata::authority::{
     snapshot_key, snapshot_scope,
 };
 
+use crate::authority::decode_record;
 use crate::lb_adapter::PolicySnapshot;
 
 /// Opens raw read-only snapshots at one timestamp: `TikvAuthority` in production, an in-memory store in unit tests.
@@ -173,7 +174,9 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
             .map(|(key, v)| match v {
                 None => Ok(None),
                 // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used
-                Some(bytes) => self.verified(key, decode_record::<R>(key, &bytes)?).map(Some),
+                Some(bytes) => self
+                    .verified(key, decode_record::<R>(key, &bytes)?)
+                    .map(Some),
             })
             .collect()
     }
