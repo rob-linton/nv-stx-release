@@ -192,6 +192,7 @@ fn deny(e: &BTreeLike) -> Vec<u8> {
             result: Some(bp::hook_result::Result::Decision(bp::Decision {
                 kind: bp::decision::Kind::Deny as i32,
                 reason: "dataset-id metadata is required".into(),
+                code: String::new(),
             })),
         }),
         extensions: Default::default(),
@@ -279,7 +280,8 @@ fn ct_ext_84_paired_positive_a_message_at_the_cap_is_read() {
     assert_eq!(
         invoke(&mut s),
         Ok(GateOutcome::Deny {
-            reason: BoundedReason::new("dataset-id metadata is required")
+            reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None
         })
     );
     assert!(!s.is_closed());
@@ -385,7 +387,8 @@ fn ct_ext_84_a_host_call_over_the_cap_is_refused() {
     assert_eq!(
         got,
         Ok(GateOutcome::Deny {
-            reason: BoundedReason::new("dataset-id metadata is required")
+            reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None
         })
     );
     assert!(sent_types(&sc).contains(&FrameType::HostResult));

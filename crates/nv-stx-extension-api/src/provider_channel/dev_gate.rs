@@ -13,7 +13,7 @@ use prost::Message as _;
 
 use crate::dispatch::MetadataView;
 use crate::errors::ExtError;
-use crate::hooks::{BoundedReason, GateOutcome};
+use crate::hooks::{BoundedReason, DenyCode, GateOutcome, PluginCode};
 
 /// The family ID.
 pub const FAMILY: &str = "nv-stx.dev-gate.v1";
@@ -155,6 +155,9 @@ pub struct GateReply {
     /// The deny reason or the restriction, bounded by `MAX_REASON_BYTES`.
     #[prost(string, tag = "2")]
     pub reason: String,
+    /// On deny only (WP-D2-02 slice 6): the declared code, [`crate::hooks::PLUGIN_CODE_UNDECLARED`], or empty for none.
+    #[prost(string, tag = "3")]
+    pub code: String,
 }
 
 /// Encodes the request body of `input`.
@@ -182,17 +185,38 @@ pub fn decode_request(body: &[u8]) -> Result<GateRequest, ExtError> {
 /// and `Indeterminate` have no outcome number, so they are `Err(ProviderUnavailable)`, which the provider answers as a
 /// status and the host refuses on (fail closed, SEAM-16 INV-EXT-18).
 pub fn encode_reply(outcome: &GateOutcome) -> Result<Vec<u8>, ExtError> {
-    let (outcome, reason) = match outcome {
-        GateOutcome::Continue => (OUTCOME_CONTINUE, String::new()),
-        GateOutcome::Deny { reason } => (OUTCOME_DENY, reason.as_str().to_owned()),
-        GateOutcome::Restrict { restriction } => {
-            (OUTCOME_RESTRICT, restriction.as_str().to_owned())
-        }
+    let (outcome, reason, code) = match outcome {
+        GateOutcome::Continue => (OUTCOME_CONTINUE, String::new(), String::new()),
+        GateOutcome::Deny { reason, code } => (
+            OUTCOME_DENY,
+            reason.as_str().to_owned(),
+            code.as_ref()
+                .map_or_else(String::new, |c| c.as_str().to_owned()),
+        ),
+        GateOutcome::Restrict { restriction } => (
+            OUTCOME_RESTRICT,
+            restriction.as_str().to_owned(),
+            String::new(),
+        ),
         GateOutcome::RequireProfile { .. } | GateOutcome::Indeterminate { .. } => {
             return Err(ExtError::ProviderUnavailable);
         }
     };
-    Ok(GateReply { outcome, reason }.encode_to_vec())
+    Ok(GateReply {
+        outcome,
+        reason,
+        code,
+    }
+    .encode_to_vec())
+}
+
+/// The code of a decoded deny: empty is none, a string with V12's syntax the declared code (the provider resolved it
+/// against its package), anything else the undeclared marker (SEAM-20 INV-ERR-46). The gate stays deny either way.
+fn reply_code(code: &str) -> Option<DenyCode> {
+    if code.is_empty() {
+        return None;
+    }
+    Some(PluginCode::new(code).map_or(DenyCode::Undeclared, DenyCode::Declared))
 }
 
 /// Decodes a reply body. A malformed body or an outcome this release does not know is `ProviderUnavailable`: the
@@ -203,6 +227,7 @@ pub fn decode_reply(body: &[u8]) -> Result<GateOutcome, ExtError> {
         OUTCOME_CONTINUE => Ok(GateOutcome::Continue),
         OUTCOME_DENY => Ok(GateOutcome::Deny {
             reason: BoundedReason::new(&r.reason),
+            code: reply_code(&r.code),
         }),
         OUTCOME_RESTRICT => Ok(GateOutcome::Restrict {
             restriction: BoundedReason::new(&r.reason),
@@ -217,16 +242,53 @@ mod tests {
 
     #[test]
     fn replies_round_trip_and_an_unknown_outcome_fails_closed() {
+        let deny = |code| GateOutcome::Deny {
+            reason: BoundedReason::new("dataset-id metadata is required"),
+            code,
+        };
         for o in [
             GateOutcome::Continue,
-            GateOutcome::Deny {
-                reason: BoundedReason::new("dataset-id metadata is required"),
-            },
+            deny(None),
+            // WP-D2-02 slice 6: a declared code and the undeclared marker travel to the host unchanged
+            deny(PluginCode::new("missing-dataset-id").map(DenyCode::Declared)),
+            deny(Some(DenyCode::Undeclared)),
             GateOutcome::Restrict {
                 restriction: BoundedReason::new("narrow"),
             },
         ] {
             assert_eq!(decode_reply(&encode_reply(&o).unwrap()), Ok(o));
+        }
+        // the marker is the registered name on the wire; a string without V12's syntax is read as the marker, and
+        // the gate stays deny
+        let wire = |code: &str| {
+            GateReply {
+                outcome: OUTCOME_DENY,
+                reason: "r".to_owned(),
+                code: code.to_owned(),
+            }
+            .encode_to_vec()
+        };
+        assert_eq!(
+            GateReply::decode(
+                encode_reply(&deny(Some(DenyCode::Undeclared)))
+                    .unwrap()
+                    .as_slice()
+            )
+            .unwrap()
+            .code,
+            "ERR_PLUGIN_CODE_UNDECLARED"
+        );
+        for odd in ["Bad Code", "x"] {
+            assert!(
+                matches!(
+                    decode_reply(&wire(odd)),
+                    Ok(GateOutcome::Deny {
+                        code: Some(DenyCode::Undeclared),
+                        ..
+                    })
+                ),
+                "{odd:?}"
+            );
         }
         // DENY: an outcome the family cannot carry is never encoded as a pass
         for o in [
@@ -243,7 +305,7 @@ mod tests {
         assert_eq!(decode_reply(&[]), Err(ExtError::ProviderUnavailable));
         let unknown = GateReply {
             outcome: 9,
-            reason: String::new(),
+            ..Default::default()
         }
         .encode_to_vec();
         assert_eq!(decode_reply(&unknown), Err(ExtError::ProviderUnavailable));

@@ -29,8 +29,10 @@ pub mod generated;
 
 use std::process::ExitCode;
 
-/// A metadata gate on the wire: request metadata in, decision out. `#[hook]` generates one per handler.
-pub type WireHookFn = fn(&proto::MetadataInput) -> proto::Decision;
+/// A metadata gate on the wire: request metadata in, a `Decision` or a typed error out (WP-D2-02 slice 6: a decision
+/// code outside the SDK's syntax is an author error, never a `Decision` without its code). `#[hook]` generates one per
+/// handler.
+pub type WireHookFn = fn(&proto::MetadataInput) -> proto::hook_result::Result;
 
 /// An `object.committed` observer on the wire: the committed object in, `Ok` (an `Ack`) or a typed error out.
 pub type WireEventFn = fn(&proto::CommittedInput) -> Result<(), proto::WorkerError>;

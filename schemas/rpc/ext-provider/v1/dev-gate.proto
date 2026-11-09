@@ -27,6 +27,9 @@ message GateRequest {
 message GateReply {
   uint32 outcome = 1;
   string reason = 2;                          // deny reason or restriction, at most 256 bytes
+  // WP-D2-02 slice 6, on deny only: the worker's declared code, ERR_PLUGIN_CODE_UNDECLARED for a code its package does
+  // not declare, or empty for none. The host reads any other string as ERR_PLUGIN_CODE_UNDECLARED; the gate stays deny.
+  string code = 3;
 }
 
 // Minor 1 (WP-D1-07 task 5 slice 1): method 0x0008 object.committed, sent after the PUT is acknowledged, so no

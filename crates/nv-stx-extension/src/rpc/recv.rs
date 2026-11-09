@@ -83,6 +83,8 @@ pub struct DecisionView<'a> {
     pub kind: i32,
     /// Field 2.
     pub reason: &'a str,
+    /// Field 3 (WP-D2-02 slice 6): the plugin's code, unchecked; the session resolves it against the declared codes.
+    pub code: &'a str,
 }
 
 /// A `WorkerError`, read in place.
@@ -287,6 +289,10 @@ fn hook_result_field<'a>(
                 }
                 2 => {
                     d.reason = c.string(wt)?;
+                    Ok(())
+                }
+                3 => {
+                    d.code = c.string(wt)?;
                     Ok(())
                 }
                 _ => c.skip(wt, tag, ctx),

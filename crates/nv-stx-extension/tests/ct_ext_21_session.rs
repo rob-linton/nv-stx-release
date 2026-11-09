@@ -14,6 +14,10 @@
 //! exactly the offered settings and their SHA-256, settings outside the broker's bounds do not start the session, and
 //! the broker's `HELLO_ACK` is the golden fixture `hello-ack-config.hex`.
 //!
+//! WP-D2-02 slice 6 adds a plugin-declared error code on a Deny (`wp_d2_02_*code*`): a declared code reaches
+//! `GateOutcome::Deny`, an undeclared or malformed one is the `ERR_PLUGIN_CODE_UNDECLARED` marker, no code is `None`,
+//! and the SDK's and broker's copies of V12's code rule agree with the shared vectors.
+//!
 //! Not proven here: spawn and sandboxing of a real worker, and fd 3 adoption under a supervisor (`sandbox::spawn`
 //! tests prove spawn and the per-process credential check; the full worker under every control is slice 4 on the
 //! card).
@@ -35,7 +39,7 @@ use nv_stx_extension::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure
 use nv_stx_extension::sandbox::peer::ExpectedPeer;
 use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 use nv_stx_extension_api::errors::ExtError;
-use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+use nv_stx_extension_api::hooks::{BoundedReason, DenyCode, GateOutcome, HookId, PluginCode};
 use nv_stx_plugin_sdk::prelude::*;
 use nv_stx_plugin_sdk_rt::frame::{FrameHeader, FrameType, decode_header, encode_header};
 use nv_stx_plugin_sdk_rt::proto as wp;
@@ -232,7 +236,8 @@ fn ct_ext_21_session_end_to_end() {
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
         Ok(GateOutcome::Deny {
-            reason: BoundedReason::new("dataset-id metadata is required")
+            reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None
         })
     );
     // ... and lets the request with it continue (the paired positive)
@@ -300,7 +305,7 @@ fn ext_worker_crash_is_fail_closed() {
         let (h, _) = read(s).unwrap();
         let d = wp::Decision {
             kind: wp::decision::Kind::Continue as i32,
-            reason: String::new(),
+            ..Default::default()
         };
         s.send(&result_frame(
             h.stream_id,
@@ -378,15 +383,17 @@ fn unspecified_decision_is_indeterminate() {
         let replies = [
             R::Decision(wp::Decision {
                 kind: 1,
-                reason: String::new(),
+                ..Default::default()
             }),
             R::Decision(wp::Decision {
                 kind: 0,
                 reason: "unset".to_owned(),
+                ..Default::default()
             }),
             R::Decision(wp::Decision {
                 kind: 99,
                 reason: "unknown".to_owned(),
+                ..Default::default()
             }),
             // a pre-publish proposal answering a metadata gate (WP-D2-02 slice 1)
             R::Prepublish(wp::PrePublish {
@@ -501,7 +508,7 @@ fn ct_ext_21_direction_and_stream_rules_broker() {
         let (h, _) = read(s).unwrap();
         let d = wp::Decision {
             kind: 1,
-            reason: String::new(),
+            ..Default::default()
         };
         s.send(&result_frame(
             h.stream_id + 2,
@@ -651,7 +658,7 @@ fn worker_ping_is_answered_during_an_invocation() {
         assert_eq!(wp::Ping::decode(body.as_slice()).unwrap().nonce, 42);
         let d = wp::Decision {
             kind: 1,
-            reason: String::new(),
+            ..Default::default()
         };
         s.send(&result_frame(
             inv.stream_id,
@@ -940,6 +947,7 @@ fn grant(names: &[&str]) -> Allowlist {
 fn deny_reason(r: &str) -> Result<GateOutcome, ExtError> {
     Ok(GateOutcome::Deny {
         reason: BoundedReason::new(r),
+        code: None,
     })
 }
 
@@ -1072,7 +1080,7 @@ fn host_call_peer(calls: Calls) -> (UnixDatagram, thread::JoinHandle<Vec<Option<
         }
         let d = wp::Decision {
             kind: 1,
-            reason: String::new(),
+            ..Default::default()
         };
         w.send(&result_frame(
             inv.stream_id,
@@ -1406,4 +1414,199 @@ fn wp_d2_02_the_broker_hello_ack_is_the_golden_fixture() {
         "the broker's HELLO_ACK differs from hello-ack-config.hex"
     );
     drop(s);
+}
+
+// ---- WP-D2-02 slice 6: a plugin-declared error code on a Deny ----
+
+/// A gate that denies naming the code in its `code` metadata, or denies without a code when there is none.
+#[hook("get.prepare")]
+fn deny_coded(ctx: &MetadataContext) -> Decision {
+    match ctx.user_metadata("code") {
+        Some(c) => Decision::deny_with_code(c, "dataset-id metadata is required"),
+        None => Decision::deny("dataset-id metadata is required"),
+    }
+}
+
+/// The package's declared codes in the slice 6 tests.
+fn declared() -> Vec<String> {
+    vec![
+        "missing-dataset-id".to_owned(),
+        "dataset.too-old".to_owned(),
+    ]
+}
+
+fn deny_with(code: Option<DenyCode>) -> Result<GateOutcome, ExtError> {
+    Ok(GateOutcome::Deny {
+        reason: BoundedReason::new("dataset-id metadata is required"),
+        code,
+    })
+}
+
+/// WP-D2-02 slice 6 with the real SDK worker. ALLOW: a declared code reaches `GateOutcome::Deny` as written; a deny
+/// without a code has none. DENY: a code the package does not declare is the undeclared marker
+/// (`ERR_PLUGIN_CODE_UNDECLARED`), never the plugin's string, and the decision stays Deny; a code the SDK refuses
+/// (syntax) is a typed author error, never a Deny without its code; a session with no declared codes reports every
+/// code undeclared.
+#[test]
+fn wp_d2_02_a_declared_deny_code_reaches_the_gate_outcome() {
+    let (b, w) = pair();
+    let worker = thread::spawn(move || session::run(w, &[deny_coded::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    fn go(
+        s: &mut BrokerSession<UnixDatagram>,
+        code: Option<&str>,
+    ) -> Result<GateOutcome, ExtError> {
+        let meta: Vec<(&str, &str)> = code.map(|c| ("code", c)).into_iter().collect();
+        s.invoke(
+            hook("get.prepare"),
+            ctx(),
+            md(&meta),
+            Duration::from_secs(2),
+        )
+    }
+    // before the declared codes are set, a code is undeclared
+    assert_eq!(
+        go(&mut s, Some("missing-dataset-id")),
+        deny_with(Some(DenyCode::Undeclared))
+    );
+    s.set_declared_codes(declared());
+    for code in ["missing-dataset-id", "dataset.too-old"] {
+        assert_eq!(
+            go(&mut s, Some(code)),
+            deny_with(PluginCode::new(code).map(DenyCode::Declared)),
+            "{code}"
+        );
+    }
+    assert_eq!(go(&mut s, None), deny_with(None));
+    assert_eq!(
+        go(&mut s, Some("other-code")),
+        deny_with(Some(DenyCode::Undeclared))
+    );
+    // the SDK refuses a code without V12's syntax as an author error: the gate fails, never a code-less Deny
+    for bad in ["Missing-Dataset-Id", "x", "ERR_PLUGIN_CODE_UNDECLARED"] {
+        assert_eq!(go(&mut s, Some(bad)), Err(ExtError::HookError), "{bad}");
+    }
+    // the session survives the author errors
+    assert_eq!(
+        go(&mut s, Some("missing-dataset-id")),
+        deny_with(PluginCode::new("missing-dataset-id").map(DenyCode::Declared))
+    );
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+/// WP-D2-02 slice 6 with a scripted worker that bypasses the SDK. DENY: a code without V12's syntax on the wire, a
+/// declared code with a trailing byte, and an over-long one are the undeclared marker (the decision stays Deny). A
+/// code on any other kind is ignored: Continue stays Continue (never a veto, never a grant) and Indeterminate stays
+/// Indeterminate. ALLOW: a declared code on the wire is carried.
+#[test]
+fn wp_d2_02_wire_codes_are_resolved_by_the_broker() {
+    use wp::decision::Kind;
+    let replies: Vec<(i32, String)> = vec![
+        (Kind::Deny as i32, "missing-dataset-id".to_owned()),
+        (Kind::Deny as i32, "Bad Code".to_owned()),
+        (Kind::Deny as i32, "missing-dataset-id ".to_owned()),
+        (Kind::Deny as i32, format!("a{}", "b".repeat(64))),
+        (Kind::Continue as i32, "missing-dataset-id".to_owned()),
+        (Kind::Indeterminate as i32, "missing-dataset-id".to_owned()),
+    ];
+    let n = replies.len();
+    let (b, w) = pair();
+    let fake = fake_worker(w, good_hello, move |s| {
+        consume_ack(s);
+        for (kind, code) in replies {
+            let (h, _) = read(s).unwrap();
+            let d = wp::Decision {
+                kind,
+                reason: "dataset-id metadata is required".to_owned(),
+                code,
+            };
+            s.send(&result_frame(
+                h.stream_id,
+                wp::hook_result::Result::Decision(d),
+            ))
+            .unwrap();
+        }
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_declared_codes(declared());
+    let got: Vec<_> = (0..n)
+        .map(|_| s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)))
+        .collect();
+    fake.join().unwrap();
+    assert_eq!(
+        got,
+        [
+            deny_with(PluginCode::new("missing-dataset-id").map(DenyCode::Declared)),
+            deny_with(Some(DenyCode::Undeclared)),
+            deny_with(Some(DenyCode::Undeclared)),
+            deny_with(Some(DenyCode::Undeclared)),
+            Ok(GateOutcome::Continue),
+            Ok(GateOutcome::Indeterminate {
+                reason: BoundedReason::new("dataset-id metadata is required")
+            }),
+        ]
+    );
+}
+
+/// The hand-written code-syntax vectors (`schemas/records/fixtures/ext/plugin-code-syntax.v1.txt`), which
+/// `nv-stx-plugin`'s dev tests also hold V12 to.
+fn code_vectors() -> Vec<(bool, String)> {
+    include_str!("../../../schemas/records/fixtures/ext/plugin-code-syntax.v1.txt")
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let (verdict, quoted) = l.split_once(' ').unwrap();
+            let code = quoted.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+            (verdict == "valid", code.to_owned())
+        })
+        .collect()
+}
+
+/// WP-D2-02 slice 6: the SDK's copy of V12's code rule (`code_syntax_ok` and what `deny_with_code` puts on the wire)
+/// and the broker's (`PluginCode`) agree with the hand-written vectors; V12 itself is held to the same file in
+/// `nv-stx-plugin` (`v12_and_the_broker_agree_on_the_code_vectors`). Non-vacuous: both verdicts and both edges occur.
+#[test]
+fn wp_d2_02_the_sdk_and_broker_code_rules_agree_on_the_vectors() {
+    use nv_stx_plugin_sdk::decision::code_syntax_ok;
+    let vectors = code_vectors();
+    assert!(vectors.iter().filter(|(v, _)| *v).count() >= 8);
+    assert!(vectors.iter().filter(|(v, _)| !*v).count() >= 15);
+    assert!(vectors.iter().any(|(v, c)| *v && c.len() == 64));
+    assert!(vectors.iter().any(|(v, c)| !*v && c.len() == 65));
+    let (b, w) = pair();
+    let worker = thread::spawn(move || session::run(w, &[deny_coded::ENTRY], &cfg()));
+    handshake(&b);
+    let mut stream = 1;
+    for (valid, code) in &vectors {
+        assert_eq!(code_syntax_ok(code), *valid, "SDK on {code:?}");
+        assert_eq!(
+            PluginCode::new(code).is_some(),
+            *valid,
+            "broker on {code:?}"
+        );
+        // the SDK's wire answer: the code beside DENY, or an author error (an empty code is no code at all here,
+        // so it is sent only through `deny_with_code`, which refuses it)
+        let input = wp::hook_input::Input::Metadata(wp::MetadataInput {
+            user_metadata: [("code".to_owned(), code.clone())].into_iter().collect(),
+            content_type: String::new(),
+        });
+        let (p, _) = call(&b, stream, 0x000A, input);
+        stream += 2;
+        match p {
+            Some(wp::hook_result::Result::Decision(d)) => {
+                assert!(*valid, "SDK sent {code:?}");
+                assert_eq!(
+                    (d.kind, d.code.as_str()),
+                    (wp::decision::Kind::Deny as i32, code.as_str())
+                );
+            }
+            Some(wp::hook_result::Result::Error(e)) => {
+                assert!(!valid, "SDK refused {code:?}: {e:?}");
+            }
+            other => panic!("{code:?}: {other:?}"),
+        }
+    }
+    drop(b);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
 }

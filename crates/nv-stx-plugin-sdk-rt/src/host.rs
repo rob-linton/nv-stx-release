@@ -401,13 +401,13 @@ mod tests {
     }
 
     /// A gate that logs once per call and records what `log` returned.
-    fn logging_gate(_: &proto::MetadataInput) -> proto::Decision {
+    fn logging_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
         let r = log(3, "row 7 accepted", &[("rows", "7")]);
         OUTCOMES.with(|o| o.borrow_mut().push(r));
-        proto::Decision {
+        proto::hook_result::Result::Decision(proto::Decision {
             kind: proto::decision::Kind::Continue as i32,
-            reason: String::new(),
-        }
+            ..Default::default()
+        })
     }
 
     fn hooks() -> [HookEntry; 1] {
@@ -628,18 +628,19 @@ mod tests {
     }
 
     /// A gate that denies naming the first key of its settings and that key's value, then the settings' digest.
-    fn config_gate(_: &proto::MetadataInput) -> proto::Decision {
+    fn config_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
         let s = crate::config::current();
         let parts: Vec<&str> = s.json().split('"').collect();
         let digest: String = s.digest().iter().map(|b| format!("{b:02x}")).collect();
-        proto::Decision {
+        proto::hook_result::Result::Decision(proto::Decision {
             kind: proto::decision::Kind::Deny as i32,
             reason: format!(
                 "{}={} {digest}",
                 parts.get(1).unwrap_or(&""),
                 parts.get(3).unwrap_or(&"")
             ),
-        }
+            code: String::new(),
+        })
     }
 
     fn run_config(ack: Vec<u8>) -> (Result<Exit, SessionFault>, Vec<Vec<u8>>) {

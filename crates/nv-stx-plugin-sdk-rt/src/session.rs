@@ -347,9 +347,7 @@ impl<T: Transport + 'static> WorkerSession<T> {
             Arc::clone(&self.settings),
         );
         let (outcome, end) = host::with_link(link, || match (entry.map(|e| e.handler), &input) {
-            (Some(Handler::Gate(f)), proto::hook_input::Input::Metadata(m)) => {
-                proto::hook_result::Result::Decision(f(m))
-            }
+            (Some(Handler::Gate(f)), proto::hook_input::Input::Metadata(m)) => f(m),
             (Some(Handler::Event(f)), proto::hook_input::Input::Committed(c)) => match f(c) {
                 Ok(()) => proto::hook_result::Result::Ack(proto::Ack {}),
                 Err(e) => proto::hook_result::Result::Error(e),

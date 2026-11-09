@@ -187,6 +187,7 @@ fn deny() -> Vec<u8> {
 fn deny_outcome() -> GateOutcome {
     GateOutcome::Deny {
         reason: BoundedReason::new("dataset-id metadata is required"),
+        code: None,
     }
 }
 

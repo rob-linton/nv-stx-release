@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use nv_stx_plugin_sdk_rt::proto;
 
-use crate::decision::Reason;
+use crate::decision::{Code, Reason, code_refused};
 
 /// At most this many proposed entries.
 pub const MAX_PROPOSED_ENTRIES: usize = 16;
@@ -33,6 +33,8 @@ pub enum PrePublish {
     Publish(Vec<(String, String)>),
     /// Veto the publication.
     Deny(Reason),
+    /// Veto the publication, naming a declared error code (WP-D2-02 slice 6; see [`Code`]).
+    DenyWithCode(Code, Reason),
     /// Cannot decide (a required gate then fails closed).
     Indeterminate(Reason),
 }
@@ -63,16 +65,31 @@ impl PrePublish {
         PrePublish::Deny(Reason::new(text))
     }
 
+    /// A veto naming `code`, one of the package's declared `[[errors]]` codes, with a reason (as
+    /// [`crate::decision::Decision::deny_with_code`]): a code without V12's syntax makes the answer a typed author
+    /// error.
+    pub fn deny_with_code(code: &str, text: &str) -> PrePublish {
+        PrePublish::DenyWithCode(Code::new(code), Reason::new(text))
+    }
+
     /// Shorthand for an indeterminate answer with a reason.
     pub fn indeterminate(text: &str) -> PrePublish {
         PrePublish::Indeterminate(Reason::new(text))
     }
 
-    /// Checks a proposal against the SDK's bounds; a `Deny` or `Indeterminate` always passes. Authors' unit tests
-    /// may call it; the runtime calls it before anything is sent.
+    /// Checks a proposal against the SDK's bounds, and a veto's code against V12's syntax; a `Deny` or
+    /// `Indeterminate` always passes. Authors' unit tests may call it; the runtime calls it before anything is sent.
     pub fn check(&self) -> Result<(), Reason> {
-        let PrePublish::Publish(entries) = self else {
-            return Ok(());
+        let entries = match self {
+            PrePublish::Publish(entries) => entries,
+            PrePublish::DenyWithCode(c, _) if !c.is_valid() => {
+                return Err(Reason::new(
+                    "a code is 2-64 bytes of ^[a-z][a-z0-9_.-]{1,63}$",
+                ));
+            }
+            PrePublish::Deny(_) | PrePublish::DenyWithCode(..) | PrePublish::Indeterminate(_) => {
+                return Ok(());
+            }
         };
         if entries.len() > MAX_PROPOSED_ENTRIES {
             return Err(Reason::new(&format!(
@@ -113,15 +130,18 @@ impl PrePublish {
     pub(crate) fn to_wire(&self) -> proto::hook_result::Result {
         use proto::decision::Kind;
         use proto::hook_result::Result as R;
-        let decision = |kind: Kind, r: &Reason| {
+        let decision = |kind: Kind, r: &Reason, code: &str| {
             R::Decision(proto::Decision {
                 kind: kind as i32,
                 reason: r.as_str().to_owned(),
+                code: code.to_owned(),
             })
         };
         match self {
-            PrePublish::Deny(r) => decision(Kind::Deny, r),
-            PrePublish::Indeterminate(r) => decision(Kind::Indeterminate, r),
+            PrePublish::Deny(r) => decision(Kind::Deny, r, ""),
+            PrePublish::DenyWithCode(c, _) if !c.is_valid() => code_refused(),
+            PrePublish::DenyWithCode(c, r) => decision(Kind::Deny, r, c.as_str()),
+            PrePublish::Indeterminate(r) => decision(Kind::Indeterminate, r, ""),
             PrePublish::Publish(entries) => match self.check() {
                 Ok(()) => R::Prepublish(proto::PrePublish {
                     metadata: entries
@@ -181,6 +201,27 @@ mod tests {
             R::Decision(d) if d.kind == Kind::Deny as i32 && d.reason == "no"));
         assert!(matches!(PrePublish::indeterminate("?").to_wire(),
             R::Decision(d) if d.kind == Kind::Indeterminate as i32));
+    }
+
+    /// WP-D2-02 slice 6. ALLOW: `deny_with_code` is a DENY decision carrying the code. DENY: a code without V12's
+    /// syntax fails `check` and goes out as a typed author error, never as a veto without its code.
+    #[test]
+    fn deny_with_code_carries_the_code_or_is_an_author_error() {
+        use proto::decision::Kind;
+        let p = PrePublish::deny_with_code("missing-dataset-id", "dataset-id metadata is required");
+        assert_eq!(p.check(), Ok(()));
+        assert!(matches!(p.to_wire(),
+            R::Decision(d) if d.kind == Kind::Deny as i32 && d.code == "missing-dataset-id"
+                && d.reason == "dataset-id metadata is required"));
+        for bad in ["", "Missing", "a", "a b"] {
+            let p = PrePublish::deny_with_code(bad, "r");
+            assert!(p.check().is_err(), "{bad:?}");
+            assert!(
+                matches!(p.to_wire(), R::Error(e) if e.detail.starts_with("decision code refused")),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(PrePublish::deny("no").to_wire(), R::Decision(d) if d.code.is_empty()));
     }
 
     #[test]

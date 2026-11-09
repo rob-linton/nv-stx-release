@@ -128,6 +128,65 @@ fn dev_invoke_config_reaches_the_worker_canonicalised() {
     std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
 }
 
+/// The worker of the declared-code test: `put.admit` denies naming the code in its `code` metadata.
+const CODED_WORKER: &str = r#"#![forbid(unsafe_code)]
+use nv_stx_plugin_sdk::prelude::*;
+
+#[hook("put.admit")]
+fn coded(ctx: &MetadataContext) -> Decision {
+    match ctx.user_metadata("code") {
+        Some(c) => Decision::deny_with_code(c, "dataset-id metadata is required"),
+        None => Decision::deny("dataset-id metadata is required"),
+    }
+}
+
+nv_stx_plugin_sdk::plugin!("coded", coded);
+"#;
+
+/// The project's `[[errors]]` (SEAM-16 §3.4.1 author keys, which `pack` writes as `extension.errors[]`).
+const DECLARES_ONE_CODE: &str = r#"[[errors]]
+code    = "missing-dataset-id"
+kind    = "validation_failed"
+retry   = "no"
+message = "dataset-id is required"
+"#;
+
+/// WP-D2-02 slice 6: `dev --invoke` shows the plugin's code beside the reason. ALLOW: a code the project's
+/// `nv-stx-plugin.toml` declares is shown as written. DENY: an undeclared code is shown as
+/// `ERR_PLUGIN_CODE_UNDECLARED` (the outcome stays deny), a plain deny shows `null`, and a declaration V12 refuses
+/// fails the run before anything is built (no report on stdout).
+#[test]
+fn dev_invoke_shows_the_declared_deny_code() {
+    let p = scaffold("code");
+    std::fs::write(p.join("src/main.rs"), CODED_WORKER).unwrap();
+    let manifest = p.join("nv-stx-plugin.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap_or_default();
+    text.push('\n');
+    text.push_str(DECLARES_ONE_CODE);
+    std::fs::write(&manifest, &text).unwrap();
+    let (code, j, err) = dev(
+        &p,
+        &["--invoke", "put.admit", "--meta", "code=missing-dataset-id"],
+    );
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["result"]["outcome"], "deny", "{j}");
+    assert_eq!(j["result"]["reason"], "dataset-id metadata is required");
+    assert_eq!(j["result"]["code"], "missing-dataset-id", "{j}");
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--meta", "code=other-code"]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["result"]["outcome"], "deny", "{j}");
+    assert_eq!(j["result"]["code"], "ERR_PLUGIN_CODE_UNDECLARED", "{j}");
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit"]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(j["result"]["code"], Value::Null, "{j}");
+    std::fs::write(&manifest, text.replace("missing-dataset-id", "Missing")).unwrap();
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit"]);
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(j, Value::Null, "{err}");
+    assert!(err.contains("V12 errors"), "{err}");
+    std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn dev_refuses_an_unknown_hook_and_a_missing_project_before_any_build() {
     let missing = std::env::temp_dir().join(format!("nvstx-dev-none-{}", std::process::id()));

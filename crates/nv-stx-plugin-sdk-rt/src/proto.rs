@@ -237,6 +237,9 @@ pub struct Decision {
     /// At most 256 bytes.
     #[prost(string, tag = "2")]
     pub reason: String,
+    /// A manifest-declared code (V12 syntax, at most 64 bytes) on `DENY`, or empty.
+    #[prost(string, tag = "3")]
+    pub code: String,
 }
 
 /// `Decision` enum.

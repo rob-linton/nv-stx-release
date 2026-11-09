@@ -16,6 +16,10 @@
 //! third denied call in a session ends it. Only 0x000B `log` is implemented; an allowed method without an
 //! implementation answers `EXT_UNSUPPORTED`. The invocation's deadline keeps running through its host calls.
 //!
+//! A `DENY` may carry a plugin code (WP-D2-02 slice 6): one of the package's declared codes (`set_declared_codes`)
+//! reaches `GateOutcome::Deny` as `DenyCode::Declared`; any other code is `DenyCode::Undeclared`
+//! (`ERR_PLUGIN_CODE_UNDECLARED`), and the decision stays a `Deny`.
+//!
 //! [DESIGN] After a timeout or a violation the session is closed and every later `invoke` fails with
 //! `EXT_WORKER_CRASHED`. The worker is replaced (supervisor, slice 3), so a late result can never be read as the
 //! answer to a later invocation. Peer credentials (`SO_PASSCRED`/`SCM_CREDENTIALS`, §3.12.1 check 2) arrive with
@@ -26,7 +30,7 @@ use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::errors::ExtError;
-use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+use nv_stx_extension_api::hooks::{BoundedReason, DenyCode, GateOutcome, HookId};
 use prost::Message;
 
 use super::frame::{
@@ -122,6 +126,9 @@ pub struct BrokerSession<T: Transport> {
     last_worker_stream: u64,
     /// `log` calls in the invocation in flight.
     host_logs: u32,
+    /// The codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6); empty by default, so every code a
+    /// `Deny` carries is reported undeclared.
+    declared_codes: Vec<String>,
 }
 
 /// What a host call may know of the invocation in flight.
@@ -192,6 +199,7 @@ impl<T: Transport> BrokerSession<T> {
             gate: CallGate::default(),
             last_worker_stream: 0,
             host_logs: 0,
+            declared_codes: Vec::new(),
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -275,6 +283,14 @@ impl<T: Transport> BrokerSession<T> {
         self.host_policy = allow;
     }
 
+    /// Sets the codes the worker's package declares in its manifest `errors[]` (SEAM-16 §3.4.2, checked by V12 when the
+    /// package was verified; WP-D2-02 slice 6). A `Deny` with one of them carries it as `DenyCode::Declared`; any other
+    /// code, and every code while none is set, is `DenyCode::Undeclared` (SEAM-20 INV-ERR-46). The decision stays
+    /// `Deny` either way.
+    pub fn set_declared_codes(&mut self, codes: Vec<String>) {
+        self.declared_codes = codes;
+    }
+
     /// Runs one metadata gate with `deadline`. `Err` is a gate failure handled by the subscription's failure
     /// policy (fail closed): `EXT_HOOK_TIMEOUT`, `EXT_HOOK_ERROR` or `EXT_WORKER_CRASHED`.
     pub fn invoke(
@@ -309,7 +325,7 @@ impl<T: Transport> BrokerSession<T> {
         mut context: proto::InvocationContext,
         input: proto::hook_input::Input,
         deadline: Duration,
-        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+        map: fn(&recv::InvokeResultView<'_>, &[String]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
         if self.closed {
             return Err(ExtError::WorkerCrashed);
@@ -413,12 +429,12 @@ impl<T: Transport> BrokerSession<T> {
     fn outcome<O>(
         &mut self,
         n: usize,
-        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+        map: fn(&recv::InvokeResultView<'_>, &[String]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
         let read = read_checked(recv::read_invoke_result(self.body(n)), |r| {
             r.unknown_critical
         })
-        .map(|r| map(&r));
+        .map(|r| map(&r, &self.declared_codes));
         match read {
             Ok(outcome) => outcome,
             Err(why) => {
@@ -742,17 +758,34 @@ fn host_log(args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError>
     Ok(())
 }
 
-/// The gate outcome of an `INVOKE_RESULT`.
-fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError> {
+/// The gate outcome of an `INVOKE_RESULT`; `declared` are the package's declared error codes (WP-D2-02 slice 6).
+fn gate_outcome(
+    r: &recv::InvokeResultView<'_>,
+    declared: &[String],
+) -> Result<GateOutcome, ExtError> {
     use proto::decision::Kind;
     match r.outcome.and_then(|o| o.result) {
         Some(recv::ResultView::Decision(d)) => {
             let reason = BoundedReason::new(d.reason);
             // SEAM-16 INV-EXT-18: an unset or unknown kind is Indeterminate, never Continue (nor a grant,
             // INV-EXT-16).
-            Ok(match Kind::try_from(d.kind).unwrap_or(Kind::Unspecified) {
+            let kind = Kind::try_from(d.kind).unwrap_or(Kind::Unspecified);
+            // only a DENY carries a code; on any other kind it changes nothing, and the plugin's string is not logged
+            if kind != Kind::Deny && !d.code.is_empty() {
+                tracing::warn!(
+                    decision_kind = d.kind,
+                    code_len = d.code.len(),
+                    "nvwk/1: a decision code on a decision that is not DENY is ignored"
+                );
+            }
+            Ok(match kind {
                 Kind::Continue => GateOutcome::Continue,
-                Kind::Deny => GateOutcome::Deny { reason },
+                // SEAM-20 INV-ERR-46: an undeclared or malformed code is the undeclared marker, never the plugin's
+                // string; the decision stays Deny (fail closed)
+                Kind::Deny => GateOutcome::Deny {
+                    reason,
+                    code: DenyCode::resolve(d.code, declared),
+                },
                 Kind::Restrict => GateOutcome::Restrict {
                     restriction: reason,
                 },
@@ -776,7 +809,7 @@ fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError>
 }
 
 /// The answer to an `object.committed` event: only an `Ack` is success.
-fn event_outcome(r: &recv::InvokeResultView<'_>) -> Result<(), ExtError> {
+fn event_outcome(r: &recv::InvokeResultView<'_>, _declared: &[String]) -> Result<(), ExtError> {
     match r.outcome.and_then(|o| o.result) {
         Some(recv::ResultView::Ack) => Ok(()),
         Some(

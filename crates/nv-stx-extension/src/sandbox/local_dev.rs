@@ -33,7 +33,7 @@ pub use crate::rpc::hello::{BindingConfigOffer, ConfigRefusal, MAX_SETTINGS_JSON
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
 pub use crate::rpc::proto::CommittedInput;
 pub use nv_stx_extension_api::errors::ExtError;
-pub use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+pub use nv_stx_extension_api::hooks::{DenyCode, GateOutcome, HookId};
 
 /// Why a local-development worker did not start.
 #[derive(Debug)]
@@ -241,6 +241,13 @@ impl LocalDevWorker {
     /// The SHA-256 of the bytes the worker was executed from.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
+    }
+
+    /// Sets the codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6; `nv-stx-plugin dev` reads
+    /// them through V12): a `Deny` with one of them reports it, any other code `ERR_PLUGIN_CODE_UNDECLARED`. Without
+    /// this call every code is undeclared.
+    pub fn set_declared_codes(&mut self, codes: Vec<String>) {
+        self.session.set_declared_codes(codes);
     }
 
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate

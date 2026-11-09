@@ -20,6 +20,9 @@ are the `HOST_CALL`/`HOST_RESULT` pair of WP-D2-02 slice 3, with a `log` (0x000B
 `HELLO_ACK` the broker sends for those settings (`ct_ext_21_session`). `hello-ack.hex` keeps its meaning as a body
 without config, which a worker now refuses as a protocol violation.
 
+`invoke-result-deny-code.hex` is `invoke-result-deny.hex` with `Decision` field 3, a plugin-declared error code
+(`missing-dataset-id`, WP-D2-02 slice 6); the worker's mirror encodes the same values to the same bytes.
+
 `ct_ext_21_message_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture and checks the
 annotated field values. For the bodies a worker sends, it also holds the broker's allocation-free reader
 (`nv-stx-extension::rpc::recv`, SEAM-16 0.13) to the same bytes: the reader agrees with prost on every field and on the

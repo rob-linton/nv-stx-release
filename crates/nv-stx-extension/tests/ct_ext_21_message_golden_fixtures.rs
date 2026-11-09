@@ -226,6 +226,25 @@ fn ct_ext_21_message_golden_fixtures() {
                     ("invoke-result-deny.hex", Some(R::Decision(d))) => {
                         assert_eq!(d.kind, proto::decision::Kind::Deny as i32);
                         assert_eq!(d.reason, "dataset-id metadata is required");
+                        assert_eq!(d.code, "", "a deny without a code");
+                    }
+                    // WP-D2-02 slice 6: Decision field 3; the worker's mirror encodes the same values to the same
+                    // bytes, so both mirrors are held to the fixture
+                    ("invoke-result-deny-code.hex", Some(R::Decision(d))) => {
+                        assert_eq!(d.kind, proto::decision::Kind::Deny as i32);
+                        assert_eq!(d.reason, "dataset-id metadata is required");
+                        assert_eq!(d.code, "missing-dataset-id");
+                        let w = wp::InvokeResult {
+                            outcome: Some(wp::HookResult {
+                                result: Some(wp::hook_result::Result::Decision(wp::Decision {
+                                    kind: wp::decision::Kind::Deny as i32,
+                                    reason: d.reason.clone(),
+                                    code: d.code.clone(),
+                                })),
+                            }),
+                            extensions: Default::default(),
+                        };
+                        assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
                     }
                     ("invoke-result-error.hex", Some(R::Error(e))) => assert_eq!(e.detail, "boom"),
                     ("invoke-result-ack.hex", Some(R::Ack(_))) => {}
@@ -368,8 +387,8 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                 match (m.outcome.and_then(|o| o.result), got) {
                     (Some(R::Decision(d)), Some(recv::ResultView::Decision(r))) => {
                         assert_eq!(
-                            (d.kind, d.reason.as_str()),
-                            (r.kind, r.reason),
+                            (d.kind, d.reason.as_str(), d.code.as_str()),
+                            (r.kind, r.reason, r.code),
                             "{}",
                             f.name
                         );

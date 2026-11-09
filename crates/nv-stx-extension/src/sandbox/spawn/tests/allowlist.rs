@@ -163,6 +163,7 @@ fn exercise_ok() -> Outcomes {
         Ok(GateOutcome::Continue),
         Ok(GateOutcome::Deny {
             reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None,
         }),
         Ok(GateOutcome::Continue),
         Ok(GateOutcome::Continue),
@@ -383,6 +384,7 @@ mod derived {
             deny,
             Ok(GateOutcome::Deny {
                 reason: BoundedReason::new("dataset-id metadata is required"),
+                code: None,
             })
         );
         assert_eq!(exit, WorkerExit::Exited(0));
@@ -430,6 +432,7 @@ mod derived {
         let deny = |r: &str| {
             Ok(GateOutcome::Deny {
                 reason: BoundedReason::new(r),
+                code: None,
             })
         };
         assert_eq!(configured, deny(std::str::from_utf8(settings).unwrap()));

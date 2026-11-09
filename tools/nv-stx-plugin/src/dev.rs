@@ -11,7 +11,7 @@
 use crate::failure::Failure;
 use nv_stx_errors::{ErrorKind, registry};
 use nv_stx_extension::sandbox::local_dev::{
-    self, BindingConfigOffer, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
+    self, BindingConfigOffer, DenyCode, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -245,15 +245,54 @@ fn build_host(dir: &Path) -> Result<PathBuf, Failure> {
     worker_executable(&String::from_utf8_lossy(&out.stdout)).map_err(Failure::invalid)
 }
 
+/// The gate's answer as the report shows it: the outcome, the reason and, for a deny, the plugin's code (a declared
+/// code, `ERR_PLUGIN_CODE_UNDECLARED`, or `null` for none; WP-D2-02 slice 6).
 fn outcome_json(o: &GateOutcome) -> Value {
-    let (name, why) = match o {
-        GateOutcome::Continue => ("continue", None),
-        GateOutcome::Deny { reason } => ("deny", Some(reason.as_str())),
-        GateOutcome::Restrict { restriction } => ("restrict", Some(restriction.as_str())),
-        GateOutcome::RequireProfile { profile } => ("require_profile", Some(profile.as_str())),
-        GateOutcome::Indeterminate { reason } => ("indeterminate", Some(reason.as_str())),
+    let (name, why, code) = match o {
+        GateOutcome::Continue => ("continue", None, None),
+        GateOutcome::Deny { reason, code } => (
+            "deny",
+            Some(reason.as_str()),
+            code.as_ref().map(DenyCode::as_str),
+        ),
+        GateOutcome::Restrict { restriction } => ("restrict", Some(restriction.as_str()), None),
+        GateOutcome::RequireProfile { profile } => {
+            ("require_profile", Some(profile.as_str()), None)
+        }
+        GateOutcome::Indeterminate { reason } => ("indeterminate", Some(reason.as_str()), None),
     };
-    json!({ "outcome": name, "reason": why })
+    json!({ "outcome": name, "reason": why, "code": code })
+}
+
+/// The error codes the project's package declares (WP-D2-02 slice 6): `nv-stx-plugin.toml`'s `[[errors]]`, which
+/// `pack` writes unchanged as the manifest's `extension.errors[]`, checked by V12
+/// (`nv_stx_package::extension::check_error_declarations`), so a declaration V12 refuses fails the run before anything
+/// is built. A project without the file, and a `--worker` run (no project), declare none: every code is then reported
+/// as `ERR_PLUGIN_CODE_UNDECLARED`.
+fn declared_codes(a: &DevArgs) -> Result<Vec<String>, Failure> {
+    if a.worker.is_some() {
+        return Ok(Vec::new());
+    }
+    let path = a.dir.join("nv-stx-plugin.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Failure::io(&path, &e)),
+    };
+    declared_codes_of(&text).map_err(|why| Failure::invalid(format!("{}: {why}", path.display())))
+}
+
+/// The declared codes of an author manifest's text, through V12.
+pub(crate) fn declared_codes_of(text: &str) -> Result<Vec<String>, String> {
+    let author: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut extension = serde_json::Map::new();
+    if let Some(errors) = author.get("errors") {
+        let errors = serde_json::to_value(errors).map_err(|e| e.to_string())?;
+        extension.insert("errors".to_owned(), errors);
+    }
+    let decls = nv_stx_package::extension::check_error_declarations(&extension)
+        .map_err(|e| format!("V12 errors: {e}"))?;
+    Ok(decls.into_iter().map(|d| d.code).collect())
 }
 
 /// A gate failure takes its EXT code's registered kind (`internal` if the code is not registered).
@@ -302,9 +341,10 @@ fn make_scratch() -> Result<PathBuf, Failure> {
 pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
     // read and canonicalised before any build or launch, so a bad file fails fast and runs nothing
     let config = settings(a)?;
+    let codes = declared_codes(a)?;
     match (&a.hook, &a.serve) {
-        (Some(h), _) => run_invoke(a, h, &config),
-        (None, Some(sock)) => run_serve(a, sock, config),
+        (Some(h), _) => run_invoke(a, h, &config, codes),
+        (None, Some(sock)) => run_serve(a, sock, config, codes),
         (None, None) => Err(Failure::usage(
             "dev needs --invoke <hook> or --serve <socket>",
         )),
@@ -345,7 +385,12 @@ fn hex(b: &[u8]) -> String {
 /// death), so storage's `put.admit` session and its `object.committed` session never wait on each other. Local
 /// development, never isolation evidence.
 #[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
-fn run_serve(a: &DevArgs, sock: &Path, config: BindingConfigOffer) -> Result<Value, Failure> {
+fn run_serve(
+    a: &DevArgs,
+    sock: &Path,
+    config: BindingConfigOffer,
+    codes: Vec<String>,
+) -> Result<Value, Failure> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -389,10 +434,10 @@ fn run_serve(a: &DevArgs, sock: &Path, config: BindingConfigOffer) -> Result<Val
             };
             // WP-D1-07 task 5 slice 2 (the XO's condition): every host session runs on its own thread and worker, so
             // a slow or wedged object.committed observer holds only its own session, never put.admit's
-            let (exe, config) = (exe.clone(), config.clone());
+            let (exe, config, codes) = (exe.clone(), config.clone(), codes.clone());
             let spawned = std::thread::Builder::new()
                 .name("dev-serve-session".to_owned())
-                .spawn(move || serve_session(&exe, digest, &config, stream));
+                .spawn(move || serve_session(&exe, digest, &config, &codes, stream));
             if let Err(e) = spawned {
                 eprintln!("nv-stx-plugin dev --serve: session thread failed: {e}");
             }
@@ -412,6 +457,7 @@ fn serve_session(
     exe: &Path,
     pinned: [u8; 32],
     config: &BindingConfigOffer,
+    codes: &[String],
     mut stream: std::os::unix::net::UnixStream,
 ) {
     let scratch = match make_scratch() {
@@ -421,15 +467,20 @@ fn serve_session(
             return;
         }
     };
+    // every worker of the session, a replacement included, reports the package's declared codes (WP-D2-02 slice 6)
+    let launch = || {
+        local_dev::launch_configured(exe, &scratch, Some(pinned), config).map(|mut w| {
+            w.set_declared_codes(codes.to_vec());
+            w
+        })
+    };
     // SEAM-16 INV-EXT-29: the session's first worker is the announced release too, checked before the spawn
-    match local_dev::launch_configured(exe, &scratch, Some(pinned), config) {
+    match launch() {
         // WP-D1-07 task 7: a worker that crashed or timed out is replaced by a fresh one before the session's next
         // dispatch, so one bad hook never wedges the session; the replacement runs only if the executable's bytes are
         // still the release this session's HELLO pinned (checked on the descriptor it executes, before the spawn)
         Ok(mut worker) => {
-            let served = local_dev::serve_dev_gate(&mut stream, &mut worker, || {
-                local_dev::launch_configured(exe, &scratch, Some(pinned), config)
-            });
+            let served = local_dev::serve_dev_gate(&mut stream, &mut worker, launch);
             match served {
                 Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
                 Err(e) => eprintln!("nv-stx-plugin dev --serve: session failed: {e:?}"),
@@ -442,7 +493,12 @@ fn serve_session(
 
 /// Runs `dev --invoke`: the report names the hook, the outcome, the worker's exit and the label. A `Continue` or a
 /// `Deny` is a successful run (exit 0): the gate answered. A gate that times out, errors or crashes is a failure.
-fn run_invoke(a: &DevArgs, name: &str, config: &BindingConfigOffer) -> Result<Value, Failure> {
+fn run_invoke(
+    a: &DevArgs,
+    name: &str,
+    config: &BindingConfigOffer,
+    codes: Vec<String>,
+) -> Result<Value, Failure> {
     let hook = HookId::from_name(name)
         .ok_or_else(|| Failure::usage(format!("{name:?} is not a catalogued hook")))?;
     let exe = worker_exe(a)?;
@@ -450,6 +506,7 @@ fn run_invoke(a: &DevArgs, name: &str, config: &BindingConfigOffer) -> Result<Va
     let run = (|| {
         let mut worker =
             local_dev::launch_configured(&exe, &scratch, None, config).map_err(launch_failure)?;
+        worker.set_declared_codes(codes);
         let outcome = match &a.object {
             // an observer: its Ack is the answer (an author error, timeout or crash fails the run)
             Some((bucket, key, size)) => {
@@ -642,6 +699,81 @@ mod tests {
         );
         assert!(worker_executable(&[lib, done].join("\n")).is_err());
         assert!(worker_executable(&[bin, bin2].join("\n")).is_err());
+    }
+
+    /// The hand-written code-syntax vectors shared with the broker's and the SDK's copies of the rule.
+    fn code_vectors() -> Vec<(bool, String)> {
+        include_str!("../../../schemas/records/fixtures/ext/plugin-code-syntax.v1.txt")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let (verdict, quoted) = l.split_once(' ').unwrap();
+                let code = quoted.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+                (verdict == "valid", code.to_owned())
+            })
+            .collect()
+    }
+
+    /// WP-D2-02 slice 6: V12 (`check_error_declarations`, the rule `dev` reads declared codes through) and the broker's
+    /// copy (`nv_stx_extension_api::hooks::PluginCode`) agree with the hand-written vectors, which
+    /// `ct_ext_21_session` also holds the SDK's copy to. Non-vacuous: both verdicts occur, with the 64- and 65-byte edges.
+    #[test]
+    fn v12_and_the_broker_agree_on_the_code_vectors() {
+        use nv_stx_extension_api::hooks::PluginCode;
+        let vectors = code_vectors();
+        assert!(vectors.iter().filter(|(v, _)| *v).count() >= 8);
+        assert!(vectors.iter().filter(|(v, _)| !*v).count() >= 15);
+        assert!(vectors.iter().any(|(v, c)| *v && c.len() == 64));
+        assert!(vectors.iter().any(|(v, c)| !*v && c.len() == 65));
+        for (valid, code) in &vectors {
+            let ext = json!({"errors": [{"code": code, "kind": "validation_failed", "retry": "no",
+                "message": "m"}]});
+            let v12 = nv_stx_package::extension::check_error_declarations(ext.as_object().unwrap());
+            assert_eq!(v12.is_ok(), *valid, "V12 on {code:?}: {v12:?}");
+            if !valid {
+                assert_eq!(
+                    v12,
+                    Err(nv_stx_package::extension::ErrorDeclProblem::CodeSyntax { index: 0 }),
+                    "{code:?}"
+                );
+            }
+            assert_eq!(
+                PluginCode::new(code).is_some(),
+                *valid,
+                "broker on {code:?}"
+            );
+        }
+    }
+
+    /// WP-D2-02 slice 6: the declared codes come from `[[errors]]` through V12. ALLOW: two declarations give their
+    /// codes in order; no `[[errors]]` gives none. DENY: a declaration V12 refuses (bad syntax, a duplicate) fails.
+    #[test]
+    fn declared_codes_are_read_through_v12() {
+        let decl = |code: &str| {
+            format!(
+                "[[errors]]\ncode = \"{code}\"\nkind = \"validation_failed\"\nretry = \"no\"\nmessage = \"m\"\n"
+            )
+        };
+        let head = "[package]\nname = \"demo\"\n";
+        assert_eq!(
+            declared_codes_of(&format!(
+                "{head}{}{}",
+                decl("missing-dataset-id"),
+                decl("dataset.bad")
+            )),
+            Ok(vec![
+                "missing-dataset-id".to_owned(),
+                "dataset.bad".to_owned()
+            ])
+        );
+        assert_eq!(declared_codes_of(head), Ok(Vec::new()));
+        for bad in [
+            format!("{head}{}", decl("Missing")),
+            format!("{head}{}{}", decl("dup-code"), decl("dup-code")),
+            "not toml [".to_owned(),
+        ] {
+            assert!(declared_codes_of(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

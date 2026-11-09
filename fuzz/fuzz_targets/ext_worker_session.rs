@@ -219,7 +219,7 @@ fn o5_body(t: FrameType, body: &[u8]) {
                     p.metadata.len() == x.entries
                 }
                 (Some(Some(hook_result::Result::Decision(d))), Some(Some(ResultView::Decision(x)))) => {
-                    (d.kind, d.reason.as_str()) == (x.kind, x.reason)
+                    (d.kind, d.reason.as_str(), d.code.as_str()) == (x.kind, x.reason, x.code)
                 }
                 (Some(Some(hook_result::Result::Error(e))), Some(Some(ResultView::Error(x)))) => {
                     (e.code.as_str(), e.detail.as_str()) == (x.code, x.detail)
