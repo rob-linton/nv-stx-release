@@ -68,7 +68,7 @@ use zeroize::{Zeroize, Zeroizing};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 
 use crate::config::{FeedConfig, IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
-use nv_stx_identity::revocation::client::{self, FeedClient, FeedClientConfig, FeedMember};
+use nv_stx_identity::revocation::client::{self, FeedClient, FeedClientConfig, FeedVoter};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
 /// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
@@ -396,41 +396,64 @@ impl BedIdentity {
         })
     }
 
-    /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) on `verifier.api` with
-    /// storage's own `svc` leaf and key, the trust bundle's anchors for the verifier's leaf, and the signers file's
-    /// member keys for the feed's signature. From then on [`verify_lb`] refuses a revoked lb decision and, while the feed
-    /// is stale, every new session. Time is [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
+    /// S4.17 (a1): starts the revocation feed client (`nv_stx_identity::revocation::client`) with storage's own `svc`
+    /// leaf and key and the trust bundle's anchors for each verifier's leaf. Its first snapshot is the SEAM-13 §3.3
+    /// item 8 restart read over `identity.feed.voters` (XO rulings D1-D3 of 9 Nov 2026): each voter is read at its own
+    /// address under a server check naming its node, and under its own key from the signers file. The voters must name
+    /// exactly the signers file's members, so n is the bundle's. From then on [`verify_lb`] refuses a revoked lb
+    /// decision and, while the feed is stale (until the read completes included), every new session. Time is
+    /// [`bed_feed_clock`] (no SEAM-06 trusted time on a bed).
     pub(crate) fn start_feed(&mut self, cfg: &FeedConfig) -> Result<(), IdentityRefused> {
-        let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
-        let tls = client::svc_leaf_client_config(
-            store,
-            KEY_NAME,
-            &self.chain,
-            self.anchors.clone(),
-            self.signers.trust_domain(),
-        )
-        .map_err(|e| refused("identity.feed", e))?;
-        let members = self
-            .signers
-            .member_keys()
-            .iter()
-            .map(|k| FeedMember {
-                member_id: k.member_id,
-                public_key: k.public_key.to_vec(),
-            })
-            .collect();
+        let keys = self.signers.member_keys();
+        // SEAM-13 INV-ID-10: (r11) the voters are every member of the bundle (here the signers file), each once
+        if cfg.voters.len() != keys.len()
+            || keys
+                .iter()
+                .any(|k| !cfg.voters.iter().any(|v| v.member_id == k.member_id))
+        {
+            return Err(refused(
+                "identity.feed.voters",
+                "must name each admission_signers member exactly once",
+            ));
+        }
+        let mut voters = Vec::with_capacity(cfg.voters.len());
+        for v in &cfg.voters {
+            let key = keys
+                .iter()
+                .find(|k| k.member_id == v.member_id)
+                .ok_or_else(|| {
+                    refused("identity.feed.voters", "a member the signers file lacks")
+                })?;
+            let store: Arc<dyn ServiceKeyStore + Send + Sync> = Arc::clone(&self.keystore) as _;
+            let tls = client::svc_leaf_client_config(
+                store,
+                KEY_NAME,
+                &self.chain,
+                self.anchors.clone(),
+                self.signers.trust_domain(),
+                v.node,
+            )
+            .map_err(|e| refused("identity.feed", e))?;
+            voters.push(FeedVoter {
+                member_id: v.member_id,
+                node: v.node,
+                addr: v.addr,
+                public_key: key.public_key.to_vec(),
+                tls,
+            });
+        }
         let client = FeedClient::spawn(FeedClientConfig {
-            verifier: cfg.verifier,
-            tls,
-            members,
+            voters,
             trust_domain: self.signers.trust_domain().to_owned(),
             cluster_id: cfg.cluster_id,
+            bundle_generation: BED_TRUST_BUNDLE_GENERATION,
+            max_staleness_ms: cfg.max_staleness_ms,
             max_skew_ms: cfg.max_skew_ms,
             now_ms: bed_feed_clock,
         })
         .map_err(|e| refused("identity.feed", e))?;
         tracing::info!(
-            verifier = %cfg.verifier,
+            voters = cfg.voters.len(),
             max_staleness_ms = cfg.max_staleness_ms,
             clock = "system-bed",
             "storage revocation feed client started"

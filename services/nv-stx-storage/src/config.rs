@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_types::id::NodeId;
 use serde::Deserialize;
 
 /// SEAM-19 §3.9: the runtime directory.
@@ -295,10 +297,33 @@ struct Identity {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FeedValues {
-    verifier: String,
+    voters: Vec<VoterValues>,
     cluster_id: String,
     #[serde(default)]
     max_staleness_s: Option<u64>,
+}
+
+/// One `[[identity.feed.voters]]` entry as written.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoterValues {
+    member_id: String,
+    node: String,
+    addr: String,
+}
+
+/// One verifier member storage reads the feed from (SEAM-13 §3.3 item 8, r11; XO ruling D2 of 9 Nov 2026: a
+/// configured list until SEAM-12 names the member-endpoint source).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FeedVoterConfig {
+    /// `member_id` (32 hex digits): the member, whose feed key comes from the admission-signers file.
+    pub(crate) member_id: [u8; 16],
+    /// `node` (a `NodeId` in its text form): the node the member's `verifier` leaf names.
+    pub(crate) node: NodeId,
+    /// `addr`: the member's own `verifier.api` address (SEAM-12 0x0040), an IP:port literal.
+    pub(crate) addr: SocketAddr,
 }
 
 /// S4.17 (a1), bed build only: storage reads the verifier's revocation feed over `verifier.api` with its own `svc` leaf
@@ -308,8 +333,8 @@ struct FeedValues {
 #[cfg(feature = "bed-file-identity")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedConfig {
-    /// `identity.feed.verifier`: the verifier's `verifier.api` address (SEAM-12 0x0040), an IP:port literal.
-    pub(crate) verifier: SocketAddr,
+    /// `identity.feed.voters`: every verifier member (1-16, each `member_id` once), read by the restart read.
+    pub(crate) voters: Vec<FeedVoterConfig>,
     /// `identity.feed.cluster_id` (32 hex digits): the feed's `cluster_id`, the verifier's (development) cluster.
     pub(crate) cluster_id: [u8; 16],
     /// `identity.feed.max_staleness_s` (default 120, 1-3600), in milliseconds.
@@ -324,6 +349,20 @@ const FEED_MAX_STALENESS_S: u64 = 120;
 #[cfg(feature = "bed-file-identity")]
 const MAX_CLOCK_SKEW_S: u64 = 300;
 
+/// Exactly 32 hex digits.
+#[cfg(feature = "bed-file-identity")]
+fn hex16(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (o, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
+        *o = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
 #[cfg(feature = "bed-file-identity")]
 fn feed_config(
     f: Option<&FeedValues>,
@@ -332,28 +371,40 @@ fn feed_config(
     let Some(f) = f else {
         return Ok(None);
     };
-    let verifier: SocketAddr = f
-        .verifier
-        .parse()
-        .map_err(|_| field("identity.feed.verifier", "must be an IP:port literal"))?;
-    // SEAM-12 INV-NET-01: a named destination only
-    if verifier.ip().is_unspecified() || verifier.ip().is_multicast() || verifier.port() == 0 {
+    if f.voters.is_empty() || f.voters.len() > nv_stx_identity::revocation::MAX_MEMBER_KEYS {
         return Err(field(
-            "identity.feed.verifier",
-            "must name a unicast address and a port 1-65535",
+            "identity.feed.voters",
+            "must name 1 to 16 verifier members",
         ));
     }
-    let hex = f.cluster_id.as_bytes();
-    let mut cluster_id = [0u8; 16];
-    if hex.len() != 32 {
-        return Err(field("identity.feed.cluster_id", "must be 32 hex digits"));
+    let mut voters: Vec<FeedVoterConfig> = Vec::with_capacity(f.voters.len());
+    for v in &f.voters {
+        let addr: SocketAddr = v
+            .addr
+            .parse()
+            .map_err(|_| field("identity.feed.voters.addr", "must be an IP:port literal"))?;
+        // SEAM-12 INV-NET-01: a named destination only
+        if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
+            return Err(field(
+                "identity.feed.voters.addr",
+                "must name a unicast address and a port 1-65535",
+            ));
+        }
+        let member_id = hex16(&v.member_id)
+            .ok_or_else(|| field("identity.feed.voters.member_id", "must be 32 hex digits"))?;
+        let node = NodeId::parse_text(&v.node)
+            .map_err(|_| field("identity.feed.voters.node", "must be a NodeId"))?;
+        if voters.iter().any(|w| w.member_id == member_id) {
+            return Err(field("identity.feed.voters", "a member named twice"));
+        }
+        voters.push(FeedVoterConfig {
+            member_id,
+            node,
+            addr,
+        });
     }
-    for (i, b) in cluster_id.iter_mut().enumerate() {
-        *b = core::str::from_utf8(&hex[2 * i..2 * i + 2])
-            .ok()
-            .and_then(|d| u8::from_str_radix(d, 16).ok())
-            .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
-    }
+    let cluster_id = hex16(&f.cluster_id)
+        .ok_or_else(|| field("identity.feed.cluster_id", "must be 32 hex digits"))?;
     let staleness = f.max_staleness_s.unwrap_or(FEED_MAX_STALENESS_S);
     if !(1..=3600).contains(&staleness) {
         return Err(field("identity.feed.max_staleness_s", "1 to 3600"));
@@ -363,7 +414,7 @@ fn feed_config(
         return Err(field("identity.max_clock_skew_s", "0 to 3600"));
     }
     Ok(Some(FeedConfig {
-        verifier,
+        voters,
         cluster_id,
         max_staleness_ms: staleness * 1000,
         max_skew_ms: skew * 1000,
