@@ -14,6 +14,12 @@
 //! - LIMITS: the 32nd source is created and the 33rd is `ERR_LIMIT_EXCEEDED`.
 //! - DURABILITY: a reopened store has the same sources and a deleted one stays gone; a damaged `0xC012` record fails
 //!   the open.
+//! - AUDIT (nv-stx3's SEAM-18 owner ruling, 9 November 2026): one C1 `con.source.changed` (0x000B0016, action 34) per
+//!   accepted write, none for a refusal and no legacy `0xC00C` record: the administrator (in its session) as the
+//!   actor, the source as the target (system scope, `package_source`) and in `ConSourceChanged` with the change
+//!   (1 created, 2 updated, 3 deleted); no C1 byte carries the credential reference, the URL or a host.
+//! - FAILED BATCH: DENY a create whose batch write fails (never a success): neither the source nor its C1 record
+//!   is in the state, the journal or a reopened store; ALLOW a create after the reopen, with both.
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -21,17 +27,19 @@ use std::path::Path;
 
 use nv_stx_auth::local::PasswordPolicy;
 use nv_stx_journal::frame::{self, Decoded, FLAG_BATCH_END, FLAG_BATCH_START, Frame};
+use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_types::id::{PackageSourceId, PrincipalId};
 
 use super::enroll::{get, post, val};
 use super::{PASSWORD, ask, client, code, login};
 use crate::api::sources::{
-    AUDIT_SOURCE_CHANGED, CREDENTIALS_DIR, MAX_PACKAGE_SOURCES, PACKAGE_SOURCES_PATH, SOURCES_DIR,
+    AUDIT_SOURCE_CHANGED, AUDIT_SOURCE_CHANGED_ACTION, CREDENTIALS_DIR, MAX_PACKAGE_SOURCES,
+    PACKAGE_SOURCES_PATH, SOURCES_DIR,
 };
 use crate::store::sources::{PackageSource, SourceKind};
-use crate::store::tests::scratch;
+use crate::store::tests::{c1_view, scratch};
 use crate::store::{
-    ConsoleStore, ConsoleStoreError, JOURNAL_FILE, REC_PACKAGE_SOURCE, Rec, TxnError,
+    ConsoleStore, ConsoleStoreError, JOURNAL_FILE, REC_AUDIT, REC_PACKAGE_SOURCE, Rec, TxnError,
 };
 use crate::{TLS_CERT_FILE, init, prepare};
 
@@ -84,6 +92,58 @@ fn cred(name: &str) -> serde_json::Value {
     serde_json::json!({ "file": name })
 }
 
+/// One C1 `con.source.changed` record: (change code, source `po`, action, actor, actor's session present).
+type SourceAudit = (u32, String, u32, Option<String>, bool);
+
+/// Each C1 `con.source.changed` record in `s`, in chain order, after checking that it succeeded, that its target is
+/// the source in the system scope and that its details name that same source. Also checks that no legacy `0xC00C`
+/// record of the name exists (a legacy audit record is no longer written).
+fn source_audits(s: &ConsoleStore) -> Vec<SourceAudit> {
+    let kind = nv_stx_telemetry::audit::kinds::lookup(AUDIT_SOURCE_CHANGED)
+        .unwrap()
+        .name;
+    assert_eq!(kind, "con.source.changed");
+    assert_eq!(AUDIT_SOURCE_CHANGED, 0x000B_0016);
+    let legacy = s
+        .read(|e| e.audit.iter().filter(|r| r.kind == kind).count())
+        .unwrap();
+    assert_eq!(legacy, 0, "a legacy audit record of {kind} was written");
+    s.read(c1_view)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == kind)
+        .map(|a| {
+            assert_eq!(
+                (
+                    a.resource_kind.as_str(),
+                    a.node.as_deref(),
+                    a.denied.as_deref()
+                ),
+                ("package_source", None, None),
+                "{a:?}"
+            );
+            let (sid, change) = match a.event.details.as_ref().and_then(|d| d.details.as_ref()) {
+                Some(Details::ConSourceChanged(x)) => (x.source_id.clone(), x.change),
+                other => panic!("details {other:?}"),
+            };
+            assert_eq!(
+                sid, a.resource_id,
+                "the details name another source than the target"
+            );
+            let po = PackageSourceId::from_bytes(<[u8; 16]>::try_from(&sid[..]).unwrap())
+                .unwrap()
+                .to_text();
+            (change, po, a.action, a.principal, a.session.is_some())
+        })
+        .collect()
+}
+
+/// Every C1 event of `s`, its encoded bytes concatenated.
+fn c1_bytes(s: &ConsoleStore) -> Vec<u8> {
+    s.read(|e| e.c1.iter().flat_map(|r| r.event.clone()).collect())
+        .unwrap()
+}
+
 /// A console on `d` behind loopback TLS, and the token of `root-admin`.
 macro_rules! serve {
     ($d:expr, $console:ident, $ask:ident, $admin:ident, $server:ident, $c:ident, $addr:ident) => {
@@ -118,19 +178,15 @@ fn package_sources_are_admin_only_write_only_and_durable() {
     let (po, kept) = rt.block_on(async {
         serve!(&d, console, ask, admin, server, c, addr);
         let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap();
-        let audits = || {
-            console
-                .store()
-                .read(|e| {
-                    e.audit
-                        .iter()
-                        .filter(|r| r.kind == AUDIT_SOURCE_CHANGED)
-                        .map(|r| (r.outcome.clone(), r.action))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap()
-        };
+        let audits = || source_audits(console.store());
         let item = |po: &str| format!("{PACKAGE_SOURCES_PATH}/{po}");
+        // root-admin's principal: the actor every accepted write must name
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin_id = val(&body)["session"]["principal"]["principal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(PrincipalId::parse_text(&admin_id).is_ok(), "{body}");
 
         // a read-only administrator who can act (must_change cleared, so only its role refuses it)
         let (st, body) = ask(post(
@@ -338,23 +394,30 @@ fn package_sources_are_admin_only_write_only_and_durable() {
         assert_eq!(val(&list)["items"].as_array().unwrap().len(), 1, "{list}");
         assert_eq!(val(&list)["items"][0]["id"], kept.as_str(), "{list}");
 
-        // AUDIT: one con.source.changed (action 34) per accepted write, none for a refusal; never the reference
+        // AUDIT: one C1 con.source.changed (action 34) per accepted write, none for a refusal, the administrator in its
+        // session as the actor; the change codes are 1 created, 2 updated, 3 deleted
+        assert_eq!(AUDIT_SOURCE_CHANGED_ACTION, 34);
+        let me = Some(admin_id.clone());
         assert_eq!(
             audits(),
             vec![
-                (format!("created:{po}"), Some(34)),
-                (format!("created:{kept}"), Some(34)),
-                (format!("updated:{po}"), Some(34)),
-                (format!("updated:{po}"), Some(34)),
-                (format!("deleted:{po}"), Some(34)),
+                (1, po.clone(), 34, me.clone(), true),
+                (1, kept.clone(), 34, me.clone(), true),
+                (2, po.clone(), 34, me.clone(), true),
+                (2, po.clone(), 34, me.clone(), true),
+                (3, po.clone(), 34, me, true),
             ]
         );
-        let audit_json = console
-            .store()
-            .read(|e| serde_json::to_string(&e.audit.iter().map(|r| (&r.kind, &r.outcome, &r.principal)).collect::<Vec<_>>()))
-            .unwrap()
-            .unwrap();
-        assert!(!audit_json.contains(CRED), "an audit record names the credential");
+        // nothing secret or identifying beyond the IDs: no C1 byte carries the reference, the URL or a host
+        let c1 = c1_bytes(console.store());
+        for needle in [
+            CRED.as_bytes(),
+            b"https://".as_slice(),
+            b"reg.example.com".as_slice(),
+            b"cdn.example.com".as_slice(),
+        ] {
+            assert!(!contains(&c1, needle), "a C1 record carries {:?}", String::from_utf8_lossy(needle));
+        }
         assert!(!contains(&journal(), CRED_BYTES), "the secret's bytes reached the journal");
         server.abort();
         (po, kept)
@@ -535,9 +598,154 @@ fn only_a_0600_regular_file_owned_by_the_console_beneath_the_state_dir_is_a_cred
         std::fs::rename(&real_sources, &sources).unwrap();
         let (st, body) = ask(create("good")).await.unwrap();
         assert_eq!(st, 201, "{body}");
+        // AUDIT: one C1 con.source.changed per accepted write (create, create, PATCH, create), none for a refusal
+        let changes: Vec<u32> = source_audits(console.store())
+            .into_iter()
+            .map(|a| a.0)
+            .collect();
+        assert_eq!(changes, vec![1, 1, 2, 1]);
+        assert!(
+            !contains(&c1_bytes(console.store()), b"good"),
+            "a C1 record names the credential reference"
+        );
         drop(console);
         server.abort();
     });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// FAILED BATCH (SEAM-17 INV-MGT-07, SEAM-18 INV-TEL-02): the source and its C1 record are one batch, so a create whose
+/// batch write fails leaves neither, in the state, the journal or a reopened store (DENY); a create after the reopen
+/// writes both (ALLOW).
+#[test]
+fn a_failed_batch_writes_neither_the_source_nor_its_audit() {
+    let d = scratch("sources-failed-batch");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        serve!(&d, console, ask, admin, server, c, addr);
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+        let state = || {
+            console
+                .store()
+                .read(|e| (e.live_package_sources().count(), e.c1.len()))
+                .unwrap()
+        };
+        let (bytes, before) = (journal(), state());
+        assert_eq!(before.0, 0);
+        // DENY: the batch's write fails as a disk would
+        console.store().fail_writes(&d.join(JOURNAL_FILE));
+        let answer = ask(req(
+            "POST",
+            PACKAGE_SOURCES_PATH,
+            &admin,
+            None,
+            Some(&doc()),
+        ))
+        .await;
+        // Never a success. Product finding (reported, not worked around here): the console renders
+        // ERR_OUTCOME_UNKNOWN with no `reconcile`, which SEAM-20 Problem::check refuses (INV-ERR-13,
+        // UnknownEffectWithoutReconcile), so today the connection closes with no answer. A rendered answer must
+        // be that 5xx problem.
+        if let Some((st, body)) = &answer {
+            assert_eq!(code(body), "ERR_OUTCOME_UNKNOWN", "{body}");
+            assert!((500..600).contains(st), "{st}: {body}");
+            assert!(
+                !body.contains("\"id\""),
+                "a failed create answered a source: {body}"
+            );
+        }
+        // the console still answers, with no source
+        let (st, list) = ask(get(PACKAGE_SOURCES_PATH, Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&list)["items"].as_array().unwrap().len()),
+            (200, 0),
+            "{list}"
+        );
+        assert_eq!(journal(), bytes, "the failed batch wrote");
+        assert_eq!(state(), before, "the failed batch reached the state");
+        assert!(source_audits(console.store()).is_empty());
+        server.abort();
+    });
+    drop(rt);
+    // DENY: the reopened store has neither
+    let s = ConsoleStore::open(&d).unwrap();
+    assert_eq!(s.read(|e| e.live_package_sources().count()).unwrap(), 0);
+    assert!(source_audits(&s).is_empty());
+    drop(s);
+    // ALLOW: after the reopen a create writes the source and its C1 record
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        serve!(&d, console, ask, admin, server, c, addr);
+        let (st, body) = ask(req(
+            "POST",
+            PACKAGE_SOURCES_PATH,
+            &admin,
+            None,
+            Some(&doc()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let po = val(&body)["id"].as_str().unwrap().to_owned();
+        let audits = source_audits(console.store());
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(
+            (audits[0].0, audits[0].1.as_str(), audits[0].2, audits[0].4),
+            (1, po.as_str(), 34, true)
+        );
+        assert_eq!(
+            console
+                .store()
+                .read(|e| e.live_package_sources().count())
+                .unwrap(),
+            1
+        );
+        server.abort();
+    });
+    drop(rt);
+    // The on-disk oracle: the create's last batch is exactly the 0xC012 source frame (BATCH_START) and its 0xC00C v2
+    // C1 frame (BATCH_END), consecutive, so neither is ever applied without the other
+    let mut bytes = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let Decoded::Ok(f, len) = frame::decode(&bytes[at..]) else {
+            panic!("an intact journal decodes");
+        };
+        frames.push((at, f.record_type, f.payload_version, f.flags, f.seq));
+        at += len;
+    }
+    let [.., source, c1] = frames.as_slice() else {
+        panic!("too few frames: {frames:?}");
+    };
+    assert_eq!(
+        (source.1, source.3 & (FLAG_BATCH_START | FLAG_BATCH_END)),
+        (REC_PACKAGE_SOURCE, FLAG_BATCH_START),
+        "{frames:?}"
+    );
+    assert_eq!(
+        (c1.1, c1.2, c1.3 & (FLAG_BATCH_START | FLAG_BATCH_END), c1.4),
+        (REC_AUDIT, 2, FLAG_BATCH_END, source.4 + 1),
+        "{frames:?}"
+    );
+    // DENY (torn batch): a crash after the source's frame and before its C1 frame; the reopened store never applies
+    // the source alone, it refuses to open (the store's fail-closed replay rule)
+    bytes.truncate(c1.0);
+    std::fs::write(d.join(JOURNAL_FILE), &bytes).unwrap();
+    assert!(
+        matches!(
+            ConsoleStore::open(&d),
+            Err(ConsoleStoreError::Damaged("torn batch"))
+        ),
+        "a torn source batch was opened"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -617,6 +825,10 @@ fn the_32nd_source_is_created_and_the_33rd_is_over_the_limit() {
             val(&body)["items"].as_array().unwrap().len(),
             MAX_PACKAGE_SOURCES
         );
+        // AUDIT: the 32nd's C1 record only; the refused 33rd wrote none
+        let audits = source_audits(console.store());
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!((audits[0].0, audits[0].2), (1, 34));
         drop(console);
         server.abort();
     });

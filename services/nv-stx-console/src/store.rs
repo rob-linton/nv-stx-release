@@ -633,6 +633,13 @@ impl ConsoleStore {
         s.next_seq += 1;
     }
 
+    /// Swaps the journal's handle for a read-only one on `journal`, so the next batch's write fails as a disk would:
+    /// how a test fails a batch (the store is then broken until it is reopened).
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&self, journal: &std::path::Path) {
+        self.state.lock().unwrap().file = File::open(journal).unwrap();
+    }
+
     pub(crate) const fn console_id_bytes(&self) -> [u8; 16] {
         *self.identity.console_id.as_bytes()
     }

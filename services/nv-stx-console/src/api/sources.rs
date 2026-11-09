@@ -21,29 +21,30 @@
 //!   owned by the console's uid with mode 0600, and never reads it. No view, list, log or audit record carries the
 //!   name: views say `credential_set` only.
 //! - At most [`MAX_PACKAGE_SOURCES`] live sources (`ERR_LIMIT_EXCEEDED`); IDs come from the console CSPRNG.
-//! - Each write is one store batch with its interim `con.source.changed` audit record (R5, R6).
+//! - Each write is one store batch with its `con.source.changed` C1 audit record (R5, R6; nv-stx3's SEAM-18 owner
+//!   ruling of 9 November 2026), before the answer.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, err};
+use nv_stx_telemetry::audit::proto::{ConSourceChanged, audit_details::Details};
 use nv_stx_types::id::PackageSourceId;
 use serde::{Deserialize, Serialize};
 
 use super::enroll::{Items, json, now_ms, parse, store_answer};
 use super::grants::admit;
-use super::{Answer, Console, entropy};
+use super::{Answer, Console, audit, entropy};
 use crate::store::sources::{CredentialRef, PackageSource, SourceKind};
-use crate::store::{AuditRecord, Enrollment, Rec, TxnError};
+use crate::store::{Enrollment, Rec, TxnError};
 
 /// The collection.
 pub(crate) const PACKAGE_SOURCES_PATH: &str = "/v1/system/package-sources";
-/// The audit kind of every source write. Interim: written through the console store's `0xC00C` audit family until the
-/// console's SEAM-18 C1 path exists; reserved as kind 0x000B0013 for that move, with no `audit-kinds.v1.yaml` row yet.
-pub(crate) const AUDIT_SOURCE_CHANGED: &str = "con.source.changed";
+/// The audit kind of every source write: `con.source.changed` (0x000B0016), a C1 record in the source's store batch.
+pub(crate) use nv_stx_telemetry::audit::kinds::CON_SOURCE_CHANGED as AUDIT_SOURCE_CHANGED;
 /// Its shared audit action code.
-pub(crate) const AUDIT_SOURCE_CHANGED_ACTION: u16 = 34;
+pub(crate) const AUDIT_SOURCE_CHANGED_ACTION: u32 = 34;
 /// The most live sources a console holds (R4).
 pub(crate) const MAX_PACKAGE_SOURCES: usize = 32;
 /// `<state>/sources`.
@@ -300,20 +301,54 @@ fn view(s: &PackageSource) -> SourceView {
     }
 }
 
-/// The interim audit record of a write: the actor, and `<outcome>:<po>` (`created`, `updated` or `deleted`). Never the
-/// credential reference or any secret (R6).
-fn audit(actor: &str, po: &str, outcome: &str, at_unix_ms: u64) -> Rec {
-    Rec::Audit(AuditRecord {
-        kind: AUDIT_SOURCE_CHANGED.to_owned(),
-        at_unix_ms,
-        principal: Some(actor.to_owned()),
-        grant: None,
-        device_authorization: None,
-        node_id: None,
-        outcome: format!("{outcome}:{po}"),
-        target_principal: None,
-        action: Some(AUDIT_SOURCE_CHANGED_ACTION),
-    })
+/// A write's change: the closed code `ConSourceChanged.change` carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum Change {
+    Created = 1,
+    Updated = 2,
+    Deleted = 3,
+}
+
+/// The C1 record of a write: the administrator `who` as the actor, source `po` as the target (system scope,
+/// `package_source`), action 34 and details `ConSourceChanged` with the source ID and `change`. Identifiers and a code
+/// only: never the base URL, the allowed hosts, the credential reference or any secret (R6; SEAM-17 INV-MGT-13).
+/// `ERR_INTERNAL` when the ID, the draw or the encode fails: the caller writes nothing.
+fn audit(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now: u64,
+    who: audit::Who,
+    po: &str,
+    change: Change,
+) -> Result<Rec, ErrorCode> {
+    let po = *PackageSourceId::parse_text(po)
+        .map_err(|_| err::ERR_INTERNAL)?
+        .as_bytes();
+    audit::record(
+        e,
+        console_id,
+        now,
+        &audit::Draft {
+            kind: AUDIT_SOURCE_CHANGED,
+            action: AUDIT_SOURCE_CHANGED_ACTION,
+            who,
+            what: audit::What::PackageSource(po),
+            refused: None,
+            details: Some(Details::ConSourceChanged(ConSourceChanged {
+                source_id: po.to_vec(),
+                change: change as u32,
+            })),
+        },
+    )
+}
+
+/// The audit actor of `session`: the administrator in that session.
+fn who(session: &VerifiedSession) -> audit::Who {
+    audit::Who::Admin {
+        principal: *session.principal_id.as_bytes(),
+        session: Some(*session.session_id.as_bytes()),
+    }
 }
 
 type Done = Result<Result<PackageSource, TxnError<ErrorCode>>, tokio::task::JoinError>;
@@ -359,20 +394,23 @@ pub(crate) async fn create(
     {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
-    let (c, actor) = (Arc::clone(console), session.principal_id.to_text());
+    let (c, actor) = (Arc::clone(console), who(session));
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.live_package_sources().count() >= MAX_PACKAGE_SOURCES {
                 return Err(err::ERR_LIMIT_EXCEEDED);
             }
-            // SEAM-17 INV-MGT-07: the source and its audit record are one durable batch before the answer
-            Ok((
-                vec![
-                    Rec::Source(source.clone()),
-                    audit(&actor, &source.id, "created", now),
-                ],
-                source,
-            ))
+            // SEAM-17 INV-MGT-07, SEAM-18 INV-TEL-02: the source and its C1 audit record are one durable batch before
+            // the answer
+            let a = audit(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                actor,
+                &source.id,
+                Change::Created,
+            )?;
+            Ok((vec![Rec::Source(source.clone()), a], source))
         })
     })
     .await;
@@ -440,7 +478,7 @@ pub(crate) async fn update(
         }
     }
     let (c, po, if_match) = (Arc::clone(console), po.to_owned(), if_match.to_owned());
-    let (actor, now) = (session.principal_id.to_text(), now_ms());
+    let (actor, now) = (who(session), now_ms());
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(s) = e.package_source(&po) else {
@@ -478,13 +516,15 @@ pub(crate) async fn update(
             if unchanged {
                 return Ok((Vec::new(), s.clone()));
             }
-            Ok((
-                vec![
-                    Rec::Source(next.clone()),
-                    audit(&actor, &next.id, "updated", now),
-                ],
-                next,
-            ))
+            let a = audit(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                actor,
+                &next.id,
+                Change::Updated,
+            )?;
+            Ok((vec![Rec::Source(next.clone()), a], next))
         })
     })
     .await;
@@ -510,7 +550,7 @@ pub(crate) async fn delete(
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
     let (c, po, if_match) = (Arc::clone(console), po.to_owned(), if_match.to_owned());
-    let (actor, now) = (session.principal_id.to_text(), now_ms());
+    let (actor, now) = (who(session), now_ms());
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(s) = e.package_source(&po) else {
@@ -524,13 +564,15 @@ pub(crate) async fn delete(
                 deleted: true,
                 ..s.clone()
             };
-            Ok((
-                vec![
-                    Rec::Source(next.clone()),
-                    audit(&actor, &next.id, "deleted", now),
-                ],
-                next,
-            ))
+            let a = audit(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                actor,
+                &next.id,
+                Change::Deleted,
+            )?;
+            Ok((vec![Rec::Source(next.clone()), a], next))
         })
     })
     .await;
