@@ -5,14 +5,16 @@
 //! §3.15.4 (SEAM-06 0.2), and its reporting-mode [`time::Evaluator`] (§3.15.1-§3.15.3, §3.15.6); the lock identity
 //! digest ([`identity`], §3.5); the lock token ([`token`], §3.8); and the writer-lock record with its acquire,
 //! heartbeat, release, orphaning, reconcile and administrative-break transitions ([`writer`], §3.6-§3.7,
-//! §3.11-§3.12).
+//! §3.11-§3.12); and the `lock.changed` payload, [`LockChangeEvent`] ([`change`], §3.18).
 #![forbid(unsafe_code)]
 
+pub mod change;
 pub mod identity;
 pub mod time;
 pub mod token;
 pub mod writer;
 
+pub use change::{LockChangeEvent, LockTransition};
 pub use identity::LockIdentity;
 pub use token::{
     CheckedLockToken, LockToken, LockTokenHeader, LockTokenInvalid, LockTokenPayload, applies_to,

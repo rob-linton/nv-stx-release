@@ -383,6 +383,37 @@ impl KeyType for Len32 {
     }
 }
 
+/// Slice 3 step 2 (SEAM-06 §3.7 "acquire by anyone else"): the refusals of an acquire that `lk.writer_lock.acquire_denied`
+/// records, a lock another session holds in any of its held states. Every other refusal (a fence, a malformed record,
+/// a concealed bucket, a store fault) is not a denial of the lock and is not recorded as one.
+pub(crate) fn is_acquire_denial(code: nv_stx_errors::ErrorCode) -> bool {
+    use nv_stx_errors::lk;
+    code == lk::LK_LOCK_HELD || code == lk::LK_LOCK_ORPHANED || code == lk::LK_LOCK_RECOVERY_BLOCKED
+}
+
+/// Slice 3 step 2: the IDs one lock operation's `lock.changed` and `audit.required` events take (SEAM-02 0x0022 and
+/// 0x00A3), drawn from the kernel's CSPRNG; `None` when the entropy source fails, never a substitute (INV-DM-24).
+pub(crate) fn mint_event_ids(
+    entropy: &mut impl nv_stx_types::id::IdEntropy,
+) -> Option<nv_stx_object_io::pipeline::writer_lock_events::LockEventIds> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_types::id::{AuditEventKind, OutboxEventKind};
+    let mut outbox = || ids::mint::<Storage, OutboxEventKind>(entropy).ok();
+    let lock_changed = [outbox()?, outbox()?];
+    let audit_outbox = [outbox()?, outbox()?];
+    let audit = [
+        ids::mint::<Storage, AuditEventKind>(entropy).ok()?,
+        ids::mint::<Storage, AuditEventKind>(entropy).ok()?,
+    ];
+    Some(
+        nv_stx_object_io::pipeline::writer_lock_events::LockEventIds {
+            lock_changed,
+            audit_outbox,
+            audit,
+        },
+    )
+}
+
 /// The bed lock-token key of `scope` under ring member `key_id` (PILOT: SEAM-06 INV-LK-15 puts the `lock-token` ring in
 /// storage and the management host only; until SEAM-13 §3.19 delivers that ring, it is derived from the bed's
 /// `cp019-token-root` member by HKDF-SHA-256 with its own label and the namespace, so it is never the root's own key
@@ -555,5 +586,41 @@ mod tests {
         assert_eq!(*lock_token_key(&old, 1, &scope(2), false).unwrap(), *a);
         let gone = Ring(Zeroizing::new([7; 32]), RingKeyState::Retired);
         assert!(lock_token_key(&gone, 1, &scope(2), false).is_none());
+    }
+
+    /// Slice 3 step 2. ALLOW: an acquire refused because the lock is held, orphaned or recovery-blocked is an
+    /// `acquire_denied`. DENY: a fence, a stale token, a malformed record, a concealed bucket or a store fault is not.
+    /// The event IDs are six distinct fresh draws.
+    #[test]
+    fn acquire_denials_are_the_held_refusals_and_event_ids_are_fresh() {
+        use nv_stx_errors::{err, lk, md};
+        for c in [
+            lk::LK_LOCK_HELD,
+            lk::LK_LOCK_ORPHANED,
+            lk::LK_LOCK_RECOVERY_BLOCKED,
+        ] {
+            assert!(is_acquire_denial(c), "{c}");
+        }
+        for c in [
+            lk::LK_NAMESPACE_EPOCH_STALE,
+            lk::LK_FENCED,
+            lk::LK_UNSUPPORTED_RECORD,
+            err::ERR_CONCEALED_NOT_FOUND,
+            md::MD_QUORUM_UNAVAILABLE,
+        ] {
+            assert!(!is_acquire_denial(c), "{c}");
+        }
+        let mut entropy = super::super::entropy::OsEntropy::new();
+        let ids = mint_event_ids(&mut entropy).unwrap();
+        let mut all: Vec<[u8; 16]> = ids
+            .lock_changed
+            .iter()
+            .chain(ids.audit_outbox.iter())
+            .map(|i| *i.as_bytes())
+            .chain(ids.audit.iter().map(|i| *i.as_bytes()))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 6);
     }
 }

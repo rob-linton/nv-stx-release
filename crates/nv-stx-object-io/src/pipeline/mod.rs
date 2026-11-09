@@ -49,3 +49,4 @@ pub mod stage;
 pub mod tagging;
 pub mod write;
 pub mod writer_lock;
+pub mod writer_lock_events;

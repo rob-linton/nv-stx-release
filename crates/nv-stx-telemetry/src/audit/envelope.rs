@@ -301,6 +301,7 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
+        (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -370,6 +371,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
+        Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -872,6 +874,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::LkWriterLockBroken(b) => {
+            ensure(
+                (1..=1024).contains(&b.reason.len())
+                    && b.reason.bytes().all(|c| (0x20..=0x7E).contains(&c)),
+                "details.reason",
+            )?;
+            ensure(
+                b.expected_fencing_counter >= 1,
+                "details.expected_fencing_counter",
+            )
+        }
         Details::TelAuditRefusalCeilingReached(c) => ensure(c.ceiling >= 1, "details.ceiling"),
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {

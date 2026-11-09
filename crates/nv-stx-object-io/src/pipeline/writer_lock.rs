@@ -20,8 +20,11 @@
 //! session or owner that changed since is refused (§3.9 rows 4-8). Nothing here draws randomness: the acquire's
 //! session is the caller's.
 //!
+//! Slice 3 step 2: every state or ownership change also writes its `lock.changed` outbox event and its T1
+//! `lk.writer_lock.*` audit record in the same transaction ([`super::writer_lock_events`]); a heartbeat writes neither.
+//!
 //! Pilot scope: no lock-policy record exists yet, so the built-in §3.10 defaults apply (generation 1, a 10 s heartbeat
-//! interval, 60 s to orphan); the orphan sweeper job, `lock.changed` and the PUT/DELETE token check are owed.
+//! interval, 60 s to orphan); the orphan sweeper job and the PUT/DELETE token check are owed.
 
 use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_locks::time::UnixMillis;
@@ -51,6 +54,8 @@ use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, LockSessionId, 
 use nv_stx_types::name::ObjectKey;
 
 use super::publication::{PUBLISH_CONFLICT_RETRIES, bucket_accepts_writes};
+use super::writer_lock_events::{LockEventIds, changes, drafts};
+use nv_stx_locks::LockTransition;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.writer_lock";
 
@@ -81,6 +86,11 @@ pub struct LockRequest<'a> {
     pub commit_id: CommitId,
     /// A fresh storage-minted generation for the marker body, which names no object version.
     pub marker_generation: InternalGenerationId,
+    /// When the operation happens, for its events' `time_ns` and audit `occurred_unix_ns` (≥ 1); informational, never a
+    /// decision (SEAM-06 INV-LK-31).
+    pub occurred_at_ns: i64,
+    /// The IDs of the change's `lock.changed` and `audit.required` events (slice 3 step 2), kernel-minted by the caller.
+    pub events: LockEventIds,
 }
 
 /// Which transition, with what it needs.
@@ -124,6 +134,9 @@ pub enum LockOp<'a> {
     Break {
         /// The request's expected fencing counter (already equal to the capability's at admission).
         expected_counter: u64,
+        /// The request's reason (1..=1,024 printable ASCII bytes, checked at the lb and the worker), carried in the
+        /// break's `lock.changed` event.
+        reason: &'a str,
         /// The caller's observation of this lock, if it has one.
         observed: Option<Observed>,
     },
@@ -252,6 +265,8 @@ async fn attempt<T: GuardedTxn + Send>(
         .as_ref()
         .map(|v| to_record(&v.record, v.revision))
         .transpose()?;
+    // the use-site orphaning a reconcile or break applied first in this transaction (slice 3 step 2: its own change)
+    let mut orphaned: Option<WriterLockRecord> = None;
     let t: Transition = match op {
         LockOp::Acquire {
             session,
@@ -326,21 +341,26 @@ async fn attempt<T: GuardedTxn + Send>(
                 return Ok((t.record, false));
             }
             let base = orphaned_now(rec, *observed, req.now)?;
-            one_write(rec, reconcile(&base, &rr).map_err(|r| refuse(r.code()))?)?
+            let t = one_write(rec, reconcile(&base, &rr).map_err(|r| refuse(r.code()))?)?;
+            orphaned = Some(base);
+            t
         }
         LockOp::Break {
             expected_counter,
             observed,
+            ..
         } => {
             // a break of a key with no lock names a counter that is not current
             let Some(rec) = existing.as_ref() else {
                 return Err(refuse(nv_stx_errors::lk::LK_FENCED));
             };
             let base = orphaned_now(rec, *observed, req.now)?;
-            one_write(
+            let t = one_write(
                 rec,
                 break_lock(&base, *expected_counter, req.now).map_err(|r| refuse(r.code()))?,
-            )?
+            )?;
+            orphaned = Some(base);
+            t
         }
     };
     if !t.changed {
@@ -371,6 +391,24 @@ async fn attempt<T: GuardedTxn + Send>(
             },
             &WriterLockStateIndexEntry {},
         )?;
+    }
+    // SEAM-06 INV-LK-41: every state or ownership change writes its lock.changed event and its A1 lk.* audit record in
+    // this transaction, so the change and its record commit together or not at all; a heartbeat that only advances
+    // heartbeat_seq writes neither (§3.11, §3.18)
+    let (final_transition, reason) = match op {
+        LockOp::Acquire { .. } => (Some(LockTransition::Acquired), ""),
+        LockOp::Heartbeat { .. } => (None, ""),
+        LockOp::Release { .. } => (Some(LockTransition::Released), ""),
+        LockOp::Reconcile { .. } => (Some(LockTransition::Reconciled), ""),
+        LockOp::Break { reason, .. } => (Some(LockTransition::Broken), *reason),
+    };
+    if let Some(ft) = final_transition {
+        let evs = drafts(
+            req,
+            &changes(ft, existing.as_ref(), orphaned.as_ref(), &t.record),
+            reason,
+        )?;
+        txn.emit_all(evs).await?;
     }
     Ok((t.record, true))
 }

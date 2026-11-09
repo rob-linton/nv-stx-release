@@ -2381,9 +2381,11 @@ impl SessionExec {
         scope: NamespaceScope,
         received_at: Instant,
     ) -> proto::ResponseEnvelope {
+        use super::writer_lock::is_acquire_denial;
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
         use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe, writer_lock};
+        use nv_stx_object_io::pipeline::writer_lock_events::audit_acquire_denied;
         let replayed = self
             .host
             .replayed
@@ -2462,6 +2464,10 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // slice 3 step 2: the change's lock.changed and audit.required events
+        let Some(events) = super::writer_lock::mint_event_ids(&mut entropy) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         // an acquire's and a reconcile's new session: the active key it will be sealed under, a fresh CSPRNG session
         // and the replay digest of this request (the refusal is boxed: a ResponseEnvelope is large)
         let new_session = |entropy: &mut OsEntropy| {
@@ -2526,6 +2532,8 @@ impl SessionExec {
             // counter, which step 5 already matched with the capability's
             (px::WRITER_LOCK_OP_BREAK, None) => LockOp::Break {
                 expected_counter: t.expected_counter,
+                // validate_target checked it: 1..=1,024 printable ASCII bytes
+                reason: &t.reason,
                 observed,
             },
             // validate_target paired the token with the op; admission compared it with the binding
@@ -2540,6 +2548,12 @@ impl SessionExec {
             now: nv_stx_locks::time::UnixMillis::from_millis(0),
             commit_id,
             marker_generation,
+            // the events' advisory time (SEAM-03 §3.6.11 time_ns, SEAM-18 occurred_unix_ns ≥ 1): the bed clock, never a
+            // lock decision (SEAM-06 INV-LK-31)
+            occurred_at_ns: i64::try_from(crate::acceptor::bed_system_clock().0)
+                .map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+                .max(1),
+            events,
         };
         let done = match self
             .host
@@ -2568,6 +2582,19 @@ impl SessionExec {
                         Err(oe) => {
                             tracing::debug!(code = %oe.code(), "exec: the writer-lock observation read failed; orphaning waits");
                         }
+                    }
+                }
+                // SEAM-06 INV-LK-41: an acquire refused because another holds the lock is audited (A1, a refusal),
+                // after the refused transaction, best effort in this slice: the answer stays the denial whatever the
+                // audit write returns
+                if matches!(op, LockOp::Acquire { .. }) && is_acquire_denial(e.code()) {
+                    let audited = self.host.rt.block_on(audit_acquire_denied(
+                        self.host.meta.authority(),
+                        &req,
+                        e.code(),
+                    ));
+                    if let Err(ae) = audited {
+                        tracing::warn!(denied = %e.code(), code = %ae.code(), "exec: the lk.writer_lock.acquire_denied audit write failed; the denial stands");
                     }
                 }
                 return failure(status, &e);

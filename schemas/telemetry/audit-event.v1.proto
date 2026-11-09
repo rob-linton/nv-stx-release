@@ -294,6 +294,7 @@ message AuditDetails {
     MgtTrustUpdated mgt_trust_updated = 458760;                       // 0x00070008, SEAM-17
     MgtTrustReprovisioned mgt_trust_reprovisioned = 458761;           // 0x00070009, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
+    LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -458,6 +459,16 @@ message ConDelegationUpdated {
 // ruling D329g-R7). The group is the envelope's target; never its name.
 message ConDeviceGroupChanged {
   uint32 change = 1;                            // 1-3: 1 created, 2 renamed, 3 deleted
+}
+
+// --- SEAM-06 members ---
+
+// lk.writer_lock.broken: an administrative break of an orphaned writer lock (SEAM-06 §3.11, §3.19; the XO's ruling, 9
+// November 2026). The breaker is the envelope's actor and the bucket its target; never the key, a lock token, its
+// fingerprint or a hash of either.
+message LkWriterLockBroken {
+  string reason = 1;                            // 1-1,024 printable ASCII bytes (0x20-0x7E), the request's reason
+  uint64 expected_fencing_counter = 2;          // >= 1, the counter the break named (the record's before the break)
 }
 
 // --- SEAM-18 members ---
