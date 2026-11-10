@@ -1008,7 +1008,7 @@ impl PackageHost {
             Err(p) => p.into_inner(),
         };
         let binding = {
-            // SEAM-20 §3.16: an idempotency store that cannot be read runs nothing
+            // Per SEAM-20 §3.16, an idempotency store that cannot be read runs nothing
             let Ok(journal) = self.journal.lock() else {
                 return refuse(err::ERR_IDEMPOTENCY_STORE_UNAVAILABLE);
             };
@@ -1126,7 +1126,7 @@ impl PackageHost {
                 Ok(r) => r,
                 Err(c) => return refuse(c),
             };
-            // SEAM-20 §3.16: under the append's lock, the key is still unrecorded and the capacity holds
+            // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
             if let Err(e) = idem::admit(journal.frames(), &binding, now, NODE_CLOCK, record.2.len())
             {
                 return refuse(e.code());

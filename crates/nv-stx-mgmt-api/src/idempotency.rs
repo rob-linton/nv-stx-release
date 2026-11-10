@@ -204,14 +204,14 @@ fn bounded(s: &str, max: usize) -> bool {
 /// The rules every record obeys, checked by the decoder after parsing and by the encoder before writing, so the
 /// encoder never writes what the decoder refuses.
 fn check(rec: &IdempotencyRecord) -> Res<()> {
-    // SEAM-20 §3.16: 16-128 bytes of [A-Za-z0-9._~-]
+    // Per SEAM-20 §3.16, 16-128 bytes of [A-Za-z0-9._~-]
     if !nv_stx_errors::idempotency::valid_key(rec.key.as_bytes()) {
         return Err(rule("key is not 16..=128 bytes of [A-Za-z0-9._~-]"));
     }
     if !bounded(&rec.operation, MAX_OPERATION_BYTES) {
         return Err(rule("operation is not 1..=128 bytes"));
     }
-    // SEAM-20 §3.16: only committed outcomes are recorded; a refusal never is
+    // Per SEAM-20 §3.16, only committed outcomes are recorded; a refusal never is
     if !(200..=299).contains(&rec.http_status) {
         return Err(rule("http_status is not a 2xx"));
     }

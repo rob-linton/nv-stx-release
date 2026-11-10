@@ -127,7 +127,7 @@ pub(crate) enum Prior {
 }
 
 fn live(r: &IdempotencyRecord, now_ms: u64, clock: TimeQuality) -> bool {
-    // SEAM-20 §3.16: retention expiry never runs while the node's time is unqualified
+    // Per SEAM-20 §3.16, retention expiry never runs while the node's time is unqualified
     clock == TimeQuality::Unqualified || now_ms < r.expires_unix_ms
 }
 
@@ -223,13 +223,13 @@ pub(crate) fn admit(
     clock: TimeQuality,
     len: usize,
 ) -> Result<(), NotAdmitted> {
-    // SEAM-20 §3.16: concurrent first requests with one key: exactly one atomic write wins
+    // Per SEAM-20 §3.16, of concurrent first requests with one key exactly one atomic write wins
     match prior(frames, b, now_ms, clock) {
         Ok(Prior::Fresh) => {}
         Ok(_) => return Err(NotAdmitted::Recorded),
         Err(_) => return Err(NotAdmitted::Unreadable),
     }
-    // SEAM-20 §3.16: a node journal full of unexpired keys refuses new mutations (resource_exhausted)
+    // Per SEAM-20 §3.16, a node journal full of unexpired keys refuses new mutations (resource_exhausted)
     if !room(frames, now_ms, clock, len) {
         tracing::warn!(
             capacity_records = CAPACITY_RECORDS,
@@ -319,7 +319,7 @@ pub(crate) fn replay(r: &IdempotencyRecord, frames: &[Frame], render: Render<'_>
             match render(frames, link, r.etag.as_deref()) {
                 Some(b) if sha256(&b) == *d => b,
                 other => {
-                    // SEAM-20 §3.16: the record cannot be read back to its answer; nothing runs a second time
+                    // Per SEAM-20 §3.16, a record that cannot be read back to its answer runs nothing a second time
                     tracing::error!(
                         operation = %r.operation,
                         rendered = other.is_some(),

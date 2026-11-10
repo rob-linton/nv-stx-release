@@ -693,7 +693,7 @@ impl ConsoleHost {
         let refuse = |r: Refusal| Answer::Refused(r);
         let mut inner = self.lock();
         let (binding, node) = {
-            // SEAM-20 §3.16: an idempotency store that cannot be read runs nothing
+            // Per SEAM-20 §3.16, an idempotency store that cannot be read runs nothing
             let Ok(journal) = self.journal.lock() else {
                 return Err(refuse(Refusal::problem(
                     err::ERR_IDEMPOTENCY_STORE_UNAVAILABLE,
@@ -1039,7 +1039,7 @@ impl ConsoleHost {
             resource_id: Some(*r.binding_id.as_bytes()),
         };
         let record = idem::record(&r.binding, &outcome, r.audit_ref, now, NODE_CLOCK)?;
-        // SEAM-20 §3.16: under the append's lock, the key is still unrecorded and the capacity holds
+        // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
         idem::admit(
             journal.frames(),
             &r.binding,
@@ -1090,7 +1090,7 @@ impl ConsoleHost {
             );
             return Err(con::CON_OWNER_CONFLICT);
         }
-        // SEAM-20 §3.16: a node journal full of unexpired keys refuses new mutations before anything is written
+        // Per SEAM-20 §3.16, a node journal full of unexpired keys refuses new mutations before anything is written
         if !idem::room(
             journal.frames(),
             self.now_unix_ms(),
