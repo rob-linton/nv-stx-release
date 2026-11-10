@@ -77,6 +77,8 @@
 //!   which the token file is removed whatever the answer. A password is never an argument.
 //! - Output and exit codes are the node grammar's (SEAM-20 §3.26): 0 for a 2xx, a problem by its kind and effect, 13
 //!   when no verified connection was made, 2 for usage.
+//! - `console dev os-actions report|list <ds>` (WP-D1-04, [`dev_os_actions`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/os-actions` records.
 
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -181,6 +183,8 @@ pub(crate) enum ConsoleCommand {
         /// The approval's reason.
         reason: String,
     },
+    /// `console dev os-actions …` (WP-D1-04; [`dev_os_actions`]).
+    DevOsActions(dev_os_actions::DevOsActionsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
     /// `console trust show|set` (WP-D3-29 task 4, [`trust`]).
@@ -439,8 +443,9 @@ pub(crate) fn parse_argv_with(
                         .to_owned(),
                 );
             }
-            // `console dev sessions create`'s options; `--card` and `--endpoint-allow` repeat
-            _ if dev_sessions::FLAGS.contains(&a) => {
+            // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both
+            // `dev sessions create` and `dev os-actions report`): each verb's parser takes its own and refuses the rest
+            _ if dev_sessions::FLAGS.contains(&a) || dev_os_actions::FLAGS.contains(&a) => {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
                 continue;
@@ -505,6 +510,13 @@ pub(crate) fn parse_argv_with(
                 dev_flags.push(("--ttl", t));
             }
             ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "os-actions", rest @ ..] => {
+            // `--action` is also `deploy`'s flag and the scan above filed it there; `report` takes it here
+            if let Some(a) = action.take() {
+                dev_flags.push(("--action", a));
+            }
+            ConsoleCommand::DevOsActions(dev_os_actions::parse(rest, &dev_flags)?)
         }
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
         ["console", "devices", "revoke", id] => {
@@ -615,8 +627,8 @@ pub(crate) fn parse_argv_with(
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
                  stage|core_upgrade] [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation>`, `console dev sessions \
-                 create|list|show|stop`, `login --username <name> [--password-file <path>]` and `logout`; node verbs \
-                 need node authority"
+                 create|list|show|stop`, `console dev os-actions report|list`, `login --username <name> \
+                 [--password-file <path>]` and `logout`; node verbs need node authority"
                     .to_owned(),
             );
         }
@@ -630,9 +642,14 @@ pub(crate) fn parse_argv_with(
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
     if let (Some((f, _)), false) = (
         dev_flags.first(),
-        matches!(command, ConsoleCommand::DevSessions(_)),
+        matches!(
+            command,
+            ConsoleCommand::DevSessions(_) | ConsoleCommand::DevOsActions(_)
+        ),
     ) {
-        return Err(format!("{f} belongs to `console dev sessions create` only"));
+        return Err(format!(
+            "{f} belongs to `console dev sessions create` or `console dev os-actions report` only"
+        ));
     }
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
         return Err("--username belongs to `login` only".to_owned());
@@ -1055,6 +1072,9 @@ pub(crate) fn run(
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
             Some(Decision::Deny { reason }),
         ),
+        ConsoleCommand::DevOsActions(d) => {
+            return dev_os_actions::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
         ConsoleCommand::Trust(t) => return trust::run(c, t, &host, token.as_deref(), out, err),
         ConsoleCommand::DevicesSet(s) => {
@@ -1165,6 +1185,7 @@ pub(crate) fn run(
 
 mod admins;
 mod cache;
+mod dev_os_actions;
 mod dev_sessions;
 mod devices_set;
 mod grant_writes;
