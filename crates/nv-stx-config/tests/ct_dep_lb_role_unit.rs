@@ -227,6 +227,8 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
             })
             .collect();
     let want = [
+        // S1.23 P11: the catalog floor file's directory (`[metadata] catalog_floor`)
+        ("/var/lib/nv-stx/lb", "0700", "nvstx-lb", "nvstx-lb"),
         ("/var/lib/nv-stx/keys/lb", "0700", "nvstx-lb", "nvstx-lb"),
         (
             "/var/lib/nv-stx/producers/nvstx-lb",

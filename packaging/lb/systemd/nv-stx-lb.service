@@ -40,7 +40,9 @@ ProtectSystem=strict
 # its service and endpoint keys, its producer epoch counter and the supervisor socket directory the agent connects to
 # (§3.7, §3.9); no spool path (OD-DEP-36). The storage socket directory /run/nv-stx/storage is storage's, group
 # nvstx-lb, and is only connected to
-ReadWritePaths=/var/lib/nv-stx/keys/lb /var/lib/nv-stx/producers/nvstx-lb /run/nv-stx/supervisor/lb
+# /var/lib/nv-stx/lb is the lb's state directory (as /var/lib/nv-stx/storage is storage's): the signed catalog's floor
+# file (`[metadata] catalog_floor`, S1.23 P11; SEAM-13 INV-ID-12), never a key or a customer record
+ReadWritePaths=/var/lib/nv-stx/lb /var/lib/nv-stx/keys/lb /var/lib/nv-stx/producers/nvstx-lb /run/nv-stx/supervisor/lb
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
