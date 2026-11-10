@@ -719,7 +719,7 @@ impl FrontInputs {
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
-            clock: Some(self.clock),
+            clock: Some(pipeline::HeadClock::Bed(self.clock)),
             meta,
             policy_cache: pipeline::authz::PolicyCache::default(),
             bucket_hints: pipeline::authz::BucketHints::default(),

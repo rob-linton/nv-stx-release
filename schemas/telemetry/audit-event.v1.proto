@@ -305,6 +305,7 @@ message AuditDetails {
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
     ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
+    ConAdminRoleChanged con_admin_role_changed = 720910;              // 0x000B000E, SEAM-23
     ConDeviceGroupChanged con_device_group_changed = 720914;          // 0x000B0012, SEAM-23
     ConSourceChanged con_source_changed = 720915;                     // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
@@ -480,6 +481,17 @@ message ConDeviceGroupChanged {
 message ConSourceChanged {
   bytes source_id = 1;                          // 16 B, the PackageSourceId (`po`)
   uint32 change = 2;                            // 1-3: 1 created, 2 updated, 3 deleted
+}
+
+// con.admin.role_changed: an administrator created a console administrator with a role or changed one's role (SEAM-23
+// §11 presets; WP-D1-01 T3; nv-stx3's shape, 9 November 2026). Role codes are the console store's 0xC002 role byte
+// (1 console.admin, 2 console.read-only). IDs and codes only: never a login, password, verifier, session or credential.
+message ConAdminRoleChanged {
+  bytes actor = 1;                              // 16 B, the acting administrator's PrincipalId
+  bytes target = 2;                             // 16 B, the administrator changed (PrincipalId)
+  optional uint32 from_role = 3;                // 1-255, the stored role code before; absent on a create
+  optional uint32 to_role = 4;                  // 1-2, the role set, never from_role; absent only on a remove (none
+                                                // yet), so never both absent
 }
 
 // --- SEAM-18 members ---

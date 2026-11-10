@@ -667,7 +667,16 @@ async fn run(
                 Ok(())
             }
             Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, &mut dues, c, depth).await,
-            Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
+            Wake::Frame(p) => {
+                let fed = frame(&mut r.conn, &mut routes, p).await;
+                if fed.is_ok() {
+                    // storage's next packet (a stream's next window) or the client's next request is likely soon: the
+                    // receive polls briefly instead of parking, which keeps this worker out of C6 for either (the
+                    // Dispatch window's tail, bounded the same way; ab36, XO 9 November 2026)
+                    r.conn.sock.arm_tail();
+                }
+                fed
+            }
             Wake::Tick => {
                 let now = r.conn.now();
                 // a packet received from storage since the last tick is a frame received for liveness, even
