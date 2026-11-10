@@ -351,34 +351,58 @@ pub(crate) fn open_presented(
 /// active no one-sync PUT of its key is answered anywhere (each reads the lock in its permit view), so there is nothing
 /// to drain; a heartbeat held up by a busy bucket elsewhere would only orphan a live lock.
 ///
-/// `holders` are the bed's record holders (`BedConfigSource::holder_nodes`); `deadline` is the request's.
+/// `holders` are the bed's record holders (`BedConfigSource::holder_nodes`); `own` is this node's service identity (the
+/// issuer's node), never its window: a node with no window of its own (two-sync at its start, or one-sync off, so no
+/// `BenchAck` or no window) still runs steps 3 and 4 against the others, skipping only its own barrier half (pilot
+/// review HIGH-1: the other nodes' answered one-sync PUTs are not this node's to see). `deadline` is the request's.
 ///
 /// # Errors
 /// - `MD_AUTHORITY_UNAVAILABLE` (retryable 503, nothing written): an answered PUT of the key on this node did not settle,
 ///   or another node's window did not clear the bucket (a node down, its replay pending, or still writing the bucket)
-///   within the bound. A lock is never changed over pendings it could not see settle.
+///   within the bound, or there is more than one holder and this node's identity is unknown. A lock is never changed
+///   over pendings it could not see settle.
 /// - The transaction's own errors, unchanged.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lock_change<Md: MetadataAuthority>(
     authority: &Md,
     rt: &tokio::runtime::Handle,
     bench: Option<&Arc<super::bench_ack::BenchAck>>,
     holders: &[nv_stx_types::id::NodeId],
+    own: Option<nv_stx_types::id::NodeId>,
     deadline: Deadline,
     req: LockRequest<'_>,
     op: &LockOp<'_>,
 ) -> Result<LockOutcome, NvStxError> {
     let cross = match op {
         LockOp::Heartbeat { .. } => None,
-        LockOp::Acquire { .. } | LockOp::Release { .. } => {
-            bench.and_then(|ack| super::bench_ack::lock_window(ack, holders).map(|w| (ack, w)))
-        }
+        LockOp::Acquire { .. } | LockOp::Release { .. } => match own {
+            Some(own) => super::bench_ack::lock_window(own, holders),
+            // SEAM-06 INV-LK-04 (fail closed): with more than one holder a node that cannot name itself cannot tell the
+            // others apart, so it never changes a lock over their unseen pendings
+            None if holders.len() > 1 => {
+                tracing::error!(
+                    holders = holders.len(),
+                    "exec: a writer-lock change on a multi-node bed with no node identity; refused as unavailable"
+                );
+                return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+            }
+            None => None,
+        },
     };
     let (bucket, key) = (req.bucket, req.key);
     let fenced = super::serve::fenced_lock_txn(bench, bucket, key, deadline, || match &cross {
-        Some((ack, (own, others))) => {
-            drain_and_change(authority, rt, ack, *own, others, deadline, &req, op)
-        }
-        // one storage node (no window), or a heartbeat: the transaction alone, no window row read (PRESERVE)
+        // SEAM-06 INV-LK-04: every other holder is drained, whether or not this node keeps a window (review HIGH-1)
+        Some((own, others)) => drain_and_change(
+            authority,
+            rt,
+            bench.map(|a| &**a),
+            *own,
+            others,
+            deadline,
+            &req,
+            op,
+        ),
+        // one storage node, or a heartbeat: the transaction alone, no window row read (PRESERVE)
         None => rt.block_on(writer_lock(authority, &req, op)),
     });
     match fenced {
@@ -393,12 +417,13 @@ pub(crate) fn lock_change<Md: MetadataAuthority>(
     }
 }
 
-/// [`lock_change`] steps 2 to 4 (the local fence is held by the caller).
+/// [`lock_change`] steps 2 to 4 (the local fence is held by the caller). With no `ack` (one-sync off on this node) the
+/// barrier half has no window to read and passes; the guarded transaction and its retries still drain the others.
 #[allow(clippy::too_many_arguments)]
 fn drain_and_change<Md: MetadataAuthority>(
     authority: &Md,
     rt: &tokio::runtime::Handle,
-    ack: &super::bench_ack::BenchAck,
+    ack: Option<&super::bench_ack::BenchAck>,
     own: nv_stx_types::id::NodeId,
     others: &[nv_stx_types::id::NodeId],
     deadline: Deadline,
@@ -421,7 +446,9 @@ fn drain_and_change<Md: MetadataAuthority>(
         rounds = rounds.saturating_add(1);
         let left = bound.saturating_sub(started.elapsed());
         // q90 Q3: every other node's answered PUTs of the bucket are published past this arrival
-        if !super::bench_ack::cross_node_barrier_within(ack, &scope, req.bucket, left) {
+        if !ack.is_none_or(|ack| {
+            super::bench_ack::cross_node_barrier_within(ack, &scope, req.bucket, left)
+        }) {
             tracing::warn!(
                 rounds,
                 bound_ms = bound.as_millis(),

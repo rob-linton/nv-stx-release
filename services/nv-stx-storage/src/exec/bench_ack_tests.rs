@@ -110,7 +110,8 @@ fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
         assert!(cluster_window(true, usize::from(n)));
         let ack = windowed();
         let holders: Vec<_> = (1..=n).map(node).collect();
-        let (own, others) = lock_window(&ack, &holders).expect("a lock change drains the others");
+        let (own, others) =
+            lock_window(node(1), &holders).expect("a lock change drains the others");
         assert_eq!(own, node(1));
         assert_eq!(others, (2..=n).map(node).collect::<Vec<_>>());
         assert!(
@@ -118,15 +119,12 @@ fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
             "{n} holders: one-sync kept"
         );
     }
-    let alone = object_meta_gate(None, true).expect("on");
-    assert!(
-        lock_window(&alone, &[node(1), node(2)]).is_none(),
-        "no window"
-    );
-    assert!(
-        lock_window(&windowed(), &[node(1)]).is_none(),
-        "only this node"
-    );
+    // DENY (review HIGH-1): the drain set is the node's identity against the holders, never its window, so a node
+    // with no window of its own (two-sync at its start, or one-sync off) still drains the others
+    let (own, others) =
+        lock_window(node(1), &[node(1), node(2)]).expect("no window still drains the others");
+    assert_eq!((own, others), (node(1), vec![node(2)]));
+    assert!(lock_window(node(1), &[node(1)]).is_none(), "only this node");
 }
 
 /// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with

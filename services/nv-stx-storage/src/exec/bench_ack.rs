@@ -1019,14 +1019,15 @@ pub(crate) fn cross_node_barrier_within(
         .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
 }
 
-/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` without
-/// a window (one storage node, or two-sync) or with no other holder, where the change is the local fence and the
-/// transaction alone (no barrier, no window row read).
+/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
+/// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
+/// window row read). `own` is this node's service identity, never its window: a node with no window of its own
+/// (two-sync at its start, or one-sync off) still drains the others, whose answered one-sync PUTs it cannot see
+/// (pilot review HIGH-1).
 pub(crate) fn lock_window(
-    ack: &BenchAck,
+    own: nv_stx_types::id::NodeId,
     holders: &[nv_stx_types::id::NodeId],
 ) -> Option<(nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>)> {
-    let own = ack.window.get()?.node();
     let others: Vec<_> = holders.iter().copied().filter(|n| *n != own).collect();
     (!others.is_empty()).then_some((own, others))
 }

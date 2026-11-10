@@ -2539,11 +2539,15 @@ impl SessionExec {
         };
         // S6.25 slices 1 and 2b: the local fence, the cross-node barrier and the transaction's window check, in one place
         let holders = self.host.source.source().holder_nodes();
+        // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
+        let own =
+            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
         let done = match super::writer_lock::lock_change(
             self.host.meta.authority(),
             &self.host.rt,
             self.host.bench.as_ref(),
             &holders,
+            own,
             admitted.ctx.deadline(),
             req,
             &op,

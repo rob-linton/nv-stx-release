@@ -6696,6 +6696,35 @@ mod bed_rerun {
                 Result<nv_stx_object_io::pipeline::writer_lock::LockOutcome, NvStxError>,
                 Duration,
             ) {
+                s625_change_as(
+                    mem,
+                    ctx,
+                    key,
+                    ack,
+                    holders,
+                    Some(s625_node(1)),
+                    within,
+                    op,
+                    commit,
+                )
+            }
+
+            /// [`s625_change`] as the node `own` (`None`: a node that cannot name itself).
+            #[allow(clippy::too_many_arguments)]
+            fn s625_change_as(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                key: &nv_stx_types::name::ObjectKey,
+                ack: Option<&Arc<BenchAck>>,
+                holders: &[nv_stx_types::id::NodeId],
+                own: Option<nv_stx_types::id::NodeId>,
+                within: Duration,
+                op: &nv_stx_object_io::pipeline::writer_lock::LockOp<'_>,
+                commit: u8,
+            ) -> (
+                Result<nv_stx_object_io::pipeline::writer_lock::LockOutcome, NvStxError>,
+                Duration,
+            ) {
                 use nv_stx_object_io::pipeline::writer_lock::LockRequest;
                 let rt = timed_runtime();
                 s625_seed_bucket(mem, ctx, &rt);
@@ -6715,6 +6744,7 @@ mod bed_rerun {
                     rt.handle(),
                     ack,
                     holders,
+                    own,
                     nv_stx_errors::Deadline::after(began, within),
                     req,
                     op,
@@ -6962,6 +6992,79 @@ mod bed_rerun {
             }
 
             /// S6.25 slice 2b PRESERVE: a node that settles within the bound is waited for, then the change commits.
+            /// Pilot review HIGH-1. DENY: a node with no window of its own still drains the others. Node 1 serves the
+            /// acquire with one-sync off (no `BenchAck`), or with a `BenchAck` that never got a window (two-sync at its
+            /// start); node 2 lists the bucket (an answered one-sync PUT there, unpublished): the acquire is refused
+            /// 503 `MD_AUTHORITY_UNAVAILABLE` within its bound with no lock record, never committed over node 2's
+            /// pending. A node that cannot name itself is refused the same way, at once. PRESERVE: once node 2 lists
+            /// nothing, the same windowless node acquires.
+            #[test]
+            fn s625_2b_a_node_without_its_own_window_still_drains_the_others() {
+                let rt = timed_runtime();
+                let md = Arc::new(Outbox::default());
+                let ctx = s625_ctx();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let holders = [s625_node(1), s625_node(2)];
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                let two_sync = crate::exec::bench_ack::object_meta_gate(None, true).expect("on");
+                for (what, ack) in [
+                    ("one-sync off", None),
+                    ("two-sync, no window", Some(&two_sync)),
+                ] {
+                    let (out, took) = s625_change(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        ack,
+                        &holders,
+                        Duration::from_millis(400),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    let e = out.expect_err(what);
+                    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE, "{what}");
+                    assert!(
+                        took >= Duration::from_millis(250) && took < Duration::from_secs(2),
+                        "{what}: bounded by the deadline: {took:?}"
+                    );
+                    assert!(
+                        s625_lock_record(&md.mem, &ctx, &key).is_none(),
+                        "{what}: nothing written"
+                    );
+                }
+                let (out, took) = s625_change_as(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    None,
+                    &holders,
+                    None,
+                    Duration::from_secs(30),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                assert_eq!(
+                    out.expect_err("no identity").code(),
+                    md::MD_AUTHORITY_UNAVAILABLE
+                );
+                assert!(took < Duration::from_secs(1), "refused at once: {took:?}");
+                assert!(s625_lock_record(&md.mem, &ctx, &key).is_none());
+                // PRESERVE: node 2 settled (lists nothing), the windowless node acquires
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[], 6);
+                let (out, _) = s625_change(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    None,
+                    &holders,
+                    Duration::from_secs(3),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                out.expect("acquired once node 2 lists nothing");
+                assert!(s625_lock_record(&md.mem, &ctx, &key).is_some());
+            }
+
             /// Node 2 lists the bucket; 300 ms later its writer rewrites the row without it. The acquire through
             /// `lock_change` (deadline 3 s) commits after that, not before.
             #[test]
