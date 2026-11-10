@@ -7,6 +7,8 @@
 //! the `TrustedTime` trait land with WP-M0-18's evaluator work.
 
 mod evaluator;
+// §3.15.4 step 6, the peer check (TrustedTime T2)
+pub mod peers;
 
 use core::num::NonZeroU64;
 
