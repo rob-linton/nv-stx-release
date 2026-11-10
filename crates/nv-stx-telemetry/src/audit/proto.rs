@@ -742,8 +742,8 @@ pub struct DepUpgradePlanned {
     pub to_digest: Vec<u8>,
 }
 
-/// `DepUpgradeStarted` (SEAM-19 §3.18.1, `POST /v1/system/upgrades/{upgrade_id}/start`): identifiers, digests and the
-/// drain flag only.
+/// `DepUpgradeStarted` (SEAM-19 §3.18.1, `POST /v1/system/upgrades/{upgrade_id}/start`, or the local verb
+/// `local.core.update`): identifiers, digests and the drain flag only.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DepUpgradeStarted {
     /// Required.

@@ -512,7 +512,10 @@ arch_source    = "ADMIN §9.5 L336, L344 (disable sequence, production-ineligibl
 # record. Each is written by the agent in the batch of that record, before the 2xx. Actor the node.admin principal
 # (or the binding's console delegate over the channel, origin console_channel); target and operation the upgrade's
 # OperationId; the mode stamp is the node's mode at the plan or start; details the IDs, digests and (start) the drain
-# flag only. A refused plan or start, and a replay under the same Idempotency-Key, write nothing.
+# flag only. A refused plan or start, and a replay under the same Idempotency-Key, write nothing. The local verb
+# (`nv-stxctl core update`, POST /local/v1/core/update on agent.admin.local) plans and starts in one call and journals
+# one 0x8041 `started` record, so it writes one `dep.upgrade.started` only: action 79 (`local.core.update`, not a
+# route-registry row), actor node-root (uid 0, the peer's gid and pid), origin local_socket, no request ID.
 [[kind]]
 code           = 0x000A0009
 name           = "dep.upgrade.planned"

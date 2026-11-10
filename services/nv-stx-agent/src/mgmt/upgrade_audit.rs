@@ -15,6 +15,18 @@
 //! - A refusal (validation, a conflict, a failing check, including a start journalled `failed_before_boundary`) and a
 //!   replay under the same `Idempotency-Key` write no event (the `mgt.trust.updated` pattern).
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
+//!
+//! The local verb (`nv-stxctl core update`, `POST /local/v1/core/update` on `agent.admin.local`, [`Asker::LocalRoot`];
+//! #upgrade-audit review LOW-1): it plans and starts in one call, so its one `0x8041` record is `started` (no
+//! `planned` record is journalled; [`crate::mgmt::package::PackageHost::start_core_update`]) and it writes ONE
+//! `dep.upgrade.started` event, in that record's batch, before the 202. No `dep.upgrade.planned` is written for it.
+//! - Actor: node-root, the kernel's peer (`uid` 0 and the caller's `gid` and `pid` from `SO_PEERCRED`; SEAM-17
+//!   OD-MGT-13), as `mgt.trust.reprovisioned` records it; origin `local_socket`; action 79 = `local.core.update` (the
+//!   next free MGT audit_code; not a route-registry row, like `local.trust.reprovision`'s 12; the SEAM-17 §3.2 row is
+//!   owed by the seam owner). The socket mints no request ID for a success, so `request_id` is empty, as in the
+//!   reprovision record. The 202 names the upgrade, so `accepted_async` is set.
+//! - A refusal, a failing check journalled `failed_before_boundary` included, writes no event; a refused (non-root)
+//!   peer keeps its `dev.mode.refused` record (`unrouted`), as the reprovision route's.
 
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::upgrade_record::{CoreUpgradeRecord, Drain, StateCode};
@@ -35,6 +47,11 @@ use crate::mgmt::listener::OsEntropy;
 pub(crate) const ACTION_UPGRADES_CREATE: u32 = 77;
 /// `action` of `dep.upgrade.started`: SEAM-17's MGT audit_code 78, `system.upgrades.start`.
 pub(crate) const ACTION_UPGRADES_START: u32 = 78;
+/// `action` of the local verb's `dep.upgrade.started`: MGT audit_code 79, `local.core.update` (the next free code;
+/// not a registry row, as `local.trust.reprovision`'s 12; the SEAM-17 §3.2 row is owed by the seam owner).
+pub(crate) const ACTION_LOCAL_CORE_UPDATE: u32 = 79;
+/// The local verb's operation name (`details.common.operation_name`).
+const LOCAL_OPERATION: &str = "local.core.update";
 /// The target's `resource_kind` (SEAM-17 §3.15 `core_upgrade`).
 pub(crate) const RESOURCE_KIND: &str = "core_upgrade";
 /// The actor's realm: the agent's local accounts.
@@ -59,34 +76,50 @@ pub(crate) struct UpgradeActor {
     pub(crate) request: RequestId,
 }
 
-/// The kind, action and operation name of `record`'s state: `planned` or `started`, else `None` (no event).
-fn step(record: &CoreUpgradeRecord) -> Option<(u32, u32, &'static str)> {
-    match record.state {
-        StateCode::Planned => Some((
+/// Who journalled an upgrade record: a route's caller, or node-root through the local verb.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Asker<'a> {
+    /// `POST /v1/system/upgrades` or its `/start`, on `agent.mgmt` or over the console channel.
+    Route(&'a UpgradeActor),
+    /// `POST /local/v1/core/update` on `agent.admin.local`: node-root (uid 0) with the peer's `gid` and `pid`.
+    LocalRoot { gid: u32, pid: u32 },
+}
+
+/// The kind, action and operation name of `record`'s state as `by` asked for it: a route's `planned` or `started`, or
+/// the local verb's `started`; else `None` (no event).
+fn step(record: &CoreUpgradeRecord, by: Asker<'_>) -> Option<(u32, u32, &'static str)> {
+    match (by, record.state) {
+        (Asker::Route(_), StateCode::Planned) => Some((
             DEP_UPGRADE_PLANNED,
             ACTION_UPGRADES_CREATE,
             "system.upgrades.create",
         )),
-        StateCode::Started => Some((
+        (Asker::Route(_), StateCode::Started) => Some((
             DEP_UPGRADE_STARTED,
             ACTION_UPGRADES_START,
             "system.upgrades.start",
+        )),
+        // the local verb plans and starts in one call: its one record is `started` (module doc)
+        (Asker::LocalRoot { .. }, StateCode::Started) => Some((
+            DEP_UPGRADE_STARTED,
+            ACTION_LOCAL_CORE_UPDATE,
+            LOCAL_OPERATION,
         )),
         _ => None,
     }
 }
 
 /// The event of `by` journalling `record` (its state `planned` or `started`) on `node` at `occurred_unix_ns` in `mode`,
-/// unencoded; `None` for any other state.
+/// unencoded; `None` for any other state, and for a local `planned`.
 pub(crate) fn event(
     event_id: [u8; 16],
     node: [u8; 16],
     occurred_unix_ns: i64,
-    by: &UpgradeActor,
+    by: Asker<'_>,
     record: &CoreUpgradeRecord,
     mode: ModeState,
 ) -> Option<AuditEvent> {
-    let (kind_code, action, operation) = step(record)?;
+    let (kind_code, action, operation) = step(record, by)?;
     let scope = TelemetryScope {
         kind: proto::ScopeKind::Node as i32,
         node_id: node.to_vec(),
@@ -94,13 +127,21 @@ pub(crate) fn event(
     };
     let started = record.state == StateCode::Started;
     let common = proto::MgtCommon {
-        origin: match by.origin {
-            Origin::Node => proto::MgtOrigin::HttpNode,
-            Origin::Channel => proto::MgtOrigin::ConsoleChannel,
+        origin: match by {
+            Asker::Route(UpgradeActor {
+                origin: Origin::Node,
+                ..
+            }) => proto::MgtOrigin::HttpNode,
+            Asker::Route(UpgradeActor {
+                origin: Origin::Channel,
+                ..
+            }) => proto::MgtOrigin::ConsoleChannel,
+            Asker::LocalRoot { .. } => proto::MgtOrigin::LocalSocket,
         } as i32,
         operation_name: operation.into(),
         route_registry_version: 1,
-        // the start's 202 names the upgrade as its operation (SEAM-17 §3.23); the plan's 201 is the resource
+        // the start's 202 names the upgrade as its operation (SEAM-17 §3.23), as does the local verb's; the plan's 201
+        // is the resource
         accepted_async: started,
     };
     let upgrade_id = record.upgrade_id.as_bytes().to_vec();
@@ -153,11 +194,20 @@ pub(crate) fn event(
             })),
         }),
         actor: Some(proto::Actor {
-            actor: Some(ActorForm::Principal(proto::PrincipalActor {
-                principal_id: by.principal.as_bytes().to_vec(),
-                realm: REALM.into(),
-                ..Default::default()
-            })),
+            actor: Some(match by {
+                Asker::Route(r) => ActorForm::Principal(proto::PrincipalActor {
+                    principal_id: r.principal.as_bytes().to_vec(),
+                    realm: REALM.into(),
+                    ..Default::default()
+                }),
+                // SEAM-17 OD-MGT-13: the actor is the kernel's peer, uid 0 = node-root (as mgt.trust.reprovisioned)
+                Asker::LocalRoot { gid, pid } => ActorForm::NodeRoot(proto::NodeRootActor {
+                    uid: 0,
+                    gid,
+                    pid,
+                    ..Default::default()
+                }),
+            }),
         }),
         target: Some(proto::AuditTarget {
             scope: Some(scope),
@@ -168,7 +218,11 @@ pub(crate) fn event(
         outcome: Some(proto::AuditOutcome {
             outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
         }),
-        request_id: by.request.as_bytes().to_vec(),
+        // the local socket mints no request ID for a success (as the reprovision record)
+        request_id: match by {
+            Asker::Route(r) => r.request.as_bytes().to_vec(),
+            Asker::LocalRoot { .. } => Vec::new(),
+        },
         operation_id: upgrade_id,
         claim_class: proto::ClaimClass::RuntimeObserved as i32,
         mode: Some(proto::ModeStamp { mode: Some(stamp) }),
@@ -187,7 +241,7 @@ pub(crate) fn event(
 pub(crate) fn audit_record(
     node: [u8; 16],
     occurred_unix_ns: i64,
-    by: &UpgradeActor,
+    by: Asker<'_>,
     record: &CoreUpgradeRecord,
     mode: ModeState,
 ) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {

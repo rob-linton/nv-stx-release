@@ -409,8 +409,9 @@ message DepUpgradePlanned {
   bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
 }
 
-// dep.upgrade.started: POST /v1/system/upgrades/{upgrade_id}/start journalled the upgrade's 0x8041 started record, in
-// the same batch, before the updater request is queued.
+// dep.upgrade.started: POST /v1/system/upgrades/{upgrade_id}/start, or the local verb POST /local/v1/core/update
+// (local.core.update, which plans and starts in one call), journalled the upgrade's 0x8041 started record, in the same
+// batch, before the updater request is queued.
 message DepUpgradeStarted {
   MgtCommon common = 1;                         // required
   bytes upgrade_id = 2;                         // 16 B, the upgrade's OperationId (op), 0x8041 key 1

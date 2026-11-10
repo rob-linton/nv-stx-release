@@ -1194,3 +1194,213 @@ fn a_journal_io_error_on_plan_or_start_is_outcome_unknown() {
         CoreUpdateRefusal::Code(tel::TEL_AUDIT_RESERVE_FULL)
     );
 }
+
+// ------------------------------------------------------- upgrade-audit review LOW-1: the local `core update` verb
+
+/// The updater requests queued under `d`, parsed.
+fn requests(d: &Path) -> Vec<nv_stx_config::core_update::CoreUpdateRequest> {
+    fs::read_dir(d.join("queue"))
+        .unwrap()
+        .map(|e| {
+            nv_stx_config::core_update::CoreUpdateRequest::parse(
+                &fs::read(e.unwrap().path()).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// The journal frame at `seq`.
+fn frame_at(h: &Arc<ClaimHost>, seq: u64) -> nv_stx_journal::frame::Frame {
+    journal_frames(h)
+        .into_iter()
+        .find(|f| f.seq == seq)
+        .unwrap_or_else(|| panic!("no frame {seq}"))
+}
+
+/// Upgrade-audit review LOW-1; SEAM-17 INV-MGT-07, SEAM-18 INV-TEL-02, INV-TEL-43, OD-MGT-13: `nv-stxctl core update`
+/// (`PackageHost::start_core_update`, the handler of `POST /local/v1/core/update` on `agent.admin.local`) plans and
+/// starts in one call, journals one `0x8041` `started` record and writes exactly one `dep.upgrade.started` event in
+/// that record's batch. DENY, each writing no audit record: a non-core artifact (nothing journalled) and a plan with a
+/// failing check (journalled `failed_before_boundary`, nothing queued), and a second update while one is in flight.
+/// ALLOW: action 79 (`local.core.update`), actor node-root with the caller's gid and pid, origin `local_socket`, the
+/// upgrade as target and operation, no request ID (the socket mints none for a success), `accepted_async`, the from
+/// and to digests of the started record, no `dep.upgrade.planned`; the reply's and the updater request's
+/// `journal_seq` name the `0x8041` record, not the audit frame; the record reads back through `GET /v1/system/audit`
+/// as `node_root` and survives a journal reopen.
+#[test]
+fn the_local_core_update_writes_one_started_record_as_node_root() {
+    use nv_stx_telemetry::audit::kinds::DEP_UPGRADE_STARTED;
+    use nv_stx_telemetry::audit::proto::{
+        MgtOrigin, actor::Actor as A, audit_details::Details, audit_outcome::Outcome,
+        mode_stamp::Mode,
+    };
+    const ROOT_GID: u32 = 4242;
+    const ROOT_PID: u32 = 31_999;
+    let d = tmp("upgrade-audit-local");
+    stage(&d.0);
+    let id = {
+        let h = upgrade_host(&d.0, at(0, 0));
+        let (_, admin) = tokens(&h);
+        let p = Arc::clone(h.packages.as_ref().unwrap());
+        let queue = d.0.join("queue");
+        // DENY: a refusal before any record writes nothing
+        assert_eq!(
+            p.start_core_update(&plugin(), &queue, (ROOT_GID, ROOT_PID), p.upgrade_sources())
+                .unwrap_err(),
+            CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+        );
+        assert!(upgrade_records(&h).is_empty());
+        // DENY: a failing check journals `failed_before_boundary`, and still no audit record
+        let Err(CoreUpdateRefusal::Plan { .. }) = p.start_core_update(
+            &core(),
+            &queue,
+            (ROOT_GID, ROOT_PID),
+            &crate::upgrade::start::NoSources,
+        ) else {
+            panic!("a sourceless plan must be refused");
+        };
+        let recs = upgrade_records(&h);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].state, urec::StateCode::FailedBeforeBoundary);
+        assert!(upgrade_audit(&h).is_empty(), "a refusal writes no record");
+        assert_eq!(queued(&d.0), 0);
+        // ALLOW: the local verb
+        let s = p
+            .start_core_update(&core(), &queue, (ROOT_GID, ROOT_PID), p.upgrade_sources())
+            .unwrap();
+        let id = s.upgrade_id.to_text();
+        let events = upgrade_audit(&h);
+        assert_eq!(events.len(), 1, "one record per local update");
+        let (seq, e) = &events[0];
+        same_batch(&h, *seq, &id, urec::StateCode::Started);
+        assert_eq!((e.kind_code, e.action), (DEP_UPGRADE_STARTED, 79));
+        match e.actor.as_ref().and_then(|a| a.actor.as_ref()) {
+            Some(A::NodeRoot(r)) => assert_eq!((r.uid, r.gid, r.pid), (0, ROOT_GID, ROOT_PID)),
+            other => panic!("not node-root: {other:?}"),
+        }
+        let t = e.target.as_ref().unwrap();
+        assert_eq!(
+            (t.resource_kind.as_str(), t.resource_id.as_slice()),
+            ("core_upgrade", s.upgrade_id.as_bytes().as_slice())
+        );
+        assert_eq!(e.operation_id, s.upgrade_id.as_bytes().to_vec());
+        assert!(
+            e.request_id.is_empty(),
+            "the local socket mints no request ID"
+        );
+        assert!(matches!(
+            e.outcome.as_ref().and_then(|o| o.outcome.as_ref()),
+            Some(Outcome::Succeeded(_))
+        ));
+        assert!(matches!(
+            e.mode.as_ref().and_then(|m| m.mode.as_ref()),
+            Some(Mode::Production(_))
+        ));
+        let started = upgrade_records(&h).pop().unwrap();
+        assert_eq!(started.state, urec::StateCode::Started);
+        match e.details.as_ref().and_then(|x| x.details.as_ref()) {
+            Some(Details::DepUpgradeStarted(m)) => {
+                let c = m.common.as_ref().unwrap();
+                assert_eq!(
+                    (c.origin, c.operation_name.as_str(), c.accepted_async),
+                    (MgtOrigin::LocalSocket as i32, "local.core.update", true)
+                );
+                assert_eq!(m.upgrade_id, s.upgrade_id.as_bytes().to_vec());
+                assert_eq!(m.to_digest, core().0.to_vec());
+                assert_eq!(m.from_digest, started.from_digest.to_vec());
+                assert_eq!(
+                    m.drain_required,
+                    matches!(
+                        started.drain,
+                        nv_stx_config::upgrade_record::Drain::Required { .. }
+                    )
+                );
+            }
+            other => panic!("started details: {other:?}"),
+        }
+        // the reply and the updater's request name the started record, never the audit frame closing its batch
+        assert_eq!(s.journal_seq, seq - 1);
+        assert_eq!(frame_at(&h, s.journal_seq).record_type, urec::RECORD_TYPE);
+        let reqs = requests(&d.0);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            (reqs[0].journal_seq, reqs[0].upgrade_id),
+            (s.journal_seq, s.upgrade_id)
+        );
+        // DENY: a second update while this one is in flight writes nothing
+        assert_eq!(
+            p.start_core_update(&core(), &queue, (ROOT_GID, ROOT_PID), p.upgrade_sources())
+                .unwrap_err(),
+            CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+        );
+        assert_eq!(upgrade_audit(&h).len(), 1);
+        assert_eq!(queued(&d.0), 1);
+        // the audit list shows node-root starting the upgrade
+        let items = audit_items(&h, &admin);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let i = &items[0];
+        assert_eq!(i["kind"], "dep.upgrade.started");
+        assert_eq!(i["action"], 79);
+        assert_eq!(i["actor"]["form"], "node_root", "{i}");
+        assert_eq!(i["target"]["kind"], "core_upgrade");
+        assert_eq!(i["target"]["id"], id.as_str());
+        assert_eq!(i["operation_id"], id.as_str());
+        assert_eq!(i["outcome"]["result"], "succeeded");
+        id
+    };
+    // the record survives a journal reopen
+    let h = upgrade_host(&d.0, at(0, 0));
+    let admin = login(&h);
+    let events = upgrade_audit(&h);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1.action, 79);
+    let items = audit_items(&h, &admin);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["target"]["id"], id.as_str());
+}
+
+/// Upgrade-audit review LOW-1; SEAM-18 INV-TEL-02 (the reserve tier is checked before any side effect). DENY: with the
+/// host journal's audit share at `mutation-floor`, the local `core update` is refused `TEL_AUDIT_RESERVE_FULL` and
+/// journals nothing (no `0x8041` record, no audit record) and queues nothing; it is never done unaudited. ALLOW (the
+/// paired control on a fresh journal): the same call starts and writes its one record.
+#[test]
+fn a_full_audit_reserve_refuses_the_local_core_update_with_nothing_written() {
+    use crate::journal::store::{AUDIT_RECORD, PersistError};
+    use nv_stx_errors::tel;
+    // ALLOW: a fresh journal
+    let ok = tmp("upgrade-audit-local-ok");
+    stage(&ok.0);
+    let h = upgrade_host(&ok.0, at(0, 0));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    p.start_core_update(&core(), &ok.0.join("queue"), (0, 1), p.upgrade_sources())
+        .unwrap();
+    assert_eq!(upgrade_audit(&h).len(), 1);
+    // DENY: the audit share at its floor
+    let d = tmp("upgrade-audit-local-full");
+    stage(&d.0);
+    let h = upgrade_host(&d.0, at(0, 0));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    {
+        // harness: 60,000-byte audit frames take the audit share to mutation-floor (the first ordinary refusal)
+        let mut j = p.journal.lock().unwrap();
+        let mut n = 0;
+        loop {
+            match j.append_batch(&[(AUDIT_RECORD, 1, vec![0; 60_000])]) {
+                Ok(_) => n += 1,
+                Err(PersistError::AuditReserveFull) => break,
+                Err(e) => panic!("harness: {e}"),
+            }
+            assert!(n < 400, "harness: the floor was never reached");
+        }
+    }
+    let before = journal_frames(&h).len();
+    assert_eq!(
+        p.start_core_update(&core(), &d.0.join("queue"), (0, 1), p.upgrade_sources())
+            .unwrap_err(),
+        CoreUpdateRefusal::Code(tel::TEL_AUDIT_RESERVE_FULL)
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert!(upgrade_records(&h).is_empty());
+    assert_eq!(queued(&d.0), 0);
+}
