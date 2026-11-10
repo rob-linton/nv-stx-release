@@ -1250,7 +1250,7 @@
       "channel_group": "installations",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 25,
+      "audit_code": 73,
       "request_schema": "InstallationCreate",
       "response_schema": "InstallationAccepted",
       "openapi": {

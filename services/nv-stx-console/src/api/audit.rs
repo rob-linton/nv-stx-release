@@ -264,6 +264,10 @@ pub(crate) const ACTION_DEV_CORE_BOOTSTRAPS_CREATE: u32 = 69;
 /// SEAM-17 audit code 70, `console.store.recover`: route none, system-originated, like 19 and 22 (nv-stx3's ruling, 9
 /// November 2026); the action of the `con.store.recovered` record.
 pub(crate) const ACTION_STORE_RECOVER: u32 = 70;
+/// SEAM-17 audit code 71, `dev.sessions.runs.create`: a PDK run submit (nv-stx3's ruling, 10 November 2026).
+pub(crate) const ACTION_DEV_RUNS_CREATE: u32 = 71;
+/// SEAM-17 audit code 72, `dev.sessions.runs.cancel`: a PDK run cancel (nv-stx3's ruling, 10 November 2026).
+pub(crate) const ACTION_DEV_RUNS_CANCEL: u32 = 72;
 /// SEAM-18 §3.7 refusal folding: one record per key per window ...
 pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
 /// ... and at most this many source keys with records of their own, then one overflow key: per kind at most
@@ -595,9 +599,9 @@ pub(crate) fn admin(session: &nv_stx_auth::session::VerifiedSession) -> Who {
     }
 }
 
-/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69) of development session `ds` by
-/// `who`: `action` the route's audit code, `op` its operation (1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact,
-/// 6 bundle, 7 core_bootstrap), the record's `seq` when it has one and the artifact digest it names, if any. Target the
+/// The `con.dev_session.operation` draft (one kind for SEAM-17 audit codes 63-69, 71 and 72) of development session
+/// `ds` by `who`: `action` the route's audit code, `op` its operation (1 stop, 2 os_action, 3 build, 4 build_cancel, 5
+/// artifact, 6 bundle, 7 core_bootstrap, 8 run, 9 run_cancel), the record's `seq` when it has one and the artifact digest it names, if any. Target the
 /// session; never a unit name, package, label, path or payload.
 pub(crate) fn dev_operation(
     who: Who,

@@ -653,7 +653,7 @@ def validate_member(name, m):
              "details.node_ids")
     elif name == "con_dev_session_operation":
         need(id16(m.get("session_id", b"")), "details.session_id")
-        need(m.get("op", 0) in range(1, 8), "details.op")
+        need(m.get("op", 0) in range(1, 10), "details.op")
         s = m.get("seq")
         need(s is None or s >= 1, "details.seq")
         need(opt_len(m.get("digest", b""), 32), "details.digest")
@@ -789,9 +789,10 @@ K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
 UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 # POST /v1/system/plugin-installations (SEAM-18 owner ruling; SEAM-16's ExtInstallationChange): the J1 records of the
-# Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
+# Activating / Active / Failed InstallationRecord states; action 73 = system.plugin_installations.create (SEAM-17; it
+# was 25, which the console's administrators.role_change already held: SEAM-17 owner ruling, 10 November 2026)
 K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
-PLUGIN_INSTALLATIONS_CREATE = 25
+PLUGIN_INSTALLATIONS_CREATE = 73
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -1593,7 +1594,7 @@ def refusals(g):
             ("dev-created-cards-ragged", "kind-con-dev-session-created", "con_dev_session_created", "node_ids",
              NODE + b"\x01"),
             ("dev-op-zero", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 0),
-            ("dev-op-eight", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 8),
+            ("dev-op-ten", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 10),
             ("dev-op-seq-zero", "kind-con-dev-session-operation-build", "con_dev_session_operation", "seq", 0),
             ("dev-op-digest-short", "kind-con-dev-session-operation-core-bootstrap", "con_dev_session_operation",
              "digest", b"\x01" * 31),

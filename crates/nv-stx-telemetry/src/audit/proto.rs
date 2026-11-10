@@ -1157,7 +1157,8 @@ pub struct ConDevSessionOperation {
     /// 16 bytes, the `DevSessionId`.
     #[prost(bytes = "vec", tag = "1")]
     pub session_id: Vec<u8>,
-    /// 1 stop, 2 `os_action`, 3 build, 4 `build_cancel`, 5 artifact, 6 bundle, 7 `core_bootstrap`.
+    /// 1 stop, 2 `os_action`, 3 build, 4 `build_cancel`, 5 artifact, 6 bundle, 7 `core_bootstrap`, 8 run, 9
+    /// `run_cancel`.
     #[prost(uint32, tag = "2")]
     pub op: u32,
     /// At least 1 when present: the record's seq in the session.

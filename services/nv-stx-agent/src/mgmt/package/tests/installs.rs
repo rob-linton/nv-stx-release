@@ -216,7 +216,8 @@ fn install_audits(h: &Arc<ClaimHost>) -> Vec<(u32, String)> {
                     | Details::ExtInstallationActivated(c)
                     | Details::ExtInstallationFailed(c),
                 ) => {
-                    assert_eq!(e.action, 25);
+                    // the registry row's audit_code (73; 25 was the console's administrators.role_change)
+                    assert_eq!(e.action, 73);
                     assert_eq!(c.instance, "cp-023");
                     assert_eq!(c.artifact, provider().0.to_vec());
                     Some((e.kind_code, c.code.clone()))
@@ -225,6 +226,21 @@ fn install_audits(h: &Arc<ClaimHost>) -> Vec<(u32, String)> {
             }
         })
         .collect()
+}
+
+/// The install records' `action` is the compiled registry row's `audit_code` (SEAM-17 §3.2), never a second copy:
+/// the row moved from 25, which the console's `administrators.role_change` holds, to 73.
+#[test]
+fn the_install_action_is_the_registry_rows_audit_code() {
+    let row = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == "system.plugin_installations.create")
+        .expect("the plugin-installation row");
+    assert_eq!(
+        row.audit_code.map(u32::from),
+        Some(crate::mgmt::installations::ACTION_PLUGIN_INSTALLATION)
+    );
+    assert_eq!(crate::mgmt::installations::ACTION_PLUGIN_INSTALLATION, 73);
 }
 
 /// The operation `id` once it has left `running` (or after 10 s, whatever it is then).
