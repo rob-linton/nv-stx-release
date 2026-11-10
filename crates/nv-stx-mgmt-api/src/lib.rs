@@ -27,6 +27,7 @@ pub mod generated;
 pub mod health;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
+pub mod jcs;
 pub mod meta;
 /// The node's system-scope metrics (SEAM-17 §3.12, the M1 row; SEAM-18 §3.11, §3.29): `GET /v1/system/metrics`.
 pub mod metrics;
