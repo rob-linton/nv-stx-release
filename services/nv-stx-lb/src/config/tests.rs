@@ -1416,7 +1416,7 @@ fn s1_23_p11_a_product_start_binds_with_an_accepted_or_a_refused_catalog() {
             assert_eq!(refusals.len(), 1, "DENY: exactly one ERROR; {lines:#?}");
             assert!(
                 refusals[0].contains("rule=\"ID_CERT_CHAIN_INVALID\"")
-                    && refusals[0].contains("key=\"metadata.catalog\""),
+                    && refusals[0].contains("setting=\"metadata.catalog\""),
                 "DENY: the rule and the key; {lines:#?}"
             );
             assert!(!floor.exists(), "DENY: no floor file");
