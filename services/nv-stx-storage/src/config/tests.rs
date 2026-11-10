@@ -743,8 +743,8 @@ fn a_production_build_refuses_the_topology_table() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// The socket paths and types come from SEAM-12 §3.3, an independent source: the 0x0021 and 0x0022 registry rows of
-/// the seam document must name exactly the constants storage binds. A seam edit turns this red.
+/// The socket paths come from nv-stx-net's generated registry and the types from storage's binder; SEAM-12 §3.3 is the
+/// independent source: the 0x0021 and 0x0022 rows of the seam document must name exactly what storage binds.
 #[test]
 fn the_local_sockets_are_the_seam_12_rows() {
     let doc = std::fs::read_to_string(
@@ -759,20 +759,16 @@ fn the_local_sockets_are_the_seam_12_rows() {
             .unwrap_or_else(|| panic!("SEAM-12 §3.3 has no row {id}"));
         line.split('|').map(|c| c.trim().to_owned()).collect()
     };
-    for (id, name, path, kind) in [
-        (
-            "0x0021",
-            "storage.rpc.local",
-            STORAGE_RPC_SOCKET,
-            STORAGE_RPC_KIND,
-        ),
+    for (id, name, listener, kind) in [
+        ("0x0021", "storage.rpc.local", STORAGE_RPC, STORAGE_RPC_KIND),
         (
             "0x0022",
             "storage.payload.local",
-            STORAGE_PAYLOAD_SOCKET,
+            STORAGE_PAYLOAD,
             STORAGE_PAYLOAD_KIND,
         ),
     ] {
+        let path = registry_socket(listener, kind).expect("the generated registry has the row");
         let cells = row(id);
         // | id | name | binder | plane | transport | path ... |
         assert_eq!(cells[2], format!("`{name}`"), "{id} name");
@@ -789,6 +785,20 @@ fn the_local_sockets_are_the_seam_12_rows() {
             cells[6]
         );
     }
+}
+
+/// `registry_socket` serves a row only as the socket type storage's binder opens, and only a registered row.
+#[test]
+fn a_registry_row_of_another_type_or_id_is_refused() {
+    assert_eq!(registry_socket(STORAGE_RPC, LocalKind::Stream), None);
+    assert_eq!(registry_socket(STORAGE_PAYLOAD, LocalKind::Seqpacket), None);
+    // 0x0010 `lb.s3` is a TCP row of nv-stx-lb, never a storage socket
+    assert_eq!(registry_socket(ListenerId(0x0010), LocalKind::Stream), None);
+    assert_eq!(registry_socket(ListenerId(0xFFFF), LocalKind::Stream), None);
+    assert_eq!(
+        registry_socket(STORAGE_RPC, STORAGE_RPC_KIND),
+        Some("storage/rpc.sock")
+    );
 }
 
 #[test]
