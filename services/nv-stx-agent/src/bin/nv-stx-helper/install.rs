@@ -836,4 +836,4 @@ pub(crate) fn activate_generation(
 
 #[cfg(test)]
 #[path = "install_tests.rs"]
-mod tests;
+pub(crate) mod tests;
