@@ -14,6 +14,9 @@ use nv_stx_types::Cbe;
 use crate::pipeline::publication::tests::{
     KEY, Mem, block_on, bucket_ctx, context, read, seed_fence,
 };
+use crate::pipeline::writer_lock_events::{LockEventIds, audit_acquire_denied};
+use nv_stx_locks::{LockChangeEvent, LockTransition};
+use nv_stx_types::id::{AuditEventId, OutboxEventId};
 
 fn seed_bucket(md: &Mem, ctx: &RequestContext) {
     let b = bucket_ctx();
@@ -66,12 +69,61 @@ fn key() -> ObjectKey {
 
 /// A fresh commit and marker generation per call, as storage mints them (a reused one collides on its marker).
 fn fresh() -> (CommitId, InternalGenerationId) {
-    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x80);
-    let c = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let c = next_id();
     (
-        CommitId::from_bytes([c; 16]).unwrap(),
-        InternalGenerationId::from_bytes([c; 16]).unwrap(),
+        CommitId::from_bytes(c).unwrap(),
+        InternalGenerationId::from_bytes(c).unwrap(),
     )
+}
+
+/// A fresh non-zero 16-byte ID per call, unique across every test of this module (a u8 counter wraps to the
+/// all-zero ID, which SEAM-02 refuses).
+fn next_id() -> [u8; 16] {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut id = [0xE7; 16];
+    id[8..].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
+/// Fresh event IDs per call, as storage mints them.
+fn event_ids() -> LockEventIds {
+    LockEventIds {
+        lock_changed: [
+            OutboxEventId::from_bytes(next_id()).unwrap(),
+            OutboxEventId::from_bytes(next_id()).unwrap(),
+        ],
+        audit_outbox: [
+            OutboxEventId::from_bytes(next_id()).unwrap(),
+            OutboxEventId::from_bytes(next_id()).unwrap(),
+        ],
+        audit: [
+            AuditEventId::from_bytes(next_id()).unwrap(),
+            AuditEventId::from_bytes(next_id()).unwrap(),
+        ],
+    }
+}
+
+/// A request for `caller` on `bucket` and `k`, with fresh commit and event identities.
+fn request<'a>(
+    ctx: &'a RequestContext,
+    bucket: BucketId,
+    k: &'a ObjectKey,
+    caller: u8,
+) -> LockRequest<'a> {
+    let (commit_id, marker_generation) = fresh();
+    LockRequest {
+        ctx,
+        bucket,
+        key: k,
+        caller: principal(caller),
+        now: UnixMillis::from_millis(1_000),
+        commit_id,
+        marker_generation,
+        occurred_at_ns: 1_793_000_000_000_000_000,
+        events: event_ids(),
+        window: None,
+    }
 }
 
 fn run(
@@ -92,18 +144,11 @@ fn run_guarded(
     window: Option<WindowGuard<'_>>,
 ) -> Result<LockOutcome, NvStxError> {
     let k = key();
-    let (commit_id, marker_generation) = fresh();
     block_on(writer_lock(
         md,
         &LockRequest {
-            ctx,
-            bucket: bucket_ctx().bucket,
-            key: &k,
-            caller: principal(caller),
-            now: UnixMillis::from_millis(1_000),
-            commit_id,
-            marker_generation,
             window,
+            ..request(ctx, bucket_ctx().bucket, &k, caller)
         },
         op,
     ))
@@ -283,19 +328,9 @@ fn the_first_counter_starts_above_the_namespace_floor() {
 fn another_bucket_is_concealed() {
     let (md, ctx) = setup(0);
     let k = key();
-    let (commit_id, marker_generation) = fresh();
     let e = block_on(writer_lock(
         &md,
-        &LockRequest {
-            ctx: &ctx,
-            bucket: nv_stx_types::id::BucketId::from_bytes([0x77; 16]).unwrap(),
-            key: &k,
-            caller: principal(8),
-            now: UnixMillis::from_millis(0),
-            commit_id,
-            marker_generation,
-            window: None,
-        },
+        &request(&ctx, BucketId::from_bytes([0x77; 16]).unwrap(), &k, 8),
         &LockOp::Acquire {
             session: session(1),
             idempotency_key_digest: [1; 32],
@@ -479,4 +514,577 @@ fn s625_2b_rows_that_do_not_list_the_bucket_never_refuse_and_none_reads_no_row()
         run(&md, &ctx, 8, &acquire_op(1)).unwrap().record.state,
         WriterLockState::Active
     );
+}
+// ---- slice 3: use-site orphaning, owner reconcile and administrative break (SEAM-06 §3.7, §3.11) ----
+
+/// The stored lock body and its header revision.
+fn stored_rev(md: &Mem, ctx: &RequestContext) -> Option<(WriterLock, u64)> {
+    read::<WriterLock>(
+        md,
+        ctx,
+        &WriterLockKey {
+            bucket: bucket_ctx().bucket,
+            key: key(),
+        },
+    )
+    .map(|v| (v.record, v.revision))
+}
+
+/// What a storage process saw of `r`, `elapsed_ms` ago.
+fn seen(r: &WriterLockRecord, elapsed_ms: u64) -> Option<Observed> {
+    Some(Observed {
+        heartbeat_seq: r.heartbeat_seq,
+        record_revision: r.record_revision,
+        elapsed_ms,
+    })
+}
+
+const DUE: u64 = DEFAULT_ORPHAN_AFTER_MS as u64;
+
+const REASON: &str = "owner host lost (ticket 42)";
+
+fn break_op(expected_counter: u64, observed: Option<Observed>) -> LockOp<'static> {
+    LockOp::Break {
+        expected_counter,
+        reason: REASON,
+        observed,
+    }
+}
+
+fn reconcile_op(presented: &LockTokenPayload, observed: Option<Observed>) -> LockOp<'_> {
+    LockOp::Reconcile {
+        presented,
+        session: session(0x51),
+        idempotency_key_digest: [0x51; 32],
+        token_key_generation: LockTokenKeyGeneration::FIRST,
+        observed,
+    }
+}
+
+/// INV-LK-36, no early orphaning. DENY: a break or reconcile right after acquire (no observation: a first sight), with
+/// an observation 1 ms short of `orphan_after_ms`, or of another revision, is `LK_LOCK_HELD` with the record, its
+/// revision and the `0x18` rows unchanged. [`observe`] reports the seq and revision the caller then records.
+#[test]
+fn no_early_orphaning_a_break_or_reconcile_without_a_due_observation_writes_nothing() {
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let before = stored_rev(&md, &ctx).unwrap();
+    let p = payload(&a.record);
+    let mut stale_rev = seen(&a.record, DUE);
+    if let Some(o) = stale_rev.as_mut() {
+        o.record_revision += 1;
+    }
+    for observed in [None, seen(&a.record, DUE - 1), stale_rev] {
+        for op in [
+            break_op(a.record.fencing_counter.get(), observed),
+            reconcile_op(&p, observed),
+        ] {
+            let e = run(&md, &ctx, 8, &op).unwrap_err();
+            assert_eq!(e.code(), lk::LK_LOCK_HELD, "{observed:?}");
+            assert_eq!(stored_rev(&md, &ctx).unwrap(), before, "nothing written");
+            assert!(
+                index_row(&md, &ctx, 1) && !index_row(&md, &ctx, 2) && !index_row(&md, &ctx, 4)
+            );
+        }
+    }
+    let k = key();
+    let o = block_on(observe(&md, &request(&ctx, bucket_ctx().bucket, &k, 8)))
+        .unwrap()
+        .expect("a lock record");
+    assert_eq!(
+        (o.state, o.heartbeat_seq, o.record_revision),
+        (WriterLockState::Active, 0, before.1)
+    );
+}
+
+/// ALLOW (INV-LK-08): with an observation of the current seq and revision at least `orphan_after_ms` old, a break
+/// naming the counter commits active → orphaned → released in one write: counter + 1, revision + 1, the `0x18` row
+/// moved from active to released with no orphaned row; the next acquire starts above it. DENY: another expected counter
+/// is `LK_FENCED` with nothing written.
+#[test]
+fn a_due_break_releases_with_counter_plus_one_and_a_wrong_counter_is_fenced() {
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    let before = stored_rev(&md, &ctx).unwrap();
+    for wrong in [c - 1, c + 1] {
+        let e = run(&md, &ctx, 9, &break_op(wrong, seen(&a.record, DUE))).unwrap_err();
+        assert_eq!(e.code(), lk::LK_FENCED, "expected {wrong}");
+        assert_eq!(stored_rev(&md, &ctx).unwrap(), before, "nothing written");
+    }
+    // the break needs no owner: the caller passed admission under the decision's nvstx:WriterLockBreak
+    let b = run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    assert!(b.commit_ts.is_some());
+    assert_eq!(b.record.state, WriterLockState::Released);
+    assert_eq!(b.record.fencing_counter.get(), c + 1);
+    let (body, rev) = stored_rev(&md, &ctx).unwrap();
+    assert_eq!((body.state, body.fencing_counter), (4, c + 1));
+    assert_eq!(rev, before.1 + 1);
+    assert_eq!(b.record.record_revision, rev);
+    assert!(index_row(&md, &ctx, 4));
+    assert!(!index_row(&md, &ctx, 1) && !index_row(&md, &ctx, 2));
+    assert_eq!(
+        acquire_by(&md, &ctx, 9, 2)
+            .unwrap()
+            .record
+            .fencing_counter
+            .get(),
+        c + 2
+    );
+}
+
+/// ALLOW (§3.7 "orphaned → reconcile reactivate"): the owner presenting its old token with a due observation
+/// reactivates in one write: active, counter + 1, the new session, seq 0, revision + 1, the active row kept and no
+/// orphaned row; the old token is then fenced for a heartbeat. DENY: another principal presenting the same token is
+/// refused with nothing written.
+#[test]
+fn the_owner_reconciles_a_due_lock_and_another_principal_writes_nothing() {
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let old = payload(&a.record);
+    let before = stored_rev(&md, &ctx).unwrap();
+    let e = run(&md, &ctx, 9, &reconcile_op(&old, seen(&a.record, DUE))).unwrap_err();
+    assert_eq!(e.code(), lk::LK_LOCK_HELD);
+    assert_eq!(stored_rev(&md, &ctx).unwrap(), before, "nothing written");
+    let r = run(&md, &ctx, 8, &reconcile_op(&old, seen(&a.record, DUE))).unwrap();
+    assert!(r.commit_ts.is_some());
+    assert_eq!(r.record.state, WriterLockState::Active);
+    assert_eq!(
+        r.record.fencing_counter.get(),
+        a.record.fencing_counter.get() + 1
+    );
+    assert_eq!(r.record.owner_session, session(0x51));
+    assert_eq!(r.record.owner_principal, principal(8));
+    assert_eq!(r.record.heartbeat_seq, 0);
+    let (body, rev) = stored_rev(&md, &ctx).unwrap();
+    assert_eq!((body.state, body.owner_session), (1, vec![0x51; 16]));
+    assert_eq!(rev, before.1 + 1);
+    assert_eq!(r.record.record_revision, rev);
+    assert!(index_row(&md, &ctx, 1) && !index_row(&md, &ctx, 2));
+    let e = run(&md, &ctx, 8, &LockOp::Heartbeat { presented: &old }).unwrap_err();
+    assert_eq!(e.code(), lk::LK_FENCED);
+    let new = payload(&r.record);
+    assert!(run(&md, &ctx, 8, &LockOp::Heartbeat { presented: &new }).is_ok());
+}
+
+/// The CAS of §3.11 step 3: a heartbeat that commits between the observation and the break advances the seq and the
+/// revision, so the break's orphaning does not apply: `LK_LOCK_HELD`, with nothing written by the break.
+#[test]
+fn a_heartbeat_after_the_observation_defeats_the_orphaning() {
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let observed = seen(&a.record, DUE);
+    let p = payload(&a.record);
+    run(&md, &ctx, 8, &LockOp::Heartbeat { presented: &p }).unwrap();
+    let after_hb = stored_rev(&md, &ctx).unwrap();
+    for op in [
+        break_op(a.record.fencing_counter.get(), observed),
+        reconcile_op(&p, observed),
+    ] {
+        let e = run(&md, &ctx, 8, &op).unwrap_err();
+        assert_eq!(e.code(), lk::LK_LOCK_HELD);
+        assert_eq!(stored_rev(&md, &ctx).unwrap(), after_hb, "nothing written");
+        assert!(index_row(&md, &ctx, 1) && !index_row(&md, &ctx, 4));
+    }
+}
+
+/// A break or reconcile of a key with no lock, or of a released one, is `LK_FENCED` and writes nothing.
+#[test]
+fn a_break_or_reconcile_of_no_lock_or_a_released_one_is_fenced() {
+    let (md, ctx) = setup(0);
+    let none = WriterLockRecord {
+        ..to_record(
+            &WriterLock {
+                format_version: 1,
+                kind: 1,
+                state: 1,
+                owner_principal: vec![8; 16],
+                owner_session: vec![1; 16],
+                fencing_counter: 1,
+                acquired_epoch: 1,
+                lock_policy_generation: 1,
+                token_key_generation: 1,
+                ..WriterLock::default()
+            },
+            0,
+        )
+        .unwrap()
+    };
+    let p = payload(&none);
+    for op in [break_op(1, None), reconcile_op(&p, None)] {
+        assert_eq!(run(&md, &ctx, 8, &op).unwrap_err().code(), lk::LK_FENCED);
+        assert!(stored(&md, &ctx).is_none());
+    }
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let p = payload(&a.record);
+    run(&md, &ctx, 8, &LockOp::Release { presented: &p }).unwrap();
+    let before = stored_rev(&md, &ctx).unwrap();
+    for op in [break_op(1, None), reconcile_op(&p, None)] {
+        assert_eq!(run(&md, &ctx, 8, &op).unwrap_err().code(), lk::LK_FENCED);
+        assert_eq!(stored_rev(&md, &ctx).unwrap(), before);
+    }
+}
+
+// ---- slice 3 step 2: lock.changed and the lk.writer_lock.* T1 records (SEAM-06 §3.18, §3.19) ----
+
+/// What one lock transaction wrote to the outbox, read back through SEAM-03's outbox codec and each payload's own
+/// decoder (independent of the producer's builders).
+#[derive(Debug)]
+enum Written {
+    Changed(LockChangeEvent),
+    Audit(Box<nv_stx_telemetry::audit::proto::AuditEvent>),
+}
+
+/// Every lock.changed and audit.required event in the outbox, in (partition, commit order) order.
+fn written(md: &Mem, ctx: &RequestContext) -> Vec<Written> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope, p, 0).unwrap();
+        for (_k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            match ev.r#type.as_str() {
+                "nvstx.lock.changed.v1" => {
+                    out.push(Written::Changed(LockChangeEvent::decode(&ev.data).unwrap()));
+                }
+                "nvstx.audit.required.v1" => out.push(Written::Audit(Box::new(
+                    nv_stx_telemetry::audit::decode(&ev.data)
+                        .unwrap()
+                        .event()
+                        .clone(),
+                ))),
+                other => panic!("an unexpected outbox event {other}"),
+            }
+        }
+    }
+    out
+}
+
+/// The audit record's kind, its outcome as a code name ("" for succeeded), and whether it carries details.
+fn audit_of(w: &Written) -> (u32, String, bool) {
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome;
+    let Written::Audit(a) = w else {
+        panic!("not an audit record: {w:?}")
+    };
+    let outcome = match a.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Succeeded(_)) => String::new(),
+        Some(Outcome::Denied(d)) => d.reason.clone(),
+        other => panic!("outcome {other:?}"),
+    };
+    // actor the caller's principal, target the bucket, the context's operation
+    let t = a.target.as_ref().unwrap();
+    assert_eq!(
+        (t.resource_kind.as_str(), t.resource_id.as_slice()),
+        ("bucket", bucket_ctx().bucket.as_bytes().as_slice())
+    );
+    assert_eq!(a.action, 1, "the context's operation code");
+    (a.kind_code, outcome, a.details.is_some())
+}
+
+fn changed_of(w: &Written) -> &LockChangeEvent {
+    let Written::Changed(c) = w else {
+        panic!("not a lock.changed event: {w:?}")
+    };
+    c
+}
+
+use nv_stx_telemetry::audit::kinds as tk;
+
+/// ALLOW: an acquire and a release each write exactly one `lock.changed` and one T1 record of its kind, in that order,
+/// with no details; the change names the identity digest, the states, the counters, the owner, the session and the
+/// actor. DENY: a heartbeat that only advances `heartbeat_seq` writes neither; a second acquire refused
+/// `LK_LOCK_HELD` writes nothing. No event carries the key's bytes.
+#[test]
+fn acquire_and_release_write_one_change_and_one_audit_record_and_a_heartbeat_neither() {
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let w = written(&md, &ctx);
+    assert_eq!(w.len(), 2, "{w:?}");
+    let c = changed_of(&w[0]);
+    assert_eq!(c.transition, LockTransition::Acquired);
+    assert_eq!(
+        (c.old_state, c.new_state, c.fencing_counter_old),
+        (None, WriterLockState::Active, None)
+    );
+    assert_eq!(c.fencing_counter_new, a.record.fencing_counter);
+    assert_eq!(
+        (c.owner_principal, c.owner_session, c.actor),
+        (principal(8), session(1), principal(8))
+    );
+    let ns = ctx.scope();
+    let identity = nv_stx_locks::LockIdentity {
+        tenant: ns.tenant,
+        namespace: ns.namespace,
+        bucket: bucket_ctx().bucket,
+        key: key(),
+    };
+    assert_eq!(c.identity_digest, identity.digest());
+    assert!(c.reason.is_empty());
+    assert_eq!(
+        audit_of(&w[1]),
+        (tk::LK_WRITER_LOCK_ACQUIRED, String::new(), false)
+    );
+    let p = payload(&a.record);
+    run(&md, &ctx, 8, &LockOp::Heartbeat { presented: &p }).unwrap();
+    assert_eq!(written(&md, &ctx).len(), 2, "a heartbeat writes no event");
+    assert_eq!(
+        acquire_by(&md, &ctx, 9, 2).unwrap_err().code(),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(written(&md, &ctx).len(), 2, "a refused acquire writes none");
+    let p = payload(&stored_record(&md, &ctx));
+    run(&md, &ctx, 8, &LockOp::Release { presented: &p }).unwrap();
+    let w = written(&md, &ctx);
+    assert_eq!(w.len(), 4);
+    let c = changed_of(&w[2]);
+    assert_eq!(c.transition, LockTransition::Released);
+    assert_eq!(
+        (c.old_state, c.new_state),
+        (Some(WriterLockState::Active), WriterLockState::Released)
+    );
+    assert_eq!(c.fencing_counter_old, Some(a.record.fencing_counter));
+    assert_eq!(
+        audit_of(&w[3]),
+        (tk::LK_WRITER_LOCK_RELEASED, String::new(), false)
+    );
+    for data in outbox_data(&md, &ctx) {
+        assert!(
+            !data.windows(KEY.len()).any(|x| x == KEY),
+            "no event carries the key's bytes"
+        );
+    }
+}
+
+/// Every outbox event's `data`.
+fn outbox_data(md: &Mem, ctx: &RequestContext) -> Vec<Vec<u8>> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope, p, 0).unwrap();
+        for (_k, (b, _)) in s.rows.range(r.start..r.end) {
+            out.push(
+                OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION)
+                    .unwrap()
+                    .data,
+            );
+        }
+    }
+    out
+}
+
+/// The current record, decoded.
+fn stored_record(md: &Mem, ctx: &RequestContext) -> WriterLockRecord {
+    let (body, rev) = stored_rev(md, ctx).unwrap();
+    to_record(&body, rev).unwrap()
+}
+
+/// ALLOW: a due break writes the orphaning's pair and then the break's (`lk.writer_lock.orphaned`, then `broken`), the
+/// break's `lock.changed` carrying the request's reason and counter + 1. DENY: a break naming a stale counter
+/// (`LK_FENCED`) and a break whose observation a heartbeat defeated (the CAS lost, `LK_LOCK_HELD`) write nothing.
+#[test]
+fn a_due_break_writes_the_orphaning_and_the_break_and_a_refused_one_nothing() {
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c0 = a.record.fencing_counter;
+    // the CAS lost: a heartbeat after the observation
+    let observed = seen(&a.record, DUE);
+    let p = payload(&a.record);
+    run(&md, &ctx, 8, &LockOp::Heartbeat { presented: &p }).unwrap();
+    assert_eq!(
+        run(&md, &ctx, 9, &break_op(c0.get(), observed))
+            .unwrap_err()
+            .code(),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(written(&md, &ctx).len(), 2, "the acquire's pair only");
+    let now = stored_record(&md, &ctx);
+    assert_eq!(
+        run(&md, &ctx, 9, &break_op(c0.get() + 1, seen(&now, DUE)))
+            .unwrap_err()
+            .code(),
+        lk::LK_FENCED
+    );
+    assert_eq!(
+        written(&md, &ctx).len(),
+        2,
+        "a stale counter writes nothing"
+    );
+    run(&md, &ctx, 9, &break_op(c0.get(), seen(&now, DUE))).unwrap();
+    let w = written(&md, &ctx);
+    assert_eq!(w.len(), 6, "{w:?}");
+    let o = changed_of(&w[2]);
+    assert_eq!(o.transition, LockTransition::Orphaned);
+    assert_eq!(
+        (o.old_state, o.new_state),
+        (Some(WriterLockState::Active), WriterLockState::Orphaned)
+    );
+    assert_eq!(
+        (o.fencing_counter_old, o.fencing_counter_new),
+        (Some(c0), c0)
+    );
+    assert!(o.reason.is_empty());
+    assert_eq!(o.actor, principal(9));
+    assert_eq!(
+        audit_of(&w[3]),
+        (tk::LK_WRITER_LOCK_ORPHANED, String::new(), false)
+    );
+    let b = changed_of(&w[4]);
+    assert_eq!(b.transition, LockTransition::Broken);
+    assert_eq!(
+        (b.old_state, b.new_state),
+        (Some(WriterLockState::Orphaned), WriterLockState::Released)
+    );
+    assert_eq!(b.fencing_counter_old, Some(c0));
+    assert_eq!(b.fencing_counter_new.get(), c0.get() + 1);
+    assert_eq!(b.reason, REASON);
+    assert_eq!(
+        audit_of(&w[5]),
+        (tk::LK_WRITER_LOCK_BROKEN, String::new(), true)
+    );
+}
+
+/// The principal an audit record names as its actor.
+fn actor_of(w: &Written) -> Vec<u8> {
+    let Written::Audit(a) = w else {
+        panic!("not an audit record: {w:?}")
+    };
+    match a.actor.as_ref().and_then(|x| x.actor.as_ref()) {
+        Some(nv_stx_telemetry::audit::proto::actor::Actor::Principal(p)) => p.principal_id.clone(),
+        other => panic!("actor {other:?}"),
+    }
+}
+
+/// The XO's ruling (a break is an administrative override). ALLOW/DENY: an owner's release and a break write different
+/// audit kinds (`released`, `broken`), never the released kind for a break; the release names the owner and has no
+/// details; the break names the breaker (not the owner) and carries the request's reason and the counter it named.
+/// Neither record carries the key, a token, its fingerprint or a hash: the break's details are exactly the two fields.
+#[test]
+fn a_break_and_a_release_audit_apart_and_the_break_names_breaker_reason_and_counter() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    // the owner's release
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let p = payload(&a.record);
+    run(&md, &ctx, 8, &LockOp::Release { presented: &p }).unwrap();
+    let w = written(&md, &ctx);
+    let release = w.last().unwrap();
+    assert_eq!(
+        audit_of(release),
+        (tk::LK_WRITER_LOCK_RELEASED, String::new(), false)
+    );
+    assert_eq!(actor_of(release), principal(8).as_bytes().to_vec());
+    // a break of another lock by principal 9
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let c = a.record.fencing_counter.get();
+    run(&md, &ctx, 9, &break_op(c, seen(&a.record, DUE))).unwrap();
+    let w = written(&md, &ctx);
+    let kinds: Vec<u32> = w
+        .iter()
+        .filter(|x| matches!(x, Written::Audit(_)))
+        .map(|x| audit_of(x).0)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            tk::LK_WRITER_LOCK_ACQUIRED,
+            tk::LK_WRITER_LOCK_ORPHANED,
+            tk::LK_WRITER_LOCK_BROKEN
+        ]
+    );
+    assert!(!kinds.contains(&tk::LK_WRITER_LOCK_RELEASED));
+    let brk = w.last().unwrap();
+    assert_eq!(actor_of(brk), principal(9).as_bytes().to_vec());
+    let Written::Audit(ev) = brk else {
+        unreachable!()
+    };
+    match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::LkWriterLockBroken(b)) => {
+            assert_eq!(b.reason, REASON);
+            assert_eq!(b.expected_fencing_counter, c);
+        }
+        other => panic!("not the break's details: {other:?}"),
+    }
+}
+
+/// ALLOW: the owner's due reconcile writes the orphaning's pair, then `lk.writer_lock.reconciled` with the new session
+/// and counter + 1. DENY: another principal's reconcile (`LK_LOCK_HELD`) writes nothing.
+#[test]
+fn a_due_reconcile_writes_the_orphaning_and_the_reconcile_and_another_principals_nothing() {
+    let (md, ctx) = setup(0);
+    let a = acquire_by(&md, &ctx, 8, 1).unwrap();
+    let old = payload(&a.record);
+    assert_eq!(
+        run(&md, &ctx, 9, &reconcile_op(&old, seen(&a.record, DUE)))
+            .unwrap_err()
+            .code(),
+        lk::LK_LOCK_HELD
+    );
+    assert_eq!(written(&md, &ctx).len(), 2);
+    run(&md, &ctx, 8, &reconcile_op(&old, seen(&a.record, DUE))).unwrap();
+    let w = written(&md, &ctx);
+    assert_eq!(w.len(), 6, "{w:?}");
+    assert_eq!(changed_of(&w[2]).transition, LockTransition::Orphaned);
+    assert_eq!(audit_of(&w[3]).0, tk::LK_WRITER_LOCK_ORPHANED);
+    let r = changed_of(&w[4]);
+    assert_eq!(r.transition, LockTransition::Reconciled);
+    assert_eq!(
+        (r.old_state, r.new_state),
+        (Some(WriterLockState::Orphaned), WriterLockState::Active)
+    );
+    assert_eq!(r.owner_session, session(0x51));
+    assert_eq!(
+        r.fencing_counter_new.get(),
+        a.record.fencing_counter.get() + 1
+    );
+    assert_eq!(
+        audit_of(&w[5]),
+        (tk::LK_WRITER_LOCK_RECONCILED, String::new(), false)
+    );
+}
+
+/// ALLOW: a refused acquire's `lk.writer_lock.acquire_denied` is one T1 record, outcome denied with the LK code, no
+/// details, and no `lock.changed`. DENY: for another bucket it is concealed and writes nothing; when the store cannot
+/// begin a transaction it fails and writes nothing (the caller keeps its denial).
+#[test]
+fn an_acquire_denial_writes_one_denied_record_only() {
+    let (md, ctx) = setup(0);
+    acquire_by(&md, &ctx, 8, 1).unwrap();
+    let k = key();
+    let other = request(&ctx, BucketId::from_bytes([0x77; 16]).unwrap(), &k, 9);
+    assert_eq!(
+        block_on(audit_acquire_denied(&md, &other, lk::LK_LOCK_HELD))
+            .unwrap_err()
+            .code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    md.0.lock().unwrap().unavailable_begins = 1;
+    let req = request(&ctx, bucket_ctx().bucket, &k, 9);
+    assert!(block_on(audit_acquire_denied(&md, &req, lk::LK_LOCK_HELD)).is_err());
+    assert_eq!(written(&md, &ctx).len(), 2, "nothing written");
+    let req = request(&ctx, bucket_ctx().bucket, &k, 9);
+    block_on(audit_acquire_denied(&md, &req, lk::LK_LOCK_HELD)).unwrap();
+    let w = written(&md, &ctx);
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert_eq!(
+        audit_of(&w[2]),
+        (
+            tk::LK_WRITER_LOCK_ACQUIRE_DENIED,
+            "LK_LOCK_HELD".to_owned(),
+            false
+        )
+    );
+    let Written::Audit(a) = &w[2] else {
+        unreachable!()
+    };
+    match a.actor.as_ref().and_then(|x| x.actor.as_ref()) {
+        Some(nv_stx_telemetry::audit::proto::actor::Actor::Principal(p)) => {
+            assert_eq!(p.principal_id, principal(9).as_bytes().to_vec());
+        }
+        other => panic!("actor {other:?}"),
+    }
 }

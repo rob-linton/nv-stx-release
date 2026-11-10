@@ -95,6 +95,9 @@ fn device(node: &str, actions: &[&str], state: &str) -> RegisteredDevice {
         desired: None,
         desired_receipt: None,
         desired_state_revision_seen: None,
+        observed_roles: Vec::new(),
+        role_assignment: false,
+        roles_as_of_unix_ms: None,
     }
 }
 
@@ -238,6 +241,8 @@ struct Card {
     sessions: Mutex<HashMap<String, CardSession>>,
     calls: Mutex<Vec<(String, String)>>,
     core: Mutex<core_upgrade::CoreCard>,
+    /// WP-D1-02 task 5: the `S/plugin-installations` and `/v1/operations` half ([`install::InstallCard`]).
+    inst: Mutex<install::InstallCard>,
 }
 
 impl Card {
@@ -317,6 +322,9 @@ impl CardLink for Card {
             .lock()
             .unwrap()
             .push((op.method.name().to_owned(), op.path.clone()));
+        if install::is_route(&op.path) {
+            return Ok(self.install_route(&op));
+        }
         if !op.path.starts_with(UPLOADS_PATH) {
             return Ok(self.core_route(node, &op));
         }
@@ -943,8 +951,12 @@ fn a_replay_answers_the_same_job_and_the_job_survives_a_reopen() {
     for (b, want) in [
         (body(&e.artifact, &[&nd, &other]), err::ERR_UNSUPPORTED),
         (
-            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "install"})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "uninstall"})).unwrap(),
             err::ERR_UNSUPPORTED,
+        ),
+        (
+            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "install"})).unwrap(),
+            mgt::MGT_FIELD_INVALID,
         ),
         (body("sha256:XYZ", &[&nd]), err::ERR_MALFORMED_MESSAGE),
         (body(&e.artifact, &["nd_not-an-id"]), err::ERR_MALFORMED_MESSAGE),
@@ -999,3 +1011,6 @@ fn job_paths_parse() {
 }
 
 mod core_upgrade;
+mod groups_eligibility;
+mod install;
+mod roles;

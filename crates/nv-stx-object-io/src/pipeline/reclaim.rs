@@ -33,19 +33,19 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut, MetadataAuthority,
-    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectTagsKey,
-    ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, RecordOwnerKey,
-    TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
+    MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey,
+    RecordOwnerKey, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
 use nv_stx_metadata::records::object_tags::ObjectTags;
-use nv_stx_metadata::records::outbox::OutboxConsumer;
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
-    PublicationMarker, VersionReleaseRow,
+    PublicVersionKind, PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry, RecordOwner,
@@ -286,23 +286,41 @@ fn marker(s: &Superseded, commit_id: CommitId) -> PublicationMarker {
     }
 }
 
-/// The first half of the reachability recheck (SEAM-05 INV-IO-33), in `txn`: the bucket of `s` is unversioned (a
-/// superseded version of a versioned bucket stays readable by its versionId) and its head names another generation.
+/// The first half of the reachability recheck (SEAM-05 INV-IO-33), in `txn`, on the bucket's state now:
+/// - unversioned: the head names another generation;
+/// - Suspended (S4.6 slice 2): the head names it neither as current nor as its null version, and the version is a
+///   `null` one (a Suspended publication or `null` marker replaced it); a Versioned version stays noncurrent;
+/// - Enabled, or any other state: never (every version stays readable by its versionId).
 async fn out_of_head<T: GuardedTxn>(txn: &mut T, s: &Superseded) -> Result<bool, NvStxError> {
-    match txn
+    let suspended = match txn
         .get::<BucketRecord>(&BucketRecordKey { bucket: s.bucket })
         .await?
     {
-        Some(b) if b.record.versioning == Versioning::Unversioned as i32 => {}
+        Some(b) if b.record.versioning == Versioning::Unversioned as i32 => false,
+        Some(b) if b.record.versioning == Versioning::Suspended as i32 => true,
         _ => return Ok(false),
-    }
+    };
     let head = txn
         .get::<ObjectHead>(&ObjectHeadKey {
             bucket: s.bucket,
             key: s.key.clone(),
         })
         .await?;
-    Ok(!head.is_some_and(|h| h.record.current == s.generation.as_bytes().as_slice()))
+    let g = s.generation.as_bytes().as_slice();
+    if !suspended {
+        return Ok(!head.is_some_and(|h| h.record.current == g));
+    }
+    if head.is_some_and(|h| h.record.current == g || h.record.null_version == g) {
+        return Ok(false);
+    }
+    let version = txn
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket: s.bucket,
+            key: s.key.clone(),
+            generation: s.generation,
+        })
+        .await?;
+    Ok(version.is_some_and(|v| v.record.public_version == PublicVersionKind::Null as i32))
 }
 
 /// B4 (M1): an overwritten version stored inline has no record to retire; its bytes live in its ObjectVersion row,
@@ -328,6 +346,13 @@ async fn drop_inline_in<T: GuardedTxn>(
     }
     // SEAM-05 INV-IO-33: the same recheck as a record retirement, in the transaction that deletes
     if !out_of_head(txn, s).await? {
+        return Ok(Some(false));
+    }
+    // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, SEAM-03 R5 condition 3, INV-MD-44/45; nv-stx's SEAM-05 shape) a
+    // version whose row, read for update here, still carries lock state (field 64) is never retired by CP-017, which
+    // has no provider to read it: still reachable, and the handoff is consumed. The destructive gates keep a held
+    // version from being displaced; this is their backstop
+    if !v.record.provider_attachment.is_empty() {
         return Ok(Some(false));
     }
     txn.delete::<ObjectVersion>(&key)?;
@@ -401,6 +426,9 @@ async fn unreachable_root<T: GuardedTxn>(
         })
         .await?;
     Ok(match (&s.root, version) {
+        // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, R5 condition 3, INV-MD-44/45) a version whose row still carries
+        // lock state (field 64) is never retired here: still reachable, nothing retired (the gates' backstop)
+        (_, Some(v)) if !v.record.provider_attachment.is_empty() => None,
         // design v2 H1: a Complete's version (linked to its upload, field 23) owns no record: its parts belong to the
         // upload, which a later acked Complete of it may still publish over them; only the upload-level gate reclaims
         (None, Some(v)) if v.record.upload_link().is_some() => None,
@@ -1796,10 +1824,20 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
             &ck,
             &OutboxConsumer {
                 consumer_id: RECLAIM_CONSUMER.into(),
-                mandatory: false,
+                // Outbox retention (SEAM-03 §3.12): a gc.handoff trimmed before this consumer acted on it would leak its
+                // records for good, so the trim waits for this cursor
+                mandatory: true,
                 class_filter: vec![EventClass::GcHandoff.as_str().into()],
                 max_evidence_version: 0,
                 acked_order: reached,
+                // outbox byte budget: the partition's running byte count through the last event passed. The class-filtered
+                // read carries only gc.handoff events, so when the cursor stops on an event of another class the count is
+                // unknown (`None`, allowed by the record) until the next gc.handoff passes
+                bytes_acked: page
+                    .events
+                    .iter()
+                    .find(|(k, _)| k.commit_order == reached)
+                    .and_then(|(_, e)| e.bytes_through),
                 consumer_fence: fence,
                 updated_ns: i64::try_from(now_ms)
                     .unwrap_or(i64::MAX)
@@ -1830,6 +1868,105 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         expires_after_ns: 0,
     };
     // D37 K1: the cursor advance publishes no object; its marker stays at `0x16 commit_id`
+    commit_placed(txn, MarkerPut::standalone, marker).await?;
+    Ok(done)
+}
+
+/// The outbox retention window (SEAM-03 §3.12): an event is kept at least this long after its `time_ns`.
+pub const OUTBOX_RETENTION_NS: i64 = 24 * 3_600 * 1_000_000_000;
+
+/// The most events one [`trim_outbox`] deletes: with its standalone marker, the write set stays within
+/// `MAX_MUTATIONS` (CP-019 refuses a 257th mutation with `MD_BOUND_EXCEEDED`).
+pub const TRIM_BATCH: u32 = MAX_MUTATIONS as u32 - 1;
+
+/// The marker key of a retention trim's commit (no object is published).
+const TRIM_MARKER_KEY: &[u8] = b"outbox-trim";
+
+/// What one [`trim_outbox`] did in its partition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trimmed {
+    /// The events deleted.
+    pub trimmed: usize,
+    /// The first mandatory consumer whose cursor stopped the trim at an event already past the window, if any: it lags
+    /// by more than the window.
+    pub held_by: Option<String>,
+}
+
+/// Outbox retention (SEAM-03 §3.12): deletes the front of `partition`'s outbox, oldest first, while each event is acknowledged
+/// by every consumer in `mandatory` (its `acked_order` is at or past the event) and its `time_ns` is at least
+/// [`OUTBOX_RETENTION_NS`] before `now_ns`. It stops at the first event that fails either test, so retained events
+/// stay gap-free and a trimmed prefix is all an optional consumer can meet (`MD_FEED_GAP`). A mandatory consumer with
+/// no cursor row holds the trim at order 0. At most [`TRIM_BATCH`] events per call, in one transaction committed
+/// under a standalone marker naming `marker_bucket`. The cursors are read at the transaction's snapshot; a cursor
+/// only moves forward, so a stale read only trims less. `now_ns` is the caller's commit clock, never a wall clock.
+///
+/// # Errors
+/// Store errors reading the cursors or the events, or committing the deletes.
+pub async fn trim_outbox<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    partition: u16,
+    mandatory: &[&str],
+    marker_bucket: BucketId,
+    now_ns: i64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Trimmed, NvStxError> {
+    let cutoff = now_ns.saturating_sub(OUTBOX_RETENTION_NS);
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let plan = async {
+        let mut cursors = Vec::with_capacity(mandatory.len());
+        for id in mandatory {
+            let ck = OutboxConsumerKey {
+                consumer_id: (*id).into(),
+                partition,
+            };
+            let acked = txn
+                .get::<OutboxConsumer>(&ck)
+                .await?
+                .map_or(0, |c| c.record.acked_order);
+            cursors.push((*id, acked));
+        }
+        let acked_by_all = cursors.iter().map(|(_, a)| *a).min().unwrap_or(0);
+        let front = txn.outbox_from(partition, 1, TRIM_BATCH).await?;
+        let mut done = Trimmed::default();
+        for (k, ev) in &front {
+            if ev.time_ns > cutoff {
+                break;
+            }
+            if k.commit_order > acked_by_all {
+                done.held_by = cursors
+                    .iter()
+                    .find(|(_, a)| *a < k.commit_order)
+                    .map(|(id, _)| (*id).to_owned());
+                break;
+            }
+            txn.delete::<OutboxEvent>(k)?;
+            done.trimmed += 1;
+        }
+        Ok::<_, NvStxError>(done)
+    }
+    .await;
+    let done = match plan {
+        Ok(d) if d.trimmed > 0 => d,
+        Ok(d) => {
+            let _ = txn.rollback().await;
+            return Ok(d);
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    let marker = PublicationMarker {
+        commit_id: mint()?.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: marker_bucket.as_bytes().to_vec(),
+        key: TRIM_MARKER_KEY.to_vec(),
+        generation: mint()?.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
     commit_placed(txn, MarkerPut::standalone, marker).await?;
     Ok(done)
 }

@@ -84,6 +84,7 @@ fn committed(commit: &[u8]) -> CommittedOutcome {
         public_version_id: b"null".to_vec(),
         etag: b"\"e\"".to_vec(),
         commit_id: commit.to_vec(),
+        delete_marker: false,
     }
 }
 
