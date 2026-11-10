@@ -16,6 +16,8 @@ build command (SEAM-01 §3.6; SEAM-19 §3.16).
 | `systemd/nv-stx-agent.service` | `/usr/lib/systemd/system/` | §3.5 core unit |
 | `systemd/nv-stx-{helper,updater}.{path,service}` | `/usr/lib/systemd/system/` | §3.6 path-activated oneshots |
 | `systemd/nvstx*.slice` | `/usr/lib/systemd/system/` | §3.5 slice tree |
+| `systemd/nv-stx-provider@.socket` | `/usr/lib/systemd/system/` | §3.5, §3.9: one provider instance's `nvpv/1` socket; `SocketUser=`/`SocketGroup=` from the helper-rendered `nv-stx-provider@<instance>.socket.d/50-nv-stx.conf`; no `[Install]`, started only through the helper's UnitControl |
+| `systemd/nv-stx-provider@.service` | `/usr/lib/systemd/system/` | §3.5, §3.9: the provider process the socket activates, in `nvstx-prov.slice`, with the common hardening only. `ExecStart=`, `User=` and `Group=` come only from the helper-rendered `nv-stx-provider@<instance>.service.d/50-nv-stx.conf`, so an instance without its drop-in cannot load (fail closed, never root); no `[Install]` |
 | `sysusers.d/nv-stx.conf` | `/usr/lib/nv-stx/core/share/sysusers.d/` | §3.4: `nvstx-agent` and the groups the agent joins; applied by `nv-stx-helper prepare` at first enable, never at boot (INV-DEP-01) |
 | `tmpfiles.d/nv-stx.conf` | `/usr/lib/nv-stx/core/share/tmpfiles.d/` | §3.9 core directories; applied by `prepare` at first enable, never at boot (INV-DEP-01) |
 | `system-preset/90-nv-stx.preset` | `/usr/lib/systemd/system-preset/` | §3.9: `disable nv-stx-*` only, so preset policy never enables a unit (INV-DEP-01) |
