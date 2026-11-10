@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(put.idempotency, IdempotencyRule::Required);
         assert_eq!(put.revision, RevisionRule::IfMatchRequired);
         // the next free MGT audit_code on this base (SEAM-17 §3.2; provisional until the register row lands)
-        assert_eq!(put.audit_code, Some(25));
+        assert_eq!(put.audit_code, Some(81));
         assert!(!put.channel_delegable);
         for m in ["POST", "DELETE", "PATCH"] {
             assert!(crate::route::resolve(m, CONFIG_PATH).is_none(), "{m}");

@@ -17,6 +17,8 @@
 //! - [`peer_uid_allowed`] (pure) is its allow-list form for a listener whose peers are other accounts (nv-stx-kms's
 //!   `kms.local`): the unmapped view first ([`PeerRefusal::Unmapped`]), then a peer whose uid is the overflow uid
 //!   ([`PeerRefusal::UnmappedPeer`]), then a uid off the list ([`PeerRefusal::NotAllowed`]).
+//! - [`account_uid`] (pure) and [`read_account_uid`] (`/etc/passwd`, no NSS) give a SEAM-19 service account's uid
+//!   for that list, failing closed on a malformed, missing or ambiguous entry ([`AccountRefusal`]).
 //!
 //! Why the overflow comparison: in a user namespace with no uid map, every owner the kernel reports, root's and this
 //! process's own included, reads as the overflow uid (measured under `unshare -U` on kernel 7.0: `Uid: 65534 65534
@@ -221,6 +223,98 @@ pub fn peer_uid_allowed(
     Ok(())
 }
 
+/// The account database [`read_account_uid`] reads. No NSS: a SEAM-19 §3.3 service account is a local account,
+/// declared by its release's `sysusers.d` fragment, as `bind::read_group_gid` reads `/etc/group`. It sits here, beside
+/// [`peer_uid_allowed`] whose list it fills, not in `bind`: it judges a peer, never a bind (`NetError` is the bind
+/// refusal set, each a `NET_BIND_*` code).
+const PASSWD: &str = "/etc/passwd";
+
+/// Why [`account_uid`] gave no uid for an account. Every case is a refusal (fail closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AccountRefusal {
+    /// The account database could not be read whole.
+    Unreadable,
+    /// A line is not seven `:` fields with a non-empty name and a decimal `u32` uid: the file is not trusted for any
+    /// name.
+    Malformed,
+    /// No entry names the account.
+    Absent,
+    /// The name is listed twice, or another name shares its uid: a peer with that uid is not told apart from the
+    /// other account.
+    Ambiguous,
+    /// The uid is 0 (root is never a service account, SEAM-19 §3.3) or 4294967295 (no uid).
+    Reserved,
+}
+
+impl fmt::Display for AccountRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AccountRefusal::Unreadable => "/etc/passwd is unreadable",
+            AccountRefusal::Malformed => "/etc/passwd holds a malformed line",
+            AccountRefusal::Absent => "the account is not in /etc/passwd",
+            AccountRefusal::Ambiguous => {
+                "the account is listed twice, or another account shares its uid"
+            }
+            AccountRefusal::Reserved => "the account's uid is 0 or 4294967295",
+        })
+    }
+}
+
+impl std::error::Error for AccountRefusal {}
+
+/// The uid of account `name` in `etc_passwd`, the text of `/etc/passwd`: the one allowed peer uid of a local session
+/// whose peer runs as another SEAM-19 service account ([`peer_uid_allowed`]'s list; nv-stx-lb's product storage
+/// session, SEAM-09 OD-TR-05 "distinct service uids").
+///
+/// # Errors
+/// [`AccountRefusal::Malformed`] for any malformed line (checked over the whole file, whatever line names `name`);
+/// [`AccountRefusal::Absent`] when no entry names `name` (or `name` is empty); [`AccountRefusal::Ambiguous`] when
+/// `name` is listed twice or its uid is also another name's; [`AccountRefusal::Reserved`] for uid 0 or 4294967295.
+pub fn account_uid(etc_passwd: &str, name: &str) -> Result<u32, AccountRefusal> {
+    let mut entries: Vec<(&str, u32)> = Vec::new();
+    for line in etc_passwd.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split(':').collect();
+        let [n, _, uid, _, _, _, _] = f.as_slice() else {
+            return Err(AccountRefusal::Malformed);
+        };
+        let uid = decimal(uid).ok_or(AccountRefusal::Malformed)?;
+        if n.is_empty() {
+            return Err(AccountRefusal::Malformed);
+        }
+        entries.push((n, uid));
+    }
+    if name.is_empty() {
+        return Err(AccountRefusal::Absent);
+    }
+    let mut named = entries.iter().filter(|(n, _)| *n == name);
+    let uid = match (named.next(), named.next()) {
+        (None, _) => return Err(AccountRefusal::Absent),
+        (Some(_), Some(_)) => return Err(AccountRefusal::Ambiguous),
+        (Some((_, uid)), None) => *uid,
+    };
+    if uid == 0 || uid == u32::MAX {
+        return Err(AccountRefusal::Reserved);
+    }
+    // a uid two names share would admit the other account's process as this one
+    if entries.iter().any(|(n, u)| *u == uid && *n != name) {
+        return Err(AccountRefusal::Ambiguous);
+    }
+    Ok(uid)
+}
+
+/// [`account_uid`] over this host's `/etc/passwd`.
+///
+/// # Errors
+/// [`AccountRefusal::Unreadable`] when the file cannot be read, else [`account_uid`]'s refusal.
+pub fn read_account_uid(name: &str) -> Result<u32, AccountRefusal> {
+    let text = std::fs::read_to_string(PASSWD).map_err(|_| AccountRefusal::Unreadable)?;
+    account_uid(&text, name)
+}
+
 /// SEAM-13 CT-ID-68 (0.24; INV-ID-58): the reader and the rule, both halves. The parse table and the owner rule are
 /// pure, so they hold in every environment; one test checks [`current`] against two independent oracles
 /// (`/proc/self/uid_map`, and the owner the kernel reports for a file this test creates).
@@ -333,6 +427,80 @@ mod ct_id_68 {
         }
         // PRESERVE: mapped and ours
         assert_eq!(owner_rule(1000, ids(1000, 65_534)), Ok(()));
+    }
+
+    /// `account_uid`, the allow-list's account lookup (nv-stx-lb's storage peer, SEAM-09 OD-TR-05). ALLOW: a
+    /// well-formed unique entry gives its uid. DENY: a missing or empty name, a name listed twice, a uid another name
+    /// shares, uid 0 and 4294967295, and any malformed line anywhere in the file (it is then trusted for no name).
+    #[test]
+    fn account_uid_fails_closed() {
+        let good = "root:x:0:0:root:/root:/bin/sh\n\
+                    nvstx-lb:x:991:991:nv-stx lb:/var/lib/nv-stx/lb:/usr/sbin/nologin\n\
+                    \n\
+                    nvstx-storage:x:992:992:nv-stx storage:/var/lib/nv-stx/storage:/usr/sbin/nologin\n";
+        // ALLOW
+        assert_eq!(account_uid(good, "nvstx-storage"), Ok(992));
+        assert_eq!(account_uid(good, "nvstx-lb"), Ok(991));
+        // DENY
+        let storage = "nvstx-storage:x:992:992::/:/bin/false";
+        for (text, name, want) in [
+            (good, "nvstx-kms", AccountRefusal::Absent),
+            (good, "", AccountRefusal::Absent),
+            (good, "root", AccountRefusal::Reserved),
+            (
+                &format!("{storage}\nnvstx-storage:x:993:993::/:/bin/false")[..],
+                "nvstx-storage",
+                AccountRefusal::Ambiguous,
+            ),
+            (
+                &format!("{storage}\nintruder:x:992:992::/:/bin/sh")[..],
+                "nvstx-storage",
+                AccountRefusal::Ambiguous,
+            ),
+            (
+                "nvstx-storage:x:4294967295:1::/:/bin/false",
+                "nvstx-storage",
+                AccountRefusal::Reserved,
+            ),
+            // malformed: six fields, a signed, empty or overlong uid, an empty name, a comment or NIS line
+            (
+                &format!("{storage}\nx:x:1:1::/")[..],
+                "nvstx-storage",
+                AccountRefusal::Malformed,
+            ),
+            (
+                &format!("{storage}\nx:x:+7:1::/:/bin/sh")[..],
+                "nvstx-storage",
+                AccountRefusal::Malformed,
+            ),
+            (
+                &format!("{storage}\nx:x::1::/:/bin/sh")[..],
+                "nvstx-storage",
+                AccountRefusal::Malformed,
+            ),
+            (
+                &format!("{storage}\nx:x:4294967296:1::/:/bin/sh")[..],
+                "nvstx-storage",
+                AccountRefusal::Malformed,
+            ),
+            (
+                &format!("{storage}\n:x:7:1::/:/bin/sh")[..],
+                "nvstx-storage",
+                AccountRefusal::Malformed,
+            ),
+            (
+                &format!("# accounts\n{storage}")[..],
+                "nvstx-storage",
+                AccountRefusal::Malformed,
+            ),
+            (
+                &format!("{storage}\n+::::::")[..],
+                "nvstx-storage",
+                AccountRefusal::Malformed,
+            ),
+        ] {
+            assert_eq!(account_uid(text, name), Err(want), "{name}: {text:?}");
+        }
     }
 
     /// The allow-list rule of `kms.local` (WP-D3-14 PR-B), both halves: the unmapped view first, whatever the list;

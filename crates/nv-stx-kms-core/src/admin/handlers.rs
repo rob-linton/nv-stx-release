@@ -13,9 +13,19 @@
 //!    write, then compacts the store and scans its file for the seal nonce of every write of the version's record
 //!    ([`ErasureState`]). `Cancel` drops
 //!    an intent awaiting approvals or returns a cooling version to its prior state.
+//!
+//! **The admitted nonce** (SEAM-14 owner decision, 9 Nov 2026, amended for WP-D3-14 task 6 slice 3b): the nonce of
+//! every request that passed verification is persisted before anything is answered (state family 0x41). An admitted op
+//! carries it in its own store transaction; a refused one (expired at the handler, or refused by the handler for any
+//! reason) carries it in one separate write that is identical for every refusal, so an unknown key and another
+//! namespace's key still write the same thing and give the same answer. When the nonce cannot be written the answer is
+//! `AUZ_DEPENDENCY_UNAVAILABLE` ([`AdminRefusal::NonceUnavailable`]) and the op is not applied.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nv_stx_auth::assertion::AssertionRefusal;
+use nv_stx_identity::signing::SignerRefusal;
+use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_locks::UnixMillis;
 use nv_stx_types::id::{KeyId, KmsBackupId, PrincipalId};
@@ -31,7 +41,7 @@ use crate::destroy::{
 };
 use crate::policy::KeyVersionState;
 use crate::state::records::{DestroyIntent, DestroyStage, KeyMaterialRef};
-use crate::state::store::{DestroyRead, DestroyStep};
+use crate::state::store::{AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed};
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
 /// The §3.19 op code of `RequestKeyDestruction` / `CancelKeyDestruction`.
@@ -64,34 +74,138 @@ impl AdminRole {
 /// The already-authenticated caller and the facts that come from outside the KMS.
 ///
 /// The principal, roles and scope are the result of verifying the request's SEAM-14 `KmsAdminAssertion` (SEAM-22
-/// §3.19; SEAM-13 §3.19.1 `authz-assertion` signer check). That verification is owed (OD-KMS-15, with CT-ID-52): this
-/// slice takes the context as given.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// §3.19; SEAM-13 §3.19.1 `authz-assertion` signer check), done by
+/// [`verify_admin_request`](crate::admin::verify_admin_request) (slice 3a).
+///
+/// **Unforgeable outside this crate.** Every field is crate-private, the type has no public constructor and is not
+/// `Clone` outside this crate's tests. Another crate (the `nv-stx-kms` binary, its SCC listener) only ever sees one
+/// inside a [`VerifiedAdminRequest`] from a successful `verify_admin_request`, sealed to its op and expiry. This
+/// crate's own unit tests build contexts directly to exercise the handler.
+///
+/// ```compile_fail,E0451
+/// use nv_stx_kms_core::admin::AdminContext;
+/// fn forge(c: AdminContext) -> AdminContext {
+///     AdminContext { retention_strict: false, ..c }
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub struct AdminContext {
     /// The authenticated principal.
-    pub principal: PrincipalId,
+    pub(crate) principal: PrincipalId,
     /// The roles it holds in `scope` at decision time.
-    pub roles: BTreeSet<AdminRole>,
+    pub(crate) roles: BTreeSet<AdminRole>,
     /// The namespace the request is scoped to (`KmsAdminRequest.scope.namespace`).
-    pub scope: NamespaceScope,
+    pub(crate) scope: NamespaceScope,
     /// The entry the request applies in: its stamp, its K1 `AuditIndex` (the index the result reports; this slice
     /// writes no K1 record) and the leader's `QualifiedNow`.
-    pub entry: EntryContext,
+    pub(crate) entry: EntryContext,
     /// Guard 2: the kernel's `KeyRetentionClearance` computed for this evaluation (SEAM-06 §3.18), `None` when it
     /// issued none.
-    pub clearance: Option<KeyRetentionClearanceView>,
+    pub(crate) clearance: Option<KeyRetentionClearanceView>,
     /// Guard 3: the number of SEAM-24 `BackupKeyDependency` entries naming the version. Stand-in: the KMS store has no
     /// such index, so the caller supplies the count.
-    pub backup_key_dependencies: u32,
+    pub(crate) backup_key_dependencies: u32,
     /// Guard 3: retained KMS backups that must stay restorable and hold the version. Stand-in: the store has no
     /// backup family (0x50) yet.
-    pub retained_kms_backups: u32,
+    pub(crate) retained_kms_backups: u32,
     /// Guard 4: after a leader change, the new leader's election plus `max_ttl` (§3.10). Stand-in: consensus is not
     /// wired, so the caller supplies it; the handler takes the later of it and the store's lease bound.
-    pub leader_change_lease_floor: Option<UnixMillis>,
+    pub(crate) leader_change_lease_floor: Option<UnixMillis>,
     /// Guard 6: the namespace's SEAM-06 `retention-strict` profile restricts key destruction. Stand-in: the store
     /// holds no retention profile.
-    pub retention_strict: bool,
+    pub(crate) retention_strict: bool,
+}
+
+impl AdminContext {
+    /// The verified principal.
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// The verified roles this KMS knows (unknown role names are dropped).
+    pub fn roles(&self) -> &BTreeSet<AdminRole> {
+        &self.roles
+    }
+
+    /// The verified namespace scope.
+    pub fn scope(&self) -> &NamespaceScope {
+        &self.scope
+    }
+}
+
+/// One verified op `0x0225` request: the caller's [`AdminContext`], the exact [`DestroyOp`] its assertion bound, and
+/// the instant it expires. Made only by [`verify_admin_request`](crate::admin::verify_admin_request) (and this crate's
+/// tests); [`handle_destroy`] consumes it by value, so a verified context can never be paired with another op, used
+/// twice or kept past its expiry.
+///
+/// Its fields are private, it has no public constructor and it is neither `Clone` nor `Copy`:
+///
+/// ```compile_fail,E0451
+/// use nv_stx_kms_core::admin::{AdminContext, DestroyOp, VerifiedAdminRequest, handle_destroy};
+/// use nv_stx_kms_core::state::Store;
+/// // a context and an op from anywhere cannot be sealed into a request outside this crate
+/// fn forge(store: &mut Store, ctx: AdminContext, op: DestroyOp) {
+///     let _ = handle_destroy(store, VerifiedAdminRequest { ctx, op, expires_ms: u64::MAX });
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use nv_stx_kms_core::admin::{VerifiedAdminRequest, handle_destroy};
+/// use nv_stx_kms_core::state::Store;
+/// // one verification, one handling: the request is moved into the first call
+/// fn twice(store: &mut Store, v: VerifiedAdminRequest) {
+///     let _ = handle_destroy(store, v);
+///     let _ = handle_destroy(store, v);
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kms_core::admin::VerifiedAdminRequest;
+/// fn cloneable<T: Clone>() {}
+/// fn check() {
+///     cloneable::<VerifiedAdminRequest>();
+/// }
+/// ```
+#[derive(Debug)]
+pub struct VerifiedAdminRequest {
+    ctx: AdminContext,
+    op: DestroyOp,
+    expires_ms: u64,
+    nonce: AdmittedNonce,
+}
+
+impl VerifiedAdminRequest {
+    /// Seals a context to its op, expiry and admitted nonce (crate-private: `verify_admin_request` and tests only).
+    pub(crate) fn seal(
+        ctx: AdminContext,
+        op: DestroyOp,
+        expires_ms: u64,
+        nonce: AdmittedNonce,
+    ) -> Self {
+        Self {
+            ctx,
+            op,
+            expires_ms,
+            nonce,
+        }
+    }
+
+    /// The verified caller.
+    pub fn ctx(&self) -> &AdminContext {
+        &self.ctx
+    }
+
+    /// The op its assertion bound.
+    pub fn op(&self) -> &DestroyOp {
+        &self.op
+    }
+
+    /// Unix milliseconds at which it expires: the assertion's `issued_at_ms + ttl_ms`, never later than the signer
+    /// leaf's or its issuing CA's `notAfter`.
+    pub fn expires_ms(&self) -> u64 {
+        self.expires_ms
+    }
 }
 
 /// A key version named by the route (`N/keys/{key_id}`), resolved only under the caller's namespace.
@@ -245,11 +359,28 @@ pub enum AdminRefusal {
     StateConflict(&'static str),
     /// The store refused or failed.
     Store(StoreError),
+    /// Slice 3a: the request bytes are not a `KmsAdminRequest` this version carries (`ERR_MALFORMED_MESSAGE`; an
+    /// op it does not carry is `ERR_UNSUPPORTED`). A missing assertion lands here.
+    Request(FrameError),
+    /// Slice 3a: the SEAM-13 §3.19.1 signer check refused; its code is [`SignerRefusal::code`].
+    Signer(SignerRefusal),
+    /// Slice 3a: a SEAM-14 §3.20.1 payload check refused; its code is [`AssertionRefusal::code`] (every refusal has
+    /// one, SEAM-14 owner decision, 9 Nov 2026).
+    Assertion(AssertionRefusal),
+    /// Slice 3b: the admitted assertion's nonce could not be persisted (`AUZ_DEPENDENCY_UNAVAILABLE`); the op was not
+    /// applied (fail closed: an unrecorded nonce could be replayed after a restart).
+    NonceUnavailable,
 }
 
 impl From<StoreError> for AdminRefusal {
     fn from(e: StoreError) -> Self {
         AdminRefusal::Store(e)
+    }
+}
+
+impl From<NonceWriteFailed> for AdminRefusal {
+    fn from(_: NonceWriteFailed) -> Self {
+        AdminRefusal::NonceUnavailable
     }
 }
 
@@ -264,6 +395,11 @@ impl AdminRefusal {
             AdminRefusal::Guard(g) => Some(g.as_str()),
             AdminRefusal::StateConflict(_) => Some("KMS_STATE_CONFLICT"),
             AdminRefusal::Store(e) => e.code(),
+            AdminRefusal::Request(FrameError::Method(_)) => Some("ERR_UNSUPPORTED"),
+            AdminRefusal::Request(_) => Some("ERR_MALFORMED_MESSAGE"),
+            AdminRefusal::Signer(s) => s.code(),
+            AdminRefusal::Assertion(a) => a.code(),
+            AdminRefusal::NonceUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
         }
     }
 
@@ -276,25 +412,68 @@ impl AdminRefusal {
             AdminRefusal::Guard(_) => "a destruction guard refused",
             AdminRefusal::StateConflict(d) => d,
             AdminRefusal::Store(_) => "state store refused",
+            AdminRefusal::Request(_) => "malformed request",
+            AdminRefusal::Signer(_) | AdminRefusal::Assertion(_) => {
+                "the authorization assertion was refused"
+            }
+            AdminRefusal::NonceUnavailable => "replay state unavailable",
         }
     }
 }
 
-/// Handles one op `0x0225` request in one store transaction (see the module documentation for the flow). The store is
-/// taken `&mut` because a completion then compacts it, which needs no transaction open.
+/// Handles one verified op `0x0225` request in one store transaction (see the module documentation for the flow),
+/// consuming it. The store is taken `&mut` because a completion then compacts it, which needs no transaction open.
+///
+/// A request whose expiry has been reached at the entry's trusted time (its `QualifiedNow` upper bound, the latest
+/// the present can be) is refused `AUZ_TOKEN_EXPIRED` before the store is read.
 ///
 /// # Errors
-/// [`AdminRefusal`]; the store record is unchanged for every refusal.
+/// [`AdminRefusal`]; for every refusal the key version records are unchanged and only the admitted nonce is written
+/// (module docs "The admitted nonce"), or nothing at all with [`AdminRefusal::NonceUnavailable`].
 pub fn handle_destroy(
     store: &mut Store,
-    ctx: &AdminContext,
-    op: &DestroyOp,
+    verified: VerifiedAdminRequest,
 ) -> Result<DestroyOutcome, AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: (owner decision, 9 Nov 2026, amended) a refused op's nonce is persisted in one separate write,
+    // the same for every refusal (module docs "The admitted nonce"); if that write fails the answer is
+    // AUZ_DEPENDENCY_UNAVAILABLE
+    let refuse = |store: &Store, r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: a verification is good only until its assertion expires, judged on trusted time before any
+    // store access (an instant before the epoch is not a time this check accepts)
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(
+            store,
+            AdminRefusal::Assertion(AssertionRefusal::Expired),
+        ));
+    }
     let key = op.key();
     let authority = store.authority();
-    let outcome = store.destroy_step(&ctx.entry, &ctx.scope, &key.key_id, key.version, |read| {
-        decide(ctx, op, authority, read)
-    })?;
+    let stepped = store.destroy_step(
+        &ctx.entry,
+        &ctx.scope,
+        &key.key_id,
+        key.version,
+        &nonce,
+        |read| decide(&ctx, &op, authority, read),
+    );
+    let outcome = match stepped {
+        Ok(o) => o,
+        // the op's own transaction failed on its nonce: nothing of it committed, and nothing more is written
+        Err(AdminRefusal::NonceUnavailable) => return Err(AdminRefusal::NonceUnavailable),
+        Err(r) => return Err(refuse(store, r)),
+    };
     match outcome {
         DestroyOutcome::Destroyed {
             commitment,

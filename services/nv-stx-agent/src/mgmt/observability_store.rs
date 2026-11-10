@@ -38,9 +38,10 @@ use super::session::Answer;
 
 pub(crate) use nv_stx_config::observability_record::{PAYLOAD_VERSION, RECORD_TYPE};
 
-/// `action` of `tel.observability.config_changed`: the route's SEAM-17 MGT audit_code 25,
-/// `system.observability.config.update` (the next free code on this base; the §3.2 register row is owed).
-pub(crate) const ACTION_OBSERVABILITY_CONFIG_UPDATE: u32 = 25;
+/// `action` of `tel.observability.config_changed`: the route's SEAM-17 MGT audit_code 81,
+/// `system.observability.config.update` (renumbered from 25, which other operations hold: owner ruling nv-stx3,
+/// 11 November 2026; codes 71-80 belong to others; the §3.2 register row is owed).
+pub(crate) const ACTION_OBSERVABILITY_CONFIG_UPDATE: u32 = 81;
 /// The PUT answers kept for replay (SEAM-17 INV-MGT-10); the oldest is forgotten first.
 const REPLAYS: usize = 64;
 
