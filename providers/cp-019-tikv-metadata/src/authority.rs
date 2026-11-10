@@ -2478,6 +2478,12 @@ impl TikvTxn<'_> {
         MdError,
     > {
         let fresh = self.ahead_keys(keys)?;
+        if self.phases.optimistic {
+            // SEAM-05 OD-IO-05 (d), the fold: optimistic, a locking read is a buffered lock plus a read at the start
+            // timestamp, the same view as the fenced snapshot below, so both go in ONE read request. The fenced keys are
+            // read, never locked, exactly as below (SEAM-06 INV-LK-04 unchanged); only `keys` get the buffered lock
+            return self.fenced_read_folded(read, fresh).await;
+        }
         // D37 cut 5a: the fenced read goes on a snapshot of its own at this transaction's start timestamp, the same
         // view `get_fenced`'s transactional read has (SEAM-06 INV-LK-04 unchanged), concurrently with the lock
         // request: one round trip instead of two. The snapshot is read-only and takes no lock
@@ -2498,6 +2504,58 @@ impl TikvTxn<'_> {
         self.phases.note(false, t);
         let got = got.map_err(|e| map_client_error(&e, None))?;
         Ok((got, locked))
+    }
+
+    /// Real-TiKV scenarios only (S34, nv-stx's (d) condition): the TiKV read requests this transaction has made so far,
+    /// locking and plain together (the phase log's `lock_n + read_n`).
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn read_requests_for_test(&self) -> u32 {
+        self.phases.lock_n + self.phases.read_n
+    }
+
+    /// SEAM-05 OD-IO-05 (d): an optimistic transaction's `fenced_read_and_lock` in one request: `fresh` locked in the
+    /// client's buffer (no request), then one read at the start timestamp of `fresh` and `read` together. `fresh` is
+    /// recorded in `locked` as `lock_batch` records it; the fenced answer is `read`'s keys only.
+    async fn fenced_read_folded(
+        &mut self,
+        read: Vec<Vec<u8>>,
+        fresh: Vec<Vec<u8>>,
+    ) -> Result<
+        (
+            std::collections::HashMap<Vec<u8>, Vec<u8>>,
+            Result<(), MdError>,
+        ),
+        MdError,
+    > {
+        let t = Instant::now();
+        self.txn
+            .lock_keys(fresh.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut all = fresh.clone();
+        for k in &read {
+            if !all.contains(k) {
+                all.push(k.clone());
+            }
+        }
+        let mut got: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
+            .txn
+            .batch_get(all)
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+            .collect();
+        self.phases.note(false, t);
+        for k in fresh {
+            let v = if read.contains(&k) {
+                got.get(&k).cloned()
+            } else {
+                got.remove(&k)
+            };
+            self.locked.insert(k, v);
+        }
+        got.retain(|k, _| read.contains(k));
+        Ok((got, Ok(())))
     }
 
     /// `get_fenced`'s answer from one read of its keys: the fence admits `expected` (SEAM-06 INV-LK-04) or the read is

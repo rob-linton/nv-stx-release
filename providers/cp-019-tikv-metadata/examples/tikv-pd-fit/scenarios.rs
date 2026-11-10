@@ -1317,6 +1317,219 @@ async fn s23_fenced_read_with_locks(
     .await
 }
 
+/// S34 (SEAM-05 OD-IO-05 (d), the fold), in its own namespace `0x34` (NamespaceFence at epoch 2, BucketRecord `Active`
+/// at bucket policy generation 7), on an authority with the optimistic switch on.
+/// - SAME SNAPSHOT: an optimistic publication begins; then, outside it, the BucketRecord is rewritten at generation 8
+///   and the object's head is written by another publication. Its folded fenced read answers generation 7 and its
+///   locking head read answers no head: both are the start-timestamp snapshot, in one read. Its commit is then
+///   `MD_CONFLICT` (the head written after its start), and the object resolves to the other writer.
+/// - ALLOW: a fresh optimistic fenced publication commits and resolves.
+/// - DENY: the fence still refuses a stale epoch with `LK_NAMESPACE_EPOCH_STALE`, and nothing resolves.
+#[cfg(feature = "test-doubles")]
+async fn s34_folded_fenced_read(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::NamespaceFenceKey;
+    use nv_stx_metadata::records::namespace_fence::NamespaceFence;
+    let (s, owner) = (scope(1, 0x34)?, ns_scope(1, 0x34)?);
+    let bucket = ids(BucketId::from_bytes([0x34; 16]), "bucket")?;
+    let epoch = |e| NamespaceEpoch::new(e).ok_or_else(|| format!("epoch {e}"));
+    let (e1, e2) = (epoch(1)?, epoch(2)?);
+    let code = |e: MdError| format!("{:?}", e.code());
+    let opt = TikvAuthority::new(raw.clone()).with_optimistic_publication(true);
+    put_owned(
+        raw,
+        &owner,
+        NamespaceFenceKey.encode(&s).map_err(code)?,
+        &NamespaceFence::active(2),
+    )
+    .await?;
+    let context = BucketContext {
+        bucket,
+        bucket_generation: BucketGeneration::new(5).ok_or("bucket generation")?,
+        pipeline_generation: PipelineGeneration::new(2).ok_or("pipeline generation")?,
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: ids(BucketEncryptionProfileId::from_bytes([0x0E; 16]), "profile")?,
+            mode: EncryptionSummary::None,
+            security_domain: ids(SecurityDomainId::from_bytes([0x0C; 16]), "domain")?,
+        },
+    }
+    .to_cbe_vec();
+    let record = |generation: u64| BucketRecord {
+        bucket_id: bucket.as_bytes().to_vec(),
+        name: b"s34".to_vec(),
+        owner_principal: vec![0x50; 16],
+        created_at_ns: 1,
+        versioning: Versioning::Enabled as i32,
+        encryption_profile: vec![0x0E; 16],
+        pipeline_generation: 2,
+        bucket_policy_generation: generation,
+        state: BucketState::Active as i32,
+        context: context.clone(),
+    };
+    let bk = BucketRecordKey { bucket }.encode(&s).map_err(code)?;
+    put_owned(raw, &owner, bk.clone(), &record(7)).await?;
+
+    // SAME SNAPSHOT
+    let (g, c) = (generation(0x81)?, run_bytes(0x82)?);
+    let opts = TxnOptions {
+        mode: TxnMode::Optimistic,
+        ..TxnOptions::publication(s.deadline())
+    };
+    let mut t = opt.begin(&s, opts).await.map_err(code)?;
+    put_owned(raw, &owner, bk.clone(), &record(8)).await?;
+    let (go, co) = (generation(0x83)?, run_bytes(0x84)?);
+    step_ok(
+        publish(auth, &s, bucket, "s34-snap", &go, &co, None).await,
+        "S34 the other writer of the head",
+    )?;
+    let ok = |n: &str| key(n).map_err(|_| md_malformed());
+    let hk = ObjectHeadKey {
+        bucket,
+        key: ok("s34-snap").map_err(code)?,
+    };
+    let vk = ObjectVersionKey {
+        bucket,
+        key: ok("s34-snap").map_err(code)?,
+        generation: g,
+    };
+    let read = async {
+        let b: Option<Versioned<BucketRecord>> = t
+            .get_fenced_lock_ahead(&BucketRecordKey { bucket }, e2, &[&hk, &vk])
+            .await?;
+        let h: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        Ok::<_, MdError>((b, h))
+    }
+    .await;
+    let (b, h) = match read {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = t.rollback().await;
+            return Err(format!("S34 snapshot read: {}", code(e)));
+        }
+    };
+    let seen = b.as_ref().map(|b| b.record.bucket_policy_generation);
+    // nv-stx's (d) condition: the fenced read and the lock-ahead keys' read are ONE request when optimistic
+    let n = t.read_requests_for_test();
+    if n != 1 {
+        let _ = t.rollback().await;
+        return Err(format!(
+            "S34: {n} read requests for the folded fenced read, want 1"
+        ));
+    }
+    if seen != Some(7) || h.is_some() {
+        let _ = t.rollback().await;
+        return Err(format!(
+            "S34: the folded read is not the start snapshot: bucket generation {seen:?} (want 7), head present {}",
+            h.is_some()
+        ));
+    }
+    let staged = t
+        .put_if_revision(&vk, &version(&g, 1, &c), None)
+        .and_then(|()| t.put_if_revision(&hk, &head(&g, 1, 1, &c), None));
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(format!("S34 stage: {}", code(e)));
+    }
+    expect_code(
+        t.commit(Some(marker(&c, bucket, "s34-snap", &g).map_err(code)?))
+            .await,
+        md::MD_CONFLICT,
+    )
+    .map_err(|e| format!("S34 commit over a later head: {e}"))?;
+    same(
+        resolve(auth, &s, bucket, "s34-snap").await?,
+        &go,
+        "S34 resolve after the conflict",
+    )?;
+
+    // ALLOW and the fence DENY, optimistic and fenced
+    let fenced = |k: &'static str, gt: u8, at: NamespaceEpoch| {
+        let opt = &opt;
+        let s = &s;
+        async move {
+            let (g, c) = (generation(gt)?, run_bytes(gt + 1)?);
+            let opts = TxnOptions {
+                mode: TxnMode::Optimistic,
+                ..TxnOptions::publication(s.deadline())
+            };
+            let mut t = opt.begin(s, opts).await.map_err(code)?;
+            let hk = ObjectHeadKey {
+                bucket,
+                key: ok(k).map_err(code)?,
+            };
+            let vk = ObjectVersionKey {
+                bucket,
+                key: ok(k).map_err(code)?,
+                generation: g,
+            };
+            let staged = async {
+                t.get_fenced_lock_ahead::<BucketRecord>(
+                    &BucketRecordKey { bucket },
+                    at,
+                    &[&hk, &vk],
+                )
+                .await?;
+                let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+                let base = cur.as_ref().map(|h| h.revision);
+                t.put_if_revision(&vk, &version(&g, 1, &c), None)?;
+                t.put_if_revision(&hk, &head(&g, 1, base.map_or(1, |r| r + 1), &c), base)
+            }
+            .await;
+            match staged {
+                Ok(()) => {
+                    let m = marker(&c, bucket, k, &g).map_err(code)?;
+                    Ok::<_, String>((g, t.commit(Some(m)).await))
+                }
+                Err(e) => {
+                    let _ = t.rollback().await;
+                    Ok::<_, String>((g, Err(e)))
+                }
+            }
+        }
+    };
+    let (g, r) = fenced("s34-ok", 0x85, e2).await?;
+    step_ok(r, "S34 allow: the optimistic fenced publication")?;
+    same(
+        resolve(auth, &s, bucket, "s34-ok").await?,
+        &g,
+        "S34 allow resolve",
+    )?;
+    // pessimistic (the switch off): unchanged, the lock request and the fenced snapshot read are two requests
+    {
+        let mut t = auth
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(code)?;
+        let hk = ObjectHeadKey {
+            bucket,
+            key: ok("s34-pess").map_err(code)?,
+        };
+        let r = t
+            .get_fenced_lock_ahead::<BucketRecord>(&BucketRecordKey { bucket }, e2, &[&hk])
+            .await;
+        let n = t.read_requests_for_test();
+        let _ = t.rollback().await;
+        step_ok(r, "S34 pessimistic fenced read")?;
+        if n != 2 {
+            return Err(format!(
+                "S34: pessimistic fenced read made {n} read requests, want 2"
+            ));
+        }
+    }
+    let (_, r) = fenced("s34-stale", 0x87, e1).await?;
+    expect_code(r, nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE)
+        .map_err(|e| format!("S34 stale epoch: {e}"))?;
+    expect_code(
+        resolve(auth, &s, bucket, "s34-stale").await?,
+        err::ERR_CONCEALED_NOT_FOUND,
+    )
+    .map_err(|e| format!("S34 stale epoch resolves: {e}"))
+}
+
 /// S23's refusal arm: the fenced publication of `k` at epoch `at` is refused with `want` and nothing resolves; then the
 /// next writer of the same keys (the head and this generation's version) commits at once, so the refused attempt's
 /// locks were rolled back.
@@ -3076,6 +3289,11 @@ pub(crate) async fn run(
     out.push((
         "s23_fenced_read_with_locks",
         s23_fenced_read_with_locks(auth, raw).await,
+    ));
+    #[cfg(feature = "test-doubles")]
+    out.push((
+        "s34_folded_fenced_read",
+        s34_folded_fenced_read(auth, raw).await,
     ));
     // S27 after S18's split (head and version families in two regions, so a publication is not one-phase); its crash
     // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
