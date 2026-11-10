@@ -527,6 +527,57 @@ fn is_utc(s: &str) -> bool {
         && frac_ok
 }
 
+/// The hardware-label rules of SEAM-11 INV-TOP-48 (CT-TOP-50, WP-D4-01): single-card, VM or host-only evidence is
+/// labelled with the hardware it ran on and never reports a multi-card or multi-host verdict.
+///
+/// - A card-level record (`real-card` or `multi-card`) whose `topology` names exactly one distinct card carries the
+///   `single-card` dev limitation.
+/// - A `multi-card` record names at least two distinct cards, and a `multi-host` record at least two distinct hosts,
+///   whatever its outcome: a one-card or one-host record can never hold a multi-card, quorum-survival or
+///   independent-domain verdict ([`satisfies`] already refuses it the credit; this refuses the record itself).
+///
+/// A VM or host-only record is a generic-host level, labelled by [`generic_host_errors`] (host class and
+/// virtualization, SEAM-01 INV-WS-54).
+pub fn hardware_label_errors(r: &RunRecord) -> Vec<String> {
+    let mut e = Vec::new();
+    let nodes: BTreeSet<&str> = r.topology.iter().map(|n| n.card.as_str()).collect();
+    let single = r.dev_limitations.iter().any(|d| d == "single-card");
+    match r.level {
+        Level::RealCard | Level::MultiCard if nodes.len() == 1 && !single => {
+            // SEAM-11 INV-TOP-48: a one-card record says so
+            e.push(
+                "topology names one card but dev_limitations lacks `single-card` (SEAM-11 INV-TOP-48)".to_owned(),
+            );
+        }
+        _ => {}
+    }
+    match r.level {
+        Level::MultiCard if nodes.len() < 2 => {
+            // SEAM-11 INV-TOP-48: no multi-card verdict from fewer than two cards
+            e.push(format!(
+                "level multi-card with {} distinct card(s) in topology (SEAM-11 INV-TOP-48)",
+                nodes.len()
+            ));
+        }
+        Level::MultiHost if nodes.len() < 2 => {
+            // SEAM-11 INV-TOP-48: no multi-host verdict from fewer than two hosts
+            e.push(format!(
+                "level multi-host with {} distinct host(s) in topology (SEAM-11 INV-TOP-48)",
+                nodes.len()
+            ));
+        }
+        _ => {}
+    }
+    if r.level == Level::MultiCard && single {
+        // SEAM-11 INV-TOP-48: a record cannot be both single-card and multi-card
+        e.push(
+            "level multi-card with the `single-card` dev limitation (SEAM-11 INV-TOP-48)"
+                .to_owned(),
+        );
+    }
+    e
+}
+
 /// The generic-host evidence rules (SEAM-01 §3.22; D35.3, D35.4).
 ///
 /// A record at a generic-host level states the host it ran on, and a card record never carries generic-host facts,
@@ -658,6 +709,9 @@ pub fn validate(r: &RunRecord) -> Verdict {
         }
     }
     for m in generic_host_errors(r) {
+        err(m);
+    }
+    for m in hardware_label_errors(r) {
         err(m);
     }
 
@@ -1407,6 +1461,65 @@ mod tests {
         );
     }
 
+    /// CT-TOP-50 (SEAM-11 INV-TOP-48) ALLOW: a one-card record labelled `single-card` is valid and satisfies a
+    /// real-card CT, never a multi-card one; a multi-card record over two distinct cards without the label is valid
+    /// and satisfies a multi-card CT.
+    #[test]
+    fn ct_top_50_allow_labelled_single_card_and_two_card_records() {
+        let r = valid();
+        assert_eq!(r["level"], json!("real-card"));
+        assert!(verdict(&r).is_valid());
+        let p = parse(&r).unwrap();
+        assert!(satisfies(&p, Level::RealCard));
+        assert!(!satisfies(&p, Level::MultiCard));
+
+        let mut m = valid();
+        m["level"] = json!("multi-card");
+        m["dev_limitations"] = json!(["doca-3.5.0098-dev-only"]);
+        let mut second = m["topology"][0].clone();
+        second["card"] = json!("lab-bf3-2");
+        m["topology"].as_array_mut().unwrap().push(second);
+        assert!(verdict(&m).is_valid(), "{:?}", verdict(&m).errors);
+        assert!(satisfies(&parse(&m).unwrap(), Level::MultiCard));
+    }
+
+    /// CT-TOP-50 (SEAM-11 INV-TOP-48) DENY: a one-card record without the `single-card` label, a multi-card verdict
+    /// from one card (as a Pass and as any other outcome), a multi-card record that says single-card, and a
+    /// multi-host record over one host are each refused by the validator itself, not only denied the credit.
+    #[test]
+    fn ct_top_50_deny_unlabelled_or_overclaimed_single_card_records() {
+        let mut r = valid();
+        r["dev_limitations"] = json!(["doca-3.5.0098-dev-only"]);
+        assert!(has(&verdict(&r), "lacks `single-card`"));
+
+        let mut m = valid();
+        m["level"] = json!("multi-card");
+        assert!(has(
+            &verdict(&m),
+            "level multi-card with 1 distinct card(s)"
+        ));
+        assert!(has(
+            &verdict(&m),
+            "multi-card with the `single-card` dev limitation"
+        ));
+        m["outcome"] = json!("NoData");
+        m["health_post"] = json!([]);
+        assert!(
+            has(&verdict(&m), "level multi-card with 1 distinct card(s)"),
+            "refused whatever the outcome"
+        );
+
+        let mut dup = valid();
+        dup["level"] = json!("multi-card");
+        dup["dev_limitations"] = json!(["doca-3.5.0098-dev-only"]);
+        let same = dup["topology"][0].clone();
+        dup["topology"].as_array_mut().unwrap().push(same);
+        assert!(
+            has(&verdict(&dup), "level multi-card with 1 distinct card(s)"),
+            "the same card listed twice is one card"
+        );
+    }
+
     #[test]
     fn satisfies_real_and_multi_card_levels() {
         let r = parse(&valid()).unwrap();
@@ -1432,6 +1545,8 @@ mod tests {
             role: "storage".into(),
             fabric: None,
         });
+        // CT-TOP-50 (SEAM-11 INV-TOP-48): a two-card record no longer carries the one-card fixture's label
+        m.dev_limitations.retain(|d| d != "single-card");
         assert!(satisfies(&m, Level::MultiCard));
         let mut n = r;
         n.outcome = Outcome::NoData;
@@ -1758,6 +1873,11 @@ mod tests {
         // Multi-host needs two distinct hosts, and also satisfies a single generic-host CT.
         let mut m = generic("multi-host");
         assert!(!satisfies(&parse(&m).unwrap(), Level::MultiHost));
+        // CT-TOP-50 (SEAM-11 INV-TOP-48) DENY: a multi-host verdict from one host is refused by the validator itself.
+        assert!(has(
+            &verdict(&m),
+            "level multi-host with 1 distinct host(s)"
+        ));
         m["topology"]
             .as_array_mut()
             .unwrap()

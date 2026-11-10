@@ -2460,8 +2460,8 @@ fn a_put_is_refused_before_accepted_when_its_guards_moved_or_their_reread_failed
 /// D37 item C (b) step 1: which `Dispatch` kinds this worker re-reads the carried guards for (serve.rs, the one
 /// selection `dispatch_traced` uses). PRESERVE: a PutObject and an unresolved GET are re-read. DENY of the widening: a
 /// resolved GET (its lb ResolveRead rechecked them), a DELETE and no target are not. `serve` exists in a
-/// bed-config-source build only.
-#[cfg(feature = "bed-config-source")]
+/// `data-path` build only.
+#[cfg(feature = "data-path")]
 #[test]
 fn the_carried_guards_are_reread_for_a_put_and_an_unresolved_get_only() {
     let kind = |env: &proto::Envelope| match env.body.as_ref() {
@@ -2494,8 +2494,8 @@ fn the_carried_guards_are_reread_for_a_put_and_an_unresolved_get_only() {
 }
 
 /// B3: the If-Match comparison is the lb's (strong, byte-exact, quotes stripped from the stored ETag, weak never
-/// matches), and HeadConfirm's Content-Type bound is the read plan's. `serve` exists in a bed-config-source build only.
-#[cfg(feature = "bed-config-source")]
+/// matches), and HeadConfirm's Content-Type bound is the read plan's. `serve` exists in a `data-path` build only.
+#[cfg(feature = "data-path")]
 #[test]
 fn b3_if_match_and_content_type_bound() {
     use super::serve::etag_matches;
@@ -3066,7 +3066,7 @@ fn deny_tagging_with_another_token_namespace_operation_or_grant() {
 // sealed skeleton fixture (SEAM-03 OD-MD-29; SEAM-01 INV-WS-40: `LbAdapterFixture::for_test` in cfg(test) code only)
 // =====================================================================================================================
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 mod bed_view {
     use super::*;
 
@@ -3696,7 +3696,7 @@ fn allow_2_a_burst_at_twice_the_c32_rate_never_exhausts_the_default_table() {
 }
 
 /// WP-D1-07 slice 2: put.admit on a PutObject (`exec::put_admit`), the zero-plugin default and every refusal.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 mod put_admit_gate {
     use super::*;
     use crate::exec::put_admit::{run as run_with, zero_plugin_gate};

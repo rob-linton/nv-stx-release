@@ -17,7 +17,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nv_stx_config::worker_slots::{SLOT_COUNT, SLOT_UID_FIRST, SLOT_UID_LAST, SlotUid};
+use nv_stx_config::worker_slots::{
+    LB_SLOT_COUNT, LB_SLOT_UID_FIRST, LB_SLOT_UID_LAST, LbSlotUid, SLOT_COUNT, SLOT_UID_FIRST,
+    SLOT_UID_LAST, SlotUid,
+};
 use serde_json::Value;
 
 fn storage_dir() -> PathBuf {
@@ -32,12 +35,13 @@ fn read(rel: &str) -> String {
 
 const GENERATOR: &str = "libexec/nv-stx-worker-slots-userdb";
 
-/// Runs the generator into a fresh scratch directory and returns it.
-fn generate(tag: &str) -> PathBuf {
+/// Runs the generator for `pool` (`storage` or `lb`) into a fresh scratch directory and returns it.
+fn generate(tag: &str, pool: &str) -> PathBuf {
     let out = std::env::temp_dir().join(format!("nvstx-worker-slots-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     let status = Command::new("/bin/sh")
         .arg(storage_dir().join(GENERATOR))
+        .arg(pool)
         .arg(&out)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -47,15 +51,49 @@ fn generate(tag: &str) -> PathBuf {
     out
 }
 
+/// A slot's record name prefix and `realName` label: storage's `nvstx-w-`, or (S2.7, OD-EXT-04 (a)) the lb's
+/// `nvstx-lw-`; `None` for a uid in neither range.
+fn pool(n: u32) -> Option<(&'static str, &'static str)> {
+    if SlotUid::new(n).is_some() {
+        Some(("nvstx-w-", "nv-stx worker slot"))
+    } else if LbSlotUid::new(n).is_some() {
+        Some(("nvstx-lw-", "nv-stx lb worker slot"))
+    } else {
+        None
+    }
+}
+
 fn expected_user(n: u32) -> String {
+    let (p, label) = pool(n).expect("an in-range slot");
     format!(
-        "{{\"userName\":\"nvstx-w-{n}\",\"uid\":{n},\"gid\":{n},\"realName\":\"nv-stx worker slot {n}\",\
+        "{{\"userName\":\"{p}{n}\",\"uid\":{n},\"gid\":{n},\"realName\":\"{label} {n}\",\
          \"homeDirectory\":\"/\",\"shell\":\"/usr/sbin/nologin\"}}\n"
     )
 }
 
 fn expected_group(n: u32) -> String {
-    format!("{{\"groupName\":\"nvstx-w-{n}\",\"gid\":{n}}}\n")
+    let (p, _) = pool(n).expect("an in-range slot");
+    format!("{{\"groupName\":\"{p}{n}\",\"gid\":{n}}}\n")
+}
+
+/// The slot an entry stem names: `<prefix><uid>` of its own range, or a bare `<uid>` of either range (canonical
+/// form only); `None` for anything else (a record outside both ranges, or a prefix of the other range).
+fn slot_of(stem: &str) -> Option<(bool, u32)> {
+    if let Some(t) = stem.strip_prefix("nvstx-w-") {
+        return SlotUid::parse(t).map(|s| (false, s.get()));
+    }
+    if let Some(t) = stem.strip_prefix("nvstx-lw-") {
+        return LbSlotUid::parse(t).map(|s| (false, s.get()));
+    }
+    SlotUid::parse(stem)
+        .map(SlotUid::get)
+        .or_else(|| LbSlotUid::parse(stem).map(LbSlotUid::get))
+        .map(|n| (true, n))
+}
+
+/// Every record one pool's run must write: four entries per slot of that pool (storage's 1,024 or the lb's 4,096).
+fn total_entries(lb: bool) -> usize {
+    4 * usize::try_from(if lb { LB_SLOT_COUNT } else { SLOT_COUNT }).unwrap()
 }
 
 fn keys(v: &Value) -> BTreeSet<&str> {
@@ -68,7 +106,23 @@ fn keys(v: &Value) -> BTreeSet<&str> {
 
 #[test]
 fn deny_a_the_generator_emits_only_in_range_records_with_no_membership() {
-    let out = generate("a");
+    check_pool(false);
+}
+
+/// The SEAM-19 owner's ruling (10 November 2026): each release writes its own range only. DENY: the lb run writes no
+/// storage-range record (and the storage run none of the lb's, above); ALLOW: exactly the lb range, both edges.
+#[test]
+fn deny_a_the_lb_run_emits_only_the_lb_range() {
+    check_pool(true);
+}
+
+/// Runs one pool (`lb` or storage) and checks every entry, both edges of its range, and that no record of the other
+/// pool or just outside its own range exists.
+fn check_pool(lb: bool) {
+    let out = generate(
+        if lb { "a-lb" } else { "a" },
+        if lb { "lb" } else { "storage" },
+    );
     let dir_mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o7777;
     assert_eq!(dir_mode, 0o755, "the userdb directory is 0755");
 
@@ -82,18 +136,20 @@ fn deny_a_the_generator_emits_only_in_range_records_with_no_membership() {
             .rsplit_once('.')
             .unwrap_or_else(|| panic!("unexpected entry {name}"));
         assert!(kind == "user" || kind == "group", "unexpected entry {name}");
-        let (numeric, uid_text) = match stem.strip_prefix("nvstx-w-") {
-            Some(t) => (false, t),
-            None => (true, stem),
-        };
-        let slot = SlotUid::parse(uid_text)
-            .unwrap_or_else(|| panic!("entry outside the slot range: {name}"));
-        let n = slot.get();
+        let (numeric, n) =
+            slot_of(stem).unwrap_or_else(|| panic!("entry outside both slot ranges: {name}"));
         assert_ne!(n, 0);
+        // DENY: a record of the other pool's range
+        assert_eq!(
+            LbSlotUid::new(n).is_some(),
+            lb,
+            "{name}: the other pool's record"
+        );
         if numeric {
             assert!(meta.file_type().is_symlink(), "{name} is a symlink");
             let target = std::fs::read_link(entry.path()).unwrap();
-            assert_eq!(target, Path::new(&format!("nvstx-w-{n}.{kind}")), "{name}");
+            let (p, _) = pool(n).unwrap();
+            assert_eq!(target, Path::new(&format!("{p}{n}.{kind}")), "{name}");
         } else {
             assert!(meta.file_type().is_file(), "{name} is a regular file");
             assert_eq!(meta.permissions().mode() & 0o7777, 0o644, "{name} is 0644");
@@ -130,27 +186,71 @@ fn deny_a_the_generator_emits_only_in_range_records_with_no_membership() {
         }
         assert!(seen.insert(name), "duplicate entry");
     }
-    // PRESERVE: every slot has all four entries, the range ends included
-    assert_eq!(seen.len(), 4 * usize::try_from(SLOT_COUNT).unwrap());
-    for n in [SLOT_UID_FIRST, SLOT_UID_LAST] {
+    // PRESERVE: every slot of the pool's range has all four entries, both range ends included
+    assert_eq!(seen.len(), total_entries(lb));
+    let ends = if lb {
+        [LB_SLOT_UID_FIRST, LB_SLOT_UID_LAST]
+    } else {
+        [SLOT_UID_FIRST, SLOT_UID_LAST]
+    };
+    for n in ends {
+        let (p, _) = pool(n).unwrap();
         for e in [
-            format!("nvstx-w-{n}.user"),
+            format!("{p}{n}.user"),
             format!("{n}.user"),
-            format!("nvstx-w-{n}.group"),
+            format!("{p}{n}.group"),
             format!("{n}.group"),
         ] {
             assert!(seen.contains(&e), "{e} missing");
         }
     }
+    // DENY: nothing just outside either range, nothing between them, and no edge of the other pool
+    for n in [
+        SLOT_UID_FIRST - 1,
+        SLOT_UID_LAST + 1,
+        LB_SLOT_UID_FIRST - 1,
+        LB_SLOT_UID_LAST + 1,
+    ] {
+        assert!(!seen.contains(&format!("{n}.user")), "{n} has a record");
+    }
+    let other = if lb {
+        [SLOT_UID_FIRST, SLOT_UID_LAST]
+    } else {
+        [LB_SLOT_UID_FIRST, LB_SLOT_UID_LAST]
+    };
+    for n in other {
+        assert!(!seen.contains(&format!("{n}.user")), "{n}: the other pool");
+    }
     std::fs::remove_dir_all(&out).unwrap();
+}
+
+/// DENY: with no pool, or an unknown one, the generator writes nothing and exits 64 (usage).
+#[test]
+fn deny_a_run_without_a_known_pool_writes_nothing() {
+    for args in [&[][..], &["both"], &["Storage"]] {
+        let out = std::env::temp_dir().join(format!("nvstx-worker-slots-u-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let status = Command::new("/bin/sh")
+            .arg(storage_dir().join(GENERATOR))
+            .args(args)
+            .arg(&out)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .status()
+            .unwrap();
+        // with no pool the scratch path itself is the first argument, so it is the unknown pool
+        assert_eq!(status.code(), Some(64), "{args:?}");
+        assert!(!out.exists(), "{args:?}: nothing written");
+    }
 }
 
 #[test]
 fn a_second_run_rewrites_the_same_records() {
-    let out = generate("b");
+    let out = generate("b", "storage");
     std::fs::write(out.join("nvstx-w-1000000.user"), "{\"stale\":1}\n").unwrap();
     let status = Command::new("/bin/sh")
         .arg(storage_dir().join(GENERATOR))
+        .arg("storage")
         .arg(&out)
         .status()
         .unwrap();
@@ -159,7 +259,10 @@ fn a_second_run_rewrites_the_same_records() {
         std::fs::read_to_string(out.join("nvstx-w-1000000.user")).unwrap(),
         expected_user(1_000_000)
     );
-    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 4096);
+    assert_eq!(
+        std::fs::read_dir(&out).unwrap().count(),
+        total_entries(false)
+    );
     std::fs::remove_dir_all(&out).unwrap();
 }
 
@@ -175,8 +278,18 @@ fn the_generator_range_equals_storage_range() {
     };
     assert_eq!(value("first"), SLOT_UID_FIRST);
     assert_eq!(value("last"), SLOT_UID_LAST);
+    assert_eq!(value("lb_first"), LB_SLOT_UID_FIRST);
+    assert_eq!(value("lb_last"), LB_SLOT_UID_LAST);
     // the default output is /run/userdb; the argument exists for tests only
-    assert!(script.contains("dir=${1:-/run/userdb}"));
+    assert!(script.contains("dir=${2:-/run/userdb}"));
+    // boot time (S2.7): the links are made in one process, never one `ln` per link (25 s for the 5,120 slots)
+    assert!(
+        !script.lines().any(|l| {
+            let l = l.trim_start();
+            !l.starts_with('#') && (l.starts_with("ln ") || l.contains(" ln "))
+        }),
+        "no per-link ln"
+    );
 }
 
 #[test]
@@ -189,7 +302,7 @@ fn the_unit_runs_the_generator_as_root_with_no_capability() {
         .collect();
     let has = |l: &str| lines.contains(&l);
     assert!(has(
-        "ExecStart=/usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb"
+        "ExecStart=/usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb storage"
     ));
     assert!(has("Type=oneshot"));
     assert!(has("CapabilityBoundingSet="));
@@ -215,4 +328,41 @@ fn the_unit_runs_the_generator_as_root_with_no_capability() {
     );
     // the script's own header names the same install path
     assert!(read(GENERATOR).contains("/usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb"));
+}
+
+/// The lb release's oneshot (the SEAM-19 owner's ruling, 10 November 2026) is storage's with exactly these
+/// differences: its description, ordering before nv-stx-lb instead of storage, and the lb release's generator run for
+/// the lb pool. The oracle is storage's unit as the second source, so every hardening line is the same.
+#[test]
+fn the_lb_oneshot_is_storages_for_the_lb_pool_before_the_lb() {
+    let directives = |text: &str| -> Vec<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let storage = directives(&read("systemd/nv-stx-worker-slots.service"));
+    let lb_path = storage_dir().join("../lb/systemd/nv-stx-lbworker-slots.service");
+    let lb = directives(
+        &std::fs::read_to_string(&lb_path)
+            .unwrap_or_else(|e| panic!("harness: {} (NO DATA): {e}", lb_path.display())),
+    );
+    let swap = |l: &str| -> String {
+        match l {
+            "Description=nv-stx worker slot NSS records (/run/userdb)" => {
+                "Description=nv-stx lb worker slot NSS records (/run/userdb)".into()
+            }
+            "Before=nv-stx-storage.service" => "Before=nv-stx-lb.service".into(),
+            "ExecStart=/usr/lib/nv-stx/storage/libexec/nv-stx-worker-slots-userdb storage" => {
+                "ExecStart=/usr/lib/nv-stx/lb/libexec/nv-stx-worker-slots-userdb lb".into()
+            }
+            other => other.into(),
+        }
+    };
+    let expected: Vec<String> = storage.iter().map(|l| swap(l)).collect();
+    assert_eq!(lb, expected);
+    // DENY: the lb oneshot never runs the storage pool and is never ordered before storage
+    assert!(!lb.iter().any(|l| l.contains("storage")), "{lb:?}");
+    assert!(lb.iter().any(|l| l == "Before=nv-stx-lb.service"));
 }
