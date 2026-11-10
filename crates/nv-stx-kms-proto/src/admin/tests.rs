@@ -288,6 +288,51 @@ fn a_revoke_request_decodes_and_its_body_is_strict() {
     }
 }
 
+/// Op 0x0220: a request carrying a `RotateKeyBody` decodes and the body round trips. Strict: a zero key ID, sub-op 0
+/// and sub-op 2 (`GenerateKey`, not carried) are refused.
+#[test]
+fn a_rotate_request_decodes_and_its_body_is_strict() {
+    let good = RotateKeyBody {
+        key_id: vec![0x0d; 16],
+        sub_op: ROTATE_SUB_OP_ROTATE,
+    };
+    let mut r = request();
+    r.op = OP_ROTATE_KEY;
+    r.op_body = good.encode_body().unwrap().to_vec();
+    let back = decode_request(&enc(&r)).unwrap();
+    assert_eq!(back.op_code(), 0x0220);
+    assert_eq!(RotateKeyBody::decode_body(&back.op_body).unwrap(), good);
+    let cases: Vec<(RotateKeyBody, &str)> = vec![
+        (
+            RotateKeyBody {
+                key_id: vec![0; 16],
+                ..good.clone()
+            },
+            "key_id",
+        ),
+        (
+            RotateKeyBody {
+                sub_op: 0,
+                ..good.clone()
+            },
+            "sub_op",
+        ),
+        (
+            RotateKeyBody {
+                sub_op: 2,
+                ..good.clone()
+            },
+            "sub_op",
+        ),
+    ];
+    for (b, name) in cases {
+        assert_eq!(
+            RotateKeyBody::decode_body(&prost::Message::encode_to_vec(&b)),
+            Err(FrameError::Field(name))
+        );
+    }
+}
+
 #[test]
 fn the_destruction_body_is_strict() {
     let cases: Vec<(KeyDestructionBody, &str)> = vec![

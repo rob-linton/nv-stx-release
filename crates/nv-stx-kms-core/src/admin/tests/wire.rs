@@ -678,12 +678,68 @@ fn a_revoke_request_verifies_to_its_op_and_revokes_and_an_assertion_for_another_
         })
     );
     assert_eq!(
-        handle_admin(bed.store.as_mut().unwrap(), verified).unwrap(),
+        handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap(),
         AdminOutcome::Revoked {
             revocation_seq: RevocationSeq(2)
         }
     );
     assert_eq!(bed.rec(3).state, KeyVersionState::Revoked);
+}
+
+/// Op 0x0220 through the same verifier (SEAM-22 §3.7 "Generate / Rotate"). DENY: a 0x0222 assertion over the same
+/// rotate body bytes is `OpMismatch`. ALLOW: the assertion minted for 0x0220 verifies to [`AdminAction::Rotate`] for
+/// the body's lineage, and [`handle_admin`] makes v4 `Active` and v3 `DecryptOnly`.
+#[test]
+fn a_rotate_request_verifies_to_its_op_and_rotates_and_an_assertion_for_another_op_is_refused() {
+    let mut bed = Bed::new("wire-rotate");
+    let pki = Pki::storage("wire-rotate-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let rotate_body = wire::RotateKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        sub_op: wire::ROTATE_SUB_OP_ROTATE,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let rotate_request = |a: &KmsAdminAssertion| {
+        let mut m = request_msg(
+            sign(&pki.key, pki.chain(), a),
+            rotate_body.clone(),
+            scope_a(),
+        );
+        m.op = wire::OP_ROTATE_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+
+    // DENY: bound to 0x0222
+    let mut revoke_bound = assertion(&rotate_body);
+    revoke_bound.op = 0x0222;
+    refused_as(
+        verify_admin_request(&rotate_request(&revoke_bound), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::OpMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+
+    // ALLOW
+    let mut a = assertion(&rotate_body);
+    a.op = 0x0220;
+    let verified = verify_admin_request(&rotate_request(&a), &e, &mut replay).unwrap();
+    assert_eq!(
+        verified.op(),
+        &AdminAction::Rotate(RotateOp { key_id: kid_a() })
+    );
+    assert_eq!(
+        handle_admin(bed.store.as_mut().unwrap(), verified, &fresh_software).unwrap(),
+        AdminOutcome::Rotated {
+            active: kref(scope_a(), kid_a(), 4),
+            previous: v(3),
+        }
+    );
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    assert_eq!(bed.rec(3).state, KeyVersionState::DecryptOnly);
 }
 
 /// Op 0x0222's admitted nonce is persisted on both paths (SEAM-14 OD-AUZ-27, owner decision 9 Nov 2026, amended):
@@ -721,7 +777,7 @@ fn inproc_revoke_nonce_persisted_with_the_op_and_on_a_refusal_replay_refused_aft
     let e = env(&cas, pki.root.trust_domain(), &f);
     let verified = verify_admin_request(&applied, &e, &mut replay).unwrap();
     assert_eq!(
-        handle_admin(bed.store.as_mut().unwrap(), verified).unwrap(),
+        handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap(),
         AdminOutcome::Revoked {
             revocation_seq: RevocationSeq(2)
         }
@@ -729,7 +785,7 @@ fn inproc_revoke_nonce_persisted_with_the_op_and_on_a_refusal_replay_refused_aft
     let f = facts(&bed);
     let e = env(&cas, pki.root.trust_domain(), &f);
     let verified = verify_admin_request(&refused_op, &e, &mut replay).unwrap();
-    let err = handle_admin(bed.store.as_mut().unwrap(), verified).unwrap_err();
+    let err = handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap_err();
     assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{err:?}");
 
     bed.reopen();

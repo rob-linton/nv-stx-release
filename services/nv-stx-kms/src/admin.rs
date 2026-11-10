@@ -39,6 +39,12 @@
 //! yet, so the stand-in facts carry none and every destruction request or approval is refused `KMS_RETENTION_BLOCKED`
 //! after verification. No admin destroy over the wire succeeds until that source lands. The other facts the store
 //! cannot supply take their refusing value where one exists (`retention_strict` true); none is an authorization.
+//!
+//! **Rotation material** ([`decision_only_successor`]): serve releases no key material yet (its leases are decisions
+//! only, `crate::session`), and its versions carry the decision-only provider reference [`DECISION_ONLY_HANDLE`]. A
+//! rotation of such a version makes a successor with the same decision-only reference, so the new version is as
+//! empty of key bytes as the old one; any other material is refused `ERR_UNSUPPORTED` until CP-022 generation is
+//! wired into serve (owed).
 
 use std::path::PathBuf;
 
@@ -50,11 +56,38 @@ use nv_stx_kms_core::admin::{
     AdminOutcome, AdminRefusal, DestroyOutcome, DestroyStandIns, ReplayCache, VerifyEnv,
     handle_admin, open_admin_replay, verify_admin_request,
 };
+use nv_stx_kms_core::state::VersionCreate;
+use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
 use nv_stx_kms_proto::admin::{KmsAdminResult, STATUS_OK, STATUS_REFUSED};
 use nv_stx_types::id::{ClusterId, NodeId};
 
 use crate::serve::{Service, read_input};
 use crate::session::qualified_now;
+
+/// The provider handle of a decision-only version: a statement that no key material exists for it (module docs
+/// "Rotation material"), never key bytes or a custody handle.
+pub(crate) const DECISION_ONLY_HANDLE: &[u8] = b"nv-stx-dev:decision-only";
+
+/// Serve's rotation rule (module docs "Rotation material"): a decision-only version's successor is decision-only
+/// under the same provider and construction; any other material has none here.
+pub(crate) fn decision_only_successor(cur: &KeyVersionRecord) -> Option<VersionCreate> {
+    match &cur.material {
+        KeyMaterialRef::Provider { provider, handle }
+            if handle.as_slice() == DECISION_ONLY_HANDLE =>
+        {
+            Some(VersionCreate {
+                material: KeyMaterialRef::Provider {
+                    provider: *provider,
+                    handle: DECISION_ONLY_HANDLE.to_vec(),
+                },
+                wrap_alg: cur.wrap_alg,
+                wrapped_under: cur.wrapped_under,
+                export_permitted: cur.export_permitted,
+            })
+        }
+        _ => None,
+    }
+}
 
 /// SEAM-13 §3.16 rule 3: a feed older than this refuses every `KmsAdmin` (`ID_REVOCATION_FEED_STALE`).
 pub(crate) const FEED_MAX_STALENESS_MS: u64 = 120_000;
@@ -302,6 +335,7 @@ fn outcome_label(o: &AdminOutcome) -> &'static str {
         AdminOutcome::Destroy(DestroyOutcome::Cancelled { .. }) => "cancelled",
         AdminOutcome::Destroy(DestroyOutcome::Destroyed { .. }) => "destroyed",
         AdminOutcome::Revoked { .. } => "revoked",
+        AdminOutcome::Rotated { .. } => "rotated",
     }
 }
 
@@ -384,8 +418,8 @@ fn run(svc: &Service, request: &[u8]) -> Result<(AdminOutcome, u64), &'static st
     };
     let verified = verify_admin_request(request, &env, replay).map_err(|e| refusal_code(&e))?;
     let mut store = auth.store_mut().map_err(|_| "ERR_INTERNAL")?;
-    // op 0x0225 (destruction) or op 0x0222 (RevokeKey), by the op the verified assertion bound
-    let out = handle_admin(&mut store, verified);
+    // op 0x0225 (destruction), 0x0222 (RevokeKey) or 0x0220 (RotateKey), by the op the verified assertion bound
+    let out = handle_admin(&mut store, verified, &decision_only_successor);
     drop(store);
     // the handler wrote at `index` (the op's transaction or its nonce alone); a later entry starts above it
     *applied = index;
