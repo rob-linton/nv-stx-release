@@ -87,9 +87,10 @@ pub(crate) const MAX_META_CALL: Duration = Duration::from_secs(5);
 pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     pub(crate) adapter: LbAdapter<E, S, P, G, O, K, R, H>,
     pub(crate) rt: tokio::runtime::Handle,
-    /// BENCH CEILING ONLY, NOT CRASH-SAFE: an active bench start's background publications, whose read barrier the
-    /// `ResolveRead` and listing calls wait on ([`MetaHost::set_bench`]); unset in every other start.
-    #[cfg(feature = "bed-config-source")]
+    /// The process's background publications (option (A) one-sync, or the bed's BENCH CEILING), whose read barrier the
+    /// `ResolveRead` and listing calls wait on ([`MetaHost::set_bench`]); unset when neither is on. S1.23 P3b-2 S6:
+    /// every `data-path` build (a product start sets it when one-sync is on).
+    #[cfg(feature = "data-path")]
     bench: std::sync::OnceLock<Arc<crate::exec::bench_ack::BenchAck>>,
     /// Option (A), review M1 raised to HIGH by the XO: the start's crash replay finished (set by the exec host). Until
     /// it has, every object read (`ResolveRead`, listing) is refused as unavailable, whatever `object_meta_one_sync`
@@ -156,27 +157,24 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
         Self {
             adapter,
             rt,
-            #[cfg(feature = "bed-config-source")]
+            #[cfg(feature = "data-path")]
             bench: std::sync::OnceLock::new(),
             #[cfg(feature = "data-path")]
             replayed: std::sync::OnceLock::new(),
         }
     }
 
-    /// BENCH CEILING ONLY: puts an active bench start's read barrier in front of the `ResolveRead` and listing calls
-    /// (set once, at start, before READY).
-    #[cfg(feature = "bed-config-source")]
+    /// Puts the process's background-publication read barrier (option (A) one-sync, or the bed's BENCH CEILING) in front
+    /// of the `ResolveRead` and listing calls (set once, at start, before READY).
+    #[cfg(feature = "data-path")]
     pub(crate) fn set_bench(&self, bench: Arc<crate::exec::bench_ack::BenchAck>) {
         let _ = self.bench.set(bench);
     }
 
-    /// The bench ceiling's barrier, when a bed start set one ([`Self::set_bench`]); `None` in a product build.
+    /// The background-publication barrier, when the start set one ([`Self::set_bench`]).
     #[cfg(feature = "data-path")]
     fn bench(&self) -> Option<&crate::exec::bench_ack::BenchAck> {
-        #[cfg(feature = "bed-config-source")]
-        return self.bench.get().map(|b| &**b);
-        #[cfg(not(feature = "bed-config-source"))]
-        None
+        self.bench.get().map(|b| &**b)
     }
 
     /// Option (A): object reads wait for the start's crash replay, which sets `replayed` (set once, at start; the bed's

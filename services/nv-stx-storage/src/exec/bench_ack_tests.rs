@@ -10,8 +10,8 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, meta_bucket, object_meta_gate, read_barrier,
-    single_node_fallback, versioned_buckets, writer_lock_fallback,
+    BenchAck, MAX_PENDING, OneSyncFallback, READ_BARRIER, Ticket, catalog_fallback, meta_bucket,
+    object_meta_gate, read_barrier, single_node_fallback, versioned_buckets, writer_lock_fallback,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -553,4 +553,136 @@ fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
     assert!(!ack.settled_before(ack.floor_epoch(), Duration::ZERO));
     ack.finish(&later);
     assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+}
+
+/// A versioning read a fallback test must never make.
+fn no_read(why: &str) -> Result<Vec<(Vec<u8>, i32)>, nv_stx_errors::NvStxError> {
+    panic!("{why}")
+}
+
+/// The namespace a versioning read is asked for in the fallback tests.
+fn ns(b: u8) -> nv_stx_types::NamespaceScope {
+    nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([b; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([b.wrapping_add(1); 16]).unwrap(),
+    }
+}
+
+/// S1.23 P3b-2 S6, DENY (the shared versioning rule, `OneSyncFallback::read_versioning`, which the bed's and the product
+/// start's fallbacks both run): one-sync on and a bucket versioning that cannot be read, because the metadata store
+/// refuses the read, the read does not answer within its bound, or a bucket record's ID does not parse, sends every PUT
+/// of the process to two-sync (no early place for any bucket), never a refused start. PRESERVE on the same inputs: a
+/// readable, all-unversioned answer keeps one-sync for every bucket; a versioned bucket takes two-sync alone; one-sync
+/// off reads nothing.
+#[test]
+fn one_sync_falls_back_when_versioning_is_unreadable() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let bound = Duration::from_millis(50);
+    let unversioned = Versioning::Unversioned as i32;
+    let run = |answer: u8| {
+        let mut f = OneSyncFallback::default();
+        rt.block_on(
+            f.read_versioning(true, &[ns(1), ns(2)], bound, |n| async move {
+                match (answer, n == ns(2)) {
+                    // the store refuses the second namespace's read
+                    (0, true) => Err(nv_stx_errors::NvStxError::builder(
+                        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                    )
+                    .build()),
+                    // the second namespace's read never answers
+                    (1, true) => std::future::pending().await,
+                    // a versioned bucket record whose ID is not 16 bytes (an unversioned one is never named)
+                    (2, true) => Ok(vec![(vec![2u8; 3], Versioning::Enabled as i32)]),
+                    // PRESERVE: a versioned bucket in the second namespace
+                    (3, true) => Ok(vec![(vec![2u8; 16], Versioning::Enabled as i32)]),
+                    _ => Ok(vec![(vec![n.tenant.as_bytes()[0]; 16], unversioned)]),
+                }
+            }),
+        );
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        (f, ack)
+    };
+    for (answer, why) in [
+        (0u8, "could not be read (MD_AUTHORITY_UNAVAILABLE)"),
+        (1, "was not read within"),
+        (2, "did not parse"),
+    ] {
+        let (f, ack) = run(answer);
+        let got = f
+            .process
+            .as_deref()
+            .unwrap_or_else(|| panic!("{answer}: two-sync for the process"));
+        assert!(got.contains(why), "{answer}: {got}");
+        for b in [1, 2, 3] {
+            assert!(
+                ack.admit(bucket(b), b"k").is_none(),
+                "{answer}: bucket {b} took an early place"
+            );
+        }
+    }
+    // PRESERVE: every namespace read, every bucket unversioned: one-sync for all
+    let (f, ack) = run(9);
+    assert_eq!((f.process.as_deref(), f.buckets.len()), (None, 0));
+    assert!(ack.admit(bucket(1), b"k").is_some() && ack.admit(bucket(2), b"k").is_some());
+    // PRESERVE: a readable versioned bucket takes two-sync alone
+    let (f, ack) = run(3);
+    assert_eq!(
+        (f.process.as_deref(), f.buckets.clone()),
+        (None, vec![bucket(2)])
+    );
+    assert!(ack.admit(bucket(2), b"k").is_none() && ack.admit(bucket(1), b"k").is_some());
+    // PRESERVE: one-sync off reads nothing and falls back to nothing
+    let mut off = OneSyncFallback::default();
+    rt.block_on(off.read_versioning(false, &[ns(1)], bound, |_| async {
+        no_read("read with one-sync off")
+    }));
+    assert!(off.process.is_none() && off.buckets.is_empty());
+}
+
+/// S1.23 P3b-2 S6, DENY: a product start with no signed catalog (no `holders[]`, so no exec server either) sends every
+/// PUT to two-sync with one-sync on, and reads nothing; with one-sync off nothing falls back. The multi-holder catalog
+/// (the single-node rule over a real signed catalog) is `catalog_source::tests::one_sync_falls_back_to_two_sync_on_a_
+/// multi_holder_catalog`. PRESERVE: the holders rule as the bed runs it, through `OneSyncFallback::of_holders`.
+#[test]
+fn one_sync_falls_back_without_a_catalog_and_on_more_than_one_holder() {
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let f = rt.block_on(catalog_fallback(
+        true,
+        &ProductStandIns::None,
+        Duration::from_millis(50),
+        |_| async { no_read("read without a catalog") },
+    ));
+    assert!(f.process.as_deref().is_some_and(|w| w.contains("catalog")));
+    let f = rt.block_on(catalog_fallback(
+        false,
+        &ProductStandIns::None,
+        Duration::from_millis(50),
+        |_| async { no_read("read with one-sync off") },
+    ));
+    assert!(f.process.is_none());
+    let two = OneSyncFallback::of_holders(true, 2, "the signed catalog");
+    assert!(
+        two.process
+            .as_deref()
+            .is_some_and(|w| w.contains("2 storage nodes"))
+    );
+    assert!(
+        OneSyncFallback::of_holders(true, 1, "the signed catalog")
+            .process
+            .is_none()
+    );
+    assert!(
+        OneSyncFallback::of_holders(false, 2, "the signed catalog")
+            .process
+            .is_none()
+    );
 }

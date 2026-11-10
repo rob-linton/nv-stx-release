@@ -103,29 +103,7 @@ pub(crate) struct BedMeta {
     /// Storage's own node from its verified admission decision: a pool row naming another node is never opened.
     pub(crate) own_node: [u8; 16],
     /// S6.19: where option (A) falls back to two-sync (applied to the process's `BenchAck` by the start).
-    pub(crate) one_sync_fallback: OneSyncFallback,
-}
-
-/// S6.19 (automatic fallback, MASTER_PLAN §9.12.4 item 2): where option (A)'s one-sync cannot serve safely yet. Never a
-/// refused start: the PUTs concerned take two-sync.
-#[derive(Debug, Default)]
-pub(crate) struct OneSyncFallback {
-    /// Every PUT of the process takes two-sync, for this reason.
-    pub(crate) process: Option<String>,
-    /// The PUTs of these (versioned) buckets take two-sync.
-    pub(crate) buckets: Vec<nv_stx_types::id::BucketId>,
-}
-
-impl OneSyncFallback {
-    /// Applies the fallback to the process's `BenchAck`.
-    pub(crate) fn apply(&self, ack: &crate::exec::bench_ack::BenchAck) {
-        if let Some(why) = &self.process {
-            ack.two_sync_process(why);
-        }
-        for b in &self.buckets {
-            ack.two_sync_bucket(*b);
-        }
-    }
+    pub(crate) one_sync_fallback: crate::exec::bench_ack::OneSyncFallback,
 }
 
 /// The host a bed build runs: one shared bed source in six ports, the shared real TiKV store, the bed host clock.
@@ -214,15 +192,11 @@ pub(crate) async fn build(
         .map_err(|e| HostRefused::Config(format!("{BED_SOURCE_KEY}: {} ({e})", e.rule())))?;
     // option (A)'s single-node rule (XO, 9 November 2026): its read barrier is per process, so with more than one
     // storage node every PUT takes two-sync; S6.19: an automatic fallback, never a refused start (§9.12.4 item 2)
-    let mut one_sync_fallback = OneSyncFallback::default();
-    if crate::exec::bench_ack::single_node_fallback(cfg.object_meta_one_sync, source.holder_count())
-    {
-        one_sync_fallback.process = Some(format!(
-            "{}: the bed source names {} storage nodes (holders[]); multi-node one-sync is S6.23",
-            crate::config::OBJECT_META_ONE_SYNC_KEY,
-            source.holder_count()
-        ));
-    }
+    let mut one_sync_fallback = crate::exec::bench_ack::OneSyncFallback::of_holders(
+        cfg.object_meta_one_sync,
+        source.holder_count(),
+        "the bed source",
+    );
     // S6.25 interim (XO ruling, 9 November 2026): writer-lock acquire on sends every PUT of the process to two-sync,
     // never a refused start; S6.25 slice 1 narrows it to the locked keys
     if one_sync_fallback.process.is_none()
@@ -322,41 +296,20 @@ pub(crate) async fn build(
     // generation superseded and does not publish it, which is right only for an unversioned bucket; S6.19 (automatic
     // fallback, §9.12.4 item 2): the PUTs of every versioned bucket of the namespaces this node serves take two-sync,
     // and when the versioning cannot be read every PUT of the process does (fail-safe, never a refused start)
-    if cfg.object_meta_one_sync && one_sync_fallback.process.is_none() {
-        let mut states = Vec::new();
-        // every namespace the bed source lists, not the pool node's assignment rows: a bed's rows may name only the
-        // lb's node, and the size-index bed run (hbed, 9 November 2026) showed that list empty, which would pass this
-        // gate with no bucket read
-        let namespaces = source.namespaces();
-        for ns in &namespaces {
-            match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.bucket_versioning(ns)).await {
-                Ok(Ok(v)) => states.extend(v),
-                Ok(Err(e)) => {
-                    one_sync_fallback.process = Some(format!(
-                        "the buckets' versioning could not be read ({})",
-                        e.code()
-                    ));
-                    break;
-                }
-                Err(_) => {
-                    one_sync_fallback.process = Some(format!(
-                        "the buckets' versioning was not read within {} s",
-                        PD_CONNECT_TIMEOUT.as_secs()
-                    ));
-                    break;
-                }
-            }
-        }
-        if one_sync_fallback.process.is_none() {
-            match crate::exec::bench_ack::versioned_buckets(&states) {
-                Some(v) => one_sync_fallback.buckets = v,
-                None => {
-                    one_sync_fallback.process =
-                        Some("a bucket record's ID did not parse".to_owned());
-                }
-            }
-        }
-    }
+    // every namespace the bed source lists, not the pool node's assignment rows: a bed's rows may name only the lb's
+    // node, and the size-index bed run (hbed, 9 November 2026) showed that list empty, which would pass this gate with
+    // no bucket read (S1.23 P3b-2 S6: the rule is shared with the product start, `bench_ack::catalog_fallback`)
+    one_sync_fallback
+        .read_versioning(
+            cfg.object_meta_one_sync,
+            &source.namespaces(),
+            PD_CONNECT_TIMEOUT,
+            |ns| {
+                let store = &store;
+                async move { store.bucket_versioning(&ns).await }
+            },
+        )
+        .await;
     let shared = SharedBedSource::new(source);
     let cluster = shared.source().cluster();
     // S6 B1 (q40 B): the bed's read leases, unless `NVSTX_BED_READ_LEASES=0` turns them off (the A/B's other arm). The

@@ -263,6 +263,80 @@ fn allow_a_product_exec_source_serves_the_catalogs_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S1.23 P3b-2 S6, DENY: option (A) one-sync on (q76's default) over a root-signed catalog whose `holders[]` names two
+/// storage nodes sends every PUT of the process to two-sync (`bench_ack::catalog_fallback`, the bed's single-node rule
+/// over the product catalog): the reason names the count, no bucket versioning is read, and no PUT of any bucket takes
+/// an early place; the start is never refused. PRESERVE: the same catalog with one `holders[]` row keeps one-sync, after
+/// reading the versioning of every namespace the catalog lists.
+#[cfg(feature = "data-path")]
+#[test]
+fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
+    use crate::exec::bench_ack::{catalog_fallback, object_meta_gate};
+    use nv_stx_types::id::{BucketId, InstanceId};
+    let c = cluster();
+    let holder = |n: u8| {
+        serde_json::json!({
+            "node": NodeId::from_bytes([n; 16]).unwrap().to_text(),
+            "instance": InstanceId::from_bytes([n.wrapping_add(0x20); 16]).unwrap().to_text(),
+            "instance_generation": 1,
+        })
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for (tag, holders, two_sync) in [
+        ("1sync-two", vec![holder(0x4C), holder(0x4D)], true),
+        ("1sync-one", vec![holder(0x4C)], false),
+    ] {
+        let mut d = doc();
+        d["holders"] = serde_json::Value::Array(holders);
+        let (dir, cfg) = scratch(tag, 5);
+        std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
+        let s = stand_ins(Some(&cfg), &c.bundle);
+        assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
+        let reads = std::cell::Cell::new(Vec::new());
+        let f = rt.block_on(catalog_fallback(
+            true,
+            &s,
+            std::time::Duration::from_secs(1),
+            |ns| {
+                let mut r = reads.take();
+                r.push(ns);
+                reads.set(r);
+                async { Ok::<_, nv_stx_errors::NvStxError>(Vec::new()) }
+            },
+        ));
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        let bucket = BucketId::from_bytes([0x0B; 16]).unwrap();
+        if two_sync {
+            let why = f.process.as_deref().expect("two-sync for the process");
+            assert!(why.contains("2 storage nodes"), "{why}");
+            assert!(
+                reads.take().is_empty(),
+                "no versioning read once the process is two-sync"
+            );
+            assert!(
+                ack.admit(bucket, b"k").is_none(),
+                "an early place on a multi-holder catalog"
+            );
+        } else {
+            assert_eq!(f.process, None);
+            assert_eq!(
+                reads.take(),
+                vec![scope()],
+                "every namespace the catalog lists is read"
+            );
+            assert!(
+                ack.admit(bucket, b"k").is_some(),
+                "a single holder keeps one-sync"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// DENY, no catalog: no `[metadata] catalog` is NoStandIns, and nothing is read or written.
 #[test]
 fn deny_no_catalog_configured_holds_nothing() {

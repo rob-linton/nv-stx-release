@@ -1185,7 +1185,7 @@ fn the_bench_build_takes_the_bench_ceiling_key() {
 #[test]
 fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
-    if cfg!(not(feature = "bed-config-source")) {
+    if cfg!(not(feature = "data-path")) {
         keys.push("object_meta_one_sync");
     }
     for on in [true, false] {
@@ -1200,7 +1200,7 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
 
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     let mut v = values("ometa");
@@ -1218,7 +1218,7 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
 /// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; on a multi-node bed that default falls
 /// back to two-sync automatically (the single-node rule is kept, S6.19: never a refused start), while a single node
 /// keeps one-sync.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
     let on = parse_t(&file(values("ometa-absent"), ROLE))
@@ -1227,6 +1227,30 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
     assert!(on, "q76: absent is on");
     assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
     assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
+}
+
+/// S1.23 P3b-2 S6, ALLOW: a product build (`default`, `generic`: `data-path` without the bed's file identity) takes
+/// `object_meta_one_sync` beside `[identity.store]`, `[topology]` and the signed catalog, ON when absent (q76, as on the
+/// bed) and off only for an explicit `false`; its multi-node and versioning fallbacks are the start's
+/// (`bench_ack::catalog_fallback`), never a refused parse. The DENY half (a build without the data path refuses the key)
+/// is `the_old_bench_object_meta_keys_are_unknown_keys_in_every_build`.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn product_config_accepts_object_meta_one_sync_default_on() {
+    let product = |tag: &str, one_sync: Option<bool>| {
+        let mut v = with_catalog(tag, json!(3), "/var/lib/nv-stx/storage/catalog.floor");
+        v["identity"] = json!({ "store": store_values() });
+        v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+        if let Some(on) = one_sync {
+            v[OBJECT_META_ONE_SYNC_KEY] = json!(on);
+        }
+        parse_t(&file(v, ROLE)).expect("a valid product config")
+    };
+    let absent = product("p-1sync-absent", None);
+    assert!(absent.identity_store.is_some() && absent.catalog.is_some());
+    assert!(absent.object_meta_one_sync, "q76: absent is on in product");
+    assert!(product("p-1sync-on", Some(true)).object_meta_one_sync);
+    assert!(!product("p-1sync-off", Some(false)).object_meta_one_sync);
 }
 
 fn with_catalog(tag: &str, min: Value, floor: &str) -> Value {

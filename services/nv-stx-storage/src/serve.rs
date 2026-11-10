@@ -601,7 +601,8 @@ fn product_refused(e: String) -> StartError {
 /// 4. with a meta-plane credential, the product META host (`product_meta::build`: an identity refusal is 78, PD
 ///    unreachable or of another layout 70), served over the process runtime with its lease keeper; and (P3b-2 S5, a
 ///    `data-path` build) the product exec server over the same authority and rings, as the instance the catalog's
-///    `holders[]` row names for this node (no row is 78, checked before the dial).
+///    `holders[]` row names for this node (no row is 78, checked before the dial), with option (A) one-sync on unless
+///    `object_meta_one_sync = false` (P3b-2 S6), its two-sync fallbacks read from the catalog and the authority.
 pub(crate) async fn product_prestart(
     cfg: &StorageConfig,
     store: &crate::config::IdentityStore,
@@ -710,6 +711,29 @@ pub(crate) async fn product_prestart(
                     nv_stx_kernel_clock::read,
                 )
                 .with_cluster(start.identity.cluster());
+                // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
+                // with the start-time crash replay above. Its fallbacks come from the signed catalog before anything is
+                // served: more than one `holders[]` node, or a bucket versioning that cannot be read, sends every PUT
+                // to two-sync, and each versioned bucket's PUTs take two-sync (never a refused start). No writer-lock
+                // fallback: this server refuses every writer-lock acquire (`bench_ack::catalog_fallback`)
+                let bench =
+                    crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
+                if let Some(ack) = &bench {
+                    crate::exec::bench_ack::catalog_fallback(
+                        cfg.object_meta_one_sync,
+                        &start.catalog,
+                        crate::product_meta::PD_CONNECT_TIMEOUT,
+                        |ns| {
+                            let a = &authority;
+                            async move { a.authority().bucket_versioning(&ns).await }
+                        },
+                    )
+                    .await
+                    .apply(ack);
+                    // the META host's ResolveRead and listing wait for this process's background publications
+                    host.set_bench(Arc::clone(ack));
+                }
+                let e = e.with_bench(bench);
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
                 tracing::info!(

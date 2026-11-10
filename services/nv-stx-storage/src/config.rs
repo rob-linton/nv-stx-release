@@ -85,17 +85,18 @@ pub(crate) struct Values {
     #[cfg(feature = "bench-ack-before-publish")]
     #[serde(default)]
     bench_ack_before_publish: bool,
-    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
-    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON, single storage node only). On a multi-node bed every PUT takes two-sync
-    /// automatically (S6.19, `exec::bench_ack::single_node_fallback`); the start is never refused for it.
-    #[cfg(feature = "bed-config-source")]
+    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a `data-path` build (`default`,
+    /// `generic` and the bed since S1.23 P3b-2 S6) accepts it (every other build: unknown key, exit 78); ON when absent
+    /// (operator ruling q76, 9 November 2026: default ON, single storage node only). With more than one storage node
+    /// (the bed source's or the signed catalog's `holders[]`) every PUT takes two-sync automatically (S6.19,
+    /// `exec::bench_ack::single_node_fallback`); the start is never refused for it.
+    #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
 }
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn object_meta_one_sync_default() -> bool {
     true
 }
@@ -107,7 +108,7 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// The key of option (A)'s 1-sync form (XO, 9 November 2026): an eligible PUT's data record carries its OBJECT_META
 /// and is answered after that record's one fdatasync; its publication runs in the background, and every start replays
 /// the unpublished ones before serving.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
@@ -688,7 +689,7 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
@@ -1142,7 +1143,7 @@ fn parse_inner(
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
         catalog,
         generation: eff.generation,

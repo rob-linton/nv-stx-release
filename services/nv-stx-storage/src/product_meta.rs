@@ -48,8 +48,9 @@ use crate::meta_serve::{MetaHost, SharedAuthority};
 use crate::product_rings::{ProductRings, SharedRings};
 use crate::stamp::ReadKernelClock;
 
-/// The longest the build waits for CP-019's PD connection (the bed host's bound).
-const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest the build waits for CP-019's PD connection (the bed host's bound); also the bound of the start's one-sync
+/// versioning read (P3b-2 S6, `serve::product_prestart`).
+pub(crate) const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// CP-019's per-request TiKV timeout (the bed host's).
 const TIKV_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 

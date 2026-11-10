@@ -741,8 +741,9 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `bench` is the start's `bench_ack::gate` outcome; `Some` answers eligible PUTs
-    /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
+    /// `bench` is the start's `bench_ack::object_meta_gate` outcome (option (A) one-sync, a bed's or, P3b-2 S6, a
+    /// product start's; on a bed over the BENCH CEILING's `bench_ack::gate`); `Some` answers eligible PUTs before their
+    /// publication and puts the read barrier in front of this server's GET, DELETE and Complete.
     pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
         self.bench = bench;
         self

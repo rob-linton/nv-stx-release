@@ -1,6 +1,6 @@
 //! Early answers with background publication, used by two switches (`PLANS/architecture/proposals/small-put-parity.md`):
-//! - Option (A) 1-sync (data path, every `data-path` build since P3b-2 S4, configured by a bed's start until S6; XO,
-//!   9 November 2026): the config key
+//! - Option (A) 1-sync (data path, every `data-path` build since P3b-2 S4, configured by a bed's or (P3b-2 S6) a product
+//!   start; XO, 9 November 2026): the config key
 //!   [`crate::config::OBJECT_META_ONE_SYNC_KEY`] ([`object_meta_gate`]). An eligible PUT's data record carries its
 //!   OBJECT_META (metadata + commit mark) and is answered after that record's one fdatasync; a crash before its
 //!   publication commits is replayed at the next start before anything is served (`super::bench_replay`). Single
@@ -31,16 +31,19 @@
 //! `MD_AUTHORITY_UNAVAILABLE`. Reads served by any other process do not see it (single node only).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_errors::{Effect, NvStxError, io};
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 use nv_stx_rpc::proto::exec as px;
+use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
     AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId,
@@ -156,7 +159,8 @@ pub(crate) fn object_meta_gate(
 /// another storage node serves does not wait for it, so with more than one storage node a client could miss an
 /// acknowledged PUT until its publication commits. So `object_meta_one_sync` is refused (exit 78) whenever the bed
 /// source names more than one storage node: `holders` is the count of its `holders[]` rows, the storage nodes whose
-/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`). S6.19 (XO GO 9 November 2026; MASTER_PLAN
+/// records a read may be sent to (CP-019 `BedConfigSource::holder_count`, or a product start's signed catalog's
+/// `Catalog::holder_count`, S1.23 P3b-2 S6). S6.19 (XO GO 9 November 2026; MASTER_PLAN
 /// §9.12.4 item 2, transparent: no knob, no refused start): with the switch on and more than one storage node, the
 /// start goes on and every PUT of the process takes two-sync ([`BenchAck::two_sync_process`]) until multi-node
 /// one-sync (S6.23); `true` means that fallback applies.
@@ -191,6 +195,116 @@ pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<Bucket
                 .and_then(|b| BucketId::from_bytes(b).ok())
         })
         .collect()
+}
+
+/// S6.19 (automatic fallback, MASTER_PLAN §9.12.4 item 2): where option (A)'s one-sync cannot serve safely yet. Never a
+/// refused start: the PUTs concerned take two-sync. S1.23 P3b-2 S6: computed by the bed's start (`meta_host::build`,
+/// from the bed source) and by a product start ([`catalog_fallback`], from the signed catalog), both through the
+/// rules here.
+#[derive(Debug, Default)]
+pub(crate) struct OneSyncFallback {
+    /// Every PUT of the process takes two-sync, for this reason.
+    pub(crate) process: Option<String>,
+    /// The PUTs of these (versioned) buckets take two-sync.
+    pub(crate) buckets: Vec<BucketId>,
+}
+
+impl OneSyncFallback {
+    /// The single-node rule ([`single_node_fallback`]): with one-sync on and more than one storage node in `source`'s
+    /// `holders[]`, every PUT of the process takes two-sync.
+    pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str) -> Self {
+        let process = single_node_fallback(one_sync, holders).then(|| {
+            format!(
+                "{}: {source} names {holders} storage nodes (holders[]); multi-node one-sync is S6.23",
+                crate::config::OBJECT_META_ONE_SYNC_KEY
+            )
+        });
+        Self {
+            process,
+            buckets: Vec::new(),
+        }
+    }
+
+    /// The versioning rule ([`versioned_buckets`]), unless the process already takes two-sync: the versioning of every
+    /// bucket of `namespaces`, each read through `read` (CP-019 `TikvAuthority::bucket_versioning`) within `bound`.
+    /// The versioned buckets' PUTs take two-sync; a read that fails, does not answer within `bound`, or answers a bucket
+    /// ID that does not parse sends every PUT of the process to two-sync (fail-safe, never a refused start).
+    pub(crate) async fn read_versioning<F, Fut>(
+        &mut self,
+        one_sync: bool,
+        namespaces: &[NamespaceScope],
+        bound: Duration,
+        mut read: F,
+    ) where
+        F: FnMut(NamespaceScope) -> Fut,
+        Fut: Future<Output = Result<Vec<(Vec<u8>, i32)>, NvStxError>>,
+    {
+        if !one_sync || self.process.is_some() {
+            return;
+        }
+        let mut states = Vec::new();
+        for ns in namespaces {
+            match tokio::time::timeout(bound, read(*ns)).await {
+                Ok(Ok(v)) => states.extend(v),
+                Ok(Err(e)) => {
+                    self.process = Some(format!(
+                        "the buckets' versioning could not be read ({})",
+                        e.code()
+                    ));
+                    return;
+                }
+                Err(_) => {
+                    self.process = Some(format!(
+                        "the buckets' versioning was not read within {} s",
+                        bound.as_secs()
+                    ));
+                    return;
+                }
+            }
+        }
+        match versioned_buckets(&states) {
+            Some(v) => self.buckets = v,
+            None => self.process = Some("a bucket record's ID did not parse".to_owned()),
+        }
+    }
+
+    /// Applies the fallback to the process's `BenchAck`.
+    pub(crate) fn apply(&self, ack: &BenchAck) {
+        if let Some(why) = &self.process {
+            ack.two_sync_process(why);
+        }
+        for b in &self.buckets {
+            ack.two_sync_bucket(*b);
+        }
+    }
+}
+
+/// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): the single-node rule
+/// over the catalog's `holders[]` (CP-019 `Catalog::holder_count`), then the versioning rule over every namespace the
+/// catalog lists (`Catalog::namespaces`, the superset, as the bed's start reads every namespace of its source), each read
+/// through `read` within `bound`. No catalog: every PUT takes two-sync (fail-safe; a product start without a catalog
+/// has no `holders[]` row and builds no exec server). No writer-lock rule: a product exec server refuses every
+/// writer-lock acquire (no SEAM-06 trusted clock yet), so `writer_lock_fallback(one_sync, false)` never applies.
+pub(crate) async fn catalog_fallback<F, Fut>(
+    one_sync: bool,
+    stand_ins: &ProductStandIns,
+    bound: Duration,
+    read: F,
+) -> OneSyncFallback
+where
+    F: FnMut(NamespaceScope) -> Fut,
+    Fut: Future<Output = Result<Vec<(Vec<u8>, i32)>, NvStxError>>,
+{
+    let ProductStandIns::Catalog(catalog) = stand_ins else {
+        return OneSyncFallback {
+            process: one_sync.then(|| "no signed metadata catalog".to_owned()),
+            buckets: Vec::new(),
+        };
+    };
+    let mut f = OneSyncFallback::of_holders(one_sync, catalog.holder_count(), "the signed catalog");
+    f.read_versioning(one_sync, &catalog.namespaces(), bound, read)
+        .await;
+    f
 }
 
 /// One background publication's place in its key's order.
