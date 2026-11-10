@@ -1782,6 +1782,85 @@ impl crate::records::destination_grant::DestinationGrant {
     }
 }
 
+/// The NodeWindow family tag (q90 Q1; the §3.4.4 row follows in the daily docs PR).
+pub const FAMILY_NODE_WINDOW: u8 = 0x1B;
+
+/// NodeWindow `0x1B` key: `(node_id)`, one row per storage node in the scope's namespace. A barrier reads them all
+/// with [`GuardedTxn::scan`] over `ScopedRange::<NodeWindow>::family()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeWindowKey {
+    pub node: nv_stx_types::id::NodeId,
+}
+
+impl ReadSetKey for NodeWindowKey {
+    const FAMILY: u8 = FAMILY_NODE_WINDOW;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.node.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(NodeWindowKey);
+
+impl ScanKey for NodeWindowKey {
+    const FAMILY: u8 = FAMILY_NODE_WINDOW;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let node = nv_stx_types::id::NodeId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("node_id is not a NodeId"))?;
+        Ok(Self { node })
+    }
+}
+
+impl Record for crate::records::node_window::NodeWindow {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_NODE_WINDOW;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::node_window::NODE_WINDOW_SCHEMA_VERSION;
+    type Key = NodeWindowKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::node_window::NODE_WINDOW_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<NodeWindowKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the node it is stored under, so one node's window is never read as
+        // another's (a reader that lifted the wait on the wrong node's mark would serve stale data)
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::node_window::NodeWindow {
+    fn own_key(&self) -> Result<NodeWindowKey, MdError> {
+        let id: [u8; 16] = self
+            .node
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("node is not 16 bytes"))?;
+        Ok(NodeWindowKey {
+            node: nv_stx_types::id::NodeId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("node is not a NodeId"))?,
+        })
+    }
+
+    /// The row's key: the node it names.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a node that is not a 16-byte non-zero id.
+    pub fn key(&self) -> Result<NodeWindowKey, MdError> {
+        self.own_key()
+    }
+}
+
 /// The job family tags (§3.4.4; SEAM-16 §3.18; WP-D2-04 task 2).
 pub const FAMILY_JOB: u8 = 0x82;
 pub const FAMILY_JOB_QUEUE_INDEX: u8 = 0x83;
