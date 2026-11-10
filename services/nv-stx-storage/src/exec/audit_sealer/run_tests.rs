@@ -727,7 +727,7 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_q
 #[test]
 fn a_seal_with_nothing_to_seal_locks_nothing_and_one_with_work_still_seals() {
     let (mem, c) = (Mem::default(), ctx());
-    let sealer = AuditSealer::new([1; 16], None, None);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     // the first `committed` queues every partition of the namespace (the restart resume); none has an event
     sealer.committed(&c, bucket(), P);
     let run = block_on(sealer.run_once(&mem));

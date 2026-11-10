@@ -557,9 +557,13 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
     });
     // the list names another bucket only: without records, this bucket's events would be consumed undelivered
     let only = GateBuckets::parse(&["other-bucket".to_string()]).unwrap();
-    let f = CommittedFeed::new(Box::new(Port(port.clone())), Arc::default())
-        .with_buckets(Some(Arc::new(only)))
-        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    let f = CommittedFeed::new(
+        Box::new(Port(port.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_buckets(Some(Arc::new(only)))
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     // ALLOW: the records win over the list: an active observer on this release receives k1
     observe(DEV, enabled, EffectiveState::Active);
     commit(1, b"k1");

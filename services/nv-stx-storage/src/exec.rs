@@ -106,8 +106,9 @@ pub(crate) mod index_feed;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
 #[cfg(feature = "data-path")]
 pub(crate) mod jobs;
-// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it
-#[cfg(feature = "bed-config-source")]
+// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it;
+// data-path with the put.admit gate and the committed feed that read it (P3b-2 S4)
+#[cfg(feature = "data-path")]
 pub(crate) mod binding_gate;
 // S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
 // OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
